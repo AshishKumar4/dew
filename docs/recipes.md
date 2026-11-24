@@ -127,7 +127,7 @@ Each setting's default is the recipe's own, which can differ from the configurat
 | model `dtype` | The model's compute dtype, which each recipe's default model states (`ModelConfig` fields). Parameters are stored in float32. A run-wide matmul precision is `--trainer.precision`; a model's own is its `precision` field. |
 | `--diagnostics.kernels` | The kernel the run runs for each op it names, its attention's a name `AttentionImpl` declares ([dew/nn/attention.py](../src/dew/nn/attention.py)). The example names `reference` so no device-specific kernel runs. |
 | `--optim.optimizer` | `adam`, `adamw`, `lamb`, `muon`, `muonclip` or `laprop` at its defaults, or its record with its settings as JSON (`'{"class": "adamw", "fields": {"b2": 0.95}}'`). |
-| `--optim.learning-rate` | The learning rate: a number, or a schedule's record as JSON (`'{"class": "cosine", "fields": {...}}'`). |
+| `--optim.lr`, `--optim.schedule` | The learning rate, a number, and its schedule's record as JSON (`'{"class": "cosine", "fields": {...}}'`), which climbs to `--optim.lr` where it names no `peak_value`. |
 | `--trainer.steps` / `--trainer.epochs` | Run length; set one, not both. |
 | the preset's `batch` | Global batch across all JAX processes, the data chain's preset's (`presets.token_windows(batch=...)`, `presets.images(batch=...)`). |
 | `--trainer.eval-every`, `--trainer.checkpoint-every` | A step interval, `epoch`, `passes` (the default), a share such as `5%`, or `None`. |
