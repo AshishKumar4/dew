@@ -5,22 +5,19 @@ other (api03), and a block naming them runs them."""
 import dataclasses
 import typing
 
-import kernel_matrix
 import pytest
 
 from dew import kernels
 from dew.nn.kernels import generation
+from tools import gen_kernel_choices as kernel_choices
 
 
 def test_the_kernels_type_names_every_choice_with_exactly_its_kernels():
     """`Kernels`' fields are the kernel choices (`generation.CHOICES`), each a choice among exactly the
-    kernels its op's selectors hold (`kernel_matrix.ops`, the production modules' every `selection.Op`, the
-    generic path among them) or a site decides by name (`generation.SITE_KERNELS`): a kernel added to an op,
-    or a choice added, without its field fails here."""
-    served: dict[str, set[str]] = {choice: {kernel.name for op in found for kernel in op.kernels}
-                                   for choice, found in kernel_matrix.ops().items()}
-    for choice, named in generation.SITE_KERNELS.items():
-        served.setdefault(str(choice), set()).update(named)
+    kernels its op's selectors hold (the production modules' every `selection.Op`, the generic path among
+    them) or a site decides by name (`generation.SITE_KERNELS`), as `tools.gen_kernel_choices` writes them:
+    a command line offers each, and a block names each (`generation.chosen`)."""
+    served = {choice: set(names) for choice, names in kernel_choices.served().items()}
     hints = typing.get_type_hints(kernels.Kernels)
     offered = {field.name: {value for member in typing.get_args(hints[field.name])
                             for value in typing.get_args(member)}
