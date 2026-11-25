@@ -90,7 +90,8 @@ def written(text: str, choices: dict[str, list[str]]) -> str:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description="Write dew.kernels.Kernels' fields from the kernels Dew's "
+                                     "dispatches serve.")
     parser.add_argument("--check", action="store_true", help="exit 1 where the written fields are stale")
     check = parser.parse_args(argv).check
     text = KERNELS.read_text()
