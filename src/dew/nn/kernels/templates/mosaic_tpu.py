@@ -22,7 +22,15 @@ from jax.experimental.pallas import tpu as pltpu
 
 from dew.nn import programs
 from dew.nn.kernels import generation, launches
-from dew.nn.kernels.templates import emission, handoffs, mosaic, outputs as stated_outputs, persistent, rings
+from dew.nn.kernels.templates import (
+    axes,
+    emission,
+    handoffs,
+    mosaic,
+    outputs as stated_outputs,
+    persistent,
+    rings,
+)
 from dew.nn.kernels.templates.cost import Stated
 
 STAGES = 2
@@ -50,9 +58,7 @@ class Streams:
         """Step `step`'s block of stream `name` into its ring's `slot`, by an asynchronous copy."""
         ref, block_indices = self.views[name]
         slots = self.rings[name]['slots']
-        block = slots.shape[1:]
-        source = ref.at[tuple(pl.ds(index * size, size)
-                              for index, size in zip(block_indices(step), block, strict=True))]
+        source = axes.blocked(ref, slots.shape[1:], block_indices(step))
         return pltpu.make_async_copy(source, slots.at[slot], self.rings[name]['sems'].at[slot])
 
 
@@ -135,9 +141,9 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         return pl.run_scoped(lambda held: (pltpu.sync_copy(ref.at[pl.ds(0, 1)], held), held[0])[1],
                              pltpu.SMEM((1,), ref.dtype))
 
-    def key_magnitudes(self, tile) -> jax.Array:
-        held = jnp.abs(tile[...])
-        return jnp.max(jnp.where(held < jnp.inf, held, 0), axis=1).astype(jnp.float32)
+    def keys_read(self, tile) -> tuple[jax.Array, int]:
+        # A core's tile as it lies, its columns along its second axis.
+        return tile[...], 1
 
     def column_sums(self, value: jax.Array, scratch, interpret: bool) -> jax.Array:
         del scratch, interpret
@@ -195,8 +201,6 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
     copies_in_pieces = False
 
     copies_vectors = True
-
-    adds_vectors = False
 
     walks_scoped = False
 
@@ -366,7 +370,8 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             total *= extent
 
         def run(*staging):
-            def store(output, value, ref, place):
+            def store(output, value, ref, place, within=None):
+                del within  # each tile stored whole, its stores no chunks' (`stores_chunks` off)
                 # A DMA's HBM rows start at whole tiles of the layout (`copies_tiled_rows`): a tile's rows of
                 # the output stored as a whole window of them, read back first and its rows outside
                 # `first`'s `stored` kept (another group's); a window past the output's last row shifted

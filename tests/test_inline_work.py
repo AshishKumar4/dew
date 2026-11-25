@@ -4,13 +4,14 @@
 import jax
 import jax.numpy as jnp
 import pytest
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import arith, memref, scf
+from jax.extend.mlir.dialects import arith, math, memref, scf
 
-from dew.nn.kernels.templates import emission
+from dew.nn.kernels.templates import cost, emission
 from dew.nn.kernels.templates.cost import Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -53,6 +54,35 @@ def test_a_bodys_lane_work_counts_over_the_warpgroup():
     assert _counted(body) == Work(operations=128, shared_bytes=2 * 4 * 128)
 
 
+def test_a_shuffle_issues_on_every_lane_of_its_warps():
+    """A body each lane of which exchanges its word with its butterfly partner (`shfl.sync.bfly`) issues a
+    shuffle a lane, as the SASS of a kernel's does (KDA's intra_own: 102,400 lane shuffles a program counted
+    against 102,656 SHFL executed, M-JS-272), where shuffles counted nothing."""
+
+    def body(ctx, ref):
+        del ctx
+        index = ir.IndexType.get()
+        thread = arith.index_cast(index, mgpu_utils.thread_idx())
+        memref.store(mgpu_utils.shfl_bfly(memref.load(ref, [thread]), 1), ref, [thread])
+
+    counted = _counted(body)
+    assert counted.shuffles == 128, counted
+
+
+def test_a_lane_broadcasts_ptx_shuffle_issues_on_every_lane():
+    """`across.uniform`'s lane-0 broadcast, one `shfl.sync.idx` a thread in its inline PTX, issues a shuffle
+    a lane, where the PTX's shuffles counted nothing."""
+    from dew.nn.kernels.templates import across
+
+    def kernel(out_gmem):
+        del out_gmem
+        across.uniform(lax.axis_index("wg"))
+
+    launched = plgpu.kernel(kernel, out_type=_ROW, num_threads=1, thread_name="wg")
+    counted = emission.emitted(jax.make_jaxpr(launched)().jaxpr, 1, "wg").roles[0].fixed
+    assert counted.shuffles == 128, counted
+
+
 def test_a_branch_a_lanes_place_decides_issues_for_its_warps_and_moves_its_lanes_bytes():
     """A branch the first 16 lanes take issues for their one warp, all 32 of its lanes, and moves the 16
     lanes' words alone."""
@@ -62,6 +92,99 @@ def test_a_branch_a_lanes_place_decides_issues_for_its_warps_and_moves_its_lanes
             _scaled(ref)
 
     assert _counted(body) == Work(operations=32, shared_bytes=2 * 4 * 16)
+
+
+def _uniform_branch(*, multiplied: bool, exponentiated: bool):
+    """A body branching on a word every lane loads at one place, data its lanes hold alike: its then arm a
+    multiply a lane where `multiplied` (the fp32 lanes'), its else arm an exponential a lane where
+    `exponentiated` (the special-function units')."""
+    def body(ctx, ref):
+        del ctx
+        first = memref.load(ref, [arith.constant(ir.IndexType.get(), 0)])
+        positive = arith.cmpf(arith.CmpFPredicate.OGT, first, arith.constant(ir.F32Type.get(), 0.0))
+        branch = scf.IfOp(positive, [], has_else=True)
+        with ir.InsertionPoint(branch.then_block):
+            if multiplied:
+                arith.mulf(first, first)
+            scf.YieldOp([])
+        with ir.InsertionPoint(branch.else_block):
+            if exponentiated:
+                math.exp2(first)
+            scf.YieldOp([])
+
+    return body
+
+
+def test_a_uniform_branch_issues_its_costliest_arms_slots():
+    """A branch data every lane holds alike decides runs one arm, so its issue slots are the costlier arm's,
+    a body with that arm alone: its arms' most taken unit by unit (one arm's fp32 multiplies beside the
+    other's exponentials) counted a mix neither issues (the review of lane/toolkit 4667ed46469)."""
+    both = cost.issued(_counted(_uniform_branch(multiplied=True, exponentiated=True)))
+    alone = max(cost.issued(_counted(_uniform_branch(multiplied=True, exponentiated=False))),
+                cost.issued(_counted(_uniform_branch(multiplied=False, exponentiated=True))))
+    assert both == alone, (both, alone)
+
+
+def _guarded_on(predicate, operation, divisor: int, wanted: int):
+    """A body scaling each word whose lane's `(tid - 64) operation divisor` compares to `wanted` by
+    `predicate`."""
+    def body(ctx, ref):
+        del ctx
+        i32 = ir.IntegerType.get_signless(32)
+        shifted = arith.subi(mgpu_utils.thread_idx(), arith.constant(i32, 64))
+        taken = arith.cmpi(predicate, operation(shifted, arith.constant(i32, divisor)),
+                           arith.constant(i32, wanted))
+        with mgpu_utils.when(taken):
+            _scaled(ref)
+
+    return body
+
+
+def test_a_guard_reads_a_signed_quotient_truncated_and_a_logical_shift_unsigned():
+    """A lane's integers as LLVM computes them (the review of train 1261, F7): `(tid - 64) divsi 32` is 0 on
+    lanes 33 to 95, truncated toward zero (floored, 64 to 95), two warps issuing for 63 lanes; `(tid - 64)
+    shrui 31` is 1 on lanes 0 to 63, their negative words read unsigned (shifted signed, -1)."""
+    assert _counted(_guarded_on(arith.CmpIPredicate.eq, arith.divsi, 32, 0)) == Work(
+        operations=64, shared_bytes=2 * 4 * 63)
+    assert _counted(_guarded_on(arith.CmpIPredicate.eq, arith.shrui, 31, 1)) == Work(
+        operations=64, shared_bytes=2 * 4 * 64)
+
+
+def test_adds_under_a_predicate_and_its_negation_each_issue_on_their_warps():
+    """`@p add.u32` and `@!p add.u32` into one register, `p` the first warp's: each issues on its own warps
+    (one, then three), neither fused into the other as an unpredicated IADD3's adds are (the review of
+    lane/toolkit a1b861d7f2d, F1: the second dropped, 32 lanes' issues counted of 128), beside the setp's
+    and the immediate's move's warpgroup-wide issues."""
+    def body(ctx, ref):
+        del ctx, ref
+        i32 = ir.IntegerType.get_signless(32)
+        thread = arith.remui(mgpu_utils.thread_idx(), arith.constant(i32, 128))
+        mgpu_utils.inline_ptx("""{
+            .reg .pred p;
+            .reg .b32 r;
+            setp.lt.u32 p, $1, 32;
+            mov.b32 r, 0;
+            @p add.u32 r, r, 1;
+            @!p add.u32 r, r, 2;
+            mov.b32 $0, r;
+            }""", thread, result_types=i32, has_side_effects=True)
+
+    assert _counted(body) == Work(integer_operations=128 + 128 + 32 + 96)
+
+
+def test_a_narrow_signed_quotient_reads_its_operands_at_their_width():
+    """`(tid - 65)` truncated to i8 (its bits held unsigned, -65 as 191) divided signed by 2 is -32 on the
+    lanes whose value is -65 or -64, the first two (the review of lane/toolkit a1b861d7f2d, F7: 191 / 2, 95,
+    on none)."""
+    def body(ctx, ref):
+        del ctx
+        i8, i32 = ir.IntegerType.get_signless(8), ir.IntegerType.get_signless(32)
+        narrow = arith.trunci(i8, arith.subi(mgpu_utils.thread_idx(), arith.constant(i32, 65)))
+        halved = arith.divsi(narrow, arith.constant(i8, 2))
+        with mgpu_utils.when(arith.cmpi(arith.CmpIPredicate.eq, halved, arith.constant(i8, -32))):
+            _scaled(ref)
+
+    assert _counted(body) == Work(operations=32, shared_bytes=2 * 4 * 2)
 
 
 def test_a_static_loop_counts_its_trips_and_a_concrete_operand_its_lanes():
@@ -105,6 +228,12 @@ def test_inline_ptx_counts_by_its_instructions_and_an_unknown_one_is_unpriced():
         _counted(_ptx("dp4a.u32.u32"))
 
 
+def test_a_packed_conversion_counts_one_conversion_a_lane():
+    """A conversion of a packed pair (`cvt.rn.satfinite.bf16x2.f32`, `inline_forms.satfinite_bf16`'s) is one
+    F2FP a lane, as an element's conversion is: two a lane priced a pair's narrowing at twice its issues."""
+    assert _counted(_ptx("cvt.rn.satfinite.bf16x2.f32")) == Work(conversions=128)
+
+
 def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():
     """A TF32 matrix product a warp issues in inline PTX (mma.sync's m16n8k8, the recurrence solve's) counts
     2 M N K operations each warp, on the TF32 tensor cores."""
@@ -115,7 +244,8 @@ def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():
 def test_a_store_its_operand_guards_counts_the_lanes_that_take_it():
     """A store guarded by an operand (`inline_ptx`'s predicate: the first lane's) moves that lane's word
     alone; one guarded by a predicate the block sets itself of a constant moves what that predicate's lanes
-    move (none), and one of the data is unpriced, its lanes unknown."""
+    move (none), its setp an ISETP on every lane it issues on (the review of train 1261, F1), and one of the
+    data is unpriced, its lanes unknown."""
     def elected(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)
@@ -133,9 +263,9 @@ def test_a_store_its_operand_guards_counts_the_lanes_that_take_it():
                                   arith.constant(i32, 1), word, has_side_effects=True)
         return body
 
-    # A predicate the block sets of a constant: no lane holds it, so the store moves nothing.
+    # A predicate the block sets of a constant: no lane holds it, so the store moves nothing; the setp issues.
     i32 = ir.IntegerType.get_signless
-    assert _counted(guarded(lambda ref: arith.constant(i32(32), 1))) == Work()
+    assert _counted(guarded(lambda ref: arith.constant(i32(32), 1))) == Work(integer_operations=128)
 
     def loaded(ref):
         # A word of the data: which lanes hold the predicate set of it is unknown.
@@ -158,7 +288,8 @@ def test_a_copy_through_the_launch_context_moves_its_shared_tile_once():
 def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
     """A ticket's PTX (`across.arrived`'s) guards its atomic by the lane it elects itself (`setp` on an
     operand whose lanes are known: the first thread) and its reset by the last arriver among it: the atomic
-    moves one lane's word, the reset at most that lane's, where a block's own predicate once refused it."""
+    moves one lane's word, the reset at most that lane's, where a block's own predicate once refused it; its
+    two setps and its selp issue on the warpgroup's every lane (the review of train 1261, F1)."""
     def ticket(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)
@@ -174,7 +305,7 @@ def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
             selp.u32 $0, 1, 0, last;
             }""", thread, count, count, result_types=i32, has_side_effects=True)
 
-    assert _counted(ticket) == Work(device_bytes=8 + 4)
+    assert _counted(ticket) == Work(device_bytes=8 + 4, integer_operations=3 * 128)
 
 
 def test_a_launch_contexts_copy_counts_under_its_branch_and_loop():
@@ -230,6 +361,70 @@ def test_a_forms_inline_block_compiles_for_an_h100(form):
     assert not (failed := mosaic_failures(compile_mosaic_kernels([case], "sm90"))), failed
 
 
+def test_equal_calls_of_an_inline_form_take_one_body():
+    """Two calls of an inline form on equal operands (`inline_forms.satfinite_bf16`, `split_groups` at one
+    group) take one inline body, which `inline_work.body_work` counts once and holds by the body: a body
+    made afresh each call was counted afresh at every part (Train 1289's review, row 12991)."""
+    from jax._src.pallas.mosaic_gpu import primitives as gpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, inline_forms
+
+    layout = bundles.of("sm90", jnp.bfloat16).layout
+
+    def body(x_ref, out_ref):
+        tile = plgpu.layout_cast(x_ref[...], layout)
+        out_ref[...] = (inline_forms.satfinite_bf16(tile, layout).astype(jnp.float32)
+                        + inline_forms.satfinite_bf16(tile * 2, layout).astype(jnp.float32))
+        first, _ = inline_forms.split_groups(tile, 8, layout)
+        again, _ = inline_forms.split_groups(tile * 2, 8, layout)
+        out_ref[:, :32] = first + again
+
+    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32), num_threads=1,
+                          thread_name="wg")
+    traced = jax.make_jaxpr(launch)(jnp.zeros((64, 64), jnp.float32)).jaxpr
+    bodies = [equation.params["mgpu_fn"] for equation in programs.equations(traced)
+              if equation.primitive is gpu.inline_mgpu_p]
+    assert len(bodies) == 4 and len(set(map(id, bodies))) == 2, bodies
+
+
+@pytest.mark.parametrize("generation", ["sm90", "sm100", "sm120"])
+def test_a_saturating_narrowing_compiles_and_counts_a_conversion_a_pair(generation):
+    """An fp32 tile narrowed to bf16 saturating (`inline_forms.satfinite_bf16`, PTX's
+    `cvt.rn.satfinite.bf16x2.f32` a register pair: a staged operand's parts, `Family.formed`) in the
+    family's register layout compiles for each GPU with a tensor memory accelerator on any host, its tile
+    landed by one, and its kernel counts one conversion a pair and no clamp, where the clip it stands for
+    issued two an element. An A100's compiles in Kimi delta attention's intra walk (the recurrence gate's
+    sm80 cells), whose stores land through its threads."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, inline_forms
+    from dew.nn.kernels.templates.cost import Stated
+
+    shape = (64, 64)
+    layout = bundles.of(generation, jnp.bfloat16).layout
+
+    def body(x_ref, out_ref, narrowed_ref):
+        # Through shared memory, as a staged operand lands: a thread's bf16 pair is half of a 32-byte sector.
+        narrowed_ref[...] = inline_forms.satfinite_bf16(plgpu.layout_cast(x_ref[...], layout), layout)
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(narrowed_ref, out_ref)
+        plgpu.wait_smem_to_gmem(0)
+
+    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.bfloat16), num_threads=1,
+                          thread_name="wg", scratch_types=[plgpu.SMEM(shape, jnp.bfloat16)])
+    given = jax.ShapeDtypeStruct(shape, jnp.float32)
+    case = KernelCase("narrowed", lambda: (launch, (given,)))
+    assert not (failed := mosaic_failures(compile_mosaic_kernels([case], generation))), failed
+    traced = jax.make_jaxpr(launch)(jnp.zeros(shape, jnp.float32)).jaxpr
+    (kernel,) = [equation for equation in programs.equations(traced)
+                 if equation.primitive in programs.NATIVE_KERNELS]
+    counted = emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0))
+    assert (counted.conversions, counted.operations) == (shape[0] * shape[1] / 2, 0), counted
+
+
 def test_a_store_a_branch_holds_under_a_guard_of_the_data_is_refused():
     """A store some lanes reach (a branch's first 16) under a guard the block sets of the data is refused,
     its lanes unknown among the active ones (a partial active mask once passed it as bounded)."""
@@ -248,7 +443,8 @@ def test_a_store_a_branch_holds_under_a_guard_of_the_data_is_refused():
 def test_a_comparison_reads_its_sides_at_their_width_and_signedness():
     """A thread's index less one compared unsigned with 32 bits' largest (PTX's octal `037777777777`, and
     arith's `ult` against -1) holds on the first lane alone, its -1 being that largest: a store it guards
-    moves one word, and a branch on it runs one lane's."""
+    moves one word (its setp an ISETP a lane, the review of train 1261, F1), and a branch on it runs one
+    lane's."""
     def octal(ctx, ref):
         del ctx, ref
         i32 = ir.IntegerType.get_signless(32)
@@ -257,7 +453,7 @@ def test_a_comparison_reads_its_sides_at_their_width_and_signedness():
         mgpu_utils.inline_ptx("{ .reg .pred p; setp.eq.u32 p, $1, 037777777777; @p st.shared.u32 [$0], $1; }",
                               arith.constant(i32, 1), below, has_side_effects=True)
 
-    assert _counted(octal) == Work(shared_bytes=4)
+    assert _counted(octal) == Work(shared_bytes=4, integer_operations=128)
 
     def unsigned(ctx, ref):
         del ctx

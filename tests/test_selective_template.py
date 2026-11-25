@@ -368,8 +368,9 @@ def test_the_backward_repeats_its_state_gradients_bit_for_bit_where_reductions_a
     the same over repeated runs of one compiled step, B's and C's too, which the default's atomic adds sum
     in whatever order their programs run (row 4448's declared contract)."""
     shape = (1, 256, 512, 16)
-    family = bundles.of(here(), jnp.float32)
-    template = functools.partial(selective.selective_scan, family=family)
+    # The template stated by its bundle's generation and dtype (`taken_scan`): closing over a family object,
+    # which no identity states, its arm ran unprepared on a GPU tier (row 12662).
+    template = taken_scan(jnp.float32)
     inputs, starts, dy = draw(jnp.float32, 0, *shape, packed=False)
     # The step as an arm of no site (`ahead_arm`): a GPU tier's prepare compiles it, its run calls it.
     step = ahead_arm(jax.jit(with_gradients(scanned(template, starts))), "the ordered backward, repeated")
@@ -598,6 +599,26 @@ def test_a_named_template_refuses_a_state_row_no_bulk_copy_takes(states):
     assert [refusal.code for refusal in refused.value.refusals] == ["state rows"]
 
 
+@pytest.mark.parametrize("b_dtype, c_dtype", [(jnp.float8_e4m3fn, jnp.float4_e2m1fn),
+                                              (jnp.float4_e2m1fn, jnp.float8_e4m3fn)], ids=["fp8 B", "fp4 B"])
+def test_a_named_template_refuses_either_state_rows_no_bulk_copy_takes(b_dtype, c_dtype):
+    """An fp8 and an fp4 state operand at 16 states, B's or C's: the fp4 rows (8 bytes) no bulk copy's 16
+    divide, so the call naming the template is refused for them in either order, as its streams copy B and C
+    each in its own dtype (the review of toolkit/views-copies 0a632c088: the case read one of the two,
+    chosen by bytes an element, which an fp8 and an fp4 tie at)."""
+    from dew.nn.kernels.selection import KernelRefused
+
+    rows, length, channels, states = 1, selective.CHUNK, selective.block_scan.THREADS, 16
+    inputs = (*(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in (
+        (rows, length, channels), (rows, length, channels), (channels, states))),
+        jax.ShapeDtypeStruct((rows, length, states), b_dtype), jax.ShapeDtypeStruct((rows, length, states),
+                                                                                   jnp.float32),
+        jax.ShapeDtypeStruct((channels,), jnp.float32))
+    with pytest.raises(KernelRefused) as refused:
+        jax.eval_shape(dispatched("fast", named=True, c_dtype=c_dtype, target="sm90"), *inputs)
+    assert "state rows" in [refusal.code for refusal in refused.value.refusals]
+
+
 @COMPILES_ON_CPU
 @lowers('sm90')
 @pytest.mark.parametrize('packed', [False, True], ids=['one sequence', 'packed'])
@@ -627,6 +648,122 @@ def test_the_backward_holds_its_registers_at_the_residency_it_launches(packed):
         return (trained, (*operands, starts)) if packed else (trained, operands)
 
     (record,) = compile_mosaic_kernels([KernelCase('selective backward', call)], 'sm90')
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    assert [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']], record
+
+
+@COMPILES_ON_CPU
+@lowers('sm80')
+def test_a_forked_backwards_compiled_shared_memory_is_its_described_scratch():
+    """The selective scan's forked backward compiled for an A100 (`kernel_compile`) at 16 tokens a thread, a
+    block of 2,048: the shared memory its launch asks for is its described scratch's
+    (`selective.backward_scratch`, which `Selective.staged_bytes` prices), so its allocation and its block's
+    geometry cannot drift from the planner's (row 6131; the review of lane/toolkit 57aba49e3). It lowers
+    (`failures`); its spill at 16 tokens is its residency's (row 12905)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures
+
+    from dew.nn.kernels.templates import resources
+
+    forked = FORKED["shared and chained"]
+    rows, length, channels, states = 2, 4096, 256, 16
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((channels, states), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((channels,), jnp.float32),
+        # The table's one given state a row (`FORKED`'s), as the forked exactness test gives it.
+        jax.ShapeDtypeStruct((rows, 1, channels, states), jnp.float32))
+    family = bundles.of("sm80", jnp.bfloat16)
+
+    def call():
+        def trained(*given):
+            def scanned(*operands):
+                return selective.selective_scan(*operands, family=family, plan=(16, 2), forked=forked)[0]
+
+            out, pull = jax.vjp(scanned, *given)
+            return pull(out)
+
+        return trained, operands
+
+    (record,) = compile_mosaic_kernels([KernelCase('selective forked backward', call)], 'sm80')
+    assert not failures([record]), failures([record])
+    (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
+    scratch = selective.backward_scratch(states, selective.block_positions(length, 16), forked=True)
+    assert backward['shared'] == resources.shared_bytes(family, resources.Scope(program=scratch)), backward
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm80', 'sm90')])
+def test_a_forked_calls_training_step_compiles(target):
+    """The selective scan's training step over a forked call (`FORKED`'s, each row's documents from its
+    table) compiled for an A100 and an H100 (`kernel_compile`): both launches lower, and on an H100 none
+    spills (`mosaic_failures`), where a document's state taken up from its table selected each vector of it
+    on a scalar (its slot's load), which no warpgroup lowering broadcasts (a GH200's forked exactness test,
+    2026-11-19, and both compiles failed so, row 12904), and the backward's plan counted none of its
+    documents' token vectors, its thread spilling 288 bytes on an H100 (row 12905). An A100's at the plan's 8
+    tokens and two programs spills 8 bytes past them (1,200 before), which `Selective.derived` steps down from
+    on its compile's refusal (row 12905 open)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures, mosaic_failures
+
+    forked = FORKED["shared and chained"]
+    rows, length, channels, states = 2, 2048, 256, 16
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((channels, states), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((channels,), jnp.float32),
+        # The table's one given state a row (`FORKED`'s).
+        jax.ShapeDtypeStruct((rows, 1, channels, states), jnp.float32))
+    family = bundles.of(target, jnp.bfloat16)
+
+    def call():
+        def trained(*given):
+            out, pull = jax.vjp(lambda *a: selective.selective_scan(*a, family=family, forked=forked)[0],
+                                *given)
+            return pull(out)
+
+        return trained, operands
+
+    (record,) = compile_mosaic_kernels([KernelCase('selective forked training', call)], target)
+    refused = (mosaic_failures if target == 'sm90' else failures)([record])
+    assert not refused, refused
+    names = [kernel['kernel'] for kernel in record['kernels']]
+    assert [name for name in names if 'selective_scan_backward' in name], names
+    assert [name for name in names if 'selective_scan' in name and 'backward' not in name], names
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm80', 'sm90')])
+def test_a_routed_forked_training_step_compiles_spill_free(target):
+    """A forked call's training step through the selective scan's dispatch (`recurrence_chunk.selective_scan`,
+    the template named) compiled for an A100 and an H100: its config the template's derived one
+    (`Selective.derived`, which steps its backward's tokens down on its compile's refusal), so its backward
+    spills nowhere (`mosaic_failures`), where the backward's own plan on an A100, 8 tokens at two programs,
+    spills 8 bytes (row 12905; the head review of fa36a9f8a's routed witness)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    forked = FORKED["shared and chained"]
+    rows, length, channels, states = 2, 2048, 256, 16
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((channels, states), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((channels,), jnp.float32),
+        jax.ShapeDtypeStruct((rows, 1, channels, states), jnp.float32))
+
+    def call():
+        def trained(*given):
+            def scanned(*operands):
+                with generation.chosen(selective_scan="mosaic_gpu"):
+                    return recurrence_chunk.selective_scan(*operands, forked.firsts, portable=portable,
+                                                           loads=forked.loads, stores=forked.stores,
+                                                           held=forked.held)[0]
+            out, pull = jax.vjp(scanned, *given)
+            return pull(out)
+
+        return trained, operands
+
+    (record,) = compile_mosaic_kernels([KernelCase('selective forked training, routed', call)], target)
     assert not mosaic_failures([record]), mosaic_failures([record])
     assert [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']], record
 
@@ -669,6 +806,30 @@ def _bound(length: int):
     return selective.SELECTIVE.bind(*operands, interpret=True)
 
 
+def test_a_configs_shared_memory_covers_its_backward_launchs():
+    """A config's staged shared memory (`Selective.staged_bytes`, which `legal` holds to a program's share)
+    is the larger of its launches', its backward's scratch too (its block's exchange, its states' rows and,
+    forked, its documents' token rows), as its backward allocates them, where its forward's chunk alone was
+    priced (row 6131: the planner and the emitter read one description). An A100's forked call at 16 tokens
+    a chunk and 16 a thread (a backward block of 2,048) stages 52,224 bytes, its forward 25,600."""
+    from dew.nn.kernels.templates import bundles, resources
+
+    forked = FORKED["shared and chained"]
+    rows, length, channels, states = 2, 4096, 256, 16
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((channels, states), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((channels,), jnp.float32))
+    facts = generation.gpu_target("sm80")
+    with generation.assumed(facts):
+        bound = selective.SELECTIVE.bind(*operands, forked=forked, interpret=True)
+        staged = selective.SELECTIVE.staged_bytes(bound, selective.Tiles(16, 16, 2), facts)
+    assert staged == 52224, staged
+    scratch = selective.backward_scratch(states, selective.block_positions(length, 16), forked=True)
+    family = bundles.of("sm80", jnp.bfloat16)
+    assert resources.shared_bytes(family, resources.Scope(program=scratch)) == staged
+
+
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_spill_steps_the_kernel_that_spilled():
     """`Selective.derived` past a compile's spill (`report.refuse`, a refusals scope): a backward kernel that
@@ -689,6 +850,33 @@ def test_a_spill_steps_the_kernel_that_spilled():
         assert stepped is not None and stepped != derived
         assert selective.SELECTIVE.legal(bound, stepped, target)
     the_template_is_as_exact_as_its_reference("interpreted", packed=False, tiles=stepped)
+
+
+@pytest.mark.parametrize('target', ['sm80', 'sm90'])
+def test_a_spilled_backward_takes_its_models_next_plan(target):
+    """`Selective.derived` past a backward's spill on an A100's and an H100's facts for Mamba-1 2.8B's bf16
+    scan: the register model's next plan (`backward_plans`), the next again past its spill too. Halving
+    the spilled plan's tokens, an A100's 8 tokens at three programs, which spill 48 bytes, ran 4 at four,
+    the model's third, past 16 at two, its second, which compiles spill-free (row 1300)."""
+    operands = (jax.ShapeDtypeStruct((8, 2048, 5120), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
+        *(jax.ShapeDtypeStruct((8, 2048, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
+    facts = generation.gpu_target(target)
+    # The model's order (`backward_plans`): 8 tokens at three programs and 16 at two each two steps a token's
+    # (2 p + 32) / (p programs), more programs first, then 4 at four's 2.5.
+    plans = [(8, 3), (16, 2), (4, 4)]
+    with generation.assumed(facts):
+        bound = selective.SELECTIVE.bind(*operands)
+        identity = report._identity(selective.SELECTIVE, bound, facts)
+        derived = selective.SELECTIVE.derived(bound, facts)
+        assert (derived.positions, derived.resident) == plans[0]
+        refused = [derived]
+        for plan in plans[1:]:
+            with report.refusals():
+                report.refuse([(identity, tiles, {'selective_scan_backward'}) for tiles in refused])
+                stepped = selective.SELECTIVE.derived(bound, facts)
+            assert (stepped.chunk, stepped.positions, stepped.resident) == (derived.chunk, *plan), stepped
+            refused.append(stepped)
 
 
 @pytest.mark.parametrize('target', ['sm80', 'sm90'])

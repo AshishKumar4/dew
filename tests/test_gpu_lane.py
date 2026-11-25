@@ -225,7 +225,7 @@ def dry_checkout(root: Path) -> None:
     """A checkout at `root` holding a dry prepare's recipe (prepares.py's `RECIPE`), its topology's writer
     (which writes the generation's name), the suite's side (`UNPREPARING`) and a GPU tier file
     (`VAE_FILE`)."""
-    for name in ("tools/armada/prepares.py", "tests/tier_wire.py"):
+    for name in ("tools/armada/prepares.py", "tests/tier_wire.py", "tools/armada/recycle.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("")
     (root / "tests/generation_support.py").write_text(
@@ -392,6 +392,61 @@ def test_only_a_dry_prepare_runs_under_a_time_cap(ci, tmp_path, monkeypatch, cap
     assert began + seen["seconds"] - ci.prepares.CAP_MARGIN <= cap <= time.monotonic() + seen["seconds"]
 
 
+def cgroup_tree(root, levels):
+    """A cgroup (v2) hierarchy under `root` this process is a member of, `levels` from the root down: each a
+    memory limit (None: `max`), a charge and its inactive page cache, in bytes. Its membership's text."""
+    group = root
+    for index, (limit, current, inactive) in enumerate(levels):
+        group = group / f"level{index}" if index else group
+        group.mkdir(parents=True, exist_ok=True)
+        (group / "memory.max").write_text("max\n" if limit is None else f"{limit}\n")
+        (group / "memory.current").write_text(f"{current}\n")
+        (group / "memory.stat").write_text(f"anon {current}\ninactive_file {inactive}\n")
+    return "0::/" + "/".join(f"level{index}" for index in range(1, len(levels))) + "\n"
+
+
+@pytest.mark.parametrize(("levels", "past"), [
+    # The task's own cgroup unlimited, its parent's limit binding: its working set past the share.
+    ([(None, 0, 0), (10_000, 9_000, 1_000), (None, 8_000, 0)], True),
+    # Its charge past the share, but most of it page cache the kernel reclaims first.
+    ([(None, 0, 0), (10_000, 9_000, 4_000), (None, 5_000, 0)], False),
+    # Under every limit's share.
+    ([(None, 0, 0), (10_000, 6_000, 0), (8_000, 5_000, 0)], False),
+    # No level states a limit.
+    ([(None, 0, 0), (None, 9_000, 0)], False),
+])
+def test_a_dry_prepare_is_past_its_memory_cap_where_a_limit_binding_its_task_is_mostly_held(
+        ci, tmp_path, monkeypatch, levels, past):
+    """A dry prepare's task (prepares.py's `process`) caps the working set of each cgroup level binding it,
+    its own or an ancestor's under DEW_CGROUP_ROOT, at `HELD_SHARE` of that level's limit
+    (tests/tier_wire.py's `PREPARE_HOLDS`), and its pytest is past its cap (`past_cap`) where any level holds
+    more (its charge less its inactive page cache): every process under it counts, a flow's own beside the
+    prepare's. The limits are read by the task, the pytest reading only what each level holds, so no limit
+    keys its rows; a part's prepare runs under no such cap."""
+    # A cgroup's name may hold the path separator the old wire split on.
+    root = tmp_path / "worker:prepare"
+    membership = tmp_path / "cgroup"
+    membership.write_text(cgroup_tree(root, levels))
+    reader = ci.host.cgroups()
+    real_own = reader.own
+    monkeypatch.setattr(reader, "own", lambda root: real_own(root, membership))
+    monkeypatch.setenv("DEW_CGROUP_ROOT", str(root))
+    seen = []
+
+    def tested(python, files, group, verdict, seconds, *args, **kwargs):
+        seen.append(args[3])
+        return 0
+    monkeypatch.setattr(ci, "tested", tested)
+    for capped in (True, False):
+        ci.prepares.process(ci, "3.12", "tests/test_gpu_vae.py", "", tmp_path / "v.json", 1500.0, unit="u",
+                            threads="1", users=False, variant="@prepare-sm90", capped=capped)
+    dry, part = (environ[tier_wire.PREPARE_HOLDS] for environ in seen)
+    # The pytest reads no limit: with every `memory.max` gone it judges alike.
+    for limit in root.rglob("memory.max"):
+        limit.unlink()
+    assert part == "" and tier_wire.past_cap({tier_wire.PREPARE_HOLDS: dry}) is past
+
+
 def test_the_plan_prepares_each_gpu_tier_file_dry_for_each_generation(ci, tmp_path):
     """The plan's dry prepares (prepares.py's `entries`): each file holding a `gpu`-marked test (a mark in a
     string is none) for each generation of `PREPARED` (sm90 alone at first), its lane's process and, where it
@@ -523,9 +578,11 @@ def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
 def test_a_dry_prepares_baseline_is_mains_whatever_cut_main_made_of_it(ci, monkeypatch):
     """A dry prepare's baseline (prepares.py's `before`) is every cell main's runs of its file's prepare for
     its generation and process left unprepared, in one cut main's commit names whole (listed once), so a
-    row this run cut otherwise is held to main's all the same. Main with no run of it at all is
-    `BOOTSTRAP`; a cut read in part, a Worker that fails, a listing or a read that stalls past its time, a
-    run main named with no baseline, or a time already past, `UNREAD`."""
+    row this run cut otherwise is held to main's all the same. Main with no run of it at all, or none it kept
+    whole (a cut written in part, a run named with no baseline), is `BOOTSTRAP` for any run, a train's base
+    and its heads alike, so neither is graded against what the other is not (train 1291); a Worker that
+    fails, a listing or a read that stalls past its time, a malformed baseline or a time already past is
+    `UNREAD`."""
     kept = {"3.12:tests/test_gpu_a.py#1/2@prepare-sm90": ["tests/test_gpu_a.py::test_a @ cell"],
             "3.12:tests/test_gpu_a.py#2/2@prepare-sm90": ["tests/test_gpu_a.py::test_b @ cell"],
             "3.12:tests/test_gpu_a.py#1/3@prepare-sm90": ["tests/test_gpu_a.py::test_c @ cell"],
@@ -573,13 +630,32 @@ def test_a_dry_prepares_baseline_is_mains_whatever_cut_main_made_of_it(ci, monke
     def before(name: str, group: str, seconds: float = 600.0):
         return ci.prepares.before(ci, "3.12", name, group, time.monotonic() + seconds)
 
+    # A run of main's own commit (a train's base) reading no whole baseline of it is its baseline: a cut
+    # left part-written (its other group red) holds it to nothing, never stale. One reading a whole
+    # baseline is held to it as its heads are.
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "main")
+    named.add("3.12:tests/test_gpu_a.py#1/3@prepare-sm90-users")
+    assert before("tests/test_gpu_a.py", "1/3@prepare-sm90-users") == ci.prepares.BOOTSTRAP
+    named.clear()
+    assert before("tests/test_gpu_a.py", "@prepare-sm90") == {
+        "tests/test_gpu_a.py::test_a @ cell", "tests/test_gpu_a.py::test_b @ cell"}
+    # One whose read of a whole baseline fails is no run that read none whole: stale, as a head's.
+    failing.add("keys")
+    assert before("tests/test_gpu_a.py", "@prepare-sm90") == ci.prepares.UNREAD
+    failing.clear()
+    shapes["baseline"] = {}
+    assert before("tests/test_gpu_a.py", "@prepare-sm90") == ci.prepares.UNREAD
+    shapes.clear()
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a head")
+
     assert before("tests/test_gpu_a.py", "@prepare-sm90") == {
         "tests/test_gpu_a.py::test_a @ cell", "tests/test_gpu_a.py::test_b @ cell"}
     assert before("tests/test_gpu_a.py", "1/3@prepare-sm90-users") == ci.prepares.BOOTSTRAP
     assert before("tests/test_gpu_b.py", "@prepare-sm90") == ci.prepares.BOOTSTRAP
-    # A run main named whose baseline is not kept (its write lost) is no first run.
+    # A run main named whose baseline is not kept (its write lost) holds a head to nothing, as it holds
+    # the base.
     named.add("3.12:tests/test_gpu_a.py#1/3@prepare-sm90-users")
-    assert before("tests/test_gpu_a.py", "1/3@prepare-sm90-users") == ci.prepares.UNREAD
+    assert before("tests/test_gpu_a.py", "1/3@prepare-sm90-users") == ci.prepares.BOOTSTRAP
     named.clear()
     assert before("tests/test_gpu_a.py", "@prepare-sm90", seconds=-1) == ci.prepares.UNREAD
     failing.add("keys")
@@ -599,9 +675,12 @@ def test_a_dry_prepares_baseline_is_mains_whatever_cut_main_made_of_it(ci, monke
         shapes[kind] = shape
         assert before("tests/test_gpu_a.py", "@prepare-sm90") == ci.prepares.UNREAD, (kind, shape)
         shapes.clear()
-    # A cut one of whose groups is unread is none (1/3 alone of three); 2/2 unread, the 1/2 cut is none too.
+    # A cut one of whose groups is unwritten is none (1/3 alone of three; 2/2 gone, the 1/2 cut too):
+    # main kept none whole, so a head is held to nothing, as main's own run is (train 1291).
     del kept["3.12:tests/test_gpu_a.py#2/2@prepare-sm90"]
-    assert before("tests/test_gpu_a.py", "@prepare-sm90") == ci.prepares.UNREAD
+    assert before("tests/test_gpu_a.py", "@prepare-sm90") == ci.prepares.BOOTSTRAP
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "main")
+    assert before("tests/test_gpu_a.py", "@prepare-sm90") == ci.prepares.BOOTSTRAP
 
 
 def test_a_task_takes_mains_commit_from_its_plan_its_checkout_holding_no_origin_main(ci, monkeypatch,

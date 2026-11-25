@@ -46,6 +46,7 @@ from dew.nn.kernels.templates import (
     bodies,
     emission,
     handoffs,
+    inline_forms,
     outputs,
     product,
     report,
@@ -335,6 +336,12 @@ def taken(active, step: Callable, *state):
     return rebuilt(lax.cond(active, stepped, lambda *values: list(values), *carried))
 
 
+HOOK_COLUMNS = 64
+"""The columns of a register accumulator an epilogue's hook takes at a time (`Issuer.hook_columns`): whole
+tiles of every family's accumulator layout (WGMMA's 8 columns, mma.sync's 8 a warp along them) and a wide
+gated product's gate and up runs a pair (`templates.gemm.wide.UNIT`)."""
+
+
 def loaded(copies, issued: jax.Array | bool = True) -> None:
     """Each `(view, ref, barrier)` copied whole into shared memory, every copy issued before any is
     awaited: issued where `issued` (a role loading `ref` for every role that shares it), awaited by every
@@ -404,13 +411,17 @@ own)."""
 def refuse_staging(family, chunks: tuple[int, int] | None, outputs: tuple = ()) -> tuple[tuple, ...]:
     """Refuses `chunks` (`Family.output_staging`'s) where `family` stages each output tile whole, and any of
     `outputs` stored packed or written by its own write (`stores.Output`'s divisor, transposed form or write,
-    which chunked staging alone takes); `outputs` as `(shape, dtype)` pairs."""
+    which chunked staging alone takes), or narrowed where the family places none (`stores_narrowed`);
+    `outputs` as `(shape, dtype)` pairs, a narrowed one's its stored shape (a `divisor`-th of its columns)."""
     if chunks is not None:
         raise ValueError(f"{family.name} stages each output tile whole, in no chunks: {chunks}")
     plain = tuple(map(Output.of, outputs))
-    if any(output.divisor > 1 or output.transposed or output.write is not None for output in plain):
+    if any(output.narrowed and not family.stores_narrowed for output in plain):
+        raise ValueError(f"{family.name} stores no output narrower than its tile")
+    if any((output.divisor > 1 and not output.narrowed) or output.transposed or output.write is not None
+           for output in plain):
         raise ValueError(f"{family.name} stages each output tile whole as its issuer writes it, none packed")
-    return tuple((output.shape, output.dtype) for output in plain)
+    return tuple(((output.shape[0], output.shape[1] // output.divisor), output.dtype) for output in plain)
 
 
 def then_read(read: Callable, after: Callable | None) -> Callable:
@@ -1179,13 +1190,25 @@ class Issuer[Accumulator](abc.ABC):
         where the issuer accumulates in registers or in a ref its walk reads out whole."""
         return columns
 
-    def chunks(self, accumulators: tuple) -> Iterator[tuple[int, tuple]]:
+    def hook_columns(self, columns: int) -> int:
+        """The columns of a tile's accumulator an epilogue's hook takes at once (`chunks`' `columns`, the
+        hook's temporaries one chunk's, as `pricing.epilogue_registers` counts them): its read-out chunk
+        (`chunk_columns`) where the issuer reads out no fewer."""
+        return self.chunk_columns(columns)
+
+    def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:
         """A tile's accumulators (its walk's) as its consumer reads them out: `(first_column, values)` a
         chunk of `chunk_columns` columns each, `values` each accumulator's, each chunk's load issued as it
         is taken, after the consumer is done with the chunk before (the live set one chunk's, as the
         register model counts it): the accumulators themselves, one chunk, where the walk returns their
-        values."""
-        yield 0, accumulators
+        values; `columns` of them a chunk where given (`hook_columns`), each a selection of the registers
+        holding them in their own layout (Mosaic GPU's tiled slices), the accumulators live whole."""
+        width = accumulators[0].shape[1]
+        if columns is None or columns >= width:
+            yield 0, accumulators
+            return
+        for first in range(0, width, columns):
+            yield first, tuple(acc[:, first:first + columns] for acc in accumulators)
 
     def started(self, shapes: tuple, initial: tuple | None = None) -> tuple[jax.Array, ...]:
         """Register accumulators of `shapes` as a walk starts: their `initial` values, zero where None."""
@@ -1460,19 +1483,18 @@ class Issuer[Accumulator](abc.ABC):
         TPU core's copy into its scalar memory."""
         return ref[0]
 
-    def key_magnitudes(self, tile) -> jax.Array:
-        """Each key's largest value magnitude, fp32, from a values tile `tile` `[keys, columns]` in shared
-        memory: read transposed, its keys an accumulator tile's columns, and reduced over its own columns,
-        so the vector is in a column's layout (`column`, a logits tile's keys'), as
-        `attention_algebra.weighed_reach` reads it; no pass over the values outside the launch. In the values'
-        own dtype until the reduction is done (a magnitude's maximum is exact in any), so the tile holds half
-        an fp32 tile's registers. A value narrower than the accumulator layout's rows is read in four warps of
-        a quarter of its rows each, whose column vector is the accumulator's (`swizzling.rows_read`): a
-        32-wide value is no 64-row tile of an H100's mma.sync, wgmma or tcgen05 layout (IG-FINAL3-h100's
-        cast). A value no finite number weighs nothing (`attention_algebra.magnitudes`)."""
+    def keys_read(self, tile) -> tuple[jax.Array, int]:
+        """A values tile `tile` `[keys, columns]` in shared memory read for its keys' largest magnitudes, and
+        the axis its columns lie along, which the one rule reduces (`attention_algebra.magnitudes`): read
+        transposed, its keys an accumulator tile's columns, so the reduction over its columns is in a
+        column's layout (`column`, a logits tile's keys'), as `attention_algebra.weighed_reach` reads it; no
+        pass over the values outside the launch. In the values' own dtype (a magnitude's maximum is exact in
+        any), so the tile holds half an fp32 tile's registers. A value narrower than the accumulator layout's
+        rows is read in four warps of a quarter of its rows each, whose column vector is the accumulator's
+        (`swizzling.rows_read`): a 32-wide value is no 64-row tile of an H100's mma.sync, wgmma or tcgen05
+        layout (IG-FINAL3-h100's cast)."""
         layout = swizzling.rows_read(self.layout, tile.shape[1])
-        values = plgpu.load(tile.transpose((1, 0)), layout=layout, optimized=False)
-        return jnp.max(jnp.where(jnp.abs(values) < jnp.inf, jnp.abs(values), 0), axis=0).astype(jnp.float32)
+        return plgpu.load(tile.transpose((1, 0)), layout=layout, optimized=False), 0
 
     column_scratch: int
     """The fp32 entries of shared memory a consumer's `column_sums` takes: a reduction across the warps
@@ -1519,7 +1541,7 @@ def _column_sums(ctx, tile, scratch):
     return tile.reduce("add", axis=0, scratch=scratch)
 
 
-def _selected(predicate, taken, other):
+def selected(predicate, taken, other):
     """`taken` where `predicate` holds, else `other`, leaf by leaf: a splat predicate's select, which keeps
     each leaf in its own layout (an implicit broadcast lowers in no warpgroup semantics)."""
     return jax.tree.map(lambda one, two: jnp.where(jnp.full(one.shape, predicate), one, two), taken, other)
@@ -1566,6 +1588,17 @@ class Transport[Allocated, Opened](abc.ABC):
     Hopper: `mosaic_sm80.Mma.persist`), so its epilogue holds its share of the stored tile beside the
     accumulator (`resources.tile_registers`)."""
 
+    stores_chunks: bool = False
+    """Whether its stores take a tile's output a chunk of its columns at a time, each at its own column
+    (`stores.staged_chunks`: a ring family's), so an epilogue may compute it so (`pricing.hook_chunk`); a
+    family staging each output tile whole as one value takes it whole."""
+
+    stores_narrowed: bool = False
+    """Whether its stores take an output its epilogue computes narrower than the tile (`stores.Output`'s
+    `narrowed`: a `divisor`-th of its columns, placed at the column its caller gives, its own): a
+    chunk-staging family's (`ring_family.RingFamily`'s, `stores.staged`) and a whole-tile one that places it
+    (`mosaic_sm80.CpAsync`'s); `refuse_staging` refuses one elsewhere."""
+
     copy_extent: int | None = None
     """The most elements one asynchronous copy moves along a dimension of its box after the copy's tiling
     (TMA's, 256; Mosaic GPU's launch_context refuses a tiled slice past it along any dimension): a dimension
@@ -1605,12 +1638,6 @@ class Transport[Allocated, Opened](abc.ABC):
     """Whether its copies move a one-dimensional block untiled (TMA's), where cp.async spreads a copy over a
     warpgroup's threads, 128 elements at least ('CP_ASYNC requires the number of elements to be a multiple
     of 128', R9-gpu-a100): a step reads a side vector it does not copy from global memory instead."""
-
-    adds_vectors: bool = True
-    """Whether `added` takes a vector of fewer entries than a warpgroup's threads (TMA's reduction from shared
-    memory), where Mosaic GPU refuses atomic stores from a layout that replicates its entries across
-    threads (mma.sync's row and column layouts): a program writes such a sum to a place of its own
-    instead."""
 
     adds_through_shared: bool = True
     """Whether `added` reads its value through its `smem` (TMA's reduction from a staged tile), which is then
@@ -2174,6 +2201,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         pair for all (`staged_all`)."""
         return False
 
+    def formed(self, value: jax.Array, count: int, interpret: bool) -> tuple[jax.Array, ...]:
+        """fp32 `value`'s `count` bf16 parts (`product.formed`), natively each saturating one in the family's
+        register layout a pair an instruction (`inline_forms.satfinite_bf16`), the same bits."""
+        if interpret:
+            return product.formed(value, count)
+        narrowed = functools.partial(inline_forms.satfinite_bf16, layout=self.layout)
+        return product.formed(value, count, narrowed)
+
     def staged(self, value: jax.Array, buffer) -> Ref:
         """`value` in the shared-memory tile `buffer`, in its dtype, for a product to read: a register
         operand's way to an MMA. Mosaic GPU brackets a store with the warpgroup's barriers (its automatic
@@ -2255,7 +2290,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         return resources.register_programs(self, consumers, registers, producer, joined)
 
     def fixed_up(self, summed, partials, ready, program, first, gathered, store,
-                 combine=operator.add, firsts=None) -> None:
+                 combine=operator.add, firsts=None, slot=None) -> None:
         """A consumer's share of a tile that programs `first` to `gathered` (exclusive) each walk a part of
         (a balanced tail's, `tail.Tail`; a split walk's), `summed` from this program's steps: left in
         `partials` (each program's, this consumer's; the tile's first program's in `firsts` where given, a
@@ -2274,13 +2309,16 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         `firsts` are a workspace, a slot written only where programs share a tile (none where one program
         walks it, nor the combining program's own interpreted): refs the launch takes in place (a
         `lax.empty` ref, `gemm.mosaic_gpu._workspace`), never declared outputs, which would be left
-        partly unwritten (NSNAN-2)."""
+        partly unwritten (NSNAN-2). `slot`, where given, is the tile's own slot of `firsts` (a balanced
+        tail's, `tail.Tail.segment`: a slot a tail tile, not a program), which its first program writes and
+        its combiner reads; the first program's index elsewhere."""
         opening = partials if firsts is None else firsts
+        opened = first if slot is None else slot
 
-        def left(refs) -> None:
+        def left(refs, at=program) -> None:
             # Unoptimized: a partial's leaf may move less than a cache line (a 16-row decode's statistics,
             # 64 bytes), which an optimized global transfer refuses.
-            jax.tree.map(lambda leaf, ref: plgpu.store(ref.at[program], leaf, optimized=False), summed, refs)
+            jax.tree.map(lambda leaf, ref: plgpu.store(ref.at[at], leaf, optimized=False), summed, refs)
 
         def read(refs, other, column=0, width=None):
             # The partials' structure read off the running value's: a ref may itself be a tree; the widest
@@ -2321,7 +2359,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
                     reads = [read(partials, other, column, width) for other in others]
                     value = combine(value, reads[0])
                     for i, partial in enumerate(reads[1:], 1):
-                        value = _selected(start + i < gathered, combine(value, partial), value)
+                        value = selected(start + i < gathered, combine(value, partial), value)
                     parts.append(value)
                 return parts[0] if len(parts) == 1 else across.joined(parts, widest)
 
@@ -2336,11 +2374,11 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         @pl.when(gathered - first > 1)
         def _():
             pl.when(program != first)(lambda: left(partials))
-            pl.when(program == first)(lambda: left(opening))
+            pl.when(program == first)(lambda: left(opening, opened))
             last = across.arrived(ready.at[gathered - 1], gathered - first)
             # The first program's partial read back from its slot by any last arriver: selected against its
             # own value, both stayed live through the merge (267 registers at a 128 x 256 dW tile, EM-probe2).
-            pl.when(last == 1)(lambda: combined(read(opening, first)))
+            pl.when(last == 1)(lambda: combined(read(opening, opened)))
 
     def scoped(self, body, *allocations, streams, products: tuple | None = None, **after):
         """`Transport.scoped` (`after`), and with `products`, `(consumers, widths, lefts)`, the issuer's
