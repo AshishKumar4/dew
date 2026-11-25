@@ -43,12 +43,38 @@ unprepared and run unprepared on its GPU as any is, but no red of its row (prepa
 its prepare's time, no fault of the test."""
 
 
+PREPARE_HOLDS = "DEW_TIER_PREPARE_HOLDS"
+"""The working set (`dew._cgroups.memory_held`: a cgroup's charge less its inactive page cache) each cgroup
+level binding a dry prepare may hold before the prepare starts no further test, cell or site's draw
+(`past_cap`): a JSON list of `[path, bytes]` pairs, its own cgroup's and each ancestor's that states a
+memory limit, a share of that limit (tools/armada/prepares.py's `held_caps`, read by the task before its
+pytest runs, so no limit is a recorded input of the tests). A process keeps every program it compiled, and a
+flow's own process beside it holds more, so a group of heavy families grew to its container's whole memory
+and was killed, every report lost (a recurrence group's prepare at 10 GiB, trains 1269 and 1274). Unset or
+empty, no cap."""
+
+
+def over_memory(caps: str) -> bool:
+    """Whether any level `caps` names (`PREPARE_HOLDS`) holds more than its cap."""
+    import json
+
+    from dew import _cgroups
+
+    for level, cap in json.loads(caps):
+        held = _cgroups.memory_held(Path(level))
+        if held is not None and held > int(cap):
+            return True
+    return False
+
+
 def past_cap(environ: Mapping[str, str] = os.environ) -> bool:
-    """Whether a dry prepare of `environ` (this process's) is past its cap (`PREPARE_BY`): it starts nothing
-    more."""
+    """Whether a dry prepare of `environ` (this process's) is past its cap, its time's (`PREPARE_BY`) or its
+    memory's (`PREPARE_HOLDS`): it starts nothing more."""
     import time
 
-    return bool(environ.get(PREPARE_BY)) and time.monotonic() > float(environ[PREPARE_BY])
+    if environ.get(PREPARE_BY) and time.monotonic() > float(environ[PREPARE_BY]):
+        return True
+    return bool(environ.get(PREPARE_HOLDS)) and over_memory(environ[PREPARE_HOLDS])
 
 
 class PastCap(Exception):
@@ -67,7 +93,8 @@ def stop_past_cap(environ: Mapping[str, str] = os.environ) -> None:
 
 def capped(why: str) -> str:
     """The reason a test or cell left unprepared by its prepare's cap gives (`CAPPED`, its where)."""
-    return f"not prepared: {why} ran past its group's prepare time cap; its run compiles it on its GPU"
+    return (f"not prepared: {why} ran past its group's prepare cap (its time or memory); its run compiles it"
+            " on its GPU")
 
 
 def preparing(environ: Mapping[str, str] = os.environ) -> bool:

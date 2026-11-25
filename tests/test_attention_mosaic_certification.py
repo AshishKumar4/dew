@@ -22,6 +22,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     attention as template,
     attention_mosaic,
+    attention_mosaic_derivation,
     attention_route,
     report,
     resources,
@@ -207,6 +208,63 @@ def test_a_cuda_targets_verdict_key_names_the_ptxas_jax_gives_xla_and_none_stati
     first, other, again, unstated = (key(build) for build in (*BUILDS, BUILDS[0], None))
     assert first is not None and other is not None and first == again != other
     assert unstated is None
+
+
+@COMPILES_ON_CPU
+def test_a_cuda_targets_verdict_key_names_each_nvjitlink_the_loader_could_open(tmp_path):
+    """XLA assembles a Pallas-Triton kernel through the libnvJitLink its stub opens by soname, a system one
+    where no wheel provides it: a CUDA target's verdict key names each the process's loader could find (its
+    `LD_LIBRARY_PATH`'s here) by the name it is found by and the file that resolves to, so one updated in
+    place keys a launch afresh, as does its soname pointed at another build beside it, and the same ones
+    key it alike (row 12166: the key read the nvJitLink wheels' versions alone; the review of
+    toolkit/nvjitlink-key 13b1e490b: a soname's retarget kept its key)."""
+    from process_support import fresh
+
+    directory = tmp_path / "lib"
+    directory.mkdir()
+    builds = {name: directory / f"libnvJitLink.so.{name}" for name in ("13.0", "13.1")}
+    for name, build in builds.items():
+        build.write_bytes(f"build {name}".encode())
+        os.utime(build, ns=(10**18, 10**18))
+    (directory / "libnvJitLink.so").symlink_to(builds["13.0"].name)
+    soname = directory / "libnvJitLink.so.13"
+
+    def key(target: str) -> str | None:
+        soname.unlink(missing_ok=True)
+        soname.symlink_to(builds[target].name)
+        return fresh(VERDICT_KEYS, "sm90", variables={"LD_LIBRARY_PATH": str(directory)})["sm90"]
+
+    first, again, retargeted = key("13.0"), key("13.0"), key("13.1")
+    builds["13.0"].write_bytes(b"build 13.0, rebuilt")
+    updated = key("13.0")
+    assert None not in (first, again, retargeted, updated) and first == again
+    assert len({first, retargeted, updated}) == 3
+
+
+@COMPILES_ON_CPU
+def test_a_cuda_targets_verdict_key_reads_ld_library_path_as_the_loader_splits_it(tmp_path):
+    """`LD_LIBRARY_PATH` joined by ';' as the loader also splits it: a libnvJitLink in its second directory
+    keys a Triton launch, retargeted afresh; an entry the loader expands (`$ORIGIN`) leaves the inventory
+    unknown and the verdict unstored (the review of toolkit/nvjitlink-key 47d704873)."""
+    from process_support import fresh
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    builds = {name: second / f"libnvJitLink.so.{name}" for name in ("13.0", "13.1")}
+    for name, build in builds.items():
+        build.write_bytes(f"build {name}".encode())
+    soname = second / "libnvJitLink.so.13"
+
+    def key(target: str, path: str) -> str | None:
+        soname.unlink(missing_ok=True)
+        soname.symlink_to(builds[target].name)
+        return fresh(VERDICT_KEYS, "sm90", variables={"LD_LIBRARY_PATH": path})["sm90"]
+
+    joined = f"{first};{second}"
+    older, newer = key("13.0", joined), key("13.1", joined)
+    assert None not in (older, newer) and older != newer
+    assert key("13.0", f"{first};$ORIGIN/lib") is None
 
 
 def test_a_tpu_targets_verdict_key_reads_no_gpu_assembler():
@@ -447,7 +505,8 @@ def test_a_fewer_rows_ladder_walks_the_query_blocks_its_derivation_walks():
         layout = op._named(target.generation, query.dtype, query.shape[1])[derived.family]
         assert 32 in fewer_rows(layout), fewer_rows(layout)
         config = dataclasses.replace(derived, block_q=128, block_k=32)
-        walked = {block for block in attention_mosaic._sides(32, layout, query.dtype, query.shape[1])
+        sides = attention_mosaic_derivation._sides(32, layout, query.dtype, query.shape[1])
+        walked = {block for block in sides
                   if block < 128 and op.takes(ba, dataclasses.replace(config, block_q=block), target)
                   and op._regime(ba, dataclasses.replace(config, block_q=block), target)
                   == op._regime(ba, config, target)}

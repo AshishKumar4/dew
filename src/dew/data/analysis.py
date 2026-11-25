@@ -488,13 +488,19 @@ def _member_keys(members: Sequence[str]) -> list[str]:
     """Each mixture member's key: the name it goes by (`_members`), as the plan's order records it
     for every read alike, with its place among the members of that name, so two such members are
     apart. A member's draws and its saved position are keyed by it, so adding or removing another
-    member leaves them as they were."""
+    member leaves them as they were. Keyed once for a mixture's members (`_keys_of`): each member's read
+    asks its own, so a mixture of a thousand members keyed them a million times (row 7840)."""
+    return list(_keys_of(tuple(members)))
+
+
+@functools.lru_cache(maxsize=64)
+def _keys_of(members: tuple[str, ...]) -> tuple[str, ...]:
     seen: collections.Counter[str] = collections.Counter()
     keys = []
     for name in members:
         keys.append(f"{seen[name]}:{name}")
         seen[name] += 1
-    return keys
+    return tuple(keys)
 
 
 def same_stage(made: Stage, held: Stage) -> bool:
@@ -828,6 +834,15 @@ def _regrouped(pipeline: Pipeline, read: Read, eager: int) -> None:
                              f"row's group anew: {', or '.join(remedies)}")
 
 
+def indexable(stages: Sequence[Stage]) -> bool:
+    """Whether `stages` make one record of each, in any order alike: maps alone, none dropping a record it
+    cannot make (`rejects`), none on a pool of its own, none reading what may change (`_volatile`), which
+    a read by index may run in its window's order (`dew.data.lowering._ShardSteps.indexed`,
+    `dew.data.shards.IndexedMap`)."""
+    return all(type(stage) is Map and not stage.rejects and stage.pool is None and not _volatile(stage)
+               for stage in stages)
+
+
 def rejects(stage: Stage) -> bool:
     """Whether `stage` drops a record it cannot make (`rejects`: a decode's failure), keeping every other
     one for one."""
@@ -917,6 +932,10 @@ class _Lowering:
     """Whether the cache holds one record for each input (`_indexed_cache`), so a memory or indexed
     read reads it by index, in the order the uncached stages would make (`dew.data.lowering._Inputs`)."""
     stages: tuple[Stage, ...]
+    draws: tuple[float, ...] = ()
+    """A mixture's draw weights as its read draws its members (`_draws`): its weights, or by tokens of
+    stated counts, the shares those counts make; empty for any other source. Recorded nowhere: what a
+    mixture's members share its loading workers by (`dew.data.lowering._Build.child`)."""
 
     @property
     def split(self) -> bool:
@@ -1054,7 +1073,7 @@ def _analyzed(
         None if absorbed is None else absorbed[0],
         epochs,
         tuple(at for at, stage in enumerate(stages) if at >= eager and isinstance(stage, TokenSplit)),
-        _order(source, lowered, stages, streamed=per_share and read != "memory"),
+        order := _order(source, lowered, stages, streamed=per_share and read != "memory"),
         parts_unending,
         unending,
         records_unending,
@@ -1062,11 +1081,25 @@ def _analyzed(
         not repeats and not any(ends(stage) for stage in steps),
         cache is not None and _indexed_cache(stages[:cache], read),
         tuple(stages),
+        _draws(source, order),
     )
     configured = any(isinstance(stage, Configured) for stage in steps)
     if per_share and lowering.split and not validation and not configured:
         raise ValueError(f"token split in {_name(pipeline)} needs a global record order, not one per share")
     return lowering
+
+
+def _draws(source: Source | Combined, order: Mapping[str, object]) -> tuple[float, ...]:
+    """`source`'s draw weights where it is a mixture (`_Lowering.draws`): by tokens of stated counts
+    (`STATED_SHARES`), the shares its members' stated rows and valid targets make
+    (`dew.data.mixing.token_weights`), as its read draws them; else its weights."""
+    if not isinstance(source, Mixture):
+        return ()
+    if order.get("shares") == STATED_SHARES:
+        from dew.data.mixing import _weights
+
+        return tuple(_weights(source))
+    return tuple(source.weights)
 
 
 STATED_SHARES = "tokens, by stated counts"

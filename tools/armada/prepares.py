@@ -52,7 +52,8 @@ environment it runs under. XLA reads a process's flags once, so tests that must 
 conftest runs the marked GPU tests and skips the others, as without it it skips the marked ones, so both
 processes select and cut a file alike and each test runs in one."""
 
-RECIPE = ("tools/armada/prepares.py", "tests/tier_wire.py", "tests/generation_support.py")
+RECIPE = ("tools/armada/prepares.py", "tests/tier_wire.py", "tests/generation_support.py",
+          "tools/armada/recycle.py")
 """What a dry prepare runs beside the tests it records (the topology's writer runs in a process of its own),
 which keys its rows besides every row's shared inputs (ci.py's `prepare_shared`)."""
 
@@ -173,8 +174,8 @@ def process(ci, python: str, file: str, group: str, verdict: Path, left: float, 
     process's flags where `users` (`VARIANTS`), its row named for `variant`, within what is `left` of its
     caller's deadline. What its own end may take past its deadline is kept back (its grace, its group's
     settling, its reader's last ten seconds); with none left, it is not started, its row saying so. A dry
-    prepare's (`capped`) runs under its time cap (tests/tier_wire.py's `PREPARE_BY`); a part's never, whose
-    run reads every program it prepares."""
+    prepare's (`capped`) runs under its time cap and its memory's (tests/tier_wire.py's `PREPARE_BY` and
+    `PREPARE_HOLDS`); a part's never, whose run reads every program it prepares."""
     if (mine := left - ci.session.GRACE - ci.SETTLE - 10.0) <= 0:
         why = "not prepared: its lane's prepare had no time left for it"
         verdict.write_text(json.dumps({"rows": [ci.stale_row(python, file, ci.varied(group, variant), why)]}))
@@ -183,16 +184,46 @@ def process(ci, python: str, file: str, group: str, verdict: Path, left: float, 
     # Past its cap a dry prepare starts no further test or cell (tests/tier_wire.py's `past_cap`), so what it
     # prepared is kept, its end in time to upload it: a cap of the time it has but its end's.
     # A part's clears any cap it inherits (its environment's, its caller's).
-    cap = {wire.PREPARE_BY: repr(time.monotonic() + max(mine - CAP_MARGIN, mine / 2)) if capped else ""}
+    # Of memory, a share of each limit binding it (`held_caps`), its end's the rest.
+    cap = {wire.PREPARE_BY: repr(time.monotonic() + max(mine - CAP_MARGIN, mine / 2)) if capped else "",
+           wire.PREPARE_HOLDS: held_caps(ci) if capped else ""}
+    # A dry prepare's tests run in as many processes as keep each under `RECYCLE_AT` (recycle.py).
     return ci.tested(python, [file], group, verdict, mine, cache, ci.session.GRACE, common,
                      {"JAX_PLATFORMS": "cpu", wire.PREPARE: "1", "OMP_NUM_THREADS": threads,
                       **(VARIANTS["users"][1] if users else {}), wire.UNIT: unit, **cap, **(environ or {})},
-                     recorded=recorded, variant=variant, kept=kept, judged=judged)
+                     recorded=recorded, variant=variant, kept=kept, judged=judged,
+                     recycle_at=RECYCLE_AT if capped else None)
 
 
 CAP_MARGIN = 240.0
 """What a dry prepare keeps of its time past its cap (`process`) for its process's end: the test or cell
 running at its cap, its programs' upload to the shared cache, its report."""
+
+
+RECYCLE_AT = 3 << 30
+"""The resident bytes past which a dry prepare's pytest ends between two tests, its task running the tests
+left in a fresh process (`process`, recycle.py): a process keeps what its tests compiled until it ends (a
+recurrence family 1-3.6 GB past every release), so a group of heavy families grew to its container's whole
+memory. Under `PREPARE_HOLDS`' 75% of a 10 GiB container, with room for one family's growth past it."""
+
+
+HELD_SHARE = 0.75
+"""The share of each memory limit binding a dry prepare its level may hold in working set before it starts
+nothing more (`process`, tests/tier_wire.py's `PREPARE_HOLDS`): the rest is the test, cell or draw running as
+it passes it, its process's end and its programs' upload. A starting margin, not a bound: one compile's
+allocation within a unit may outgrow it."""
+
+
+def held_caps(ci) -> str:
+    """The working set each cgroup level binding this task may hold in its dry prepare (tests/tier_wire.py's
+    `PREPARE_HOLDS`): `HELD_SHARE` of the memory limit of its own cgroup and of each ancestor that states one,
+    under DEW_CGROUP_ROOT (host.py's), its caps. Read here, in the task, so its pytest reads no
+    limit, which would key every prepare row by its host's (followed.py's `LIMITS`); a JSON list of
+    `[path, bytes]` pairs (a cgroup's name may hold any separator), "" where none states one."""
+    reader, root = ci.host.cgroups(), ci.host.cgroup_root()
+    caps = [[str(level), int(limit * HELD_SHARE)] for level in reader.levels(reader.own(root), root)
+            if (limit := reader.memory(level)) is not None]
+    return json.dumps(caps) if caps else ""
 
 
 def planned(files: list[tuple[str, bool, int]], took: Callable[[str, str], tuple[float, float] | None],
@@ -304,8 +335,9 @@ def graded(rows: list[dict], unprepared: Mapping[str, list[dict]], before: set[s
 def capped_banner(capped: list[str]) -> str:
     """What a row whose prepare's cap left `capped` says first (`graded`)."""
     return "\n".join([
-        f"{len(capped)} left unprepared by its prepare's time cap, each run unprepared on its GPU (its "
-        "group's prepare is too long: cut it finer or make its tests cheaper to prepare):", *capped])
+        f"{len(capped)} left unprepared by its prepare's cap, its time's or its memory's, each run "
+        "unprepared on its GPU (its group's prepare is too long or holds too much: cut it finer or make its "
+        "tests cheaper to prepare):", *capped])
 
 
 def nothing_timed(row: dict) -> dict:
@@ -360,6 +392,10 @@ test it leaves unprepared reds."""
 UNREAD = "unread"
 """A dry prepare's baseline where the Worker gave none whole within its time (`before`): no grade of the tests
 it leaves unprepared, which says the row stale and runs it again."""
+PARTIAL = "partial"
+"""Main's baselines of a row read, but none whole (`_before`): a run named with no baseline, or every cut
+listed short of a group. `before` gives it as `UNREAD`, but to a run of main's own commit, which is the
+baseline (`BOOTSTRAP`)."""
 RECORD_BYTES = 1 << 20
 """The most a baseline's record may hold (`before`): a row's record, its unprepared tests among it."""
 
@@ -417,10 +453,23 @@ def before(ci, python: str, name: str, group: str, until: float) -> set[str] | s
     checkout's `mainline`, ci.py's `baseline_key`, listed under the file's place once; a green run's alone,
     never written over by a red one), whole or a group of any cut: one cut of main's whole, every group of
     it read, so a row this run cut otherwise is held to main's all the same. `BOOTSTRAP` where main has no
-    run of it at all (no baseline, nor a run named); `UNREAD` where none is read whole: no token or main, a
-    Worker that failed or answered late, a baseline that is no list, a run named with no baseline, or no cut
-    whole. Every request, each page of the listing among them, is bounded by `until` (a `time.monotonic`
-    instant), and a read past it is none."""
+    run of it at all (no baseline, nor a run named) or none it kept whole (a cut part-written, a run named
+    with no baseline); `UNREAD` where its baselines could not be read: no token or main, a Worker that failed
+    or answered late, a baseline that is no list. Every request, each page of the listing among them, is
+    bounded by `until` (a `time.monotonic` instant), and a read past it is none."""
+    found = _before(ci, python, name, group, until)
+    # Main keeping no baseline of it whole holds no run to one, a train's base (main's own commit, whose green
+    # run writes it) and its heads alike: graded apart, the base green on BOOTSTRAP and every head stale on
+    # the same main, the heads were returned for the base's grade (train 1291: main 2b1b88c39 kept 2 of its
+    # 5 attention prepare groups, its other 3 stale in its CI, and three heads were returned on 9 groups). A
+    # whole baseline holds both alike (train 1282), and one that could not be read (`UNREAD`) neither.
+    return BOOTSTRAP if found == PARTIAL else found
+
+
+def _before(ci, python: str, name: str, group: str, until: float) -> set[str] | str:
+    """`before`'s read of main's baselines, whatever commit this checkout is: `PARTIAL` where they were read
+    and are not whole (a run named with no baseline, or no cut every group of which is listed), `UNREAD`
+    where they could not be read."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN") or os.environ.get(ci.READ_TOKEN)
     commit = ci.mainline()
     if not token or commit is None or "DEW_XLA_CACHE_URL" not in os.environ or time.monotonic() >= until:
@@ -436,13 +485,17 @@ def before(ci, python: str, name: str, group: str, until: float) -> set[str] | s
             # A run main named whose baseline is not kept (its write lost; `named_at_commit` names a run only
             # once its baseline is written, but a run before baselines named its alone) is no first run.
             if listed_cuts(store, f"{ci.CACHE_PREFIX}-main/{commit}/{python}/{place}", row_variant, until):
-                raise Unread("main named a run of it whose baseline is not kept")
+                print(f"dry prepare: main named a run of {name} whose baseline is not kept; its row is not "
+                      "graded", file=sys.stderr)
+                return PARTIAL
             return BOOTSTRAP
         # One cut of main's whole, every group of it read with its list: a missing one would read its tests as
         # new to the row.
+        whole = False
         for count, held_cuts in sorted(cuts.items(), key=lambda item: item[0] != "whole"):
             if count != "whole" and len(held_cuts) != int(count):
                 continue
+            whole = True
             found: set[str] = set()
             for cut in held_cuts:
                 held_row = ci.row(python, name, ci.varied("" if cut == "whole" else cut.replace("-of-", "/"),
@@ -458,7 +511,8 @@ def before(ci, python: str, name: str, group: str, until: float) -> set[str] | s
         print(f"dry prepare: main's runs of {name} not read whole ({type(failure).__name__}: {failure}); its "
               "row is not graded", file=sys.stderr)
         return UNREAD
-    return UNREAD
+    # Every cut listed short of a group (`PARTIAL`), or one whole whose baseline was not read (`UNREAD`).
+    return UNREAD if whole else PARTIAL
 
 
 def run(ci, python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str) -> int:

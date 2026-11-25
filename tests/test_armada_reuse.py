@@ -116,8 +116,11 @@ def ran_by_script(ci, root: Path, cache_worker, names: tuple[str, ...], module: 
         {f"tests/test_{name}.py::test_{name}": 250.0 for name in names}))
     (root / ".verdict").mkdir()
     url, _, _ = cache_worker
+    # Its artifacts outside its checkout, as armada's are: what a task keeps there (its progress, which it
+    # removes as it ends) is no input of the files it runs.
     env = {**os.environ, "DEW_XLA_CACHE_URL": url, "DEW_XLA_CACHE_TOKEN": "token",
-           "DEW_XLA_CACHE_READ_TOKEN": "token"}
+           "DEW_XLA_CACHE_READ_TOKEN": "token",
+           "ARMADA_ARTIFACTS": str(root.parent / f"{root.name}-artifacts")}
     verdict = root / ".verdict/verdict.json"
     tests = "--tests=" + " ".join(f"tests/test_{name}.py" for name in names)
     subprocess.run([sys.executable, SCRIPT, "task", "--python=3.12", tests, f"--out={verdict}", "--cache=on"],
@@ -362,14 +365,18 @@ def test_a_plan_spreads_its_kept_rows_over_tasks_of_the_targets_lookups(ci, tmp_
 
 def test_a_kept_tasks_entry_stays_within_what_a_process_starts_with_however_high_the_target(
         ci, tmp_path, monkeypatch, cache_worker):
-    """However many lookups the target allows, a kept task's entry, which armada hands its task whole as one
-    environment string (ARMADA_ITEM), and its tokens, one argument (--tests), stay within the 131,071 bytes
-    Linux starts a process with, and every kept row is reused (2026-10-31: main de315f9a05's kept rows were
-    one task, whose 149,515-byte argument started none)."""
+    """However many lookups the target allows, a kept task's tokens and row names stay within `KEPT_BYTES`,
+    so its entry, which armada hands its task whole as one environment string (ARMADA_ITEM), and its tokens,
+    one argument (--tests), stay within twice that: the 131,071 bytes Linux starts a process with, as ci.py
+    bounds it; and every kept row is reused (2026-10-31: main de315f9a05's kept rows were one task, whose
+    149,515-byte argument started none). Here at a bound of 4,096 bytes, which 40 files' rows pass: each file
+    runs in a pytest of its own, and 300 files to pass the real bound took this test past its group's 120 s
+    (row 12406)."""
+    monkeypatch.setattr(ci, "KEPT_BYTES", 4096)
     verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     # Files of long names (beside a fetched fixture's manifest name, within a file system's 255 bytes), enough
-    # that their kept rows' tokens and names pass what a process starts with together.
-    names = [f"tests/test_{index:03d}{'x' * 200}.py" for index in range(300)]
+    # that their kept rows' tokens and names pass the bound together.
+    names = [f"tests/test_{index:03d}{'x' * 200}.py" for index in range(40)]
     written(tmp_path, {Path(name).name: f"def test_{index}():\n    pass\n"
                        for index, name in enumerate(names)})
     durations = tmp_path / "tests/test_durations.json"
@@ -380,8 +387,9 @@ def test_a_kept_tasks_entry_stays_within_what_a_process_starts_with_however_high
     every = sorted(f"3.12:{name}" for name in [*names, *(f"tests/test_{letter}.py" for letter in "abc")])
     assert sorted(row for entry in entries for row in entry["rows"]) == every
     assert all(ci.session.KEPT_AT in token for entry in entries for token in entry["tests"].split())
-    assert max(len(f"ARMADA_ITEM={json.dumps(entry)}".encode()) for entry in entries) <= 131_071
-    assert max(len(f"--tests={entry['tests']}".encode()) for entry in entries) <= 131_071
+    assert len(entries) > 1
+    assert max(len(f"ARMADA_ITEM={json.dumps(entry)}".encode()) for entry in entries) <= 2 * ci.KEPT_BYTES
+    assert max(len(f"--tests={entry['tests']}".encode()) for entry in entries) <= ci.KEPT_BYTES
     rows = armada_task(ci, monkeypatch, verdict, target=100_000.0)
     assert sorted((row["name"], row["exitCode"]) for row in rows) == [(name, 0) for name in every]
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in "abc"] == [1, 1, 1]
@@ -830,3 +838,23 @@ def test_a_red_runs_epoch_write_sent_again_after_a_later_one_never_puts_it_back(
     answer.close()
     assert status in (204, 412)
     assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+
+
+def test_a_fetched_fixtures_store_is_keyed_by_its_names_whether_a_host_holds_it_or_not(
+        ci, tmp_path, monkeypatch):
+    """A fetched fixture's store (tools/fetched_fixtures.py's LOCAL) holds each file under its sha256, which a
+    task's environment fills and a planner's lacks: a stored file is keyed by its name, there or not, and a
+    listing of the fixtures' directory reads alike with the store in it or not; another listed entry
+    re-keys it."""
+    monkeypatch.chdir(tmp_path)
+    fixtures = tmp_path / "tests/fixtures"
+    fixtures.mkdir(parents=True)
+    (fixtures / "model.json").write_text("{}\n")
+    stored = f"tests/fixtures/fetched/{'a' * 64}.npz"
+    absent = (ci.digests.contents("tests/fixtures"), ci.digests.contents(stored))
+    (tmp_path / stored).parent.mkdir(parents=True)
+    (tmp_path / stored).write_bytes(b"payload")
+    assert (ci.digests.contents("tests/fixtures"), ci.digests.contents(stored)) == absent
+    assert ci.digests.contents(f"tests/fixtures/fetched/{'b' * 64}.npz") != absent[1]
+    (fixtures / "other.json").write_text("{}\n")
+    assert ci.digests.contents("tests/fixtures") != absent[0]
