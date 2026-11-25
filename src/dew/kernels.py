@@ -36,6 +36,7 @@ class Kernels:
     block's alike (`use(Kernels(attention="xla"))`), where a mapping of names held any string a parse never
     checked (api03)."""
 
+    # The choices' fields, written from their kernels (python -m tools.gen_kernel_choices).
     attention: Literal['cudnn', 'flash', 'inference', 'reference', 'template', 'tpu', 'triton',
                        'xla'] | None = None
     attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None
@@ -65,6 +66,7 @@ class Kernels:
     ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None
     swiglu: Literal['pallas', 'xla'] | None = None
     syrk: Literal['mosaic', 'xla'] | None = None
+    # The written fields end.
 
     def named(self) -> dict[str, str]:
         """The ops it names and the kernel each runs, those it leaves to their picks omitted."""
