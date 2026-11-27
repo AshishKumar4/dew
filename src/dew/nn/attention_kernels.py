@@ -653,10 +653,10 @@ def _dense_peak(case: AttentionCase) -> int | None:
         # The context's mesh, over whose devices a program in it compiles, each holding the call whole.
         placed = None
     elif found is None or found.interpreted:
-        placed = jax.sharding.SingleDeviceSharding(generation.placed_devices()[0])
+        placed = jax.sharding.make_single_device_sharding(generation.placed_devices()[0])
     else:
         multiprocessors = generation.gpu_target().multiprocessors
-        placed = jax.sharding.SingleDeviceSharding(
+        placed = jax.sharding.make_single_device_sharding(
             generation.compile_only_gpus(found.generation, 1, multiprocessors=multiprocessors)[0])
     return _dense_peak_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads, case.head_dim,
                           jnp.dtype(case.dtype).name, case.causal, placed, mesh, found)

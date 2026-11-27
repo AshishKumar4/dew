@@ -16,7 +16,7 @@ import optax
 import pytest
 from flax import linen as nn
 from flax.core import freeze as frozen_dict
-from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P, SingleDeviceSharding
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P, make_single_device_sharding
 from model_support import attending, stacked
 from placement_parity import layouts_agree, widened_start, x64
 from steady_state import steady_state
@@ -1347,7 +1347,7 @@ def test_a_node_two_places_share_goes_to_each_places_own_target():
 
     from dew.distributed.host import stream
 
-    first, second = (SingleDeviceSharding(device) for device in jax.devices()[:2])
+    first, second = (make_single_device_sharding(device) for device in jax.devices()[:2])
     pair = (np.arange(4, dtype=np.float32), np.ones((2, 3), np.float32))
     state = {"params": {"first": pair, "second": pair}}
     stream(state, {"params": {"first": first, "second": second}}, state)

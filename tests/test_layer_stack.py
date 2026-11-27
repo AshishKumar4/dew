@@ -1308,7 +1308,7 @@ def fetched_layer_states():
     model = tiny()
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
     assert any(count > 1 for _, count in model.bind(variables).groups)
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     layers = {name: jax.device_put(tree, host) for name, tree in variables["params"].items()
               if name.startswith("layers_")}
     on_host = {**variables, "params": {**variables["params"], **layers}}
@@ -1339,7 +1339,7 @@ def test_a_host_resident_stack_keeps_what_its_callers_own_filter_asks_for():
     default RMS norm runs fused into its seam."""
     model = tiny(norm_type="layer")
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, SEQ_LEN), jnp.int32)))
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     on_host = {**variables, "params": {
         name: jax.device_put(tree, host) if name.startswith("layers_") else tree
         for name, tree in variables["params"].items()}}
@@ -1366,7 +1366,7 @@ def test_a_capture_filter_can_select_only_a_later_host_resident_layer():
     model = tiny()
     ids = jnp.ones((1, SEQ_LEN), jnp.int32)
     variables = nn.unbox(model.init(jax.random.key(0), ids))
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     on_host = {**variables, "params": {
         name: jax.device_put(tree, host) if name.startswith("layers_") else tree
         for name, tree in variables["params"].items()}}
@@ -1391,7 +1391,7 @@ def test_a_host_resident_key_sharing_stack_keeps_layer_states_through_cached_dec
     tokens = jnp.asarray([[1, 2, 3, 4, 5, 6]], jnp.int32)
     variables = nn.unbox(model.init(jax.random.key(0), tokens))
     assert any(count > 1 for _, count in model.bind(variables).groups)
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     on_host = {**variables, "params": {
         name: jax.device_put(tree, host) if name.startswith("layers_") else tree
         for name, tree in variables["params"].items()}}
@@ -1440,7 +1440,7 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
     variables = {**variables, "moe": jax.tree.map(lambda bias: bias + 4.0 * (jnp.arange(bias.shape[-1]) % 3),
                                                   variables["moe"])}
     assert any(count > 1 for _, count in model.bind(variables).groups)
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     layers = {name: jax.device_put(tree, host) for name, tree in variables["params"].items()
               if name.startswith("layers_")}
     on_host = {**variables, "params": {**variables["params"], **layers}}
