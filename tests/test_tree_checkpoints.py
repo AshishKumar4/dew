@@ -27,7 +27,7 @@ def tree(seed: int = 0):
 
 def template(of, sharding=None):
     """`of`'s shapes and dtypes, placed on `sharding` or on the first device."""
-    where = sharding or jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    where = sharding or jax.sharding.make_single_device_sharding(jax.devices()[0])
     return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=where), of)
 
 

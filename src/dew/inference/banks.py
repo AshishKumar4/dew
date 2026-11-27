@@ -36,7 +36,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental.layout import Format, Layout as DeviceLayout
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, SingleDeviceSharding
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 from jax.typing import DTypeLike
 
 from dew.batch import Variables, merge, without
@@ -426,7 +426,7 @@ class SafetensorsBanks(LayerBanks):
         if any(sharding.memory_kind != "device" for sharding in jax.tree.leaves(placement)):
             raise ValueError(
                 "disk streaming uses its own bounded host cache; leave layout host placement empty")
-        device = SingleDeviceSharding(device_mesh.devices.flat[0])
+        device = make_single_device_sharding(device_mesh.devices.flat[0])
         handles: Variables = {}
         for site in sites:
             groups = site.view.groups
@@ -537,7 +537,7 @@ class StreamedBank:
     first: int
     count: int
     namespace: tuple[str, ...]
-    device: SingleDeviceSharding
+    device: Sharding
     following: int | None
 
     def shapes(self) -> Variables:

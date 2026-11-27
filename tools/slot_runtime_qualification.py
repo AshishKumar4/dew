@@ -144,7 +144,7 @@ class TorchBankWeights(Mapping):
         began = time.perf_counter()
         if owner is None:
             self.clear()
-            placement = unflatten_dict({path: jax.sharding.SingleDeviceSharding(self.cpu)
+            placement = unflatten_dict({path: jax.sharding.make_single_device_sharding(self.cpu)
                                         for path in layout.paths})
             variables = self.source.entry(placement)
         else:

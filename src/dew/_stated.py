@@ -565,7 +565,7 @@ def _parts(value, at: str, again: Callable[..., JSON]) -> JSON | None:
     if value is Layout.AUTO:
         # The layout XLA chooses, one singleton: what a format asks of the compile, not a layout it holds.
         return ["layout", "auto"]
-    if isinstance(value, jax.sharding.SingleDeviceSharding):
+    if isinstance(value, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(value):
         [device] = value.device_set
         return ["device sharding", again(device, at=at), value.memory_kind]
     if isinstance(value, jax.Device):

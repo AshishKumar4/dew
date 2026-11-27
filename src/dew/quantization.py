@@ -654,7 +654,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     name: its window decodes each
     column's depths through one permutation across its groups (`Bf16Window.decoded`), which no device
     holding a part of them can take where it lives. `sharding`, the kernel's, names a mesh (`_window`)."""
-    from jax.sharding import NamedSharding, PartitionSpec, SingleDeviceSharding
+    from jax.sharding import NamedSharding, PartitionSpec, make_single_device_sharding
 
     from dew._coordination import agreed
     from dew.nn.kernels.formats import Bf16Window, window_planes
@@ -679,7 +679,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
             key = shard.index[1].indices(width)[:2]
             if key not in held:
                 held[key] = window_planes(np.asarray(shard.data), site=site)
-            placed = SingleDeviceSharding(shard.device, memory_kind=sharding.memory_kind)
+            placed = make_single_device_sharding(shard.device, memory_kind=sharding.memory_kind)
             words.append(jax.device_put(held[key][0], placed))
             meta.append(jax.device_put(held[key][1], placed))
         return words, meta

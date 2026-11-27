@@ -219,11 +219,11 @@ def test_a_format_placement_lands_a_source_whole_and_releases_it_whether_or_not_
     """`place_leaf` puts a host source on a physical layout (`Format`, a bank's target) whole,
     in that layout, and releases the source; a placement that fails releases it too."""
     from jax.experimental.layout import Format, Layout as DeviceLayout
-    from jax.sharding import SingleDeviceSharding
+    from jax.sharding import make_single_device_sharding
 
     from dew.distributed.host import place_leaf
 
-    target = Format(DeviceLayout(major_to_minor=(0, 1)), SingleDeviceSharding(jax.devices()[0]))
+    target = Format(DeviceLayout(major_to_minor=(0, 1)), make_single_device_sharding(jax.devices()[0]))
     source = Whole(np.arange(12, dtype=np.float32).reshape(3, 4))
     placed = place_leaf(source, target)
     np.testing.assert_array_equal(np.asarray(placed), source.value)

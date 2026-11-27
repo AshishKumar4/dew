@@ -32,7 +32,7 @@ import numpy as np
 from flax import linen as nn
 from flax.core import FrozenDict, freeze, unfreeze
 from flax.traverse_util import flatten_dict, unflatten_dict
-from jax.sharding import SingleDeviceSharding
+from jax.sharding import make_single_device_sharding
 
 from dew.batch import FROZEN, PACKED_FROZEN, Variables, merge, select, thaw, under
 from dew.nn.protocols import Adapted, ProjectionGroup, Serving
@@ -222,7 +222,7 @@ def _handed_over(leaves: Sequence[_Array]) -> _Array:
             leaf.delete()
     shape = (*first.shape[:-1], sum(np.shape(leaf)[-1] for leaf in leaves))
     return jax.make_array_from_single_device_arrays(shape, sharding, [
-        jax.device_put(columns, SingleDeviceSharding(device, memory_kind=sharding.memory_kind))
+        jax.device_put(columns, make_single_device_sharding(device, memory_kind=sharding.memory_kind))
         for device, columns in placed.items()], dtype=first.dtype)
 
 
