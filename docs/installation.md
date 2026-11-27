@@ -112,7 +112,7 @@ Dew's CUDA and PJRT plugins are post142's on x86_64 and aarch64 (a GH200's Grace
 
 Each GPU lock (`locks/cuda12.txt`, `locks/cuda13.txt`) carries each machine's pins under its markers, so a GH200 installs the same file. Every other package comes from PyPI.
 
-The build is jax-v0.12.2 and eight commits over it, one a topic:
+The build is jax-v0.12.1 and eight commits over it, one a topic:
 
 - XLA: optimizer, precision and numerical correctness (an operation labeled `xla_no_contract` rounds on its own; a strength-reduced dot multiplies in its accumulator's type).
 - XLA: the GPU runtime, collectives and executable metadata (a compile under a memory limit stops with its bytes stated; a rank whose collective fails tells its peers).
