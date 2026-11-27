@@ -380,7 +380,7 @@ def lower_decode(jaxpr: jcore.Jaxpr, *, rows: int, enabled: bool = False) -> jco
     This is not a GPU kernel. XLA owns all three written dots, their rounding, the original
     activation, and any fusion it can do. Placed or interleaved regions stay as written.
     """
-    from dew.algebra.terms import body_key, provenance_key
+    from dew.algebra.terms import body_key, equation_mesh, provenance_key
 
     if not enabled or jax_config.disable_jit.value or not jax.sharding.get_abstract_mesh().empty:
         return jaxpr
@@ -394,8 +394,7 @@ def lower_decode(jaxpr: jcore.Jaxpr, *, rows: int, enabled: bool = False) -> jco
         if any(not isinstance(aval := atom.aval, ShapedArray) or aval.weak_type
                or not aval.sharding.mesh.empty for atom in atoms):
             continue
-        if any(eqn.ctx.cur_abstract_mesh is not None and not eqn.ctx.cur_abstract_mesh.empty
-               for eqn in equations):
+        if any((mesh := equation_mesh(eqn.ctx)) is not None and not mesh.empty for eqn in equations):
             continue
         debug = jcore.DebugInfo("algebra_decode", "gated decode region", None, None)
         body = jcore.Jaxpr([], list(region.inputs), list(region.outputs), equations, debug_info=debug)
