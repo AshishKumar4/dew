@@ -144,13 +144,16 @@ def _stated(executable: jax.stages.Compiled) -> tuple[bytes | None, Callable[[in
 
 def assignment_of(executable: jax.stages.Compiled) -> Assignment | None:
     """`executable`'s buffer assignment read beside its compiled module, each decoded once; None where the
-    backend states no assignment (a plugin serving no executable metadata)."""
+    backend states no assignment (a plugin serving no executable metadata), or one of no buffer: a compile
+    XLA stopped before optimizing, its entry arguments alone over its memory limit (`memory.LIMIT_EXIT`),
+    whose allocations are its arguments' sizes and nothing it assigned."""
     assignment, argument = _stated(executable)
     runtime = executable.runtime_executable()
     if assignment is None or runtime is None:
         return None
     (module,) = runtime.hlo_modules()
-    return Assignment(assignment, module.as_serialized_hlo_module_proto(), argument)
+    read = Assignment(assignment, module.as_serialized_hlo_module_proto(), argument)
+    return read if read.buffers else None
 
 
 def peak_live(executable: jax.stages.Compiled) -> tuple[LiveBuffer, ...] | None:
