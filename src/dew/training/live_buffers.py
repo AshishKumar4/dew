@@ -133,14 +133,13 @@ class LiveInterval(LiveBuffer):
 
 def _stated(executable: jax.stages.Compiled) -> tuple[bytes | None, Callable[[int], int | None] | None]:
     """`executable`'s serialized buffer assignment, None where the backend states none, and the call's
-    argument each of its module's entry parameters holds (`Assignment`'s `argument`).
-
-    JAX 0.12.0.1.post142's surface, its memory analysis's field and its compiled stage's own map; 0.12.2.post1
-    states them as `Compiled.buffer_assignment()` and `Compiled.entry_arguments()`, and this reads those in
-    the head that moves the pin."""
-    analysis = executable.memory_analysis()
-    assignment = None if analysis is None else analysis.serialized_buffer_assignment_proto or None
-    return assignment, executable._parameter_arguments()
+    argument each of its module's entry parameters holds (`Assignment`'s `argument`), None where it states
+    no such map: JAX 0.12.2.post1's `Compiled.buffer_assignment()` and `Compiled.entry_arguments()`."""
+    arguments = executable.entry_arguments()
+    if arguments is None:
+        return executable.buffer_assignment(), None
+    return executable.buffer_assignment(), lambda number: (
+        arguments[number] if number < len(arguments) else None)
 
 
 def assignment_of(executable: jax.stages.Compiled) -> Assignment | None:
