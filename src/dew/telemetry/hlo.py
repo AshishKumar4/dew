@@ -48,12 +48,31 @@ class HloModule(Protocol):
     def as_serialized_hlo_module_proto(self) -> bytes: ...
 
 
+class NativeInstruction(Protocol):
+    """An instruction of an HLO module as XLA's bindings hold one (`NativeModule.computations`'), whose
+    device groups XLA's own device list flattens (`device_groups`)."""
+
+    def name(self) -> str: ...
+
+    def replica_groups(self) -> list[list[int]] | None: ...
+
+    def source_target_pairs(self) -> list[tuple[int, int]] | None: ...
+
+
+class NativeComputation(Protocol):
+    """A computation of an HLO module as XLA's bindings hold one."""
+
+    def instructions(self) -> list[NativeInstruction]: ...
+
+
 class NativeModule(HloModule, Protocol):
     """An HLO module XLA's bindings hold natively (a compiled executable's `hlo_modules()`,
     `module_from_text`'s), which names itself; a lowering's `XlaComputation` names itself by a method."""
 
     @property
     def name(self) -> str: ...
+
+    def computations(self) -> list[NativeComputation]: ...
 
 
 class Instruction(NamedTuple):
@@ -101,6 +120,22 @@ def module_from_text(text: str) -> NativeModule:
     `instructions` reads as it reads a compiled one."""
     # jaxlib's binding of XLA's parser (`jaxlib._hlo`), which no typed module states.
     return importlib.import_module("jaxlib._hlo").hlo_module_from_text(text)
+
+
+def device_groups(module: NativeModule) -> dict[str, tuple[tuple[int, ...], ...]]:
+    """Each collective of `module` by its name: its device groups as XLA's device list flattens them (listed,
+    an iota, or over a mesh's named axes), each the positions in the module's device assignment that take part
+    together, or a collective-permute's (source, target) pairs, a pair a group; empty where every device takes
+    part together. Read by XLA's own instructions (JAX 0.12.2.post1's `HloInstruction.replica_groups` and
+    `source_target_pairs`), which no schema of this module decodes again."""
+    found: dict[str, tuple[tuple[int, ...], ...]] = {}
+    for computation in module.computations():
+        for instruction in computation.instructions():
+            if (pairs := instruction.source_target_pairs()) is not None:
+                found[instruction.name()] = tuple(tuple(pair) for pair in pairs)
+            elif (groups := instruction.replica_groups()) is not None:
+                found[instruction.name()] = tuple(tuple(group) for group in groups)
+    return found
 
 
 def module_proto(module: HloModule | bytes) -> Message:
