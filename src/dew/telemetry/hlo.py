@@ -126,7 +126,7 @@ def device_groups(module: NativeModule) -> dict[str, tuple[tuple[int, ...], ...]
     """Each collective of `module` by its name: its device groups as XLA's device list flattens them (listed,
     an iota, or over a mesh's named axes), each the positions in the module's device assignment that take part
     together, or a collective-permute's (source, target) pairs, a pair a group; empty where every device takes
-    part together. Read by XLA's own instructions (JAX 0.12.2.post1's `HloInstruction.replica_groups` and
+    part together. Read by XLA's own instructions (JAX 0.12.1.post1's `HloInstruction.replica_groups` and
     `source_target_pairs`), which no schema of this module decodes again."""
     found: dict[str, tuple[tuple[int, ...], ...]] = {}
     for computation in module.computations():
