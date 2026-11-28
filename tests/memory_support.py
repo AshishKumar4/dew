@@ -211,6 +211,15 @@ def drawn(module: InContextMemory):
     return draw
 
 
+def with_cotangent(draw, key: int):
+    """`draw`'s seed's stream and weights (`drawn`'s), then a cotangent of the layer's output `[ROWS, LENGTH,
+    WIDTH]` drawn from `key` and the seed: a differentiated call's inputs (`with_gradients`)."""
+    def draw_with_cotangent(seed: int):
+        cotangent = np.random.default_rng([key, seed]).standard_normal((ROWS, LENGTH, WIDTH))
+        return *draw(seed), cotangent.astype(np.float32)
+    return draw_with_cotangent
+
+
 def applied(module: InContextMemory, call: MixerCall = PLAIN_CALL):
     """`module` over a draw's stream under the draw's weights."""
     return jax.jit(lambda x, params: module.apply(params, x, call))

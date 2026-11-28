@@ -68,11 +68,11 @@ forward), whose general path steps the weights that state makes (`_stepped_from_
 
 TTT-Linear's memory (a linear residual memory with its layer norm and its bias, `ResidualMemory`, the norm
 slow, on the l2 objective, each token reading its own step, no momentum or retention) runs a call of rows of
-one document on its mini-batched kernel (`dew.nn.kernels.ttt`, `_mini_batch`): the rows compacted as the
-chunked path compacts them, each mini-batch its chunk, the kernel its whole computation in at least float32,
-a mini-batch's steps held apart from the state it entered as the chunked path holds a chunk's. A packed row,
-a cached call, a call over forks, a head a wrapper computes otherwise and Titans' form (row 14199) take the
-general path.
+one document on the recurrence's chunked op's form for it (`recurrence.TTT`, `_mini_batch`): the rows
+compacted as the chunked path compacts them, each mini-batch its chunk, the kernel its whole computation in at
+least float32, a mini-batch's steps held apart from the state it entered as the chunked path holds a chunk's.
+A packed row, a cached call, a call over forks, a head a wrapper computes otherwise and Titans' form (row
+14199) take the general path.
 """
 
 from __future__ import annotations
@@ -98,6 +98,7 @@ from dew.nn.activations import logistic
 from dew.nn.dense import Dense
 from dew.nn.documents import within_documents
 from dew.nn.kernels import recurrence, recurrence_chunk
+from dew.nn.kernels.titans import placed_alike
 from dew.nn.kv_cache import ROUNDING_KEYS, Opened, cache_variables, kept, stated
 from dew.nn.precision import softplus
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, memory_chunks
@@ -698,7 +699,7 @@ class InContextMemory(LinearProducts):
 
     MINI_BATCHED: ClassVar[frozenset[tuple[str, ...]]] = frozenset({("down", "kernel"), ("down", "bias")})
     """The moving weights a head steps on the mini-batched kernel (`_mini_batched`): TTT-Linear's memory and
-    bias (`dew.nn.kernels.ttt`)."""
+    bias (`recurrence.TTT`, the chunked op's state)."""
 
     def _mini_batched(self, heads: tuple[_Head, ...], features: int) -> bool:
         """Whether this call of rows of one document runs on TTT-Linear's mini-batched kernel (`_mini_batch`):
@@ -745,18 +746,22 @@ class InContextMemory(LinearProducts):
         the inner loss's. The kernel takes each gradient at its mini-batch's start and steps it at its own
         token's rate, as the general path does, and names and recomputes its mini-batches as `_chunk`'s
         (`CARRY`, `CHUNK`)."""
-        from dew.nn.kernels import ttt
-
         network = self.network
         assert isinstance(network, ResidualMemory)
         rows = [_rows(head.initial, steps.real)["down"] for head in heads]
         weight, bias = (jnp.stack([head.held["norm"][name] for head in heads]) for name in ("scale", "bias"))
         memory = jnp.stack([row["kernel"] for row in rows], axis=1)
         offset = jnp.stack([row["bias"] for row in rows], axis=1)[:, :, None]
+        # The memory and its bias placed alike before they join the op's one state, as the op places a
+        # mini-batched memory's states (`titans.placed_alike`): a head's memory split by its outputs on an
+        # Explicit axis beside its whole bias refused their concatenation (train 1517's review).
+        _, (memory, offset) = placed_alike((), memory, offset)
+        hooks = recurrence.Hooks(decay="none", delta=False, write_gate=True, scale=1.0,
+                                 inner=recurrence.TTT(mini_batch=self.chunk, epsilon=network.epsilon))
         with jax.named_scope(MINI_BATCHED):
-            return ttt.ttt_linear(steps.query, steps.key, steps.value, weight, bias, steps.theta,
-                                  state=(memory, offset), chunk=self.chunk, scale=1.0, eps=network.epsilon,
-                                  valid=steps.real)[0]
+            return recurrence_chunk.chunk(hooks, recurrence_chunk.Chunk(
+                steps.query, steps.key, steps.value, beta=steps.theta, inner_scale=weight, inner_bias=bias,
+                state=jnp.concatenate([memory, offset], axis=2), valid=steps.real))[0]
 
     # The function, token by token and chunk by chunk.
 

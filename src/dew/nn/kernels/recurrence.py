@@ -83,6 +83,27 @@ class Gates:
 
 
 @dataclasses.dataclass(frozen=True)
+class TTT:
+    """TTT-Linear's memory learned at test time a mini-batch at a time (`Hooks.inner`, row 1448; fla's
+    `chunk_ttt_linear`; kernel-templates.md, Table 3's C class: each mini-batch's write the inner loss's
+    gradient at the state entering it): its memory `[D, D]` and bias `[1, D]` one state `[..., Hv, D + 1, D]`
+    (the memory's rows then the bias's), its queries, keys and values one width `D` (the inner loss and the
+    output each a residual around a key or a query), the write gate `beta` a token's learning rate, the inner
+    loss's LayerNorm affine `Gated.inner_scale` and `inner_bias` `[Hv, D]` under `epsilon`, and the output the
+    query plus its readout's LayerNorm (the memory's residual); `mini_batch` the tokens whose gradients are
+    taken at one state, the form's own (its chunks, not a kernel's)."""
+    mini_batch: int = 16
+    epsilon: float = 1e-6
+
+    def __post_init__(self):
+        # The epsilon is the memory's own layer norm's, taken as given as its general path takes it: refused
+        # here at zero or below, a `ResidualMemory(epsilon=0.0)`'s or `-0.75`'s call of one document raised
+        # where the kernel this form replaced ran it (the TTT re-queue's review).
+        if self.mini_batch < 1:
+            raise ValueError(f"a mini-batch is a token or more, not {self.mini_batch}")
+
+
+@dataclasses.dataclass(frozen=True)
 class Hooks:
     """A step's static form, which enters its launch's key: the prologue's conv, the queries' and
     keys' l2 norm, the queries' `scale` (in working precision; under the l2 norm `Dk^-1/2` where None,
@@ -163,6 +184,12 @@ class Hooks:
     the keys (`erase` 'tied') or its own (`erase` 'untied', `Gated.erase_key`, its caller's to normalize and
     to scale, fla's by alpha); the state `[..., 2, Dk, Dv]`, the memory then the momentum. Its forms are the
     portable math's alone, derived from the pair's token update (`recurrence_chunk._delta_forms`)."""
+    inner: TTT | None = None
+    """A memory learned at test time a mini-batch at a time (`TTT`), None for none: the chunked op's form of
+    its own (`recurrence_inner`), its write the gradient of its inner loss at the state its mini-batch enters,
+    its own write gate's, without a decay, the delta rule, gates or any other hook; a decode token takes its
+    memory's general path. Its queries and keys its caller's to normalize (no `l2norm`), its queries' scale
+    a traced value or not, a differentiable operand of its own (the form reads it once, as a product)."""
 
     @property
     def inverse_bound(self) -> float | None:
@@ -260,6 +287,17 @@ class Hooks:
             raise ValueError(f"a state turns its key pairs under a decay a head's, unrated, without the "
                              f"delta rule or an own write's weight, read after its token's turn, a count of "
                              f"none or more: not {self.turns} under {self}")
+        if self.inner is not None and (self.decay != 'none' or self.delta or not self.write_gate or any(
+                getattr(self, field.name) != field.default for field in dataclasses.fields(self)
+                if field.name not in INNER_FIELDS)):
+            raise ValueError(f"a memory learned a mini-batch at a time takes its write gate and a scale "
+                             f"alone, no l2 norm (its caller's), decay, delta rule, gates or other hook: not "
+                             f"{self}")
+
+
+INNER_FIELDS = ('inner', 'scale', 'decay', 'delta', 'write_gate')
+"""The `Hooks` fields a memory learned a mini-batch at a time sets (`Hooks.inner`), every other at its
+default: its scale, which may be traced, never compared."""
 
 
 def decay_bound(bound: float | None) -> float | None:
@@ -425,6 +463,10 @@ class Gated:
     value_decay: jax.Array | None = dataclasses.field(default=None, metadata=ROW)
     momentum_decay: jax.Array | None = dataclasses.field(default=None, metadata=ROW)
     """A coupled momentum's log decay a value head's (`Hooks.coupled`), `[..., Hv]`."""
+    inner_scale: jax.Array | None = None
+    inner_bias: jax.Array | None = None
+    """A memory learned a mini-batch at a time's inner loss's LayerNorm affine (`Hooks.inner`), `[Hv, Dv]`
+    each."""
 
 
 @jax.tree_util.register_dataclass
@@ -481,6 +523,8 @@ def _names(hooks: Hooks) -> tuple[str, ...]:
                else ('erase_read',) if hooks.erase == 'read' else ())
     if hooks.coupled is not None:
         erasing = (*('erase_key',) * (hooks.erase == 'untied'), 'momentum_decay')
+    if hooks.inner is not None:
+        erasing = ('inner_scale', 'inner_bias')
     return (*streams, *gates, *erasing, *('value_decay',) * hooks.value_decay, *('turn',) * bool(hooks.turns),
             *('own',) * hooks.own_weight,
             *('skip',) * hooks.skip,
@@ -657,6 +701,10 @@ def step_reference(hooks: Hooks, operands: Step, *, dtype=None):
     if hooks.ranks > 1:
         raise NotImplementedError(f"a decode token of {hooks.ranks} ranks: a token's step takes one op "
                                   "token, its ranks the caller's (Mamba-3's `step_mamba3`)")
+    if hooks.inner is not None:
+        raise NotImplementedError("a decode token of a memory learned a mini-batch at a time "
+                                  "(`Hooks.inner`): its gradient reads the state its mini-batch entered, "
+                                  "which its memory's general path holds (`dew.nn.memory`)")
     given = read(hooks, operands)
     state = given['state']
     operand = given['token' if hooks.conv is not None else 'value'].dtype
@@ -842,7 +890,7 @@ def step(hooks: Hooks, operands: Step, *, dtype=None):
     # and the delta rule's own erase beside a decay along the keys alone (`Hooks.erase`, `Hooks.value_decay`):
     # such a token's launch is the reference.
     referenced = (hooks.turns or hooks.substeps > 1 or hooks.erase != 'tied' or hooks.value_decay
-                  or hooks.coupled is not None)
+                  or hooks.coupled is not None or hooks.inner is not None)
     launched = functools.partial(step_reference if referenced else _launched, hooks, dtype=dtype)
     return contracted("test_the_decode_step_holds_every_order")(
         linear_tangent(lambda operands: (launched(operands), ()), pulled, portable,

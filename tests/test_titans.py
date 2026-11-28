@@ -1,5 +1,6 @@
-"""Titans' linear memory (`dew.nn.kernels.titans`) and TTT-Linear (`dew.nn.kernels.ttt`) a mini-batch at a
-time, as Dew's in-context memory computes them (each token stepping by its own rate, the residual around its
+"""Titans' linear memory (`dew.nn.kernels.titans`) and TTT-Linear (the recurrence's chunked op's form,
+`recurrence.TTT`, `dew.nn.kernels.recurrence_inner`) a mini-batch at a time, as Dew's in-context
+memory computes them (each token stepping by its own rate, the residual around its
 query): each one's output, final states and every operand's gradient on par with a token recurrence from
 float64 (check 1), the recurrence this file's own (its inner gradient the inner loss's by autodiff, no part
 of either module's)."""
@@ -11,16 +12,46 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec as P
-from reference_error import assert_as_exact, with_gradients
+from reference_error import as_given, assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, sigmoid, unit
 
+from dew.nn.kernels import recurrence, recurrence_chunk
 from dew.nn.kernels.titans import titans
-from dew.nn.kernels.ttt import ttt_linear
 
 ROWS, LENGTH, HEADS, WIDTH, CHUNK = 2, 40, 2, 16, 16
 """Two whole mini-batches of 16 tokens and a part one."""
 SEEDS = 16
 """Each site's declared seeds."""
+
+
+def ttt_linear(query, key, value, weight, bias, eta, state=None, *, chunk: int = 16, scale=None,
+               eps: float = 1e-6, valid=None):
+    """TTT-Linear on the recurrence's chunked op (`recurrence.TTT`), as the in-context memory calls it
+    (`dew.nn.memory.InContextMemory._mini_batch`): `query`, `key` and `value` `[B, T, H, D]`, the inner loss's
+    affine `weight` and `bias` `[H, D]`, the learning rate `eta` `[B, T, H]` and `state` the entering `(W,
+    b)` `[B, H, D, D]` and `[B, H, 1, D]` (zeros where None), the queries scaled by `scale` (the keys' width's
+    inverse root where None); `(output, (W, b))`, the op's final state split alike."""
+    packed = None if state is None else jnp.concatenate(state, axis=2)
+    out, final = ttt_packed(query, key, value, weight, bias, eta, packed, chunk=chunk, scale=scale, eps=eps,
+                            valid=valid)
+    return out, unpacked(final, key.shape[-1])
+
+
+def ttt_packed(query, key, value, weight, bias, eta, state=None, *, chunk: int = 16, scale=None,
+               eps: float = 1e-6, valid=None):
+    """`ttt_linear` from its entering state as the op takes it, `[B, H, D + 1, D]` (the memory's rows then
+    the bias's): `(output, final state)` as the op returns them."""
+    width = key.shape[-1]
+    hooks = recurrence.Hooks(decay='none', delta=False, write_gate=True,
+                             scale=width ** -0.5 if scale is None else scale,
+                             inner=recurrence.TTT(mini_batch=chunk, epsilon=eps))
+    return recurrence_chunk.chunk(hooks, recurrence_chunk.Chunk(
+        query, key, value, beta=eta, inner_scale=weight, inner_bias=bias, state=state, valid=valid))
+
+
+def unpacked(state, width: int):
+    """A TTT state as the op holds it `[..., D + 1, D]` as its memory and bias `(W, b)`."""
+    return state[..., :width, :], state[..., width:, :]
 
 
 def _layer_normed(x, eps: float):
@@ -108,20 +139,20 @@ def ttt_by_token(query, key, value, weight, bias, eta, state=None, *, chunk: int
                      eps).astype(dtype), (memory, offset)
 
 
-def operands(form: str, dtype):
+def operands(form: str, dtype, width: int = WIDTH):
     """A seed's operands of `form`, queries, keys and values in `dtype` (`hosted`): unit queries and keys,
     the inner loss's affine near the identity, a learning rate below a tenth (Titans': its rate, forgetting a
     sigmoid's below one half and momentum one's above; TTT's: a rate a token), entering states (Titans'
     memory and momentum, TTT's memory and bias; zero at an even seed, so its first mini-batch's readouts are
-    constant rows), and the cotangents of the output and both final states."""
+    constant rows), and the cotangents of the output and both final states, each head `width` wide."""
     def at(seed):
         normal = np.random.default_rng([1449 if form == 'titans' else 1448, seed]).standard_normal
         gates = (ROWS, LENGTH, HEADS)
-        q, k = (unit(normal((ROWS, LENGTH, HEADS, WIDTH))) for _ in range(2))
-        v = normal((ROWS, LENGTH, HEADS, WIDTH))
-        weight, bias = 1.0 + 0.1 * normal((HEADS, WIDTH)), 0.1 * normal((HEADS, WIDTH))
+        q, k = (unit(normal((ROWS, LENGTH, HEADS, width))) for _ in range(2))
+        v = normal((ROWS, LENGTH, HEADS, width))
+        weight, bias = 1.0 + 0.1 * normal((HEADS, width)), 0.1 * normal((HEADS, width))
         rates = (0.1 * sigmoid(normal(gates)),)
-        shapes = ((ROWS, HEADS, WIDTH, WIDTH), (ROWS, HEADS, WIDTH if form == 'titans' else 1, WIDTH))
+        shapes = ((ROWS, HEADS, width, width), (ROWS, HEADS, width if form == 'titans' else 1, width))
         if form == 'titans':
             rates += (sigmoid(normal(gates) - 3.0), sigmoid(normal(gates) + 2.0))
         states = tuple(hosted((0.1 if seed % 2 else 0.0) * normal(shape)) for shape in shapes)
@@ -622,6 +653,68 @@ def test_the_mini_batches_run_on_an_explicit_mesh_with_the_affine_alone_split_by
     assert ([(x.shape, x.dtype) for x in jax.tree.leaves(found)]
             == [(x.shape, x.dtype) for x in jax.tree.leaves(expected)])
     assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree.leaves(found))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize('form', sorted(FORMS))
+def test_the_mini_batches_are_as_exact_on_an_explicit_mesh_split_by_heads(form):
+    """Each form under `jit` over two devices of an Explicit mesh, two heads, every operand split by heads
+    across them (its tokens, rates, affine, entering states and cotangents): its output placed by heads, and
+    its output, final states and every operand's gradient on par with the token recurrence from float64
+    (check 1), as the unsplit call's are (the oracle test), where TTT on the chunked op repeated its key heads
+    over as many value heads and the repeat refused a head-split axis (a head review), and its values were
+    unchecked (train 1517's review)."""
+    from jax.sharding import AxisType, NamedSharding
+
+    mesh = jax.make_mesh((2,), ('heads',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    run = jax.jit(with_gradients(functools.partial(FORMS[form][0], chunk=CHUNK)))
+
+    def split(x, axis: int):
+        return jax.device_put(x, NamedSharding(mesh, P(*(None,) * axis, 'heads')))
+
+    @as_given
+    def heads_split(query, key, value, *rest):
+        *gated, states, (d_out, d_states) = rest
+        affine, gates = gated[:2], gated[2:]
+        with jax.set_mesh(mesh):
+            found = run(*(split(x, 2) for x in (query, key, value)), *(split(x, 0) for x in affine),
+                        *(split(x, 2) for x in gates), tuple(split(x, 1) for x in states),
+                        (split(d_out, 2), tuple(split(x, 1) for x in d_states)))
+        # Its output (the call's first: its readout, then its final states), placed by heads.
+        assert found[0][0].sharding.spec[2] == 'heads', found[0][0].sharding
+        return jax.device_get(found)
+
+    stepped = jax.jit(with_gradients(functools.partial(FORMS[form][1], chunk=CHUNK)))
+    assert_as_exact(heads_split, stepped, operands(form, jnp.float32), f'{form}, split by heads', seeds=SEEDS)
+
+
+@pytest.mark.mesh(devices=2)
+def test_ttts_state_split_over_its_rows_is_as_exact_on_an_explicit_mesh():
+    """TTT-Linear on the chunked op under `jit` over two devices of an Explicit mesh, its entering state as
+    the op takes it, `[B, H, D + 1, D]`, alone split over its rows (a 7-wide memory's eight rows, four each,
+    the bias's the second part's last): its output, final state and every operand's gradient on par with
+    the token recurrence from float64 (check 1), where the op parted the memory's rows from the bias's on the
+    split axis and the partial slice was refused (the TTT re-queue's review)."""
+    from jax.sharding import AxisType, NamedSharding
+
+    width = 7
+    mesh = jax.make_mesh((2,), ('rows',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    run = jax.jit(with_gradients(functools.partial(ttt_packed, chunk=CHUNK)))
+
+    @as_given
+    def rows_split(query, key, value, weight, bias, eta, states, cotangent):
+        d_out, d_states = cotangent
+        whole = NamedSharding(mesh, P())
+        with jax.set_mesh(mesh):
+            placed = [jax.device_put(x, whole) for x in (query, key, value, weight, bias, eta)]
+            state = jax.device_put(np.concatenate(states, axis=2), NamedSharding(mesh, P(None, None, 'rows')))
+            packed = (jax.device_put(d_out, whole), jax.device_put(np.concatenate(d_states, axis=2), whole))
+            (out, final), *grads, d_state = jax.device_get(run(*placed, state, packed))
+        return (out, unpacked(final, width)), *grads, unpacked(d_state, width)
+
+    stepped = jax.jit(with_gradients(functools.partial(ttt_by_token, chunk=CHUNK)))
+    assert_as_exact(rows_split, stepped, operands('ttt', jnp.float32, width), 'ttt, its state split by rows',
+                    seeds=SEEDS)
 
 
 @pytest.mark.mesh(devices=2)
