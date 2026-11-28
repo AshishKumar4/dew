@@ -157,7 +157,7 @@ def _mgpu_load_chunk(padded_ref, stacked_ref, b, q, h, start, c_start, *, chunk:
                 mgpu_fragments.FragmentedArray(_registers=t_regs, _layout=p_mgpu, _is_signed=None))
 
     return plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(), plgpu.RefType(), *(scalar,) * 5),
+        arg_types=(mosaic.READ, mosaic.READ, *(scalar,) * 5),
         return_type=(out_ty, stat_ty, stat_ty),
     )(body)(padded_ref, stacked_ref, b, q, h, start, c_start)
 
@@ -212,7 +212,7 @@ def _mgpu_load_initial(init_m_ref, init_t_ref, init_acc_ref, b, h, q, c_start, *
                 mgpu_fragments.FragmentedArray(_registers=t_regs, _layout=t1_mgpu, _is_signed=None))
 
     return plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(), plgpu.RefType(), plgpu.RefType(), *(scalar,) * 4),
+        arg_types=(mosaic.READ, mosaic.READ, mosaic.READ, *(scalar,) * 4),
         return_type=(acc_ty, stat_ty, stat_ty),
     )(body)(init_m_ref, init_t_ref, init_acc_ref, b, h, q, c_start)
 
@@ -340,7 +340,7 @@ def _mgpu_load_output_param(param_ref, b, out_t, out_h, c_start, *, kind: Kind, 
         return mgpu_fragments.FragmentedArray(_registers=regs, _layout=t2_mgpu, _is_signed=is_signed)
 
     return plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(), *(scalar,) * 4),
+        arg_types=(mosaic.READ, *(scalar,) * 4),
         return_type=out_ty,
     )(body)(param_ref, b, out_t, out_h, c_start)
 
