@@ -62,6 +62,9 @@ class Emitted:
     index): outside its walks (`fixed`), and one step of a walk (`step`)."""
 
     roles: tuple["Role", ...]
+    sources: frozenset[int] = frozenset()
+    """The body's device buffers (its operands' and outputs' places among its inputs, `_Buffer`) its copies
+    read on every path its data may take (`Work.device_reads`')."""
 
     @property
     def fixed(self) -> Work:
@@ -117,20 +120,22 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     answers waits for what another warpgroup or an earlier trip of a loop lands on it (a producer's copies, a
     pipelined walk's next step's, `_Arrivals`), its roles counted again where a first count found any (row
     4123)."""
-    values = [_DEVICE if at in device else _barrier(var) for at, var in enumerate(body.invars)]
+    values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
+              for at, var in enumerate(body.invars)]
     arrivals = _Arrivals()
     laid = layouts(body) if forms in _KERNEL_FORMS.values() else {}
+    sources: set[int] = set()
 
     def counted() -> list[Role]:
         roles = []
         for index in range(warpgroups):
-            counting = _Counting(axis, index, forms=forms, arrivals=arrivals, laid=laid)
+            counting = _Counting(axis, index, forms=forms, arrivals=arrivals, laid=laid, sources=sources)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks)))
         return roles
 
     roles = counted()
-    return Emitted(tuple(counted() if arrivals.collected() else roles))
+    return Emitted(tuple(counted() if arrivals.collected() else roles), frozenset(sources))
 
 
 _DEVICE = object()
@@ -144,6 +149,21 @@ class _Barrier:
     lands on it another's wait reads (`_Arrivals`)."""
 
     allocated: jax_core.Var
+
+
+@dataclasses.dataclass(frozen=True)
+class _Buffer:
+    """A buffer in device memory as the count holds a kernel body's ref to it: its place `at` among the body's
+    inputs, so a copy reading it names it (`_Counting.sources`)."""
+
+    at: int
+
+
+def _buffer(var: jax_core.Var, at: int) -> _Buffer | None:
+    """`var` at `at` as a count holds it where it is a ref in device memory (`_Buffer`), else None."""
+    aval = var.aval
+    held = isinstance(aval, state_types.AbstractRef) and aval.memory_space == gpu_core.GMEM
+    return _Buffer(at) if held else None
 
 
 def _barrier(var: jax_core.Var) -> _Barrier | None:
@@ -610,11 +630,13 @@ class _Counting:
                  forms: Mapping | None = None, arrivals: _Arrivals | None = None, lanes: int | None = None,
                  hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
                  expansions: dict[int, tuple] | None = None, laid: Mapping | None = None,
-                 guaranteed: bool = True):
+                 guaranteed: bool = True, sources: set[int] | None = None):
         self.axis, self.index, self.warp, self.forms = axis, index, warp, forms
         # Whether every path its data may take runs it: none within an arm of a conditional its data decides,
         # whose copies' reads count none (`Work.device_reads`, a bound on a launch's rereads).
         self.guaranteed = guaranteed
+        # The device buffers its copies read on every path (`Emitted.sources`), every count's of a body alike.
+        self.sources = set() if sources is None else sources
         # Static work inside a loop, by its site: computed once outside every loop, as the compiler hoists
         # it, whichever trip or arm of whichever trial reaches it (`hoist`, row 12767), so every count within
         # that loop shares it; a conditional's arm outside every loop hoists into its own, its arm's (the
@@ -852,11 +874,7 @@ class _Counting:
             acc, lhs = equation.invars[0].aval, equation.invars[1].aval
             self.add(_tensor(lhs.dtype, 2 * acc.shape[0] * acc.shape[1] * lhs.shape[1]))
         elif primitive in _COPIES:
-            copied = _copied(equation)
-            # A copy its own predicate guards reads where the predicate holds: surely, where it is known true.
-            surely = not params.get("has_user_predicate") or _surely(values[-1])
-            read = copied if primitive is gpu.copy_gmem_to_smem_p and self.guaranteed and surely else 0
-            self.add(Work(device_bytes=copied, shared_bytes=copied, device_reads=read))
+            self.add(self.copy(equation, values))
         elif primitive in _TO_TENSOR_MEMORY:
             self.add(Work(shared_bytes=_smem_to_tmem_bytes(equation)))
         elif primitive is tpu.dma_start_p:
@@ -893,13 +911,22 @@ class _Counting:
         elif primitive is derivatives.marked_call_p and isinstance(params["kind"], _MARKS):
             return self.marked(params, values, given)
         elif (expanded := self.expanded(equation)) is not None:
-            # The expansion's constants are its trace's own.
-            inner, constants, taken = expanded
-            return self.run(inner, [values[at] for at in taken], constants, [given[at] for at in taken],
-                            [True] * len(constants))
+            return self.expansion(*expanded, values, given)
         elif primitive not in _FREE:
             raise Unpriced(f"no rule prices {primitive} in a kernel's body")
         return unknown
+
+    def copy(self, equation, values: list) -> Work:
+        """A copy between device and shared memory: its bytes each memory's (`_copied`), and those it reads
+        into shared memory where every path its data may take reads them (`Work.device_reads`), its source
+        among the buffers they read (`sources`): a copy its own predicate guards reads where the predicate
+        holds, surely where it is known true."""
+        copied = _copied(equation)
+        surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
+        read = copied if equation.primitive is gpu.copy_gmem_to_smem_p and self.guaranteed and surely else 0
+        if read and isinstance(values[0], _Buffer):
+            self.sources.add(values[0].at)
+        return Work(device_bytes=copied, shared_bytes=copied, device_reads=read)
 
     def marked(self, params, values: list, given: list[bool]) -> list:
         """A marked span a count reads by its kind: a rare span's verdict as its common value, False
@@ -917,8 +944,11 @@ class _Counting:
         return next((index for axis, index in found.items() if name in (axis, (axis,))), None)
 
     def scoped(self, equation, values: list, given: list[bool]) -> list:
-        """A scope (`run_scoped`): its body's leading inputs its operands, the rest the refs it allocates."""
+        """A scope (`run_scoped`): its operands the refs its body closes over, its constants where it holds
+        them so, else its leading inputs; the rest of its inputs the refs it allocates."""
         body = equation.params["jaxpr"]
+        if values and len(body.constvars) == len(values):
+            return self.run(body, list(map(_barrier, body.invars)), values, (), given)
         allocated = body.invars[len(values):]
         return self.run(body, [*values, *map(_barrier, allocated)], static=given)
 
@@ -949,7 +979,7 @@ class _Counting:
             trial = _Counting(self.axis, self.index, loops=len(self.loops) + 1, warp=self.warp,
                               forms=self.forms, arrivals=self.arrivals, lanes=self.lanes,
                               hoisted=self.hoisted, sites=self.sites, expansions=self.expansions,
-                              laid=self.laid, guaranteed=self.guaranteed)
+                              laid=self.laid, guaranteed=self.guaranteed, sources=self.sources)
             trial.run(body, inputs, static=static)
             self.arrivals.left(trial.landing)
             return trial
@@ -994,7 +1024,8 @@ class _Counting:
                                 forms=self.forms, arrivals=self.arrivals,
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
-                                expansions=self.expansions, laid=self.laid, guaranteed=self.guaranteed)
+                                expansions=self.expansions, laid=self.laid, guaranteed=self.guaranteed,
+                                sources=self.sources)
             counted.run(inner, barriers)
             if self.loops:
                 self.arrivals.left(counted.landing)
@@ -1043,12 +1074,20 @@ class _Counting:
             total = total + work
         return total
 
-    def expanded(self, equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int]] | None:
+    def expanded(self, equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None] | None:
         """`equation`'s expansion (`_expanded`), traced once for the count: a loop's trips and trials visit
         one, so its equations' sites (`hoist`) are one across them (the review of lane/toolkit 55ba7911d)."""
         if id(equation) not in self.expansions:
             self.expansions[id(equation)] = (equation, _expanded(equation))
         return self.expansions[id(equation)][1]
+
+    def expansion(self, inner: jax_core.Jaxpr, constants: Sequence, taken: Sequence[int] | None, values: list,
+                  given: list[bool]) -> list:
+        """An equation's expansion (`expanded`) run over the operands it `taken` (each where None), its
+        constants its trace's own."""
+        if taken is not None:
+            values, given = [values[at] for at in taken], [given[at] for at in taken]
+        return self.run(inner, values, constants, given, [True] * len(constants))
 
     def hoist(self, work: Work) -> None:
         """Static work (of the program's constants alone) at the equation being counted: inside a loop, its
@@ -1079,7 +1118,8 @@ class _Counting:
             trial = _Counting(self.axis, self.index, loops=len(self.loops), warp=self.warp,
                               forms=self.forms, arrivals=self.arrivals, lanes=self.lanes,
                               hoisted=self.hoisted if self.loops else {}, sites=self.sites,
-                              expansions=self.expansions, laid=self.laid, guaranteed=False)
+                              expansions=self.expansions, laid=self.laid, guaranteed=False,
+                              sources=self.sources)
             trial.run(branch, operands, static=given[1:])
             if self.loops:
                 self.arrivals.left(trial.landing)
@@ -1149,26 +1189,27 @@ _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, 
 where it leaves them unknown."""
 
 
-def _expanded(equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int]] | None:
+def _expanded(equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None] | None:
     """The program an equation runs as it lowers, where it is one of JAX's primitives' own, its constants,
-    and the equation's operands it takes, in order: a call's (`programs.called`); a high-level operation's
-    expansion as JAX lowers it (`programs.high_expansion`: a declared tangent's, a contraction whose
-    transpose it states), its literal operands its own values; the construct's own operation's value (the
-    algebra's law, `scaled.primitive`, as a kernel's lowering runs it: the decode merge's, `merged`). None
-    for any other."""
+    and the equation's operands it takes, in order (None: each): a call's (`programs.called`); a high-level
+    operation's expansion as JAX lowers it (`programs.high_expansion`: a declared tangent's, a contraction
+    whose transpose it states), its literal operands its own values, the others taken; the construct's own
+    operation's value (the algebra's law, `scaled.primitive`, as a kernel's lowering runs it: the decode
+    merge's, `merged`). None for any other."""
     # The law's module read here: `dew.algebra` reads this module's counts as it is imported (`cost`).
     from dew.algebra import scaled
 
-    every = range(len(equation.invars))
     if (inner := programs.called(equation)) is not None:
-        return inner, (), every
+        return inner, (), None
     if (expansion := programs.high_expansion(equation)) is not None:
-        return expansion, expansion.consts, [at for at in every
-                                             if not isinstance(equation.invars[at], jax_core.Literal)]
+        operands = equation.invars
+        literals = [at for at, operand in enumerate(operands) if isinstance(operand, jax_core.Literal)]
+        taken = [at for at in range(len(operands)) if at not in literals] if literals else None
+        return expansion, expansion.consts, taken
     if (made := scaled.MADE.get(equation.primitive)) is None:
         return None
     traced = jax.make_jaxpr(functools.partial(made[0], **equation.params))(*(v.aval for v in equation.invars))
-    return traced.jaxpr, traced.consts, every
+    return traced.jaxpr, traced.consts, None
 
 
 def _platform_branch(platforms) -> int:
@@ -1594,12 +1635,13 @@ def _launched(kernel, stated: Stated) -> "Launched":
     # The steps on its critical path: its longest program's walk where it states one, else their mean.
     walked = stated.steps / programs if stated.longest is None else stated.longest
 
-    # Its compulsory bytes the ones it states; its copies' reads past every buffer it holds, each whole once,
+    # Its compulsory bytes the ones it states; its copies' reads past every buffer they read, each whole once,
     # read again from the L2 (row 14180: a tile's repeated reads of an operand other programs read). Past
     # them all, so at most its rereads: a first read a statement omits is no reread (an operand's, an
-    # output's read back), nor a store or a reduction; a buffer read in part or written alone only hides
-    # another's.
-    footprint = stored(*(var.aval for var in (*kernel.invars, *kernel.outvars)))
+    # output's read back), nor a store or a reduction, and a buffer written alone hides none; one read in
+    # part only hides another's (row 14209).
+    body = _body(kernel)
+    footprint = stored(*(body.invars[at].aval for at in counted.sources))
     reads = counted.issued(lambda work: work.device_reads, stated.steps, programs)
     work = Work(**{unit: issued(unit) for unit in ISSUED_UNITS if unit != "issue_excess"},
                 device_bytes=stated.bytes_accessed, l2_bytes=max(0.0, reads - footprint),
