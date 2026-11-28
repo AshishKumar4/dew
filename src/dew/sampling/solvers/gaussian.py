@@ -8,6 +8,7 @@ import jax.numpy as jnp
 from flax import struct
 from jax import lax
 
+from dew.diffusion.schedules.discrete import DiscreteNoiseScheduler
 from dew.nn.precision import divided, scaled
 from dew.nn.programs import on_host
 
@@ -239,8 +240,11 @@ class TCD:
     gamma = `eta`. At eta 0 it
     is DDIM; at eta 1 the step goes through the clean end of the schedule.
     A tabulated schedule reads the intermediate time at its truncated
-    index, as the reference floors it. The last step of a walk lands on the
-    grid's end itself and takes no noise.
+    index, as the reference floors it: (1 - eta) t_next formed in float32,
+    the reference's width, at any walk's (90 at eta 0.3 is 63 there and 62
+    in float64). Any other schedule reads it at its own width, a continuous
+    one's interior time kept. The last step of a walk lands on the grid's
+    end itself and takes no noise.
     """
 
     eta: float = struct.field(pytree_node=False, default=0.3)
@@ -254,7 +258,7 @@ class TCD:
 
     def step(self, x, t, t_next, denoised, eps, state, key, process, denoise):
         alpha_s, sigma_s = process.rates(t_next, like=x)
-        alpha_mid, sigma_mid = process.rates((1 - self.eta) * t_next, like=x)
+        alpha_mid, sigma_mid = process.rates(self.middle(t_next, process), like=x)
         noised = alpha_mid * denoised + sigma_mid * eps
         if self.eta == 0:
             return noised, state
@@ -265,3 +269,12 @@ class TCD:
         # variance-exploding walk collapsed to zero.
         spread = jnp.sqrt(transition_variance((alpha_s, sigma_s), (alpha_mid, sigma_mid)))
         return ratio * noised + spread * noise, state
+
+    def middle(self, t_next, process):
+        """The time the deterministic step lands at, (1 - eta) `t_next`: formed in float32, the
+        reference's width, where `process`'s schedule truncates it to an index (train 1490's P-F4), at
+        `t_next`'s own width otherwise (a float64 walk's interior target, which float32 rounds to
+        another time)."""
+        if not isinstance(process.sampler_schedule, DiscreteNoiseScheduler):
+            return (1 - self.eta) * t_next
+        return ((1 - self.eta) * jnp.asarray(t_next, jnp.float32)).astype(jnp.result_type(t_next))
