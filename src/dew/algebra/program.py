@@ -174,7 +174,12 @@ def rewritten_program(closed: jcore.Jaxpr, *, saturation: Saturation) -> jcore.J
     compile). The pass's whole seconds are recorded (`_passed`)."""
     if not ALGEBRA.value.on:
         return closed
-    return _passed(closed, generation.numerics().forms == "accurate", saturation, kernels=True)
+    # Lowered as rewritten: no transformation differentiates past it (`fusion.LOWERED_AS_REWRITTEN`).
+    token = fusion.LOWERED_AS_REWRITTEN.set(True)
+    try:
+        return _passed(closed, generation.numerics().forms == "accurate", saturation, kernels=True)
+    finally:
+        fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
 class _Scope(NamedTuple):
@@ -220,12 +225,15 @@ def _scope_for(accurate: bool, saturation: Saturation, kernels: bool) -> _Scope:
     deriving = _deriving(accurate, saturation)
     if not kernels:
         return _Scope(deriving, None, None, structural_safe=True)
-    from dew._cache import KERNEL_CHOICES, KERNEL_PINS
+    from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS
     from dew._devices import deterministic_ops_requested
 
     base = fusion.base_context()
+    # Whether a reverse-only kernel may take a recognized call (`recognize._traced_taken`) is a kernel choice:
+    # a body rewritten at the compile point or under forward-mode attention is no as-traced body's.
     kernels_key = (base[0], generation.backend(), generation.assumption(), KERNEL_CHOICES.value,
-                   KERNEL_PINS.value, generation.draws(), deterministic_ops_requested())
+                   KERNEL_PINS.value, generation.draws(), deterministic_ops_requested(),
+                   fusion.LOWERED_AS_REWRITTEN.get(), FORWARD_MODE_ATTENTION.value)
     return _Scope(deriving, kernels_key, base, structural_safe=not _holds_retained_object(base))
 
 

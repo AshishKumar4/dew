@@ -2,6 +2,7 @@
 `tests/test_algebra_fusion.py` so each file prepares well under the GPU tier's train bound (row 12643):
 plain-program attention, norms, SwiGLU recognition, barrier refusals, and unwritten-region reporting."""
 
+import contextlib
 import functools
 
 import jax
@@ -449,6 +450,116 @@ def test_a_window_over_more_queries_than_keys_runs_the_template_where_every_row_
         rewritten = np.isnan(np.asarray(dew.jit(windowed_without_fill)(q, k, v), np.float32))
     assert written[:, keys + WINDOW - 1:].all() and not written[:, :keys + WINDOW - 1].any()
     np.testing.assert_array_equal(rewritten, written)
+
+
+def test_the_rows_a_window_reaches_are_those_whose_window_holds_a_key():
+    """`attention_masks.reaching_rows`, the number of leading query rows that see a key under a causal window
+    (recognition's reach, a number), against `visibility.visible`'s every query-key pair: the rows it counts
+    are exactly those whose causal window holds a key, None exactly where every row's does, at windows
+    shorter and longer than the keys (a NumPy one at int32's largest, which the keys' count plus wraps in its
+    own width) and queries before, at and past the keys' end; and `visible_rows`, the rows of a call without
+    a mask, says the same."""
+    from dew.nn.attention_masks import reaching_rows, visible_rows
+    from dew.nn.visibility import visible
+
+    for keys in (1, 5, 64):
+        for window in (None, 1, 3, 16, 100, np.int32(2**31 - 1)):
+            for queries in (1, keys, keys + 2, keys + 120):
+                truth = np.asarray(visible(np.arange(queries)[:, None], np.arange(keys)[None], causal=True,
+                                           window=window)).any(-1)
+                reaching = reaching_rows(keys, window)
+                counted = np.ones(queries, bool) if reaching is None else np.arange(queries) < reaching
+                np.testing.assert_array_equal(counted, truth)
+                assert (reaching is None) == (window is None)
+                rows = visible_rows(queries, keys, causal=True, sliding_window=window)
+                np.testing.assert_array_equal(
+                    np.ones(queries, bool) if rows is None else np.asarray(rows)[0, :, 0, 0], truth)
+
+
+def _kernels_taken(trace) -> list[str]:
+    """The attention kernels `trace()` writes calls of: its routes', or the GPU's this host refuses to write
+    (`Unlowerable`); none where the program runs as written."""
+    from dew.nn.kernels.selection import Unlowerable
+
+    try:
+        return _routes("attention", trace)
+    except Unlowerable as unlowered:
+        return [unlowered.kernel]
+
+
+@pytest.mark.parametrize(("form", "queries"), [("unmasked", 64), ("a causal window", 72)])
+def test_a_plain_programs_attention_differentiated_forward_takes_no_reverse_only_kernel(form, queries):
+    """`jax.jvp` of one retained `dew.jit(program)` over 64 keys, traced for any H100 whose call names cuDNN
+    (`generation.assumed`'s portable target, where cuDNN does not lower), which defines its reverse-mode
+    derivative alone (`attention_kernels.reverse_only`): the program is rewritten as it traces, a forward-mode
+    derivative taken past it, so cuDNN takes no call of it and its JVP traces as the program's as written does
+    (train 1515's P8-F1; 72 queries over a causal window the rectangular case), before and after the same jit
+    is traced under `forward_mode_attention`, where Dew's call supplies cuDNN's JVP and takes it, and at its
+    compile point (`trace`), past which nothing differentiates; and of a `dew.jit` around a `jax.jit` of the
+    program its own compile point's program shares, after that compile point."""
+    import dew
+    from dew.nn.attention import forward_mode_attention
+
+    program = unbiased if form == "unmasked" else FORMS[form][0]
+    shapes = (jax.ShapeDtypeStruct((2, queries, 4, 64), jnp.bfloat16),
+              *(jax.ShapeDtypeStruct((2, 64, 4, 64), jnp.bfloat16),) * 2)
+
+    def forward_of(jitted):
+        def traced():
+            return jax.make_jaxpr(lambda q, k, v: jax.jvp(jitted, (q, k, v), (q, k, v)))(*shapes)
+        return traced
+
+    with generation.assumed("sm90", portable=True), generation.chosen(attention="cudnn"):
+        held = dew.jit(program)
+        taken = [_kernels_taken(forward_of(held))]
+        with forward_mode_attention():
+            taken.append(_kernels_taken(forward_of(held)))
+        taken += [_kernels_taken(forward_of(held)), _kernels_taken(lambda: held.trace(*shapes)),
+                  _kernels_taken(forward_of(held))]
+        inner = jax.jit(program)
+        shared = dew.jit(lambda q, k, v: inner(q, k, v))
+        taken += [_kernels_taken(lambda: shared.trace(*shapes)), _kernels_taken(forward_of(shared))]
+    assert taken == [[], ["cudnn"], [], ["cudnn"], [], ["cudnn"], []]
+
+
+def a_plain_programs_forward_mode_attention_on_cudnn_is_on_par() -> None:
+    """On this GPU, its calls naming cuDNN: `jax.jvp` of a retained `dew.jit(unbiased)` in both orders, and of
+    a `dew.jit` around a `jax.jit(unbiased)` whose compile point's program ran first, outside
+    `forward_mode_attention` (the program as written, cuDNN taking none of it) and inside it (cuDNN's value,
+    the reference's JVP): its primal and tangent on par with the written program's JVP (check 1; train 1515's
+    P8-F1, cuDNN loading on no CPU host)."""
+    from contract_support import normal_drawn
+    from reference_error import assert_as_exact
+
+    import dew
+    from dew.nn.attention import forward_mode_attention
+
+    draw = normal_drawn(1515, *((2, 64, 4, 64),) * 6, dtype=jnp.bfloat16)
+
+    def written(q, k, v, dq, dk, dv):
+        return jax.jvp(unbiased, (q, k, v), (dq, dk, dv))
+
+    def truth(*arrays):
+        # jax.nn's softmax runs in float32 whatever its operands': the function written out at float64.
+        wide = [array.astype(jnp.float64) for array in arrays]
+        return jax.jvp(jax_nn_written(), tuple(wide[:3]), tuple(wide[3:]))
+
+    inner = jax.jit(unbiased)
+    shared = dew.jit(lambda q, k, v: inner(q, k, v))
+    with generation.chosen(attention="cudnn"):
+        shared(*draw(0)[:3])
+        for held, orders in ((dew.jit(unbiased), (False, True)), (dew.jit(unbiased), (True, False)),
+                             (shared, (False, True))):
+            def run(q, k, v, dq, dk, dv, held=held):
+                return jax.jvp(held, (q, k, v), (dq, dk, dv))
+
+            for supplied in orders:
+                with forward_mode_attention() if supplied else contextlib.nullcontext():
+                    routes = _routes("attention", lambda run=run: jax.jit(run).trace(*draw(0)))
+                    assert ("cudnn" in routes) == supplied, routes
+                    assert_as_exact(jax.jit(run), written, draw,
+                                    f"dew.jit's jvp {'in' if supplied else 'outside'} forward mode", seeds=4,
+                                    truth_fn=truth)
 
 
 def unbiased(q, k, v):
