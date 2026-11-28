@@ -148,17 +148,18 @@ def _sign_bit_nan(dtype) -> bool:
 
 
 def next_up(x: jax.Array) -> jax.Array:
-    """`x`'s neighbour toward +inf (`numpy.nextafter(x, inf)`), an integer step of its bits: a zero of either
-    sign the least positive subnormal, a negative value's word one less and any other finite value's one more;
-    +inf and a NaN themselves. Mosaic GPU's Warpgroup semantics lower no `nextafter` (upstream's, which Dew's
-    JAX build carries no rule for since 0.12.1), and its sign and zero are read from its bits, as a flushing
-    CPU's comparison reads a subnormal as zero (`stored_zero`)."""
+    """`x`'s neighbour toward +inf (`numpy.nextafter(x, inf)`), an integer step of its bits: -0 read as +0,
+    whose word plus one is the least positive subnormal, a negative value's word one less and any other's one
+    more; +inf and a NaN themselves. Mosaic GPU's Warpgroup semantics lower no `nextafter` (upstream's, which
+    Dew's JAX build carries no rule for since 0.12.1). No test of zero beside the sign's one word: XLA:CPU's
+    LLVM folds a word's test for either zero into a float comparison with zero, which its flush to zero reads
+    a subnormal as (jax 0.12.1: every subnormal stepped as zero)."""
     limits = jnp.finfo(x.dtype)
     words = _raw_word(x)
     unsigned = words.dtype.type
-    negative = words >= unsigned(1 << (limits.bits - 1))
-    stepped = jnp.where(negative, words - unsigned(1), words + unsigned(1))
-    stepped = jnp.where(stored_zero(x), unsigned(1), stepped)
+    sign = unsigned(1 << (limits.bits - 1))
+    words = jnp.where(words == sign, unsigned(0), words)
+    stepped = jnp.where(words >= sign, words - unsigned(1), words + unsigned(1))
     infinity = unsigned(((1 << limits.nexp) - 1) << limits.nmant)
     return jnp.where(jnp.isnan(x) | (words == infinity), x, jax.lax.bitcast_convert_type(stepped, x.dtype))
 
