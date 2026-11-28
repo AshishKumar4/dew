@@ -20,7 +20,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, NamedTuple, overload
+from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -1350,7 +1350,7 @@ def _region[Node: (Term, Skeleton)](closed: jcore.Jaxpr, ranges: Ranges,
                   _cast_identities(closed, env, read) if forms is Term else ())
 
 
-def equation_configs(ctx: jcore.JaxprEqnContext) -> dict[str, Any]:
+def equation_configs(ctx: jax_core.JaxprEqnContext) -> Mapping[str, object]:
     """The configs an equation was traced under, by name: JAX's `JaxprEqnContext.configs` (from 0.12.1 its
     one record of them, its fields gone), in the order `config.jaxpr_eqn_ctx_names()` names them."""
     return dict(zip(jax_config.jaxpr_eqn_ctx_names(), ctx.configs, strict=True))
@@ -1363,12 +1363,12 @@ def _config_place(name: str) -> int:
     return jax_config.jaxpr_eqn_ctx_names().index(name)
 
 
-def equation_mesh(ctx: jcore.JaxprEqnContext):
+def equation_mesh(ctx: jax_core.JaxprEqnContext):
     """The abstract mesh an equation was traced under (its context's `abstract_mesh_context_manager`)."""
     return ctx.configs[_config_place("abstract_mesh_context_manager")]
 
 
-def context_key(ctx: jcore.JaxprEqnContext) -> tuple:
+def context_key(ctx: jax_core.JaxprEqnContext) -> tuple:
     """An equation's context as plain data (`parameter_key`, a key across processes): its XLA metadata and
     each config it was traced under by name (`equation_configs`), a layout mode by its name, as an enum member
     is no data apart from its process."""

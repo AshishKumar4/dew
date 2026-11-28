@@ -71,7 +71,7 @@ def test_a_compiles_peak_holds_its_parameters_and_the_temporaries_it_reads_at_on
 def test_an_assignment_of_no_buffer_states_no_live_set():
     """A compile XLA stopped before optimizing, its entry arguments alone over its memory limit, states an
     assignment of its arguments' allocations and no buffer: it states no live set, not an empty one."""
-    assignment = empty_assignment()
+    assignment: Any = empty_assignment()
     allocation = assignment.buffer_allocations.add()
     allocation.index, allocation.size = 0, 256 * 256 * 4
     allocation.is_entry_computation_parameter, allocation.parameter_number = True, 0
