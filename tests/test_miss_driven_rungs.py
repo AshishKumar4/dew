@@ -58,10 +58,15 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
     'minimal' needs, its stack a layer at a time, asks 'save_dot_except_mlp' next, the rung its miss reads
     as dropping what it was short of (`RecomputeStatement`), passing over 'minimal', which drops too little,
     and is admitted there: two compiles, where the climb a rung at a time compiled 'minimal' between them.
-    Its stack scanned, or scanned reading a frozen base's rows where they lie under a LoRA adapter
-    (`decoder_stack._rows_recomputed`), the residuals at its peak are the scan's stacked outputs, which no
-    block's scope names (`dew.nn.protocols.RUNG_SCOPE`): the miss reads no rung, and the search climbs the
-    ladder in its order to the rung that fits, asking each once."""
+    Its stack scanned, the residuals at its peak are the scan's stacked outputs, which no block's scope
+    names (`dew.nn.protocols.RUNG_SCOPE`): the miss reads no rung, and the search climbs the ladder in its
+    order to the rung that fits, asking each once. Scanned reading a frozen base's rows where they lie
+    under a LoRA adapter (`decoder_stack._rows_recomputed`), its stacked MLP outputs are named by the
+    writes that fill them (gate_proj, up_proj: JAX 0.12.1.post3 names an anchored residual's producer, and
+    every buffer of a stack reads its loop's name, `live_buffers._alias_sets`), 128 MiB at its peak: its
+    whole schedule prices 'save_dot_except_mlp', which drops them alone, at 2.3 MB short of the miss and
+    'full' past it, so the search asks 'full' next and is admitted there, two compiles (the pricing reads
+    none of what XLA's own schedule of 'save_dot_except_mlp' frees besides)."""
     model = models.build("causal_transformer", vocab_size=256, emb_features=256, num_layers=4, num_heads=4,
                          num_kv_heads=2, head_dim=64, mlp_features=8192, max_seq_len=1024, dtype="bfloat16")
 
@@ -81,10 +86,11 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
         # Its devices between the two rungs' needs: 'minimal' misses there, 'save_dot_except_mlp' fits.
         assert dropping < lighter, (dropping, lighter)
         ahead, probes = ahead_at(None, (dropping + lighter) // 2)
-    assert ahead is not None and ahead.plan["remat"] == "save_dot_except_mlp", probes
+    admitted = "full" if stack == "rows" else "save_dot_except_mlp"
+    assert ahead is not None and ahead.plan["remat"] == admitted, probes
     asked = [probe["remat"] for probe in probes]
-    assert asked == ([None, "save_dot_except_mlp"] if stack == "plain"
-                     else [None, "minimal", "save_dot_except_mlp"]), probes
+    climbed = [None, "minimal", "save_dot_except_mlp"]
+    assert asked == (climbed if stack == "scanned" else [None, admitted]), probes
     assert [probe["fits"] for probe in probes] == [False] * (len(asked) - 1) + [True], probes
 
 

@@ -31,8 +31,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
-from collections.abc import Callable, Mapping
-from typing import Any, NamedTuple
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, NamedTuple, Protocol
 
 import jax
 
@@ -190,9 +190,6 @@ class Assignment:
         # Where each instruction runs in a trace (`scheduled`), built for the trace last read and kept.
         self.placing: tuple[Mapping[tuple[str, str], int], dict[int, int]] | None = None
         self.descended = provenance(compiled, argument)
-        # Each logical buffer's other positions, as XLA's must-alias analysis states them: a loop state's
-        # buffer's among them, at the while's output.
-        self.aliases: dict[int, list[Any]] = {}
         # Each instruction's users with the operand slot each reads it in (`readers`), built where an interval
         # or a loop's stack is read.
         self.uses: dict[int, list[tuple[Any, int]]] | None = None
@@ -200,10 +197,11 @@ class Assignment:
         self.bound: dict[tuple[int, int], int] | None = None
         # Each loop element's reading (`_Loops`), built where a buffer is described and kept.
         self.loops: _Loops | None = None
-        for alias in self.proto.buffer_aliases:
-            self.aliases.setdefault(alias.source_buffer_id, []).append(alias.location)
         self.types = hlo.pool().FindEnumTypeByName("xla.PrimitiveType")
         self.buffers = {buffer.id: buffer for buffer in self.proto.logical_buffers}
+        # Each logical buffer's other positions, as XLA's must-alias analysis states them: a loop state's
+        # buffer's among them, at the while's output (`_alias_sets`).
+        self.aliases = _alias_sets(self.proto)
         self.kinds = {allocation.index: _kind(allocation) for allocation in self.proto.buffer_allocations}
         self.parameters = {allocation.index: allocation.parameter_number
                            for allocation in self.proto.buffer_allocations
@@ -471,6 +469,39 @@ class Assignment:
                 "dims": tuple(None for _ in shape.dimensions) if dims is None else tuple(dims),
                 "stack": None if row is None else row.stack,
                 "filling": row is not None and row.filling}
+
+
+class _Position(Protocol):
+    """A position a `BufferAssignmentProto` states a buffer at (`LogicalBufferProto.Location`): the
+    instruction defining it and the index in its output."""
+
+    instruction_id: int
+    shape_index: Sequence[int]
+
+
+def _alias_sets(proto) -> dict[int, list[_Position]]:
+    """Each logical buffer of a `BufferAssignmentProto`'s positions its must-alias set holds, by its id: the
+    positions XLA states with a buffer (`buffer_aliases`) and the buffer's own, read by every buffer of the
+    set, each defined at one of them. XLA states a set under one of its buffers alone (JAX 0.12.1.post3's: a
+    scan's stack listed under its step's write, none under the zeros before the loop or the loop's state,
+    which then read no loop and no stack; row 14091's sm80 and sm90 twins)."""
+    stated: dict[int, list[_Position]] = {}
+    for alias in proto.buffer_aliases:
+        stated.setdefault(alias.source_buffer_id, []).append(alias.location)
+    buffers = {buffer.id: buffer for buffer in proto.logical_buffers}
+
+    def at(location: _Position) -> tuple[int, tuple[int, ...]]:
+        return location.instruction_id, tuple(location.shape_index)
+
+    defined = {at(buffer.defined_at): buffer.id for buffer in proto.logical_buffers}
+    sets: dict[int, dict[tuple[int, tuple[int, ...]], _Position]] = {}
+    for source, locations in stated.items():
+        held = [buffers[source].defined_at, *locations] if source in buffers else locations
+        for member in {source, *(defined[at(location)] for location in held if at(location) in defined)}:
+            positions = sets.setdefault(member, {})
+            for location in held:
+                positions.setdefault(at(location), location)
+    return {member: list(positions.values()) for member, positions in sets.items()}
 
 
 def _charged(events, assigned: dict[int, int], kinds: dict[str, int]) -> set[int]:
