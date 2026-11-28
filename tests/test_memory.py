@@ -28,6 +28,7 @@ from memory_support import (
     head_of,
     layer,
     packed,
+    with_cotangent,
     written,
 )
 from reference_error import assert_as_exact, with_gradients
@@ -103,12 +104,7 @@ def test_a_self_generated_target_carries_the_outer_gradient():
     (check 1). The inner gradient holds the target fixed; the outer one does not, so the value
     projection's gradient is not zero."""
     module = layer("self_modifying")
-    draw = drawn(module)
-
-    def draw_with_cotangent(seed: int):
-        cotangent = np.random.default_rng([1647, seed]).standard_normal((ROWS, LENGTH, WIDTH))
-        return *draw(seed), cotangent.astype(np.float32)
-
+    draw_with_cotangent = with_cotangent(drawn(module), 1647)
     run = jax.jit(with_gradients(lambda x, params: module.apply(params, x)))
     assert_as_exact(run, jax.jit(with_gradients(written(module, dtype=jnp.float32))), draw_with_cotangent,
                     "self-generated gradients", seeds=SEEDS["self-generated gradients"],
@@ -244,6 +240,45 @@ def test_a_mini_batched_memorys_gradients_are_the_token_paths(name):
                     seeds=SEEDS[f"{name} gradients"], truth_fn=run(layer(name, dtype=jnp.float64), by_tokens))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_mini_batched_memory_with_its_weights_placed_apart_is_as_exact_on_an_explicit_mesh():
+    """A TTT-Linear memory of one head on two devices of an Explicit tensor axis, its head's memory split by
+    its outputs (`head_0/down/kernel` placed `P(None, 'tensor')`) and its bias whole: over a call of one
+    document, which its mini-batched kernel takes, its output and the gradients of its stream and every weight
+    are the unsplit call's, on par against float64 (check 1), where the route joined the memory and its bias
+    into the op's one state as they were placed and the concatenation refused their two placements (train
+    1517's review)."""
+    from flax import traverse_util
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+    from reference_error import as_given
+
+    module = layer("ttt_linear").clone(heads=1)
+    mesh = jax.make_mesh((2,), ("tensor",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+
+    def run(memory):
+        return jax.jit(with_gradients(lambda x, params: memory.apply(params, x)))
+
+    def memory_kernel(path: tuple) -> bool:
+        return "head_0" in path and path[-2:] == ("down", "kernel")
+
+    unsplit = run(module)
+
+    @as_given
+    def split(x, params, cotangent):
+        flat = traverse_util.flatten_dict(params)
+        assert sum(map(memory_kernel, flat)) == 1, list(flat)
+        whole = NamedSharding(mesh, P())
+        with jax.set_mesh(mesh):
+            held = traverse_util.unflatten_dict({
+                path: jax.device_put(leaf, NamedSharding(mesh, P(None, "tensor")) if memory_kernel(path)
+                                     else whole) for path, leaf in flat.items()})
+            return jax.device_get(unsplit(jax.device_put(x, whole), held, jax.device_put(cotangent, whole)))
+
+    assert_as_exact(split, unsplit, with_cotangent(drawn(module), 1517),
+                    "ttt_linear, its memory split by outputs", seeds=SEEDS["ttt_linear gradients"],
+                    truth_fn=run(module.clone(dtype=jnp.float64)))
+
+
 def test_titans_linear_rate_takes_its_gradient_at_the_scale_the_token_path_does():
     """Titans' linear memory's learned rate takes a finite gradient over a call of one document wherever the
     token path's is finite: one float32 token, the memory at zero, the views `q = k = [1, 0]` and
@@ -282,6 +317,26 @@ def test_a_mini_batched_memorys_error_takes_its_residual_first(bias):
     params["params"]["head_0"]["norm"]["bias"] = jnp.asarray([-(2.0**100), 0.0], jnp.float32)
     for call in (PLAIN_CALL, packed(np.ones((1, 1), np.int32))):
         assert np.asarray(module.apply(params, x, call))[0, 0, 1] < 0
+
+
+@pytest.mark.parametrize(("epsilon", "memory", "expected"), [(0.0, [[1.0, 0.0], [0.0, 1.0]], [2.0, -1.0]),
+                                                           (-0.75, [[1.0, -1.0], [0.0, 0.0]], [3.0, -2.0])],
+                         ids=["no epsilon", "a negative epsilon"])
+def test_a_mini_batched_memorys_layer_norm_takes_its_epsilon_as_its_general_path_does(epsilon, memory,
+                                                                                     expected):
+    """A linear residual memory's layer norm takes its epsilon as given (`ResidualMemory(epsilon=...)`) over a
+    call of one document (TTT-Linear's on its mini-batched kernel) as on the token path: one token `[1, 0]`
+    read at rate zero through the identity, its readout `[1, 0]` at no epsilon normalized to `[1, -1]` and
+    output `[2, -1]`; through `[[1, -1], [0, 0]]`, its readout `[1, -1]`, variance one, at `-0.75` to
+    `[2, -2]` and `[3, -2]`; where the op's form refused an epsilon at zero or below that the kernel it
+    replaced took (the TTT re-queue's review)."""
+    module = linear_residual_memory(bias=True, epsilon=epsilon, chunk=1, rate=0.0)
+    x = jnp.asarray([[[1.0, 0.0]]], jnp.float32)
+    params = jax.tree.map(jnp.zeros_like, module.init(jax.random.key(0), x))
+    params["params"]["head_0"]["down"]["kernel"] = jnp.asarray(memory, jnp.float32)
+    params["params"]["head_0"]["norm"]["scale"] = jnp.ones((2,), jnp.float32)
+    for call in (PLAIN_CALL, packed(np.ones((1, 1), np.int32))):
+        np.testing.assert_array_equal(np.asarray(module.apply(params, x, call))[0, 0], expected)
 
 
 def linear_residual_memory(bias: bool, epsilon: float, chunk: int, rate: float) -> InContextMemory:
