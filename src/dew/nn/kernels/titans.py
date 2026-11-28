@@ -137,17 +137,17 @@ def placed_alike(affine, *operands):
 
 
 def prepared_operands(query, key, value, weight, bias, gates, state, shapes, scale=None, valid=None):
-    """A mini-batched memory's operands (`titans`, `ttt.ttt_linear`) in `at_least_fp32` of their dtype, heads
-    before tokens (`[B, H, T, D]`; `gates` each `[B, H, T]`), the inner loss's affine `[H, 1, D]` and the
-    entering states (zeros `[B, H, *shape]` of each of `shapes` where `state` is None), placed alike, the
-    state-writing keys' rows and heads first (an Explicit mesh's; `placed_alike`), and the states typed as
+    """A mini-batched memory's operands (`titans`, `recurrence_inner.chunked`) in `at_least_fp32` of their
+    dtype, heads before tokens (`[B, H, T, D]`; `gates` each `[B, H, T]`), the inner loss's affine `[H, 1, D]`
+    and the entering states (zeros `[B, H, *shape]` of each of `shapes` where `state` is None), placed alike,
+    the state-writing keys' rows and heads first (an Explicit mesh's; `placed_alike`), and the states typed as
     every operand writing them varies (a checked `shard_map`'s manual axes), as every step's states are, the
     queries, which read them alone, apart (a state left as it entered, replicated beside queries split, was
     typed split: train 1455's review); `(q, k, v, affine, gates, states)`, the queries times `scale` where
-    given. A token `valid` (`[B, T]`) marks absent zero in every operand before any product (its scale's
-    among them: an absent query of inf times its zero cotangent was NaN in the scale's gradient), and the
-    states typed as the mask varies too (one device's tokens absent, the other's live). One preparation for
-    both memories (train 1439's review)."""
+    given. A token `valid` (`[B, T]`) marks absent zero in every operand before any product (its scale's among
+    them: an absent query of inf times its zero cotangent was NaN in the scale's gradient), and the states
+    typed as the mask varies too (one device's tokens absent, the other's live). One preparation for both
+    memories (train 1439's review)."""
     work = at_least_fp32(jnp.result_type(query, key, value))
     present = None if valid is None else jnp.asarray(valid, bool)
 
