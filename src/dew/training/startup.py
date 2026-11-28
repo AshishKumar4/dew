@@ -186,39 +186,63 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
 
 def computation_differs[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", checkpoints: "Checkpoints",
                                          step: int, *, numerics: bool = True) -> list[str]:
-    """Where the computation `checkpoints`' `step` trained and `trainer`'s differ (`differing_records`):
-    their inference records and what their steps compute beside the model (`PhasePasses.training_record`,
-    a pass count's sampled law among it, row 10783), the numerics its programs ran under among it, unless
-    `numerics` is False (its run admitted them already, `refuse_other_computation`)."""
-    training, now = checkpoints.training(step), trainer.phase_passes.training_record(trainer.objective)
-    fields = ("numerics", "products")
-    # A law or a phase's passes the checkpoint records binds a run that states none: a fixed-pass resume
-    # would stop drawing, an unphased or a sampled one run other passes in the phase it lands in (row 14126;
-    # a checkpoint that records none, an older one's, any run resumes).
-    dropped = [f"training.{field}" for field in ("sampled_passes", "phase_passes")
-               if isinstance(training, dict) and field in training and field not in now]
-    # Its numerics compared as they computed (`numerics_differs`, where they are), the rest of its record as
-    # it reads.
-    saved = ({name: value for name, value in training.items() if name not in fields}
-             if isinstance(training, dict) else training)
-    return (differing_records(checkpoints.artifact(step), trainer._artifact(), saved, now) + dropped
+    """Where the computation `checkpoints`' `step` trained and `trainer`'s differ: their inference records
+    (`differing_records`) and what their steps compute beside the model (`training_differs` of its
+    `PhasePasses.training_record`, a pass count's sampled law among it, row 10783), the numerics its programs
+    ran under among it, unless `numerics` is False (its run admitted them already,
+    `refuse_other_computation`)."""
+    return (differing_records(checkpoints.artifact(step), trainer._artifact(), None, None)
+            + training_differs(checkpoints.training(step),
+                               trainer.phase_passes.training_record(trainer.objective), numerics=numerics))
+
+
+def training_differs(training: JSON, now: dict[str, JSON], *, numerics: bool = True) -> list[str]:
+    """Where a checkpoint's training record `training` and a run's `now` differ
+    (`PhasePasses.training_record`, or its passes alone, `passes_record`, which a run states as it is built,
+    before its start is laid out):
+    each field both state, the passes over the phases its run trained alone, each law or count it binds that
+    `now` drops, and the numerics its programs ran under unless `numerics` is False."""
+    from dew.training.phase_passes import trained_counts
+
+    match training:
+        case dict():
+            # A law or a phase's passes the checkpoint records binds a run that states none: a fixed-pass
+            # resume would stop drawing, an unphased or a sampled one run other passes in the phase it lands
+            # in (row 14126; a checkpoint that records none, an older one's, any run resumes).
+            dropped = [f"training.{field}" for field in ("sampled_passes", "phase_passes")
+                       if field in training and field not in now]
+            # The passes of the phases its run trained alone, those the checkpoint records
+            # (`PhasePasses.trained`): a resume may append phases, or change one its run has not trained, as
+            # its data's position allows; one that changes or drops a phase its run trained computes another
+            # step (train 1490's P-F3, 1504's F4).
+            match training.get("phase_passes"), now.get("phase_passes"):
+                case list() as saved_counts, list() as counts:
+                    now = {**now, "phase_passes": trained_counts(saved_counts, counts)}
+            # Its numerics compared as they computed (`numerics_differs`, where they are), the rest of its
+            # record as it reads.
+            saved: JSON = {name: value for name, value in training.items()
+                           if name not in ("numerics", "products")}
+        case _:
+            dropped, saved = [], training
+    return (differing_records(None, None, saved, now) + dropped
             + (numerics_differs(training) if numerics else []))
 
 
 def refuse_other_computation[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]",
                                                checkpoints: "Checkpoints", step: int, *,
-                                               numerics_of: JSON | None = None,
+                                               training: JSON | None = None,
                                                numerics_admitted: bool = False) -> None:
     """Refuse `trainer`'s resume of `checkpoints`' `step` where they compute otherwise
     (`computation_differs`), read under the numerics its steps trace under (`under_numerics`): the
-    trainer's own admission. A configured run takes its numerics' part alone (`numerics_differs` of the
-    step's training record `numerics_of`, read once) before it replaces its record (`RunConfig.train`, row
-    13708), the rest once its start is laid out as the checkpoint's, its numerics then not compared again
-    (`numerics_admitted`)."""
+    trainer's own admission. A configured run takes the part its step's training record `training` states
+    of what a run states as it is built, its numerics and its passes (`training_differs` of its
+    `PhasePasses.passes_record`), before it replaces its record (`RunConfig.train`, row 13708; train 1504's
+    F3 review: a refused change of a trained phase's passes had replaced it), the rest once its start is laid
+    out as the checkpoint's, its numerics then not compared again (`numerics_admitted`)."""
     from dew.training.distributed import under_numerics
 
     with under_numerics(trainer.numerics):
-        differs = (numerics_differs(numerics_of) if numerics_of is not None
+        differs = (training_differs(training, trainer.phase_passes.passes_record()) if training is not None
                    else computation_differs(trainer, checkpoints, step, numerics=not numerics_admitted))
     if differs:
         raise ValueError(f"the checkpoint at step {step} in {checkpoints.directory} trained another "

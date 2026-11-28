@@ -1025,6 +1025,11 @@ class LiveProfile:
                 return interval.end
             ends = backward if backward is not None and interval.start < backward else interval.end + 1
             read = [position for position, op_name in uses if forward_made(op_name) and position < ends]
+            if interval.stack is not None:
+                # A scan's stack is its loop's, recomputed by no rung: every read of it but the backward's,
+                # past the backward's start too, is one the stack is built for (train 1497's F2: a forward's
+                # read inside the backward cut, a 90-byte peak priced at 70).
+                read = [position for position, op_name in uses if not backward_made(op_name)]
             return max(read, default=interval.start) + 1
 
         def read_by(interval: LiveInterval, backward: bool) -> bool:
