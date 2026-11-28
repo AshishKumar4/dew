@@ -61,8 +61,15 @@ TPU_ALGORITHMS = {jax.lax.DotAlgorithmPreset.BF16_BF16_F32: "DEFAULT",
 """The dot algorithms XLA:TPU compiles, each as the precision it lowers to (`TPU_PASSES`'): over fp32
 operands on a v5e, the bfloat16 preset as the default's one pass, X3 as `operand_precision={high,high}` and
 X6 as `{highest,highest}`. It refuses every other preset, F16's, BF16_BF16_BF16, X9, TF32's, F32_F32_F32 and
-F64's ("UNIMPLEMENTED: Dot algorithm ... is not supported"; measurement M-JS-160, row 10845), and no other
-algorithm is shown to compile there."""
+F64's ("UNIMPLEMENTED: Dot algorithm ... is not supported"; measurement M-JS-160, row 10845), and compiles no
+other but the FP8 splits Dew takes none of (`TPU_UNTAKEN`)."""
+
+TPU_UNTAKEN = frozenset({jax.lax.DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X3,
+                         jax.lax.DotAlgorithmPreset.F8E4M3FN_F8E4M3FN_F32_X4})
+"""The dot algorithms libtpu compiles for fp32 operands on a v5e that Dew takes neither of: libtpu 0.0.53
+(jax 0.12.1's) compiles both FP8 splits, whose lowering and rate there are unmeasured, a v5e having no FP8
+matrix units; run as bfloat16 passes, BF16_BF16_F32_X3 holds more bits at no more passes, so neither is ever
+the cheapest an admission keeps. Absent from `TPU_ALGORITHMS`, each is priced at no rate (`_UNRUN`)."""
 
 _UNRUN = "unpriced_operations"
 """The `Work` field an algorithm its target does not run is told in (`TPU_ALGORITHMS`): work at no rate, so

@@ -278,14 +278,17 @@ def test_a_tpus_product_precision_is_an_algorithm_xla_tpu_compiles(target_name):
 
 @pytest.mark.parametrize("target_name", TPU_TOPOLOGIES)
 def test_the_algorithms_xla_tpu_runs_are_those_libtpu_compiles(target_name):
-    """The dot algorithms priced as XLA:TPU runs them (`product.TPU_ALGORITHMS`) are exactly those of a
-    float32 product JAX states (`programs.dot_algorithms`) that libtpu compiles for the TPU: the table
-    `product_precision` takes its TPU algorithms from is held to the compiler, not to a measurement's
-    copy."""
-    from dew.nn.kernels.templates.product import TPU_ALGORITHMS
+    """The dot algorithms priced as XLA:TPU runs them (`product.TPU_ALGORITHMS`) and those Dew takes none of
+    (`product.TPU_UNTAKEN`), apart, are exactly those of a float32 product JAX states
+    (`programs.dot_algorithms`) that libtpu compiles for the TPU: the table `product_precision` takes its TPU
+    algorithms from is held to the compiler, not to a measurement's copy, and an algorithm a later libtpu
+    compiles is named in one or the other."""
+    from dew.nn.kernels.templates.product import TPU_ALGORITHMS, TPU_UNTAKEN
 
     found = programs.dot_algorithms(jnp.dtype(jnp.float32))
-    assert {preset for preset in found if _compiles_on_a_tpu(target_name, preset)} == set(TPU_ALGORITHMS)
+    compiled = {preset for preset in found if _compiles_on_a_tpu(target_name, preset)}
+    assert TPU_UNTAKEN.isdisjoint(TPU_ALGORITHMS)
+    assert compiled == set(TPU_ALGORITHMS) | TPU_UNTAKEN
 
 def cancelled(seed):
     """Terms near a hundred million, a term of unit size, and the first's negation: a sum whose large terms
