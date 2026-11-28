@@ -2030,7 +2030,9 @@ def test_programs_compiled_at_once_are_the_ones_compiled_in_turn():
     programs apart: those lowered in distinct MLIR contexts (here, each on a thread of its own, as JAX lowers
     a thread's programs in one) and those sharing one alike, whose compiles JAX's cache key reads without
     writing their context from 0.12.0.1.post54; each program compiled once (`Compiles`' events). Each
-    executable's output is bitwise its own program's compiled by JAX (`Lowered.compile`): one module, one
+    executable's output is bitwise its own program's compiled by JAX (`Lowered.compile`) under the options
+    Dew compiles it with for its target (`report.targeted`: a lane's fp32 products at HIGHEST take cuBLAS's
+    GEMM, `triton_wrong`, where JAX 0.12.1's XLA keeps Triton's under deterministic ops): one module, one
     compiler, one executable's arithmetic."""
     import threading
 
@@ -2062,7 +2064,8 @@ def test_programs_compiled_at_once_are_the_ones_compiled_in_turn():
                                 for executables in (together, alone)]))
     # JAX's own compiles after every counted one, none of them a cache entry those read.
     for lowerings, outputs in ran:
-        expected = [np.asarray(lowered.compile()(x, y)) for lowered in lowerings]
+        expected = [np.asarray(lowered.compile(report.targeted(lowered, None))(x, y))
+                    for lowered in lowerings]
         for got in outputs:
             for value, want in zip(got, expected, strict=True):
                 np.testing.assert_array_equal(value, want)
