@@ -132,9 +132,9 @@ def device_groups(module: NativeModule) -> dict[str, tuple[tuple[int, ...], ...]
     for computation in module.computations():
         for instruction in computation.instructions():
             if (pairs := instruction.source_target_pairs()) is not None:
-                found[instruction.name()] = tuple(tuple(pair) for pair in pairs)
+                found[instruction.name] = tuple(tuple(pair) for pair in pairs)
             elif (groups := instruction.replica_groups()) is not None:
-                found[instruction.name()] = tuple(tuple(group) for group in groups)
+                found[instruction.name] = tuple(tuple(group) for group in groups)
     return found
 
 
