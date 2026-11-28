@@ -183,6 +183,10 @@ class Assignment:
         self.computations = {computation.id: computation for computation in compiled.computations}
         self.computation_of = {instruction.id: computation.name for computation in compiled.computations
                                for instruction in computation.instructions}
+        # Each computation's instructions in the order the module's schedule runs them, where it states one.
+        self.sequences = [list(sequence.instruction_ids) for sequence in compiled.schedule.sequences.values()]
+        # Where each instruction runs in a trace (`scheduled`), built for the trace last read and kept.
+        self.placing: tuple[Mapping[tuple[str, str], int], dict[int, int]] | None = None
         self.descended = provenance(compiled, argument)
         # Each logical buffer's other positions, as XLA's must-alias analysis states them: a loop state's
         # buffer's among them, at the while's output.
@@ -268,16 +272,18 @@ class Assignment:
                                    trace=trace, timeline=timeline, whole=simulated.whole_module_simulation,
                                    complete=complete[allocation], start=start, end=end, buffer=buffer,
                                    storage=storages[buffer], charged=buffer in charged,
-                                   uses=self.used(buffer, ran))
+                                   uses=self.used(buffer, ran, end))
                       for buffer, start, end in spans
                       if buffer in sizes and (described := self.described(buffer, allocation)) is not None]
         return tuple(found)
 
-    def used(self, buffer_id: int, ran: Mapping[tuple[str, str], int]) -> tuple[tuple[int, str], ...]:
+    def used(self, buffer_id: int, ran: Mapping[tuple[str, str], int], freed: int | None = None
+             ) -> tuple[tuple[int, str], ...]:
         """Where in a trace (`ran`: each instruction's position in it) the instructions reading logical
         buffer `buffer_id`'s value run, with their `op_name`s: its defining instruction's readers, a tuple
         element's through the getter of its index, a view's through its readers; a reader the trace states
-        no event of is none of them (`UNPLACED`). A fusion of no op_name of its own reads it, at its own
+        no event of where its schedule runs it (`scheduled`), at most where the trace frees the value
+        (`freed`, where given). A fusion of no op_name of its own reads it, at its own
         position, as the fused ops reading the operand slots it takes the value in: through views, tuple
         slots and nested fusions, a nested fusion's result its caller's where its root passes the value
         on; "" where a path reaches no name, a read no phase is told of (trains 1406 and 1427)."""
@@ -299,7 +305,7 @@ class Assignment:
             if not users and value != made:
                 found.update(self.left(value, within, inside, ran, reading))
             for user, slot in users:
-                found.update(self.read_by(user, slot, within, inside, ran, reading))
+                found.update(self.read_by(user, slot, within, inside, ran, reading, freed))
         return tuple(sorted(found))
 
     def readers(self):
@@ -313,9 +319,11 @@ class Assignment:
         return self.uses
 
     def read_by(self, user, slot: int, within: tuple[int, ...], inside: tuple[int, ...],
-                ran: Mapping[tuple[str, str], int], reading: list) -> list[tuple[int, str]]:
+                ran: Mapping[tuple[str, str], int], reading: list, freed: int | None = None
+                ) -> list[tuple[int, str]]:
         """What `user`, reading the value at its operand `slot` (`within` its index there), reads it as,
-        queuing on `reading` where it passes the value on (`used`)."""
+        queuing on `reading` where it passes the value on (`used`); a reader of no event at most where the
+        trace frees the value (`freed`)."""
         if within and user.opcode == "get-tuple-element":
             # A getter of the value's slot passes it on, of another reads none of it; a named one inside a
             # fusion a read of its own phase besides, as a named view is (train 1437's review).
@@ -346,14 +354,44 @@ class Assignment:
             return named
         key = (self.computation_of[user.id], user.name)
         if key not in ran:
-            # A reader the trace places no buffer for (a view of its operand, a bitcast, a tuple packing it at
-            # its slot): its readers read the value through it.
-            reading.append((user.id, (slot, *within) if packed else (), inside))
+            # A reader the trace places no buffer for that passes the value on in place (a bitcast, a tuple
+            # packing it at its slot, a barrier passing its tuple on): its readers read the value through it.
+            # Any other, a copy writing past the heap among them, reads it where its schedule runs it, at
+            # most where the trace frees the value, as a reader runs before its operand is freed
+            # (`scheduled`; train 1497's F2: a gradient's fusion writing past the heap, followed as a view,
+            # dropped its read; its review: placed past the value's free).
+            if packed or user.opcode in ("bitcast", "bitcast-convert"):
+                reading.append((user.id, (slot, *within) if packed else (), inside))
+            elif user.opcode == "optimization-barrier":
+                reading.append((user.id, within, inside))
+            else:
+                position = self.scheduled(user, ran)
+                if freed is not None and position != UNPLACED:
+                    position = min(position, freed)
+                return [(position, user.metadata.op_name)]
             return []
         if user.metadata.op_name or user.opcode != "fusion":
             return [(ran[key], user.metadata.op_name)]
         reading.append((self.parameter(user, slot), within, (user.id,)))
         return []
+
+    def scheduled(self, user, ran: Mapping[tuple[str, str], int]) -> int:
+        """Where `user`, an op the trace `ran` places no buffer for (one writing past the simulated heap: a
+        live-out gradient's fusion), runs: just before the next op its computation's schedule runs that the
+        trace places, which it runs ahead of (a forward's read ahead of the backward's first buffer, read as
+        the forward's; review of train 1497's F2); UNPLACED where the module states no schedule or no such op
+        follows it."""
+        if self.placing is None or self.placing[0] is not ran:
+            placed: dict[int, int] = {}
+            for sequence in self.sequences:
+                following = UNPLACED
+                for instruction_id in reversed(sequence):
+                    key = (self.computation_of[instruction_id], self.instructions[instruction_id].name)
+                    following = ran.get(key, following)
+                    placed[instruction_id] = following
+            self.placing = (ran, placed)
+        following = self.placing[1].get(user.id, UNPLACED)
+        return following if following == UNPLACED else following - 1
 
     def left(self, value: int, within: tuple[int, ...], inside: tuple[int, ...],
              ran: Mapping[tuple[str, str], int], reading: list) -> list[tuple[int, str]]:

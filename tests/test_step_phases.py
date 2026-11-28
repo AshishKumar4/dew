@@ -14,7 +14,15 @@ import optax
 import pytest
 from affine_run import FEATURES, Affine
 from test_chain_compile import Tokens
-from test_data_mixtures import READ, Indexed, assert_same, checkpointed_trainer, ids as batch_ids, parameters
+from test_data_mixtures import (
+    READ,
+    Indexed,
+    assert_same,
+    checkpointed_trainer,
+    ids as batch_ids,
+    parameters,
+    taken,
+)
 
 from dew.batch import PHASE, VALID_ROWS, Phase
 from dew.data import Memory, Phase as DataPhase, Steps, mix, phases
@@ -259,6 +267,22 @@ def test_phases_that_read_a_corpus_alone_continue_it_across_their_boundary(read_
     resumes_as_read(loader, whole, (2, 3, 4, 6))
 
 
+def read_each_its_own(corpus, read_as: str = "streamed") -> None:
+    """Two phases on the step clock, the first two steps reading `corpus(1)` and the next two `corpus(2)`
+    (ids 1000 and 2000 on), read `read_as` (streamed, or in one global order: indexed, or held in memory,
+    whose staged phases read the rows the read made of each store): each phase its own records, the
+    second's from its own start, where one cursor or one tally for both continued past the records the
+    first phase read."""
+    loader = compile(phases(DataPhase(corpus(1), Steps(2)), DataPhase(corpus(2))), read=read_as,
+                     loading=READ)
+    batches, stream = read(loader, 4)
+    assert isinstance(stream, Closeable)
+    stream.close()
+    assert {id_ // 1000 for ids, phase in batches[:2] for id_ in ids} == {1}
+    assert {id_ // 1000 for ids, phase in batches[2:] for id_ in ids} == {2}
+    assert batches[2][0][0] == 2000
+
+
 def test_phases_reading_two_unnamed_grain_corpora_of_one_length_read_each_its_own():
     """Two phases on the step clock each reading its own unnamed Grain corpus, of one length and alike in
     every stated field, read streamed: each phase its own records, the two no shared corpus (row 14119:
@@ -271,13 +295,71 @@ def test_phases_reading_two_unnamed_grain_corpora_of_one_length_read_each_its_ow
         held = [{"id": np.int32(1000 * tag + index), "length": np.int32(4)} for index in range(48)]
         return from_grain(grain.MapDataset.source(held)).map(Tokens()).repeat().batch(tokens=64)
 
-    loader = compile(phases(DataPhase(corpus(1), Steps(2)), DataPhase(corpus(2))), read="streamed",
-                     loading=READ)
-    batches, stream = read(loader, 4)
+    read_each_its_own(corpus)
+
+
+@pytest.mark.parametrize("read_as", ["streamed", "indexed", "memory"])
+def test_phases_reading_two_unnamed_torch_corpora_of_one_class_read_each_its_own(read_as):
+    """Two phases on the step clock each reading its own unnamed torch dataset, of one class and length and
+    alike in every stated field, their descriptions alike (an unnamed store's is its type's), read streamed
+    or in one global order, indexed or held in memory: each phase its own records, the two no shared corpus
+    (train 1490's P-F7: read as one corpus by their descriptions, the second phase continuing the first's;
+    train 1504's F5: the global order's tally by description)."""
+    import torch
+
+    from dew.data import from_torch
+
+    class Rows(torch.utils.data.Dataset):
+        def __init__(self, first: int):
+            self.first = first
+
+        def __len__(self):
+            return 48
+
+        def __getitem__(self, index):
+            return {"id": np.int32(self.first + index), "length": np.int32(4)}
+
+    def corpus(tag: int):
+        return from_torch(Rows(1000 * tag)).map(Tokens()).repeat().batch(tokens=64)
+
+    read_each_its_own(corpus, read_as)
+
+
+def test_phases_reading_one_unindexed_file_provisioned_as_they_read_continue_it(tmp_path):
+    """Two phases on the step clock reading one JSON-lines file that holds no offset index yet, each its own
+    copy of the store, read indexed and provisioned as the run is prepared: the second continues the file
+    where the first left it, each corpus keyed once its store is prepared (train 1504's F5 review: looked
+    up again by its provisioned content, the first's store was no key; keyed before it, the second's copy
+    stated another content than the first's); and a read stopped in the second phase, resumed by a run
+    compiled again over the indexed file (a resume's, its stores prepared already), reads on as the read
+    never stopped does."""
+    from dew.data import Files
+
+    (tmp_path / "rows.jsonl").write_text("".join(f'{{"id": {index}}}\n' for index in range(16)))
+
+    def compiled():
+        def corpus():
+            return Pipeline(Files(str(tmp_path / "rows.jsonl"))).repeat().batch(2)
+
+        return compile(phases(DataPhase(corpus(), Steps(2)), DataPhase(corpus())), read="indexed",
+                       provision=True, loading=READ)
+
+    loader = compiled()
+    whole, stream = read(loader, 4)
     assert isinstance(stream, Closeable)
     stream.close()
-    assert {id_ // 1000 for ids, phase in batches[:2] for id_ in ids} == {1}
-    assert {id_ // 1000 for ids, phase in batches[2:] for id_ in ids} == {2}
+    assert [ids for ids, _ in whole] == [[0, 1], [2, 3], [4, 5], [6, 7]]
+    head, stopped = read(loader, 3)
+    assert isinstance(stopped, Checkpointable) and isinstance(stopped, Closeable)
+    saved = stopped.get_state()
+    stopped.close()
+    warm = compiled()
+    resumed = warm.train(DataPartition())
+    assert isinstance(resumed, Checkpointable) and isinstance(resumed, Closeable)
+    resumed.set_state(saved)
+    rest, _ = read(warm, 1, resumed)
+    resumed.close()
+    assert head + rest == whole
 
 
 def reused_unnamed_phases(appended: bool = False):
@@ -604,3 +686,68 @@ def test_phases_batched_outside_themselves_read_as_they_did():
                   DataPhase(Pipeline(Memory(Indexed(2, 16))).batch(8)))
     assert _endless_ids(once.repeat(1), 4) == [list(range(1000, 1008)), list(range(2000, 2008)),
                                                list(range(2008, 2016))]
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_store_mixed_under_two_names_is_two_corpora_each_continued_past_its_own_draws(read):
+    """One store mixed under two names, each read on from its start, its first phase a batch of two: each
+    name drew its first record, so the next phase, reading it alone under one of them, continues that one
+    at its second, the other's draw none of its own (train 1504's F5 review: keyed by the store alone, the
+    two names' draws were summed and its second record lost)."""
+    rows = Memory(Indexed(1, 16))
+    first = mix([Pipeline(rows, name="left").repeat(), Pipeline(rows, name="right").repeat()]).batch(2)
+    again = Pipeline(rows, name="left").repeat().batch(2)
+    loader = compile(phases(DataPhase(first, Steps(1)), DataPhase(again)), read=read, loading=READ)
+    steps = taken(loader.train(DataPartition()), 2)
+    assert sorted(steps[0]) == [1000, 1000]
+    assert steps[1] == [1001, 1002]
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_corpus_its_phases_batch_unrepeated_continues_in_the_next_from_its_records(read):
+    """One corpus its two phases each batch with no repeat of their own: the next phase continues it from
+    the first record the first left, its continuation repeated and sliced before its batch, in records
+    (train 1504's F5 review: written after the batch, it was refused at the start, a slice after a
+    batch)."""
+    rows = Memory(Indexed(1, 8))
+    loader = compile(phases(DataPhase(Pipeline(rows, name="a").batch(2), Steps(1)),
+                            DataPhase(Pipeline(rows, name="a").batch(2))), read=read, loading=READ)
+    assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1002, 1003], [1004, 1005]]
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_corpus_a_phase_reads_a_prefix_of_continues_in_the_next_where_the_prefix_left_it(read):
+    """One corpus its first phase reads the first four records of (`take`), a step of two, and its next
+    phase reads whole: the next continues it at its third record, a prefix's places its whole's (train 1504's
+    F5 review: keyed by the steps before its placement, the prefix was another corpus, read again from its
+    start)."""
+    rows = Memory(Indexed(1, 8))
+    loader = compile(phases(DataPhase(Pipeline(rows, name="a").take(4).batch(2), Steps(1)),
+                            DataPhase(Pipeline(rows, name="a").batch(2))), read=read, loading=READ)
+    assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1002, 1003], [1004, 1005]]
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_store_two_phases_batch_and_then_repeat_under_two_names_reads_each_from_its_start(read):
+    """One store two phases read under two names, each batching it and then repeating its batches: two
+    corpora, the next phase reading its own from its start (train 1504's F5 review: keyed by the store
+    alone, the next was continued by a slice of records past its batches' repeat, refused)."""
+    rows = Memory(Indexed(1, 8))
+    loader = compile(phases(DataPhase(Pipeline(rows, name="a").batch(2).repeat(), Steps(1)),
+                            DataPhase(Pipeline(rows, name="b").batch(2).repeat())), read=read, loading=READ)
+    assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1000, 1001], [1002, 1003]]
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_phase_continuing_a_corpus_under_a_repeat_its_phases_share_reads_it_on(read):
+    """Two phases under steps they share, `.shuffle(0).repeat()` above them as recipes/lm/rigel.py writes its
+    phases: the first mixes two corpora (ids 1000 and 2000 on), the second reads the first alone, continued
+    past what the first trained, its read endless before the shared repeat, which repeats it as it is: the
+    second reads that corpus's records alone (train 1504's F5 review: the continuation's repeat under the
+    shared one was refused by Grain, an endless read repeated)."""
+    first, second = Memory(Indexed(1, 16)), Memory(Indexed(2, 16))
+    read_as = phases(DataPhase(mix([Pipeline(first, name="a"), Pipeline(second, name="b")]), Steps(1)),
+                     DataPhase(Pipeline(first, name="a"))).shuffle(0).repeat().batch(2)
+    loader = compile(read_as, read=read, loading=READ)
+    steps = taken(loader.train(DataPartition()), 3)
+    assert all(1000 <= record < 1016 for step in steps[1:] for record in step), steps
