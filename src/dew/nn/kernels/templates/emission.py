@@ -56,6 +56,17 @@ class Unpriced(ValueError):
     """A primitive in a kernel's body no rule of `emitted` prices."""
 
 
+def priced(jaxpr: jax_core.Jaxpr) -> bool:
+    """Whether `emitted` prices every operation of `jaxpr`, a hook's as its launch's body runs it: what admits
+    a hook to a launch whose cost its body's count states (`hooks.lowers`), so no launch admits an operation
+    its count then refuses (the review of Train 1517: an epilogue's `tan`)."""
+    try:
+        emitted(jaxpr, 1, None)
+    except Unpriced:
+        return False
+    return True
+
+
 @dataclasses.dataclass(frozen=True)
 class Emitted:
     """A program's work as its kernel body emits it (`emitted`), each of its warpgroups' apart (`roles`, by

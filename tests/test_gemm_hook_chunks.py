@@ -108,3 +108,16 @@ def test_an_undeclared_prologues_pullback_reads_its_tile_whole():
     assert_as_exact(dew, jax.jit(with_gradients(plain)), _draw_rows,
                     "undeclared width-scaled prologue's pullback", seeds=SEEDS,
                     truth_fn=with_gradients(functools.partial(plain, wide=jnp.float64)))
+
+
+def test_a_hook_its_launchs_count_cannot_price_is_refused_where_its_lowering_holds_it():
+    """A hook a TPU core's Mosaic lowering holds every operation of but its launch's count prices one of none
+    (an epilogue's `tan`) is refused (`hooks.lowers`), so no launch stating its cost by its body's count
+    admits an operation the count then refuses (Train 1517's review); one it prices (`tanh`) is admitted."""
+    from dew.nn.kernels.templates import hooks as template_hooks
+
+    tile = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    rules = template_hooks.lowering_rules(generation.TARGETS["v5e"])
+    assert jax.lax.tan_p in rules
+    admitted = [template_hooks.lowers(epilogue, (tile,), rules) for epilogue in (jnp.tan, jnp.tanh)]
+    assert admitted == [False, True]

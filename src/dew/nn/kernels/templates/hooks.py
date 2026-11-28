@@ -117,11 +117,14 @@ def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], rules
     site's `arguments` (its tiles, then its side tiles), traced as a launch's body traces it
     (`launches.tracing_body`): Mosaic GPU's, at warpgroup semantics, have none for a transpose, which
     Triton's lowering takes. A marked span (`derivatives.marked_call_p`) lowers as its body, whose primitives
-    are read. No hook lowers anywhere."""
+    are read. And whether the count a launch states its cost by prices each of them (`emission.priced`), so
+    a launch admits no operation its count refuses. No hook lowers anywhere."""
+    from dew.nn.kernels.templates import emission
+
     if fn is None:
         return True
     with launches.tracing_body(interpret=False):
         traced = jax.make_jaxpr(fn)(*arguments)
     return all(equation.primitive in rules or equation.primitive is marked_call_p
-               for equation in equations(traced.jaxpr))
+               for equation in equations(traced.jaxpr)) and emission.priced(traced.jaxpr)
 
