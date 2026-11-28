@@ -25,7 +25,18 @@ from dew.diffusion import (
     Process,
     expand,
 )
-from dew.sampling import APG, CFG, DDIM, Autoguidance, CFGPlusPlus, Heun, sample
+from dew.sampling import (
+    APG,
+    CFG,
+    DDIM,
+    DEIS,
+    Autoguidance,
+    CFGPlusPlus,
+    DPMSolverMultistep,
+    DPMSolverSinglestep,
+    Heun,
+    sample,
+)
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "guidance"
 APG_SEEDS = FIXTURES / "apg_seeds.npz"
@@ -367,6 +378,160 @@ def test_a_unit_scale_guides_to_the_conditional_prediction_exactly():
     scaled = (jnp.zeros((1, 1)), jnp.zeros((1, 1)), jnp.ones((1,)))
     _, moved = jax.jvp(guide, (least, -least, jnp.ones((1,), jnp.float32)), scaled)
     np.testing.assert_array_equal(np.asarray(moved), [[2.0 ** -125]])
+
+
+def _guided_step(guidance, conditional, index: int = 0, steps: int = 1):
+    """`guidance`'s prediction at step `index` of a walk of `steps` steps over a rectified flow whose model
+    returns `conditional` and, unconditioned, zeros, from x 0 at time 1."""
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    denoise = process.denoiser(RawPrediction(), {}, {"prediction": conditional},
+                               {"prediction": jnp.zeros_like(conditional)})
+    walk = guidance.walk(denoise, steps)
+    x = jnp.zeros_like(conditional)
+    return walk.step(x, jnp.ones(1), index, walk.init(x))[0][0]
+
+
+def test_a_rescaled_cfg_step_outside_its_interval_is_the_conditional_prediction():
+    """A rescaled CFG's step outside its guidance interval predicts the conditional output as it is, a
+    constant [1, 1] finite and its pullback the identity's, where rescaling it divided its zero deviations,
+    0 / 0 (row 14128); a step inside rescales at any scale, its derivative in a unit scale the blend's,
+    rescale times the conditional output: [0, 0.5, 1] of [0, 1, 2], whose deviation, 1, rounds nothing
+    (review)."""
+    outside = CFG(3.0, interval=(0.5, 1.0), rescale=0.7)
+    constant = jnp.ones((1, 2))
+    np.testing.assert_array_equal(np.asarray(_guided_step(outside, constant, 0, 2)), np.ones((1, 2)))
+    pulled = jax.grad(lambda held: jnp.sum(_guided_step(outside, held, 0, 2)))(constant)
+    np.testing.assert_array_equal(np.asarray(pulled), np.ones((1, 2)))
+    varying = jnp.asarray([[0.0, 1.0, 2.0]])
+    _, moved = jax.jvp(lambda scale: _guided_step(CFG(scale, rescale=0.5), varying), (jnp.asarray(1.0),),
+                       (jnp.asarray(1.0),))
+    np.testing.assert_array_equal(np.asarray(moved), np.asarray([[0.0, 0.5, 1.0]], np.float32))
+
+
+def test_a_heun_step_of_no_length_under_apg_momentum_differentiates_as_both_its_slopes():
+    """A Heun walk of a rectified flow from time 0.5 to itself at x 1, under APG at scale 2 with momentum
+    1/2 (its conditional output 1, its unconditional 0), predicts 2 at its source and 3 at its corrector,
+    its momentum moved between them: its derivative in its target time is the mean of the two slopes,
+    (-2 - 4) / 2 = -3, where the source's alone is -2 (review of train 1474's P0)."""
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    conditional = jnp.ones((1, 2))
+    denoise = process.denoiser(RawPrediction(), {}, {"prediction": conditional},
+                               {"prediction": jnp.zeros_like(conditional)})
+
+    x = jnp.ones((1, 2))
+    # A traced grid walks from the state its concrete grid builds.
+    initial = Heun().init(x, np.asarray([0.5, 0.5], np.float32), process, key=jax.random.key(0))
+
+    def walked(target):
+        return sample(denoise, x, solver=Heun(), guidance=APG(2.0, momentum=0.5), key=jax.random.key(0),
+                      times=jnp.stack([jnp.asarray(0.5), target]), initial=initial, final_denoise=False)
+
+    _, moved = jax.jvp(walked, (jnp.asarray(0.5),), (jnp.asarray(1.0),))
+    np.testing.assert_array_equal(np.asarray(moved), np.full((1, 2), -3.0, np.float32))
+
+
+TABLED = {"dpmsolver++": (DPMSolverMultistep(), 0.0, 4 / 3),
+          "singlestep": (DPMSolverSinglestep(), 0.0, 4 / 3),
+          "dpmsolver": (DPMSolverMultistep(algorithm="dpmsolver"), 4.0, -4.0),
+          "deis": (DEIS(), 4.0, -4.0)}
+"""The solvers whose weights a walk solves before it (`dew.sampling.solvers.common._tabled`), each with the
+clean prediction under which its first-order step moves with its target time by its sample's weight alone:
+none, for the clean forms, x sigma_t / sigma_s; the one that reads the noise as none, for the noise forms,
+x alpha_t / alpha_s."""
+
+
+@pytest.mark.parametrize("name", sorted(TABLED))
+def test_a_tabled_walk_differentiates_in_its_target_time_as_its_step_does(name):
+    """A walk whose weights are solved before it over a traced grid, a rectified flow from time 3/4 to 1/2
+    at x 1, differentiates in its target time as its step does: a clean form's, its clean prediction 0, as x
+    sigma_t / sigma_s, 4/3; a noise form's, its clean prediction 4 (its noise read 0), as x alpha_t /
+    alpha_s, -4; where the table it walks by read no time, its derivative zero (train 1505's F1)."""
+    solver, clean, expected = TABLED[name]
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    x = jnp.ones((1, 2))
+    denoise = process.denoiser(RawPrediction(), {}, {"prediction": jnp.full_like(x, clean)})
+    # A traced grid walks from the state its concrete grid builds.
+    initial = solver.init(x, np.asarray([0.75, 0.5], np.float32), process, key=jax.random.key(0))
+
+    def walked(target):
+        return sample(denoise, x, solver=solver, key=jax.random.key(0),
+                      times=jnp.stack([jnp.asarray(0.75), target]), initial=initial, final_denoise=False)
+
+    _, moved = jax.jvp(walked, (jnp.asarray(0.5),), (jnp.asarray(1.0),))
+    np.testing.assert_array_equal(np.asarray(moved), np.full((1, 2), expected, np.float32))
+
+
+def test_a_tabled_step_of_no_length_moves_with_its_target_time_by_the_weight_it_starts_at_zero():
+    """A DPM-Solver++ step from 1/2 to 1/2 on a rectified flow, x 0 and its clean prediction 1, weighs the
+    prediction by alpha_t (1 - e^-h), zero there, which its target time moves: its walk's derivative in the
+    target is alpha_t dh/dt, -2 (its review's F1: a weight the table holds at zero read no term, so no
+    derivative)."""
+    solver = DPMSolverMultistep(order=1)
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    x = jnp.zeros((1, 2))
+    denoise = process.denoiser(RawPrediction(), {}, {"prediction": jnp.ones_like(x)})
+    initial = solver.init(x, np.asarray([0.5, 0.5], np.float32), process, key=jax.random.key(0))
+    _, moved = jax.jvp(lambda target: sample(denoise, x, solver=solver, key=jax.random.key(0),
+                                             times=jnp.stack([jnp.asarray(0.5), target]), initial=initial,
+                                             final_denoise=False),
+                       (jnp.asarray(0.5),), (jnp.asarray(1.0),))
+    # Exact in binary: alpha_t 1/2 times dlambda/dt, -1/alpha - 1/sigma, -4.
+    np.testing.assert_array_equal(np.asarray(moved), np.full((1, 2), -2.0, np.float32))
+
+
+@pytest.mark.parametrize(("solver", "grid"), [
+    (DPMSolverMultistep(order=3, lower_order_final=False), [1.0, 0.75, 0.5, 0.25]),
+    (DPMSolverSinglestep(order=3, solver_type="heun"), [1.0, 0.5, 0.25, 0.0]),
+], ids=["multistep", "singlestep"])
+def test_a_third_order_walk_from_pure_noise_stays_finite_as_its_times_move(solver, grid):
+    """A third-order walk over a rectified flow from pure noise, x 1 and its clean prediction 1 (the sample
+    its flow holds still): the multistep's third step's oldest point pure noise, an infinite gap, the
+    singlestep's third anchored there and reaching a clean target, each a limit the step takes. Its walk
+    differentiates in every time finitely, forward and back (its review: the regular form's infinite
+    tangent times its reciprocal's zero, and a discarded quotient's zero cotangent times its infinite
+    numerator, read NaN)."""
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    x = jnp.ones((1, 2))
+    denoise = process.denoiser(RawPrediction(), {}, {"prediction": jnp.ones_like(x)})
+    times = np.asarray(grid, np.float32)
+    initial = solver.init(x, times, process, key=jax.random.key(0))
+
+    def walked(moving):
+        return sample(denoise, x, solver=solver, key=jax.random.key(0), times=moving, initial=initial,
+                      final_denoise=False)
+
+    _, moved = jax.jvp(walked, (jnp.asarray(times),), (jnp.ones_like(jnp.asarray(times)),))
+    pulled = jax.grad(lambda moving: jnp.sum(walked(moving)))(jnp.asarray(times))
+    assert np.isfinite(np.asarray(moved)).all() and np.isfinite(np.asarray(pulled)).all(), (moved, pulled)
+
+
+class TimePrediction(nn.Module):
+    """A clean prediction of the time it is read at, a flow's model reading it on its clock of 1000 steps."""
+
+    def __call__(self, x, time):
+        read = jnp.reshape(time / 1000, (-1,) + (1,) * (x.ndim - 1))
+        return jnp.broadcast_to(read, x.shape).astype(x.dtype)
+
+
+def test_a_singlestep_walk_from_pure_noise_pulls_back_its_middle_time_through_its_anchors_limit():
+    """DPM-Solver's singlestep second order on a rectified flow over times 1, 1/2 and 1/4, x 1 and its clean
+    prediction the time it is read at: its group anchored at pure noise takes the anchor's limit, x_T sigma_t
+    plus alpha_t (D(1) + (D(t_m) - D(1)) / 2), whose gradient in the middle time is alpha_t / 2, 3/8,
+    finite (its review's F2: the step's regular form, not taken there, divided by a gap of none and pulled
+    NaN back)."""
+    solver = DPMSolverSinglestep(order=2)
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    x = jnp.ones((1, 2))
+    denoise = process.denoiser(TimePrediction(), {}, {})
+    initial = solver.init(x, np.asarray([1.0, 0.5, 0.25], np.float32), process, key=jax.random.key(0))
+
+    def walked(middle):
+        return jnp.sum(sample(denoise, x, solver=solver, key=jax.random.key(0),
+                              times=jnp.stack([jnp.asarray(1.0), middle, jnp.asarray(0.25)]),
+                              initial=initial, final_denoise=False)[:, 0])
+
+    # Exact in binary: the history difference's weight alpha_t / 2 times D's derivative in its time, one.
+    assert float(jax.grad(walked)(jnp.asarray(0.5))) == 3 / 8
 
 
 def test_an_integer_scale_guides_and_differentiates():
