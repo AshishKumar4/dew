@@ -29,7 +29,12 @@ from live_buffers_support import counted, scanned_hidden, temporaries
 from dew._cache import uncached
 from dew.training.live_buffers import live_intervals, peak_live
 
-pytestmark = pytest.mark.gpu(reason="XLA:GPU's buffer assignment: its heap simulation and early exit")
+pytestmark = [pytest.mark.gpu(reason="XLA:GPU's buffer assignment: its heap simulation and early exit"),
+              # Its subject a GPU compile's own statement of its buffers, which an executable the prepare's
+              # cache hands its run states none of (rows 14089-14091): it compiles at its run (rows 14196,
+              # 14197).
+              pytest.mark.compiles_at_run(reason="a GPU compile's own buffer assignment, which a cached "
+                                                 "executable states none of")]
 
 
 def _step(x, w):

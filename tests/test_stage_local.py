@@ -11,6 +11,7 @@ pipeline's own parity with one device is the pipeline's (ledger 3369), whatever 
 import dataclasses
 import functools
 from collections.abc import Callable
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -37,6 +38,7 @@ from dew.optim import (
     Muon,
     Optax,
     OptimConfig,
+    OptimizerSpec,
     ParamGroup,
     parameter_name,
     scale_by_m3,
@@ -600,7 +602,10 @@ STAGE_LOCAL = {"adam": lambda: optax.adam(1e-3), "sgd-momentum": lambda: optax.s
                "progress-scaled": lambda: optax.chain(scaled_by_progress(), optax.sgd(1e-3)),
                "clipped-adamw": lambda: optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(1e-3)),
                "mapped-by-row": mapped_by_row,
-               "mapped-two-rows-a-step": functools.partial(mapped_by_row, batch_size=2)}
+               "mapped-two-rows-a-step": functools.partial(mapped_by_row, batch_size=2),
+               # A config's Muon built before the trainer is handed it, read as its config is (Main's
+               # ruling on row 14192: kept whole, its scan stacking its runs within each step).
+               "muon-built": lambda: OptimConfig(optimizer=Muon(), lr=1e-3).build(8)}
 """Transformations whose update reads each stored layer of a stacked leaf by the same expression of that
 layer's entries as over the stored layers (`whole_reading`): each run stays stage-local."""
 WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(1e-3),
@@ -612,9 +617,53 @@ WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(
          "doubled-gains": doubled_gains, "spread-sums": spread_sums,
          # A loop over a stack that carries across its rows, acts beside its results, or takes no step.
          "carried-across-rows": carried_across_rows, "mapped-beside-a-callback": mapped_beside_a_callback,
-         "called-beside": called_beside, "called-on-a-layer": called_on_a_layer}
+         "called-beside": called_beside, "called-on-a-layer": called_on_a_layer,
+         # The same build wrapped by a transformation of optax's own, which states none of it.
+         "muon-built-wrapped": lambda: optax.chain(OptimConfig(optimizer=Muon(), lr=1e-3).build(8),
+                                                   optax.scale(1.0)),
+         # A layer-wise spec's build split into groups by the layers' own paths, which label a stack's
+         # layers apart: its update one rule a group, plain SGD's, which holds no state (train 1504's F1:
+         # trusted, it crashed at its first commit).
+         "sgd-split-groups-built": lambda: OptimConfig(
+             optimizer=LayerwiseSgd(), lr=1e-3,
+             param_groups=(ParamGroup("first", ("layers_0/*",)), ParamGroup("rest", ("*",)))).build(8),
+         # A user's own spec returning optax.lamb, which states no layer-wise rule (train 1504's F2: trusted,
+         # one trust ratio across a stack's layers), and one subclassing AdamW to return it (its review:
+         # trusted by the rule AdamW states).
+         "own-lamb-built": lambda: OptimConfig(optimizer=OwnLamb(), lr=1e-3).build(8),
+         "adamw-lamb-built": lambda: OptimConfig(optimizer=AdamWLamb(), lr=1e-3).build(8)}
 """Transformations whose update reads a leaf whole, or whose build reads its tree's shapes: each keeps every
 layer whole on every stage."""
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnLamb(OptimizerSpec):
+    """A user's own spec: optax's LAMB, its trust ratio each leaf's."""
+
+    def factory(self):
+        return optax.lamb
+
+
+@dataclasses.dataclass(frozen=True)
+class AdamWLamb(AdamW):
+    """A user's AdamW building optax's LAMB in its place, its trust ratio each leaf's."""
+
+    def factory(self):
+        return optax.lamb
+
+    def options(self):
+        return {}
+
+
+@dataclasses.dataclass(frozen=True)
+class LayerwiseSgd(OptimizerSpec):
+    """A spec stating its rule layer-wise (`OptimizerSpec.STACKED`): optax's SGD with no momentum, an
+    entry at a time."""
+
+    STACKED: ClassVar[bool] = True
+
+    def factory(self):
+        return optax.sgd
 
 
 @pytest.mark.mesh(devices=8)
@@ -653,6 +702,24 @@ def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trai
     else:
         assert saved == 0
         assert run.plan["layers_whole_for"]
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_layer_wise_build_its_objective_wraps_is_read_as_any_transformation():
+    """A Muon a layer-wise config built, which the run's objective wraps in a transformation of its own
+    (`Objective.optimizer`), is read as any transformation is (`whole_reading`), not trusted as the build
+    the run was handed: over two stages it keeps every layer whole and the plan names why (review of row
+    14192's fix)."""
+    class Wrapping(LMObjective):
+        def optimizer(self, tx):
+            return optax.chain(super().optimizer(tx), optax.scale(1.0))
+
+    run = Trainer(Wrapping(decoder(), SEQ, ema_decay=None), OptimConfig(optimizer=Muon(), lr=1e-3).build(8),
+                  key=jax.random.key(0), mesh=STAGED,
+                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), tracker=None)
+    run.device_mesh = STAGED.build(jax.devices()[:8])
+    assert int(run.fit(stream(), steps=1, log_every=1).step) == 1
+    assert run.plan["layers_whole_for"]
 
 
 FOUR_STAGED = MeshSpec(fsdp=2, stage=4)

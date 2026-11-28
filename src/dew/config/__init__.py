@@ -925,6 +925,13 @@ class RunConfig:
             raise ValueError(f"the run's model names {self.model.name}, and the source this "
                              f"{type(self).__name__} starts from decides its architecture; name none")
 
+    def _resumed_apart(self, name: str, before: JSON, now: JSON) -> bool:
+        """Whether field `name`'s change from `before` to `now` is one the checkpoint's own training record
+        judges (`dew.training.startup.refuse_other_computation`, which `train` runs), not this record: none
+        here."""
+        del name, before, now
+        return False
+
     def check_resume(self, saved: Mapping[str, object], *, numerics_stated: bool = False) -> None:
         """Refuse to resume the run whose record is `saved` as this one where they train different
         things: another class, or a field outside `RESUMABLE` that differs. A changed `rope_theta`
@@ -944,7 +951,8 @@ class RunConfig:
         unresolved = {path for path in self.BUILT if "." not in path and before.get(path) is None}
         changed = sorted(name for name in now.keys() | before.keys()
                          if name not in self.RESUMABLE and name not in unresolved and name != "model"
-                         and now.get(name) != before.get(name))
+                         and now.get(name) != before.get(name)
+                         and not self._resumed_apart(name, before.get(name), now.get(name)))
         changed += _model_changes(recorded.model, before.get("model"), now.get("model"))
         if "objective" in changed and _learns_alike(recorded.objective, self.objective):
             changed.remove("objective")
@@ -1710,7 +1718,7 @@ class RunConfig:
             # was (row 13708).
             if training is not None:
                 with self.traced():
-                    refuse_other_computation(built, checkpoints, step, numerics_of=training)
+                    refuse_other_computation(built, checkpoints, step, training=training)
             return step, record, training is not None
 
         # The record of the run this one resumes, as each rank read it once the pool agreed it.
@@ -1891,6 +1899,16 @@ class DecoderRunConfig(RunConfig):
         phased = ({"phase_passes": self.passes} if isinstance(self.passes, tuple) else
                   {"sampled_passes": self.passes} if isinstance(self.passes, SampledPasses) else {})
         return super().built(objective, mesh, rollout, **phased, **resources)
+
+    def _resumed_apart(self, name: str, before: JSON, now: JSON) -> bool:
+        """A count a phase on either side: the checkpoint's record holds the run to the counts of the phases
+        it trained alone (`PhasePasses.trained`), so a phase appended or one not yet reached may change
+        (train 1504's F3: the whole tuple compared, an append refused)."""
+        match name, before, now:
+            case "passes", list(), list():
+                return True
+            case _:
+                return False
 
     @property
     def loops(self) -> bool:

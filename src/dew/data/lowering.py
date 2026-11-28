@@ -27,6 +27,7 @@ import hashlib
 import itertools
 import logging
 import math
+import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict, Unpack, overload, runtime_checkable
@@ -1039,7 +1040,8 @@ def _repeated(rows: Rows, epochs: int | None, name: str, loading: Loading, *, re
     if isinstance(rows, pygrain.MapDataset):
         if epochs is None and not len(rows):
             raise ValueError(f"a pass of {name} holds no rows, so repeating it reads nothing forever")
-        return rows.repeat(epochs, reseed_each_epoch=reseed)
+        # An endless read repeated is itself, Grain refusing it: a continued corpus under its phases' repeat.
+        return rows if len(rows) == sys.maxsize else rows.repeat(epochs, reseed_each_epoch=reseed)
     parent = _as_iter(rows, loading)
     passes = Passes(parent, name, endless=epochs is None, certain=certain, barren=barren, varying=varying)
     return gx.RepeatIterDataset(passes, epochs)
@@ -1256,11 +1258,11 @@ class _Build:
     """The keys of its mix's members that later phases read on, read on their own streams (`StepPhases`):
     each draw of them says which it is (`DRAWN`, `dew.data.mixing.Stamping`), so the phase that reads one
     next continues it from the draws the run trained. Empty for any other read."""
-    skipped: Mapping[str, tuple[int, ...]] = dataclasses.field(default_factory=dict)
-    """A phase of a global order's corpora, each by the name its chain goes by, it continues from where an
-    earlier phase read it out of order (a shuffle after its mix: `dew.data.compile`'s continuation): the
-    places past where it starts its corpus (the slice written after the chain's first repeat) the run trained
-    already, sorted, which it draws past (`dew.data.ordering.Skipping`). Empty for any other read."""
+    skipped: Mapping[tuple[int, ...], tuple[int, ...]] = dataclasses.field(default_factory=dict)
+    """A phase of a global order's corpora, each by its place among its mixes (`corpus`: a name a store's
+    preparation may change), it continues from where an earlier phase read it out of order (a shuffle after
+    its mix: `dew.data.compile`'s continuation): the places past where it starts its corpus (the slice after
+    its first repeat) the run trained already, sorted, which it draws past (`dew.data.ordering.Skipping`)."""
     spans: dict[tuple[tuple[int, ...], int, TokenSplit, int], list[tuple[int, int, int]]] = dataclasses.field(
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
@@ -1893,7 +1895,7 @@ class _Build:
     def skipping(self, rows: pygrain.MapDataset, pipeline: Pipeline, at: int) -> pygrain.MapDataset:
         """`rows` at `pipeline`'s stage `at`, past the places of its corpus the run trained already where the
         stage is the slice a phase continues it from (`skipped`, written after its first repeat)."""
-        skips = self.skipped.get(_name(pipeline), ())
+        skips = self.skipped.get(self.corpus, ())
         repeat = place_of(pipeline) if skips else None
         return Skipping(rows, skips) if repeat is not None and at == repeat + 1 else rows
 

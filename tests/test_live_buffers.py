@@ -40,7 +40,7 @@ from live_buffers_support import (
 from dew._cache import uncached
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.telemetry import hlo
-from dew.training.live_buffers import LiveBuffer, LiveInterval, live_intervals, peak_live
+from dew.training.live_buffers import UNPLACED, LiveBuffer, LiveInterval, live_intervals, peak_live
 from dew.training.memory import LiveProfile
 
 FIXTURES = Path(__file__).parent / "fixtures" / "live_buffers"
@@ -213,6 +213,81 @@ def test_a_fusion_reads_a_value_as_the_ops_its_paths_reach(fixture, operand, exp
     buffer.defined_at.instruction_id = defined[operand].id
     assert read(assignment, module).used(0, {("e", "f"): 1}) == tuple((1, name) for name in expected)
 
+
+
+@pytest.mark.parametrize(("scheduled", "at"), [(True, 0), (False, UNPLACED)],
+                         ids=["scheduled", "unscheduled"])
+def test_a_reader_the_trace_places_no_buffer_for_reads_through_it_only_where_it_passes_the_value_on(
+        scheduled, at):
+    """A value a view passes on to a backward's op that has an event, and a forward's op reads with none
+    (its output past the simulated heap, as a live-out gradient's fusion writes): the view's reader reads it
+    at its position, and the forward's op where its schedule runs it, just before the next op the trace
+    places, or at no position stated where the module states no schedule; not as a view whose readers read
+    it through it (train 1497's F2: its read dropped, the value read as the backward's alone)."""
+    text = (FIXTURES / "unsimulated.hlo").read_text()
+    if scheduled:
+        text = text.replace("HloModule m,", "HloModule m, is_scheduled=true,")
+    module = module_bytes(text)
+    assignment: Any = empty_assignment()
+    assignment.buffer_allocations.add(index=0, size=8)
+    buffer = assignment.logical_buffers.add(id=0, size=8)
+    buffer.defined_at.instruction_id = instruction_ids(module, "e")["a"].id
+    assert read(assignment, module).used(0, {("e", "f"): 1}) == tuple(sorted(
+        ((at, "jit(f)/jvp(g)/neg"), (1, "jit(f)/transpose(jvp(g))/exp"))))
+
+
+@pytest.mark.parametrize(("fixture", "reader"), [("freed_read", "jit(f)/jvp(g)/neg"),
+                                                 ("copied_read", "jit(f)/jvp(g)/copy")],
+                         ids=["negated", "copied"])
+def test_a_read_its_schedule_places_after_its_operand_is_freed_is_held_to_the_free(fixture, reader):
+    """A value its last reader, an op of no event (its output past the heap: a negation, a copy), reads
+    before the trace frees it and the next op the trace places allocates: the read lies at the value's
+    FREE, within its interval, where placed at that next op it fell past it and the value read as no
+    forward's; a copy is that reader, not a view whose own readers' events, past the value's FREE, would
+    read it (reviews of train 1497's F2)."""
+    module = module_bytes((FIXTURES / f"{fixture}.hlo").read_text())
+    defined = instruction_ids(module, "e")
+    assignment: Any = empty_assignment()
+    allocation = assignment.buffer_allocations.add(index=0, size=16)
+    for buffer, name in enumerate(("a", "f" if fixture == "freed_read" else "b")):
+        logical = assignment.logical_buffers.add(id=buffer, size=8)
+        logical.defined_at.instruction_id = defined[name].id
+        allocation.assigned.add(logical_buffer_id=buffer, size=8)
+    trace = assignment.heap_simulator_traces.add(buffer_allocation_index=0, whole_module_simulation=True)
+    later = "f" if fixture == "freed_read" else "b"
+    for kind, buffer, name in ((0, 0, "a"), (1, 0, "a"), (0, 1, later)):
+        trace.events.add(kind=kind, buffer_id=buffer, computation_name="e", instruction_name=name)
+    (made,) = [each for each in read(assignment, module).intervals() if each.instruction == "a"]
+    assert (made.start, made.end, made.uses) == (0, 1, ((1, reader),))
+
+
+def test_a_forward_read_of_no_event_ahead_of_the_backward_holds_its_residual_through_it():
+    """A forward's value, a forward's buffer made after it, then its read by a forward op of no event and by
+    the backward's first op: the eventless read lies just before the backward's buffer, a forward's read,
+    so a rung recomputing the value holds it through that read (`until` 2), where read at the backward's
+    own position it was taken as the backward's and the value cut to its making (review of train 1497's
+    F2)."""
+    module = module_bytes((FIXTURES / "inferred_forward.hlo").read_text())
+    defined = instruction_ids(module, "e")
+    assignment: Any = empty_assignment()
+    allocation = assignment.buffer_allocations.add(index=0, size=24)
+    names = ("a", "x", "b")
+    for buffer, name in enumerate(names):
+        logical = assignment.logical_buffers.add(id=buffer, size=8)
+        logical.defined_at.instruction_id = defined[name].id
+        allocation.assigned.add(logical_buffer_id=buffer, size=8)
+    trace = assignment.heap_simulator_traces.add(buffer_allocation_index=0, whole_module_simulation=True)
+    # Each made in schedule order, then each freed: a, x and b all live at once.
+    for kind in (0, 1):
+        for buffer, name in enumerate(names):
+            trace.events.add(kind=kind, buffer_id=buffer, computation_name="e", instruction_name=name)
+    intervals = read(assignment, module).intervals()
+    (made,) = [each for each in intervals if each.instruction == "a"]
+    assert made.uses == ((1, "jit(f)/jvp(g)/neg"), (2, "jit(f)/transpose(jvp(g))/exp"))
+    profile = LiveProfile.of(intervals, frozenset())
+    assert profile is not None
+    (held,) = [each for each in profile.held if each.buffer == made.buffer]
+    assert held.residual and held.until == 2
 
 
 def test_a_value_a_named_nested_fusion_returns_to_a_backward_is_a_residual():
