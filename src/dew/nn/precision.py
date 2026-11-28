@@ -645,18 +645,21 @@ def softplus_series(x) -> jax.Array:
     float64 where this holds it at 1.4e-6 (row 7062). Its leading term `2 s` formed as `y / (1 + y / 2)`,
     normal wherever `y` is, the series in `s^2` alone: `s` itself, half of `y` near fp32's least normal
     (`x` near -87), is subnormal, which a target flushing them (a TPU's, a GPU's) made zero, and the softplus
-    with it, where `y` is the answer; `s^2` underflowing leaves the series its first term, one. Formed in at
-    least float32 and rounded once to `x`'s dtype; its derivative Dew's one logistic
+    with it, where `y` is the answer; `s^2` underflowing leaves the series its first term, one. Its sum is
+    `y` itself plus the small rest, `2 s (s^2 / 3 + ...)` less `y^2 / (2 + y)` (`2 s` is `y - y^2 / (2 + y)`),
+    so its one large rounding is that last sum's: as exact as XLA's own `log1p` on a CPU, where `2 s` times
+    the series rounded twice over held it at 1.5 to 1.8 times its error from float64 (jax 0.12.1). Formed in
+    at least float32 and rounded once to `x`'s dtype; its derivative Dew's one logistic
     (`activations.logistic`)."""
     given = jnp.asarray(x)
     x = given.astype(at_least_fp32(given.dtype))
     y = accurate_exp(-jnp.abs(x))
     leading = y / (1.0 + 0.5 * y)
     square = 0.25 * (leading * leading)
-    series = jnp.zeros_like(y)
-    for odd in range(_series_terms(x.dtype), 0, -2):
-        series = series * square + 1.0 / odd
-    return (jnp.maximum(x, 0) + leading * series).astype(given.dtype)
+    tail = jnp.zeros_like(y)
+    for odd in range(_series_terms(x.dtype), 1, -2):
+        tail = (tail + 1.0 / odd) * square
+    return (jnp.maximum(x, 0) + (y + (leading * tail - y * y / (2.0 + y)))).astype(given.dtype)
 
 
 def _series_terms(dtype) -> int:
