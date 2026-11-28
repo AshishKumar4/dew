@@ -10,6 +10,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A correctly rounded fp32 division compiles on a CPU through float64, in a fraction of its software form's
   operations and its correctly rounded results unchanged, and runs eagerly as one program rather than one
   an operation.
+- Dew requires its JAX build 0.12.1.post2, over jax-v0.12.1 (0.12.0.1.post142's line until now, jax 0.12.2 not
+  yet released), with its jaxlib and CUDA and PJRT plugins on Linux x86_64 and aarch64. Its fixes over jax-v0.12.1
+  are the 0.12.0.1 line's, squashed into eight topics, and four new ones: an XLA:CPU compile in a process whose
+  backend options name a GPU target's (Dew's IEEE fp32 division) no longer ends the process; a compile whose
+  arguments alone are past its memory limit stops before optimizing; a thread registering an effect type no
+  longer breaks another's read of them; and the lowering cache's registry identity no longer resolves every
+  loaded module's path. A grouped XLA product's non-finite weight stays in its own group's rows on a GPU too.
 - On Linux, Dew's build of egglog is 14.0.0.post2 from Dew's package index: a repeated run of the e-graph costs
   what is new to it (a wholly added ruleset returned at once, declarations' hashes kept), Dew's attention
   derivations 4.069 s to 3.599 s of CPU a round.

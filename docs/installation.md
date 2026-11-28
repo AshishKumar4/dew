@@ -101,18 +101,18 @@ A run applies it too: on a machine with an NVIDIA GPU, `prepare_process`, or the
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.1.post1,<0.12.2`.
+Dew requires `jax>=0.12.1.post2,<0.12.2`.
 <!-- END JAX requirement -->
 
 It is the JAX release that requirement names, with fixes no JAX release has yet, built from [AshishKumar4/jax](https://github.com/AshishKumar4/jax) and served by Dew's package index, the one every install above names, which serves Dew's JAX build, dewml's releases and the forks Dew carries, Qwix's build among them (the `quantization` extra). The CUDA plugins the `cuda12` and `cuda13` extras install (`jax-cuda12-plugin`, `jax-cuda13-plugin`) and their PJRT plugins (`jax-cuda12-pjrt`, `jax-cuda13-pjrt`, where Mosaic GPU compiles a kernel's PTX) are Dew's builds of its native code, carrying the Mosaic GPU fixes below that live in them, and the index serves them too.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
-Dew's CUDA and PJRT plugins are post1's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post1's. On Linux x86_64 and aarch64 jaxlib is Dew's build too, `jaxlib==0.12.1.post1`, whose client of a plugin reads that metadata, and libtpu 0.0.50 loads into it as into the stock one; elsewhere it is the stock `jaxlib==0.12.1`.
+Dew's CUDA and PJRT plugins are post2's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post2's. On Linux x86_64 and aarch64 jaxlib is Dew's build too, `jaxlib==0.12.1.post2`, whose client of a plugin reads that metadata, and libtpu 0.0.50 loads into it as into the stock one; elsewhere it is the stock `jaxlib==0.12.1`.
 <!-- END Dew's JAX builds -->
 
 Each GPU lock (`locks/cuda12.txt`, `locks/cuda13.txt`) carries each machine's pins under its markers, so a GH200 installs the same file. Every other package comes from PyPI.
 
-The build is jax-v0.12.1 and eight commits over it, one a topic:
+The build is jax-v0.12.1 and eight commits over it, one a topic, with each post release's fixes to them as commits of their own, oldest first:
 
 - XLA: optimizer, precision and numerical correctness (an operation labeled `xla_no_contract` rounds on its own; a strength-reduced dot multiplies in its accumulator's type).
 - XLA: the GPU runtime, collectives and executable metadata (a compile under a memory limit stops with its bytes stated; a rank whose collective fails tells its peers).
@@ -122,6 +122,8 @@ The build is jax-v0.12.1 and eight commits over it, one a topic:
 - Mosaic GPU: its kernels' semantics and device-targeted assembly.
 - Pallas: primitive dispatch and the host interpreter.
 - Mosaic GPU and Pallas: deterministic emission, compiled facts, and the Mosaic GPU lowering cache.
+
+0.12.1.post2 adds four fixes to those topics: an XLA:CPU compile in a process whose backend options name a GPU target's (Dew's IEEE fp32 division) no longer ends the process; a compile whose arguments alone are past its memory limit stops before optimizing; a thread registering an effect type no longer breaks another's read of them; and the lowering cache's registry identity no longer resolves every loaded module's path.
 
 Each fix the build carries, the commits it was made of, what became of it in the fork's audit of 2026-11-26 and when it goes are in the fork's `dew` branch (`dew/stack_manifest.json`; `python dew/patch_stack.py fixes [--topic T] [--status S]` lists them). A fix goes from the build once a JAX release has it, and Dew then returns to that release.
 
