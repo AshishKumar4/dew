@@ -22,9 +22,10 @@ RESOLVED=2026-10-12T00:00:00Z
 # 2026-11-15T00:58:08-00:58:16Z), past the pins the locks hold (-P); nothing else moves.
 FLASH=2026-11-15T00:59:00Z
 # What of JAX's own builds Dew's package index does not serve (libtpu) resolves as it stood when jaxlib
-# 0.12.0.1 was published, which the jax build Dew carries its patches on pins exactly; jaxlib and the CUDA
-# plugins are the index's (`UNDATED`). Nothing else moves.
-JAXLIB=2026-10-21T22:00:00Z
+# 0.12.1 was published (PyPI, 2026-11-18T13:58:54Z), whose libtpu (0.0.53.*, jax's setup.py) the jax build Dew
+# carries its patches on pins exactly; jaxlib and the CUDA plugins are the index's (`UNDATED`). Nothing else
+# moves.
+JAXLIB=2026-11-18T14:00:00Z
 # The agent environments' SDKs resolve as they stood when their adapters were written: OpenEnv
 # 0.9.0 and Daytona 0.225.0 with the API clients it pins to its own version.
 ENVIRONMENTS=2026-10-17T00:00:00Z

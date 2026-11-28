@@ -137,7 +137,7 @@ cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.1.post2", "jax-cuda12-pjrt==0.12.1
 cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.1.post2", "jax-cuda13-pjrt==0.12.1.post2",
           "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu13~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
-tpu = ["libtpu==0.0.50.*", "requests"]
+tpu = ["libtpu==0.0.53.*", "requests"]
 # dew.telemetry.profile reads XProf's native converters, the same in 2.23.1
 # and 2.23.2. xprof 2.23.2 declares setuptools<70.0.0, which torch>=2.13's
 # setuptools>=77.0.3 cannot meet; the cap is the build lock's, read into the
@@ -309,7 +309,7 @@ kernel-compile = ["jax-cuda12-plugin==0.12.1.post2; sys_platform == 'linux' and 
                   "jax-cuda12-pjrt==0.12.1.post2; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc==13.0.88; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "libtpu==0.0.50.*; sys_platform == 'linux' and platform_machine == 'x86_64'",
+                  "libtpu==0.0.53.*; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "dew-cutlass-cu12~=0.2.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-runtime-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'"]
