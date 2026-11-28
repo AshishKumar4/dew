@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates.hooks import lowering_rules, lowers
+from dew.nn.kernels.templates.hooks import lowers
 
 
 @dataclasses.dataclass(frozen=True)
@@ -153,13 +153,13 @@ def _epilogue_layout(dtype, target):
     family = groups[0][0]
     return family.layout if family.budgets_registers else None
 
-def _lowers(hook, tiles: tuple, sides, rules, *, layout=None) -> bool:
+def _lowers(hook, tiles: tuple, sides, target, *, layout=None) -> bool:
     """`hooks.lowers` of `hook` on its `tiles` and its side tiles, its accumulator in `layout`
     (`quantized.epilogue_layout`: an epilogue's register layout, none for a prologue's)."""
     from dew.nn.kernels.templates.gemm import quantized
 
     with quantized.epilogue_layout(layout):
-        return lowers(hook, (*tiles, *sides), rules)
+        return lowers(hook, (*tiles, *sides), target)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -222,10 +222,10 @@ def read_out(family, part: tuple[int, int], dtypes: tuple, forms: tuple, staging
 
 
 def hook_lowers(hook, tiles: tuple, target) -> bool:
-    """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `lowering_rules`): a caller's
+    """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `hooks.lowers`): a caller's
     hook asked before it is bound to a launch (`dew.nn.gated_mlp`'s gated product)."""
     dtype = tiles[0].dtype if tiles else jnp.bfloat16
-    return _lowers(hook, tiles, (), lowering_rules(target), layout=_epilogue_layout(dtype, target))
+    return _lowers(hook, tiles, (), target, layout=_epilogue_layout(dtype, target))
 
 
 def sides_in_order(hooks: Hooks) -> bool:
@@ -241,9 +241,8 @@ def sides_in_order(hooks: Hooks) -> bool:
 
 
 def hooks_lower(ba, dtype, target) -> bool:
-    """Whether `target`'s Mosaic launches take a bound launch's hooks (`_lowers`, `lowering_rules`), traced on
+    """Whether `target`'s Mosaic launches take a bound launch's hooks (`_lowers`, `hooks.lowers`), traced on
     128-wide tiles: the primitives a hook makes do not depend on its tile's extents."""
-    rules = lowering_rules(target)
     hooks = ba.arguments['hooks']
 
     def tiles(name, axes_of):
@@ -251,7 +250,7 @@ def hooks_lower(ba, dtype, target) -> bool:
                 for side, axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)]
 
     return (_lowers(hooks.before(), (jax.ShapeDtypeStruct((128, 128), dtype),),
-                    tiles('prologue_operands', hooks.prologue_axes), rules, layout=None)
+                    tiles('prologue_operands', hooks.prologue_axes), target, layout=None)
             and _lowers(hooks.after(), (jax.ShapeDtypeStruct((128, 128), jnp.float32),) * hooks.accumulators,
-                        tiles('epilogue_operands', hooks.epilogue_axes), rules,
+                        tiles('epilogue_operands', hooks.epilogue_axes), target,
                         layout=_epilogue_layout(dtype, target)))

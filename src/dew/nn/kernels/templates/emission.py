@@ -1026,9 +1026,6 @@ class _Counting:
         # where it stands, which may never run where its data decides its trips: such a loop's count none.
         marked = steady.loops[-1].marks > 0 or steady.loops[-1].tiles > 0
         unread = bool(consulted) or not (marked or (ranged is not None and _runs(*ranged[1:3])))
-        if unread:
-            # Its trips' reads count none, so neither do the buffers they alone read.
-            self.sources.intersection_update(named)
         self.fixed = self.fixed + steady.fixed
         self.walks.extend(_unread(walk) if unread else walk for walk in steady.walks)
         work = _mean([steady.loops[-1].work, odd.loops[-1].work])
@@ -1040,6 +1037,9 @@ class _Counting:
                 taken = (_mean([trip(at, parity).loops[-1].work for parity in (0, 1)]) if "at" in consulted
                          else found.work)
                 self.fixed = self.fixed + (_unread(taken) if unread else taken) + repeated(found.work, -1)
+        if unread:
+            # Its trips' reads count none, so neither do the buffers they alone read, at any trip it tried.
+            self.sources.intersection_update(named)
 
     def warps(self, equation, values: list, given: list[bool]) -> None:
         """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`: tcgen05's load and
@@ -1050,7 +1050,7 @@ class _Counting:
         del given
         (mesh,), (inner,) = equation.params["meshes"], equation.params["jaxprs"]
         ((name, count),) = mesh.shape.items()
-        steps, marks = [], 0.0
+        steps, marks, tiles = [], 0.0, 0.0
         # Its body's refs the ones it captures (a device buffer its copies read, `_Buffer`), its barriers
         # each warp's alike.
         captured = values if len(values) == len(inner.invars) else [None] * len(inner.invars)
@@ -1068,15 +1068,18 @@ class _Counting:
             if self.loops:
                 self.arrivals.left(counted.landing)
             self.fixed = self.fixed + counted.fixed
+            self.tiled = self.tiled + counted.tiled
             if counted.walks:
                 steps.append(_mean(counted.walks))
             if self.loops:
                 self.loops[-1].work = self.loops[-1].work + counted.loops[-1].work
                 marks = max(marks, counted.loops[-1].marks)
+                tiles = max(tiles, counted.loops[-1].tiles)
         if steps:
             self.walks.append(sum(steps, Work()))
         if self.loops:
             self.loops[-1].marks += marks
+            self.loops[-1].tiles += tiles
 
     def scanned(self, equation, values: list, given: list[bool]) -> list:
         """A loop of the trips its jaxpr states (a scan's), each trip counted as it runs, its carry's
@@ -1168,9 +1171,11 @@ class _Counting:
         self.fixed = self.fixed + most([trial.fixed if self.loops else trial.held() for trial in trials])
         if any(trial.walks for trial in trials):
             self.walks.append(most([_mean(trial.walks) for trial in trials if trial.walks]))
+        self.tiled = self.tiled + most([trial.tiled for trial in trials])
         if self.loops:
             self.loops[-1].work = self.loops[-1].work + most([trial.loops[-1].work for trial in trials])
             self.loops[-1].marks += max(trial.loops[-1].marks for trial in trials)
+            self.loops[-1].tiles += max(trial.loops[-1].tiles for trial in trials)
         return [None] * len(branches[0].outvars)
 
 
@@ -1683,7 +1688,8 @@ def _launched(kernel, stated: Stated) -> "Launched":
     # part only hides another's (row 14209).
     body = _body(kernel)
     footprint = stored(*(body.invars[at].aval for at in counted.sources))
-    reads = counted.issued(lambda work: work.device_reads, stated.steps, programs, stated.tiles)
+    # Its tiles' reads where it states the tiles its programs visit, none where not: a program may visit none.
+    reads = counted.issued(lambda work: work.device_reads, stated.steps, programs, stated.tiles or 0)
     # The tiles on its critical path: its programs' mean share, one where it states none.
     visited = 1 if stated.tiles is None else stated.tiles / programs
     work = Work(**{unit: issued(unit) for unit in ISSUED_UNITS if unit != "issue_excess"},
@@ -1706,7 +1712,7 @@ def _warps(counted: Emitted) -> float:
     them (a producer's copies) hides no interval the slots count (the review of lane/toolkit 61dd3c7d2)."""
     walking = [role for role in counted.roles if role.walks]
     slots = ([issue_slots(_mean(role.walks)) for role in walking] if walking
-             else [issue_slots(role.fixed) for role in counted.roles])
+             else [issue_slots(role.fixed + role.tiled) for role in counted.roles])
     busiest = max(slots, default=0.0)
     if busiest <= 0:
         return 0.0
