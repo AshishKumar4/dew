@@ -1102,15 +1102,14 @@ def _attention_candidates(q: jcore.Var, k: jcore.Var, v: jcore.Var, output: jcor
                           extra: jcore.Var | None, softcaps, fills, windows) -> Iterator[Candidate]:
     """`_attentions`' candidates over one query, keys, values and result (the module's account)."""
     from dew.nn.attention import AttentionImpl, scaled_dot_product_attention
-    from dew.nn.attention_masks import rows_reach
+    from dew.nn.attention_masks import reaching_rows
 
     dtype = aval(output).dtype
     boolean = extra is not None and aval(extra).dtype == jnp.bool_
-    # Whether a causal window passes every key of a row (`attention_masks.rows_reach`, positions alone: a
-    # recognition runs within a trace, where a compile-only device holds no array), once a window.
+    # Whether a causal window passes every key of a row: its last query past the rows that reach one
+    # (`attention_masks.reaching_rows`, a number: a recognition runs within a trace), once a window.
     queries, keys = aval(q).shape[-3], aval(k).shape[-3]
-    hidden = {window: window is not None and not rows_reach(queries, keys, window).all()
-              for window in windows}
+    hidden = {window: window is not None and queries > reaching_rows(keys, window) for window in windows}
     choices = itertools.product((False, True), softcaps, (True, False), (True, False), fills, windows)
     for causal, softcap, wide, after, fill, window in choices:
         if window is not None and not causal:
@@ -1133,7 +1132,7 @@ def _attention_candidates(q: jcore.Var, k: jcore.Var, v: jcore.Var, output: jcor
         # sees (a finite floor weighing the hidden keys there, where the reference excludes the row). An
         # unbiased causal walk hides no row wholly (each row's reach holds the first key), nor a window that
         # keeps every row within reach of the keys' last, however many queries it has (the reach
-        # `attention_masks.rows_reach` states of every call: 129 queries over 128 keys at width 16, the
+        # `attention_masks.reaching_rows` states of every call: 129 queries over 128 keys at width 16, the
         # last row sees keys 113-127), each key it sees a finite logit, as an unmasked call's are
         # (`keeps_reference_rows`' contract: a product overflowing to -inf is no row of no mass any kernel
         # answers for). A fill reaches a row only where one can have no mass. Plain programs' attention
@@ -1233,11 +1232,16 @@ def _traced_taken(attend: Callable, operands: Sequence[jcore.Var], rows: Mapping
     (`generation.routes`), a kernel of Dew's that keeps the reference's rows; not where a kernel a call names
     refuses it (`KernelRefused`); where this host cannot lower the GPU's kernel (`Unlowerable`), as the GPU
     takes it."""
-    from dew.nn.attention_kernels import keeps_reference_rows
+    from dew.nn.attention_kernels import keeps_reference_rows, reverse_only
     from dew.nn.kernels.selection import KernelRefused, Unlowerable
 
+    # A kernel that defines its reverse-mode derivative alone takes the call only where no forward-mode
+    # derivative is taken past the rewritten program, or Dew's call supplies it
+    # (`fusion.LOWERED_AS_REWRITTEN`).
+    differentiable = fusion.LOWERED_AS_REWRITTEN.get() or _cache.FORWARD_MODE_ATTENTION.value
+
     def keeps(kernel: str) -> bool:
-        return keeps_reference_rows(kernel, **rows)
+        return keeps_reference_rows(kernel, **rows) and (differentiable or not reverse_only(kernel))
 
     with generation.routes(alone=True) as found:
         try:

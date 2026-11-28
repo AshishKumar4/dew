@@ -12,7 +12,7 @@ import numpy as np
 from .documents import CrossDocuments, document_ids
 from .kernels.templates import attention as template
 from .precision import at_least_fp32, float32_einsum, operand_precision
-from .visibility import same_chunk, windowed
+from .visibility import same_chunk, window_sides
 
 
 def repeat_kv_heads(x, num_heads: int):
@@ -181,17 +181,20 @@ def visibility_mask(query_length: int, key_length: int, causal: bool, sliding_wi
     return seen if mask is None else jnp.logical_and(seen, mask)
 
 
-def rows_reach(query_length: int, key_length: int, sliding_window: int | None) -> np.ndarray:
-    """Whether each query row's keys reach one, by positions alone, as a NumPy array a trace reads without
-    placing anything on a device, compact: `[1, Q]` under a causal window (a window ends w - 1 keys before
-    its row, `windowed`), `[1, 1]` without one, every row's reach the keys' own (causality keeps key 0 in
-    it), broadcast over the rows. Positions of a call of at least one key (no window reaches a key of none).
-    A call with no mask, key bounds, key validity, counted places or another sequence's documents sees what
-    this says (`visible_rows`), and a recognized program's call is read by it (`dew.algebra.recognize`)."""
-    rows = np.arange(query_length)[None]
-    last = np.full((1, 1), key_length - 1)
-    reach = (last >= 0) if sliding_window is None else windowed(rows, last, sliding_window, causal=True)
-    return np.asarray(reach)
+def reaching_rows(key_length: int, sliding_window: int | None) -> int | None:
+    """How many leading query rows see a key, by positions alone, a number a trace reads as it traces: under
+    a causal window the rows up to the keys' last plus the w - 1 a window keeps before its row
+    (`window_sides`), each later one's window ending before the keys do; None where every row does (no
+    window, causality keeping key 0 in every row's reach); none of a call of no keys. A call with no mask,
+    key bounds, key validity, counted places or another sequence's documents sees what this says
+    (`visible_rows`), and a recognized program's call is read by it (`dew.algebra.recognize`)."""
+    if int(key_length) == 0:
+        return 0
+    if sliding_window is None:
+        return None
+    before, _ = window_sides(causal=True, sliding_window=sliding_window)
+    # Python's integers: a NumPy window's width plus the keys wraps in its fixed width.
+    return int(key_length) + int(before)
 
 
 def visible_rows(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
@@ -215,10 +218,13 @@ def visible_rows(query_length: int, key_length: int, causal: bool, sliding_windo
             and key_runs is None and places is None and query_slots is None
             and not isinstance(segment_ids, CrossDocuments)):
         # A call's own documents keep each row's own key, and block and image groups only add keys beside it.
-        reach = rows_reach(query_length, key_length, sliding_window)
+        reaching = reaching_rows(key_length, sliding_window)
+        reach = (None if reaching is None or query_length <= reaching
+                 else np.arange(query_length)[None] < reaching)
         if segment_ids is None:
-            return None if reach.all() else jnp.asarray(reach)[:, :, None, None]
-        return (jnp.asarray(reach) & (jnp.asarray(segment_ids) != 0))[:, :, None, None]
+            return None if reach is None else jnp.asarray(reach)[:, :, None, None]
+        documented = jnp.asarray(segment_ids) != 0
+        return (documented if reach is None else jnp.asarray(reach) & documented)[:, :, None, None]
     if mask is None:
         spans = key_spans(query_length, key_length, causal, sliding_window, segment_ids,
                           key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
