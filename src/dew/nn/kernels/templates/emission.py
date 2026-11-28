@@ -71,19 +71,26 @@ class Emitted:
         """A program's work outside its walks, every warpgroup's."""
         return sum((role.fixed for role in self.roles), Work())
 
-    def issued(self, unit: Callable[[Work], float], steps: float, programs: int) -> float:
+    def issued(self, unit: Callable[[Work], float], steps: float, programs: int,
+               tiles: float | None = None) -> float:
         """A launch's whole work in `unit`: a step of its walk (the most a walking warpgroup's takes) its
-        `steps` times, the steps every warpgroup walks (`cost.Stated.steps`), and each of its `programs`'
-        work outside its walks."""
+        `steps` times, the steps every warpgroup walks (`cost.Stated.steps`), each of its `programs`' work
+        outside its walks, and a tile's work its `tiles` times, the tiles its programs visit together
+        (`cost.Stated.tiles`; one a program where None)."""
         stepping = [unit(_mean(role.walks)) for role in self.roles if role.walks]
-        return max(stepping, default=0) * steps + unit(self.fixed) * programs
+        tiled = sum((role.tiled for role in self.roles), Work())
+        return (max(stepping, default=0) * steps + unit(self.fixed) * programs
+                + unit(tiled) * (programs if tiles is None else tiles))
 
-    def paths(self, steps: float) -> tuple[Chain, ...]:
-        """A program's dependent paths: each warpgroup's work outside its walks followed by a step of its walk
-        `steps` times (`cost.followed`), the warpgroups side by side (`Work.__add__`)."""
+    def paths(self, steps: float, tiles: float = 1) -> tuple[Chain, ...]:
+        """A program's dependent paths: each warpgroup's work outside its walks followed by a tile's work
+        `tiles` times and a step of its walk `steps` times (`cost.followed`), the warpgroups side by side
+        (`Work.__add__`): a role finishing a tile beside one walking the next, as a persistent launch's turns
+        let them (`persistent.tiled`; the one tile of fill or drain its roles do not overlap left out)."""
         def walked(role: Role) -> Work:
             step = tuple(chain.times(steps) for chain in _mean(role.walks).chains) if role.walks else ()
-            return Work(chains=followed(role.fixed.chains, step))
+            tile = tuple(chain.times(tiles) for chain in role.tiled.chains)
+            return Work(chains=followed(followed(role.fixed.chains, tile), step))
 
         return sum(map(walked, self.roles), Work()).chains
 
@@ -96,6 +103,10 @@ class Role:
 
     fixed: Work
     walks: tuple[Work, ...]
+    tiled: Work = dataclasses.field(default_factory=Work)
+    """One tile's work of a loop its persistent launch visits its tiles by (`derivatives.TileVisit` marks)
+    and no walk step marks: a role finishing each tile (an epilogue's read-out and stores), its walk's tiles
+    their steps' (`walks`)."""
 
     def step(self, unit: Callable[[Work], float]) -> float | None:
         """One step of the role's walk in `unit` (a `Work` field's reading): the mean of its loops' steps
@@ -131,7 +142,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
         for index in range(warpgroups):
             counting = _Counting(axis, index, forms=forms, arrivals=arrivals, laid=laid, sources=sources)
             counting.run(body, values)
-            roles.append(Role(counting.held(), tuple(counting.walks)))
+            roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled))
         return roles
 
     roles = counted()
@@ -567,6 +578,7 @@ class _Loop:
 
     work: Work = dataclasses.field(default_factory=Work)
     marks: float = 0
+    tiles: float = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -659,6 +671,7 @@ class _Counting:
         self.arrivals = _Arrivals() if arrivals is None else arrivals
         self.fixed = Work()
         self.walks: list[Work] = []
+        self.tiled = Work()
         self.loops = [_Loop() for _ in range(loops)]
         # The products it issued and has not waited on (each one's columns, `_columns`), and what lands on
         # each barrier it will wait on: products committed to it, copies arriving on it (`waited`), by the
@@ -936,7 +949,10 @@ class _Counting:
         (`derivatives.Rare`), a walk's step counted by its loop and run (`derivatives.WalkStep`)."""
         if isinstance(params["kind"], derivatives.Rare):
             return [np.False_]
-        if self.loops:
+        if isinstance(params["kind"], derivatives.TileVisit):
+            if self.loops:
+                self.loops[-1].tiles += 1
+        elif self.loops:
             self.loops[-1].marks += 1
         return self.run(params["call_jaxpr"], values, static=given)
 
@@ -997,7 +1013,7 @@ class _Counting:
         # Its reads a bound every run makes (`Work.device_reads`): a trip that read its place or parity reads
         # as they decide, one trip may be every place at once, and a loop no walk marks counts its one trip
         # where it stands, which may never run where its data decides its trips: such a loop's count none.
-        marked = steady.loops[-1].marks > 0
+        marked = steady.loops[-1].marks > 0 or steady.loops[-1].tiles > 0
         unread = bool(consulted) or not (marked or (ranged is not None and _runs(*ranged[1:3])))
         if unread:
             # Its trips' reads count none, so neither do the buffers they alone read.
@@ -1005,7 +1021,7 @@ class _Counting:
         self.fixed = self.fixed + steady.fixed
         self.walks.extend(_unread(walk) if unread else walk for walk in steady.walks)
         work = _mean([steady.loops[-1].work, odd.loops[-1].work])
-        found = _Loop(_unread(work) if unread else work, steady.loops[-1].marks)
+        found = _Loop(_unread(work) if unread else work, steady.loops[-1].marks, steady.loops[-1].tiles)
         self.ended(found, walks=True)
         if ranged is not None and found.marks and not self.loops:
             # The first and last trips each take their own work in place of a steady one's.
@@ -1073,8 +1089,11 @@ class _Counting:
         if self.loops:
             self.loops[-1].work = self.loops[-1].work + found.work
             self.loops[-1].marks += found.marks
+            self.loops[-1].tiles += found.tiles
         elif walks and found.marks:
             self.walks.append(repeated(found.work, 1 / found.marks))
+        elif walks and found.tiles:
+            self.tiled = self.tiled + repeated(found.work, 1 / found.tiles)
         else:
             self.fixed = self.fixed + found.work
 
@@ -1191,7 +1210,7 @@ def _placed(primitive, values: list):
     return place.compared(primitive, other) if place is values[0] else None
 
 
-_MARKS = (derivatives.Rare, derivatives.WalkStep)
+_MARKS = (derivatives.Rare, derivatives.WalkStep, derivatives.TileVisit)
 """The marked spans a count reads by their kind (`_Counting.marked`)."""
 
 _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, lax.scan_p: _Counting.scanned,
@@ -1641,7 +1660,7 @@ def _launched(kernel, stated: Stated) -> "Launched":
         counted = emitted(_body(kernel), 1, None, forms=forms)
 
     def issued(field: str) -> float:
-        return counted.issued(lambda work: getattr(work, field), stated.steps, programs)
+        return counted.issued(lambda work: getattr(work, field), stated.steps, programs, stated.tiles)
 
     # The steps on its critical path: its longest program's walk where it states one, else their mean.
     walked = stated.steps / programs if stated.longest is None else stated.longest
@@ -1653,12 +1672,14 @@ def _launched(kernel, stated: Stated) -> "Launched":
     # part only hides another's (row 14209).
     body = _body(kernel)
     footprint = stored(*(body.invars[at].aval for at in counted.sources))
-    reads = counted.issued(lambda work: work.device_reads, stated.steps, programs)
+    reads = counted.issued(lambda work: work.device_reads, stated.steps, programs, stated.tiles)
+    # The tiles on its critical path: its programs' mean share, one where it states none.
+    visited = 1 if stated.tiles is None else stated.tiles / programs
     work = Work(**{unit: issued(unit) for unit in ISSUED_UNITS if unit != "issue_excess"},
                 device_bytes=stated.bytes_accessed, l2_bytes=max(0.0, reads - footprint),
-                span=walked, kernels=1, chains=counted.paths(walked))
+                span=walked, kernels=1, chains=counted.paths(walked, visited))
     # Its walking roles' issue slots, the most one of them issues a step (`Work.issue_excess`).
-    issuing = counted.issued(issue_slots, stated.steps, programs)
+    issuing = counted.issued(issue_slots, stated.steps, programs, stated.tiles)
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); another backend's unknown.
     mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in _KERNEL_FORMS.values()

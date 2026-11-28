@@ -12,8 +12,15 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew.nn import derivatives
+
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.mosaic import Family
+
+
+tile_index = derivatives.marked(derivatives.TileVisit(), lambda counter: counter)
+"""A persistent kernel's tile visit through its mark (`derivatives.TileVisit`), the identity inlined as it
+lowers: the one marker its roles' tile loops take (`tiled`), which a count of its work reads as one tile."""
 
 
 def unwalked(family: Family) -> Callable:
@@ -39,6 +46,7 @@ def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: 
     @plgpu.nd_loop(tiles, collective_axes=axis, init_carry=(jnp.int32(0), jnp.int32(0)))
     def ended(loop: plgpu.NDLoopInfo, carry):  # nd_loop passes its carry by this name
         counter, done = carry
+        counter = tile_index(counter)
         active, steps, views, tile = schedule(loop.index)
         active = jnp.asarray(active, jnp.bool_)
         visit(counter, active, steps, views, tile, done)
