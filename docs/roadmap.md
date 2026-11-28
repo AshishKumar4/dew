@@ -67,14 +67,11 @@ This page is generated from the maintainers' findings ledger as each change land
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556]
-- Euler over a FlowMatch source schedule (SD3's FlowMatchEulerDiscreteScheduler files) rounds worse than Diffusers' own x + dt v under check 1. [13654]
 - Distributed and memory training modes. [156, 873, 1306, 617]
 - A fact and a question for the step's owner. [6646]
 - Gradients held to an update placed after the backward are parameter-sized temporaries. [6698]
 - A single process driving two H100s (Mesh fsdp=2, CUDA 12, driver 570.148.08, NCCL_RUNTIME_CONNECT=0, Dew's default XLA_FLAGS) deadlocks at the first execution…. [12714]
 - The published schedulers' walks (SourceSchedule over Diffusers' own scheduler classes, tests/test_source_schedulers.py…. [13657]
-- DPMSolverSinglestep rounds worse than Diffusers 0.34.0's float32 walk under check 1 at models-58's recordings. [13662]
-- Tests/test_samplers.py's Gaussian walks (assert_gaussian_stats: absolute mean and the std's distance from 0.3 each under 0.05) hide a spread a fair draw rejects. [13668]
 - Narrow copies at the Qwen3.5-4B decision step. [6638]
 - A program compiled ahead without its GPU that holds a convolution is refused and compiled on its GPU. [8527]
 - sampled_passes over a loop that chooses its passes itself. [12300]
