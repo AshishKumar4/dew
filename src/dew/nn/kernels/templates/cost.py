@@ -52,11 +52,14 @@ class Stated:
     its sequences), the trips its data decides, which the count multiplies a step's work by; and the bytes it
     reads and writes, each of its operands and outputs once (`bytes_accessed`, `estimate`'s); and the most
     steps one of its programs walks (`longest`, its critical path) where its programs walk unequal shares (a
-    causal walk's tiles), None where each walks their mean."""
+    causal walk's tiles), None where each walks their mean; and the output tiles a persistent launch's
+    programs visit together (`tiles`, `persistent.tiled`'s), each role's work a tile its visit's
+    (`emission.Role.tiled`), None where each program visits one."""
 
     steps: float
     bytes_accessed: int
     longest: float | None = None
+    tiles: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)

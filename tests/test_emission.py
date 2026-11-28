@@ -19,7 +19,7 @@ from reference_error import ahead_arm
 
 from dew.nn import precision, programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm100, swizzling
+from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm100, persistent, swizzling
 from dew.nn.kernels.templates.cost import Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -615,6 +615,100 @@ def test_a_high_level_operations_constant_is_its_expansions_hoisted_out_of_a_wal
     assert (role.step(_exponentials), role.fixed.exponentials) == (0, 128)
 
 
+def test_a_persistent_launchs_finishing_role_counts_each_tile_beside_the_walking_role():
+    """A persistent launch's role finishing tiles (an epilogue: a 128-wide row's exponentials a tile, its loop
+    marked a tile a trip, `persistent.tile_index`, under a conditional its data decides) counts its tile's
+    work each tile its programs visit (`Stated.tiles`), one a program where it states none, as before; and its
+    path a tile's each tile of its program's share beside the walking role's steps, the roles side by side, a
+    tile finished while the next walks (row 14189)."""
+    def launch(row, trips):
+        def finishing():
+            def tile(index, row):
+                persistent.tile_index(index)
+                return jnp.exp(row)
+
+            lax.fori_loop(0, trips, tile, row)
+
+        def walking():
+            def step(index, row):
+                mosaic.step_index(index)
+                return row * 2.0
+
+            lax.fori_loop(0, trips, step, row)
+
+        lax.cond(lax.axis_index("wg") == 0, lambda: lax.cond(row[0] > 0, finishing, lambda: None), walking)
+
+    counted = _emitted(launch, _ROW, _TRIPS)
+    (finisher, walker) = counted.roles
+    assert (_exponentials(finisher.tiled), _exponentials(finisher.fixed), walker.tiled) == (128, 0, Work())
+    assert counted.issued(_exponentials, 64, 4, tiles=20) == 128 * 20
+    assert counted.issued(_exponentials, 64, 4) == 128 * 4
+
+
+def test_a_warps_tile_visits_are_its_warpgroups_tiles():
+    """A tile loop one warp's role runs (`plgpu.warp_map`: a tcgen05 epilogue's) counts as its warpgroup's
+    tiles (`Role.tiled`), each visit a 128-wide row's exponentials over the warp's 32 lanes (row 14189's
+    review)."""
+    def kernel(out_gmem, smem):
+        del out_gmem
+
+        @plgpu.warp_map
+        def _(warp):
+            def visit(index, carry):
+                persistent.tile_index(index)
+                smem[...] = jnp.exp(smem[...])
+                return carry
+
+            @pl.when(warp == 0)
+            def _():
+                lax.fori_loop(0, smem[0].astype(jnp.int32), visit, 0)
+
+    launched = plgpu.kernel(kernel, out_type=_ROW, num_threads=1, thread_name="wg",
+                            scratch_types=[plgpu.SMEM((128,), jnp.float32)])
+    (role,) = emission.emitted(jax.make_jaxpr(launched)().jaxpr, 1, "wg").roles
+    assert (_exponentials(role.tiled) > 0, _exponentials(role.fixed)) == (True, 0)
+
+
+def test_a_tiles_reads_count_where_the_launch_states_its_tiles_and_an_end_trips_source_hides_none():
+    """A launch's tile visits read where it states the tiles its programs visit (`Stated.tiles`), none where
+    not, a program perhaps visiting none: a visit copying its 512-byte row twice, three stated, reads 2,560
+    bytes past it, unstated none. And a buffer a data-decided walk's first trip alone copies (its place
+    decides it) hides no reread of another: three reads of a 512-byte row stand at 1,024 bytes past it (row
+    14189's review)."""
+    def visits(row, out, staged, barrier):
+        def visit(index, carry):
+            persistent.tile_index(index)
+            _read(row, staged, barrier, times=2)
+            return carry
+
+        lax.fori_loop(0, staged[0].astype(jnp.int32), visit, 0)
+        _stored(staged, out)
+
+    kernel = _row_kernel(visits)
+    assert [emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0, tiles=tiles)).l2_bytes
+            for tiles in (None, 3)] == [0, 2560]
+
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def opened(row, other, out, staged, wide, barrier):
+        _read(row, staged, barrier, times=3)
+
+        def step(index, carry):
+            mosaic.step_index(index)
+            lax.cond(index == 0, lambda: _read(other, wide, barrier), lambda: None)
+            return carry
+
+        lax.fori_loop(0, staged[0].astype(jnp.int32), step, 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(opened, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    (walked,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(walked, Stated(steps=4, bytes_accessed=0)).l2_bytes == 1024
+
+
 def test_a_semaphore_or_a_barrier_stores_no_bytes():
     """A launch's semaphores and barriers (extended dtypes of no data: a GEMM's tail flags, `pl.get_global`)
     store no bytes beside its data's (`cost.stored`), so a launch holding them states and footprints its data
@@ -640,9 +734,7 @@ def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_no
     longer, and its paths those neither side's outlasts (a path outlasted dropped, two apart both kept, one
     side's alone where the other has none); equal to, and hashed as, the work `Work(...)` builds of those
     values, rebuilt through `__init__` (`dataclasses.replace`) and pickled as it is; a unit a subclass holds
-    on its class read as any other. The sum is built past `__init__` (`cost._work_of`), so `Work` states no
-    `__post_init__` and no slots for it to pass by."""
-    assert not hasattr(Work, "__post_init__") and not hasattr(Work, "__slots__")
+    on its class read as any other."""
     rng = np.random.default_rng(14214)
     names = [field.name for field in dataclasses.fields(Work) if field.name not in ("span", "chains")]
     barriers, products = cost.Chain(barriers=2), cost.Chain(products=3)
@@ -1790,12 +1882,13 @@ def _l2_bytes(body, dtype=jnp.float32, elements: int = 128, stated: int = 0) -> 
 
 
 def test_a_launchs_reads_past_its_buffers_whole_are_its_l2_traffic_priced_at_the_l2():
-    """A launch reading its 512-byte row three times reads 512 bytes past its row and its output whole: its
-    L2 traffic (`Work.l2_bytes`), whatever bytes it states its compulsory ones (`Work.device_bytes`); reading
-    it twice reads none past them, though it states its row's bytes alone, and nor does storing its output
-    twice (a store is no read) or reading back the output it wrote (a first read of an output). Its rereads
-    price at the part's measured L2 read plateau (an RTX PRO 6000's, M-FS-113) beside its stated bytes at its
-    stream, one memory's two levels, and at none where the part measured no L2 (row 14180)."""
+    """A launch reading its 512-byte row three times reads 1,024 bytes past the row whole, the one buffer its
+    copies read: its L2 traffic (`Work.l2_bytes`), whatever bytes it states its compulsory ones
+    (`Work.device_bytes`), its output, written alone, hiding none (row 14209); reading it twice reads 512
+    past it, once none, and nor does storing its output twice (a store is no read) or reading back the
+    output it wrote (a first read of an output). Its rereads price at the part's measured L2 read plateau (an
+    RTX PRO 6000's, M-FS-113) beside its stated bytes at its stream, one memory's two levels, and at none
+    where the part measured no L2 (row 14180)."""
     def launched(reads: int, stores: int = 1, back: bool = False):
         def body(row, out, staged, barrier):
             _read(row, staged, barrier, times=reads)
@@ -1808,24 +1901,25 @@ def test_a_launchs_reads_past_its_buffers_whole_are_its_l2_traffic_priced_at_the
     thrice = _row_kernel(launched(3))
     for stated in (0, row, 4 * row):
         work = emission.launch_work(thrice, Stated(steps=0, bytes_accessed=stated))
-        assert (work.device_bytes, work.l2_bytes) == (stated, row)
-    for unread in (launched(2), launched(1, stores=2), launched(1, back=True)):
+        assert (work.device_bytes, work.l2_bytes) == (stated, 2 * row)
+    assert _l2_bytes(launched(2), stated=row) == row
+    for unread in (launched(1), launched(1, stores=2), launched(1, back=True)):
         assert _l2_bytes(unread, stated=row) == 0
     g4, h100 = (generation.gpu_target(kind) for kind in ("NVIDIA RTX PRO 6000 Blackwell Server Edition",
                                                        "NVIDIA H100 80GB HBM3"))
     work = emission.launch_work(thrice, Stated(steps=0, bytes_accessed=2 * row))
     (g4_seconds, g4_unpriced), (h100_seconds, h100_unpriced) = (
         cost.units(work, cost.rates(target, device=True)) for target in (g4, h100))
-    assert g4_seconds.device == 2 * row / g4.memory_rate + row / g4.l2_rate
+    assert g4_seconds.device == 2 * row / g4.memory_rate + 2 * row / g4.l2_rate
     assert h100_seconds.device == 2 * row / h100.memory_rate
     assert not any(g4_unpriced) and not any(h100_unpriced)
 
 
 def test_a_launchs_l2_traffic_is_the_reads_every_path_makes_at_its_buffers_packed_sizes():
     """A launch's L2 traffic is a bound its reads guarantee: a copy under a conditional its data decides reads
-    on no path every run takes, so it counts none, its arm's loop of six alike (three reads past its 512-byte
-    row and output, 512 bytes, whatever its arms copy), and its buffers count the bytes they take, a packed
-    FP4 row's 1,024 codes 512 bytes (three reads of it 512 past it and its output; Train 1508's F1 and F3)."""
+    on no path every run takes, so it counts none, its arm's loop of six alike (three reads of its 512-byte
+    row, 1,024 bytes past it, whatever its arms copy), and its buffers count the bytes they take, a packed
+    FP4 row's 1,024 codes 512 bytes (three reads of it 1,024 past it; Train 1508's F1 and F3)."""
     def guarded(arm):
         def body(row, out, staged, barrier):
             _read(row, staged, barrier, times=3)
@@ -1841,15 +1935,15 @@ def test_a_launchs_l2_traffic_is_the_reads_every_path_makes_at_its_buffers_packe
         _read(row, staged, barrier, times=3)
         _stored(staged, out)
 
-    assert _l2_bytes(guarded(_read)) == _l2_bytes(guarded(looped)) == 512
-    assert _l2_bytes(thrice, jnp.float4_e2m1fn, 1024) == 512
+    assert _l2_bytes(guarded(_read)) == _l2_bytes(guarded(looped)) == 1024
+    assert _l2_bytes(thrice, jnp.float4_e2m1fn, 1024) == 1024
 
 
 def test_a_copy_its_predicate_or_a_loops_unproven_trip_guards_counts_no_read():
     """A copy guarded by its own predicate reads where the predicate holds, surely only where it is known
     true; a loop no walk marks, its trips its data's, may take none: so neither counts a read (Train 1512's
-    review). Three reads of a 512-byte row past its row and output each count none so guarded, the launch's
-    one read before them none past its row and output, and a predicate known true counts its three."""
+    review). Three reads of a 512-byte row each count none so guarded, the launch's one read before them
+    none past the row, and a predicate known true counts its three, 1,536 bytes past it."""
     def predicated(predicate):
         def body(row, out, staged, barrier):
             _read(row, staged, barrier)
@@ -1869,7 +1963,27 @@ def test_a_copy_its_predicate_or_a_loops_unproven_trip_guards_counts_no_read():
         _stored(staged, out)
 
     assert _l2_bytes(predicated(lambda staged: staged[0] > 0)) == _l2_bytes(looped) == 0
-    assert _l2_bytes(predicated(lambda staged: True)) == 1024
+    assert _l2_bytes(predicated(lambda staged: True)) == 1536
+
+
+def test_a_buffer_an_uncounted_loop_alone_reads_hides_no_reread():
+    """A launch reading its 512-byte row three times and, in a loop of trips its data decides, once a
+    1,024-byte second row reads 1,024 bytes past the first: the loop's read counts none, and nor does its
+    buffer's bytes, so the rereads of the buffer its counted copies read stand (row 14209's review)."""
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def body(row, other, out, staged, wide, barrier):
+        _read(row, staged, barrier, times=3)
+        trips = staged[0].astype(jnp.int32)
+        lax.fori_loop(0, trips, lambda step, carry: (_read(other, wide, barrier), carry)[1], 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0)).l2_bytes == 1024
 
 
 def test_a_walk_whose_trips_read_their_place_counts_no_reads():

@@ -112,16 +112,22 @@ def lowering_rules(target) -> dict:
     return mosaic_gpu_lowering.mosaic_lowering_rules[plgpu_core.WGxWG_SEMANTICS]
 
 
-def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], rules: Mapping) -> bool:
-    """Whether a Pallas lowering's `rules` (`lowering_rules`) hold a rule for every primitive of `fn` on its
-    site's `arguments` (its tiles, then its side tiles), traced as a launch's body traces it
-    (`launches.tracing_body`): Mosaic GPU's, at warpgroup semantics, have none for a transpose, which
-    Triton's lowering takes. A marked span (`derivatives.marked_call_p`) lowers as its body, whose primitives
-    are read. No hook lowers anywhere."""
+def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], target) -> bool:
+    """Whether `target`'s Pallas lowering (`lowering_rules`) holds a rule for every primitive of `fn` on its
+    site's `arguments` (its tiles, then its side tiles), traced as a launch's body for `target` traces it
+    (`launches.tracing_body`, `generation.assumed`: a platform's branch its own): Mosaic GPU's, at warpgroup
+    semantics, have none for a transpose, which Triton's lowering takes. A marked span
+    (`derivatives.marked_call_p`) lowers as its body, whose primitives are read. And whether the count a
+    launch states its cost by prices each of them for `target` (`emission.priced`, which no kernel's forms
+    decide: a form a kernel lacks prices as its software), so a launch admits no operation its count refuses.
+    No hook lowers anywhere."""
+    from dew.nn.kernels.templates import emission
+
     if fn is None:
         return True
-    with launches.tracing_body(interpret=False):
+    rules = lowering_rules(target)
+    with generation.assumed(target), launches.tracing_body(interpret=False):
         traced = jax.make_jaxpr(fn)(*arguments)
-    return all(equation.primitive in rules or equation.primitive is marked_call_p
-               for equation in equations(traced.jaxpr))
+        return all(equation.primitive in rules or equation.primitive is marked_call_p
+                   for equation in equations(traced.jaxpr)) and emission.priced(traced.jaxpr)
 
