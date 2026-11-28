@@ -8,7 +8,6 @@ and the modules built on them in `dew.nn.attention_blocks`.
 """
 
 import contextlib
-import contextvars
 import dataclasses
 import functools
 import importlib
@@ -27,6 +26,7 @@ from jax.extend import core
 from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
+from dew import _cache
 from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import holes, own_preset
@@ -1571,9 +1571,6 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
     return out if v_head_dim == out.shape[-1] else out[..., :v_head_dim]
 
 
-FORWARD_MODE = contextvars.ContextVar("forward_mode_attention", default=False)
-
-
 @contextlib.contextmanager
 def forward_mode_attention():
     """Trace the attention calls inside for `jax.jvp`.
@@ -1584,11 +1581,8 @@ def forward_mode_attention():
     `[B, H, Q, K]` probabilities once. Consistency models (sCM, rCM) run their
     JVP inside it and train outside it, on the fused backward.
     """
-    token = FORWARD_MODE.set(True)
-    try:
+    with _cache.FORWARD_MODE_ATTENTION(1):
         yield
-    finally:
-        FORWARD_MODE.reset(token)
 
 
 def attention_kernel(query, key, value, dtype=None, precision=None,
@@ -1638,7 +1632,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "range_safe": range_safe}
     if (resolved := _routed(implementation, query, key, value, facts, route, deciding)) is None:
         return varying_like(jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype), query, key, value)
-    if resolved != 'template' or FORWARD_MODE.get():
+    if resolved != 'template' or _cache.FORWARD_MODE_ATTENTION.value:
         # The template reads a separable bias as its two terms and a band a tile at a time
         # (`template_attention`); every other route, 'inference''s two among them, adds it written out, as
         # forward mode's reference and kernel do.
@@ -1692,7 +1686,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             return call(query, key, value, bias=bias, sinks=sinks, implementation=kernel, mask_fill=fill,
                         **operands_of(extra))
 
-        if not FORWARD_MODE.get() or not reverse_only(kernel):
+        if not _cache.FORWARD_MODE_ATTENTION.value or not reverse_only(kernel):
             return fused(query, key, value, bias, sinks, *operands)
 
         def reference(query, key, value, bias, sinks, *extra):

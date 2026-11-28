@@ -42,6 +42,7 @@ routes and launches where each program is written as it did when it traced.
 from __future__ import annotations
 
 import collections
+import contextvars
 import dataclasses
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -680,6 +681,18 @@ def base_context() -> tuple[Hashable, Hashable]:
     from dew.nn.kernels.options import trace_context
 
     return derive.context(), trace_context()
+
+
+LOWERED_AS_REWRITTEN: contextvars.ContextVar[bool] = contextvars.ContextVar("lowered_as_rewritten",
+                                                                            default=False)
+"""Whether the program the pass rewrites lowers as rewritten, no transformation applied past it: the compile
+point's (`program.rewritten_program`), not a program rewritten as it traces (`program.rewritten`: a jit of
+Dew's under an eager transformation or within another trace), which a `jax.jvp` outside it may differentiate
+in forward mode. A kernel that defines its reverse-mode derivative alone (`attention_kernels.reverse_only`:
+cuDNN's, the TPU's) replaces a program's own call only where it is set, or where Dew's call supplies the
+kernel's JVP (`attention.forward_mode_attention`): elsewhere the replacement would refuse a JVP the program as
+written takes (train 1515's P8-F1). Set, it is a context variable every held decision's key reads
+(`options.trace_context`)."""
 
 
 def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> Hashable:

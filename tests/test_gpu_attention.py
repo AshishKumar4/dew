@@ -186,12 +186,21 @@ def test_the_fused_attention_routes_run_on_this_gpu(without_deterministic_ops):
              when(bf16_dot_runs(), BF16_PRODUCTS,
                   recognize_tests.a_plain_programs_row_of_no_mass_is_left_off_cudnn),
              at_run=EXACT_NAN_ROWS),
+        Cell("a plain program's forward-mode attention on cuDNN is on par",
+             when(bf16_dot_runs(), BF16_PRODUCTS,
+                  recognize_tests.a_plain_programs_forward_mode_attention_on_cudnn_is_on_par),
+             at_run=FORWARD_MODE_ORDERS),
     ])
 
 
 EXACT_NAN_ROWS = "exact NaN rows its run compiles and reads, no check-1 site for a prepare to compile ahead"
 """Why the recognizer's cuDNN cell runs its programs at run (`Cell.at_run`): it asserts which rows are NaN,
 bitwise, where a compile-only prepare's device runs nothing (row 14116)."""
+
+
+FORWARD_MODE_ORDERS = "retained jits traced outside and inside forward mode in turn, in each order"
+"""Why the recognizer's forward-mode cell runs its programs at run (`Cell.at_run`): its retained jits trace
+again as the mode moves, in each order, which a compile-only prepare's one compile of each program misses."""
 
 
 UNEVEN_WALKS = ("lengths-starts", "cross-causal-lengths-starts", "causal-chunk")

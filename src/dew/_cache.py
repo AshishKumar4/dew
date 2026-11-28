@@ -454,6 +454,12 @@ KERNEL_CHOICES = _context(())
 this thread, keyed on as `KERNEL_TUNES` is, so a program traced before a
 choice traces again within it."""
 
+FORWARD_MODE_ATTENTION = _context(0)
+"""1 where this thread traces attention for `jax.jvp` (`dew.nn.attention.forward_mode_attention`), else 0,
+keyed on as `KERNEL_CHOICES` is: a reverse-only kernel's call is written forward-differentiable there and
+plainly elsewhere, and a program's attention recognized there may take one (`dew.algebra.recognize`), so a
+program traced on either side traces again on the other."""
+
 DONATED_STATE = _context(0)
 """1 where this thread traces a program that owns and donates the recurrent states it steps
 (`dew.nn.kernels.templates.recurrence.step.donated_state`), else 0, keyed on as `DRAWING` is: its steps
