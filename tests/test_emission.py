@@ -617,10 +617,10 @@ def test_a_high_level_operations_constant_is_its_expansions_hoisted_out_of_a_wal
 
 def test_a_persistent_launchs_finishing_role_counts_each_tile_beside_the_walking_role():
     """A persistent launch's role finishing tiles (an epilogue: a 128-wide row's exponentials a tile, its loop
-    marked a tile a trip, `persistent.tile_index`) counts its tile's work each tile its programs visit
-    (`Stated.tiles`), one a program where it states none, as before; and its path a tile's each tile of its
-    program's share beside the walking role's steps, the roles side by side, a tile finished while the next
-    walks (row 14189)."""
+    marked a tile a trip, `persistent.tile_index`, under a conditional its data decides) counts its tile's
+    work each tile its programs visit (`Stated.tiles`), one a program where it states none, as before; and its
+    path a tile's each tile of its program's share beside the walking role's steps, the roles side by side, a
+    tile finished while the next walks (row 14189)."""
     def launch(row, trips):
         def finishing():
             def tile(index, row):
@@ -636,13 +636,76 @@ def test_a_persistent_launchs_finishing_role_counts_each_tile_beside_the_walking
 
             lax.fori_loop(0, trips, step, row)
 
-        lax.cond(lax.axis_index("wg") == 0, finishing, walking)
+        lax.cond(lax.axis_index("wg") == 0, lambda: lax.cond(row[0] > 0, finishing, lambda: None), walking)
 
     counted = _emitted(launch, _ROW, _TRIPS)
     (finisher, walker) = counted.roles
     assert (_exponentials(finisher.tiled), _exponentials(finisher.fixed), walker.tiled) == (128, 0, Work())
     assert counted.issued(_exponentials, 64, 4, tiles=20) == 128 * 20
     assert counted.issued(_exponentials, 64, 4) == 128 * 4
+
+
+def test_a_warps_tile_visits_are_its_warpgroups_tiles():
+    """A tile loop one warp's role runs (`plgpu.warp_map`: a tcgen05 epilogue's) counts as its warpgroup's
+    tiles (`Role.tiled`), each visit a 128-wide row's exponentials over the warp's 32 lanes (row 14189's
+    review)."""
+    def kernel(out_gmem, smem):
+        del out_gmem
+
+        @plgpu.warp_map
+        def _(warp):
+            def visit(index, carry):
+                persistent.tile_index(index)
+                smem[...] = jnp.exp(smem[...])
+                return carry
+
+            @pl.when(warp == 0)
+            def _():
+                lax.fori_loop(0, smem[0].astype(jnp.int32), visit, 0)
+
+    launched = plgpu.kernel(kernel, out_type=_ROW, num_threads=1, thread_name="wg",
+                            scratch_types=[plgpu.SMEM((128,), jnp.float32)])
+    (role,) = emission.emitted(jax.make_jaxpr(launched)().jaxpr, 1, "wg").roles
+    assert (_exponentials(role.tiled) > 0, _exponentials(role.fixed)) == (True, 0)
+
+
+def test_a_tiles_reads_count_where_the_launch_states_its_tiles_and_an_end_trips_source_hides_none():
+    """A launch's tile visits read where it states the tiles its programs visit (`Stated.tiles`), none where
+    not, a program perhaps visiting none: a visit copying its 512-byte row, three stated, reads 1,024 bytes
+    past it, unstated none. And a buffer a walk's first trip alone copies (its place decides it) hides no
+    reread of another: three reads of a 512-byte row stand at 1,024 bytes past it (row 14189's review)."""
+    def visits(row, out, staged, barrier):
+        def visit(index, carry):
+            persistent.tile_index(index)
+            _read(row, staged, barrier)
+            return carry
+
+        lax.fori_loop(0, staged[0].astype(jnp.int32), visit, 0)
+        _stored(staged, out)
+
+    kernel = _row_kernel(visits)
+    assert [emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0, tiles=tiles)).l2_bytes
+            for tiles in (None, 3)] == [0, 1024]
+
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def opened(row, other, out, staged, wide, barrier):
+        _read(row, staged, barrier, times=3)
+
+        def step(index, carry):
+            mosaic.step_index(index)
+            lax.cond(index == 0, lambda: _read(other, wide, barrier), lambda: None)
+            return carry
+
+        lax.fori_loop(0, 4, step, 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(opened, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    (walked,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(walked, Stated(steps=4, bytes_accessed=0)).l2_bytes == 1024
 
 
 def test_a_semaphore_or_a_barrier_stores_no_bytes():
