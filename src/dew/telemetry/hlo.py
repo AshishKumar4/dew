@@ -131,10 +131,12 @@ def device_groups(module: NativeModule) -> dict[str, tuple[tuple[int, ...], ...]
     found: dict[str, tuple[tuple[int, ...], ...]] = {}
     for computation in module.computations():
         for instruction in computation.instructions():
+            # Its name a property under JAX 0.12.1, which jaxlib's stubs still state a method.
+            name = str(instruction.name)
             if (pairs := instruction.source_target_pairs()) is not None:
-                found[instruction.name] = tuple(tuple(pair) for pair in pairs)
+                found[name] = tuple(tuple(pair) for pair in pairs)
             elif (groups := instruction.replica_groups()) is not None:
-                found[instruction.name] = tuple(tuple(group) for group in groups)
+                found[name] = tuple(tuple(group) for group in groups)
     return found
 
 
