@@ -674,8 +674,9 @@ def _annotation(loop) -> _Trips | None:
 
 def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _Written | None:
     """What while `loop`'s body writes into the whole of its state's `element`: the body's element where it
-    is named (the state element is that value); else the row a scan writes into its stacked output each step
-    (`_stacked`); None for any other element, a write into part of a buffer naming none of it. With `ran`,
+    is named (the state element is that value, filled through the values `_stacked` finds where it is a
+    scan's stack); else the row a scan writes into its stacked output each step (`_stacked`); None for any
+    other element, a write into part of a buffer naming none of it. With `ran`,
     for the loop's own result, the body's value where its annotation states it runs a step (`_Trips`): a
     loop of no step holds its initial value (review of row 12463)."""
     trips = _annotation(loop)
@@ -686,9 +687,13 @@ def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _W
     if root.opcode != "tuple" or element >= len(root.operand_ids):
         return None
     written = module.instructions[root.operand_ids[element]]
+    stacked = None if trips is None else _stacked(loop, element, written, trips, module)
     if written.frontend_attributes.map.get("checkpoint_name"):
-        return _Written(written)
-    return None if trips is None else _stacked(loop, element, written, trips, module)
+        # A named write is the element's value, its name the row's; the stack it fills, where it is a scan's,
+        # still filled through its loop's values (JAX 0.12.1.post3 names an anchored residual's producer, the
+        # scan's own write into its stack: a stack's buffers read no stack, row 14091).
+        return _Written(written, frozenset() if stacked is None else stacked.filling)
+    return stacked
 
 
 def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Written | None:
