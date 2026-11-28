@@ -153,12 +153,14 @@ def next_up(x: jax.Array) -> jax.Array:
     +inf and a NaN themselves. Mosaic GPU's Warpgroup semantics lower no `nextafter` (upstream's, which Dew's
     JAX build carries no rule for since 0.12.1), and its sign and zero are read from its bits, as a flushing
     CPU's comparison reads a subnormal as zero (`stored_zero`)."""
+    limits = jnp.finfo(x.dtype)
     words = _raw_word(x)
     unsigned = words.dtype.type
-    negative = words >= unsigned(1 << (jnp.finfo(x.dtype).bits - 1))
+    negative = words >= unsigned(1 << (limits.bits - 1))
     stepped = jnp.where(negative, words - unsigned(1), words + unsigned(1))
     stepped = jnp.where(stored_zero(x), unsigned(1), stepped)
-    return jnp.where(jnp.isnan(x) | (x == jnp.inf), x, jax.lax.bitcast_convert_type(stepped, x.dtype))
+    infinity = unsigned(((1 << limits.nexp) - 1) << limits.nmant)
+    return jnp.where(jnp.isnan(x) | (words == infinity), x, jax.lax.bitcast_convert_type(stepped, x.dtype))
 
 
 def split_bits(dtype) -> tuple[type, int, int]:
