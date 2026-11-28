@@ -23,11 +23,7 @@ from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, memref as mgpu_memref, vector as mgpu_vector
 
 from dew.nn.kernels.templates import across, rings, stores, swizzling
-
-READ = plgpu.RefType(write=False)
-"""An inline body's ref it reads alone: a launch's input (its tokens, a gather's or a scatter's table), which
-Pallas refuses a body may write unless the launch aliases it (JAX 0.12.1's effects check: a ref's default
-states a write)."""
+from dew.nn.kernels.templates.mosaic import READ
 
 
 @dataclasses.dataclass(frozen=True)
