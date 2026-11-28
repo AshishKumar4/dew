@@ -671,13 +671,14 @@ def test_a_warps_tile_visits_are_its_warpgroups_tiles():
 
 def test_a_tiles_reads_count_where_the_launch_states_its_tiles_and_an_end_trips_source_hides_none():
     """A launch's tile visits read where it states the tiles its programs visit (`Stated.tiles`), none where
-    not, a program perhaps visiting none: a visit copying its 512-byte row, three stated, reads 1,024 bytes
-    past it, unstated none. And a buffer a walk's first trip alone copies (its place decides it) hides no
-    reread of another: three reads of a 512-byte row stand at 1,024 bytes past it (row 14189's review)."""
+    not, a program perhaps visiting none: a visit copying its 512-byte row twice, three stated, reads 2,560
+    bytes past it, unstated none. And a buffer a data-decided walk's first trip alone copies (its place
+    decides it) hides no reread of another: three reads of a 512-byte row stand at 1,024 bytes past it (row
+    14189's review)."""
     def visits(row, out, staged, barrier):
         def visit(index, carry):
             persistent.tile_index(index)
-            _read(row, staged, barrier)
+            _read(row, staged, barrier, times=2)
             return carry
 
         lax.fori_loop(0, staged[0].astype(jnp.int32), visit, 0)
@@ -685,7 +686,7 @@ def test_a_tiles_reads_count_where_the_launch_states_its_tiles_and_an_end_trips_
 
     kernel = _row_kernel(visits)
     assert [emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0, tiles=tiles)).l2_bytes
-            for tiles in (None, 3)] == [0, 1024]
+            for tiles in (None, 3)] == [0, 2560]
 
     first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
 
@@ -697,7 +698,7 @@ def test_a_tiles_reads_count_where_the_launch_states_its_tiles_and_an_end_trips_
             lax.cond(index == 0, lambda: _read(other, wide, barrier), lambda: None)
             return carry
 
-        lax.fori_loop(0, 4, step, 0)
+        lax.fori_loop(0, staged[0].astype(jnp.int32), step, 0)
         _stored(staged, out)
 
     launch = plgpu.kernel(opened, out_type=first, num_threads=1, thread_name="wg",
