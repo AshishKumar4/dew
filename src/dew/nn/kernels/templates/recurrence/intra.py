@@ -602,7 +602,8 @@ def copied_by_thread(sources: tuple, targets: tuple, *, scale: float | None = No
     as they are, or, given `scale`, each entry an fp32 scaled by it and rounded once to its target's dtype
     (the own pairs' scores, `own_pairs.intra_own`). Natively alone: a Mosaic GPU program's threads' own
     words."""
-    refs = (plgpu.RefType(),) * (2 * len(sources))
+    # Each source only read (`mosaic.READ`, as a launch's read-only input is declared), each target written.
+    refs = (mosaic.READ,) * len(sources) + (plgpu.RefType(),) * len(targets)
     plgpu.inline_mgpu(arg_types=refs, return_type=())(
         lambda ctx, *refs: _thread_copied(refs[:len(sources)], refs[len(sources):], scale=scale))(
         *sources, *targets)
