@@ -427,7 +427,7 @@ def _row_copied(source, table, slot, swizzle: int, interpret: bool) -> None:
         lax.fori_loop(0, slot.shape[0], copied, None)
         return
     transforms = swizzling.swizzle_transforms(source.dtype, swizzle)
-    refs = (plgpu.RefType(), plgpu.RefType(), plgpu.RefType(transforms))
+    refs = (gathered_rows.READ, gathered_rows.READ, plgpu.RefType(transforms))
     plgpu.inline_mgpu(arg_types=refs)(gathered_rows.RowCopies(swizzle))(source, table, slot)
 
 
