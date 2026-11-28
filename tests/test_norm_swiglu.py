@@ -875,7 +875,9 @@ def test_seam_and_product_run_per_shard_where_an_explicit_mesh_places_their_oper
                 assert norm_swiglu.packed_swiglu_kernel("pallas", sharded_p, axes=MLP_HIDDEN) == "pallas"
             assert any(eq.primitive.name == "shard_map"
                        for eq in traced(packed_run, sharded_p, sharded_d))
-            assert not any(eq.primitive.name == "reshard"
+            # No operand moved between placements: JAX 0.12.1 reshards a scalar literal to the mesh (an
+            # unplaced 0.0, which moves nothing), never an array.
+            assert not any(eq.primitive.name == "reshard" and eq.outvars[0].aval.shape
                            for eq in traced(packed_ref, sharded_p, sharded_d))
         assert_runs_per_shard(packed_run, draw_packed, [spec_p, out_spec], mesh,
                               f"packed swiglu explicit mesh {tag}", seeds=SEEDS["per shard"],
