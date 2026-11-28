@@ -198,11 +198,12 @@ def test_a_stack_a_place_recomputes_is_built_nowhere_where_the_forward_reads_it_
     # A place keeping the stack keeps every buffer of it.
     assert unread.frees(lambda op_name, names: False) == 0
     # Read past its loop by the forward, before the backward's start or after it, or by the update, it is
-    # built all the same, the place freeing the residual's span past its forward's reads alone (the peak
-    # then the forward loop's, 70); read by an op no phase is told of, it is held whole.
+    # built all the same, held through its last such read: the forward's at 9 frees its span past it (the
+    # peak then the forward loop's, 70); one inside the backward, the forward's or the update's, holds it
+    # beside the backward's scratch (90; train 1497's F2: 70), as an op no phase is told of does.
     update = f"jit(step)/{UPDATE_SCOPE}/mul"
     assert [profile(read).frees(lambda op_name, names: "mlp" in names)
-            for read in ((9, FORWARD), (12, FORWARD), (12, update), (12, ""))] == [90 - 70] * 3 + [0]
+            for read in ((9, FORWARD), (12, FORWARD), (12, update), (12, ""))] == [90 - 70, 0, 0, 0]
     # Its zeros made before an early backward buffer and live past it, a residual its loop alone reads,
     # neither ask for the stack nor drop it: a place dropping the zeros' name and keeping the output's
     # keeps it whole (review of row 12463).
@@ -288,7 +289,8 @@ def test_a_heads_tile_holds_what_its_route_holds():
 def test_a_compiles_residuals_are_read_by_its_backward_where_it_holds_them():
     """Off a compile-only H100's buffer assignment, a tanh chain's gradient: some forward value is a
     residual, its backward reading it; each of its reads is placed in its trace within its interval, its
-    forward's last before its backward's, so a rung recomputing it holds it through that read alone."""
+    forward's last before its backward's, so a rung recomputing it holds it through that read alone and
+    releases it before its end."""
     from test_compile_ahead import gpus
 
     from dew.training.live_buffers import live_intervals
@@ -308,10 +310,11 @@ def test_a_compiles_residuals_are_read_by_its_backward_where_it_holds_them():
     assert residuals
     for buffer in residuals:
         assert buffer.until is not None and buffer.start < buffer.until <= buffer.end, buffer
-    # Its forward's reads decoded off the assignment and placed: some residual is held past its own placing
-    # and released before its end.
-    assert any(buffer.until is not None and buffer.start + 1 < buffer.until < buffer.end
-               for buffer in residuals)
+    # Its forward's reads decoded off the assignment and placed: each residual released before its end, held
+    # through its forward's last read alone, which a next layer's product of no event in its trace reads
+    # just before the trace's next buffer (train 1497's F2's review: placed at that buffer, held a
+    # position past the read).
+    assert all(buffer.until < buffer.end for buffer in residuals)
 
 
 def test_a_searchs_places_hold_each_rungs_copy_free_form_beside_it():

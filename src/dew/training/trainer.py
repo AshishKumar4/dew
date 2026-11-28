@@ -86,7 +86,7 @@ from dew.objectives.base import (
     taken_record,
 )
 from dew.objectives.drawn import drawn_once, traced_draw
-from dew.optim import OptimConfig, OptimizerSpec, declaring, with_bounds
+from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
 from dew.optim_schedules import (
     ScheduleBase,
     held_rates,
@@ -386,10 +386,14 @@ class Trainer(Generic[Loss, Effects]):
         self.objective = objective
         # A config's groups take what the objective draws fresh (`OptimConfig.claiming`); a built one keys.
         self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
-        self._config, self._optimizer = (
-            (None, declaring(objective.optimizer(optimizer), _objective_axes(objective)))
-            if isinstance(optimizer, optax.GradientTransformation) else
-            (optimizer.claiming(*objective.fresh_trained()), None))
+        if isinstance(optimizer, optax.GradientTransformation):
+            given = objective.optimizer(optimizer)
+            # A transformation built by a layer-wise config that the objective runs as given (`layerwise`).
+            self._layerwise = layerwise(given)
+            self._config, self._optimizer = None, declaring(given, _objective_axes(objective))
+        else:
+            self._layerwise = False
+            self._config, self._optimizer = optimizer.claiming(*objective.fresh_trained()), None
         from dew.nn.inputs import seed_of
         # A seed's key is made when first read, after `fit` readies the process (`key`).
         self.seed, self._given_key, self._key = seed_of(key), key, None
@@ -665,8 +669,11 @@ class Trainer(Generic[Loss, Effects]):
     @functools.cached_property
     def _staging(self) -> StageLocal:
         """Where the step keeps each pipelined run stacked by stage (`StageLocal.of`); none for a CPU-owned
-        state, which streams its stack's banks, nor a DiLoCo run, whose groups' copies stack apart."""
-        built = self._config is not None and self._config.stacked()
+        state, which streams its stack's banks, nor a DiLoCo run, whose groups' copies stack apart. An
+        optimizer read layer by layer, its config's (`OptimConfig.stacked`) or one a config built and the
+        run was handed, which its objective runs as it was given (`layerwise`), is trusted to; any other is
+        read (`whole_reading`)."""
+        built = self._config.stacked() if self._config is not None else self._layerwise
         return StageLocal.of(self.objective, self.device_mesh, optimizer=None if built else self.optimizer,
                              local=self.layout.stage_local and self.diloco is None and not self.host_master)
 
@@ -918,6 +925,8 @@ class Trainer(Generic[Loss, Effects]):
         self._compiler.resume_rung(checkpoints._rung(resume))
         # At the rung it trained on, the run's computation is the checkpoint's or the resume is refused.
         refuse_other_computation(self, checkpoints, resume, numerics_admitted=start.numerics_admitted)
+        # The phases its checkpoint trained, which every later checkpoint of the run records (`read`).
+        self.phase_passes.resumed(checkpoints.training(resume))
         # The code and machine that wrote the step's data position, which decide none of its rows: warned of.
         wrote = checkpoints.environment(resume)
         if wrote is not None:
@@ -1449,8 +1458,9 @@ class Trainer(Generic[Loss, Effects]):
                     self._display.note(f"The training data ran out at step {run.current}")
                     break
                 (batch, device, ahead), read = read, None  # the batch's buffers held by `batch` alone
-                # The step's pass count, the phase its batch was read in (`phase_passes`).
-                self.phase_passes.at(batch)
+                # The step's pass count, the phase its batch was read in (`phase_passes`), which the state
+                # it steps is then trained in (`took`).
+                self.phase_passes.took(batch)
                 if self.phase_passes.key(batch_signature(device)) not in compiled and self.rollout is None:
                     # Each batch of a shape the run has not stepped is checked against what the objective
                     # declares, a later ramp's or schedule's stage as the first; a rollout writes its own.
@@ -1584,6 +1594,8 @@ class Trainer(Generic[Loss, Effects]):
         objective that names its input field alone declares it first (`_declare_input`), a resume's from the
         first batch its saved position admits (`_resumed_position`)."""
         checkpoints = self.checkpoints
+        # The phases its state was trained in, as its start places it (`PhasePasses.read`).
+        self.phase_passes.began(handed=initial is not None)
         resumed = None if initial is not None else self._resumed(run, resume)
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))

@@ -26,6 +26,7 @@ import inspect
 import itertools
 import json
 import math
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, NamedTuple
 
@@ -1864,10 +1865,19 @@ class OptimizerSpec:
 
     OWN_RATE: ClassVar[float] = DEFAULT_RATE
     """The rate a config that states none runs at (`OptimConfig.lr`)."""
-    STACKED: ClassVar[bool] = True
+    STACKED: ClassVar[bool] = False
     """Whether every rule of it reads a stage-local run's stacked leaf as its stored layers (`layers_of`): a
     run of one keeps its pipelined runs stage-local; any other's is read by its state's transforms
-    (`dew.training.stages.whole_reading`)."""
+    (`dew.training.stages.whole_reading`). Stated by each of Dew's own that does, which the stage-local
+    tests hold layer by layer, and never inherited (`__init_subclass__`): a spec of a user's own states
+    none, so its build is read (train 1504's F2: one returning optax.lamb, trusted, took one trust ratio
+    across a stack's layers, as one subclassing AdamW to return it did; its review)."""
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        # Each spec states its own: a subclass's `factory` may build another solver than its base's.
+        if "STACKED" not in vars(cls):
+            cls.STACKED = False
 
     def factory(self) -> Callable[..., optax.GradientTransformation]:
         """The function that builds it at a rate, its settings `options` (`scheduled_solver`)."""
@@ -1899,6 +1909,8 @@ class Adam(OptimizerSpec):
     stochastically rounded (`dew._moments.bf16_moments`), int8 blockwise (`dew._moments.int8_moments`,
     bitsandbytes' and torchao's 8-bit Adam), a quarter of float32's, or the parameters' own ("params", a
     float64 run's float64)."""
+
+    STACKED: ClassVar[bool] = True
 
     b1: float = 0.9
     b2: float = 0.999
@@ -1933,11 +1945,14 @@ class AdamW(Adam):
 
     weight_decay: float = 1e-4
     COUPLED: ClassVar[bool] = False
+    STACKED: ClassVar[bool] = True
 
 
 @dataclasses.dataclass(frozen=True)
 class Lamb(OptimizerSpec):
     """optax.lamb, its trust ratio each stored layer's (`scale_by_trust_ratio`)."""
+
+    STACKED: ClassVar[bool] = True
 
     b1: float = 0.9
     b2: float = 0.999
@@ -1956,6 +1971,8 @@ class Muon(OptimizerSpec):
     momentum `beta`, the AdamW group's `adam_*`; it decays every parameter it updates, norms and biases
     among them, as Moonlight does (arXiv 2502.16982, 2.2); its moments float32, or the parameters' own
     (`state_dtype` "params", a float64 run's float64)."""
+
+    STACKED: ClassVar[bool] = True
 
     weight_decay: float = 0.0
     adam_weight_decay: float | None = None
@@ -2010,6 +2027,7 @@ class MuonClip(Muon):
     """`Muon` chained with the QK-Clip that follows its update (`scale_by_qk_clip`), Kimi K2's."""
 
     qk_clip_threshold: float = 100.0
+    STACKED: ClassVar[bool] = True
 
     def factory(self) -> Callable[..., optax.GradientTransformation]:
         return _muonclip_groups
@@ -2019,6 +2037,8 @@ class MuonClip(Muon):
 class LaProp(OptimizerSpec):
     """DreamerV3's optimizer (`laprop`): the update clipped adaptively to `agc` of each parameter's norm,
     LaProp's direction of it."""
+
+    STACKED: ClassVar[bool] = True
 
     b1: float = 0.9
     b2: float = 0.999
@@ -2081,6 +2101,28 @@ def _claims(modules: Sequence[str], leaves: Sequence[str]) -> tuple[str, ...]:
     """The patterns a fresh group claims `modules` (each module's parameters) and `leaves` (each by its own
     path) by, in their order (`OptimConfig.with_fresh`)."""
     return (*(f"{glob.escape(module)}/*" for module in modules), *map(glob.escape, leaves))
+
+
+_LAYERWISE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+"""The transformations `OptimConfig.build` made that read a stacked leaf as its stored layers
+(`OptimConfig.stacked`): each update function's init function, each kept while its transformation is
+(`layerwise`)."""
+
+
+def layerwise(transformation: optax.GradientTransformation) -> bool:
+    """Whether `transformation` is one an `OptimConfig` built whose every rule reads a stage-local run's
+    stacked leaf as its stored layers (`OptimConfig.stacked`): a trainer given it built keeps its runs
+    stage-local as given its config (`dew.training.stages.StageLocal`; Main's ruling on row 14192: a Muon
+    built before the trainer was handed it kept its layers on their own, its scan stacking its runs within
+    each step, a copy of the decoder's weights a step). One it wraps, or any other, is read as
+    `whole_reading` reads it."""
+    try:
+        # Both its functions the build's: a pair that keeps the update beside another init (`_replace`) may
+        # build its state otherwise over a stacked tree (review of row 14192's fix).
+        return _LAYERWISE.get(transformation.update) is transformation.init
+    except TypeError:
+        # An update no weak reference names (a builtin's) is none `build` made.
+        return False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2285,6 +2327,10 @@ class OptimConfig:
             solver = optax.chain(solver, forced_weight_normalization())
         if self.ema_profiles:
             solver = power_profiles(solver, self.ema_profiles)
+        # A build of one rule over every parameter: a group split by its own patterns may label a stack's
+        # layers apart, which its build reads off the layers' paths (train 1504's F1).
+        if self.stacked() and not self.param_groups:
+            _LAYERWISE[solver.update] = solver.init
         return solver
 
     def update_flops(self, params) -> float | None:
