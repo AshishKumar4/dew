@@ -61,6 +61,7 @@ from dew.algebra.windows import (
     _without_axis,
 )
 from dew.nn.derivatives import contracted
+from dew.nn.float_bits import next_up
 from dew.nn.precision import at_least_fp32, power2, two_product, two_sum
 
 
@@ -286,7 +287,7 @@ def _landing(units: Units, joined: jax.Array, masses, axis: int) -> jax.Array:
         candidate = (power2(rounded, -power) if power else rounded).astype(joined.dtype)
         product, residual = two_product(in_units(candidate), scale, bit_split=split)
         short = (product - high) + (residual - low) < 0
-        return jnp.where(short, jnp.nextafter(candidate, np.asarray(np.inf, joined.dtype)), candidate)
+        return jnp.where(short, next_up(candidate), candidate)
 
     safe = landed_at((shift + 1) * ln2)
     held = landed_at(shift * ln2 + least)
