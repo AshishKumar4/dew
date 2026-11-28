@@ -1006,12 +1006,13 @@ def unlowered(kernel: str) -> str | None:
 
 def _cudnn_loads() -> bool:
     """Whether this process loads cuDNN: the CUDA plugin found its library (read once a GPU's devices,
-    compile-only or attached, are made: before, the plugin has loaded none)."""
+    compile-only or attached, are made: before, the plugin has loaded none). Its refusal a RuntimeError, or
+    under JAX 0.12.1 the SystemError nanobind raises for the plugin's exception it cannot translate."""
     from jax._src.lib import cuda_versions
 
     try:
         return cuda_versions is not None and cuda_versions.cudnn_get_version() > 0
-    except RuntimeError:
+    except (RuntimeError, SystemError):
         return False
 
 
