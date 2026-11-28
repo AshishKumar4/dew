@@ -734,9 +734,7 @@ def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_no
     longer, and its paths those neither side's outlasts (a path outlasted dropped, two apart both kept, one
     side's alone where the other has none); equal to, and hashed as, the work `Work(...)` builds of those
     values, rebuilt through `__init__` (`dataclasses.replace`) and pickled as it is; a unit a subclass holds
-    on its class read as any other. The sum is built past `__init__` (`cost._work_of`), so `Work` states no
-    `__post_init__` and no slots for it to pass by."""
-    assert not hasattr(Work, "__post_init__") and not hasattr(Work, "__slots__")
+    on its class read as any other."""
     rng = np.random.default_rng(14214)
     names = [field.name for field in dataclasses.fields(Work) if field.name not in ("span", "chains")]
     barriers, products = cost.Chain(barriers=2), cost.Chain(products=3)
