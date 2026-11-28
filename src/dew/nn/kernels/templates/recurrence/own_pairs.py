@@ -154,7 +154,8 @@ def own_bands(queries, staged: tuple, betas, bands, *, products: tuple[str, ...]
     rows are `reads`' (staged as the keys) where given, each scaled by its write strength."""
     keyed, decayed = staged
     refs = tuple(ref for ref in (queries, keyed, decayed, betas, reads, bands) if ref is not None)
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),) * len(refs), return_type=())(
+    # Every operand only read (`mosaic.READ`, as a launch's read-only input is declared), the bands written.
+    plgpu.inline_mgpu(arg_types=(mosaic.READ,) * (len(refs) - 1) + (plgpu.RefType(),), return_type=())(
         lambda ctx, *refs: _own_bands(*refs, products=products, unit_pairs=unit_pairs,
                                       reads=reads is not None))(*refs)
 
@@ -471,7 +472,7 @@ def _inverses_written(source, views: tuple, *, parts: int) -> None:
     """Each sub-chunk's block of the system's summed bands `source` `[C, SUB]` (fp32, a row's columns its
     sub-chunk's diagonal block's) inverted, `(I + D)^-1` of its strict block `D` by forward substitution, and
     written to `views` (a part each, `[C, SUB]`): a thread a column of a block (`_inverted`)."""
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),) * (1 + len(views)), return_type=())(
+    plgpu.inline_mgpu(arg_types=(mosaic.READ,) + (plgpu.RefType(),) * len(views), return_type=())(
         lambda ctx, from_ref, *to_refs: _inverted(from_ref, to_refs, parts=parts))(source, *views)
 
 
