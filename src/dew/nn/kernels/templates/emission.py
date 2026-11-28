@@ -923,8 +923,11 @@ class _Counting:
         holds, surely where it is known true."""
         copied = _copied(equation)
         surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
-        read = copied if equation.primitive is gpu.copy_gmem_to_smem_p and self.guaranteed and surely else 0
-        if read and isinstance(values[0], _Buffer):
+        # A read counts only from a buffer the count names, so the footprint it reads past holds its source.
+        named = isinstance(values[0], _Buffer)
+        reads = equation.primitive is gpu.copy_gmem_to_smem_p and self.guaranteed and surely and named
+        read = copied if reads else 0
+        if read:
             self.sources.add(values[0].at)
         return Work(device_bytes=copied, shared_bytes=copied, device_reads=read)
 
@@ -988,6 +991,7 @@ class _Counting:
         # same values and shared state (layouts fixed before the count, a landing kept once), so one at
         # another place or parity retraces it to the bit; where it read its parity alone, so does one at the
         # other trips' places.
+        named = set(self.sources)
         steady = trip("steady", 0)
         odd = trip("steady", 1) if "parity" in consulted else steady
         # Its reads a bound every run makes (`Work.device_reads`): a trip that read its place or parity reads
@@ -995,6 +999,9 @@ class _Counting:
         # where it stands, which may never run where its data decides its trips: such a loop's count none.
         marked = steady.loops[-1].marks > 0
         unread = bool(consulted) or not (marked or (ranged is not None and _runs(*ranged[1:3])))
+        if unread:
+            # Its trips' reads count none, so neither do the buffers they alone read.
+            self.sources.intersection_update(named)
         self.fixed = self.fixed + steady.fixed
         self.walks.extend(_unread(walk) if unread else walk for walk in steady.walks)
         work = _mean([steady.loops[-1].work, odd.loops[-1].work])
@@ -1013,11 +1020,15 @@ class _Counting:
         one it takes; the warpgroup's work theirs together, a step of its walk each warp's step summed, and
         the steps its warps take together its enclosing loop's (the most any warp marks). The barriers its
         body takes are allocations every warp's count holds alike (`_Barrier`)."""
-        del values, given
+        del given
         (mesh,), (inner,) = equation.params["meshes"], equation.params["jaxprs"]
         ((name, count),) = mesh.shape.items()
         steps, marks = [], 0.0
-        barriers = [_barrier(var) for var in inner.invars]
+        # Its body's refs the ones it captures (a device buffer its copies read, `_Buffer`), its barriers
+        # each warp's alike.
+        captured = values if len(values) == len(inner.invars) else [None] * len(inner.invars)
+        barriers = [held if held is not None else _barrier(var)
+                    for var, held in zip(inner.invars, captured, strict=True)]
         for warp in range(count):
             # Each warp's static work its own (its instructions), its sites marked by its warp.
             counted = _Counting(self.axis, self.index, loops=len(self.loops), warp=(name, warp),

@@ -1874,6 +1874,26 @@ def test_a_copy_its_predicate_or_a_loops_unproven_trip_guards_counts_no_read():
     assert _l2_bytes(predicated(lambda staged: True)) == 1536
 
 
+def test_a_buffer_an_uncounted_loop_alone_reads_hides_no_reread():
+    """A launch reading its 512-byte row three times and, in a loop of trips its data decides, once a
+    1,024-byte second row reads 1,024 bytes past the first: the loop's read counts none, and nor does its
+    buffer's bytes, so the rereads of the buffer its counted copies read stand (row 14209's review)."""
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def body(row, other, out, staged, wide, barrier):
+        _read(row, staged, barrier, times=3)
+        trips = staged[0].astype(jnp.int32)
+        lax.fori_loop(0, trips, lambda step, carry: (_read(other, wide, barrier), carry)[1], 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0)).l2_bytes == 1024
+
+
 def test_a_walk_whose_trips_read_their_place_counts_no_reads():
     """A walk whose trips copy its row as their place decides counts none of their reads, as a bound every
     trip makes holds none of them: one trip may be its first and its last at once (Train 1508's F1). Its first
