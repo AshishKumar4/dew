@@ -60,6 +60,7 @@ __all__ = [
     "Rare",
     "Surrogate",
     "TangentKind",
+    "TileVisit",
     "WalkStep",
     "bound_span",
     "contracted",
@@ -416,6 +417,12 @@ class WalkStep:
     or unrolled rotation holds it; inlined, it lowers to its index."""
 
 
+class TileVisit:
+    """A persistent kernel's visit of an output tile (`dew.nn.kernels.templates.persistent.tiled`): its
+    counter through a marked call, which a count of the kernel's work by emission reads as one tile, a role's
+    work in a trip of no walk step its tile's (`templates.emission`); inlined, it lowers to its counter."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Activation:
     """An activation's region (`dew.nn.activations`): `name`'s activation of its operand, or where `gated` a
@@ -434,7 +441,7 @@ class Rare:
     work, as a rare call's scaled launch states none; inlined, it lowers to its value."""
 
 
-type Kind = Protected | Surrogate | KernelGlue | Algebra | WalkStep | Activation | Rare
+type Kind = Protected | Surrogate | KernelGlue | Algebra | WalkStep | TileVisit | Activation | Rare
 """What a marked span is, read as an object, never a name: to the algebra pass, or to a kernel's count."""
 
 type TangentKind = Protected | KernelGlue | Algebra

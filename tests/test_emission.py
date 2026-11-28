@@ -19,7 +19,7 @@ from reference_error import ahead_arm
 
 from dew.nn import precision, programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm100, swizzling
+from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm100, persistent, swizzling
 from dew.nn.kernels.templates.cost import Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -613,6 +613,36 @@ def test_a_high_level_operations_constant_is_its_expansions_hoisted_out_of_a_wal
 
     (role, _) = _emitted(walked, _ROW, _TRIPS).roles
     assert (role.step(_exponentials), role.fixed.exponentials) == (0, 128)
+
+
+def test_a_persistent_launchs_finishing_role_counts_each_tile_beside_the_walking_role():
+    """A persistent launch's role finishing tiles (an epilogue: a 128-wide row's exponentials a tile, its loop
+    marked a tile a trip, `persistent.tile_index`) counts its tile's work each tile its programs visit
+    (`Stated.tiles`), one a program where it states none, as before; and its path a tile's each tile of its
+    program's share beside the walking role's steps, the roles side by side, a tile finished while the next
+    walks (row 14189)."""
+    def launch(row, trips):
+        def finishing():
+            def tile(index, row):
+                persistent.tile_index(index)
+                return jnp.exp(row)
+
+            lax.fori_loop(0, trips, tile, row)
+
+        def walking():
+            def step(index, row):
+                mosaic.step_index(index)
+                return row * 2.0
+
+            lax.fori_loop(0, trips, step, row)
+
+        lax.cond(lax.axis_index("wg") == 0, finishing, walking)
+
+    counted = _emitted(launch, _ROW, _TRIPS)
+    (finisher, walker) = counted.roles
+    assert (_exponentials(finisher.tiled), _exponentials(finisher.fixed), walker.tiled) == (128, 0, Work())
+    assert counted.issued(_exponentials, 64, 4, tiles=20) == 128 * 20
+    assert counted.issued(_exponentials, 64, 4) == 128 * 4
 
 
 def test_a_semaphore_or_a_barrier_stores_no_bytes():
