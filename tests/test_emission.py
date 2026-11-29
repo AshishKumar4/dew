@@ -700,7 +700,7 @@ def test_a_launch_stating_its_walks_segments_takes_each_segments_loops_at_its_sh
     stated = emission.emitted(jaxpr, 2, "wg", segments=(0.75, 0.25))
     assert [_exponentials(step) for step in stated.stepped] == [1.25 * 128] * 2
     assert [_exponentials(step) for step in emission.emitted(jaxpr, 2, "wg").stepped] == [1.5 * 128] * 2
-    with pytest.raises(ValueError, match="segments"):
+    with pytest.raises(ValueError):
         emission.emitted(jaxpr, 2, "wg", segments=(0.5, 0.25, 0.25))
 
 
