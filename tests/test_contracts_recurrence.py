@@ -31,6 +31,7 @@ from dew.nn.kernels import (
     generation,
     preconditioned,
     recurrence,
+    recurrence_algebra,
     recurrence_chunk,
     rwkv4,
     short_conv,
@@ -1524,3 +1525,18 @@ def test_a_log_linear_pairs_level_weight_holds_every_order(edge):
 
     assert_contract(lambda operand: log_linear._level_pairs(operand, count), (weight,), (direction,),
                     cotangent, f"log-linear pairs' level weights {edge}", plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_the_selective_decay_holds_every_order(edge):
+    """`recurrence_algebra.selective_decay`, `exp(dt A)`: every order finite wherever float64 is a normal
+    float32 and JAX's exp is."""
+    step, rate = normal_draw(14282, (4, 7), (4, 7), scale=EDGES[edge])
+    directions = normal_draw(14283, (4, 7), (4, 7), scale=EDGES[edge])
+    (cotangent,) = normal_draw(14284, (4, 7))
+
+    def plain(step, rate):
+        return jnp.exp(step * rate)
+
+    assert_contract(recurrence_algebra.selective_decay, (step, rate), directions, cotangent,
+                    f"the selective decay {edge}", truth_fn=plain, plain_fn=plain)
