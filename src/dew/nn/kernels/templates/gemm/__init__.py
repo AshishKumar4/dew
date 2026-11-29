@@ -130,11 +130,26 @@ def as_groups(matrix: jax.Array) -> jax.Array:
     cold Qwen3.5-4B start's peak on a GH200)."""
     if matrix.ndim == 2:
         return matrix[None]
-    if matrix.ndim == 3:
-        return matrix
-    # Every layer's groups by their count, not inferred: a stack of no depth or width holds no elements.
-    layers, groups, *rest = matrix.shape
-    return matrix.reshape(layers * groups, *rest)
+    return matrix if matrix.ndim == 3 else matrix.reshape(grouped_shape(matrix.shape))
+
+
+def grouped_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """The shape `as_groups` gives a matrix of `shape`: a dense matrix's one group, a bank's as it is, a
+    stack of banks' every layer's groups by their count (not inferred: a stack of no depth or width holds no
+    entries)."""
+    if len(shape) == 2:
+        return (1, *shape)
+    if len(shape) == 3:
+        return tuple(shape)
+    layers, groups, *rest = shape
+    return (layers * groups, *rest)
+
+
+def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
+    """`as_groups(array)`'s type, by `grouped_shape`, for a bank's matrices' leaves (two axes or more; a
+    leaf of fewer, a scale, as it is): no program traced to read it (`jax.tree.map` of it over a bank)."""
+    shape = tuple(int(extent) for extent in array.shape)
+    return jax.ShapeDtypeStruct(grouped_shape(shape) if len(shape) >= 2 else shape, array.dtype)
 
 
 def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
