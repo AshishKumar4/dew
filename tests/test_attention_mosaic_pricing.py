@@ -102,10 +102,11 @@ def test_each_launch_of_a_training_attention_states_its_outputs_beside_its_opera
     """Every launch of a grouped causal attention's training forward and backward traced for an H100 (the
     accurate form's dQ and dK/dV launches, or a fused launch pinned: queries first, keys first, or keys
     shared by its consumers) moves its outputs' bytes and the gradients' it adds into in place beside the
-    operands its role reads, each once: a peak walk its query and keys (no values), the training walk and a
-    backward launch every operand they take, the peak walk's rows and the output gradient and the forward's
-    row statistics among them (audit C3, row 14238: a statement of their arrays left the statistics
-    unpriced).
+    operands its role reads, each once: a peak walk its query and keys (no values), the training walk every
+    operand it takes, the peak walk's rows among them, and a backward launch at least its query, keys,
+    values and output gradient and the forward's peak, total and delta rows, at most every operand (a
+    statistic its walk leaves dead, a call's anchor no dropout reads, none of its traffic): audit C3, row
+    14238, a statement of their arrays left the rows they read unpriced.
     What it writes is compulsory traffic its device memory prices, every route alike (row 14206; Train
     1513's review)."""
     shape = jax.ShapeDtypeStruct((1, 1024, 16, width), jnp.bfloat16)
@@ -131,13 +132,18 @@ def test_each_launch_of_a_training_attention_states_its_outputs_beside_its_opera
     def stored(variables) -> int:
         return sum(int(np.prod(var.aval.shape)) * var.aval.dtype.itemsize for var in variables)
 
-    # A peak walk's leading operands, every other launch's every one.
-    read = {"attention_peaks": 2}
     for equation, name in zip(stating, names, strict=True):
         written = [var for var in equation.invars if isinstance(var.aval, state_types.AbstractRef)]
-        operands = [var for var in equation.invars if var not in written][:read.get(name)]
-        stated = stored(operands) + stored(equation.outvars) + stored(written)
-        assert equation.params["cost_estimate"].bytes_accessed == stated, name
+        operands = [var for var in equation.invars if var not in written]
+        moved = equation.params["cost_estimate"].bytes_accessed - stored(equation.outvars) - stored(written)
+        if name == "attention_peaks":
+            assert moved == stored(operands[:2]), name
+        elif name == "attention_training":
+            assert moved == stored(operands), name
+        else:
+            # Its query, keys, values, output gradient, peak and total rows, then its delta rows (past its
+            # anchor's).
+            assert stored(operands[:6]) + stored(operands[7:8]) <= moved <= stored(operands), name
 
 
 def test_a_portable_choice_reads_no_parts_l2():
