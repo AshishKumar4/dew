@@ -627,6 +627,7 @@ def test_a_saved_distillation_loads_as_its_student_and_reads_the_students_data(t
     packed = own.bind(inference_projections(own.model, own.variables))
     student = jax.tree.structure(unfreeze(packed.variables))
     for loaded in (task, TextGeneration.from_run(str(tmp_path / "run"), mesh=MeshSpec())):
+        assert isinstance(loaded, TextGeneration)
         assert jax.tree.structure(unfreeze(stored_layers(loaded.model, loaded.variables))) == student
 
 

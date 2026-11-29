@@ -1083,7 +1083,7 @@ def _one_stage(leaf: jax.Array) -> jax.Array:
 
 
 def _rows_on_stages(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Array:
-    return _on_stage_axis(stacked_rows(rows, shape))
+    return _on_stage_axis(jnp.asarray(stacked_rows(rows, shape)))
 
 
 def _refuse_unlike(collection: str, trees: Sequence, names: Sequence[str]) -> None:
