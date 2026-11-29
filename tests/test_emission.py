@@ -1821,7 +1821,8 @@ def test_an_atomic_add_counts_its_bytes_reduced_where_global_and_an_a100_prices_
     (`plgpu.atomic_add`): into global memory (`red.global`) the launch counts every program's 16 KiB among its
     global reductions (`Work.global_reductions`), which an A100 prices at its fitted 3 bytes a multiprocessor
     a clock (M-NA-9), two programs' worth on its busiest multiprocessor whatever their residency, and an H100
-    leaves unpriced; into shared memory (`red.shared::cta`) none, its bytes shared ones."""
+    at its fitted 4.5 (M-NA-66r-gh200), where it left them unpriced; into shared memory (`red.shared::cta`)
+    none, its bytes shared ones."""
     ampere, hopper = generation.gpu_target("sm80"), generation.gpu_target("sm90")
     assert ampere.multiprocessors is not None
     launched = ampere.multiprocessors + 1
@@ -1852,8 +1853,38 @@ def test_an_atomic_add_counts_its_bytes_reduced_where_global_and_an_a100_prices_
     for resident in (1, 2):
         priced = cost.launch_seconds(work, launched, ampere, resident=resident)
         assert priced == busiest, (resident, priced, busiest)
-    assert cost.rates(hopper, device=False).reductions is None
-    assert work.global_reductions in cost.units(work, cost.rates(hopper, device=False))[1]
+    assert cost.rates(hopper, device=False).reductions == 4.5 * hopper.loaded_clock_hz
+    assert not any(cost.units(work, cost.rates(hopper, device=False))[1])
+
+
+def test_a_tma_reduction_counts_its_bytes_at_l2s_reduction_input():
+    """A launch adding a 64 x 64 fp32 tile into global memory by a TMA reduction (`copy_smem_to_gmem`'s
+    `reduction_op`) counts its 16 KiB among its bulk reductions (`Work.bulk_reductions`), which an H100
+    prices at L2's reduction input's peak (21.7 bytes a multiprocessor a clock, M-NA-67-gh200), so it takes
+    longer than the same launch storing its tile plainly, where both had priced alike (row 14290)."""
+    hopper = generation.gpu_target("sm90")
+    tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+
+    def stored(reduction_op):
+        def body(x_ref, o_ref):
+            def scoped(smem):
+                smem[...] = x_ref[...]
+                plgpu.commit_smem()
+                plgpu.copy_smem_to_gmem(smem, o_ref, reduction_op=reduction_op)
+                plgpu.wait_smem_to_gmem(0)
+
+            swizzling.run_scoped(scoped, plgpu.SMEM((64, 64), jnp.float32))
+
+        launch = plgpu.kernel(body, out_type=tile, grid=(1,), grid_names=("programs",))
+        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
+        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel)
+
+    added, plain = stored("add"), stored(None)
+    assert (added.bulk_reductions, plain.bulk_reductions) == (64 * 64 * 4, 0)
+    assert cost.rates(hopper, device=False).bulk_reductions == 21.7 * hopper.loaded_clock_hz
+    assert cost.launch_seconds(added, 1, hopper) > cost.launch_seconds(plain, 1, hopper)
 
 
 def _row_kernel(body, dtype=jnp.float32, elements: int = 128):
@@ -2430,3 +2461,24 @@ def test_a_one_trip_ranges_parity_is_its_known_stops():
     (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 512
+
+
+def test_a_walks_end_trips_count_as_many_as_each_program_walks():
+    """A walk whose every step but its first and its last takes a row's exponentials: at four steps a
+    program its middle two's (256), at one its one trip none, where both end trips' corrections taken from a
+    one-step program's walk priced it at -128 (row 14298)."""
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def step(index, carry):
+            index = mosaic.step_index(index)
+            pl.when(~(index == 0) & (index + 1 < trips))(
+                lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+            return carry
+
+        lax.fori_loop(0, trips, step, 0)
+        _stored(staged, out)
+
+    kernel = _row_kernel(body)
+    assert [emission.launch_work(kernel, Stated(steps=steps)).exponentials for steps in (4, 1)] == [256, 0]
