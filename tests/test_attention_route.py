@@ -953,18 +953,21 @@ def test_narrowed_operands_hand_back_their_gradients_unrounded():
     assert_as_exact(jax.jit(wide), jax.jit(routed), drawn, "wide operands narrowed in the route", seeds=SEEDS)
 
 
-def test_a_narrowed_calls_forward_mode_reads_its_operands_as_its_forward_does():
-    """A call whose keys arrive wider than it computes them (`operand_dtypes` bf16: fp32 keys `1` and
-    `1 + 2^-10` along one column, which bf16 reads as one key), a zero query over values `0` and `1` at
-    scale 1: its forward-mode derivative along that column 0, its forward's keys one key (the narrowed
-    values its portable arithmetic holds, `_Config.held_narrowed`), where taken unnarrowed it read 2^-12
-    (batch 25's head review)."""
+@pytest.mark.parametrize("narrowed", ["keys", "values"])
+def test_a_narrowed_calls_forward_mode_reads_its_operands_as_its_forward_does(narrowed):
+    """A call whose keys or values arrive wider than it computes them (`operand_dtypes` bf16), a zero query
+    at scale 1 along one column: fp32 keys `1` and `1 + 2^-10` there, which bf16 reads as one key, over
+    values `0` and `1`; or keys `0` and `1` over fp32 values `1` and `1 + 2^-10`, which bf16 reads as one
+    value. Its forward-mode derivative along that column is 0 (the narrowed values its portable arithmetic
+    holds, `_Config.held_narrowed`), where taken unnarrowed it read 2^-12 (batch 25's head reviews)."""
     width = 8
     spans = template.spans(1, 2, 1)
     column = jnp.zeros((width,), jnp.float32).at[0].set(1.0)
     query = jnp.zeros((1, 1, 1, width), jnp.bfloat16)
-    key = jnp.stack([column, column * (1.0 + 2.0 ** -10)])[None, :, None, :]
-    value = jnp.stack([jnp.zeros(width), jnp.ones(width)])[None, :, None, :]
+    near = jnp.stack([column, column * (1.0 + 2.0 ** -10)])[None, :, None, :]
+    apart = jnp.stack([column * 0.0, column])[None, :, None, :]
+    key, value = (near, jnp.broadcast_to(apart[..., :1], near.shape)) if narrowed == "keys" else (
+        apart, jnp.broadcast_to(near[..., :1], near.shape))
 
     def attend(query):
         return attention_route.attend(query, key, value, spans, scale=1.0,
