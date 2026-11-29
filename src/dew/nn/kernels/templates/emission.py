@@ -1810,7 +1810,7 @@ def _launched(kernel, stated: Stated) -> "Launched":
     # operand's, an output's read back) nor a store or a reduction, and one buffer's rereads hiding no other's
     # reads (row 14209; Train 1520's review, F3: a buffer read in part, or in tiles no statement counts). Its
     # tiles' reads where it states the tiles its programs visit, none where not: a program may visit none.
-    reads = collections.Counter()
+    reads: dict[int, float] = collections.defaultdict(float)
     for at in counted.touched & buffers.keys():
         reads[buffers[at][0]] += counted.read(at, stated.steps, programs, stated.tiles or 0)
     rereads = sum(max(0.0, read - stored(touched[buffer])) for buffer, read in reads.items())
