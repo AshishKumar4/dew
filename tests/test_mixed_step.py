@@ -95,7 +95,7 @@ def test_a_mixed_call_decodes_and_prefills_as_the_separate_calls_do(continuing, 
         {**params, "cache": cache}, tokens, picked, coordinates=coordinates(valid.shape, valid=valid),
         decode=True, mutable=["cache"],
         admitted=Admitted(slots=jnp.asarray([3, ROWS]), cursors=jnp.asarray([0, 0]), continuing=continuing,
-                          tables=tables_of(cache, [3, 0]) if paged else None),
+                          tables=tables_of(model, params, cache, [3, 0]) if paged else None),
         method=CausalTransformer.states_and_logits_at)
 
     decoded, stepped = model.apply({**params, "cache": cache}, fed[:, None], attention_mask=feeding[:, None],

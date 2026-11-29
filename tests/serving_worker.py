@@ -191,8 +191,31 @@ def mode_pooled_release(args) -> dict:
     return {"refused": refused, "drawn": first, "again": drawn(submitted())}
 
 
+def mode_pooled_cohort_refusal(args) -> dict:
+    """A served cohort (`EpisodeCollector.cache`) on every process of the pool, the first process's policy
+    drawing two continuations a prompt (`TextGeneration.n`), which a served cohort refuses, the others' one:
+    the error each process raises, by its type's name, or None where its cohort ran."""
+    import jax
+    import jax.numpy as jnp
+    from flax import linen as nn
+    from test_served_episodes import GREEDY, attention_model, collected, collector
+
+    from dew.inference.serving import PagedKV
+
+    model = attention_model()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    served = collector(model, variables, GREEDY, n=2 if jax.process_index() == 0 else 1,
+                       cache=PagedKV(page_size=2))
+    try:
+        collected(served, variables)
+    except Exception as error:
+        return {"raised": type(error).__name__}
+    return {"raised": None}
+
+
 MODES = {"pooled_server": mode_pooled_server, "pooled_host_tier": mode_pooled_host_tier,
-         "pooled_prefill_apart": mode_pooled_prefill_apart, "pooled_release": mode_pooled_release}
+         "pooled_prefill_apart": mode_pooled_prefill_apart, "pooled_release": mode_pooled_release,
+         "pooled_cohort_refusal": mode_pooled_cohort_refusal}
 
 
 if __name__ == "__main__":

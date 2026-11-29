@@ -323,6 +323,19 @@ def test_a_stage_local_decoder_trains_as_the_replicated_pipeline_through_each_op
     assert_trains_as_replicated(decoder(**fields), optimizer, f"stage-local {name}")
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_stage_local_pipeline_after_a_replicated_prefix_of_other_layers_trains_as_the_replicated_one():
+    """A decoder whose two first layers (gated delta nets) the stages replicate before the four attention
+    layers two stages hold stacked trains as the same pipeline with every layer whole does: each layer's
+    shapes read from where its store holds it (`CausalTransformer.layer_shapes`), a prefix layer's never
+    from a stage's run named as the prefix's own run is, within its stage (train 1531's review)."""
+    from test_serving import DELTA_NET
+
+    model = decoder(num_layers=6, layer_types=("linear_attention",) * 2 + ("full_attention",) * 4,
+                    kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": DELTA_NET}}})
+    assert_trains_as_replicated(model, ADAM_FAST, "stage-local after a replicated prefix")
+
+
 def lora(seed: int = 0, model=None, fp8_base=None):
     """A decoder (`model`, this module's by default) adapted on its query and value projections, its base
     and factors drawn by `seed`, the factors apart from zero so its forward and every factor's gradient read

@@ -818,10 +818,10 @@ class _CohortServer:
     """The released server an episode collector's served cohorts share (`EpisodeCollector.cache`): made for
     the first, each later cohort's snapshot reloaded into it, and released between them, held here only
     while no cohort holds it, so a cohort serves on a server of its own; made again for a cohort it was not
-    made for (`made_for`: its slots, capacity and cache, its sampling, the trace states it serves under,
-    and the snapshot's tree, each leaf's shape, dtype and placement), and held by no process once a cohort
-    fails on any, which may leave a request in it. The record is taken and published under a lock: a host
-    thread's cohort never takes a server another's comparison was made against."""
+    made for (`made_for`: its slots, capacity and cache, its sampling, the trace states and XLA options it
+    serves under, and the snapshot's tree, each leaf's shape, dtype and placement), and held by no process
+    once a cohort fails on any, which may leave a request in it. The record is taken and published under a
+    lock: a host thread's cohort never takes a server another's comparison was made against."""
 
     def __init__(self) -> None:
         self._held: tuple[tuple, Server] | None = None
@@ -912,6 +912,7 @@ class _ServedTurns:
 
         from dew import _cache
         from dew.inference.serving import row_groups
+        from dew.nn.kernels.options import compiler_options
         from dew.inference.tasks import TextGeneration
         from dew.nn.projections import holds_packed
 
@@ -932,21 +933,24 @@ class _ServedTurns:
         slots = -(-rows * processes // groups) * groups
         # What a server made for the snapshot is made for: its slots, its capacity and cache, its sampling,
         # the trace states its programs are traced and its host leaves placed under (`_cache.trace_states`:
-        # the kernel choices, the PRNG its rows' keys are drawn by, the default device among them), and the
-        # snapshot's tree, each leaf's shape, dtype and placement, which choose its mesh, rows and storage;
-        # a snapshot holding a projection group packed (a loaded task's) is served by a server of its own,
-        # which `reload`, taking a tree as it is stored, does not take.
+        # the kernel choices, the PRNG its rows' keys are drawn by, the default device among them) and the
+        # XLA options they compile with (`options.compiler_options`), and the snapshot's tree, each leaf's
+        # shape, dtype and placement, which choose its mesh, rows and storage; a snapshot holding a
+        # projection group packed (a loaded task's) is served by a server of its own, which `reload`, taking
+        # a tree as it is stored, does not take.
         leaves, structure = jax.tree.flatten(task.variables)
         made_for = (None if holds_packed(task.model, task.variables) else
-                    (slots, capacity, collector.cache, sampling, _cache.trace_states(), structure,
+                    (slots, capacity, collector.cache, sampling, _cache.trace_states(), compiler_options(),
+                     structure,
                      tuple((np.shape(leaf), jnp.result_type(leaf), getattr(leaf, "sharding", None))
                            for leaf in leaves)))
         return task, slots, made_for, collector.served.taken(made_for)
 
     def released(self) -> None:
-        """The cohort's collection returned on every process: the server's cache, states and weights
-        released (`Server.release`) and held for the next cohort to reload, where it can be shared."""
-        if self.made_for is not None and self.server.idle():
+        """The cohort's collection returned on every process, its requests drained: the server's cache,
+        states and weights released (`Server.release`, which every process the server spans takes together)
+        and held for the next cohort to reload, where it can be shared."""
+        if self.made_for is not None:
             self.server.release()
             self.shared.held(self.made_for, self.server)
 
