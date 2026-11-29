@@ -61,6 +61,53 @@ class Hooks:
                 **({'out_forms': self.out_forms} if self.out_forms else {})}
 
 
+@dataclasses.dataclass(frozen=True)
+class StatedEpilogue:
+    """An epilogue `fn` stating the consumers it computes (`consumers`, `consumer_form`: read off the program
+    its owner holds at its own shapes, `fused_gemm`'s region), which a receipt keys a dense product's cell by
+    (`grouped_cells.Timed.epilogue`); a launch calls it as `fn`. A hook stating none matches no receipt."""
+    fn: Callable
+    consumers: tuple
+
+    def __call__(self, *args):
+        return self.fn(*args)
+
+
+def consumer_form(jaxpr, sides: int) -> tuple:
+    """What a consumer program of `sides` side arrays then the product's accumulator computes (`jaxpr`, as
+    `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
+    a side by its place, dtype and which of the accumulator's extents it spans, a constant by its type, an
+    earlier equation's output by its place, a literal by its value) and its outputs' dtypes, in order;
+    equations that only lay one operand's entries out again (`programs.rearranges`) passed through to it."""
+    import jax.extend.core as jcore
+
+    from dew.nn import programs
+
+    *held, acc = jaxpr.invars
+    accumulated = tuple(acc.aval.shape)
+    named: dict[object, tuple] = {acc: ('acc',)}
+    for var in jaxpr.constvars:
+        named[var] = ('constant', str(var.aval.dtype), tuple(var.aval.shape))
+    for place, var in enumerate(held[:sides]):
+        shape = tuple(var.aval.shape)
+        named[var] = ('side', place, str(var.aval.dtype),
+                      tuple(extent in shape for extent in accumulated), len(shape))
+
+    def operand(var) -> tuple:
+        return ('literal', repr(var.val)) if isinstance(var, jcore.Literal) else named[var]
+
+    form = []
+    for eqn in jaxpr.eqns:
+        operands = tuple(map(operand, eqn.invars))
+        if programs.rearranges(eqn.primitive) and len(operands) == 1 and len(eqn.outvars) == 1:
+            named[eqn.outvars[0]] = operands[0]
+            continue
+        for at, out in enumerate(eqn.outvars):
+            named[out] = ('eqn', len(form), *((at,) if at else ()))
+        form.append((eqn.primitive.name, operands, *(str(out.aval.dtype) for out in eqn.outvars)))
+    return tuple(form)
+
+
 @runtime_checkable
 class Formed(Protocol):
     """An epilogue that states how each of its outputs stores (`Hooks.out_forms`, `quantized.Form`): one
