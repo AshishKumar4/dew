@@ -22,12 +22,12 @@ dependencies = [
     # arrives through a bump the suite checks, as jax does below.
     "flax>=0.12.10,<0.13",
     # Dew's JAX build: 0.12.1 with the fixes no release has yet (constraints.txt
-    # names them), which only Dew's package index serves, pypi.dewml.dev. The
-    # first build with every fix is post1; a release sorts below it, so an
-    # install from PyPI alone stops at resolving jax rather than running on a
-    # jax without them (docs/installation.md). Its jaxlib, and the CUDA and
-    # PJRT plugins the cuda12 and cuda13 extras name, are Dew's builds of its
-    # native code, post1's on Linux x86_64 and aarch64: a GPU program's buffer
+    # names them), which only Dew's package index serves, pypi.dewml.dev. A
+    # release sorts below the build named here, so an install from PyPI alone
+    # stops at resolving jax rather than running on a jax without them
+    # (docs/installation.md). Its jaxlib, and the CUDA and PJRT plugins the
+    # cuda12 and cuda13 extras name, are Dew's builds of its native code on
+    # Linux x86_64 and aarch64: a GPU program's buffer
     # assignment reaches jaxlib's client of the plugin through them alone
     # (Compiled.buffer_assignment). Elsewhere jaxlib is the release's own. A bump runs
     # the GPU checks docs/installation.md lists under "Bumping JAX" first: CI
@@ -129,7 +129,7 @@ dew = "dew._cli.main:main"
 # release jax posts, with Mosaic GPU's fixes (docs/installation.md), which only Dew's package index serves,
 # beside its jaxlib (the dependencies above), which reads a program's buffer assignment from them. Named
 # here, not through jax's own `cuda12` extra, which pins the release's plugins (jaxlib's version). They are
-# post1's on every machine, x86_64 and aarch64 alike. Each GPU lock resolves for every machine at once,
+# one build on every machine, x86_64 and aarch64 alike. Each GPU lock resolves for every machine at once,
 # carrying each machine's pins under its markers (tools/lock_environment.sh).
 cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.1.post4", "jax-cuda12-pjrt==0.12.1.post4",
           "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",

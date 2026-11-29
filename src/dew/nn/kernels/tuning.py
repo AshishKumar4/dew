@@ -79,7 +79,7 @@ from dew import _cache, _coordination, _records
 from dew._facts import Held
 from dew._files import write_atomically
 from dew._records import JSON
-from dew.algebra.terms import opaque, parameter_key
+from dew.algebra.terms import equation_configs, opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
@@ -1297,10 +1297,9 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
         for equation in jaxpr.eqns:
             context = equation.ctx
             # The configuration an equation evaluates and lowers under (a key's bits' construction): its
-            # XLA metadata and the eqn-context configs' values, which JAX holds as one tuple in registration
-            # order (`configs`), read by name; the fields JAX 0.12.0 named (the compute type, threefry, the
-            # layout mode, size-one mesh axes), no others.
-            named = dict(zip(jax_config.jaxpr_eqn_ctx_names(), context.configs, strict=True))
+            # XLA metadata and the eqn-context configs' values, read by name (`equation_configs`); the fields
+            # JAX 0.12.0 named (the compute type, threefry, the layout mode, size-one mesh axes), no others.
+            named = equation_configs(context)
             update(equation.primitive.name, tuple(atom(value) for value in equation.invars),
                    tuple((bound(var), str(var.aval)) for var in equation.outvars),
                    read((named["compute_on_context_manager"], named["jax_threefry_partitionable"],
