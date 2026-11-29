@@ -101,10 +101,12 @@ def test_each_launch_of_a_training_attention_states_its_outputs_beside_its_opera
                                                                                     width):
     """Every launch of a grouped causal attention's training forward and backward traced for an H100 (the
     accurate form's dQ and dK/dV launches, or a fused launch pinned: queries first, keys first, or keys
-    shared by its consumers) states its outputs' bytes and the gradients' it adds into in place beside the
+    shared by its consumers) moves its outputs' bytes and the gradients' it adds into in place beside the
     operands its role reads, each once: a peak walk its query and keys (no values), the training walk its
-    query, keys and values, a backward launch those and the output gradient. What it writes is compulsory
-    traffic its device memory prices, every route alike (row 14206; Train 1513's review)."""
+    query, keys and values, a backward launch every operand it takes, the output gradient and the forward's
+    row statistics among them (audit C3, row 14238: a statement of its arrays left the statistics unpriced).
+    What it writes is compulsory traffic its device memory prices, every route alike (row 14206; Train
+    1513's review)."""
     shape = jax.ShapeDtypeStruct((1, 1024, 16, width), jnp.bfloat16)
     shared = jax.ShapeDtypeStruct((1, 1024, 4, width), jnp.bfloat16)
     spans = template.spans(1024, 1024, 4, causal=True)
@@ -128,12 +130,12 @@ def test_each_launch_of_a_training_attention_states_its_outputs_beside_its_opera
     def stored(variables) -> int:
         return sum(int(np.prod(var.aval.shape)) * var.aval.dtype.itemsize for var in variables)
 
-    # The leading operands each launch's role reads.
+    # The leading operands a forward launch's role reads, a backward's every one.
     read = {"attention_peaks": 2, "attention_training": 3}
     for equation, name in zip(stating, names, strict=True):
-        operands = read.get(name, 4)
         written = [var for var in equation.invars if isinstance(var.aval, state_types.AbstractRef)]
-        stated = stored(equation.invars[:operands]) + stored(equation.outvars) + stored(written)
+        operands = [var for var in equation.invars if var not in written][:read.get(name)]
+        stated = stored(operands) + stored(equation.outvars) + stored(written)
         assert equation.params["cost_estimate"].bytes_accessed == stated, name
 
 

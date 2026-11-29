@@ -19,7 +19,7 @@ from reference_error import ahead_arm
 
 from dew.nn import precision, programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm100, persistent, swizzling
+from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm80, mosaic_sm100, persistent, swizzling
 from dew.nn.kernels.templates.cost import Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -580,7 +580,7 @@ def test_a_prefetch_a_global_ref_and_a_scales_copy_are_priced_as_what_they_move(
                                          plgpu.TMEM(mosaic_sm100.scale_memory(tile, 1), jnp.float8_e8m0fnu,
                                                     layout=plgpu.TMEMLayout.SCALES_LAYOUT)])
     work = emission.emitted(jax.make_jaxpr(launch)(), 1, "wg").roles[0].fixed
-    assert (work.shared_bytes, work.device_bytes, work.device_reads) == (128 * 4, 0, 0)
+    assert (work.shared_bytes, work.device_bytes, work.device_reads) == (128 * 4, 0, ())
 
 
 def test_a_high_level_operation_counts_its_expansion_with_its_literal_operands_values():
@@ -2025,3 +2025,110 @@ def test_a_walk_whose_trips_read_their_place_counts_no_reads():
     for step_reads in (ends, apart):
         work = emission.launch_work(_row_kernel(walked(step_reads)), Stated(steps=1, bytes_accessed=0))
         assert work.l2_bytes == 0, step_reads.__name__
+
+
+def test_a_buffers_rereads_are_its_own_reads_past_its_own_whole():
+    """A launch reading its 512-byte row three times and half of a 1,024-byte second row once reads 1,024
+    bytes past the first row, none past the second: each buffer's reads pass its own whole, so the second's
+    unread half hides none of the first's rereads (Train 1520's review, F3: 512 summed together). And a
+    second row a tile visit alone reads, where the launch states no tiles (its tiles' reads none), hides none
+    of them either."""
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def halved(row, other, out, staged, barrier):
+        _read(row, staged, barrier, times=3)
+        _read(other.at[pl.ds(0, 128)], staged, barrier)
+        _stored(staged, out)
+
+    def visited(row, other, out, staged, barrier):
+        _read(row, staged, barrier, times=3)
+
+        def visit(index, carry):
+            persistent.tile_index(index)
+            _read(other.at[pl.ds(0, 128)], staged, barrier, times=2)
+            return carry
+
+        lax.fori_loop(0, staged[0].astype(jnp.int32), visit, 0)
+        _stored(staged, out)
+
+    for body in (halved, visited):
+        launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
+                              scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+        (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+                     if equation.primitive.name in ("mpmd_map", "pallas_call")]
+        assert emission.launch_work(kernel, Stated(steps=0)).l2_bytes == 1024, body.__name__
+
+
+def test_a_launch_stating_no_bytes_moves_each_buffer_its_body_touches_once():
+    """A launch stating no bytes (`Stated.bytes_accessed` None) moves each buffer its body touches once,
+    whichever access takes it: its 512-byte row copied in three times, a 64-byte row of statistics loaded
+    into registers (`plgpu.load`, as a backward reads its forward's row statistics: audit C3), its 512-byte
+    output stored; an operand it never touches moves nothing. A statement of its bytes stands where given (a
+    laid recurrence's part of a buffer)."""
+    row, stats = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((16,), jnp.float32)
+
+    def body(row, stats, unused, out, staged, barrier):
+        del unused
+        _read(row, staged, barrier, times=3)
+        staged[pl.ds(0, 16)] = plgpu.load(stats, (), layout=plgpu.Layout.WG_SPLAT) * 2.0
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=row, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row, stats, row).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 64 + 512
+    assert emission.launch_work(kernel, Stated(steps=0, bytes_accessed=100)).device_bytes == 100
+
+
+def test_a_tpu_launch_stating_no_bytes_moves_its_operands_its_body_copies_and_reads_not_its_scratch():
+    """A TPU core's launch stating no bytes moves each operand its body copies from HBM (its 4 KiB block) or
+    reads in scalar memory (its 32-byte table) and its 4 KiB output its copy writes, each once; its scratch,
+    which its body writes, is no buffer of the launch's (`GridMapping.num_scratch_operands`)."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    block, table = jax.ShapeDtypeStruct((8, 128), jnp.float32), jax.ShapeDtypeStruct((8,), jnp.int32)
+
+    def body(table, x, out, staged, scratch, semaphore):
+        copy = pltpu.make_async_copy(x, staged, semaphore)
+        copy.start()
+        copy.wait()
+        scratch[...] = staged[...] * table[0].astype(jnp.float32)
+        back = pltpu.make_async_copy(scratch, out, semaphore)
+        back.start()
+        back.wait()
+
+    launch = pl.pallas_call(
+        body, out_shape=block,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), pl.BlockSpec(memory_space=pl.ANY)],
+        out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        scratch_shapes=[pltpu.VMEM((8, 128), jnp.float32), pltpu.VMEM((8, 128), jnp.float32),
+                        pltpu.SemaphoreType.DMA])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(table, block).jaxpr)
+                 if equation.primitive.name == "pallas_call"]
+    assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 32 + 4096 + 4096
+
+
+def test_a_walks_work_an_idle_share_skips_counts_at_the_steps_whose_share_issues():
+    """A walk's work under a consumer's share's predicate (`Issuer.issued_unless`: a share past its group's
+    rows issues none) counts at the steps whose share issues, which its launch states (`Stated.issued`), the
+    rest at every step: of eight steps, six issuing a 128-wide row's exponentials and each its 128 fused
+    multiply-adds, six of the exponentials and eight of the multiply-adds; stated none, eight of each (row
+    14227: a dense 192-row product's four scheduled shares, three issuing)."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
+
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+
+        def step(index, value):
+            mosaic.step_index(index)
+            value = value * 2.0 + 1.0
+            return family.issued_unless(staged[1] > 0, value, lambda: jnp.exp(value))
+
+        staged[...] = lax.fori_loop(0, staged[0].astype(jnp.int32), step, staged[...])
+        _stored(staged, out)
+
+    kernel = _row_kernel(body)
+    counts = [(work.exponentials, work.fused_multiply_adds) for work in (
+        emission.launch_work(kernel, Stated(steps=8, issued=issued)) for issued in (6, None))]
+    assert counts == [(6 * 128, 8 * 128), (8 * 128, 8 * 128)]

@@ -1439,12 +1439,16 @@ class Algebra: ...                    # a derivative written only to restructure
                                       # retired once the engine derives its form
 class WalkStep: ...                   # a kernel walk's step index, which a count of its work by emission reads
                                       # as one step; inlined, its index
+class TileVisit: ...                  # a persistent kernel's tile counter, which the count reads as one tile;
+                                      # inlined, its counter
+class Issued: ...                     # whether a consumer's share issues its products, which the count reads as
+                                      # the predicate its launch states the steps of; inlined, its value
 class Activation: ...                 # an activation's region (name, gated): it ends the pass's region, and a
                                       # gated one a fusion replays as a matmul's epilogue (§1.2)
 class Rare: ...                       # the verdict a kernel's rare span runs by, which a count of its work
                                       # reads as its common value; inlined, its value
 
-Kind = Protected | Surrogate | KernelGlue | Algebra | WalkStep | Activation | Rare
+Kind = Protected | Surrogate | KernelGlue | Algebra | WalkStep | TileVisit | Issued | Activation | Rare
 TangentKind = Protected | KernelGlue | Algebra   # what a tangent rule is declared as (`declared_tangent`)
 
 marked_call_p: jax.extend.core.Primitive   # a call: params call_jaxpr (a ClosedJaxpr) and kind (a Kind instance)

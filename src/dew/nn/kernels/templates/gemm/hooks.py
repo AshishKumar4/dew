@@ -141,25 +141,36 @@ def _unsqueezed(hook, positions: tuple, tiles: int, *arguments):
 NO_HOOKS = Hooks()
 
 
-def _epilogue_layout(dtype, target):
-    """Accumulator register layout of `target`'s primary GPU bundle for `dtype`, or None on TPU/unbudgeted."""
+def _family(dtype, target):
+    """The family of `target`'s primary GPU bundle for `dtype` (`bundles.groups`), None on a TPU or where it
+    states none."""
     if generation.tpu(target):
         return None
     from dew.nn.kernels.templates import bundles
 
     groups = bundles.groups(target.generation, dtype, stated=True, tpu=False)
-    if not groups or not groups[0]:
-        return None
-    family = groups[0][0]
-    return family.layout if family.budgets_registers else None
+    return groups[0][0] if groups and groups[0] else None
 
-def _lowers(hook, tiles: tuple, sides, target, *, layout=None) -> bool:
-    """`hooks.lowers` of `hook` on its `tiles` and its side tiles, its accumulator in `layout`
-    (`quantized.epilogue_layout`: an epilogue's register layout, none for a prologue's)."""
+
+def _epilogue_layout(dtype, target):
+    """Accumulator register layout of `target`'s primary GPU bundle for `dtype`, or None on TPU/unbudgeted."""
+    family = _family(dtype, target)
+    return family.layout if family is not None and family.budgets_registers else None
+
+
+def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool:
+    """`hooks.lowers` of `hook` on its `tiles` and its side tiles for a launch on `target` of operands of
+    `dtype`: an `epilogue`'s accumulator in its register layout (`quantized.epilogue_layout`), a prologue's in
+    none; its special functions in the forms the launch's family compiles them in (`emission.forms_of` at
+    `mosaic_gpu.APPROX_MATH`, as `grouped_matmul.special_forms` reads them; a TPU core's none)."""
+    from dew.nn.kernels.templates import emission
     from dew.nn.kernels.templates.gemm import quantized
+    from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH
 
-    with quantized.epilogue_layout(layout):
-        return lowers(hook, (*tiles, *sides), target)
+    family = _family(dtype, target)
+    forms = None if family is None else emission.forms_of(family.compiled_with(approx_math=APPROX_MATH))
+    with quantized.epilogue_layout(_epilogue_layout(dtype, target) if epilogue else None):
+        return lowers(hook, (*tiles, *sides), target, forms)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -225,7 +236,7 @@ def hook_lowers(hook, tiles: tuple, target) -> bool:
     """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `hooks.lowers`): a caller's
     hook asked before it is bound to a launch (`dew.nn.gated_mlp`'s gated product)."""
     dtype = tiles[0].dtype if tiles else jnp.bfloat16
-    return _lowers(hook, tiles, (), target, layout=_epilogue_layout(dtype, target))
+    return _lowers(hook, tiles, (), target, dtype, epilogue=True)
 
 
 def sides_in_order(hooks: Hooks) -> bool:
@@ -250,7 +261,6 @@ def hooks_lower(ba, dtype, target) -> bool:
                 for side, axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)]
 
     return (_lowers(hooks.before(), (jax.ShapeDtypeStruct((128, 128), dtype),),
-                    tiles('prologue_operands', hooks.prologue_axes), target, layout=None)
+                    tiles('prologue_operands', hooks.prologue_axes), target, dtype, epilogue=False)
             and _lowers(hooks.after(), (jax.ShapeDtypeStruct((128, 128), jnp.float32),) * hooks.accumulators,
-                        tiles('epilogue_operands', hooks.epilogue_axes), target,
-                        layout=_epilogue_layout(dtype, target)))
+                        tiles('epilogue_operands', hooks.epilogue_axes), target, dtype, epilogue=True))

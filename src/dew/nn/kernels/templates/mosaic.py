@@ -565,6 +565,11 @@ step_index = derivatives.marked(derivatives.WalkStep(), lambda index: index)
 """A walk step's index through its mark (`derivatives.WalkStep`), the identity inlined as it lowers: the one
 marker every kernel's walk takes its steps by (`stepped`; the decode merge's chunks, `merged._chunks`)."""
 
+share_issues = derivatives.marked(derivatives.Issued(), jnp.logical_not)
+"""Whether a consumer's share issues its products, of whether it is `idle` (`Issuer.issued_unless`), through
+its mark (`derivatives.Issued`), its negation inlined as it lowers: the predicate a count of its launch's work
+takes at the steps its launch states issue (`cost.Stated.issued`, row 14227)."""
+
 
 def stepped(segments) -> tuple:
     """A walk's `segments`, each `(step, lo, hi)`, each step taking its index through a marked call of a walk
@@ -1355,8 +1360,10 @@ class Issuer[Accumulator](abc.ABC):
         its products take, a stage's (`products`), a prologue's registers' (`register_products`) or an
         exact sum's (`summed_apart`, row 7139). A value accumulator's (mma.sync's, a running sum's, an
         interpreted walk's) by a branch on `idle`; an issuer whose accumulator is a place its instructions
-        write states its own (`WgmmaIssuer`). The walk's ring waits and releases are its own, outside it."""
-        return self.issued_when(~idle, acc, issue)
+        write states its own (`WgmmaIssuer`). The walk's ring waits and releases are its own, outside it.
+        The predicate is marked (`share_issues`), so a count of the launch's work takes what it guards at the
+        steps whose share issues, which the launch states (`cost.Stated.issued`)."""
+        return self.issued_when(share_issues(idle), acc, issue)
 
     bound_registers: int = 0
     """The registers a consumer thread holds beside its tile where its products take a row bound (`bounded`):
