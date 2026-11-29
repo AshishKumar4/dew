@@ -881,9 +881,11 @@ def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = ()) -> 
     replicated operand beside a split one is cut to each device's share of it without a collective, and
     whole where they split it apart, or, a dimension of `whole`, where any places it otherwise; a mesh axis
     on the first such dimension alone. Each reshard's transpose places its cotangent back as its operand
-    was. Operands no Explicit axis places, placed alike already, or among them one that holds a sum still to
-    take (`holds_sum`, which JAX's own rules place), as they are. The one alignment of operands an operation
-    takes at one placement alone (`concatenated`)."""
+    was. An operand on another mesh (an Auto mesh's array beside an Explicit mesh's, whose entries read as
+    replicated) is resharded onto the Explicit one at its entries, so the operation meets one mesh. Operands
+    no Explicit axis places, placed alike already, or among them one that holds a sum still to take
+    (`holds_sum`, which JAX's own rules place), as they are. The one alignment of operands an operation takes
+    at one placement alone (`concatenated`)."""
     placed = [explicit_placement(jax.typeof(x)) for x in operands]
     if all(each is None for each in placed) or any(holds_sum(x) for x in operands):
         return list(operands)
@@ -892,7 +894,8 @@ def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = ()) -> 
     entries = [((),) * ndim if each is None
                else tuple(mesh_axes(entry) for entry in (*each.spec, *(None,) * (ndim - len(each.spec))))
                for each in placed]
-    if len(set(entries)) == 1:
+    foreign = [not (own := jax.typeof(x).sharding.mesh).empty and own != mesh for x in operands]
+    if len(set(entries)) == 1 and not any(foreign):
         return list(operands)
     common: list[tuple[str, ...]] = []
     used: set[str] = set()
@@ -904,8 +907,8 @@ def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = ()) -> 
         used |= set(common[-1])
     target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(
         *(None if not axes else axes[0] if len(axes) == 1 else axes for axes in common)))
-    return [x if entry == tuple(common) else jax.sharding.reshard(x, target)
-            for x, entry in zip(operands, entries, strict=True)]
+    return [x if entry == tuple(common) and not moved else jax.sharding.reshard(x, target)
+            for x, entry, moved in zip(operands, entries, foreign, strict=True)]
 
 
 def concatenated(operands: Sequence[jax.Array], axis: int) -> jax.Array:

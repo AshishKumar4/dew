@@ -670,3 +670,66 @@ def test_a_wide_summed_calls_prologue_sees_its_queries_own_dtype():
                                         attention_products.SUM, hooks, scale=1.0, natural=True, accurate=True)
         expected = np.asarray(jax.nn.softmax(jnp.asarray([0.0, 1.0], jnp.float64)))[1]
         np.testing.assert_array_equal(np.asarray(out)[0, 0, 0, 0], np.asarray(expected, out.dtype))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize(("combine", "split"), [("sum", "batch"), ("banded", "batch"), ("banded", "width")])
+def test_products_placed_apart_on_an_explicit_mesh_attend_as_on_one_device(combine, split):
+    """The products of `test_products_placed_apart_on_an_explicit_mesh_join_as_one_call` attended
+    (`attention_products.attend`, `summed`'s or `Banded((3,))`'s): the call through the mesh's shard
+    boundary (`dew.nn.attention`'s `on_attention_shards`) gives the output and every operand's gradient of
+    the call on one device, each gradient placed as its operand is (Train 1529's review K-F3, row 14288)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    spans = template.spans(16, 16, 2, causal=True)
+    streams = jax.random.split(jax.random.key(14288), 5)
+    widths = (8, 8) if split == "batch" else (2, 1)
+    queries = [jax.random.normal(stream, (2, 16, 2, width), jnp.float32)
+               for stream, width in zip(streams[:2], widths, strict=True)]
+    keys = [jax.random.normal(stream, (2, 16, 1, width), jnp.float32)
+            for stream, width in zip(streams[2:4], widths, strict=True)]
+    value = jax.random.normal(streams[4], (2, 16, 1, 8), jnp.float32)
+    chosen = attention_products.SUM if combine == "sum" else attention_products.Banded((3,))
+
+    def attended(q1, q2, k1, k2, value):
+        return attention_products.attend((q1, q2), (k1, k2), value, spans, chosen, scale=0.5)
+
+    operands = (*queries, *keys, value)
+    out, pull = jax.vjp(attended, *operands)
+    cotangent = jnp.arange(out.size, dtype=out.dtype).reshape(out.shape) / out.size
+    grads = pull(cotangent)
+    first = P("data") if split == "batch" else P(None, None, None, "data")
+    specs = (first, P(), first, P(), first if split == "batch" else P())
+    with jax.set_mesh(mesh):
+        placed = [jax.device_put(x, NamedSharding(mesh, spec))
+                  for x, spec in zip(operands, specs, strict=True)]
+        placed_out, placed_pull = jax.vjp(attended, *placed)
+        placed_grads = placed_pull(jax.device_put(cotangent, placed_out.sharding))
+    np.testing.assert_allclose(np.asarray(placed_out), np.asarray(out), rtol=2e-6, atol=2e-6)
+    for grad, placed_grad, operand in zip(grads, placed_grads, placed, strict=True):
+        np.testing.assert_allclose(np.asarray(placed_grad), np.asarray(grad), rtol=2e-5, atol=2e-5)
+        assert jax.typeof(placed_grad).sharding.spec == jax.typeof(operand).sharding.spec
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_auto_meshs_operand_joins_an_explicit_meshs_on_the_explicit_mesh():
+    """A key split along its width on a 2-device Explicit mesh and another on an Auto mesh of the same
+    devices (its entries read as replicated), joined along their width (`sharding.concatenated`): the width
+    joined whole, both on the Explicit mesh, where the Auto mesh's key, its entries those of the target, was
+    left on its own mesh and the join refused two meshes (batch 25's review, row 14279)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn import sharding
+
+    devices = jax.devices()[:2]
+    explicit = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=devices)
+    auto = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=devices)
+    first = jnp.arange(32, dtype=jnp.float32).reshape(2, 16)
+    second = 100 + jnp.arange(16, dtype=jnp.float32).reshape(2, 8)
+    other = jax.device_put(second, NamedSharding(auto, P()))
+    with jax.set_mesh(explicit):
+        split = jax.device_put(first, NamedSharding(explicit, P(None, "data")))
+        joined = sharding.concatenated([split, other], axis=1)
+    np.testing.assert_array_equal(np.asarray(joined), np.concatenate([first, second], axis=1))
+    assert jax.typeof(joined).sharding.mesh == jax.typeof(split).sharding.mesh
