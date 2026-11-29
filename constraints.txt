@@ -5,8 +5,8 @@
 # Dew's JAX build, which pyproject.toml requires: jax 0.12.1 with fixes no
 # release has yet, built from AshishKumar4/jax's branch release/0.12.1.post4
 # and served by Dew's package index; the
-# fixes, and why Dew needs each, are listed once, in docs/installation.md
-# ("Dew's JAX build").
+# fixes, and why Dew needs each, are listed once, in the fork's `dew` branch
+# (`dew/stack_manifest.json`; `python dew/patch_stack.py fixes` lists them).
 # Every CI and development install takes this one build.
 # Return to a release once one ships the fixes.
 # A release under test: the index's staging of it, the fork's projects' pages of the index with the release's

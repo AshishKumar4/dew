@@ -447,7 +447,12 @@ class Assignment:
         # stack it is where the loop writes it alone (`_Loops.row`).
         if self.loops is None:
             self.loops = _Loops(_Module(self.instructions, self.computations, self.readers()))
-        row = self.loops.row(instruction, index, self.aliases.get(buffer.id, ()))
+        # The positions the buffer must alias beside its own (`_alias_sets` holds its own among them): its
+        # own is the state element `row` reads already, which read again as aliased skipped its loop's trip
+        # check (train 1533's review).
+        aliased = tuple(position for position in self.aliases.get(buffer.id, ())
+                        if (position.instruction_id, tuple(position.shape_index)) != (instruction.id, index))
+        row = self.loops.row(instruction, index, aliased)
         named = own or (None if row is None else row.name)
         scoped = None if own else row
         made, within, getter = _maker(instruction, index, self.instructions, self.computations)
