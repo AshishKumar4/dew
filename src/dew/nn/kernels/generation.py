@@ -2153,13 +2153,19 @@ class _BatchedPullback:
 
     def lanes(self, residuals, cotangent):
         """Each lane's cotangents as its pullback forms them, an inner batch's lanes its own (`lanes`), under
-        every level's batch name: none summed to its operand's type."""
+        every level's batch name: none summed to its operand's type, a pullback's own sum over a mesh axis
+        a batch's name binds there left for `summed` (`sharding.batched_over`)."""
         import jax
+
+        from dew.nn.sharding import batched_over
 
         inner = self.pullback.lanes if isinstance(self.pullback, _BatchedPullback) else self.pullback
         if self._once:
             return inner(residuals, jax.tree.map(_batch_summed, cotangent))
-        return jax.vmap(inner, in_axes=(self.residual_axes, 0), **self.mapped)(residuals, cotangent)
+        # A pullback's own sums over a mesh axis this batch's name binds are left to `summed`, outside it.
+        name = self.mapped["axis_name"]
+        with batched_over([name] if name in jax.sharding.get_abstract_mesh().axis_names else []):
+            return jax.vmap(inner, in_axes=(self.residual_axes, 0), **self.mapped)(residuals, cotangent)
 
     def summed(self, lanes):
         """`lanes` (`lanes`') summed to the moving operands' types: an inner batch's each lane of this one,

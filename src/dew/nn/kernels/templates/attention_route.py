@@ -23,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import zero_from_primal
 
-from dew.nn.derivatives import KernelGlue, contracted, with_gradients_formed
+from dew.nn.derivatives import KernelGlue, contracted, straight_through, with_gradients_formed
 from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.attention import (
     ACCURATE,
@@ -208,6 +208,26 @@ class _Config:
             return query, key, value
         key_dtype, value_dtype = self.operand_dtypes
         return query, key.astype(key_dtype), value.astype(value_dtype)
+
+    def held_narrowed(self, key: jax.Array, value: jax.Array, hooks: Hooks) -> tuple[jax.Array, jax.Array]:
+        """The key and value as the portable arithmetic of every order takes them (`_route`'s `portable`):
+        each at its `operand_dtypes`' values, as the forward reads them (`narrowed`), held in its own dtype
+        with the identity's derivative (`derivatives.straight_through`), so a widened copy's cotangent (a
+        Banded call's) sums with the others' before its one rounding, as the mainloops' first order hands
+        them back unrounded (row 14236: narrowed, each copy's rounded first, a value's copies' cotangents 1
+        and -1 - 2^-10 read 0, not -2^-10); a key under a prologue narrowed, its prologue at the key's dtype
+        as the forward's (the first order's pullback through it rounds there too, `_pulled`). As they come
+        where no `operand_dtypes` are given. Held unnarrowed, a call's forward-mode derivative read keys `1`
+        and `1 + 2^-10` that its forward reads as one (batch 25's head review)."""
+        if self.operand_dtypes is None:
+            return key, value
+        key_dtype, value_dtype = self.operand_dtypes
+
+        def held(operand, dtype):
+            return straight_through(operand, operand.astype(dtype).astype(operand.dtype))
+
+        return (key.astype(key_dtype) if hooks.key.fn is not None else held(key, key_dtype),
+                held(value, value_dtype))
 
 
 def _on_gpu() -> bool:
@@ -447,13 +467,9 @@ def _route(config: _Config) -> Callable:
             return _attend_backward(config, saved, operands, dout)
 
     def portable(query, key, value, spans, hooks):
-        # The key and the value as they come: a call's widened copies (`operand_dtypes`, a Banded call's) kept
-        # wide, so each copy's cotangent sums with the others' before its one rounding at every order, as the
-        # mainloops' first order sums them (narrowed here, each copy's rounded first: a value's copies'
-        # cotangents 1 and -1 - 2^-10 read 0, not -2^-10, row 14236), its weights rounded to the value's own
-        # dtype (`reference`'s `rounded_to`) as the mainloops' narrowed value weighs them.
         with configured_precision(config.precision):
-            nq, nk, hooks = prologues_taken(query, key, hooks)
+            nk, nv = config.held_narrowed(key, value, hooks)
+            nq, nk, hooks = prologues_taken(query, nk, hooks)
             nq, scale, _ = prescaled(nq, config.scale)
             wide = jnp.promote_types(nq.dtype, jnp.float32)
             widened = tuple(
@@ -462,7 +478,7 @@ def _route(config: _Config) -> Callable:
                 for p in hooks.score.sides)
             widened_hooks = dataclasses.replace(hooks, score=dataclasses.replace(hooks.score, sides=widened))
             rounded_to = None if config.operand_dtypes is None else config.operand_dtypes[1]
-            return reference(nq, nk, value, spans, widened_hooks, scale=scale, rounded_to=rounded_to)
+            return reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to)
 
     return contracted("test_a_fused_attention_kernel_holds_every_order")(
         generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal))

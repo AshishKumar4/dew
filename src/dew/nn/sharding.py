@@ -1078,6 +1078,26 @@ def unbroadcast(cotangent, shape: tuple[int, ...]):
     return summed.reshape(shape)
 
 
+_BATCHED: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar("batched", default=frozenset())
+"""The mesh axes a batch's own name binds where it is traced (`batched_over`), which `summed_to` takes no
+sum over."""
+
+
+@contextlib.contextmanager
+def batched_over(names: Iterable[str]) -> Iterator[None]:
+    """Within it, `summed_to` takes no sum over the mesh axes `names`, each a batch's own name that a mesh
+    axis also bears (`vmap(axis_name='data')` within a checked map over 'data'): there JAX binds the name to
+    the batch's lanes, so a sum over it would add the lanes, not the devices, and a checked map refuses it.
+    Each partial is left varying over the axis, and the batch sums it to its operand's type outside its name
+    (`generation._BatchedPullback`, whose lanes are traced within it: a pullback's own sum to its operand's
+    type, a factored GEMM's or a scan's, under a batch named as the mesh's axis, batch 25's head review)."""
+    token = _BATCHED.set(_BATCHED.get() | frozenset(names))
+    try:
+        yield
+    finally:
+        _BATCHED.reset(token)
+
+
 def summed_to(cotangent, operand):
     """`cotangent` summed over each manual axis it varies over that `operand` does not (`excess_axes`),
     typed as `operand` varies: a kernel's result varies over every axis an operand varies over
@@ -1085,10 +1105,11 @@ def summed_to(cotangent, operand):
     of is each device's partial, which sums to the operand's, as JAX's own transposes give a replicated
     operand's (row 10526: a GEMM template's kernel gradient for a replicated matrix reached `ad.ct_check`
     varying over the map's axis). `operand` an array or its type (`excess_axes`). `cotangent` as it is (None
-    included) where no axis is in excess, outside a checked map among them."""
+    included) where no axis is in excess, outside a checked map among them; an axis a batch's own name binds
+    where it is traced left unsummed, for the batch to sum (`batched_over`)."""
     if cotangent is None or operand is None:
         return cotangent
-    axes = excess_axes(cotangent, operand)
+    axes = tuple(axis for axis in excess_axes(cotangent, operand) if axis not in _BATCHED.get())
     return jax.lax.psum(cotangent, axes) if axes else cotangent
 
 
