@@ -827,7 +827,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
         share, and past its foot a program fewer a multiprocessor
         with its producer's ladder run again, each planned as it is asked for: the ladder `_settled` takes a
         compile at a time, which certification asks in turn, the first that holds taken
-        (`tuning.KernelOp._climbed`)."""
+        (`tuning.KernelOp._climbed`). Each rung steps the kernels its own compile refused, as `_settled`
+        steps them, so the walk a later process takes from stored refusals is the one the first process
+        took: stepped by its base's spilled kernels at every rung, the 4B's training step on an sm100 under
+        JAX 0.12.1.post4, its output launch alone refused at its producers' 104 registers, stepped its
+        reverse launch's producer too, up a ladder of six configs no earlier process had certified, where
+        `_settled` took the output launch a program fewer (the post4 pin's warm start)."""
         if not self._typed(config):
             return
         target = generation.gpu_target()
@@ -835,6 +840,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         while spilled and (stepped := self._stepped(ba, rung, spilled, target)) is not None:
             rung = stepped
             yield rung
+            spilled = _refused_kernels(self, ba, rung, target)
 
     def _stepped(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
                  target: generation.GpuTarget) -> mainloop.Tiles | None:
