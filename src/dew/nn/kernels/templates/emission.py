@@ -187,7 +187,8 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     leader's products) counted once, what each issues (its rows' finish) each's (row 14275)."""
     values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
               for at, var in enumerate(body.invars)]
-    shared = _Shared(forms, _Arrivals(), layouts(body) if forms in _KERNEL_FORMS.values() else {}, issued)
+    shared = _Shared(forms, _Arrivals(), layouts(body) if forms in _KERNEL_FORMS.values() else {}, issued,
+                     cluster)
     # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
     places = [{**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
               for cta in itertools.product(*map(range, cluster.values())) for index in range(warpgroups)]
@@ -284,12 +285,14 @@ class _Shared:
     special functions' forms (`forms_of`), what lands on its barriers (`_Arrivals`), its values' register
     layouts (`layouts`), the share of a walk's steps whose consumer's share issues its products
     (`Stated.issued`'s, `_Counting.cond`), each expanded equation's expansion as first traced
-    (`_Counting.expanded`), and the buffers its accesses take (`Emitted.touched`)."""
+    (`_Counting.expanded`), the buffers its accesses take (`Emitted.touched`), and the cluster its program
+    is (each axis's CTAs, `emitted`'s: a multicast load's sharers, `_multicast`)."""
 
     forms: Mapping | None
     arrivals: _Arrivals
     laid: Mapping
     issued: float = 1.0
+    cluster: Mapping[Hashable, int] = MappingProxyType({})
     expansions: dict[int, tuple] = dataclasses.field(default_factory=dict)
     touched: set[int] = dataclasses.field(default_factory=set)
 
@@ -641,6 +644,19 @@ def _copied(equation) -> int:
     shaped = _transformed(avals[0 if side == "src" else 1], params[f"{side}_transforms_treedef"],
                           leaves[side])
     return resources.stored_bytes(shaped.shape, shaped.dtype)
+
+
+def _multicast(equation, cluster: Mapping[Hashable, int]) -> int:
+    """The CTAs a copy into shared memory is multicast among: a collective load no leader tracks (a ring's
+    `multicast`), each CTA along its `collective_axes` loading its share of the block into every one's
+    shared memory, as Mosaic GPU's launch context splits it (`LaunchContext._prepare_tma`), along the axes a
+    count's `cluster` holds; 1 for any other copy (a leader-tracked one each CTA's own partition or the
+    whole, replicated)."""
+    params = equation.params
+    if equation.primitive is not gpu.copy_gmem_to_smem_p or params.get("leader_tracked") is not None:
+        return 1
+    axes = params.get("collective_axes") or ()
+    return math.prod(cluster.get(axis, 1) for axis in ((axes,) if isinstance(axes, str) else axes))
 
 
 def _smem_to_tmem_bytes(equation) -> int:
@@ -1032,12 +1048,14 @@ class _Counting:
         (`Work.device_reads`): a copy its own predicate guards reads where the predicate holds, surely where
         it is known true."""
         copied = _copied(equation)
+        # A load a cluster's CTAs multicast its share of to each other (`_multicast`) moves its share alone.
+        moved = copied / _multicast(equation, self.shared.cluster)
         surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.
         named = isinstance(values[0], _Buffer)
         reads = equation.primitive is gpu.copy_gmem_to_smem_p and self.guaranteed and surely and named
-        return Work(device_bytes=copied, shared_bytes=copied,
-                    device_reads=(0.0,) * values[0].at + (copied,) if reads else ())
+        return Work(device_bytes=moved, shared_bytes=copied,
+                    device_reads=(0.0,) * values[0].at + (moved,) if reads else ())
 
     def marked(self, params, values: list, given: list[bool]) -> list:
         """A marked span a count reads by its kind: a rare span's verdict as its common value, False
