@@ -139,6 +139,7 @@ from dew.inference.tasks import (
 )
 from dew.lora import adapter_names
 from dew.mesh import batch_axes
+from dew.nn.backbones.layer_names import stacked_by_stage, staged_runs, stored_layers
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import (
     CONTEXT,
@@ -156,7 +157,7 @@ from dew.nn.kv_cache import GROUPS, POOLED, ROUNDING_KEYS, KVCache, is_paged, le
 from dew.nn.precision import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import pack_projections, packed_layout
-from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving
+from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving, StagedStacks
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.nn.visibility import with_served_blocks
@@ -832,6 +833,11 @@ class Server:
             groups, source_shapes = packed_layout(model, variables)
             self._weight_groups.extend(groups)
             self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
+            # The runs the served weights hold stacked as their scan reads them (`resident`) and the
+            # collections holding them so, which `reload` stacks the weights it is handed into.
+            staged = tuple(name for name, tree in variables.items() if stacked_by_stage(tree))
+            self._scanned = (model.stage_sites(variables, 1) if staged and isinstance(model, StagedStacks)
+                             else (), staged)
             # The free slots' types beside their cache: an admission's prefill's (`_admitted_types`).
             shapes = jax.eval_shape(functools.partial(
                 opened, model, pad_id=self.pad_id, slots=slots, capacity=capacity, plan=rows.placement.plan,
@@ -1138,14 +1144,14 @@ class Server:
         if progress is not None and (progress.updates is None) != (self.progress.updates is None):
             raise ValueError("a server serves the run's end or a run's progress, as it was built; build it "
                              "from a task at a run's progress (LMObjective.policy) to serve a run's versions")
-        # A stage-local run's state is read on its stored layers, as the served tree holds them.
-        from dew.nn.backbones.layer_names import stored_layers
-
+        # A stage-local run's state is read on its stored layers, then stacked as the served tree holds its
+        # runs (`resident`): a policy's snapshot a trainer hands over a layer at a time (row 14219).
+        sites, staged = self._scanned
+        incoming = staged_runs(sites, stored_layers(self.model, variables), staged)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).
-        packed = pack_projections(normalized(stored_layers(self.model, variables), self._source_shapes),
-                                  self._weight_groups)
+        packed = pack_projections(normalized(incoming, self._source_shapes), self._weight_groups)
         self.variables = reloaded(packed, self.variables)
         if self.prefill_mesh is not None:
             self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)

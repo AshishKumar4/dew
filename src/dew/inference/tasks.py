@@ -63,6 +63,7 @@ from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoi
 from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmask, refuse_causal
 from dew.interop.sources import SourceReference
 from dew.interop.weights import decoding_storage
+from dew.nn.backbones.layer_names import scanned_store
 from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
 from dew.nn.kernels import generation
 from dew.nn.precision import Numerics
@@ -1301,14 +1302,21 @@ def _saved_processor(settings: TaskSettings, config: ModelConfig, run: str) -> P
 
 
 def resident(model: nn.Module, variables: Variables) -> Variables:
-    """`variables` as decoding reads them (`decoding_storage`), each leaf held in host memory, as
-    `Pretrained.load(on_host=True)` returns them, cast on the host and then placed on the device
-    once: replicated on the mesh the tree's arrays sit on, or committed to this process's default
-    device as it is now (`jax.default_device`), so a later call made elsewhere runs where the
-    weights are rather than moving them. A jax.Array stays where it is, a pinned-host bank's among
-    them. A task's generations and a server's steps read their weights so, where a host leaf
-    would be copied to the device again at each call."""
-    return held(decoding_storage(model, variables))
+    """`variables` as decoding reads them (`decoding_storage`), each run of layers its stack scans held as
+    its scan reads it, stacked by stage (`layer_names.scanned_store`) with its projections packed there
+    (`projections.packed_owned`), each leaf held in host memory, as `Pretrained.load(on_host=True)` returns
+    them, cast and stacked on the host and then placed on the device once: replicated on the mesh the
+    tree's arrays sit on, or committed to this process's default device as it is now
+    (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than moving
+    them. A jax.Array stays where it is, a pinned-host bank's among them, and a run's rows on the devices
+    stack there. A task's generations and a server's steps read their weights so, where a host leaf would
+    be copied to the device again at each call, and a scanned run's layers stacked into its bank at each
+    call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). The stacking is the
+    store's own copy, the caller's rows left as they are; a call that runs the stack unrolled reads its
+    runs cut onto their layers (`decoder_stack.off_stages`)."""
+    stored = decoding_storage(model, variables)
+    scanned = scanned_store(model, stored)
+    return held(stored if scanned is stored else packed_owned(model, scanned, banks=True))
 
 
 def held(variables: Variables) -> Variables:

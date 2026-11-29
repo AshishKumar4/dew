@@ -1026,15 +1026,13 @@ def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax
     """
 
     # dew.inference imports this module, so its packing is imported here.
-    from dew.nn.backbones.layer_names import stored_layers
     from dew.nn.projections import packed_in_call
 
     def run(params, inputs, keys, budget, transforms, stopping, strategy, progress):
-        # The groups a borrowed tree holds unpacked pack here, once a call (`packed_in_call`), a
-        # stage-local run's store cut onto its layers first (`pending`).
-        layered = stored_layers(model, params) if packing else params
-        return _generate(model, packed_in_call(layered, packing), inputs, keys, trips, budget, pad_id, n,
-                         transforms, stopping, strategy, progress)
+        # The groups a borrowed tree holds unpacked pack here, once a call (`packed_in_call`), in the form
+        # `pending` compared them in: a store stacked over a pipeline's stages cut onto its layers first.
+        return _generate(model, packed_in_call(model, params, packing), inputs, keys, trips, budget, pad_id,
+                         n, transforms, stopping, strategy, progress)
 
     return checkify.checkify(run, errors=checkify.user_checks)(
         params, inputs, keys, budget, transforms, stopping, strategy, progress)

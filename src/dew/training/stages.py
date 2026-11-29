@@ -168,10 +168,11 @@ class StageLocal:
                           stages)
             return cls((), mesh)
         # A run a collection holds in part (a stack frozen by layer index) stays on its stored layers in
-        # every collection, which the pipeline restacks as it would any stored layers.
+        # every collection, which the pipeline restacks as it would any stored layers; so does a looped
+        # block whose passes read it gathered by layer (`DecoderBank.gathered`).
         from dew.inference.banks import in_namespace
 
-        staged = cls(tuple(site for site in declared if not any(
+        staged = cls(tuple(site for site in declared if not site.gathered and not any(
             site.view.splits(tree) for tree in in_namespace(shapes, site.namespace).values())), mesh)
         whole = whole_reading(optimizer, shapes, staged)
         if whole and stages == 1:

@@ -642,8 +642,11 @@ def banked(tree, sites, stack, release=None):
             if not all(isinstance(row, Mapping) for row in held):
                 continue
             rows = [dict(row) for row in held if isinstance(row, Mapping)]
+            # Each value a row's mappings hold: a leaf, or a record kept whole (a packed NVFP4 weight,
+            # `dew.nn.kernels.formats`), whose fields stack one at a time into the bank's record.
             leaves = [{tuple(entry.key for entry in path): leaf
-                       for path, leaf in jax.tree_util.tree_leaves_with_path(row)} for row in rows]
+                       for path, leaf in jax.tree_util.tree_leaves_with_path(
+                           row, is_leaf=lambda node: not isinstance(node, Mapping))} for row in rows]
             shared = set(leaves[0]).intersection(*leaves[1:])
             if not shared:
                 continue
@@ -652,7 +655,9 @@ def banked(tree, sites, stack, release=None):
                 node = bank
                 for key in keys[:-1]:
                     node = node.setdefault(key, {})
-                node[keys[-1]] = stack([held[keys] for held in leaves], (*site.namespace, name, *keys))
+                path = (*site.namespace, name, *keys)
+                node[keys[-1]] = jax.tree.map(lambda *fields, path=path: stack(list(fields), path),
+                                              *(held[keys] for held in leaves))
                 for offset, row in enumerate(rows):
                     _dropped(row, keys)
                     if release is not None:

@@ -35,6 +35,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
+from dew.nn.backbones.layer_names import group_layers
 from dew.nn.inspection import QK
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -82,6 +83,25 @@ def decoded(model, params, ids, prompt=4):
     return jnp.concatenate(steps, axis=1), cache
 
 
+def cached_layers(cache) -> list[int]:
+    """The layers `cache`'s entries hold, each layer's or a run's (`layers_3_7`, a scanned run's cache as
+    its scan reads it): each pass's under the names its view stores them by (`PassView`)."""
+    return sorted(index for name in cache for index in (group_layers(name) or ()))
+
+
+def cache_by_layer(cache) -> dict:
+    """`cache` a layer at a time: each scanned run's entry, its layers stacked first, cut onto its layers."""
+    layered = {}
+    for name, entry in cache.items():
+        run = group_layers(name)
+        if run is None or len(run) == 1:
+            layered[name] = entry
+            continue
+        for offset, index in enumerate(run):
+            layered[f'layers_{index}'] = jax.tree.map(lambda leaf, offset=offset: leaf[offset], entry)
+    return layered
+
+
 def passes(model, prompt=4):
     """`model`'s full passes over a draw's ids at the shapes `decoded` computes them (`as_stepped`): the
     prompt's from one pass over it, each later position's from one over the ids up to it."""
@@ -108,7 +128,7 @@ def unrolled(params, steps):
 @attending("reference")
 def test_a_loop_without_its_norm_is_the_stack_repeated_cache_and_all(rng):
     """Two passes of two layers compute four layers whose last two repeat the
-    first two, and their decode cache holds the same entries under the same names."""
+    first two, and their decode cache holds the same entries for the same layers."""
     looped = tiny(loop=Loop(2, step_norm=False))
     deep = tiny(num_layers=4, loop=None)
     ids = tokens(rng)
@@ -119,6 +139,7 @@ def test_a_loop_without_its_norm_is_the_stack_repeated_cache_and_all(rng):
     ours, cache = decoded(looped, params, ids)
     theirs, deep_cache = decoded(deep, unrolled(params, 2), ids)
     np.testing.assert_array_equal(ours, theirs)
+    cache, deep_cache = cache_by_layer(cache), cache_by_layer(deep_cache)
     assert jax.tree.structure(cache) == jax.tree.structure(deep_cache)
     jax.tree.map(np.testing.assert_array_equal, cache, deep_cache)
 
@@ -133,7 +154,7 @@ def test_decoding_a_loop_matches_its_prefill(rng, stack_scan):
                     drawn(model), f'{stack_scan} loop decode', seeds=SEEDS['decode'], truth_fn=wide(model))
     ids = tokens(rng)
     _, cache = decoded(model, nn.unbox(model.init(rng, ids)), ids)
-    assert sorted(cache) == [f'layers_{index}' for index in range(6)]
+    assert cached_layers(cache) == list(range(6))
 
 
 @attending("reference")
@@ -206,7 +227,7 @@ def test_checkpointed_passes_leave_decode_and_its_collections_unchanged(rng, sta
     params = nn.unbox(plain.init(rng, ids))
     expected, actual = decoded(plain, params, ids), decoded(checkpointed, params, ids)
     jax.tree.map(np.testing.assert_array_equal, actual, expected)
-    assert sorted(actual[1]) == [f'layers_{index}' for index in range(8)]
+    assert cached_layers(actual[1]) == list(range(8))
     boundaries = []
     for model in (plain, checkpointed):
         program = jax.make_jaxpr(lambda tree, model=model: model.apply(
@@ -741,7 +762,7 @@ def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill(
                     truth_fn=whole_pass(looped.clone(dtype=jnp.float64)))
     variables, ids = draw(0)
     _, cache = decoded(looped, variables, ids, prompt)
-    assert sorted(cache) == sorted(f"layers_{index}" for index in range(4 + 2 * 2 + 2 * 1))
+    assert cached_layers(cache) == list(range(4 + 2 * 2 + 2 * 1))
 
 
 @attending("reference")
@@ -1082,6 +1103,34 @@ def test_a_scanned_block_loop_serves_with_a_per_pass_cache(rng):
         served, alone = ticket.result().host(), task([prompt], 4, key=0).host()
         np.testing.assert_array_equal(served.tokens[0, served.prompt_width:],
                                       alone.tokens[0, alone.prompt_width:])
+
+
+@attending("xla")
+@pytest.mark.parametrize("gathered", [False, True], ids=["read", "gathered"])
+@pytest.mark.parametrize("shared_cache", [False, True], ids=["per-pass", "shared"])
+def test_a_looped_tasks_resident_store_draws_scanned_what_it_draws_unrolled(rng, shared_cache, gathered):
+    """A looped decoder's resident store holds each part's runs as its scan reads them (its prelude, block
+    and coda apart, `CausalTransformer.loop_spans`), a block whose training passes read it gathered
+    (`Loop.gathered`) alike, as a decode gathers none, and the cache its holders open each pass's runs so:
+    a decode step over them stacks no run of either (`stacked_runs`), and a task over it draws under the
+    scan what the stack run unrolled draws over the same store, its runs cut onto their layers (row
+    14219)."""
+    from serving_support import stacked_runs
+
+    from dew.inference import TextGeneration
+    from dew.nn.kernels import generation
+    from dew.sampling import Sampling
+
+    model = tiny(num_layers=6, max_seq_len=32, dtype="float32",
+                 loop=Loop(2, layers=(1, 4), shared_cache=shared_cache, gathered=gathered))
+    prompts = [[1, 2, 3, 4], [5, 6, 7, 8, 9, 10]]
+    variables = nn.unbox(model.init(rng, jnp.asarray([prompts[0]], jnp.int32)))
+    assert not (stacked := stacked_runs(model, variables, 2)), stacked
+    task = TextGeneration(model, variables, sampling=Sampling(temperature=0.0))
+    scanned = [task([prompt], 4, key=0).host() for prompt in prompts]
+    with generation.chosen(layer_scan="plain"):
+        for prompt, drawn in zip(prompts, scanned, strict=True):
+            np.testing.assert_array_equal(task([prompt], 4, key=0).host().tokens, drawn.tokens)
 
 
 def _logits_and_gradients(model):

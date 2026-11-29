@@ -1762,7 +1762,7 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
     from dew.nn.inputs import Admitted
     from dew.nn.kernels import generation
     from dew.nn.kernels.generation import Choice
-    from dew.nn.kv_cache import KVCache
+    from dew.nn.kv_cache import KVCache, leaf_name, row_axis
 
     rows, width = 4, 6
     model = CausalTransformer(vocab_size=50, **{**TINY_DECODER, "num_kv_heads": 2, "head_dim": 64,
@@ -1778,7 +1778,11 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
                 return model.apply({**params, "cache": cache}, jnp.zeros((rows, 1), jnp.int32),
                                    attention_mask=jnp.ones((rows, 1), bool), decode=True, mutable=["cache"])
             valid = jnp.ones((1, rows + 2 * width), bool)
-            tables = next(iter(cache.values()))["self_attn"]["page_table"][jnp.asarray([3, 0])]
+            # A layer's page table (each layer's alike), its run's layers first where the stack scans
+            # (`row_axis`).
+            path, table = next((path, leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(cache)
+                               if leaf_name(path) == "page_table")
+            tables = table[(0,) * row_axis(path)][jnp.asarray([3, 0])]
             admitted = Admitted(slots=jnp.asarray([3, rows]), cursors=jnp.asarray([0, 0]), continuing=True,
                                 tables=tables)
             return model.apply({**params, "cache": cache}, jnp.zeros(valid.shape, jnp.int32),
