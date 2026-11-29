@@ -162,7 +162,9 @@ def test_a_configured_run_resumed_with_a_phase_appended_goes_on(tmp_path, predat
     refused; its review: refused after the record was replaced). A checkpoint whose training record holds
     no passes of its phases (`predating`: one a Dew wrote before it recorded them) holds the run to its
     record's count of each phase it named, the appended phase free: one changing the second phase's count
-    is refused, its record left as it was (train 1519's P-F2: it went on, its record replaced)."""
+    is refused, its record left as it was, and so is one of the checkpoint its resume writes (train 1519's
+    P-F2: it went on, its record replaced; its review: the resume's own checkpoint recorded the first phase
+    alone)."""
     trained(run(tmp_path, STEPS, phased(tmp_path)), tmp_path, "stopped",
             trainer={"steps": 1, "checkpoint_every": 1})
     if predating:
@@ -184,6 +186,10 @@ def test_a_configured_run_resumed_with_a_phase_appended_goes_on(tmp_path, predat
     resumed, _ = trained(run(tmp_path, counted, appended), tmp_path, "stopped",
                          trainer={"steps": 2, "checkpoint_every": 1})
     assert int(resumed.step) == 2
+    if predating:
+        with pytest.raises(ValueError):
+            trained(run(tmp_path, refused, appended), tmp_path, "stopped",
+                    trainer={"steps": 3, "checkpoint_every": 1})
 
 
 def test_a_phased_run_with_a_theta_per_pass_keeps_its_rows_through_its_phases_and_resumes(tmp_path):

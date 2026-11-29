@@ -325,17 +325,21 @@ def test_phases_reading_two_unnamed_torch_corpora_of_one_class_read_each_its_own
     read_each_its_own(corpus, read_as)
 
 
-@pytest.mark.parametrize("before", [0, 1], ids=["first", "after-another"])
-def test_phases_reading_one_unindexed_file_provisioned_as_they_read_continue_it(tmp_path, before):
+@pytest.mark.parametrize(("before", "fingerprinted"), [(0, False), (1, False), (0, True)],
+                         ids=["first", "after-another", "fingerprinted"])
+def test_phases_reading_one_unindexed_file_provisioned_as_they_read_continue_it(tmp_path, before,
+                                                                                fingerprinted):
     """Two phases on the step clock reading one JSON-lines file that holds no offset index yet, each its own
     copy of the store, read indexed and provisioned as the run is prepared, the first of the run's phases
-    or after one (`before`) reading another file: the second continues the file where the first left it,
-    each corpus keyed once its store is prepared (train 1504's F5 review: looked up again by its
-    provisioned content, the first's store was no key; keyed before it, the second's copy stated another
-    content than the first's); and a read stopped in the last phase, resumed by a run compiled again over
-    the indexed files (a resume's, its stores prepared already), reads on as the read never stopped does
-    (train 1519's P-F1: after another phase, the last's copy, its facts taken as the run keyed its corpora
-    before the file was indexed, stated no index, and its plan changed on resuming)."""
+    or after one (`before`) reading another file, the second's copy fingerprinted before the run is compiled
+    or not: the second continues the file where the first left it, each corpus keyed once its store is
+    prepared (train 1504's F5 review: looked up again by its provisioned content, the first's store was no
+    key; keyed before it, the second's copy stated another content than the first's); and a read stopped in
+    the last phase, resumed by a run compiled again over the indexed files (a resume's, its stores prepared
+    already), reads on as the read never stopped does (train 1519's P-F1: after another phase, the last's
+    copy, its facts taken as the run keyed its corpora before the file was indexed, stated no index and its
+    plan changed on resuming; its review: a copy fingerprinted first was another corpus, read from its
+    start)."""
     from dew.data import Files
 
     (tmp_path / "rows.jsonl").write_text("".join(f'{{"id": {index}}}\n' for index in range(16)))
@@ -346,7 +350,11 @@ def test_phases_reading_one_unindexed_file_provisioned_as_they_read_continue_it(
             return Pipeline(Files(str(tmp_path / name))).repeat().batch(2)
 
         first = (DataPhase(corpus("other.jsonl"), Steps(1)),) * before
-        return compile(phases(*first, DataPhase(corpus(), Steps(2 + before)), DataPhase(corpus())),
+        last = Files(str(tmp_path / "rows.jsonl"))
+        if fingerprinted:
+            last.fingerprint()
+        return compile(phases(*first, DataPhase(corpus(), Steps(2 + before)),
+                              DataPhase(Pipeline(last).repeat().batch(2))),
                        read="indexed", provision=True, loading=READ)
 
     loader = compiled()
