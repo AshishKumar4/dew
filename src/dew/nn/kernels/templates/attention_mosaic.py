@@ -833,7 +833,7 @@ class MosaicForward(_Mainloop[Tiles]):
         # at what it is (`emission.resident_at`; row 14308, half of M-NA-60's miss).
         planned = self.resident(ba, config, target)
         return sum(cost.launch_seconds(launched.work, emission.launch_programs(kernel), target,
-                                       resident=emission.resident_at(kernel, planned),
+                                       resident=emission.resident_at(kernel, planned, target),
                                        warps=launched.warps if issued else 0.0, serial=serial)
                    for kernel, launched in found)
 
@@ -2078,7 +2078,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 work = launched.work
                 dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
                 total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
-                                             resident=emission.resident_at(kernel, residency[dq]))
+                                             resident=emission.resident_at(kernel, residency[dq], target))
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total

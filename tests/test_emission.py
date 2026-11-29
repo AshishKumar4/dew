@@ -1608,11 +1608,11 @@ def test_a_launch_states_the_residency_its_plan_compiled_it_for():
 
 def test_a_launch_holds_as_many_programs_as_its_compile_is_sure_of():
     """A Mosaic GPU launch compiled for one program a multiprocessor (`mosaic.compiler_params`'s default) is
-    sure to hold as many as its register file holds at the most registers its compile lets a thread take
-    (`emission.held_of`): one warpgroup's 128 threads two on an A100 even at 255 registers a thread, three
-    warpgroups' 384 one on an H100 (168 registers a thread at most); so a plan's two programs a
-    multiprocessor price at two for the first and at one for the second (`emission.resident_at`, row 14308:
-    an H100's d64 forward planned at two compiled to one)."""
+    sure to hold as many as the target's register file holds at the most registers its compile lets a
+    thread take (`emission.held_of`): one warpgroup's 128 threads two on an A100 even at 255 registers a
+    thread, three warpgroups' 384 one on an H100 (168 registers a thread at most); so a plan's two programs
+    a multiprocessor price at two for the first and at one for the second (`emission.resident_at`, row
+    14308: an H100's d64 forward planned at two compiled to one)."""
     from dew.nn.kernels.templates import mosaic as mosaic_templates
 
     row = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -1629,12 +1629,10 @@ def test_a_launch_holds_as_many_programs_as_its_compile_is_sure_of():
                      if "cost_estimate" in equation.params]
         return kernel
 
-    with generation.assumed("sm80"):
-        one = launched(1)
-        assert (emission.held_of(one), emission.resident_at(one, 2)) == (2, 2)
-    with generation.assumed("sm90"):
-        three = launched(3)
-        assert (emission.held_of(three), emission.resident_at(three, 2)) == (1, 1)
+    one, three = launched(1), launched(3)
+    a100, h100 = generation.gpu_target("sm80"), generation.gpu_target("sm90")
+    assert (emission.held_of(one, a100), emission.resident_at(one, 2, a100)) == (2, 2)
+    assert (emission.held_of(three, h100), emission.resident_at(three, 2, h100)) == (1, 1)
 
 
 def test_a_programs_launches_price_in_sequence_and_an_uncounted_one_leaves_it_unknown():
@@ -1653,6 +1651,7 @@ def test_a_programs_launches_price_in_sequence_and_an_uncounted_one_leaves_it_un
     traced = jax.make_jaxpr(lambda x: counted(counted(x)))(row).jaxpr
     kernels = [equation for equation in programs.equations(traced) if "cost_estimate" in equation.params]
     each = [cost.launch_seconds(emission.work_of(kernel), emission.launch_programs(kernel), target,
+                                resident=emission.held_of(kernel, target),
                                 warps=emission.warps_of(kernel) or 0.0) for kernel in kernels]
     assert len(kernels) == 2 and emission.launches_seconds(traced, target) == each[0] + each[1], each
     def halved(x_ref, o_ref):
