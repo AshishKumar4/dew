@@ -636,6 +636,12 @@ class BuildTarget:
     device of another kind is refused (`differences`). None for a generation's canonical GPUs, which stand
     for any of its parts, and for any other platform's (row 13252)."""
 
+    def __post_init__(self):
+        # Its flags those that decide what a program computes (`computation_flags`): text XLA reads past
+        # them (a flags file's comment, whose span begins with no flag's `-`, `_xla_flags.spans`) decides
+        # nothing, and a build an earlier Dew recorded with it names the flags one recorded without does.
+        object.__setattr__(self, "flags", tuple(span for span in self.flags if span.startswith("-")))
+
     @staticmethod
     def built(target: GpuTarget, devices: int, memory: int | None = None, *,
               topology: bytes | None = None, chips: str | None = None,
