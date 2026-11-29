@@ -899,7 +899,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                     segments = persistent.segmented(step, steps)
                     if turn is not None:
                         return walked(segments, start, shapes, held(turn))
-                    if len(segments) > 1:
+                    if len(segments) != 1:
                         raise NotImplementedError("an exactly summed tile's windows walk its one step")
                     step = segments[0][0]
 
