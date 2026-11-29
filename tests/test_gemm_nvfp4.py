@@ -1101,9 +1101,13 @@ def test_packed_rows_supported_reads_bundle_fragment_name():
     sm80_bundle = bundles.of("sm80", jnp.bfloat16)
     assert all(packed.rows_supported(family) for family in sm90_bundles)
     assert not packed.rows_supported(sm80_bundle)
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("sm90")) == sm90_bundles[0].layout
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("sm80")) == sm80_bundle.layout
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("v5e")) is None
+
+    def layout(name):
+        return hooks._epilogue_layout(hooks._hook_bundle(jnp.bfloat16, generation.gpu_target(name)))
+
+    assert layout("sm90") == sm90_bundles[0].layout
+    assert layout("sm80") == sm80_bundle.layout
+    assert layout("v5e") is None
 
 def test_e8m0_bit_form_is_exact():
     """`E8M0_SCALE_FORM` is exact on every byte under high-byte noise, and `MxFp8.decoded` handles subnormal

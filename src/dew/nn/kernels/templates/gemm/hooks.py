@@ -207,22 +207,21 @@ def _hook_bundle(dtype, target):
     return None if generation.tpu(target) else bundles.of(target.generation, dtype, stated=True)
 
 
-def _epilogue_layout(dtype, target):
-    """An epilogue's accumulator register layout for a launch on `target` of operands of `dtype`: its issuing
-    GPU bundle's (`_hook_bundle`) where it budgets registers, else None (a TPU core's, row 12038)."""
-    family = _hook_bundle(dtype, target)
+def _epilogue_layout(family):
+    """An epilogue's accumulator register layout on a launch's issuing bundle `family` (`_hook_bundle`): its
+    own where it budgets registers, else None (a TPU core's, no bundle; row 12038)."""
     return family.layout if family is not None and family.budgets_registers else None
 
 
 def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool:
     """`hooks.lowers` of `hook` on its `tiles` and its side tiles for a launch on `target` of operands of
-    `dtype` (`_hook_bundle`): an `epilogue`'s accumulator in its register layout (`_epilogue_layout`,
-    `quantized.epilogue_layout`), a prologue's in none, its special functions in the forms the launch
-    compiles them in (`hook_forms`)."""
+    `dtype` (its issuing bundle, `_hook_bundle`, resolved once): an `epilogue`'s accumulator in its register
+    layout (`_epilogue_layout`, `quantized.epilogue_layout`), a prologue's in none, its special functions in
+    the forms the launch compiles them in (`hook_forms`)."""
     from dew.nn.kernels.templates.gemm import quantized
 
     family = _hook_bundle(dtype, target)
-    with quantized.epilogue_layout(_epilogue_layout(dtype, target) if epilogue else None):
+    with quantized.epilogue_layout(_epilogue_layout(family) if epilogue else None):
         return lowers(hook, (*tiles, *sides), target, None if family is None else hook_forms(family))
 
 
