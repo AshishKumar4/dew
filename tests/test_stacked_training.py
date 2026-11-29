@@ -56,7 +56,7 @@ def test_a_one_stage_states_blocks_step_as_its_layers_do(loop):
     (`StackView.stored_at`): its loss is the same weights' held a layer at a time, and its gradient reaches
     the block (train 1527's review: the stored-layer seam looked under no `stages`, `no stored layer holds
     layer 0`)."""
-    from dew.objectives.base import Step
+    from dew.objectives.base import Ratio, Step
 
     objective = LMObjective(STACKED.clone(loop=loop), LENGTH,
                             adaptation=ChunkAdaptation(window=3, rate=0.05, layers=(0,)))
@@ -68,6 +68,8 @@ def test_a_one_stage_states_blocks_step_as_its_layers_do(loop):
     def loss(params):
         step = Step(jnp.asarray(0), jax.random.key(0), None)
         statistics, _ = objective.loss(params, {"text": tokens}, step)
+        # A dense decoder's statistics, no router's terms beside them.
+        assert isinstance(statistics, Ratio)
         return statistics.mean()[0]
 
     value, gradient = jax.value_and_grad(loss)(staged)

@@ -1700,8 +1700,8 @@ class CausalTransformer(LinearProducts):
                 # periodic run's at the layer's position (`StackView.stored_at`).
                 if name == bank or layers is None or len(layers) < 2 or index not in layers:
                     continue
-                run = (layers.start, len(layers))
-                found = StackView((run,), periods=(run_period(self.scan_keys, *run),)).stored_at(
+                span = (layers.start, len(layers))
+                found = StackView((span,), periods=(run_period(self.scan_keys, *span),)).stored_at(
                     {name: value}, layer)
                 if found is not None:
                     keys, _ = found
