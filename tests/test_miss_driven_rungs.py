@@ -9,6 +9,7 @@ import jax
 import numpy as np
 import pytest
 
+from dew._records import integer, record
 from dew.lora import LoRA
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
 from dew.nn.kernels.generation import chosen, compile_only_gpus
@@ -94,6 +95,12 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
     climbed = [None, "minimal", "save_dot_except_mlp"]
     assert asked == (climbed if stack == "scanned" else [None, admitted]), probes
     assert [probe["fits"] for probe in probes] == [False] * (len(asked) - 1) + [True], probes
+    if stack != "scanned":
+        # Asked as the rung its miss's schedule prices as freeing what the step was short of (`jumped`), not
+        # as the ladder's next: 'minimal' is the ladder's next too, which a search pricing nothing asks.
+        jump = record(ahead.plan["jump"], "jump")
+        assert jump["jumped"] is True and record(jump["rung"], "rung")["remat"] == admitted, jump
+        assert integer(jump["freed"], "freed") >= integer(jump["short"], "short") > 0, jump
 
 
 def test_a_place_past_the_copies_is_asked_after_the_rest_where_what_the_search_measured_predicts_it_short():
