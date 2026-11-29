@@ -23,7 +23,7 @@ from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations, l
 from jax.sharding import PartitionSpec
 from kernel_compile import TPU_TOPOLOGIES, Uncounted, compile_kernels, failures, gate_generations
 
-from dew import _facts
+from dew import _cache, _facts
 from dew.nn.kernels import (
     chunked_launch,
     fla_gdn,
@@ -338,7 +338,11 @@ def test_a_dense_gemm_mainloop_keeps_each_steps_products_running_past_it():
                      jax.ShapeDtypeStruct((1,), jnp.int32))
 
     record = {"name": "dense gmm", "generation": "sm90", "limit": generation.gpu_target("sm90").shared_limit}
-    with tempfile.TemporaryDirectory(prefix="dew-dense-gemm-") as directory:
+    # A real compile, as the gate's (`kernel_compile._run`): Mosaic prints a module's PTX only as it compiles
+    # it, and a program the shared persistent cache loads compiles nothing (train 953; this test's own under
+    # JAX 0.12.1.post4, its PTX unprinted); its certification's verdicts kept from a run's store.
+    with (tempfile.TemporaryDirectory(prefix="dew-dense-gemm-") as directory, _cache.uncached(),
+          tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts, tuning.verdicts_kept_in(verdicts)):
         _compiled(support.KernelCase("dense gmm", call), "sm90", record, directory)
         assert "error" not in record, record["error"]
         # Its certification's PTX as it lowered, or its program's as it compiled.
@@ -694,6 +698,25 @@ def test_an_sm100_swiglu_pairs_model_holds_the_next_chunks_loads_beside_its_hook
         assert launch.legal(ba, tile, generation.gpu_target()) == held, (name, launch.registers(ba, tile))
 
 
+@pytest.mark.parametrize(("form", "block_n", "warpgroups", "held"), [
+    ("gated kernel gradient", 256, 1, False), ("gated kernel gradient", 128, 1, True),
+    ("kernel gradient", 256, 1, True), ("gated kernel gradient", 256, 2, True)])
+def test_an_h100s_one_consumer_gated_kernel_gradient_model_holds_its_whole_step(form, block_n, warpgroups,
+                                                                                 held):
+    """An H100's one consumer preparing a gated kernel gradient's step whole (`mosaic_gpu._staged_halves`,
+    its rewrite beside the zeroing of the cotangent's every atom): its 64 x 256 tile, which spilled 40 bytes
+    at its 248 registers under JAX 0.12.1.post4 where its model held 226, is past the registers its model
+    leaves a consumer; its 64 x 128, the unhooked 64 x 256 and two consumers' 128 x 256 (the same 64 rows a
+    consumer), each of which compiled spill-free there, within them (row 14297, probe/gemm-pin4e
+    1cfed0f492, compile-only sm90)."""
+    (name, launch, args, options), = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3 gate"])
+                                      if call[0] == form]
+    tile = tiling.Tiles(64 * warpgroups, block_n, 64, 3, 1, warpgroups=warpgroups, family="wgmma")
+    with generation.assumed("sm90"):
+        ba = launch.bind(*args, **options)
+        assert launch.legal(ba, tile, generation.gpu_target()) == held, (name, launch.registers(ba, tile))
+
+
 def _gemm_mainloop_cases(generation_name: str, shape: str, *, every_consumer_count: bool = False,
                          form: str | None = None, settled: bool = False) -> list[GemmCase]:
     """Each GEMM Mosaic launch form a `generation_name` GPU runs at the projection `shape`
@@ -729,13 +752,14 @@ def _gemm_mainloop_cases(generation_name: str, shape: str, *, every_consumer_cou
                     residencies = dict.fromkeys((config.programs, 1))
                     # At the derived step's depth, else twice it.
                     depths = dict.fromkeys((config.block_k, 2 * config.block_k))
-                    # Half the derived tile's columns first, else its own: the contract's witness is the
-                    # form's geometry with the fewest registers a consumer, which a family's contract holds
-                    # wherever its derivation holds its tiles (sm120's two-consumer forward spills at every
-                    # 256-column tile of the derived one's search; under JAX 0.12.1.post4 an H100's
-                    # one-consumer gated kernel gradient at 64 x 256 spills 40 bytes at its 248 registers,
-                    # its model 226, where the derivation takes two consumers' 128 x 256: row 14297).
-                    widths = dict.fromkeys((config.block_n // 2, config.block_n))
+                    # At more than one consumer, half the derived tile's columns first, else its own: two
+                    # consumers' registers are the scarce ones, so the contract's witness there is the form's
+                    # geometry with the fewest registers a consumer (sm120's two-consumer forward spills at
+                    # every 256-column tile of the derived one's search). At one, its own first, half it
+                    # where the model refuses every tile of its own (an sm100 SwiGLU pair's two chunks; an
+                    # H100's one-consumer gated kernel gradient at 256 columns, row 14297).
+                    widths = dict.fromkeys((config.block_n // 2, config.block_n) if consumers > 1
+                                           else (config.block_n, config.block_n // 2))
                     staged = (_replaced(config, warpgroups=consumers, block_m=rows_, block_n=columns,
                                         block_k=depth, stages=stages, programs=programs,
                                         cluster=config.cluster if consumers > 1 else 1)

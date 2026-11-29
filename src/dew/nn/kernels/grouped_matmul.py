@@ -233,6 +233,17 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             staged = max(0, words - family.scalar_registers()) + rewritten
         prologue = self._prologue_registers(ba, config, target)
         prologue += rewritten if prologue else 0
+        if (prologue and config.warpgroups == 1 and self.STAGED_ROWS and not family.operands_in_registers
+                and not family.rewrites_in_persist and not self.unstaged(ba)):
+            # One consumer prepares each step whole (`mosaic_gpu._staged_halves`): beside its rewrite it
+            # zeroes the neighbouring groups' rows of the cotangent's every atom, no other consumer to meet
+            # halfway (`_zero_neighbours_of`'s aligned skip), the cotangent stage held with the prologue's.
+            # Under JAX 0.12.1.post4 an H100's gated kernel gradient at 64 x 256 so spilled 40 bytes at its
+            # 248 registers (its model 226), where 64 x 128 one consumer, the unhooked 64 x 256 and two
+            # consumers' 128 x 256 (each the same share of rows) compiled spill-free (row 14297,
+            # probe/gemm-pin4e).
+            cotangent = jnp.dtype(ba.arguments['cotangent'].dtype).itemsize
+            prologue += -(-config.block_k * config.block_n * cotangent // (4 * resources.THREADS))
         merged = min(accumulator, across.MERGED_REGISTERS) if merging else 0
         rewrite_role = self._prologue_rewritten(ba, family)
         phases = [staged, 0 if rewrite_role else prologue, merged,
