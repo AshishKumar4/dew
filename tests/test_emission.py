@@ -1861,16 +1861,17 @@ def test_a_tma_reduction_counts_its_bytes_at_l2s_reduction_input():
     """A launch adding a 64 x 64 fp32 tile into global memory by a TMA reduction (`copy_smem_to_gmem`'s
     `reduction_op`) counts its 16 KiB among its bulk reductions (`Work.bulk_reductions`), which an H100
     prices at L2's reduction input's peak (21.7 bytes a multiprocessor a clock, M-NA-67-gh200), so it takes
-    longer than the same launch storing its tile plainly, where both had priced alike (row 14290)."""
+    longer than the same launch storing its tile plainly, where both had priced alike (row 14290); one its
+    predicate skips reduces none (the review of K01-90)."""
     hopper = generation.gpu_target("sm90")
     tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
 
-    def stored(reduction_op):
+    def stored(reduction_op, predicate=None):
         def body(x_ref, o_ref):
             def scoped(smem):
                 smem[...] = x_ref[...]
                 plgpu.commit_smem()
-                plgpu.copy_smem_to_gmem(smem, o_ref, reduction_op=reduction_op)
+                plgpu.copy_smem_to_gmem(smem, o_ref, reduction_op=reduction_op, predicate=predicate)
                 plgpu.wait_smem_to_gmem(0)
 
             swizzling.run_scoped(scoped, plgpu.SMEM((64, 64), jnp.float32))
@@ -1881,8 +1882,8 @@ def test_a_tma_reduction_counts_its_bytes_at_l2s_reduction_input():
                      if "cost_estimate" in equation.params]
         return emission.work_of(kernel)
 
-    added, plain = stored("add"), stored(None)
-    assert (added.bulk_reductions, plain.bulk_reductions) == (64 * 64 * 4, 0)
+    added, plain, skipped = stored("add"), stored(None), stored("add", predicate=False)
+    assert (added.bulk_reductions, plain.bulk_reductions, skipped.bulk_reductions) == (64 * 64 * 4, 0, 0)
     assert cost.rates(hopper, device=False).bulk_reductions == 21.7 * hopper.loaded_clock_hz
     assert cost.launch_seconds(added, 1, hopper) > cost.launch_seconds(plain, 1, hopper)
 
@@ -2482,3 +2483,48 @@ def test_a_walks_end_trips_count_as_many_as_each_program_walks():
 
     kernel = _row_kernel(body)
     assert [emission.launch_work(kernel, Stated(steps=steps)).exponentials for steps in (4, 1)] == [256, 0]
+
+
+def test_a_walks_ends_ride_with_their_own_work():
+    """A walk's end work where its trips are not each a step (a last trip marking none, its exponentials
+    there alone) counts every program's, as before the end corrections were held apart: a walk of one
+    marked step takes its last trip's 128 (the review of K01-90: taken as a one-trip program's, none). And
+    under a conditional its data decides, an arm's ends envelope with its own work: an arm taking a row's
+    exponentials on its walk's first trip beside one taking them before its walk takes 128 at four steps,
+    not one arm's work and the other's ends (256)."""
+    def drained(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def step(index, carry):
+            pl.when(index + 1 < trips)(lambda: staged.__setitem__(
+                0, staged[0] + mosaic.step_index(index).astype(jnp.float32)))
+            pl.when(~(index + 1 < trips) & ~(index == 0))(
+                lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+            return carry
+
+        lax.fori_loop(0, trips, step, 0)
+        _stored(staged, out)
+
+    def armed(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def walked(first):
+            def step(index, carry):
+                index = mosaic.step_index(index)
+                if first:
+                    pl.when(index == 0)(lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+                return carry
+
+            lax.fori_loop(0, trips, step, 0)
+
+        def before():
+            staged[...] = jnp.exp(staged[...])
+            walked(first=False)
+
+        lax.cond(staged[1] > 0, functools.partial(walked, first=True), before)
+        _stored(staged, out)
+
+    assert emission.launch_work(_row_kernel(drained), Stated(steps=1)).exponentials == 128
+    assert emission.launch_work(_row_kernel(armed), Stated(steps=4)).exponentials == 128
