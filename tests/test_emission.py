@@ -804,23 +804,29 @@ def test_a_warpgroup_waits_on_the_products_it_drains(allowed, waited):
 @pytest.mark.parametrize(("depth", "columns", "instructions"), [(64, 128, 4), (128, 128, 8), (64, 256, 4)])
 def test_a_warpgroup_products_instructions_each_take_an_issue_slot_of_each_of_its_warps(depth, columns,
                                                                                          instructions):
-    """A warpgroup product of 16-bit operands issues its wgmma instructions, 64 rows, at most 256 columns and
-    16 of its depth each (PTX ISA's `wgmma.mma_async` shapes), every warp of its warpgroup each: 128 lanes'
-    issue slots an instruction (`Work.control`; row 14308: M-NA-41's executed SASS, 16 HGMMAs a warp a step
-    of a 64 x 128 tile at width 128, as this counts them)."""
-    def body(out_gmem, a, b):
-        del out_gmem
+    """A warpgroup product of 16-bit operands, its sums stored, issues its wgmma instructions, 64 rows, at most
+    256 columns and 16 of its depth each (PTX ISA's `wgmma.mma_async` shapes), every warp of its warpgroup
+    each: 128 lanes' issue slots an instruction (`Work.control`; row 14308: M-NA-41's executed SASS, 16
+    HGMMAs a warp a step of a 64 x 128 tile at width 128, as this counts them), beside its tensor FLOPs. The
+    kernel lowers for an H100 as counted."""
+    out = jax.ShapeDtypeStruct((64, columns), jnp.float32)
 
+    def body(out_gmem, a, b, staged):
         def scope(acc):
             plgpu.wgmma(acc, a, b)
             plgpu.wgmma_wait(0)
             return acc[...]
 
-        swizzling.run_scoped(scope, plgpu.ACC((64, columns), jnp.float32))
+        staged[...] = swizzling.run_scoped(scope, plgpu.ACC((64, columns), jnp.float32))
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(staged, out_gmem)
+        plgpu.wait_smem_to_gmem(0)
 
-    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+    kernel = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg", scratch_types=[
         plgpu.SMEM((64, depth), jnp.bfloat16, transforms=_SWIZZLED),
-        plgpu.SMEM((depth, columns), jnp.bfloat16, transforms=_SWIZZLED)])
+        plgpu.SMEM((depth, columns), jnp.bfloat16, transforms=_SWIZZLED),
+        plgpu.SMEM((64, columns), jnp.float32)])
+    lowered_for(kernel, (), "sm90")
     (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
     assert (role.fixed.flops, role.fixed.control) == (2 * 64 * columns * depth, 128 * instructions), role
 

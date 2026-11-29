@@ -9,7 +9,7 @@ from jax.sharding import Mesh
 from test_attention_mosaic import WGMMA, _pinned
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as template, attention_algebra, attention_mosaic
+from dew.nn.kernels.templates import attention as template, attention_algebra, attention_mosaic, product
 from dew.nn.kernels.templates.attention_mosaic_program import TileWalk, stated
 
 pytestmark = pytest.mark.kernel
@@ -165,10 +165,11 @@ def test_a_walks_control_is_its_consumers_steps_and_its_producers_streamed_tiles
 
 
 def test_an_fp32_forwards_launch_states_its_logical_calls_walk_and_model():
-    """An fp32 forward's launch walks its operands' bf16 parts stacked along the batch
-    (`MosaicForward.parts`), its grid the logical batch's and each step issuing every part's products: it
-    states its logical call's steps and the model's FLOPs of its logical call, the bf16 call's, where counted
-    at the stacked batch both were its parts' count times as many."""
+    """An fp32 forward's launch (at the default precision, which alone takes its parts) walks its operands'
+    bf16 parts stacked along the batch (`MosaicForward.parts`), its grid the logical batch's and each step
+    issuing every pair of parts' products (`product.terms`): at one tile it states its logical call's
+    steps, the bf16 call's six times over in hardware work, and the model's FLOPs of its logical call, the
+    bf16 call's, where counted at the stacked batch both were its parts' count times as many."""
     rows, heads, kv_heads, width, tokens = 1, 4, 2, 64, 256
     spans = template.spans(tokens, tokens, rows, causal=True)
 
@@ -178,8 +179,11 @@ def test_an_fp32_forwards_launch_states_its_logical_calls_walk_and_model():
     def counted(dtype):
         query = jax.ShapeDtypeStruct((rows, tokens, heads, width), dtype)
         key = jax.ShapeDtypeStruct((rows, tokens, kv_heads, width), dtype)
-        return _counted(forward, query, key, key)
+        pinned = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+        with jax.default_matmul_precision("default"), _pinned(pinned):
+            return _counted(forward, query, key, key)
 
-    model = 2 * rows * heads * (tokens * (tokens + 1) // 2) * 2 * width
-    assert counted(jnp.float32)[0] == counted(jnp.bfloat16)[0] == model
-
+    (model, hardware), (model_fp32, hardware_fp32) = counted(jnp.bfloat16), counted(jnp.float32)
+    parts = product.bf16_part_count(accurate=True)
+    assert model == model_fp32 == 2 * rows * heads * (tokens * (tokens + 1) // 2) * 2 * width
+    assert hardware_fp32 == len(product.terms(parts, parts)) * hardware
