@@ -84,3 +84,55 @@ def test_a_call_whose_offers_are_refused_in_turn_runs_each_at_the_width_its_own_
             widths.add(width)
             report.refuse_launch(launch, ba, tile, {launch.KERNEL})
     assert 96 in widths and any(width > 96 for width in widths), (offered, widths)
+
+
+def _gh200():
+    """A GH200's facts (its clock and memory rate the walk prices), the GPU M-NG-82u timed on."""
+    return generation.gpu_target("NVIDIA GH200 480GB")
+
+
+@pytest.mark.parametrize("transposed", [False, True], ids=["forward", "input gradient"])
+def test_a_dense_walk_weighs_the_tiles_filling_its_derived_tiles_wave_beside_its_split(transposed):
+    """On a GH200 a dense product whose derived tile leaves a wave's multiprocessors idle and whose launch
+    fills them by splitting its depth (Qwen3.5-4B's 2048 x 2560 x 1024 forward and its input gradient's
+    layout, 128 x 256 in two) still prices the smaller tiles that fill the wave unsplit (`_filling` against
+    the derived tile, M-NG-82u: the split ran 1.44x XLA's dot where the fused forward's filling 128 x 128
+    ran 1.06x), each legal, and runs no slower a walk than the least of them and the split (`_tile`)."""
+    extents = (2048, 2560, 1024)
+    rows, depth, width = extents
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch = grouped_matmul.MosaicGmm()
+    with generation.assumed(_gh200()):
+        target = generation.gpu_target()
+        ba = launch.bind(bf16((rows, depth)), bf16((1, width, depth) if transposed else (1, depth, width)),
+                         jax.ShapeDtypeStruct((1,), jnp.int32), out_dtype="bfloat16", trans_rhs=transposed,
+                         interpret=False, dense=True)
+        derived = launch._derived(ba, target)
+        plain = launch._decode_split(ba, derived, target)
+        assert plain.splits > 1, plain
+        filling = launch._filling(ba, target, derived, lambda admits: launch._decode_split(
+            ba, launch._derived(ba, target, admits), target))
+        assert filling and all(launch.legal(ba, tile, target) for tile in filling), filling
+        least = min((plain, *filling), key=lambda each: launch._walk_seconds(ba, each, target))
+        assert launch._walk_seconds(ba, launch._tile(ba, target), target) <= launch._walk_seconds(
+            ba, least, target)
+
+
+@pytest.mark.parametrize(("rows", "cluster", "walked"),
+                         [(4736, 2, 38), (4736, 1, 37), (257, 2, 4), (257, 1, 3)])
+def test_a_clustered_walk_prices_each_ctas_row_tile_its_cluster_launches(rows, cluster, walked):
+    """A dense walk's output tiles are the CTAs its launch grids (`mosaic_gpu.gmm`'s, `tgmm`'s: a cluster's
+    tiles of `cluster` row tiles each, its last a padded partner's where the rows end within it): a B200
+    pair of 128-row CTAs over 4,736 rows walks 38 row tiles a column (37 priced before, a whole wave of 148
+    at four column tiles where the launch walks 152), over 257 rows four (`pricing.split_walk`, row 14304)."""
+    from dew.nn.kernels.templates.gemm import pricing, tiling
+
+    family = "tcgen05.pair" if cluster == 2 else "tcgen05"
+    tiles = tiling.Tiles(128, 128, 64, 4, 1, cluster=cluster, family=family)
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        columns = pricing.tile_columns(tiles, pricing.family_of(tiles, jnp.bfloat16, target))
+        walk = pricing.split_walk(tiles, groups=1, rows=4096, depth=rows, width=4 * columns,
+                                  itemsizes=(2, 2), stored=2, multiprocessors=148, step_seconds=1e-7,
+                                  bandwidth=8e12, launch_seconds=None, target=target)
+    assert walk.output == walked * 4

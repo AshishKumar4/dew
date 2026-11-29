@@ -41,8 +41,8 @@ from dew.nn.kernels.templates import axes
 from . import generation, selection
 from .generation import INHERENT
 from .grouped_cells import (
+    BEHIND,
     M_EM_2,
-    M_FS_34,
     MEASURED,
     REFERENCE,
     SCOREBOARDS,
@@ -1183,12 +1183,17 @@ class MosaicGmm(_Mosaic):
         # and lost 25-31% on square and narrow ones, M-EM-26-gh200).
         from .templates.gemm import pricing
 
-        plain = self._decode_split(ba, super()._tile(ba, target), target)
+        derived = super()._tile(ba, target)
+        plain = self._decode_split(ba, derived, target)
         candidates = [] if plain is None else [plain]
-        if plain is not None:
-            # A dense product's walk at a smaller tile filling its idle multiprocessors (`_filling`), each
-            # split as its own is.
-            candidates.extend(self._filling(ba, target, plain, lambda admits: self._decode_split(
+        if derived is not None and plain is not None:
+            # A dense product's walk at a smaller tile filling the multiprocessors its derived tile leaves
+            # idle (`_filling`), each split as its own is, against that tile unsplit: its split filling the
+            # wave instead is a candidate beside them. On a GH200 the 4B's 2048 x 2560 x 1024 forward and
+            # its input gradient's layout split their 128 x 256 tile in two (32 pair tiles a split, 64 of
+            # 66 pairs) and ran 1.44x XLA's dot (M-NG-82u), where its 128 x 128 tile fills the wave
+            # unsplit, as the fused forward's did at 1.06x (from 1.71x).
+            candidates.extend(self._filling(ba, target, derived, lambda admits: self._decode_split(
                 ba, self._derived(ba, target, admits), target)))
         if plain is not None and plain.warpgroups == 1:
             dtype = ba.arguments['tokens'].dtype
@@ -1972,8 +1977,9 @@ each its own."""
 def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]]:
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
     (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
-    (none lagging, `Timing.winner`, whichever receipt timed it), the A10's and L4's (`M_FS_34`), the A100's
-    grouped forward (`M_EM_2`), products in one launch timed apart (`TOGETHER`), and every product a receipt
+    (none lagging, `Timing.winner`, whichever receipt timed it), the A10's, L4's and TPU v5e's
+    (`BEHIND`), the A100's grouped forward (`M_EM_2`), products in one launch timed apart (`TOGETHER`), and
+    every product a receipt
     timed (`grouped_cells.timings`, the one record its recognition reads too) where its winner is not its
     kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
@@ -1990,7 +1996,7 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
                 cells[board.generation, Kind(dense=True, made=made)] = (XLA, (
                     f"{board.why(made)}; but its {witness.matrix[0]} x {witness.matrix[1]} product at "
                     f"{fewest}-{most} rows lags: {witness.evidence}"))
-    for name, receipt in M_FS_34.items():
+    for name, receipt in BEHIND.items():
         for made in (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT):
             cells[name, Kind(dense=True, made=made)] = (XLA, receipt)
     cells['sm80', Kind(dense=False, made=Made.FORWARD)] = (CUTLASS, M_EM_2)
