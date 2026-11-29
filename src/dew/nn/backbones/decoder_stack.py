@@ -48,7 +48,15 @@ from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart
 from ..residuals import RESIDUALS
 from ..sharding import constrained, microbatched, microbatches, pipeline_stage, pipeline_stages
 from .decoder_block import DecoderBlock, RematPolicy, scanned_remat
-from .layer_names import array_rows, group_layers, group_name, layer_index, on_layers, stage_count
+from .layer_names import (
+    array_rows,
+    group_layers,
+    group_name,
+    layer_index,
+    mapped_leaves,
+    on_layers,
+    stage_count,
+)
 from .layer_plan import LayerSpec, run_period
 
 Block = Callable[[int, str], DecoderBlock]
@@ -1132,6 +1140,15 @@ def _popped(tree: dict, keys: tuple[str, ...]):
     return value
 
 
+def _holds_keys(tree: Mapping, keys: tuple[str, ...]) -> bool:
+    """Whether `tree` holds an entry under the nested `keys`."""
+    for key in keys:
+        if not isinstance(tree, Mapping) or key not in tree:
+            return False
+        tree = tree[key]
+    return True
+
+
 def _stacked_period(runs: Iterable[Mapping]) -> int:
     """The period a run stacked by stage on one stage was stacked by (`StackView.stage_form`), read off the
     subtrees `runs` that hold it, one a collection: a periodic run's held by position of its period
@@ -1568,42 +1585,70 @@ class StackView:
 
     def stored_layer(self, tree: Mapping, layer: int, part: str, prefix: str = 'layers_'):
         """Stored layer `layer`'s subtree `part` (its `mlp`) in `tree`, a collection's where the stack is
-        stored on one stage: the layer's own entry, or its row of the bank of the run that holds it, a
-        periodic run's at its position's repeat (`_stacked_periods`), taken with `index_in_dim` as `_leaf`
-        takes a layer's."""
-        keys, row = self._stored_at(tree, layer, prefix)
+        stored on one stage, read where `stored_at` finds it: the layer's own entry, or its row of the run
+        that holds it, taken with `index_in_dim` as `_leaf` takes a layer's."""
+        keys, rows = self._stored(tree, f'{prefix}{layer}')
         held = functools.reduce(lambda node, key: node[key], keys, tree)[part]
-        return held if row is None else jax.tree.map(
-            functools.partial(jax.lax.index_in_dim, index=row, keepdims=False), held)
+        return jax.tree.map(lambda leaf: functools.reduce(
+            lambda leaf, row: jax.lax.index_in_dim(leaf, row, keepdims=False), rows, leaf), held)
 
     def with_stored_layer(self, tree: Mapping, layer: int, part: str, value, prefix: str = 'layers_') -> dict:
         """`tree` with stored layer `layer`'s subtree `part` replaced by `value`, written where
-        `stored_layer` reads it: a bank's row in place, cast to the bank's dtypes, its other rows as
+        `stored_layer` reads it: a run's row in place, cast to the run's dtypes, its other rows as
         stored."""
-        keys, row = self._stored_at(tree, layer, prefix)
+        keys, rows = self._stored(tree, f'{prefix}{layer}')
+
+        def row_written(stacked, leaf):
+            leaf = leaf.astype(stacked.dtype)[(None,) * len(rows)]
+            return jax.lax.dynamic_update_slice(stacked, leaf, (*rows, *(0,) * (leaf.ndim - len(rows))))
 
         def written(node: Mapping, depth: int) -> dict:
             if depth < len(keys):
                 return {**node, keys[depth]: written(node[keys[depth]], depth + 1)}
-            put = value if row is None else jax.tree.map(
-                lambda stacked, leaf: jax.lax.dynamic_update_index_in_dim(
-                    stacked, leaf.astype(stacked.dtype), row, axis=0), node[part], value)
-            return {**node, part: put}
+            return {**node, part: jax.tree.map(row_written, node[part], value) if rows else value}
         return written(tree, 0)
 
-    def _stored_at(self, tree: Mapping, layer: int, prefix: str) -> tuple[tuple[str, ...], int | None]:
-        """Where `tree` stores layer `layer` on one stage: the keys down to its entry and its row there,
-        None for an entry of its own."""
-        if f'{prefix}{layer}' in tree:
-            return (f'{prefix}{layer}',), None
-        for first, count in self.groups:
-            name = self._inside_name(first, count, prefix)
-            if first <= layer < first + count and name is not None and name in tree:
-                period = self._period(first, count)
-                if period == 1:
-                    return (name,), layer - first
-                return (name, f'{prefix}{(layer - first) % period}'), (layer - first) // period
-        raise ValueError(f"no stored layer holds layer {layer}")
+    def stored_at(self, tree: Mapping, layer: str) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
+        """Where `tree`, a collection's subtree where the stack is stored on one stage, holds stored layer
+        `layer` (`layers_5`): the keys down to the subtree holding its leaves and its row's index along each
+        of their leading axes, None where it holds none. Its own entry has none; a run held as the scan
+        reads it (`stack`: a bank, a decode cache opened so) has the layer's row in it, a periodic run's at
+        its position's repeat (`_stacked_periods`); a run a one-stage state holds stacked by stage
+        (`stage_form`) has the one stage's index before it (`staged_shape`). Every form is read off the one
+        enumeration of the view's groups (`_stacked_groups`)."""
+        if layer in tree:
+            return (layer,), ()
+        staged = tree.get('stages', {})
+        for group in self._stacked_groups():
+            if layer not in group.layers:
+                continue
+            row = group.layers.index(layer)
+            if self.stages == 1 and _holds_keys(staged, group.keys):
+                return ('stages', *group.keys), (0, row)
+            if _holds_keys(tree, group.keys):
+                return group.keys, (row,)
+        return None
+
+    def _stored(self, tree: Mapping, layer: str) -> tuple[tuple[str, ...], tuple[int, ...]]:
+        """`stored_at`'s answer, where `tree` holds `layer`."""
+        found = self.stored_at(tree, layer)
+        if found is None:
+            raise ValueError(f"no stored layer holds {layer}")
+        return found
+
+    def scan_form[Row](self, rows: Mapping[str, Row], stack: Callable[[list[Row]], Row]) -> dict:
+        """`rows`, subtrees by stored layer name (`layers_5`), as the view's scan on one stage reads them
+        (`stack`'s form): each group of layers it stacks into one (a run, a periodic run's position,
+        `_stacked_groups`) stacked by `stack` from its layers' rows in their order under the keys it lies at
+        inside, a group whose first layer has no row left out, and each layer no run stacks under its own
+        name. What a decode cache's specs are laid out by, as the scan carries them
+        (`decoder_cache.trunk_cache`)."""
+        held = dict(rows)
+        form: dict = {}
+        for group in self._stacked_groups():
+            if group.layers[0] in held:
+                _placed(form, group.keys, stack([held.pop(layer) for layer in group.layers]))
+        return {**held, **form}
 
     def _leaf(self, stage: int, offset: int | None, broadcast: bool, path, leaf):
         """One layer's leaf, at `path` below its run, out of a run's stacked one, taken with
@@ -1984,9 +2029,9 @@ def banked_collections(groups: Sequence[tuple[int, int]],
             mixed = True
             if bank not in tree:
                 continue
-            shared = _mapped_paths(tree[bank])
+            shared = {keys for keys, _ in mapped_leaves(tree[bank])}
             for layer in rows:
-                overlap = shared & _mapped_paths(tree[layer])
+                overlap = shared & {keys for keys, _ in mapped_leaves(tree[layer])}
                 if overlap:
                     raise ValueError(
                         f"collection {collection!r} holds {'/'.join(overlap.pop())} both in "
@@ -1994,10 +2039,3 @@ def banked_collections(groups: Sequence[tuple[int, int]],
         if not mixed:
             banked.append(collection)
     return tuple(banked)
-
-
-def _mapped_paths(tree: Mapping) -> set[tuple[str, ...]]:
-    """The keys down to each value of `tree` that is no mapping: a leaf, or a record held whole (a packed
-    NVFP4 weight, `dew.nn.kernels.formats`), whose fields are no keys of the tree."""
-    return {tuple(entry.key for entry in path) for path, _ in jax.tree_util.tree_leaves_with_path(
-        tree, is_leaf=lambda node: not isinstance(node, Mapping))}

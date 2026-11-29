@@ -1302,19 +1302,22 @@ def _saved_processor(settings: TaskSettings, config: ModelConfig, run: str) -> P
 
 
 def resident(model: nn.Module, variables: Variables) -> Variables:
-    """`variables` as decoding reads them (`decoding_storage`), each run of layers its stack scans held as
-    its scan reads it, stacked by stage (`layer_names.scanned_store`) with its projections packed there
-    (`projections.packed_owned`), each leaf held in host memory, as `Pretrained.load(on_host=True)` returns
-    them, cast and stacked on the host and then placed on the device once: replicated on the mesh the
-    tree's arrays sit on, or committed to this process's default device as it is now
-    (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than moving
-    them. A jax.Array stays where it is, a pinned-host bank's among them, and a run's rows on the devices
-    stack there. A task's generations and a server's steps read their weights so, where a host leaf would
-    be copied to the device again at each call, and a scanned run's layers stacked into its bank at each
-    call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). The stacking is the
-    store's own copy, the caller's rows left as they are; a call that runs the stack unrolled reads its
-    runs cut onto their layers (`decoder_stack.off_stages`)."""
+    """`variables` as decoding reads them (`decoding_storage`), each leaf held in host memory, as
+    `Pretrained.load(on_host=True)` returns them, cast on the host and then placed on the device once:
+    replicated on the mesh the tree's arrays sit on, or committed to this process's default device as it
+    is now (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than
+    moving them. A task's generations and a server's steps read their weights so, where a host leaf would
+    be copied to the device again at each call. A store held on the host has each run of layers its stack
+    scans stacked there before it is placed, as its scan reads it, stacked by stage
+    (`layer_names.scanned_store`), its projections packed in its banks (`projections.packed_owned`): each
+    step reads its runs where they lie, where a scanned run's layers were stacked into its bank at each
+    call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers), and the devices hold the
+    one copy placed. A store any of whose leaves is a jax.Array (a borrowed tree already on the devices, a
+    pinned-host bank) is read where it lies, never copied into a second store beside it; a call that runs
+    the stack unrolled reads a stacked store's runs cut onto their layers (`decoder_stack.off_stages`)."""
     stored = decoding_storage(model, variables)
+    if any(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(stored)):
+        return held(stored)
     scanned = scanned_store(model, stored)
     return held(stored if scanned is stored else packed_owned(model, scanned, banks=True))
 

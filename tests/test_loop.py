@@ -1096,12 +1096,12 @@ def test_a_scanned_block_loop_serves_with_a_per_pass_cache(rng):
 @pytest.mark.parametrize("gathered", [False, True], ids=["read", "gathered"])
 @pytest.mark.parametrize("shared_cache", [False, True], ids=["per-pass", "shared"])
 def test_a_looped_tasks_resident_store_draws_scanned_what_it_draws_unrolled(rng, shared_cache, gathered):
-    """A looped decoder's resident store holds each part's runs as its scan reads them (its prelude, block
-    and coda apart, `CausalTransformer.loop_spans`), a block whose training passes read it gathered
-    (`Loop.gathered`) alike, as a decode gathers none, and the cache its holders open each pass's runs so:
-    a decode step over them stacks no run of either (`stacked_runs`), and a task over it draws under the
-    scan what the stack run unrolled draws over the same store, its runs cut onto their layers (row
-    14219)."""
+    """A looped decoder's resident store over host weights holds each part's runs as its scan reads them (its
+    prelude, block and coda apart, `CausalTransformer.loop_spans`), a block whose training passes read it
+    gathered (`Loop.gathered`) alike, as a decode gathers none, and the cache its holders open each pass's
+    runs so: a decode step over them stacks no run of either (`stacked_runs`), and a task over it draws
+    under the scan what the stack run unrolled draws over the same store, its runs cut onto their layers
+    (row 14219)."""
     from serving_support import stacked_runs
 
     from dew.inference import TextGeneration
@@ -1113,7 +1113,8 @@ def test_a_looped_tasks_resident_store_draws_scanned_what_it_draws_unrolled(rng,
     prompts = [[1, 2, 3, 4], [5, 6, 7, 8, 9, 10]]
     variables = nn.unbox(model.init(rng, jnp.asarray([prompts[0]], jnp.int32)))
     assert not (stacked := stacked_runs(model, variables, 2)), stacked
-    task = TextGeneration(model, variables, sampling=Sampling(temperature=0.0))
+    task = TextGeneration(model, jax.device_get(variables), sampling=Sampling(temperature=0.0))
+    assert "stages" in task.placed["params"], list(task.placed["params"])
     scanned = [task([prompt], 4, key=0).host() for prompt in prompts]
     with generation.chosen(layer_scan="plain"):
         for prompt, drawn in zip(prompts, scanned, strict=True):

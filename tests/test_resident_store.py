@@ -1,6 +1,8 @@
-"""A decode's resident store (`dew.inference.tasks.resident`): each run of layers a scanned stack reads
-held as its one-stage scan reads it, stacked by stage, and the cache its holders open so, which each step
-reads and writes where they lie (row 14219), drawing what the stack run unrolled draws over the same store."""
+"""A decode's resident store (`dew.inference.tasks.resident`): a store held on the host has each run of
+layers a scanned stack reads stacked there as its one-stage scan reads it, stacked by stage, before it is
+placed, and the cache its holders open so, which each step reads and writes where they lie (row 14219),
+drawing what the stack run unrolled draws over the same store; a store already on the devices is read where
+it lies, no second copy of it made."""
 
 import jax
 import jax.numpy as jnp
@@ -26,6 +28,13 @@ def periodic_hybrid_model(vocab_size: int = VOCAB, width: int = 16) -> CausalTra
         kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": DELTA_NET}}})
 
 
+def host_task(stack=hybrid_model) -> TextGeneration:
+    """`stack`'s greedy task (`hybrid_task`) over its drawn weights held on the host, which its resident
+    store stacks there before it places them."""
+    bound = hybrid_task(stack)
+    return bound.bind(jax.device_get(bound.variables))
+
+
 def test_a_resident_hybrid_decode_step_stacks_no_run_of_its_weights_or_states():
     """A scanned decode step over a task's resident store and the cache its holders open reads each run's
     weights and states where they lie: no concatenate of the step makes a run's bank, a layer's leaf
@@ -39,15 +48,16 @@ def test_a_resident_hybrid_decode_step_stacks_no_run_of_its_weights_or_states():
 
 @pytest.mark.parametrize("stack", [hybrid_model, periodic_hybrid_model], ids=["runs", "periodic"])
 def test_a_tasks_resident_store_draws_scanned_what_it_draws_unrolled(stack):
-    """A task's one resident store, its runs held as its scan reads them, draws under the scan what the
-    stack run unrolled draws over it, its runs cut onto their layers (`off_stages`); a call over it packs no
-    projection of a run in its program, its projections packed in its banks."""
+    """A task's one resident store over host weights, its runs held as its scan reads them, draws under the
+    scan what the stack run unrolled draws over it, its runs cut onto their layers (`off_stages`); a call
+    over it packs no projection of a run in its program, its projections packed in its banks."""
     from dew.nn.kernels import generation
     from dew.nn.projections import pending
 
-    bound = hybrid_task(stack)
+    bound = host_task(stack)
     scanned = [bound(prompt, budget, key=index)
                for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    assert "stages" in bound.placed["params"], list(bound.placed["params"])
     assert not [group for group in pending(bound.model, bound.placed) if "stages" in group.path]
     with generation.chosen(layer_scan="plain"):
         for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
@@ -78,7 +88,7 @@ def test_layers_quantized_alternately_draw_scanned_what_they_draw_unrolled():
     from dew.nn.kernels import generation
     from dew.sampling.text import generate
 
-    bound = hybrid_task(alternately_quantized_stack)
+    bound = host_task(alternately_quantized_stack)
 
     def drawn() -> list:
         greedy = Sampling(temperature=0)
@@ -106,7 +116,8 @@ def test_a_run_stacked_by_its_period_keeps_it_once_its_positions_pack_alike():
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     alternate = [group for group in declared_groups(model, variables)
                  if group.packed == "qkv_proj" and group.path[0] in ("layers_0", "layers_2")]
-    bound = TextGeneration(model, pack_projections(variables, alternate), RunProcessor(Digits()),
+    held = jax.device_get(pack_projections(variables, alternate))
+    bound = TextGeneration(model, held, RunProcessor(Digits()),
                            sampling=Sampling(temperature=0, eos_token_ids=EOS))
     scanned = [bound(prompt, budget, key=index)
                for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
@@ -175,3 +186,73 @@ def test_a_rule_quantizing_one_layers_queries_packs_no_qkv_of_its_runs_bank():
     layered = {(group.path[0], group.packed) for group in pending(model, variables)}
     assert {name for name, packed in layered if packed == "qkv_proj"} == {"layers_0", "layers_1", "layers_2"}
     assert {group.packed for group in pending(model, scanned_store(model, variables))} == {"gate_up_proj"}
+
+
+def banked_beside_rows(model: CausalTransformer, variables) -> dict:
+    """`variables` held as a run banked beside its layers' rows: every leaf but each layer's MLP down
+    projection stacked under the run's name, as a frozen base banked once holds it
+    (`dew.training.execution.banked_frozen`), and the down projections on their layers, as a policy's
+    thawed leaves are joined beside it (`decoder_stack.banked_collections`)."""
+    from flax import traverse_util
+
+    from dew.inference.banks import banked
+
+    (site,) = model.bank_sites(variables)
+    params = traverse_util.flatten_dict(dict(variables["params"]), sep="/")
+    thawed = {path: leaf for path, leaf in params.items() if "/mlp/down_proj/" in path}
+    base = banked(traverse_util.unflatten_dict({path: leaf for path, leaf in params.items()
+                                                if path not in thawed}, sep="/"),
+                  (site,), lambda rows, path: np.stack(rows))
+    return {**variables, "params": {**base, **traverse_util.unflatten_dict(thawed, sep="/")}}
+
+
+def test_a_run_banked_beside_its_layers_rows_draws_what_its_layers_draw():
+    """A store holding a run's frozen base banked under the run's name and each layer's thawed down
+    projection on its layer, on the host, keeps that form in a task's resident store, the scan stacking the
+    rows into the bank as it reads them: it draws what the same weights held a layer at a time draw (train
+    1527's review: the rows were stacked by stage beside the bank, whose whole base the scan's form then
+    overwrote with them)."""
+    model = attention_stack()
+    variables = jax.device_get(nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))))
+    split = banked_beside_rows(model, variables)
+    assert {"layers_0_3", "layers_0"} <= set(split["params"]), list(split["params"])
+    sampling = Sampling(temperature=0, eos_token_ids=EOS)
+    rows, layered = (TextGeneration(model, held, RunProcessor(Digits()), sampling=sampling)
+                     for held in (split, variables))
+    for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+        assert_same_draws(rows(prompt, budget, key=index), layered(prompt, budget, key=index))
+
+
+def test_a_borrowed_store_on_the_devices_is_read_where_it_lies():
+    """A task over weights already on the devices (a trainer's, borrowed) reads them where they lie, its
+    resident store their own arrays, and its scan draws what the stack run unrolled draws over them: no
+    second copy of a run's weights is made beside them, which a model over half a device's memory would
+    not hold (train 1527's review: every scanned run was stacked into a cached copy of its own)."""
+    from dew.nn.kernels import generation
+
+    bound = hybrid_task(periodic_hybrid_model)
+    assert {id(leaf) for leaf in jax.tree.leaves(bound.placed)} == {
+        id(leaf) for leaf in jax.tree.leaves(bound.variables)}
+    scanned = [bound(prompt, budget, key=index)
+               for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    with generation.chosen(layer_scan="plain"):
+        for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+            assert_same_draws(bound(prompt, budget, key=index), scanned[index])
+
+
+def test_a_reload_refuses_unlike_layers_before_its_runs_stack():
+    """A server over a host store, its runs held stacked as its scan reads them, refuses a reload whose
+    layers' down projections hold integers in one layer and floats in the next, as it refuses one such leaf
+    a layer at a time: each layer's leaf is checked against the served leaf before the run stacks (train
+    1527's review: stacked first, int32 beside float32 promoted to float64 and read as a float cast)."""
+    from dew.inference.serving import Server
+
+    bound = host_task(attention_stack)
+    server = Server.from_task(bound, slots=2, capacity=64)
+    assert "stages" in server.variables["params"], list(server.variables["params"])
+    incoming = jax.device_get(nn.unbox(bound.model.init(jax.random.key(1), jnp.ones((1, 2), jnp.int32))))
+    first = incoming["params"]["layers_0"]
+    kernel = np.ones(first["mlp"]["down_proj"]["kernel"].shape, np.int32)
+    unlike = {**first, "mlp": {**first["mlp"], "down_proj": {**first["mlp"]["down_proj"], "kernel": kernel}}}
+    with pytest.raises(ValueError, match="int32"):
+        server.reload({**incoming, "params": {**incoming["params"], "layers_0": unlike}})

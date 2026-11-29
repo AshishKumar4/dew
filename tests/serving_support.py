@@ -53,10 +53,11 @@ def assert_same_draws(served, alone) -> None:
 
 
 def stacked_runs(model: nn.Module, variables: Variables, rows: int) -> list[tuple[int, ...]]:
-    """The runs of layers a scanned decode step over `model`'s resident store (`tasks.resident`) and the
-    cache its holders open stacks into a bank in its program: each concatenate's shape that is a layer's
-    weight or cache leaf stacked over two or more of the stack's layers, none where each step reads its
-    runs where they lie (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers)."""
+    """The runs of layers a scanned decode step over `model`'s resident store of `variables` held on the
+    host (`tasks.resident`, which stacks a host store's runs before it places them) and the cache its
+    holders open stacks into a bank in its program: each concatenate's shape that is a layer's weight or
+    cache leaf stacked over two or more of the stack's layers, none where each step reads its runs where
+    they lie (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers)."""
     from dew.inference.tasks import resident
     from dew.nn.kernels import generation
     from dew.telemetry import hlo
@@ -65,7 +66,7 @@ def stacked_runs(model: nn.Module, variables: Variables, rows: int) -> list[tupl
         layered = model.apply(variables, rows, method="init_cache", mutable=["cache"])[1]
     banks = {(count, *leaf.shape) for leaf in jax.tree.leaves((variables, layered))
              for count in range(2, model.num_layers + 1)}
-    held = resident(model, variables)
+    held = resident(model, jax.device_get(variables))
     cache = model.apply(held, rows, method="init_cache", mutable=["cache"])[1]["cache"]
     ids = jnp.ones((rows, 1), jnp.int32)
     step = jax.jit(lambda held, cache: model.apply({**held, "cache": cache}, ids, decode=True,

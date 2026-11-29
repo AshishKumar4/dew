@@ -55,13 +55,13 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
         layers = [layer.cache_spec(rows) for layer in model.layers]
     entries = [(first, first, count) for first, count in runs]
     entries += [] if model.loop is None else pass_entries(model.loop, model.num_layers, runs)
-    names = StackView(tuple((stored, count) for stored, _, count in entries)).bank_names()
     periods = {} if scanned is None else dict(zip(*scanned, strict=True))
-    spec: dict = {}
-    for name, (_, first, count) in zip(names, entries, strict=True):
-        run = layers[first:first + count]
-        if held := (run[0] if count == 1 else _stacked_run(run, periods.get((first, count), 1))):
-            spec[name] = held
+    # Each entry's layers' specs under the names it stores them by, stacked as its scan carries them, a
+    # periodic run's by position of its period (`StackView.scan_form`); a layer that caches nothing left out.
+    view = StackView(tuple((stored, count) for stored, _, count in entries),
+                     periods=tuple(periods.get((first, count), 1) for _, first, count in entries))
+    spec = view.scan_form({f'layers_{stored + offset}': held for stored, first, count in entries
+                           for offset in range(count) if (held := layers[first + offset])}, stacked_spec)
     if model.position_embedding == 'learned':
         spec['decode_cursor'] = model.decode_cursor.cache_spec(rows)
     if model.engram is not None:
@@ -88,15 +88,6 @@ def _layered(model: CausalTransformer) -> dict:
     free = model.clone(parent=None)
     variables = {collection: dict(tree) for collection, tree in model.variables.items()}
     return jax.eval_shape(lambda variables: stored_layers(free, variables), variables)
-
-
-def _stacked_run(run: Sequence[CacheSpec], period: int) -> CacheSpec:
-    """A scanned run's layers' caches as its scan reads them: stacked on its layers, a periodic run's by
-    position of its period (`layers_0` its first layer's position, `StackView`), each over its repeats, a
-    position whose layers cache nothing left out; nothing for a run that caches nothing."""
-    if period == 1:
-        return stacked_spec(run) if run[0] else {}
-    return {f'layers_{offset}': stacked_spec(run[offset::period]) for offset in range(period) if run[offset]}
 
 
 def _scanned_runs(model: CausalTransformer) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]] | None:

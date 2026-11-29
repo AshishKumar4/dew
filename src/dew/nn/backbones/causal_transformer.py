@@ -116,7 +116,7 @@ from .decoder_cache import named_caches, trunk_cache
 from .decoder_fields import refuse_unbuildable, settle_fields, softmax_attention_layers
 from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_collections, split_stages
 from .embeddings import prepared_embeddings
-from .layer_names import group_layers, layer_index
+from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, run_period, scan_groups
 from .looping import run_loop
 
@@ -656,11 +656,21 @@ class CausalTransformer(LinearProducts):
         bound to them reads them. `scanned` records whether those fetches are
         sequenced, which a host layout requires.
         """
-        return (DecoderBank((), self.stored_view(store), scanned=decoder_stages.scanned()),)
+        return (DecoderBank((), self._planned_view(store), scanned=decoder_stages.scanned()),)
 
     def stored_view(self, store: Variables) -> StackView:
-        """How `store` holds this decoder's layer stack (`bank_sites`), as a decoder bound to its shapes
-        plans its runs (`SteppedFeedForward`)."""
+        """How `store` holds this decoder's layer stack (`SteppedFeedForward`): where a one-stage state holds
+        its runs stacked by stage (a one-stage fit's, `dew.training.stages`), the view its runs were stacked
+        under (`stage_sites` at one stage), else as a decoder bound to its shapes plans its runs, a store
+        banked by run's among them (`bank_sites`)."""
+        if stage_count(store) == 1 and stacked_by_stage(dict(store).get('params', {})):
+            (site,) = self.stage_sites(store, 1)
+            return site.view
+        return self._planned_view(store)
+
+    @nn.nowrap
+    def _planned_view(self, store: Variables) -> StackView:
+        """The runs a decoder bound to `store`'s shapes plans (`groups`), as its banks hold them."""
         return self._view_of(store, lambda module: StackView(module.groups))
 
     @nn.nowrap
@@ -1686,12 +1696,16 @@ class CausalTransformer(LinearProducts):
             for name, value in tree.items():
                 layers = group_layers(name)
                 # A run of the one-stage scan that holds the layer under its name (a decode cache opened as
-                # the scan reads it, `decoder_cache.trunk_cache`), a periodic run's at the layer's position.
+                # the scan reads it, `decoder_cache.trunk_cache`), read where the run's view holds it, a
+                # periodic run's at the layer's position (`StackView.stored_at`).
                 if name == bank or layers is None or len(layers) < 2 or index not in layers:
                     continue
-                period = run_period(self.scan_keys, layers.start, len(layers))
-                position = value.get(f'layers_{(index - layers.start) % period}') if period > 1 else value
-                if position is not None:
+                run = (layers.start, len(layers))
+                found = StackView((run,), periods=(run_period(self.scan_keys, *run),)).stored_at(
+                    {name: value}, layer)
+                if found is not None:
+                    keys, _ = found
+                    position = functools.reduce(lambda node, key: node[key], keys, {name: value})
                     held = merge(held, jax.tree.map(functools.partial(shapes, drop=True), position))
             if held:
                 variables[collection] = held

@@ -41,7 +41,7 @@ from jax.typing import DTypeLike
 
 from dew.batch import Variables, merge, without
 from dew.nn.backbones.decoder_stack import DecoderBank
-from dew.nn.backbones.layer_names import group_layers, layer_index
+from dew.nn.backbones.layer_names import group_layers, layer_index, mapped_leaves
 from dew.nn.hyper_connections import Carried
 from dew.nn.kernels.options import program
 from dew.nn.protocols import BankedStacks
@@ -642,11 +642,9 @@ def banked(tree, sites, stack, release=None):
             if not all(isinstance(row, Mapping) for row in held):
                 continue
             rows = [dict(row) for row in held if isinstance(row, Mapping)]
-            # Each value a row's mappings hold: a leaf, or a record kept whole (a packed NVFP4 weight,
-            # `dew.nn.kernels.formats`), whose fields stack one at a time into the bank's record.
-            leaves = [{tuple(entry.key for entry in path): leaf
-                       for path, leaf in jax.tree_util.tree_leaves_with_path(
-                           row, is_leaf=lambda node: not isinstance(node, Mapping))} for row in rows]
+            # Each value a row's mappings hold (`mapped_leaves`), a record's fields stacking one at a time
+            # into the bank's record.
+            leaves = [dict(mapped_leaves(row)) for row in rows]
             shared = set(leaves[0]).intersection(*leaves[1:])
             if not shared:
                 continue
