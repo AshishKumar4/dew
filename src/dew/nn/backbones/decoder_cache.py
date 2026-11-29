@@ -41,9 +41,9 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
         (index, 1) for index in range(model.num_layers))
     if banked is not None:
         # A banked store's layers' specs read each run's first layer where its bank holds it, every layer
-        # of a run alike.
-        layers = [_banked_layer(model, run).cache_spec(rows)
-                  for run, (_, count) in enumerate(banked) for _ in range(count)]
+        # of a run alike: one spec a run, its views planned once for every run (row 14302).
+        layers = [spec for (first, count), shapes in zip(banked, model.layer_shapes(), strict=True)
+                  for spec in [model.layers[first].clone(parent=None).bind(shapes).cache_spec(rows)] * count]
     elif stored_by_stage(model.variables):
         # A stage-local store's layers' specs read each layer where its stage's run holds it, a periodic
         # run's at its position.
@@ -73,13 +73,6 @@ def named_caches(holders: Sequence[nn.Module], rows: int) -> CacheSpec:
     """The decode caches of a decoder's `holders` kept apart from its trunk's, its prediction depths' or its
     block drafter's stages', for `rows` rows, each under its holder's name."""
     return {name: held for holder in holders if (name := holder.name) and (held := holder.cache_spec(rows))}
-
-
-def _banked_layer(model: CausalTransformer, run: int):
-    """The first layer of `model`'s run `run`, bound to its variables as the store's bank holds them, a row
-    of it (`CausalTransformer.layer_shapes`): a layer whose own scope the bank leaves empty."""
-    first = model.groups[run][0]
-    return model.layers[first].clone(parent=None).bind(model.layer_shapes(run))
 
 
 def _layered(model: CausalTransformer) -> dict:

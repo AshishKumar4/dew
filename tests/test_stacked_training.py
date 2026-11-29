@@ -206,7 +206,7 @@ def test_a_pipelines_prefix_layer_reads_its_shapes_from_its_own_entry_not_a_stag
     staged = {"params": site.view.stage_form("params", params, stacked_rows)}
     held = staged["params"]
     assert "layers_0" in held and "layers_0_1" in held["stages"], list(held)
-    shapes = model.bind(staged).layer_shapes(0)["params"]
+    shapes = model.bind(staged).layer_shapes()[0]["params"]
     assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes) == jax.tree.map(
         lambda leaf: (leaf.shape, leaf.dtype), params["layers_0"])
 
@@ -227,6 +227,6 @@ def test_a_pipelines_layer_held_whole_beside_a_collection_its_stages_stack_reads
     (site,) = model.stage_sites({"params": params}, 2)
     store = {"params": params, "other": site.view.stage_form("other", params, stacked_rows)}
     assert "layers_0" in store["other"]["stages"], list(store["other"]["stages"])
-    shapes = model.bind(store).layer_shapes(0)["params"]
+    shapes = model.bind(store).layer_shapes()[0]["params"]
     assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes) == jax.tree.map(
         lambda leaf: (leaf.shape, leaf.dtype), params["layers_0"])

@@ -1624,64 +1624,57 @@ class CausalTransformer(LinearProducts):
                 train=train, decode=decode,
                 kv_store=dict(kv_store) if kv_store is not None else ({} if self.provides else None),
                 per_layer_input=None if per_layer_input is None else per_layer_input.layer(first),
-                attention_metadata=attention_metadata), self._layer_shapes_at(first))
+                attention_metadata=attention_metadata), self.layer_shapes((first,))[0])
         output = output if opened is False else output[0]
         output = output.streams if isinstance(output, Carried) else output
         return jnp.result_type(streams.dtype, output.dtype)
 
-    def first_layer_shapes(self) -> dict:
-        """Return the stack's first layer's variables as shape/dtype structs (`layer_shapes`)."""
-        return self.layer_shapes(0)
-
-    def layer_shapes(self, run: int) -> dict:
-        """Return the first layer of the stack's run `run` (`groups`) as shape/dtype structs.
-
-        These are the layer's variables, a bank's first row with the layer axis
-        dropped, or the layer's variables completed by the bank's
-        (`banked_collections`), or a stage-local store's first stage's first
-        row of the run that holds the layer (`StackView.stage_form`), on one
-        stage too. Nothing is read, fetched or sliced.
-        """
-        return self._layer_shapes_at(self.groups[run][0], run=run)
-
     @nn.nowrap
-    def _layer_shapes_at(self, index: int, *, run: int | None = None) -> dict:
-        """Layer `index`'s stored variables as shape/dtype structs (`layer_shapes`), skipping captured
-        intermediates, which are outputs a layer never reads (and may hold non-array returns, row 11882): in
-        each collection the layer's own entry joined with its row of each run that holds it, found through the
-        views the store holds its runs by (`StackView.run_at`) and projected to shapes once, the row's axes
-        dropped. The views are the decoder's banks (`groups`: a store banked by run, a bank beside its
-        layers' rows, at a collection's top alone) and its runs as a stage-local state stacks them, a
-        pipeline's or one stage's, or as one stage's scan reads them (`stage_sites`: a decode cache opened so,
-        `decoder_cache.trunk_cache`, a periodic run's at the layer's position)."""
-        if run is None:
-            run = next(position for position, (start, count) in enumerate(self.groups)
-                       if start <= index < start + count)
-        banks = StackView(self.groups)
-        reader = self.variables.get('streaming', {}).get(banks.bank_names()[run], {}).get('bank')
-        if reader is not None:
-            return reader.shapes()
-        layer = f'layers_{index}'
-        views = tuple(site.view for site in self.stage_sites(self.variables, stage_count(self.variables)))
+    def layer_shapes(self, layers: Sequence[int] | None = None) -> tuple[dict, ...]:
+        """Return stored layers `layers`' variables as shape/dtype structs, by default each run's first
+        (`groups`): what a decode cache's holders bind a run's layer to (`decoder_cache.trunk_cache`) and a
+        span's first layer runs over abstractly (`residual_dtype`).
+
+        In each collection, skipping captured intermediates (outputs a layer never reads, which may hold
+        non-array returns, row 11882), a layer's own entry joined with its row of each run that holds it,
+        the row's axes dropped: a bank's (a store banked by run, a bank beside its layers' rows, at a
+        collection's top alone), a stage-local store's, a pipeline's or one stage's, or a run as one stage's
+        scan reads it (`stage_sites`: a decode cache opened so, a periodic run's at the layer's position),
+        each found through the view that holds it (`StackView.run_at`); a streamed bank's from its reader.
+        The views are planned once for every layer asked (row 14302), and nothing is read, fetched or
+        sliced."""
+        groups = self.groups
+        layers = tuple(start for start, _ in groups) if layers is None else tuple(layers)
+        banks = StackView(groups)
+        names = banks.bank_names()
+        streamed = self.variables.get('streaming', {})
+        readers = [streamed.get(names[next(run for run, (start, count) in enumerate(groups)
+                                         if start <= index < start + count)], {}).get('bank')
+                   for index in layers]
+        views = () if all(reader is not None for reader in readers) else tuple(
+            site.view for site in self.stage_sites(self.variables, stage_count(self.variables)))
+        # The decoder's banks are its runs' names at the top of a collection alone: under `stages` a
+        # pipeline's runs are named within their stage, and only the stage views read them.
+        collections = {collection: (tree, {key: node for key, node in tree.items() if key != 'stages'})
+                       for collection, tree in self.variables.items() if collection != _INTERMEDIATES}
 
         def row_shapes(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...]):
             node = functools.reduce(lambda node, key: node[key], keys, tree)
             return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[len(rows):], leaf.dtype), node)
 
-        variables = {}
-        for collection, tree in self.variables.items():
-            if collection == _INTERMEDIATES:
-                continue
-            # The decoder's banks are its runs' names at the top of a collection alone: under `stages` a
-            # pipeline's runs are named within their stage, and only the stage view reads them.
-            found = (banks.run_at({key: node for key, node in tree.items() if key != 'stages'}, layer),
-                     *(view.run_at(tree, layer) for view in views))
-            places = [*([((layer,), ())] if layer in tree else []),
-                      *dict.fromkeys(place for place in found if place is not None)]
-            if places:
-                variables[collection] = functools.reduce(
-                    merge, [row_shapes(tree, keys, rows) for keys, rows in places])
-        return variables
+        def shapes(index: int) -> dict:
+            layer, variables = f'layers_{index}', {}
+            for collection, (tree, top) in collections.items():
+                found = (banks.run_at(top, layer), *(view.run_at(tree, layer) for view in views))
+                places = [*([((layer,), ())] if layer in tree else []),
+                          *dict.fromkeys(place for place in found if place is not None)]
+                if places:
+                    variables[collection] = functools.reduce(
+                        merge, [row_shapes(tree, keys, rows) for keys, rows in places])
+            return variables
+
+        return tuple(reader.shapes() if reader is not None else shapes(index)
+                     for index, reader in zip(layers, readers, strict=True))
 
     @nn.nowrap
     def stage_split(self, stages: int) -> StageSplit:
