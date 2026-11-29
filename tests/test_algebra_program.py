@@ -1260,7 +1260,8 @@ def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
     assert_computes_the_oracle(np.float64(chained), np.float64(expected), "the chain's seconds", roundings=8)
     assert chained > 4 * spanned
     copied, per_byte = GH200_LATENCIES["copy"]
-    cold = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2, copies=1, copy_bytes=32768)
+    cold = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2, whole_copies=1,
+                             whole_copy_bytes=32768)
     waited = kernel_cost.walked(kernel_cost.Work(flops=1.0, chains=(cold,)), target)
     assert_computes_the_oracle(np.float64(waited), np.float64(expected + copied + 32768 * per_byte),
                                "the cold copy's seconds", roundings=8)
@@ -1278,14 +1279,15 @@ def test_a_priced_path_waits_beside_a_staged_copy_none_of_it_hidden():
 
 
 def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_copies():
-    """A path waiting on one tile copied with no ring ahead (a program's queries copied before its walk, one
-    stage) then on a walk's 256 copies through a ring of three stages waits the first copy whole and the
-    ring's copies past what its stages hide (`Chain.then`, `whole`; row 14308: read through one stage, a
-    GH200 forward's 64-key tiles priced 5.64 ms where they ran 1.66), the order of the two alike."""
+    """A path waiting on one tile copied with no ring ahead (a program's queries copied before its walk,
+    `Chain.whole_copies`) then on a walk's 256 copies through a ring of three stages waits the first copy
+    whole and the ring's copies past what its stages hide, the order of the two alike; a ring's copies at
+    one stage, which read such a path's ring as one stage, are refused (row 14308: a GH200 forward's 64-key
+    tiles priced 5.64 ms where they ran 1.66)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     copied, per_byte = target.copy_latency
     (fixed, per_column), barrier = target.product_latency, target.barrier_seconds
-    once = kernel_cost.Chain(copies=1, copy_bytes=8192)
+    once = kernel_cost.Chain(whole_copies=1, whole_copy_bytes=8192)
     step = kernel_cost.Chain(products=2, columns=256, barriers=1, copies=1, copy_bytes=8192, stages=3)
     whole = copied + 8192 * per_byte
     events = 256 * (2 * fixed + 256 * per_column + barrier)
@@ -1294,6 +1296,8 @@ def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_
         assert (path.stages, path.whole_copies, path.copies) == (3, 1, 256)
         assert_computes_the_oracle(np.float64(kernel_cost.chained(kernel_cost.Work(chains=(path,)), target)),
                                    np.float64(expected), "the path's seconds", roundings=8)
+    with pytest.raises(ValueError):
+        kernel_cost.Chain(copies=1, copy_bytes=8192)
 
 
 def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():

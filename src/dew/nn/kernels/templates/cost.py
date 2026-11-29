@@ -84,11 +84,14 @@ class Chain:
     reductions (`span`, each `GpuTarget.kernel_step_seconds`), the warpgroup products it waits on (`products`)
     and their columns (`columns`, each a 16-bit step of 64 of their depth), its warpgroups' barrier round
     trips (`barriers`), the tile copies it waits on (`copies`, their `copy_bytes`) through a ring of
-    `stages`, whose S - 1 steps ahead hide what of a copy a step outlasts, and those it waits on whole
-    (`whole_copies`, their `whole_copy_bytes`: a copy no ring's slot ahead hides, a program's one tile copied
-    before its walk, `then`); and `seconds` already priced, paths of launches one after another each priced
-    at its own rings (`path`), whatever events they were. A walk of K such steps counts K times each and
-    keeps its stages."""
+    `stages`, two or more, whose S - 1 steps ahead hide what of a copy a step outlasts, and those it waits on
+    whole (`whole_copies`, their `whole_copy_bytes`: a copy no slot ahead hides, landing on a barrier of its
+    own or waited at once, `emission._Counting.waited`); and `seconds` already priced, paths of launches one
+    after another each priced at its own rings (`path`), whatever events they were. A walk of K such steps
+    counts K times each and keeps its stages. A ring's copies at one stage are refused (`ValueError`): a
+    path of them followed by a walk's ring read that ring at one stage (row 14308: a GH200 forward's queries'
+    copy read its walk's 256 copies through its three-stage ring as waited whole, its 64-key tiles priced
+    5.64 ms where they ran 1.66)."""
 
     span: float = 0.0
     products: float = 0.0
@@ -101,32 +104,27 @@ class Chain:
     seconds: float = 0.0
     stages: int = 1
 
+    def __post_init__(self):
+        if self.copied and self.stages < 2:
+            raise ValueError(f"a ring's copies through {self.stages} stage hide nothing: whole_copies")
+
     def then(self, other: "Chain") -> "Chain":
         """This path followed by `other`: their events one after another, waited through the one ring a walk's
-        loops share (the shallower one's where both wait on copies through rings apart, which hides less); a
-        copy of one stage beside another's ring waited whole (`whole`), never the ring's depth, which it
-        does not take (row 14308: a GH200 forward's queries' copy before its walk read its walk's 256 copies
-        through its three-stage ring as one stage, its 64-key tiles priced 5.64 ms where they ran 1.66)."""
-        first, second = self, other
-        if first.copied and second.copied and 1 in (first.stages, second.stages):
-            first, second = first.whole(), second.whole()
-        stages = (min(first.stages, second.stages) if first.copied and second.copied
-                  else first.stages if first.copied else second.stages)
-        return Chain(**{name: getattr(first, name) + getattr(second, name) for name in _COUNTED},
-                     stages=stages)
+        loops share (the shallower one's where both wait on copies through rings apart, which hides less)."""
+        stages = (min(self.stages, other.stages) if self.copied and other.copied
+                  else self.stages if self.copied else other.stages)
+        return Chain(**{name: getattr(self, name) + getattr(other, name) for name in _COUNTED}, stages=stages)
 
     def whole(self) -> "Chain":
-        """This path with the copies it waits on through a ring of one stage waited whole: none of them a
-        slot ahead hides (a slot waited on right after its copy, `emission._Counting.waited`)."""
-        if self.stages > 1 or not self.copied:
-            return self
-        return dataclasses.replace(self, copies=0.0, copy_bytes=0.0,
+        """This path with its ring's copies waited whole (a slot waited on right after its own copy, no turn
+        of the ring between, `emission._Counting.waited`)."""
+        return dataclasses.replace(self, copies=0.0, copy_bytes=0.0, stages=1,
                                    whole_copies=self.whole_copies + self.copies,
                                    whole_copy_bytes=self.whole_copy_bytes + self.copy_bytes)
 
     @property
     def copied(self) -> bool:
-        """Whether the path waits on a tile copy through its ring (`stages`)."""
+        """Whether the path waits on a tile copy through a ring (`stages`)."""
         return bool(self.copies or self.copy_bytes)
 
     def times(self, count: float) -> "Chain":

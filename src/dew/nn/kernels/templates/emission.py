@@ -694,7 +694,8 @@ def _shape(equation) -> tuple[int, int, int]:
 def _ring_depth(barrier: jax_core.Var) -> int:
     """The stages of the ring a copy lands in: the barriers of the array it arrives on (`barrier`, one a slot
     of a ring's), whose S - 1 slots ahead hide what of its copy a step outlasts; one where it arrives on a
-    barrier of its own. Priced with none, every waited copy a ring hid read as waited whole (row 4123)."""
+    barrier of its own, a copy waited whole (`Chain.whole_copies`). Priced with none, every waited copy a ring
+    hid read as waited whole (row 4123)."""
     return max(1, math.prod(getattr(barrier.aval, "shape", ()) or (1,)))
 
 
@@ -927,7 +928,9 @@ class _Counting:
             self.landing[barrier(0)] = self.landing.get(barrier(0), Chain()).then(committed)
             self.issued = []
         elif primitive is gpu.copy_gmem_to_smem_p and equation.params.get("has_barrier"):
-            copied = Chain(copies=1, copy_bytes=_copied(equation), stages=_ring_depth(equation.invars[2]))
+            depth, size = _ring_depth(equation.invars[2]), _copied(equation)
+            copied = (Chain(copies=1, copy_bytes=size, stages=depth) if depth > 1
+                      else Chain(whole_copies=1, whole_copy_bytes=size))
             self.landing[barrier(2)] = self.landing.get(barrier(2), Chain()).then(copied)
             params = equation.params
             start = (3 + params["src_transforms_treedef"].num_leaves
@@ -939,7 +942,7 @@ class _Counting:
             waited = _slot(equation.invars[1:1 + equation.params["transforms_treedef"].num_leaves])
             if landed is not None and waited in self.slots.pop(barrier(0), set()):
                 # Waited on the slot it was just copied into: no turn of the ring between, nothing hidden.
-                landed = dataclasses.replace(landed, stages=1).whole()
+                landed = landed.whole()
             arrived = () if landed is not None else self.shared.arrivals.arriving(barrier(0))
             self.add(Work(chains=(landed,) if landed is not None else arrived or (Chain(barriers=1),)))
 

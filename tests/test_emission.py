@@ -843,7 +843,7 @@ def test_a_warpgroup_waits_on_a_copy_its_barrier_lands_or_on_another_warpgroups_
         plgpu.barrier_wait(ready)
 
     assert _waits(copied, plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()) == (
-        (cost.Chain(copies=1, copy_bytes=512),),)
+        (cost.Chain(whole_copies=1, whole_copy_bytes=512),),)
     assert _waits(handed, plgpu.Barrier()) == ((cost.Chain(barriers=1),),)
 
 
@@ -857,8 +857,10 @@ def _ring_trips(ringed) -> tuple:
     return emission.launch_work(launched, Stated(steps=0, bytes_accessed=0)).chains
 
 
-@pytest.mark.parametrize("prefetched, stages", [(True, 3), (False, 1)], ids=["prefetched", "at-once"])
-def test_a_copy_into_a_rings_slot_waits_as_the_ring_hides_it(prefetched, stages):
+@pytest.mark.parametrize("prefetched, waited", [
+    (True, cost.Chain(copies=1, copy_bytes=512, stages=3)),
+    (False, cost.Chain(whole_copies=1, whole_copy_bytes=512))], ids=["prefetched", "at-once"])
+def test_a_copy_into_a_rings_slot_waits_as_the_ring_hides_it(prefetched, waited):
     """Each trip of a loop waiting on its own slot of a ring of three: a copy it issues two slots ahead, the
     ring's first two filled before the loop, a prefetch as deep as the ring, waits as its three stages hide
     it, where one copy landing on its own barrier hides nothing (row 4123: every copy priced waited whole, its
@@ -879,7 +881,7 @@ def test_a_copy_into_a_rings_slot_waits_as_the_ring_hides_it(prefetched, stages)
 
         lax.while_loop(lambda step: step < 4, trip, 0)
 
-    assert _ring_trips(ringed) == (cost.Chain(copies=1, copy_bytes=512, stages=stages),)
+    assert _ring_trips(ringed) == (waited,)
 
 
 def test_a_copy_waited_at_once_on_a_slot_a_captured_scalar_names_waits_whole():
@@ -892,7 +894,7 @@ def test_a_copy_waited_at_once_on_a_slot_a_captured_scalar_names_waits_whole():
         plgpu.copy_gmem_to_smem(out_gmem, tiles.at[slot], ready.at[slot])
         plgpu.barrier_wait(ready.at[slot])
 
-    assert _ring_trips(ringed) == (cost.Chain(copies=1, copy_bytes=512),)
+    assert _ring_trips(ringed) == (cost.Chain(whole_copies=1, whole_copy_bytes=512),)
 
 
 def test_a_copy_one_warpgroup_issues_waits_in_the_warpgroup_that_reads_it():
