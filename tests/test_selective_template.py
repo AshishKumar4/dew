@@ -232,7 +232,7 @@ def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(
     large_input_gates_keep_dx_finite(case, FEWEST_SEEDS)
 
 
-@pytest.mark.check1_shards(seeds=CANCELLING_SEEDS, per_task=48)
+@pytest.mark.check1_shards(seeds=192, per_task=48)
 def test_a_decaying_skip_cancelling_large_input_keeps_dx_finite_interpreted():
     """`large_input_gates_keep_dx_finite` with `A = -3` decaying the skip-cancelling state, over the draws
     its ratio resolves at (`CANCELLING_SEEDS`)."""
