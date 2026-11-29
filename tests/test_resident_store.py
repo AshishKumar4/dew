@@ -167,6 +167,33 @@ def test_a_generation_from_an_unpacked_one_stage_store_packs_its_runs_in_their_b
                       generate(model, variables, [[1, 2, 3, 4]], 6, key=0, sampling=greedy))
 
 
+def test_a_one_stage_fits_store_with_its_biases_on_their_layers_keeps_its_banks_qkv_apart():
+    """A generation over a one-stage fit's store of a biased attention stack, its kernels trained and stacked
+    in the run's bank as its scan reads them and its biases frozen on their stored layers
+    (`dew.training.stages`), keeps its attention's QKV apart, where the bank alone packed the kernels and the
+    layer, biased, read the packed projection with no bias (train 1531's review), packs its MLP's gate and
+    up, which hold no bias, at the bank, and draws what the same weights held a layer at a time draw."""
+    from flax import traverse_util
+
+    from dew.batch import merge
+    from dew.nn.backbones.decoder_stack import stacked_rows
+    from dew.nn.projections import pending
+    from dew.sampling.text import generate
+
+    model = attention_stack().clone(attention_bias=True)
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    flat = traverse_util.flatten_dict(variables["params"])
+    frozen = {path: leaf for path, leaf in flat.items() if "self_attn" in path and path[-1] == "bias"}
+    trained = traverse_util.unflatten_dict({path: leaf for path, leaf in flat.items() if path not in frozen})
+    (site,) = model.stage_sites(variables, 1)
+    store = {"params": merge(site.view.stage_form("params", trained, stacked_rows),
+                             traverse_util.unflatten_dict(frozen))}
+    assert {(group.path[0], group.packed) for group in pending(model, store)} == {("stages", "gate_up_proj")}
+    greedy = Sampling(temperature=0)
+    assert_same_draws(generate(model, store, [[1, 2, 3, 4]], 6, key=0, sampling=greedy),
+                      generate(model, variables, [[1, 2, 3, 4]], 6, key=0, sampling=greedy))
+
+
 def test_a_rule_quantizing_one_layers_queries_packs_no_qkv_of_its_runs_bank():
     """A quantization whose rule selects one later layer's queries alone (`layers_3/self_attn/q_proj`) keeps
     that layer's QKV apart where its store holds the run a layer at a time, the other layers' packing; where

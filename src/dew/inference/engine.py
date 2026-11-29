@@ -77,10 +77,12 @@ def normalized(variables: Variables, source: list) -> Variables:
                              for (_, new), (_, old) in zip(incoming, source, strict=True)])
 
 
-def reloaded(incoming: Variables, served: Variables) -> Variables:
+def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) -> Variables:
     """`incoming`, a tree of `served`'s leaves (`normalized`), copied onto `served`'s placement and
     dtypes, so the caller may donate its buffers right after: `served` its arrays, or their shapes, dtypes
-    and placements alone (`jax.ShapeDtypeStruct`, a released server's, `Server.release`)."""
+    and placements alone (`jax.ShapeDtypeStruct`, a released server's, `Server.release`). `borrowed`, each
+    leaf is placed and cast with no copy of its own, an array already on that placement and in that dtype
+    taken as it is: the caller holds the tree unchanged while it is served (`Server.reload`)."""
     leaves = []
     incoming_leaves, _ = jax.tree_util.tree_flatten_with_path(incoming)
     served_leaves, structure = jax.tree_util.tree_flatten_with_path(served)
@@ -88,13 +90,16 @@ def reloaded(incoming: Variables, served: Variables) -> Variables:
         served_kind = old.dtype if isinstance(old, jax.ShapeDtypeStruct) else jnp.result_type(old)
         placement = old.sharding if isinstance(old, (jax.Array, jax.ShapeDtypeStruct)) else None
         if not isinstance(new, jax.Array):
-            # A host leaf placed once, from a buffer of its own: a placement on a CPU may alias the host
-            # array it is given, which the caller may change after the reload.
-            leaves.append(jax.device_put(np.array(new, dtype=served_kind, copy=True), placement))
+            # A host leaf placed once, from a buffer of its own unless borrowed: a placement on a CPU may
+            # alias the host array it is given, which the caller may change after the reload.
+            host = np.array(new, dtype=served_kind, copy=None if borrowed else True)
+            leaves.append(jax.device_put(host, placement))
             continue
         # A placement can alias a shard of the caller's array; the copy
-        # owns its buffer whatever the caller donates next.
-        leaves.append(jnp.array(jax.device_put(new, placement), dtype=served_kind, copy=True))
+        # owns its buffer whatever the caller donates next, unless borrowed.
+        placed = jax.device_put(new, placement)
+        leaves.append(jnp.asarray(placed, dtype=served_kind) if borrowed
+                      else jnp.array(placed, dtype=served_kind, copy=True))
     return jax.tree.unflatten(structure, leaves)
 
 

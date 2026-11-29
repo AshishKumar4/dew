@@ -117,7 +117,7 @@ from .decoder_fields import refuse_unbuildable, settle_fields, softmax_attention
 from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_collections, split_stages
 from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
-from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, run_period, scan_groups
+from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, scan_groups
 from .looping import run_loop
 
 _INTERMEDIATES = "intermediates"
@@ -1647,69 +1647,38 @@ class CausalTransformer(LinearProducts):
     @nn.nowrap
     def _layer_shapes_at(self, index: int, *, run: int | None = None) -> dict:
         """Layer `index`'s stored variables as shape/dtype structs (`layer_shapes`), skipping captured
-        intermediates, which are outputs a layer never reads (and may hold non-array returns, row 11882)."""
+        intermediates, which are outputs a layer never reads (and may hold non-array returns, row 11882): in
+        each collection the layer's own entry joined with its row of each run that holds it, found through the
+        views the store holds its runs by (`StackView.run_at`) and projected to shapes once, the row's axes
+        dropped. The views are the decoder's banks (`groups`: a store banked by run, a bank beside its
+        layers' rows) and its runs as a stage-local state stacks them, a pipeline's or one stage's, or as one
+        stage's scan reads them (`stage_sites`: a decode cache opened so, `decoder_cache.trunk_cache`, a
+        periodic run's at the layer's position)."""
         if run is None:
             run = next(position for position, (start, count) in enumerate(self.groups)
                        if start <= index < start + count)
-        start, count = self.groups[run]
-        # The banks the run holding the layer keeps, its own alone: a looped pass's view hides the other
-        # spans' (`PassView`), which a whole-stack classification would refuse.
-        banked = self.banked_collections((start, start + count))
-        bank = StackView(self.groups).bank_names()[run]
-        layer = f'layers_{index}'
-        reader = self.variables.get('streaming', {}).get(bank, {}).get('bank')
+        banks = StackView(self.groups)
+        reader = self.variables.get('streaming', {}).get(banks.bank_names()[run], {}).get('bank')
         if reader is not None:
             return reader.shapes()
-        stacked = count > 1
+        layer = f'layers_{index}'
+        sites = self.stage_sites(self.variables, stage_count(self.variables))
+        views = (banks, *(site.view for site in sites))
 
-        def shapes(leaf, drop: bool):
-            return jax.ShapeDtypeStruct(leaf.shape[1:] if drop else leaf.shape, leaf.dtype)
+        def row_shapes(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...]):
+            node = functools.reduce(lambda node, key: node[key], keys, tree)
+            return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[len(rows):], leaf.dtype), node)
 
         variables = {}
         for collection, tree in self.variables.items():
             if collection == _INTERMEDIATES:
                 continue
-            if collection in banked:
-                # A banked cache holds no entry for a layer that caches nothing.
-                if bank in tree:
-                    variables[collection] = jax.tree.map(
-                        functools.partial(shapes, drop=stacked), tree[bank])
-                continue
-            held = {}
-            if stacked and bank in tree:
-                held = jax.tree.map(functools.partial(shapes, drop=True), tree[bank])
-            if layer in tree:
-                held = merge(held, jax.tree.map(functools.partial(shapes, drop=False), tree[layer]))
-            for name, stage in tree.get('stages', {}).items():
-                layers = group_layers(name)
-                # A run that holds the layer: a one-stage run its group stacks, beside the leaves its
-                # stage-local state keeps on the layer itself (a frozen base joined in), or a pipeline's run
-                # where no such layer runs before it.
-                if layers is not None and layers.start == index and (stacked or layer not in tree):
-                    # The stage axis, a run's own layer axis; a periodic run's first layer at its first
-                    # position.
-                    rows = 1 + (len(layers) > 1)
-                    if run_period(self.scan_keys, index, len(layers)) > 1:
-                        stage, rows = stage['layers_0'], 2
-                    held = merge(held, jax.tree.map(
-                        lambda leaf, rows=rows: jax.ShapeDtypeStruct(leaf.shape[rows:], leaf.dtype), stage))
-            for name in tree:
-                layers = group_layers(name)
-                # A run of the one-stage scan that holds the layer under its name (a decode cache opened as
-                # the scan reads it, `decoder_cache.trunk_cache`), read where the run's view holds it, a
-                # periodic run's at the layer's position, its row's axes dropped (`StackView.run_at`).
-                if name == bank or layers is None or len(layers) < 2 or index not in layers:
-                    continue
-                span = (layers.start, len(layers))
-                found = StackView((span,), periods=(run_period(self.scan_keys, *span),)).run_at(tree, layer)
-                if found is not None:
-                    keys, rows = found
-                    position = functools.reduce(lambda node, key: node[key], keys, tree)
-                    held = merge(held, jax.tree.map(
-                        lambda leaf, rows=rows: jax.ShapeDtypeStruct(leaf.shape[len(rows):], leaf.dtype),
-                        position))
-            if held:
-                variables[collection] = held
+            found = (view.run_at(tree, layer) for view in views)
+            places = [*([((layer,), ())] if layer in tree else []),
+                      *dict.fromkeys(place for place in found if place is not None)]
+            if places:
+                variables[collection] = functools.reduce(
+                    merge, [row_shapes(tree, keys, rows) for keys, rows in places])
         return variables
 
     @nn.nowrap

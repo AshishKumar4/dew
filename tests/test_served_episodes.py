@@ -19,6 +19,7 @@ from dew.inference.serving import PagedKV
 from dew.inference.tasks import TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import ModelInputs, pad_token_rows
+from dew.nn.kernels import generation
 from dew.nn.kv_cache import KVCache
 from dew.objectives.rl import EpisodeCollector
 from dew.objectives.rl.episodes import EpisodeStatus, Observation
@@ -353,7 +354,9 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them():
     released when a cohort's collection returns (`Server.release`), which admits nothing until reloaded: a
     later cohort draws what a fresh collector's own server draws over the same snapshot, every action and
     likelihood (row 14230: a server made a cohort was most of a served cohort's host time). A cohort whose
-    keys another PRNG draws is served by a server made for it, as a fresh collector's is."""
+    keys another PRNG draws, or traced under other kernel choices (its stack run a layer at a time), is
+    served by a server made for it, as a fresh collector's is (train 1531's review: a server made under
+    other trace states was reused)."""
     model = attention_model()
     first, second = (nn.unbox(jax.jit(model.init)(jax.random.key(seed), jnp.ones((1, 2), jnp.int32)))
                      for seed in (0, 1))
@@ -363,10 +366,14 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them():
     assert server is not None and server.released
     with pytest.raises(ValueError):
         server.submit([1, 2], 1, key=0)
-    for prng in ("threefry2x32", "rbg"):
-        with jax.default_prng_impl(prng):
+    contexts = {"the same trace states": lambda: jax.default_prng_impl("threefry2x32"),
+                "another PRNG": lambda: jax.default_prng_impl("rbg"),
+                "a stack a layer at a time": lambda: generation.chosen(layer_scan="plain")}
+    for label, context in contexts.items():
+        with context():
             again = collected(served, second)
             fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second)
-        assert served.served.server.released and (served.served.server is server) == (prng == "threefry2x32")
+        assert served.served.server.released
+        assert (served.served.server is server) == (label == "the same trace states"), label
         for name, held in fresh.items():
-            np.testing.assert_array_equal(again[name], held, err_msg=f"{prng} {name}")
+            np.testing.assert_array_equal(again[name], held, err_msg=f"{label} {name}")

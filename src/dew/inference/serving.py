@@ -909,13 +909,16 @@ class Server:
         """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
         sleeps through the trainer's update (verl's vLLM `sleep`): its cache's pages and row states and its
         copy of the weights, each prefix page forgotten; what it planned and compiled it keeps. Refused while
-        a request runs or waits, and, as `reload`, not thread-safe against `step` or a request's admission,
+        a request runs or waits on any process the server spans, every process taking the release together,
+        and, as `reload`, not thread-safe against `step` or a request's admission,
         which the caller serializes it with. A released server admits no request until `reload` hands it
         weights, its cache opened anew: an episode collector's served cohorts, one server reloaded with each
         cohort's snapshot (`dew.objectives.rl.EpisodeCollector.cache`)."""
-        if self.busy:
-            raise ValueError("a server releases its cache and weights with no request running or waiting; "
-                             "settle them (run) first")
+        # A server over several processes releases with no request on any of them, where one releasing
+        # alone beside a process still holding one discarded the buffers their next step reads.
+        if not self.idle():
+            raise ValueError("a server releases its cache and weights with no request running or waiting on "
+                             "any process it spans; settle them (run) first")
         # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
         # weights by.
         self.variables = _abstract(self.variables)
@@ -925,6 +928,11 @@ class Server:
         self._states = self._host = self._host_states = None
         self.rows.reloaded()
         self._released = True
+
+    def idle(self) -> bool:
+        """Whether no request waits or runs, and no call's draws wait to be read (`busy`), on any process the
+        server spans: on a mesh over several, every process asks together and hears every one's answer."""
+        return not any(self._agreed("serving idle", lambda: self.busy, bool)[1])
 
     @property
     def released(self) -> bool:
@@ -1178,7 +1186,8 @@ class Server:
         """Whether a request waits or runs, or a call's draws wait to be read."""
         return bool(self._waiting.queue or self._rows or self._pending is not None)
 
-    def reload(self, variables: Variables, progress: Progress | None = None) -> None:
+    def reload(self, variables: Variables, progress: Progress | None = None, *,
+               borrowed: bool = False) -> None:
         """Serve `variables` from the next step on, in place of the current weights, at the run's
         `progress` where one is given (a run's version, `NativeRolloutServer.load`), else at the one it
         served. A progress takes the place of one of its kind: a server built at the run's end serves
@@ -1188,7 +1197,11 @@ class Server:
         that is not floating point must match its dtype too. A floating leaf
         is cast to the served precision, so the compiled step keeps running
         without a recompile. The leaves are copied onto the served placement,
-        so the caller may donate its buffers right after. Running rows keep
+        so the caller may donate its buffers right after; `borrowed`, a leaf
+        already on that placement and in the served dtype is served as it is,
+        for a caller that holds the tree unchanged until the server is
+        released (an episode collector's cohort, run whole between its
+        trainer's updates, `dew.objectives.rl.EpisodeCollector`). Running rows keep
         their cache and draw their next token from the new weights, and
         prefix pages the old weights wrote are no longer shared. `reload` is
         not thread-safe against `step`, so the caller must serialize the two.
@@ -1224,7 +1237,7 @@ class Server:
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).
         packed = pack_projections(incoming, self._weight_groups)
-        self.variables = reloaded(packed, self.variables)
+        self.variables = reloaded(packed, self.variables, borrowed=borrowed)
         if self.prefill_mesh is not None:
             self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)
         if progress is not None:

@@ -235,6 +235,33 @@ def test_a_server_holds_its_weights_at_decoding_storage_and_reloads_into_it():
         assert_same_generation(actual, expected)
 
 
+def test_a_released_server_reloads_weights_it_borrows_where_they_lie():
+    """A released server reloaded with weights it borrows (`reload(..., borrowed=True)`, an episode
+    collector's cohort's snapshot of its trainer's tree, held unchanged while the cohort is served) serves
+    each leaf already on its placement and in its dtype as it is, where a reload of its own places a copy
+    of every leaf (train 1531's review: each later cohort copied its trainer's tree); both draw alike."""
+    model = decoder().clone(max_seq_len=128)
+    init = jax.jit(lambda *args: nn.unbox(model.init(*args)))
+    params = init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    task = TextGeneration(model, params, RunProcessor(Digits()),
+                          sampling=Sampling(temperature=0, eos_token_ids=None))
+    trained = jax.tree.map(lambda leaf: leaf * 1.5, params)
+
+    def buffers(tree) -> set[int]:
+        return {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(tree)}
+
+    shared, drawn = {}, {}
+    for borrowed in (True, False):
+        server = Server.from_task(task, slots=2, capacity=128)
+        server.release()
+        server.reload(trained, borrowed=borrowed)
+        shared[borrowed] = buffers(server.variables) & buffers(trained)
+        drawn[borrowed] = server([[3, 4, 5]], 5, key=3)
+    assert shared[True] and not shared[False], shared
+    for actual, expected in zip(drawn[True], drawn[False], strict=True):
+        assert_same_generation(actual, expected)
+
+
 def test_a_dropped_server_frees_its_weights_without_a_collection():
     """A server and its task, once their last references go, free their weights, the packed copy
     the server serves included, with the cyclic collector off: reading which projections the
@@ -1395,6 +1422,25 @@ def test_a_pooled_servers_host_tier_reads_each_processs_prefix_back_from_its_own
     single = run_worker("pooled_host_tier", tmp_path / "single.json", script=worker, fsdp_size=1, devices=1)
     assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
     assert [report["shared"] for report in reports] == [8, 8]
+
+
+@pytest.mark.distributed
+def test_a_pooled_server_releases_only_with_no_request_on_any_process(tmp_path):
+    """One server over a mesh that spans two processes, a request queued on the first alone: a release every
+    process asks for is refused on both, where the second, holding none, released alone and its next step,
+    which the first's request takes the pool through, read the buffers it discarded (train 1531's review);
+    settled by the pool's run, the server releases on both, reloads the weights it served and serves the
+    request again as it served it."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    worker = Path(__file__).with_name("serving_worker.py")
+    reports = run_pool("pooled_release", tmp_path / "pool", 2, script=worker, devices=1, fsdp_size=2,
+                       timeout=300)
+    assert [report["refused"] for report in reports] == [True, True]
+    assert len(reports[0]["drawn"]) == 1 and reports[0]["again"] == reports[0]["drawn"]
+    assert reports[1]["drawn"] == reports[1]["again"] == []
 
 
 @pytest.mark.parametrize("chunk", [None, 16], ids=["whole", "in-pieces-past-the-prompt"])

@@ -491,25 +491,28 @@ cache would hand a later plain call of the same shapes, and a plain trace a
 quantized call. In this context their traces are kept apart."""
 
 
-def carried() -> Callable[[], contextlib.AbstractContextManager[None]]:
-    """This thread's trace-affecting states as they stand (every context of Dew's but those a trace records
-    into, `RECORDING`, and every setting of JAX's that holds
-    per thread, its matmul precision and x64 among them),
-    entered again by what this returns in another thread: a run's numerics and kernel choices
-    (`dew.config.RunConfig.traced`) among them, so a program it traces there is the one its loop traces,
-    under the same keys."""
+def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManager[None]], object], ...]:
+    """This thread's trace-affecting states as they stand, each beside its value: every context of Dew's but
+    those a trace records into (`RECORDING`), and every setting of JAX's that holds per thread, its matmul
+    precision, x64, PRNG implementation and default device among them. Two threads under equal states trace
+    one program alike; `carried` enters them again in another thread."""
     from jax._src import config
 
-    held = [(context, context.value) for context in _CONTEXTS if context not in RECORDING]
-    states = [(state, state.value) for name, state in config.config._value_holders.items()
-              if isinstance(state, config.State) and name not in UNCACHED]
+    return (*((context, context.value) for context in _CONTEXTS if context not in RECORDING),
+            *((state, state.value) for name, state in config.config._value_holders.items()
+              if isinstance(state, config.State) and name not in UNCACHED))
+
+
+def carried() -> Callable[[], contextlib.AbstractContextManager[None]]:
+    """This thread's trace-affecting states as they stand (`trace_states`), entered again by what this
+    returns in another thread: a run's numerics and kernel choices (`dew.config.RunConfig.traced`) among
+    them, so a program it traces there is the one its loop traces, under the same keys."""
+    held = trace_states()
 
     @contextlib.contextmanager
     def entered() -> Iterator[None]:
         with contextlib.ExitStack() as stack:
-            for context, value in held:
-                stack.enter_context(context(value))
-            for state, value in states:
+            for state, value in held:
                 stack.enter_context(state(value))
             yield
 
