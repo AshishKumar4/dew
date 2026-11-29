@@ -1520,11 +1520,12 @@ class TextGeneration(_NativeTextTask):
         inputs = prepared_inputs(None, example, images=None)
         # A store whose runs are stacked (`projections.staged_owned`) quantizes on its stored layers, each
         # row read where a rule quantizes it alone (`StoredRow`); its rows then stack again, the quantized
-        # ones (the quantization's own) through the host, and a run's rows left as stored are its bank.
+        # ones (the quantization's own) through the host, a run's rows left as stored its bank, and a leaf
+        # this task holds never given up.
         layered = stored_layers(self.model, self.variables, lazily=True)
         model, variables = quantize_for_serving(self.model, layered, spec, inputs.tokens, **inputs.kwargs())
         if layered is not self.variables:
-            variables = staged_owned(model, variables)
+            variables = staged_owned(model, variables, borrowed=self.variables)
         return replace(self, model=model, variables=variables)
 
     @classmethod

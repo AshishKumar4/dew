@@ -135,7 +135,7 @@ def test_a_one_stage_store_beside_its_frozen_base_runs_unrolled_with_the_base():
     held a layer at a time compute, bit for bit, one program over one tree."""
     from dew.batch import FROZEN, merge
     from dew.lora import LoRA
-    from dew.nn.backbones.decoder_stack import stacked_rows
+    from dew.nn.backbones.layer_names import stacked_rows
     from dew.nn.kernels import generation
 
     model = attention_stack()
@@ -180,7 +180,7 @@ def test_a_one_stage_fits_store_split_between_its_bank_and_layers_keeps_its_qkv_
     from flax import traverse_util
 
     from dew.batch import merge
-    from dew.nn.backbones.decoder_stack import stacked_rows
+    from dew.nn.backbones.layer_names import stacked_rows
     from dew.nn.projections import pending
     from dew.sampling.text import generate
 
@@ -367,6 +367,56 @@ def test_a_quantized_stacked_store_shares_the_runs_no_rule_quantizes():
         assert_same_draws(served(prompt, budget, key=index), layered(prompt, budget, key=index))
 
 
+def owned_task(model: CausalTransformer, variables) -> TextGeneration:
+    """A greedy task over a copy of `variables` it owns, as a load holds them (`projections.packed_owned`,
+    `projections.staged_owned`): packed, its runs stacked by stage."""
+    from dew.nn.projections import packed_owned, staged_owned
+
+    owned = staged_owned(model, packed_owned(model, jax.tree.map(jnp.array, variables)))
+    return TextGeneration(model, owned, RunProcessor(Digits()),
+                          sampling=Sampling(temperature=0, eos_token_ids=EOS))
+
+
+def test_quantizing_a_mixed_store_gives_up_none_of_its_tasks_arrays():
+    """A task over a store a one-stage fit holds (its blocks stacked by stage, its other leaves on their
+    layers beside them, `mixed_store`), quantized by a rule naming its MLPs: the quantization gives up
+    none of the arrays the task holds (the leaves on its layers it stacks where they lie), and the task
+    draws after it as it drew before."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    model = attention_stack()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    task = TextGeneration(model, mixed_store(model, variables), RunProcessor(Digits()),
+                          sampling=Sampling(temperature=0, eos_token_ids=EOS))
+    before = [task(prompt, budget, key=index)
+              for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    task.quantized(Quantization(weight_only=True, patterns=(".*/mlp/.*_proj",)))
+    held = [leaf for leaf in jax.tree.leaves(task.variables) if isinstance(leaf, jax.Array)]
+    assert not any(leaf.is_deleted() for leaf in held)
+    for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+        assert_same_generation(task(prompt, budget, key=index), before[index])
+
+
+def test_a_rule_naming_one_layer_quantizes_a_stacked_store_into_arrays():
+    """A loaded task's stacked store quantized by a rule naming one layer's down projection: that layer
+    leaves its run, and the layers left as stored hold arrays (`layer_names.materialized`), no row read as it
+    is read (`StoredRow`), which a program would not take; the task draws what the same quantization of the
+    store held a layer at a time draws."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    model = attention_stack()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    spec = Quantization(weight_only=True, patterns=("layers_0/mlp/down_proj",))
+    served = owned_task(model, variables).quantized(spec)
+    assert all(isinstance(leaf, (jax.Array, np.ndarray)) for leaf in jax.tree.leaves(served.variables))
+    layered = TextGeneration(model, variables, RunProcessor(Digits()),
+                             sampling=Sampling(temperature=0, eos_token_ids=EOS)).quantized(spec)
+    for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+        assert_same_draws(served(prompt, budget, key=index), layered(prompt, budget, key=index))
+
+
 def test_a_reload_refuses_unlike_layers_before_its_runs_stack():
     """A server over a host store, its runs held stacked as its scan reads them, refuses a reload whose
     layers' down projections hold integers in one layer and floats in the next, as it refuses one such leaf
@@ -389,7 +439,7 @@ def mixed_store(model: CausalTransformer, variables) -> dict:
     """`variables` as a one-stage fit that trains the blocks alone holds them, joined into its parameters: the
     blocks stacked by stage (`StackView.stage_form`), every other leaf on its layer beside them, as its frozen
     base is held (`dew.training.stages`)."""
-    from dew.nn.backbones.decoder_stack import stacked_rows
+    from dew.nn.backbones.layer_names import stacked_rows
 
     (site,) = model.stage_sites(variables, 1)
     params = dict(variables["params"])
@@ -403,7 +453,7 @@ def mixed_store(model: CausalTransformer, variables) -> dict:
 def pipelined_store(model: CausalTransformer, variables) -> dict:
     """`variables` stacked over two pipeline stages, as a pipelined fit's state holds them
     (`StackView.stage_form` over `stage_sites` at two stages)."""
-    from dew.nn.backbones.decoder_stack import stacked_rows
+    from dew.nn.backbones.layer_names import stacked_rows
 
     (site,) = model.stage_sites(variables, 2)
     return {**variables, "params": site.view.stage_form("params", dict(variables["params"]), stacked_rows)}

@@ -118,10 +118,10 @@ def _layer_rows(path, leaf: jax.Array, shape: tuple[int, ...]) -> list[jax.Array
 
 
 def _stacked_rows(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Array:
-    """`decoder_stack.stacked_rows`, imported where a run is stacked: a run with no stage axis reads none of
+    """`layer_names.stacked_rows`, imported where a run is stacked: a run with no stage axis reads none of
     the decoder stack, as before stage-local storage (the axis registry its modules fill on import declares
     a parameter of another model by its name alone, ledger 1153)."""
-    from dew.nn.backbones.decoder_stack import stacked_rows
+    from dew.nn.backbones.layer_names import stacked_rows
 
     return stacked_rows(rows, shape)
 

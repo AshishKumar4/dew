@@ -55,6 +55,7 @@ from .layer_names import (
     layer_index,
     mapped_leaves,
     on_layers,
+    stacked_rows,
     stage_count,
 )
 from .layer_plan import LayerSpec, run_period
@@ -1079,11 +1080,6 @@ def with_unstacked_axes(tree, count: int):
 def _one_stage(leaf: jax.Array) -> jax.Array:
     """A one-stage state's leaf without its stage axis, a reshape (`StackView.staged_shape`)."""
     return leaf.reshape(leaf.shape[1:])
-
-
-def stacked_rows(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Array:
-    """A run's rows (`StackView.stage_form`'s order) as one array whose leading `shape` they fill."""
-    return jnp.stack(rows).reshape((*shape, *jnp.shape(rows[0])))
 
 
 def _rows_on_stages(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Array:

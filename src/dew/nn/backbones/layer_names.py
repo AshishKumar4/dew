@@ -165,6 +165,18 @@ def deferred(leaf) -> bool:
     return isinstance(leaf, (StoredRow, Deferred))
 
 
+def materialized(tree):
+    """`tree` with each row read as it is read (`StoredRow`) read where its bank lies, a host bank's on the
+    host and a device bank's on its devices: what a store holds of the rows no run stacked again (a layer a
+    quantization split from its run, `dew.inference.tasks.TextGeneration.quantized`), as a program takes
+    arrays alone."""
+    def read(leaf):
+        if not isinstance(leaf, StoredRow):
+            return leaf
+        return np.asarray(leaf) if isinstance(leaf.bank, np.ndarray) else jnp.asarray(leaf)
+    return jax.tree.map(read, tree)
+
+
 def stored_rows(path, leaf, shape: tuple[int, ...]) -> list[StoredRow]:
     """A banked leaf's rows, `StackView.layer_form`'s cut for a reader by layer name (`stored_layers`):
     each a `StoredRow`, read only as it is read."""

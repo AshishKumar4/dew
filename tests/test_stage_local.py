@@ -30,7 +30,7 @@ from dew.data.dataset import Loader
 from dew.decision.layout import SegmentLayout
 from dew.distributed.batches import shard_batch
 from dew.lora import Adapter, LoRA
-from dew.nn.backbones.decoder_stack import stacked_rows
+from dew.nn.backbones.layer_names import stacked_rows
 from dew.objectives.lm import LMObjective
 from dew.optim import (
     Adam,

@@ -22,8 +22,8 @@ from test_level_stacking import (
     stacked,
 )
 
-from dew.nn.backbones.decoder_stack import Loop, StackView, stacked_rows
-from dew.nn.backbones.layer_names import array_rows, on_layers
+from dew.nn.backbones.decoder_stack import Loop, StackView
+from dew.nn.backbones.layer_names import array_rows, on_layers, stacked_rows
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.adaptation import ChunkAdaptation
 

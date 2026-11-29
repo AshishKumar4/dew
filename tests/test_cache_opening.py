@@ -13,7 +13,8 @@ from test_mixers import COMPRESSED, KIND_FIELDS, tiny
 
 from dew.inference.banks import HeldBanks
 from dew.nn.backbones.causal_transformer import LayerKind
-from dew.nn.backbones.decoder_stack import Loop, stacked_rows
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.layer_names import stacked_rows
 from dew.registry import mixers
 
 ROWS, PROMPT = 2, 4
