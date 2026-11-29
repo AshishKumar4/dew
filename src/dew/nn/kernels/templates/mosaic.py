@@ -2244,10 +2244,12 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     """The compute roles a program may take (sm90 two warpgroups, sm80 one)."""
 
     step_control: tuple[float, float] | None = None
-    """The instructions a consumer's warp and a producer's warp issue a step of a walk beside its body's
-    arithmetic and products: its loop's control, its ring's waits and arrivals, its products' fences,
-    descriptors and waits, as its lowering emits them (`cost.Stated.step_control`, `Work.control`), measured
-    from a kernel's executed SASS; None where unmeasured, its walks' control unpriced."""
+    """The instructions a consumer's warp issues a step of the attention forward's walk and a producer's warp
+    a tile it streams, beside its body's arithmetic and products: its loop's control, its ring's waits and
+    arrivals, its products' fences, descriptors and waits, as its lowering emits them, measured from that
+    launch's executed SASS (`attention_mosaic_program.stated`'s `control`, `cost.Work.control`); None where
+    unmeasured, its walks' control unpriced. Another template's walk (a GEMM's, a recurrence's) its own,
+    unmeasured."""
 
     @property
     def shared_consumers(self) -> int:

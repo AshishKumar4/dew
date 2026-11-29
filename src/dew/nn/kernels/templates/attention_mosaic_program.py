@@ -1324,10 +1324,22 @@ class TileWalk(NamedTuple):
     splits: int = 1
 
 
-def walks(spec: algebra.Forward, tile_walk: TileWalk) -> tuple[int, int, int] | None:
-    """The steps a launch walking `tile_walk` takes, every consumer's of a head, the steps the longest of
-    its programs walks, and the steps of tiles its query blocks see whole (`_whole_tiles`; none of a key
-    block's walk, `keyed`), from one traversal of its holders' tiles (`_tile_ranges`). Its steps: each tile
+class Walked(NamedTuple):
+    """A launch's walk counted from one traversal of its holders' tiles (`walks`): the steps it takes, every
+    consumer's of a head (`steps`), the steps the longest of its programs walks (`longest`), the tiles its
+    programs stream, each program's slices' union (`streamed`: its producer's steps), and the steps of tiles
+    its query blocks see whole (`whole`, `seen_whole`), where asked (else 0)."""
+
+    steps: int
+    longest: int
+    streamed: int
+    whole: int
+
+
+def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) -> Walked | None:
+    """A launch walking `tile_walk` counted (`Walked`), from one traversal of its holders' tiles
+    (`_tile_ranges`), with its query blocks' whole tiles' steps where `whole` (a query block's walk). Its
+    steps: each tile
     holding a pair its call's form reaches, whole, the first key aligned to the first query, as its program
     reads them (a query block's key tiles up to its diagonal, `_Program.walked`, or a key block's query tiles
     from it, `_Program.readers`): every padded row's (a padded consumer walks its keys as a real one does), a
@@ -1345,12 +1357,16 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk) -> tuple[int, int, int] | 
     ranges = _tile_ranges(spec, tile_walk)
     if ranges is None:
         return None
-    holders, splits = tile_walk.holders, tile_walk.splits
-    steps = longest = whole = 0
+    if whole and tile_walk.keyed:
+        raise ValueError("a key block's walk sees its tiles whole by `whole_run`'s run, which `walks` "
+                         "does not count")
+    (block_q, block_k), (holders, splits) = tile_walk.blocks, (tile_walk.holders, tile_walk.splits)
+    steps = longest = streamed = seen = 0
     for first in range(0, len(ranges), holders):
         program = ranges[first:first + holders]
-        seen = [0 if tile_walk.keyed else _whole_tiles(spec, tile_walk, first + at, hi)
-                for at, (_, hi) in enumerate(program)]
+        counts = [seen_whole(spec.form, (first + at) * block_q, hi, block_q, block_k, spec.keys, spec.queries,
+                             minimum=min, maximum=max, div=operator.floordiv, where=_chosen) if whole else 0
+                  for at, (_, hi) in enumerate(program)]
         for split in range(splits):
             # Each holder's slice first, then the tiles any of them reads, as the kernel streams them
             # (`_Program.reach`, `_streamed`): a common walk's every holder walks them all.
@@ -1358,24 +1374,26 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk) -> tuple[int, int, int] | 
             lo, hi = _streamed(reaches, min, max)
             walked = [(lo, hi)] * len(program) if tile_walk.common else reaches
             steps += sum(stop - start for start, stop in walked)
-            whole += sum(max(0, min(count, stop) - start)
-                         for (start, stop), count in zip(walked, seen, strict=True))
+            seen += sum(max(0, min(count, stop) - start) for (start, stop), count in zip(walked, counts,
+                                                                                         strict=True))
+            streamed += hi - lo
             longest = max(longest, hi - lo)
-    return steps * tile_walk.sharing, longest, whole * tile_walk.sharing
+    return Walked(steps * tile_walk.sharing, longest, streamed, seen * tile_walk.sharing)
 
 
-def _whole_tiles(spec: algebra.Forward, tile_walk: TileWalk, tile: int, hi: int) -> int:
-    """The key tiles from the first that query block `tile` of `tile_walk` sees whole, of the `hi` it walks,
-    as its program reads them (`_Program.whole`, `padded`): those holding the call's keys alone, below its
-    diagonal where causal; none where it holds padding rows."""
-    block_q, block_k = tile_walk.blocks
-    first = tile * block_q
-    if spec.queries is not None and first + block_q > spec.queries:
-        return 0
-    whole = spec.keys // block_k
-    if spec.form == "causal":
-        whole = min(first // block_k, whole)
-    return min(max(whole, 0), hi)
+def seen_whole(form: str, first, walked, block_q: int, block_k: int, keys: int, queries: int | None, *,
+               minimum: Callable = jnp.minimum, maximum: Callable = jnp.maximum, div: Callable = lax.div,
+               where: Callable = jnp.where):
+    """The key tiles from the first that every query of a block of `block_q` from `first` sees whole, of the
+    `walked` it reads, by `minimum`, `maximum`, `div` and `where` (a traced walk's, `_Program.seen_whole`; a
+    price's integers', `walks`): those wholly within the call's `keys` (a padded call's last tiles may all be
+    past them), below its diagonal under the causal `form`; none where the block holds padding rows past the
+    call's `queries` (its padding sees no key, `algebra.seen`; None, a call of whole blocks)."""
+    whole = keys // block_k
+    if form == "causal":
+        whole = minimum(div(first, block_k), whole)
+    whole = minimum(maximum(whole, 0), walked)
+    return whole if queries is None else where(first + block_q > queries, 0, whole)
 
 
 def _tile_ranges(spec: algebra.Forward, tile_walk: TileWalk) -> list[tuple[int, int]] | None:
@@ -1412,23 +1430,25 @@ def _chosen(condition: bool, chosen, otherwise):
     return chosen if condition else otherwise
 
 
-def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk,
-           segmented: bool = False) -> Stated | None:
+def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk, segmented: bool = False,
+           control: tuple[float, float] | None = None) -> Stated | None:
     """A launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`): the steps its walk takes, every head's, and its longest program's (`walks`), its
     bytes each buffer its body touches once, which its count finds (audit C3: a backward's row statistics);
-    and, where its query blocks walk the tiles they see whole apart from their masked ones (`segmented`:
-    `_Program.segmented` of `forward_whole_run`'s run), those two segments' shares of its steps (row 14308).
-    None for a spans call, whose steps no launch knows (`reached`): its cost counts as unsized, never as 0.
-    The model's share of its work the launch declares apart (`modelled`)."""
-    walked = walks(spec, tile_walk)
+    where its query blocks walk the tiles they see whole apart from their masked ones (`segmented`:
+    `_Program.segmented` of `forward_whole_run`'s run), those two segments' shares of its steps; and its
+    walks' own `control` (a consumer's warp's instructions a step and a producer's a tile it streams, its
+    family's measured, `mosaic.Family.step_control`), in issue slots, every warp of each warpgroup's (row
+    14308). None for a spans call, whose steps no launch knows (`reached`): its cost counts as unsized, never
+    as 0. The model's share of its work the launch declares apart (`modelled`)."""
+    walked = walks(spec, tile_walk, whole=segmented)
     if walked is None:
         return None
-    steps, longest, whole = walked
-    if segmented and tile_walk.keyed:
-        raise ValueError("a key block's walk segments by `whole_run`'s run, which `walks` does not count")
-    segments = (whole / steps, 1 - whole / steps) if segmented and steps else None
-    return Stated(steps * batch * heads, longest=longest, segments=segments)
+    segments = ((walked.whole / walked.steps, 1 - walked.whole / walked.steps) if segmented and walked.steps
+                else None)
+    issued = (None if control is None else resources.THREADS * batch * heads
+              * (control[0] * walked.steps + control[1] * walked.streamed))
+    return Stated(walked.steps * batch * heads, longest=walked.longest, segments=segments, control=issued)
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:
@@ -1562,13 +1582,11 @@ class _Program[T: (Tiles, BackwardTiles)]:
                           self.keys)
         return jnp.minimum(hi, self.steps).astype(jnp.int32)
 
-    def whole(self, first, walked):
-        """The tiles every query of the block from `first` sees whole: those wholly within the call's keys
-        (the padded call's last tiles may all be past them), and below its diagonal."""
-        whole = jnp.int32(self.keys // self.tiles.block_k)
-        if self.causal:
-            whole = jnp.minimum(lax.div(first, self.tiles.block_k), whole)
-        return jnp.minimum(jnp.maximum(whole, 0), walked)
+    def seen_whole(self, first, walked):
+        """The tiles from the first that every query of the block from `first` sees whole, of the `walked` it
+        reads (`seen_whole`)."""
+        return seen_whole("causal" if self.causal else "full", first, walked, self.tiles.block_q,
+                          self.tiles.block_k, self.keys, self.queries)
 
     def reach(self, first, spans: _Spans | None, row):
         """The key tiles a query block from `first` reads, `[lo, hi)`, and whether it sees tile `index` whole
@@ -1577,8 +1595,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
         both blocks agree too."""
         if spans is None:
             walked = self.walked(first)
-            # A block holding padding rows is whole nowhere: its padding sees no key (`algebra.seen`).
-            count = jnp.where(self.padded(first), 0, self.whole(first, walked))
+            count = self.seen_whole(first, walked)
             return *self._sliced(jnp.int32(0), walked), lambda index: index < count
         if spans.lo is None or spans.hi is None or spans.full_lo is None or spans.full_hi is None:
             # Read by position (`_spans_of`): no block map.
@@ -1798,8 +1815,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
         come from `reach_segmented`."""
         if spans is not None or not self.causal:
             return None
-        walked = self.walked(first)
-        return None, jnp.where(self.padded(first), jnp.int32(0), self.whole(first, walked))
+        return None, self.seen_whole(first, self.walked(first))
 
     def _first_reader(self, k_first, q_steps: int) -> jax.Array:
         """The first query tile that sees the key block from `k_first` (`first_reader`)."""

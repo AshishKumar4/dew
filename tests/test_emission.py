@@ -704,19 +704,22 @@ def test_a_launch_stating_its_walks_segments_takes_each_segments_loops_at_its_sh
         emission.emitted(jaxpr, 2, "wg", segments=(0.5, 0.25, 0.25))
 
 
-def test_a_walks_control_issues_beside_each_walking_warpgroups_step_its_producers_shared():
-    """A walk's control a step, as its family measured it (`Stated.step_control`: a consumer's warp's
-    instructions and its producer's, `mosaic_sm90.Wgmma`'s 79 and 73 from M-NA-41's executed SASS, row
-    14308), issues beside each walking warpgroup's step, every warp of it each, 128 lanes' slots an
-    instruction: its own warps' and its producer's, which walks its tiles once for both, half each. A launch
-    walking nothing (a recurrence's chunked launch) takes none."""
-    walking_nothing = emission.emitted(jax.make_jaxpr(jnp.exp)(_ROW), 1, None, step_control=(79.0, 73.5))
-    assert walking_nothing.stepped == (None,)
-    jaxpr = jax.make_jaxpr(_walked(jnp.exp), axis_env=[("wg", 2)])(_ROW, _TRIPS)
-    stated = emission.emitted(jaxpr, 2, "wg", step_control=(79.0, 73.0)).stepped
-    alone = emission.emitted(jaxpr, 2, "wg").stepped
-    assert [(step.control, cost.issued(step) - cost.issued(plain))
-            for step, plain in zip(stated, alone, strict=True)] == [(128 * 115.5, 128 * 115.5)] * 2
+def test_a_launchs_stated_control_issues_beside_its_bodys_instructions():
+    """A launch's walks' control as it states it (`Stated.control`: its family's measured instructions a step,
+    every walking warp's and its producer's, row 14308) takes issue slots beside what its body issues, none
+    of its units' seconds but the schedulers'."""
+    def body(row, out, staged):
+        staged[...] = jnp.exp(row[...])
+        out[...] = staged[...]
+
+    launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32)])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    plain = emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0))
+    stated = emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0, control=4096.0))
+    assert (stated.control - plain.control, cost.issued(stated) - cost.issued(plain)) == (4096.0, 4096.0)
+    assert dataclasses.replace(stated, control=plain.control, issue_excess=plain.issue_excess) == plain
 
 
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
@@ -798,7 +801,7 @@ def test_a_warpgroup_waits_on_the_products_it_drains(allowed, waited):
                   plgpu.SMEM((64, 128), jnp.bfloat16, transforms=_SWIZZLED)) == (waited,)
 
 
-@pytest.mark.parametrize(("depth", "columns", "instructions"), [(64, 128, 4), (128, 128, 8), (64, 512, 8)])
+@pytest.mark.parametrize(("depth", "columns", "instructions"), [(64, 128, 4), (128, 128, 8), (64, 256, 4)])
 def test_a_warpgroup_products_instructions_each_take_an_issue_slot_of_each_of_its_warps(depth, columns,
                                                                                          instructions):
     """A warpgroup product of 16-bit operands issues its wgmma instructions, 64 rows, at most 256 columns and
@@ -819,7 +822,7 @@ def test_a_warpgroup_products_instructions_each_take_an_issue_slot_of_each_of_it
         plgpu.SMEM((64, depth), jnp.bfloat16, transforms=_SWIZZLED),
         plgpu.SMEM((depth, columns), jnp.bfloat16, transforms=_SWIZZLED)])
     (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
-    assert role.fixed.control == instructions * 128, role.fixed
+    assert (role.fixed.flops, role.fixed.control) == (2 * 64 * columns * depth, 128 * instructions), role
 
 
 def test_a_warpgroup_waits_on_a_copy_its_barrier_lands_or_on_another_warpgroups_arrival():

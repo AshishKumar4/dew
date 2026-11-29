@@ -101,9 +101,6 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             raise ValueError(f"{self.name} launches a cluster of at most {self.cluster}, not {cluster}")
         compiled = self.compiled_with(approx_math=approx_math)
         assert isinstance(compiled, plgpu.CompilerParams), "a ring family's kernels are Mosaic GPU's"
-        if isinstance(cost, Stated) and self.step_control is not None:
-            # Its walk's control a step, as its lowering emits it (`Family.step_control`).
-            cost = dataclasses.replace(cost, step_control=self.step_control)
         return kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names,
                       warpgroups=self.warpgroups(consumers, joined), family=self.name, interpret=interpret,
                       name=name, cluster=cluster, cost=cost, model_flops=model_flops, prefetched=prefetched,
