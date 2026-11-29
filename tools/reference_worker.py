@@ -1,7 +1,7 @@
 """The protocol a recorder and a reference's worker speak (tools/dreamerv3_worker.py, tools/kimi_worker.py,
-tools/maxtext_worker.py, tools/mamba_selective_reference.py, tools/fla_gdn_reference.py,
-tools/remote_code_reference.py, tools/llada_moe_reference.py), the worker run in the reference's own
-environment, which holds no Dew.
+tools/maxtext_worker.py, tools/mamba_selective_reference.py, tools/mamba_ssd_worker.py,
+tools/fla_gdn_reference.py, tools/remote_code_reference.py, tools/llada_moe_reference.py), the worker run in
+the reference's own environment, which holds no Dew.
 
 A request is a dict of arrays and an answer is one, as the worker's `run` gives it: a caller's options (a
 dtype, a site) ride among the arrays as 0-d arrays. A worker's first line says it is ready, which carrier
