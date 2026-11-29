@@ -324,7 +324,8 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                            reduces=True, reducing_warpgroups=consumers,
                            producer=tiles.producers.of(LINEAR_CE), shared=shared, moves=MOVES,
                            model_flops=flops,
-                           cost=walk_cost(walked_shares(tiles, total_tiles), steps, *operands, *summary_type))
+                           cost=walk_cost(walked_shares(tiles, total_tiles), steps, *operands, *summary_type,
+                                          tiles=total_tiles))
     return kernel(*operands)
 
 
