@@ -366,9 +366,10 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them():
     assert server is not None and server.released
     with pytest.raises(ValueError):
         server.submit([1, 2], 1, key=0)
+    # A stack a layer at a time after a cohort the first's server served again: a server reused there is it.
     contexts = {"the same trace states": lambda: jax.default_prng_impl("threefry2x32"),
-                "another PRNG": lambda: jax.default_prng_impl("rbg"),
-                "a stack a layer at a time": lambda: generation.chosen(layer_scan="plain")}
+                "a stack a layer at a time": lambda: generation.chosen(layer_scan="plain"),
+                "another PRNG": lambda: jax.default_prng_impl("rbg")}
     for label, context in contexts.items():
         with context():
             again = collected(served, second)
