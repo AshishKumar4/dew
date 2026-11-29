@@ -239,8 +239,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                   self._epilogue_registers(ba, config, stored, target)]
         rewrite_need = family.scalar_registers() + prologue if rewrite_role else 0
         held_second = -(-config.share * family.chunk_columns(config.block_n) // resources.THREADS)
-        second = held_second if ba.arguments.get('paired') is not None else 0
-        plain += second
+        paired = ba.arguments.get('paired') is not None
+        second = held_second if paired else 0
+        # A paired hook read out of tensor memory a chunk at a time (`Tcgen05Issuer.chunks`) runs on one chunk
+        # of both accumulators while the next chunk's are loaded: under JAX 0.12.1.post4's ptxas an sm100
+        # SwiGLU pair at 128 x 128 (two chunks) spilled 28 bytes at its 248 registers, its model 176, where
+        # one chunk (128 x 64) and the unhooked pair at two compiled spill-free (pin4e).
+        loading = (2 * held_second if paired and ba.arguments['hooks'].epilogue is not None
+                   and family.chunk_columns(columns) < columns else 0)
+        plain += second + loading
         if ba.arguments.get('exact_sums') and family.sums_in_persist:
             chunk = -(-config.share * family.chunk_columns(columns) // resources.THREADS)
             return max(2 * chunk + resources.CONTROL_REGISTERS, plain + max(phases), rewrite_need)
