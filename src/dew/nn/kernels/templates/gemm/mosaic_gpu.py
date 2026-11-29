@@ -163,6 +163,9 @@ class Allocations:
     `mosaic.Family.streams`' `gathered`): their load barriers its family's own (`gathered.ring`'s 8-byte
     words at a 1024-byte alignment, which the planner counted as plain barriers: 976 bytes short of a B200's
     gathered input gradient's, row 5358, and of its gathered kernel gradients')."""
+    summed: bool = False
+    """Whether its launch sums its products into its outputs' tiles in place across its steps (`tgmm`'s), so
+    a core holding its values in scratch memory holds each once more (`Issuer.value_scratch`'s `summed`)."""
 
     def scope(self, family: mosaic.Family, tiles: "Tiles", steps: int | None = None,
               rewritten: bool = False, *, reduces: bool = False,
@@ -182,7 +185,7 @@ class Allocations:
                                  joined=operand_streams(rewritten))
         held, walks = family.lifetimes(streams, steps)
         # A core holding its values in scratch memory holds them beside (`mosaic.Issuer.value_scratch`).
-        values = family.value_scratch(self.blocks, self.outputs)
+        values = family.value_scratch(self.blocks, self.outputs, summed=self.outputs if self.summed else ())
         if walks:
             return resources.Scope(program=(*held, self.staged, persisted, values), walks=walks,
                                    after=tuple((buffer.shape, buffer.dtype) for buffer in staging),
@@ -303,7 +306,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     # (`tile_columns`), each stream's slot a multiprocessor's block.
     return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
                        (((tiles.share, tile_columns(tiles, family)), jnp.dtype(out_dtype)),),
-                       () if gathered[1] else ('ring_1',), () if interpret else _tgmm_rings(gathered))
+                       () if gathered[1] else ('ring_1',), () if interpret else _tgmm_rings(gathered),
+                       summed=True)
 
 
 def _stepped(family: mosaic.Family, axes_of: tuple, stepping: str) -> tuple[tuple, tuple, tuple]:
