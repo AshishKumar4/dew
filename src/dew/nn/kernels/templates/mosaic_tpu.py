@@ -418,7 +418,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                     return self.walk(opened, persistent.segmented(step, steps), start, shapes, interpret,
                                      initial=initial)
 
-                walk = persistent.TileWalk(walked)
+                walk = persistent.PersistentWalk(walked)
 
                 def run_tile(walk, *, active: bool):
                     finish(0, tile, issue(0, tile, walk, active=active), store, active=active)

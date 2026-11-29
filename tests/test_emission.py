@@ -2244,27 +2244,29 @@ def test_a_buffer_a_loops_first_trip_alone_reads_is_moved():
     assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 1024 + 512
 
 
-def test_a_clusters_ctas_each_count_their_own_work_and_the_leaders_alone_once():
-    """A launch of two clusters of two CTAs (a tcgen05 pair's), each CTA finishing its own 128-wide row a
-    tile (a persistent tile loop's exponentials) and the cluster's leader alone taking a row's square roots:
-    each CTA counted at its place in the cluster, three stated tiles' finishes are both CTAs' (3 x 2 x 128)
-    and the leader's square roots each cluster's once (2 x 128), where one CTA counted alone took half the
-    finishes and its leader's branch at every CTA; its programs the launch's four CTAs (row 14275)."""
-    def body(out, staged):
-        del out
+def test_a_buffer_a_loops_odd_last_trip_alone_reads_is_moved():
+    """A buffer a loop of no walk reads on its last trip alone where that trip is odd (its place and its
+    parity decide it), stating no bytes, is moved once beside its row and output, 1,024 bytes of a 256-wide
+    row (Train 1527's review, K-F3: the endpoint trips were tried at even parity alone)."""
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
 
-        def visit(index, carry):
-            persistent.tile_index(index)
-            staged[...] = jnp.exp(staged[...])
+    def body(row, other, out, staged, wide, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def trip(index, carry):
+            def odd():
+                lax.cond(index % 2 == 1, lambda: _read(other, wide, barrier), lambda: None)
+
+            lax.cond(index + 1 < trips, lambda: None, odd)
             return carry
 
-        lax.fori_loop(0, staged[0].astype(jnp.int32), visit, 0)
-        pl.when(lax.axis_index("cluster") == 0)(lambda: staged.__setitem__(..., jnp.sqrt(staged[...])))
+        lax.fori_loop(0, trips, trip, 0)
+        _stored(staged, out)
 
-    launch = plgpu.kernel(body, out_type=_ROW, grid=(2,), grid_names=("programs",), cluster=(2,),
-                          cluster_names=("cluster",), num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32)])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)().jaxpr)
+    launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
-    assert emission.launch_work(kernel, Stated(steps=0, tiles=3)).exponentials == (3 * 2 + 2) * 128
-    assert emission.launch_programs(kernel) == 4
+    assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 1024 + 512

@@ -7,7 +7,7 @@ them). The families and walks that compose them are `mosaic`'s."""
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import jax
@@ -261,11 +261,18 @@ def loads(rings: dict, counter, scheduled, done, *, once: dict | None = None) ->
                    lambda name, ring: ring.viewed(fixed[name], step), ahead)
 
 
-def loaded_once(rings: dict, views: dict, counter=0) -> None:
+def loaded_once(rings: dict, views: Mapping, counter=0) -> None:
     """A producer's loads of a walk's once streams (`Walk.once`): each its block, which every step reads,
-    into its one-deep ring's slot at `counter` (a persistent tile's turn, `loads`; a walk's one, 0)."""
-    for name, ring in rings.items():
-        ring.load(ring.turn(counter), ring.viewed(views[name], 0))
+    into its one-deep ring's slot at `counter` (a persistent tile's turn, `loads`; a walk's one, 0), a barrier
+    pair at a time (`stepped_in`: a joined pair's slot freed once, the review of K01-87)."""
+    stepped_in(rings, lambda name, ring: ring.turn(counter), lambda name, ring: ring.viewed(views[name], 0))
+
+
+def released_once(rings: dict, counter) -> None:
+    """A walk's once streams' slots at `counter` given back after its last step (`loaded_once`'s), once a
+    barrier pair (`released`: a joined pair's one release barrier arrived at once, the review of K01-87)."""
+    if rings:
+        released(rings, next(iter(rings.values())).turn(counter))
 
 
 def streamed(rings: tuple, views, lo, hi, *, counted=0) -> None:

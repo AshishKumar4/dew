@@ -4,7 +4,7 @@ toolkit (its `Family`, walk, loads and stores)."""
 
 import dataclasses
 import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -41,6 +41,7 @@ from dew.nn.kernels.templates.rings import (
     opened_joined,
     passed,
     released,
+    released_once,
     streamed,
 )
 from dew.nn.kernels.templates.stores import Output, Scattered, output_staging, staged_chunks
@@ -251,10 +252,10 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         return run
 
-    def _tile_once(self, held: dict[str, Ring], views: dict, done, wg) -> tuple[Callable, Callable] | None:
-        """Consumer `wg`'s once streams of a persistent tile at its turn `done` (`TileWalk`'s): its slots'
-        acquisition, loaded by the producer (`rings.loads`), and their release after its walk; None where the
-        tile holds none."""
+    def _tile_once(self, held: dict[str, Ring], views: Mapping, done, wg) -> tuple[Callable, Callable] | None:
+        """Consumer `wg`'s once streams of a persistent tile at its turn `done` (`PersistentWalk`'s): its
+        slots' acquisition, loaded by the producer (`rings.loads`), and their release after its walk; None
+        where the tile holds none."""
         del views, wg
         if not held:
             return None
@@ -263,8 +264,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             return {name: ring.acquire(ring.turn(done)) for name, ring in held.items()}
 
         def release() -> None:
-            for ring in held.values():
-                ring.release(ring.turn(done))
+            released_once(held, done)
 
         return acquire, release
 
@@ -291,20 +291,20 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     def _tile_walk(self, rings: dict[str, Ring], counter, steps, views: dict, wg, *, interpret: bool,
                    in_flight: int, unrolled: bool,
-                   once: tuple[Callable, Callable] | None = None) -> persistent.TileWalk:
-        """`persist`'s walk of one tile's `steps` for consumer `wg` (`persistent.TileWalk`: its one step or
-        its segments), the rings at `counter`, each step's index counted from the tile's first, over the
+                   once: tuple[Callable, Callable] | None = None) -> persistent.PersistentWalk:
+        """`persist`'s walk of one tile's `steps` for consumer `wg` (`persistent.PersistentWalk`: its one step
+        or its segments), the rings at `counter`, each step's index counted from the tile's first, over the
         streams the layout gives the tile (`_tile_streams`), its `once` slots acquired and released
         (`_tile_once`)."""
         streams = self._tile_streams(rings, counter, steps, views, wg)
 
         def walk(step, start, shapes, *, initial=None):
-            segments = persistent.shifted(persistent.segmented(step, steps), counter)
+            segments = persistent.at_counter(persistent.segmented(step, steps), counter)
             return self.walk(streams, segments, start, shapes, interpret, in_flight=in_flight,
                              initial=initial, unrolled=unrolled)
 
         acquire, release = once if once is not None else (None, None)
-        return persistent.TileWalk(walk, acquire=acquire, release=release)
+        return persistent.PersistentWalk(walk, acquire=acquire, release=release)
 
     def _tile_streams(self, rings: dict[str, Ring], counter, steps, views: dict,
                       wg) -> "dict[str, Ring] | Feed":

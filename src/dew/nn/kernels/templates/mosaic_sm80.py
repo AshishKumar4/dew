@@ -1195,7 +1195,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None) -> None:
+                once: Pipeline | None = None) -> None:
         del producer  # no producer role of its own
         self.pingponged(pingpong)
         if once is not None:
@@ -1261,7 +1261,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                                  persistent.segmented(step, scheduled.steps), start, shapes, interpret,
                                  initial=initial, prefetch=prefetch)
 
-            return persistent.TileWalk(walk)
+            return persistent.PersistentWalk(walk)
 
         persistent.consumed(self, tiles, schedule, issue, finished, store, index, walking, axis=axis)
 
