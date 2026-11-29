@@ -526,12 +526,14 @@ def split_walk(tiles: "Tiles", *, groups: int, rows: int, depth: int, width: int
                partial_bytes: float | None = None) -> SplitWalk | None:
     """Dew: the walk `split_count` prices at `tiles` (its arguments'), None where the device states no rate
     or the call has no whole tile: its wave every program a multiprocessor runs at once, its output tiles
-    each program's (a pair's CTA's its rows by the pair's columns, `tile_columns`), `step_seconds` a step at
-    the multiprocessor's whole rate (`SplitWalk.walk` shares it among the programs running), its output
-    stored at `stored` bytes an element (`SplitWalk.seconds`, rows 10151, 12006)."""
+    each program's (a pair's CTA's its rows by the pair's columns, `tile_columns`; a cluster's CTAs each a
+    row tile of the cluster's, `tile_rows`, as `mosaic_gpu.gmm` and `tgmm` grid them: a pair of 128-row CTAs
+    over 257 rows walks four, its last a padded partner's, row 14304), `step_seconds` a step at the
+    multiprocessor's whole rate (`SplitWalk.walk` shares it among the programs running), its output stored
+    at `stored` bytes an element (`SplitWalk.seconds`, rows 10151, 12006)."""
     family = family_of(tiles, jnp.bfloat16, target)
     columns = tile_columns(tiles, family)
-    grid_m, grid_n = -(-depth // tiles.block_m), width // columns
+    grid_m, grid_n = tiles.cluster * -(-depth // tile_rows(tiles, family)), width // columns
     output = groups * grid_m * grid_n
     steps = -(-rows // max(groups, 1) // tiles.block_k)
     if step_seconds is None or bandwidth is None or output == 0:
