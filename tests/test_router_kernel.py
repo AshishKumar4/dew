@@ -1,0 +1,118 @@
+"""The MoE router's fused kernel (`dew.nn.kernels.router`, row 14176): a softmax router's choice and weights in one
+Mosaic GPU launch, as `moe.Router` takes it where its selector or a block names it. Its routing on par with
+XLA's router (the matrix's cases, interpreted as their GPUs), its ties broken as XLA's top-k breaks them, its
+refusal of a router that chooses or weighs otherwise, and its one launch compiled for an H100 and an A100
+without a spill."""
+
+import jax
+import jax.numpy as jnp
+import pytest
+import router_matrix
+from generation_support import COMPILES_ON_CPU, interprets
+
+from dew.nn.kernels import generation
+from dew.nn.kernels.router import ROUTER
+from dew.nn.kernels.selection import KernelRefused
+from dew.nn.moe import Router
+
+INTERPRETED = interprets()
+"""The kernel interprets off a GPU, as an H100."""
+
+
+@pytest.mark.parametrize("case", router_matrix.CASES, ids="-".join)
+def test_a_routers_choice_on_the_fused_kernel_is_on_par_with_xlas(case):
+    """`router_matrix.on_par` with each case interpreted as its GPU: a decode step's gates, scores and the
+    gradients of the router's kernel and its input on the kernel, on par with XLA's router from float64."""
+    router_matrix.on_par(case)
+
+
+def routed(module: Router, variables, x, kernel: str):
+    """`module`'s weights and experts for `x` with the router choice named `kernel`, interpreted off a GPU as
+    an H100, and the routes the call took."""
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+          generation.chosen(router=kernel), generation.routes() as found):
+        weights, indices = module.apply(variables, x)
+    return weights, indices, {(route.choice, route.kernel) for route in found}
+
+
+TIES = {
+    "among equal best logits": (8, 3, [0.0, 1.0, 1.0, 0.5, 1.0, 0.0, 0.0, 0.0], [1, 2, 4]),
+    "among every expert": (128, 8, [0.25] * 128, list(range(8))),
+    "among scores past zero": (60, 8, [0.0, 0.0, 0.0] + [-1e4] * 57, list(range(8))),
+}
+"""Logits of one token over its experts, its top-k and the experts XLA's top-k gives it, lower first among
+equals: three equal best logits; every expert tied; and three experts holding every score's mass, the others'
+underflowing to zero beside the padding the kernel adds past 60 experts, which scores zero too."""
+
+
+@pytest.mark.parametrize("normalized", [True, False], ids=["normalized", "scored"])
+@pytest.mark.parametrize(("experts", "top_k", "logits", "expected"), TIES.values(), ids=TIES)
+def test_tied_experts_go_to_the_lower_one_as_xlas_top_k_takes_them(experts, top_k, logits, expected,
+                                                                   normalized):
+    """A token whose experts tie is routed by the fused kernel to the lower experts first, as XLA's router
+    (`lax.top_k`) routes it, the padding past a row's experts never among them."""
+    module = Router(num_experts=experts, in_features=1, top_k=top_k, normalize_weights=normalized)
+    # One feature of one: the token's logits are the kernel's row as given.
+    variables = {"params": {"kernel": jnp.asarray([logits], jnp.float32)}}
+    x = jnp.ones((1, 1), jnp.float32)
+    _, fused, taken = routed(module, variables, x, "fused")
+    _, plain, _ = routed(module, variables, x, "xla")
+    assert (ROUTER.choice, "fused") in taken
+    assert fused.tolist() == plain.tolist() == [expected]
+
+
+REFUSED = {
+    "a balancing bias": {"expert_bias": True},
+    "sigmoid scores": {"score_function": "sigmoid"},
+    "expert groups": {"expert_groups": 2},
+    "a floor on the renormalization": {"weight_sum_min": 0.5},
+}
+"""A router's fields, each one changed from a softmax router's, that choose or weigh otherwise than its top-k
+over its own scores."""
+
+
+@pytest.mark.parametrize("changed", REFUSED.values(), ids=REFUSED)
+def test_a_router_choosing_otherwise_refuses_the_fused_kernel_it_is_named_onto(changed):
+    """A router named onto the fused kernel whose choice or weights are not a softmax's top-k over its own
+    scores raises, its first refusal the kernel's routing requirement, where the same router without the
+    change takes the kernel."""
+    x = jnp.ones((2, 16), jnp.float32)
+
+    def named(**fields):
+        module = Router(num_experts=8, in_features=16, top_k=2, **fields)
+        return routed(module, module.init(jax.random.key(0), x), x, "fused")[2]
+
+    assert (ROUTER.choice, "fused") in named()
+    with pytest.raises(KernelRefused) as refused:
+        named(**changed)
+    assert refused.value.first.code == "routing"
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("target", ["sm90", "sm80"])
+@pytest.mark.parametrize(("experts", "top_k", "normalized"),
+                         [(60, 8, True), (128, 8, False), (512, 10, True), (2048, 8, False)],
+                         ids=["60 experts padded", "128 scored", "512", "2048 scored"])
+def test_a_routers_step_compiles_its_one_fused_launch_without_a_spill(target, experts, top_k, normalized):
+    """A router's forward and backward named onto the fused kernel, lowered and compiled for a compile-only
+    GPU (`kernel_compile.lowered_for`): the executable carries the kernel's one Mosaic launch
+    (`assembled.binaries`), its backward XLA's arithmetic, and the launch spills nothing, from 60 experts
+    padded to a warpgroup's 128 to the 2048 it holds, sixteen a thread."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+
+    module = Router(num_experts=experts, in_features=64, top_k=top_k, normalize_weights=normalized)
+
+    def step(weight, x, cotangent):
+        def weighed(weight, x):
+            with generation.chosen(router="fused"):
+                return module.apply({"params": {"kernel": weight}}, x)[0]
+
+        weights, pullback = jax.vjp(weighed, weight, x)
+        return weights, pullback(cotangent)
+
+    arguments = (jax.ShapeDtypeStruct((64, experts), jnp.float32), jax.ShapeDtypeStruct((8, 64), jnp.float32),
+                 jax.ShapeDtypeStruct((8, top_k), jnp.float32))
+    found = assembled.binaries(lowered_for(step, arguments, target).compile())
+    assert len(found) == 1 and found[0].spills == 0, found

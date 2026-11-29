@@ -513,20 +513,17 @@ class Router(nn.Module):
                 (self.hash_vocab, self.top_k), jnp.int32)
 
     def __call__(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None):
-        from dew.nn.kernels.templates.recurrence.mainloop import family_of
-
         logits = self.logits(x)
         if weighs_one(self.top_k, self.normalize_weights, self.weight_sum_min,
                       single_softmax=self.num_experts == 1 and self.score_function == 'softmax'):
             fixed_router(self.path, self.kernel)
-        case = RouterCase(placed=family_of(jnp.float32) is not None, whole=not automatic_axes(),
-                          plain=self._plain(tokens, media, routes, blocks), experts=self.num_experts,
-                          top_k=self.top_k, dtype=jnp.dtype(logits.dtype))
+        case = RouterCase(whole=not automatic_axes(), plain=self._plain(tokens, media, routes, blocks),
+                          experts=self.num_experts, top_k=self.top_k, dtype=jnp.dtype(logits.dtype))
         if select(ROUTER, case).kernel == 'fused':
-            # The plain softmax router's choice and weights in one launch (`kernels.router`).
-            weights, indices, scores = routed(logits, top_k=self.top_k, scaling=self.routed_scaling_factor)
+            # The softmax router's choice and weights in one launch (`kernels.router`).
+            weights, indices, scores = routed(logits, top_k=self.top_k, normalized=self.normalize_weights)
             self._sown(logits, scores, indices)
-            return weights, indices
+            return weights * self.routed_scaling_factor, indices
         scores = self._activated(logits)
         indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
                                  (*scores.shape[:-1], self.top_k), routes)
@@ -545,12 +542,13 @@ class Router(nn.Module):
         return weights * self.routed_scaling_factor, indices
 
     def _plain(self, tokens, media, routes: Routes | None, blocks) -> bool:
-        """Whether this call chooses and weighs as a normalized softmax's top-k over its own scores, which
-        the fused router computes (`kernels.router.ROUTER`): no balancing bias (a media token's among
-        them), expert groups, hash table, routing blocks, weight floor or replayed choice."""
-        return (self.score_function == 'softmax' and self.normalize_weights and not self.expert_bias
-                and not self.bias_in_weights and self.expert_groups == 1 and self.hash_vocab is None
-                and self.routing_block is None and not self.weight_sum_min and routes is None
+        """Whether this call chooses as a softmax's top-k over its own scores and weighs the chosen by their
+        scores or renormalized over them, which the fused router computes (`kernels.router.ROUTER`): no
+        balancing bias (a media token's among them), expert groups, hash table, routing blocks, floor on a
+        renormalization or replayed choice."""
+        return (self.score_function == 'softmax' and not self.expert_bias and self.expert_groups == 1
+                and self.hash_vocab is None and self.routing_block is None
+                and not (self.normalize_weights and self.weight_sum_min) and routes is None
                 and tokens is None and media is None and blocks is None)
 
     def _sown(self, logits, scores, indices) -> None:
