@@ -2243,6 +2243,12 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     consumers: int
     """The compute roles a program may take (sm90 two warpgroups, sm80 one)."""
 
+    step_control: tuple[float, float] | None = None
+    """The instructions a consumer's warp and a producer's warp issue a step of a walk beside its body's
+    arithmetic and products: its loop's control, its ring's waits and arrivals, its products' fences,
+    descriptors and waits, as its lowering emits them (`cost.Stated.step_control`, `Work.control`), measured
+    from a kernel's executed SASS; None where unmeasured, its walks' control unpriced."""
+
     @property
     def shared_consumers(self) -> int:
         """The most compute roles a launch may name (`consumers` where its derivation picks its own): a

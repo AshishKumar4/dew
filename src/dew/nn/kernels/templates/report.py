@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Literal, Protocol, get_args, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
-import tokamax
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
@@ -45,6 +44,8 @@ from dew.nn.kernels.templates.assembled import (
 )
 
 if TYPE_CHECKING:
+    import tokamax
+
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.templates.resources import RegisterModel
     from dew.nn.kernels.tuning import KernelOp
@@ -323,7 +324,7 @@ class Miss:
         return " and ".join(reasons) or "is refused"
 
 
-def _identity(op, arguments: tokamax.BoundArguments, target: "generation.GpuTarget | None") -> str:
+def _identity(op, arguments: "tokamax.BoundArguments", target: "generation.GpuTarget | None") -> str:
     """A launch's identity apart from its config, the same in every process: its op as its picks name it
     (`tuning._identity`) and its arguments exactly, its arrays by their own shapes and dtypes (no key's
     bucket: two launches a key shares compile two kernels), its hooks, the op's and its arguments', by what
@@ -351,7 +352,7 @@ def _digest(text: str) -> str:
 
 
 @contextlib.contextmanager
-def launching(op, arguments: tokamax.BoundArguments, config: Hashable) -> Iterator[None]:
+def launching(op, arguments: "tokamax.BoundArguments", config: Hashable) -> Iterator[None]:
     """Within the block, the kernels a template's launch traces carry its digest in their names (`named`),
     the same in every process, and their binaries name the launch (`Binary.launched`, `traced`)."""
     token = _TRACING.set(_Pending(lambda: _identity(op, arguments, generation.gpu_target()),
@@ -516,7 +517,7 @@ def traced(digest: str) -> Launch | None:
     return _LAUNCHES.get(digest)
 
 
-def derivation_inputs(op, arguments: tokamax.BoundArguments, target
+def derivation_inputs(op, arguments: "tokamax.BoundArguments", target
                       ) -> tuple[str, Hashable, frozenset[tuple[Hashable, frozenset[Refused]]], bool]:
     """What a launch's derivation of its config for `arguments` on `target` reads of the launch and its
     compiles: the launch's identity (`_identity`: the op, its arguments' shapes and dtypes, its hooks), the
@@ -544,7 +545,7 @@ def refusals_of(identity: str) -> frozenset[tuple[Hashable, frozenset[Refused]]]
         return found
 
 
-def refusals_at(op, arguments: tokamax.BoundArguments, target: "generation.GpuTarget | None"
+def refusals_at(op, arguments: "tokamax.BoundArguments", target: "generation.GpuTarget | None"
                 ) -> frozenset[tuple[Hashable, frozenset[Refused]]]:
     """Each config a compile of this process refused `op`'s launch of `arguments` on `target` at, with the
     kernels refused there and their roles (`refusals_of` of its identity, its cached snapshot as is): the one
@@ -560,7 +561,7 @@ def _refused_kernels(found: frozenset[tuple[Hashable, frozenset[Refused]]], conf
     return next((kernels for refused_config, kernels in found if refused_config == config), frozenset())
 
 
-def refused(op, arguments: tokamax.BoundArguments, config: Hashable,
+def refused(op, arguments: "tokamax.BoundArguments", config: Hashable,
             target: "generation.GpuTarget | None") -> bool:
     """Whether a compile of this process refused `op`'s launch of `arguments` at `config` on `target`: a
     kernel of it spilled or serialized its warpgroup MMAs (`refused_at`). A template's legality reads it, so
@@ -568,7 +569,7 @@ def refused(op, arguments: tokamax.BoundArguments, config: Hashable,
     return bool(refused_at(op, arguments, config, target))
 
 
-def refused_at(op, arguments: tokamax.BoundArguments, config: Hashable,
+def refused_at(op, arguments: "tokamax.BoundArguments", config: Hashable,
                target: "generation.GpuTarget | None") -> frozenset[str]:
     """The names of `op`'s kernels a compile of this process refused at `config` for `arguments` on `target`
     (`Binary.refused`: spilling, or their warpgroup MMAs serialized): a launch of several kernels (a
@@ -581,7 +582,7 @@ def names(kernels: Iterable[Refused]) -> frozenset[str]:
     return frozenset(kernel for kernel, _ in kernels)
 
 
-def spilled_in(op, arguments: tokamax.BoundArguments, config: Hashable,
+def spilled_in(op, arguments: "tokamax.BoundArguments", config: Hashable,
                target: "generation.GpuTarget | None") -> dict[str, tuple[str, ...]]:
     """The roles each of `op`'s kernels a compile refused at `config` for `arguments` spilled in, as its
     refusal states them (`Refused`), by kernel name: what a launch's ladder steps it by (row 6744). A kernel
@@ -591,7 +592,7 @@ def spilled_in(op, arguments: tokamax.BoundArguments, config: Hashable,
     return {kernel: roles for kernel, roles in found if roles is not None}
 
 
-def refuse_launch(op, arguments: tokamax.BoundArguments, config: Hashable, kernels,
+def refuse_launch(op, arguments: "tokamax.BoundArguments", config: Hashable, kernels,
                   spilled_in: Mapping[str, tuple[str, ...] | None] | None = None) -> None:
     """`op`'s launch of `arguments` at `config` refused in this context as a compile that found `kernels`
     spilling refuses it (`settled`), so its derivation takes the next config: a compile gate's, which
@@ -696,7 +697,7 @@ class _AsideLaunch:
     its one replay's verdict is recorded in too, row 12007), and its replay's kernels to come once its call
     was reached (`capture`)."""
     op: "KernelOp"
-    arguments: tokamax.BoundArguments
+    arguments: "tokamax.BoundArguments"
     config: Hashable
     reverse: bool
     device: Hashable
@@ -928,7 +929,7 @@ def targeting(mesh: jax.sharding.Mesh) -> Iterator[None]:
         _TARGETED.reset(token)
 
 
-def certified(op, arguments: tokamax.BoundArguments, config: Hashable) -> tuple["Binary", ...] | None:
+def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple["Binary", ...] | None:
     """`op`'s kernels at `config` for `arguments` the GPU's assembler refuses (`Binary.refused`: spilling, or
     their warpgroup MMAs serialized), each launch compiled
     alone before its program is: its kernels' binaries (`binaries`) as the plugin's own compiler makes them
@@ -1175,7 +1176,7 @@ def uncertified() -> dict[tuple, str]:
         return dict(_UNCERTIFIED)
 
 
-def missed(op, arguments: tokamax.BoundArguments, config: Hashable, refused: Sequence["Binary"],
+def missed(op, arguments: "tokamax.BoundArguments", config: Hashable, refused: Sequence["Binary"],
            *, stepped: bool) -> None:
     """Each of `refused`'s kernels (`certified`'s, at `config`) recorded as a miss (`misses`), as `settled`
     records a compile's: `stepped` where its launch's derivation took another config after its refusal
@@ -1216,7 +1217,7 @@ def _certifying_device():
     return devices[0]
 
 
-def _lowered_launch(op, arguments: tokamax.BoundArguments, config: Hashable, device, reverse: bool
+def _lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable, device, reverse: bool
                     ) -> tuple[jax.stages.Lowered, dict, str | None]:
     """`op`'s launch of `arguments` at `config` lowered alone, certified for `device` (as reverse mode runs it
     where `reverse`), beside its kernels' modules (a Triton call's config) by name, and their verdict's key

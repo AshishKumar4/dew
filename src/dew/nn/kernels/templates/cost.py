@@ -61,13 +61,21 @@ class Stated:
     visit's (`emission.Role.tiled`), None where each program visits one; and the steps of `steps` whose
     consumer's share issues its products (`issued`: a share past its group's rows issues none,
     `mosaic.Issuer.issued_unless`), the work under that predicate counted that many steps, the rest every
-    step, None where every share issues (row 14227)."""
+    step, None where every share issues (row 14227); and the share of `steps` each segment of a walking
+    warpgroup's walk takes (`segments`, in the order its body walks them, each an equal run of its loops: a
+    causal walk's tiles it sees whole, then its masked ones, `emission.Emitted.stepped`), None where its
+    loops step alike, their mean (row 14308: a causal forward's masked loop, a step in 32 of its walk, was
+    counted as half of it); and the instructions a consumer's warp and a producer's warp issue a step of its
+    walk beside its body's arithmetic and products (`step_control`, its family's measured,
+    `mosaic.Family.step_control`; `Work.control`), None where unmeasured."""
 
     steps: float
     bytes_accessed: int | None = None
     longest: float | None = None
     tiles: float | None = None
     issued: float | None = None
+    segments: tuple[float, ...] | None = None
+    step_control: tuple[float, float] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -221,6 +229,12 @@ class Work:
     `reduction_op`: attention's dQ adds from a staged chunk), whole sectors at L2's reduction input
     (`Architecture.l2_reduction_bytes_per_clock`), none of a lane's instructions; priced at nothing before
     row 14290, so a launch reducing by TMA priced its adds free beside one adding element-wise."""
+    control: float = 0.0
+    """The instructions a body's warps issue that compute on no unit `units` prices, a lane's slot each (32 a
+    warp's instruction), issue slots alone (`issued`): a warpgroup product's tensor-core instructions, each of
+    its warps issuing each (`emission._product`), and its walk's own control a step, its loop's, its ring's
+    waits and arrivals and its products' fences, descriptors and waits (`Stated.step_control`; row 14308: a
+    GH200 forward's consumer warp issued 79 of them a step beside its 16 HGMMAs, M-NA-41's executed SASS)."""
     chains: tuple[Chain, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
 
     def __add__(self, other: "Work") -> "Work":
@@ -455,11 +469,12 @@ def issued(work: Work) -> float:
     """The instructions `work`'s threads issue on a CUDA multiprocessor's units, each taking one of its
     schedulers' slots (`Multiprocessor.issue_per_clock`): its fp32 lanes' (`units`' CUDA cores'), its integer
     ALU's and FMA pipe's, its special-function units', its shuffles and its reductions into global memory
-    (one a lane, four bytes each), less what a most taken unit by unit counts beyond any one alternative's
-    (`Work.issue_excess`); its tensor-core and memory instructions, each a warp's work of many elements, are
-    none."""
+    (one a lane, four bytes each) and its warps' control and tensor-core instructions (`Work.control`), less
+    what a most taken unit by unit counts beyond any one alternative's (`Work.issue_excess`); a copy's
+    instructions, each a warp's work of a tile, none."""
     return (work.operations + work.conversions + work.integer_operations + work.integer_multiply_adds
-            + work.exponentials + work.shuffles + work.global_reductions / 4 - work.issue_excess)
+            + work.exponentials + work.shuffles + work.global_reductions / 4 + work.control
+            - work.issue_excess)
 
 def spanned(work: Work, latency: float | None) -> tuple[float, float]:
     """`work`'s span at a dependent step's `latency` (`Work.span`), and its span at no latency stated

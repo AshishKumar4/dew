@@ -9,7 +9,8 @@ from jax.sharding import Mesh
 from test_attention_mosaic import WGMMA, _pinned
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic
+from dew.nn.kernels.templates import attention as template, attention_algebra, attention_mosaic
+from dew.nn.kernels.templates.attention_mosaic_program import TileWalk, stated
 
 pytestmark = pytest.mark.kernel
 
@@ -130,3 +131,20 @@ def test_a_common_walk_states_every_tile_each_holder_walks():
     with _pinned(backward=attention_mosaic.BackwardTiles(block, block, 2, 2, fused=True, family="wgmma.fed")):
         assert _counted(backward, query, key, key, query, residuals) == (
             2 * rows * heads * pairs * 4 * width, 2 * rows * heads * walked * 5 * width)
+
+
+@pytest.mark.parametrize(("queries", "consumers", "whole"),
+                         [(256, 1, 6 / 10), (192, 1, 3 / 10), (256, 2, 6 / 10)],
+                         ids=["causal", "padded-queries", "paired"])
+def test_a_segmented_causal_walk_states_the_share_of_its_steps_it_sees_whole(queries, consumers, whole):
+    """A causal forward whose query blocks walk the key tiles they see whole in a loop apart from their
+    masked ones (`_Program.segmented`) states each segment's share of its steps (`cost.Stated.segments`, row
+    14308): 256 queries over 256 keys at 64 by 64 walk 1, 2, 3 and 4 tiles a block, 0, 1, 2 and 3 of them
+    whole, alike two consumers a program; 192 queries padded to 256, whose last block holds padding rows,
+    walk the same tiles and see none of that block's whole. An unsegmented walk states none."""
+    spec = attention_algebra.Forward("causal", 256, ids=False, scale=0.125,
+                                     queries=None if queries == 256 else queries)
+    walk = TileWalk((256, 256), (64, 64), consumers)
+    assert stated(spec, 2, 4, tile_walk=walk, segmented=True).segments == pytest.approx((whole, 1 - whole))
+    assert stated(spec, 2, 4, tile_walk=walk).segments is None
+
