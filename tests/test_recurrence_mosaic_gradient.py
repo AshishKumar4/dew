@@ -273,14 +273,22 @@ walks Kimi's 192-wide value rows a few blocks a step, its values launch persiste
 in shared memory, `Family.operands_in_registers`), a program walking several tiles in turn."""
 
 
-def walked_launches(bound, target) -> dict[str, mainloop.Launch]:
-    """Kimi's memory and values backward launches at `target`'s facts (a generation's, or a target's own),
-    by name, at `NARROW` tiles."""
+WALKED = ('recurrence_key_memory_back', 'recurrence_key_values_back')
+"""The backward launches walking Kimi's value rows a few blocks a step (`key_backward`)."""
+
+
+def walked_launches(given: Chunk, target, common: dict) -> dict[str, mainloop.Launch]:
+    """The `WALKED` launches of the call `a_walked_value_row_trains_as_whole_rows_do` runs over `given`'s
+    operands at its `common` forms, planned (`template.planned`) at `target`'s facts (a generation's, or a
+    target's own), by name."""
     facts = target if isinstance(target, generation.GpuTarget) else generation.gpu_target(target)
-    with generation.assumed(facts):
-        launches = template.MOSAIC.launches(bound, NARROW, facts, backward=True)
-    return {launch.name: launch for launch in launches
-            if launch.name in ('recurrence_key_memory_back', 'recurrence_key_values_back')}
+    operands = (given.query, given.key, given.value, given.log_decay, given.beta, given.state)
+    shapes = [None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype) for x in operands]
+    forms = {name: value for name, value in common.items() if name != 'interpret'}
+    launches = template.planned(*shapes, target=facts, backward=True, **forms)
+    found = {launch.name: launch for launch in launches if launch.name in WALKED}
+    assert set(found) == set(WALKED), sorted(launch.name for launch in launches)
+    return found
 
 
 def a_walked_value_row_trains_as_whole_rows_do(bundled: str, walked, whole) -> None:
@@ -296,11 +304,17 @@ def a_walked_value_row_trains_as_whole_rows_do(bundled: str, walked, whole) -> N
     bundle = bundles.of(bundled, jnp.bfloat16)
     common = {'tiles': NARROW, 'family': bundle, 'interpret': True, 'delta': hooks.delta, 'rounded': True}
     (sample, _) = drawn(dtype, 0, **shape)
-    bound = template_call(sample, hooks)
-    # The walked arm walks its rows where the other takes them whole: fewer bytes a step.
-    walking, taking = walked_launches(bound, walked), walked_launches(bound, whole)
-    memory = 'recurrence_key_memory_back'
-    assert walking[memory].step_bytes < taking[memory].step_bytes
+    # The walked arm walks its rows where the other takes them whole, both launches: fewer bytes a step, each
+    # held by a multiprocessor; where its products read shared memory, on fewer multiprocessors than the
+    # other's, its persistent values launch's programs each walk several tiles.
+    walking, taking = walked_launches(sample, walked, common), walked_launches(sample, whole, common)
+    for name, launch in walking.items():
+        assert launch.resident > 0 and launch.step_bytes < taking[name].step_bytes, (launch, taking[name])
+    facts = walked if isinstance(walked, generation.GpuTarget) else generation.gpu_target(walked)
+    fewer = facts.multiprocessors < generation.gpu_target(whole).multiprocessors
+    if not bundle.operands_in_registers and fewer:
+        values = 'recurrence_key_values_back'
+        assert walking[values].programs < taking[values].programs, (walking[values], taking[values])
 
     def at(target):
         def trained(given, cotangent):
@@ -333,12 +347,6 @@ def test_a_persistent_program_walking_value_rows_trains_as_whole_rows_do_interpr
     and one multiprocessor (`HOPPER_OF_99KB`), against an H100's whole rows: its values launch persistent as a
     whole row's is, its walk's segments and carry each tile's (`mosaic.Walk.persisted`, row 14296's theme),
     its one multiprocessor's programs fewer than an H100's, each walking several tiles in turn."""
-    case = 'a decay a key dimension'
-    (sample, _) = drawn(jnp.bfloat16, 0, **{**geometry(case), 'value_width': 192})
-    bound = template_call(sample, case_hooks(case))
-    values = 'recurrence_key_values_back'
-    assert (walked_launches(bound, HOPPER_OF_99KB)[values].programs
-            < walked_launches(bound, 'sm90')[values].programs)
     a_walked_value_row_trains_as_whole_rows_do('sm90', HOPPER_OF_99KB, 'sm90')
 
 

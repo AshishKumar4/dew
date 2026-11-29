@@ -96,12 +96,15 @@ def test_lightning_attentions_write_at_fp32s_edge_is_as_exact_as_fla_interpreted
 
 def query_key_programs(given: Chunk, target: generation.GpuTarget) -> int:
     """The programs the template's query and key backward launches over `given` at its derived tiles on
-    `target`."""
-    bound = template_call(given, HOOKS)
-    with generation.assumed(target):
-        launches = template.MOSAIC.launches(bound, template.MOSAIC.derived(bound, target), target,
+    `target`, bound as the run's fast forms bind it (`template_call` under `fast`: fla's rounding, values
+    gated), the call the fla check runs."""
+    def planned():
+        bound = template_call(given, HOOKS)
+        with generation.assumed(target):
+            return template.MOSAIC.launches(bound, template.MOSAIC.derived(bound, target), target,
                                             backward=True)
-    (query_key,) = (launch for launch in launches if launch.name == 'recurrence_query_key')
+
+    (query_key,) = (launch for launch in fast(planned)() if launch.name == 'recurrence_query_key')
     return query_key.programs
 
 

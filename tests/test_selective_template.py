@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, here, interprets, lowers
+from map_judge import marked_seeds
 from reference_error import (
     FEWEST_SEEDS,
     ahead_arm,
@@ -152,12 +153,6 @@ def test_a_rate_past_float32s_range_scans_as_the_recurrence_interpreted(case):
                     truth_fn=exact)
 
 
-CANCELLING_SEEDS = 192
-"""The decaying skip-cancelling site's seeds (`LARGE_INPUTS`): at 40 its ratio's interval was wider than
-check 1 resolves on a GH200 and an A100 (pooled 1.283 in [0.758, 2.321], the main tiers at 448d44837 sm90
-and 638cc3cb2 a100), at 192 green (M-JS-306 on a GH200; rows 10579, 10701), in map tasks of 48 (whole, a
-CI task's 126 s past its group's 120, row 13748)."""
-
 LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling", "subnormal step",
                 "decaying skip cancelling")
 """The large-input gates' cases (`large_input_gates_keep_dx_finite`), each its draws' own stream."""
@@ -233,10 +228,13 @@ def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(
 
 
 @pytest.mark.check1_shards(seeds=192, per_task=48)
-def test_a_decaying_skip_cancelling_large_input_keeps_dx_finite_interpreted():
-    """`large_input_gates_keep_dx_finite` with `A = -3` decaying the skip-cancelling state, over the draws
-    its ratio resolves at (`CANCELLING_SEEDS`)."""
-    large_input_gates_keep_dx_finite("decaying skip cancelling", CANCELLING_SEEDS)
+def test_a_decaying_skip_cancelling_large_input_keeps_dx_finite_interpreted(request):
+    """`large_input_gates_keep_dx_finite` with `A = -3` decaying the skip-cancelling state, over the draws its
+    mark declares (`map_judge.marked_seeds`): at 40 its ratio's interval was wider than check 1 resolves on a
+    GH200 and an A100 (pooled 1.283 in [0.758, 2.321], the main tiers at 448d44837 sm90 and 638cc3cb2 a100),
+    at 192 green (M-JS-306 on a GH200; rows 10579, 10701), in map tasks of 48 (whole, a CI task's 126 s past
+    its group's 120, row 13748)."""
+    large_input_gates_keep_dx_finite("decaying skip cancelling", marked_seeds(request))
 
 
 def taken_scan(dtype, **options):

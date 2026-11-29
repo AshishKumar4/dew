@@ -1196,7 +1196,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     # Persistent, but without the delta rule where products read registers (a forked 4B SSD's sm80 training
     # spilled at every rung, scratch jsf-fgspill): a program a tile paid each tile's setup, most of a modelled
     # B200's CTA (44.3k cycles for three tiles against a persistent one's 11.6k a tile).
-    # Two deep at most, nor past its steps (row 11831), as its plan hides latency: 30B's A100 560 -> 516 us.
+    # Two deep (30B's A100 560 -> 516 us), a tile's walk past no steps, a persistent ring's the next tile's.
     dq, dk, *weights, after, leaving, memory = launch_kernel(
         program, call, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
         grid=(splits, width // call.block, call.chunks, call.heads // group), live=chunk_liveness(10),
