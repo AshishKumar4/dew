@@ -144,16 +144,19 @@ def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[
     """The collections of `decoder`'s variables `view`'s scan reads as they are held (`StackView.banked`):
     a store banked by run's, and every other that holds the view's runs as its scan reads them
     (`StackView.formed`), a decode cache opened so (`decoder_cache.trunk_cache`), which the view would
-    otherwise cut onto its layers on the way out; and a decode's cache it opens, holding no layer's entry
-    yet, over weights it reads where they lie and under no capture of any method (which runs the layers
+    otherwise cut onto its layers on the way out; and a decode's cache it opens, holding no entry of the
+    view's runs yet, over weights it reads where they lie and under no capture of any method (which runs the layers
     unrolled, `_one_stage`), which it opens so as `init_cache` would."""
     formed = [name for name, tree in decoder.variables.items()
               if name not in view.banked and name not in view.staged and isinstance(tree, Mapping)
               and view.formed(tree)]
+    # The cache holds nothing of the view's runs yet, under their names or on their layers: another part's
+    # entries (a loop's prelude opened before its block) are that part's.
+    held = decoder.variables.get('cache', {})
     opening = (decode and 'cache' not in (*view.banked, *view.staged, *formed)
                and decoder.is_mutable_collection('cache') and not _fetched(decoder, None)
                and not on_host(decoder.variables.get('params', {})) and not captures_any_method(decoder)
-               and not any(group_layers(name) for name in decoder.variables.get('cache', {})))
+               and not view.holds(held) and not view.formed(held))
     return (*view.banked, *formed, *(('cache',) if opening else ()))
 
 

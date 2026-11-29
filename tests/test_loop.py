@@ -89,19 +89,6 @@ def cached_layers(cache) -> list[int]:
     return sorted(index for name in cache for index in (group_layers(name) or ()))
 
 
-def cache_by_layer(cache) -> dict:
-    """`cache` a layer at a time: each scanned run's entry, its layers stacked first, cut onto its layers."""
-    layered = {}
-    for name, entry in cache.items():
-        run = group_layers(name)
-        if run is None or len(run) == 1:
-            layered[name] = entry
-            continue
-        for offset, index in enumerate(run):
-            layered[f'layers_{index}'] = jax.tree.map(lambda leaf, offset=offset: leaf[offset], entry)
-    return layered
-
-
 def passes(model, prompt=4):
     """`model`'s full passes over a draw's ids at the shapes `decoded` computes them (`as_stepped`): the
     prompt's from one pass over it, each later position's from one over the ids up to it."""
@@ -128,18 +115,18 @@ def unrolled(params, steps):
 @attending("reference")
 def test_a_loop_without_its_norm_is_the_stack_repeated_cache_and_all(rng):
     """Two passes of two layers compute four layers whose last two repeat the
-    first two, and their decode cache holds the same entries for the same layers."""
+    first two, and their decode cache holds the same entries under the same names."""
     looped = tiny(loop=Loop(2, step_norm=False))
     deep = tiny(num_layers=4, loop=None)
     ids = tokens(rng)
     params = nn.unbox(looped.init(rng, ids))
-    # Each a layer at a time (`layer_at_a_time`), so the claim is the loop's alone, bit for bit.
+    # Each a layer at a time (`layer_at_a_time`), its forward and its decode, so the claim is the loop's
+    # alone, bit for bit: scanned, a run of four and two passes of a run of two are programs apart.
     np.testing.assert_array_equal(layer_at_a_time(looped.apply)(params, ids),
                                   layer_at_a_time(deep.apply)(unrolled(params, 2), ids))
-    ours, cache = decoded(looped, params, ids)
-    theirs, deep_cache = decoded(deep, unrolled(params, 2), ids)
+    ours, cache = layer_at_a_time(decoded)(looped, params, ids)
+    theirs, deep_cache = layer_at_a_time(decoded)(deep, unrolled(params, 2), ids)
     np.testing.assert_array_equal(ours, theirs)
-    cache, deep_cache = cache_by_layer(cache), cache_by_layer(deep_cache)
     assert jax.tree.structure(cache) == jax.tree.structure(deep_cache)
     jax.tree.map(np.testing.assert_array_equal, cache, deep_cache)
 
