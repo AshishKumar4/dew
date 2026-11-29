@@ -266,6 +266,76 @@ def test_a_banded_calls_16_bit_key_bias_sums_its_copies_gradients_before_it_roun
     assert np.isfinite(np.asarray(pull(dout)[0], np.float32)).all()
 
 
+def test_a_banded_calls_value_copies_sum_before_they_round_at_every_order():
+    """bf16 queries at places 0, 1 and 2 over one bf16 key and value, `Banded((0,))` (query 0 reads the
+    value's near copy, queries 1 and 2 its far one, each weight 1), its value's gradient under output
+    cotangents `[1, -1, -2^-10]` and that gradient's derivative along them (forward over reverse: the
+    pullback's tangent, the route's portable arithmetic, `generation.linear_tangent`): the copies' `1` and
+    `-1 - 2^-10` summed before their one rounding, `-2^-10`, at both orders, where the second order's
+    copies each rounded to bf16 first read 0 (row 14236)."""
+    spans = template.spans(3, 1, 1)
+    query = jnp.zeros((1, 3, 1, 8), jnp.bfloat16)
+    key = jnp.zeros((1, 1, 1, 8), jnp.bfloat16)
+    value = jnp.ones((1, 1, 1, 8), jnp.bfloat16)
+
+    def attended(value):
+        return attention_products.attend((query, query), (key, key), value, spans,
+                                         attention_products.Banded((0,)), places=jnp.arange(3), scale=1.0)
+
+    rows = jnp.asarray([1.0, -1.0, -(2.0 ** -10)], jnp.bfloat16)
+    dout = jnp.broadcast_to(rows[None, :, None, None], (1, 3, 1, 8))
+    expected = np.full((1, 1, 1, 8), -(2.0 ** -10), np.float32)
+    pull = jax.vjp(attended, value)[1]
+    (reverse,) = pull(dout)
+    (higher,) = jax.jvp(pull, (dout,), (dout,))[1]
+    for found in (reverse, higher):
+        assert found.dtype == jnp.bfloat16
+        np.testing.assert_array_equal(np.asarray(found, np.float32), expected)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("combine", ["sum", "banded"])
+def test_products_placed_apart_on_an_explicit_mesh_join_as_one_call(combine):
+    """Two products' queries and keys on a 2-device Explicit mesh, the first split along the batch and the
+    second replicated (row 14237: JAX refusing their join): the one call's query, key and value they join
+    into (`summed`'s, `selected`'s under `Banded((3,))`) those of the products on one device, placed at
+    their common placement, the batch split (`sharding.placed_alike`), and each operand's gradient through
+    them its own on one device, placed as its operand is. The call itself runs per shard, as every attention
+    call on a mesh does (`dew.nn.attention`'s `on_attention_shards`)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    spans = template.spans(16, 16, 2, causal=True)
+    streams = jax.random.split(jax.random.key(14237), 5)
+    q1, q2 = (jax.random.normal(stream, (2, 16, 2, 8), jnp.float32) for stream in streams[:2])
+    k1, k2 = (jax.random.normal(stream, (2, 16, 1, 8), jnp.float32) for stream in streams[2:4])
+    value = jax.random.normal(streams[4], (2, 16, 1, 8), jnp.float32)
+
+    def joined(q1, q2, k1, k2, value):
+        if combine == "sum":
+            return (*attention_products.summed((q1, q2), (k1, k2)), value)
+        return attention_products.selected((q1, q2), (k1, k2), value, spans,
+                                           attention_products.Banded((3,)))[:3]
+
+    operands = (q1, q2, k1, k2, value)
+    out, pull = jax.vjp(joined, *operands)
+    cotangents = tuple(jnp.arange(x.size, dtype=x.dtype).reshape(x.shape) for x in out)
+    grads = pull(cotangents)
+    specs = (P("data"), P(), P("data"), P(), P("data"))
+    with jax.set_mesh(mesh):
+        placed = [jax.device_put(x, NamedSharding(mesh, spec))
+                  for x, spec in zip(operands, specs, strict=True)]
+        placed_out, placed_pull = jax.vjp(joined, *placed)
+        split = NamedSharding(mesh, P("data"))
+        placed_grads = placed_pull(tuple(jax.device_put(x, split) for x in cotangents))
+    for found, expected in zip(placed_out, out, strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+        assert jax.typeof(found).sharding.spec == jax.typeof(placed[0]).sharding.spec
+    for grad, placed_grad, operand in zip(grads, placed_grads, placed, strict=True):
+        np.testing.assert_array_equal(np.asarray(placed_grad), np.asarray(grad))
+        assert jax.typeof(placed_grad).sharding.spec == jax.typeof(operand).sharding.spec
+
+
 def test_a_wide_banded_call_weighs_its_values_at_their_own_dtype():
     """An fp64 query and key over fp16 values `[0, 1]`, logits `[0, -18]` (`_widely`, the call wide): the
     far key's weight, 1.52e-8, rounds to fp16's 0 before its product, as every other path takes it, so the

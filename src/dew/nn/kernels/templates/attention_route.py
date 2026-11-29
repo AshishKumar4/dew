@@ -447,9 +447,13 @@ def _route(config: _Config) -> Callable:
             return _attend_backward(config, saved, operands, dout)
 
     def portable(query, key, value, spans, hooks):
+        # The key and the value as they come: a call's widened copies (`operand_dtypes`, a Banded call's) kept
+        # wide, so each copy's cotangent sums with the others' before its one rounding at every order, as the
+        # mainloops' first order sums them (narrowed here, each copy's rounded first: a value's copies'
+        # cotangents 1 and -1 - 2^-10 read 0, not -2^-10, row 14236), its weights rounded to the value's own
+        # dtype (`reference`'s `rounded_to`) as the mainloops' narrowed value weighs them.
         with configured_precision(config.precision):
-            nq, nk, nv = config.narrowed(query, key, value)
-            nq, nk, hooks = prologues_taken(nq, nk, hooks)
+            nq, nk, hooks = prologues_taken(query, key, hooks)
             nq, scale, _ = prescaled(nq, config.scale)
             wide = jnp.promote_types(nq.dtype, jnp.float32)
             widened = tuple(
@@ -457,7 +461,8 @@ def _route(config: _Config) -> Callable:
                 if jnp.issubdtype(p.value.dtype, jnp.floating) else p
                 for p in hooks.score.sides)
             widened_hooks = dataclasses.replace(hooks, score=dataclasses.replace(hooks.score, sides=widened))
-            return reference(nq, nk, nv, spans, widened_hooks, scale=scale)
+            rounded_to = None if config.operand_dtypes is None else config.operand_dtypes[1]
+            return reference(nq, nk, value, spans, widened_hooks, scale=scale, rounded_to=rounded_to)
 
     return contracted("test_a_fused_attention_kernel_holds_every_order")(
         generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal))
