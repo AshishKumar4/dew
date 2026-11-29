@@ -518,8 +518,9 @@ class TpuTime:
     (`tpu_ops`, through Dew's one reading of a capture), each its duration on the device, which no host
     dispatch enters. The call runs once untimed before it, warm as CUPTI reads a GPU's; a capture starts and
     stops a call, a second or so a read. A TPU's call runs unevicted (`eviction`). A call is a compiled
-    program called with its dynamic operands (`_program_of`), whose module names its runs, read once for a
-    program read again in turn (the tuner's repeats of one config), its run the one its call enqueued
+    program called with its dynamic operands, or the one Dew's `OuterProgram` runs (`_program_of`), whose
+    module names its runs, read once for a program read again in turn (the tuner's repeats of one config),
+    its run the one its call enqueued
     within an annotation of its own (`tpu_ops`' `annotation`); a call of another kind, or whose devices its
     arrays do not name, is refused (`AmbiguousCapture`)."""
 
@@ -551,11 +552,11 @@ class TpuTime:
 
         from dew.telemetry.profile import CaptureOptions, Profiler
 
-        program = _program_of(fn)
+        program, call = _program_of(fn, args)
         if self._named is None or self._named[0] is not program:
             self._named = (program, *_module_of(program))
         module, instructions = self._named[1:]
-        warm = jax.block_until_ready(program(*args))
+        warm = jax.block_until_ready(call())
         devices = (_devices_of(warm) or _devices_of(args))
         if not devices:
             raise AmbiguousCapture(f"{fn}'s call names no device its arrays are on, so its ops are not told "
@@ -573,7 +574,7 @@ class TpuTime:
             annotation = f"dew.tpu_read.{uuid.uuid4().hex}"
             try:
                 with profiler.region(annotation):
-                    jax.block_until_ready(program(*args))
+                    jax.block_until_ready(call())
             finally:
                 profiler.stop()
             (capture,) = profiler.captures
@@ -586,16 +587,28 @@ def _devices_of(tree) -> set[int]:
             for device in leaf.devices()}
 
 
-def _program_of(fn: Callable) -> jax.stages.Compiled:
-    """The one executable a TPU call is timed as: `fn` itself, compiled (`jax.stages.Compiled`, the kernel
-    tuner's), called with its dynamic operands, so the program its module names is the one that runs. Any
-    other callable is refused (`AmbiguousCapture`): a jitted function's call may run no program (under
-    `jax.disable_jit`) or a program its own call chooses (Dew's `OuterProgram`), and its compile takes other
-    operands than its call (static arguments)."""
+def _program_of(fn: Callable, args: tuple) -> tuple[jax.stages.Compiled, Callable[[], object]]:
+    """The one executable a TPU call of `fn(*args)` is timed as, and the call that runs it, so the program its
+    module names is the one that runs: `fn` itself, compiled (`jax.stages.Compiled`, the kernel tuner's),
+    called with its dynamic operands; or the executable Dew's `OuterProgram` `fn` runs for `args`
+    (`OuterProgram.executable`), called on their dynamic part as its own call is (`OuterProgram.invoked`;
+    row 14249: tools/benchmark_recurrence.py's jax arms on a TPU). Any other callable is refused
+    (`AmbiguousCapture`): a jitted function's call may run no program (under `jax.disable_jit`), and its
+    compile takes other operands than its call (static arguments)."""
+    from dew.nn.kernels.options import OuterProgram
+
     if isinstance(fn, jax.stages.Compiled):
-        return fn
-    raise AmbiguousCapture(f"{fn} is no compiled program: a TPU call is timed as one "
-                           "(`jax.stages.Compiled`), called with its dynamic operands")
+        return fn, lambda: fn(*args)
+    if isinstance(fn, OuterProgram):
+        if jax.config.jax_disable_jit:
+            # Its call runs its Python body, no program a capture names.
+            raise AmbiguousCapture(f"{fn} runs no program with JIT disabled, so no TPU run of it is timed")
+        executable = fn.executable(*args)
+        # The operands its executable takes, its static arguments dropped as its own call drops them.
+        _, dynamic, named = fn.key_of(args, {})
+        return executable, lambda: fn.invoked(executable, args, {}, *dynamic, **named)
+    raise AmbiguousCapture(f"{fn} is no compiled program: a TPU call is timed as one (`jax.stages.Compiled`, "
+                           "or the executable an `OuterProgram` runs), called with its dynamic operands")
 
 
 def _module_of(program: jax.stages.Compiled) -> tuple[str, dict[str, str]]:

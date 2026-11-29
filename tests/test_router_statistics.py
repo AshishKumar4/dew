@@ -170,20 +170,44 @@ def refused_where_traced(objective, batch) -> bool:
     return False
 
 
-@pytest.mark.usefixtures("scanned_stacks")
-def test_a_fixed_router_is_found_by_what_its_step_differentiates_wherever_it_is_stored():
-    """A fixed router is trained where the step differentiates its scores' parameters, whatever path a
-    store holds them under, and a loss balances it where any term of it reads the routers, the objective's
-    own or a model's within it: a scanned stack's router, its layers one stacked run or a period's, is
-    refused as a layer at a time's is, and balanced alike; a distillation's teacher, whose frozen router
-    the student's step never differentiates, is not, beside a student weighed by its score; and a PPO
-    actor's balance loss, its actor's own, trains the actor's router and not a critic's (review of
-    4591-4593)."""
+def _stacked(*, periodic: bool) -> None:
+    """A scanned stack's fixed router, its layers one stacked run or, `periodic`, a period's run (its period's
+    layer inside the run's scan, its routing as sown): refused unbalanced, as a layer at a time's is, and
+    balanced alike."""
+    stack = decoder().clone(mixture=Mixture(experts=2, top_k=1, bias=True), num_layers=4)
+    if periodic:
+        stack = stack.clone(layer_types=("sliding_attention", "full_attention") * 2,
+                            kinds={"sliding_attention": {"window": 4}})
+    with pytest.raises(UntrainedRouter):
+        lowered(LMObjective(stack, 8))
+    lowered(LMObjective(stack, 8, balance=ExpertBalance(aux_loss_alpha=0.2)))
+
+
+def _distilled() -> None:
+    """A distillation's teacher, whose frozen router the student's step never differentiates, is not refused
+    beside a student weighed by its score; a student with the fixed router is."""
     from objective_cases import SEQ_LEN, decoder as case_decoder
-    from rl_cases import packed
 
     from dew.objectives.distillation import DistillationObjective
+
+    window = {TEXT_KEY: jnp.ones((2, SEQ_LEN + 1), jnp.int32)}
+    weighed = case_decoder().clone(mixture=Mixture(experts=2, top_k=1, norm_topk_prob=False))
+    teacher = case_decoder().clone(mixture=Mixture(experts=2, top_k=1))
+    taught = DistillationObjective(LMObjective(weighed, SEQ_LEN), LMObjective(teacher, SEQ_LEN))
+    assert not refused_where_traced(taught, window)
+    assert refused_where_traced(DistillationObjective(LMObjective(teacher, SEQ_LEN),
+                                                      LMObjective(weighed, SEQ_LEN)), window)
+
+
+def _acted() -> None:
+    """A PPO actor's fixed router is refused unbalanced and trained by its balance loss, the actor's own,
+    which balances none of a critic's fixed router beside it."""
+    from objective_cases import decoder as case_decoder
+    from rl_cases import packed
+
     from dew.objectives.rl import PPOObjective, ValueHead
+
+    teacher = case_decoder().clone(mixture=Mixture(experts=2, top_k=1))
 
     def ppo(seq_len, *, balance, critic=None):
         return PPOObjective(teacher, seq_len, critic=ValueHead(critic or case_decoder()), balance=balance)
@@ -195,31 +219,33 @@ def test_a_fixed_router_is_found_by_what_its_step_differentiates_wherever_it_is_
         mask = np.asarray(rows["response_mask"], np.float32)
         return objective, {**rows, "old_values": np.zeros_like(mask), "returns": mask}
 
-    fixed = decoder().clone(mixture=Mixture(experts=2, top_k=1, bias=True))
-    with pytest.raises(UntrainedRouter):
-        lowered(LMObjective(fixed.clone(num_layers=4), 8))
-    lowered(LMObjective(fixed.clone(num_layers=4), 8,
-                        balance=ExpertBalance(aux_loss_alpha=0.2)))
-    # A periodic run's router, its period's layer inside the run's scan, meets its routing as sown.
-    periodic = fixed.clone(num_layers=4,
-                           layer_types=("sliding_attention", "full_attention") * 2,
-                           kinds={"sliding_attention": {"window": 4}})
-    with pytest.raises(UntrainedRouter):
-        lowered(LMObjective(periodic, 8))
-    lowered(LMObjective(periodic, 8, balance=ExpertBalance(aux_loss_alpha=0.2)))
-    window = {TEXT_KEY: jnp.ones((2, SEQ_LEN + 1), jnp.int32)}
-    weighed = case_decoder().clone(mixture=Mixture(experts=2, top_k=1, norm_topk_prob=False))
-    teacher = case_decoder().clone(mixture=Mixture(experts=2, top_k=1))
-    taught = DistillationObjective(LMObjective(weighed, SEQ_LEN), LMObjective(teacher, SEQ_LEN))
-    assert not refused_where_traced(taught, window)
-    assert refused_where_traced(DistillationObjective(LMObjective(teacher, SEQ_LEN),
-                                                      LMObjective(weighed, SEQ_LEN)), window)
     for balance, refused in ((None, True), (ExpertBalance(aux_loss_alpha=0.2), False)):
         assert refused_where_traced(*rollout(functools.partial(ppo, balance=balance))) is refused
-    # The actor's balance term reads the actor's routers alone: a critic's fixed router it trains beside
-    # them is not balanced by it.
     assert refused_where_traced(*rollout(functools.partial(
         ppo, balance=ExpertBalance(aux_loss_alpha=0.2), critic=teacher)))
+
+
+STORES = {
+    "scanned stack": lambda: _stacked(periodic=False),
+    "periodic run": lambda: _stacked(periodic=True),
+    "distillation": _distilled,
+    "ppo actor": _acted,
+}
+"""Each place a fixed router is stored and trained from, checked as its own case (row 14233: the four in one
+case took 145 s)."""
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("store", sorted(STORES))
+def test_a_fixed_router_is_found_by_what_its_step_differentiates_wherever_it_is_stored(store):
+    """A fixed router is trained where the step differentiates its scores' parameters, whatever path a
+    store holds them under, and a loss balances it where any term of it reads the routers, the objective's
+    own or a model's within it: a scanned stack's router, its layers one stacked run or a period's, is
+    refused as a layer at a time's is, and balanced alike; a distillation's teacher, whose frozen router
+    the student's step never differentiates, is not, beside a student weighed by its score; and a PPO
+    actor's balance loss, its actor's own, trains the actor's router and not a critic's (review of
+    4591-4593)."""
+    STORES[store]()
 
 
 @pytest.mark.parametrize("seq_aux", [False, True])

@@ -1748,15 +1748,15 @@ def test_a_fit_that_fails_placing_its_state_keeps_none_of_its_device_plan():
     trainer = Trainer(Unplaceable(streaming_model(), 8, head_chunks=1, ema_decay=None), optax.adam(.001),
                       key=jax.random.key(6))
     with (assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30), host_memory_stated(1e6),
-          pytest.raises(jax.errors.JaxRuntimeError)):
+          pytest.raises(jax.errors.JaxRuntimeError, match="the devices refused the start")):
         trainer.fit(streaming_data(), steps=1, log_every=100)
-    # JAX keeps each device's last effect token, a failed one too, which every later barrier in the process
-    # raises again (another test's): the devices' effects run once more, as a later program's do, leave none
-    # of the refused start's behind.
-    devices = jax.devices("cpu")
-    placed = NamedSharding(Mesh(np.asarray(devices), ("devices",)), P("devices"))
-    zeros = jax.device_put(jnp.zeros(len(devices)), placed)
-    jax.jit(lambda x: (jax.debug.callback(lambda: None), x)[1])(zeros)
+    # JAX keeps a device's failed effect token until a barrier reads it, which raises it once more and clears
+    # it (another test's barrier raised it): the refused start's duplicate alone is drained, no other token
+    # touched, and a barrier after it is clean.
+    try:
+        jax.effects_barrier()
+    except jax.errors.JaxRuntimeError as raised:
+        assert "the devices refused the start" in str(raised), raised
     jax.effects_barrier()
     choice = trainer.layout_choice
     assert choice is not None and choice.held and not choice.streams, choice

@@ -19,7 +19,7 @@ import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, NamedTuple, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, BinaryIO, NamedTuple, Protocol, TypedDict, runtime_checkable
 
 import aiohttp
 import fsspec
@@ -38,6 +38,9 @@ from dew._files import inside, write_atomically
 from dew._records import JSON, json_value, record, text
 from dew.data.retention import LocalRetention, evictable, read_pin
 from dew.data.shared import SharedMapping
+
+if TYPE_CHECKING:
+    from huggingface_hub import HfApi
 
 
 class PreconditionFailed(FileExistsError):
@@ -915,19 +918,15 @@ class Store:
                 raise PreconditionFailed(self.url) from error
             fs.invalidate_cache()
             return str(outcome["generation"])
-        from huggingface_hub import CommitOperationAdd, HfApi
+        from huggingface_hub import CommitOperationAdd
         from huggingface_hub.errors import HfHubHTTPError
 
         if not isinstance(fs, HfFileSystem):
             raise ValueError(f"conditional publication is unavailable for {self.url}")
-        resolved = fs.resolve_path(path)
-        if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
-            raise ValueError(f"conditional HF publication needs a repository object URL: {self.url}")
-        api = HfApi(endpoint=fs.endpoint, token=fs.token)
-        parent = (
-            version
-            or api.repo_info(resolved.repo_id, repo_type=resolved.repo_type, revision=resolved.revision).sha
-        )
+        resolved, api = hub_repository(
+            fs, path, f"conditional HF publication needs a repository object URL: {self.url}")
+        # The caller's parent where it names one (its compare-and-swap's), else the revision's head now.
+        parent = version or hub_head(api, resolved)
         if parent is None:
             raise ValueError(f"HF publication has no parent commit at {self.url}")
         pinned = f"{resolved.repo_type}s/{resolved.repo_id}@{parent}/{resolved.path_in_repo}"
@@ -949,15 +948,28 @@ class Store:
         return outcome.oid
 
 
-def _hub_commit(fs: HfFileSystem, path: str) -> tuple[str, str]:
-    """The commit the revision of `path`, a Hub repository's file, names now, and the file's path at it."""
-    resolved = fs.resolve_path(path)
-    if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
-        raise ValueError(f"a Hub object at a commit needs a repository file's URL: hf://{path}")
+def hub_repository(fs: HfFileSystem, path: str, refused: str
+                   ) -> tuple[HfFileSystemResolvedRepositoryPath, HfApi]:
+    """`path`'s Hub repository as `fs` resolves it, and a client of `fs`'s own endpoint and token (`HfApi`),
+    the one place a store, a sink and a publication reach a repository by (row 14125's endpoint among
+    them); refused with `refused` where `path` names none (a bucket's)."""
     from huggingface_hub import HfApi
 
-    version = (HfApi(endpoint=fs.endpoint, token=fs.token)
-               .repo_info(resolved.repo_id, repo_type=resolved.repo_type, revision=resolved.revision).sha)
+    resolved = fs.resolve_path(path)
+    if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
+        raise ValueError(refused)
+    return resolved, HfApi(endpoint=fs.endpoint, token=fs.token)
+
+
+def hub_head(api: HfApi, resolved: HfFileSystemResolvedRepositoryPath) -> str | None:
+    """The commit `resolved`'s revision names now, read afresh from the Hub (`HfApi.repo_info`)."""
+    return api.repo_info(resolved.repo_id, repo_type=resolved.repo_type, revision=resolved.revision).sha
+
+
+def _hub_commit(fs: HfFileSystem, path: str) -> tuple[str, str]:
+    """The commit the revision of `path`, a Hub repository's file, names now, and the file's path at it."""
+    resolved, api = hub_repository(fs, path, f"a Hub object at a commit needs a repository file's URL: hf://{path}")
+    version = hub_head(api, resolved)
     if version is None:
         raise ValueError(f"Hub source hf://{path} did not resolve to a commit")
     return version, f"{resolved.repo_type}s/{resolved.repo_id}@{version}/{resolved.path_in_repo}"
