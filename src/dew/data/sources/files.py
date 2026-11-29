@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from pathlib import PurePosixPath
-from typing import BinaryIO, Literal, get_args
+from typing import TYPE_CHECKING, BinaryIO, Literal, get_args
 from urllib.parse import urlsplit
 
 import grain.python as grain
@@ -30,8 +30,6 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 from fsspec.spec import AbstractFileSystem
 from fsspec.utils import infer_compression
-from gcsfs import GCSFileSystem
-from s3fs import S3FileSystem
 
 from dew._records import integer, record, text
 from dew.batch import Batch
@@ -47,6 +45,7 @@ from dew.data.storage import (
     commit_export,
     content_version,
     in_memory,
+    is_filesystem,
     local,
     object_info,
     on_gcs,
@@ -64,6 +63,10 @@ from .base import (
     url_label,
 )
 from .index import ArrayIndex
+
+if TYPE_CHECKING:
+    from gcsfs import GCSFileSystem
+    from s3fs import S3FileSystem
 
 type Format = Literal[
     "jsonl", "json", "text", "csv", "parquet", "arrow", "array_record", "files", "webdataset"
@@ -122,7 +125,7 @@ def _arrow_filesystem(fs: AbstractFileSystem) -> pafs.FileSystem:
     over fsspec does; Arrow over `fs` itself otherwise, which keeps them all."""
     if local(fs):
         return pafs.LocalFileSystem()
-    if isinstance(fs, S3FileSystem) and _native_s3(fs):
+    if is_filesystem(fs, "s3") and _native_s3(fs):
         endpoint = urlsplit(fs.endpoint_url or fs.client_kwargs.get("endpoint_url") or "")
         # An anonymous s3fs keeps keys it does not sign with, which Arrow's client refuses beside anonymity.
         return pafs.S3FileSystem(
@@ -134,7 +137,7 @@ def _arrow_filesystem(fs: AbstractFileSystem) -> pafs.FileSystem:
             endpoint_override=endpoint.netloc or None,
             scheme=endpoint.scheme or ("https" if fs.use_ssl else "http"),
         )
-    if isinstance(fs, GCSFileSystem) and _native_gcs(fs):
+    if is_filesystem(fs, "gs") and _native_gcs(fs):
         endpoint = urlsplit(fs.base)
         return pafs.GcsFileSystem(
             anonymous=fs.credentials.method == "anon",
