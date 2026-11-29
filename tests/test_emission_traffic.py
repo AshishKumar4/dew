@@ -729,7 +729,8 @@ def test_a_data_decided_arms_walk_ends_count_at_the_trips_each_program_walks(gua
 
             lax.fori_loop(0, trips, step, 0)
 
-        lax.cond(staged[1] > 0, functools.partial(walked, guarded=True), functools.partial(walked, guarded=False))
+        lax.cond(staged[1] > 0, functools.partial(walked, guarded=True),
+                 functools.partial(walked, guarded=False))
         _stored(staged, out)
 
     kernel = _row_kernel(body)
