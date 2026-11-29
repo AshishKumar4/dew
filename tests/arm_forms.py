@@ -201,7 +201,12 @@ def without_ynn(fn, **jit_options):
     own = jit_options.get("compiler_options")
     if placed_platform() == "cpu":
         jit_options["compiler_options"] = merged(switched_off(), own)
-    compiled = jax.jit(fn, **jit_options)
+    return _run_as_is(jax.jit(fn, **jit_options), own)
+
+
+def _run_as_is(compiled, own: Mapping | None):
+    """`compiled`, a program of the gate's options, marked one the gate runs as it is (`_compiled`), its
+    caller's `own` options kept for its twin as written (`with_own_options`)."""
     compiled.without_ynn = True
     return with_own_options(compiled, own)
 
@@ -214,9 +219,7 @@ def fusions_kept(fn):
     from dew.nn.kernels.generation import placed_platform
 
     options = WITHOUT_YNN if placed_platform() == "cpu" and not os.environ.get(CENSUS) else {}
-    compiled = jax.jit(fn, compiler_options=options) if options else jax.jit(fn)
-    compiled.without_ynn = True
-    return with_own_options(compiled, options)
+    return _run_as_is(jax.jit(fn, compiler_options=options or None), options)
 
 
 _OWN_OPTIONS: "weakref.WeakKeyDictionary[Callable, dict]" = weakref.WeakKeyDictionary()
