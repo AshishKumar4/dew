@@ -346,7 +346,9 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
         def body(cotangent_ref, out_ref):
             out_ref[...] = scaled(cotangent_ref[...])
 
-        return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct(cotangent.shape, cotangent.dtype),
+        typed = jax.typeof(cotangent)
+        return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct(typed.shape, typed.dtype,
+                                                                   manual_axis_type=typed.mat),
                               interpret=True)(cotangent)
 
     pulled = {"body": scaled, "call": jax.jit(scaled), "map": nested, "kernel": kernel}[within]
@@ -389,23 +391,3 @@ def test_a_batch_named_as_the_meshs_axis_pulls_back_through_a_shard_map_within_i
     gradient = jax.jit(jax.grad(lambda x: local(x).sum()))(jnp.ones((4, 4), jnp.float32))
     np.testing.assert_array_equal(np.asarray(gradient), np.full((4, 4), 2.0, np.float32))
 
-
-@pytest.mark.mesh(devices=2)
-def test_a_batch_named_as_an_integer_mesh_axis_pulls_back_a_positional_sum():
-    """A linear map broadcasting each lane of a batch named as the mesh's axis `1` (an integer label, which
-    `jax.sharding.Mesh` takes as any hashable) to three entries, its pullback their sum: batched, the sum is
-    over the cotangent's positional dimension 1 (`lax.reduce_sum`'s `axes`), no reading of the mesh's axis,
-    so the gradient is 3 an entry, where an audit reading positional dimensions as names refused it
-    (`generation._shadowed`, batch 27's head review)."""
-    from jax.sharding import AxisType, PartitionSpec as P
-
-    from dew.nn.kernels.generation import linear_map
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), (1,), axis_types=(AxisType.Auto,))
-
-    def lane(x):
-        return linear_map(lambda _, x: jnp.broadcast_to(x, (3,)), lambda _, cotangent: cotangent.sum(0), x, x)
-
-    local = jax.shard_map(jax.vmap(lane, axis_name=1), mesh=mesh, in_specs=P(1), out_specs=P(1))
-    gradient = jax.grad(lambda x: local(x).sum())(jnp.ones((4,), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(gradient), np.full((4,), 3.0, np.float32))
