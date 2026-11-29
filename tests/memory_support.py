@@ -220,11 +220,14 @@ def drawn(module: InContextMemory):
     return draw
 
 
-def with_cotangent(draw, key: int):
+def with_cotangent(draw, key: int, real: np.ndarray | None = None):
     """`draw`'s seed's stream and weights (`drawn`'s), then a cotangent of the layer's output `[ROWS, LENGTH,
-    WIDTH]` drawn from `key` and the seed: a differentiated call's inputs (`with_gradients`)."""
+    WIDTH]` drawn from `key` and the seed, zero but at the `real` tokens `[ROWS, LENGTH]` if given: a
+    differentiated call's inputs (`with_gradients`)."""
     def draw_with_cotangent(seed: int):
         cotangent = np.random.default_rng([key, seed]).standard_normal((ROWS, LENGTH, WIDTH))
+        if real is not None:
+            cotangent = np.where(real[..., None], cotangent, 0)
         return *draw(seed), cotangent.astype(np.float32)
     return draw_with_cotangent
 

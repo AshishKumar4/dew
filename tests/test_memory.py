@@ -322,11 +322,7 @@ def test_a_mini_batched_memorys_gradients_are_the_token_paths(name):
     valid = jnp.asarray(PADDED)
     by_mask = MixerCall(metadata=AttentionMetadata(coordinates=coordinates(valid=valid)))
     by_tokens = packed(np.where(PADDED, 1, 0).astype(np.int32))
-    draw = drawn(module)
-
-    def draw_with_cotangent(seed: int):
-        cotangent = np.random.default_rng([1448, seed]).standard_normal((ROWS, LENGTH, WIDTH))
-        return *draw(seed), np.where(PADDED[..., None], cotangent, 0).astype(np.float32)
+    draw_with_cotangent = with_cotangent(drawn(module), 1448, PADDED)
 
     def run(memory, call):
         def real(x, params):
