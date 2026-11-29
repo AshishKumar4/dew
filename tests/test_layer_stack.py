@@ -40,8 +40,8 @@ from dew.distributed.batches import shard_batch
 from dew.inference.banks import HeldBanks
 from dew.interop import Pretrained
 from dew.interop.hf_decoders import translate_config
-from dew.nn.backbones.decoder_stack import Loop, StackView, stacked_rows
-from dew.nn.backbones.layer_names import array_rows, stored_layers
+from dew.nn.backbones.decoder_stack import Loop, StackView
+from dew.nn.backbones.layer_names import array_rows, stacked_rows, stored_layers
 from dew.nn.mixers.attention import ATTENTION_AXES
 from dew.nn.mlp import MLP_AXES
 from dew.nn.moe import BANKED_EXPERTS, experts_apart

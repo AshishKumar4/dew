@@ -2060,7 +2060,8 @@ def _serving_parameters(parameters: Variables, shaped: Variables) -> Variables:
         if isinstance(shapes[path], jax.ShapeDtypeStruct):
             quantized[path] = parameter
             continue
-        host = isinstance(parameter, np.ndarray)
+        # A row read as it is read (`layer_names.StoredRow`) is where its bank is.
+        host = isinstance(getattr(parameter, "bank", parameter), np.ndarray)
         converted = qwix.quantize_params(
             {"weight": parameter if isinstance(parameter, jax.Array) else jnp.asarray(parameter)},
             {"weight": shapes[path]})["weight"]

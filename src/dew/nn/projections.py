@@ -420,20 +420,28 @@ def packed_owned(model: nn.Module, variables: Variables, *, banks: bool = False)
     return _held_apart(_joined(whole, groups, _handed_over), frozen, {**_flags(variables), **flags})
 
 
-def staged_owned(model: nn.Module, variables: Variables) -> Variables:
+def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None) -> Variables:
     """`variables`, a tree its caller owns and gives up, with each run `model`'s scan on one stage reads
     stacked by stage as that scan reads it in place (`layer_names.scanned_store`), through the host
     (`_handed_rows`): each run's rows freed as its bank is placed, so the devices hold one copy of the
     weights throughout and no call stacks a run again (row 14219: a decode over a store held a layer at a
     time stacked every run into its bank each step). A bank's rows read as they are read (`StoredRow`),
-    which a quantization leaves as stored, are that bank again. A tree split for training
-    (`dew.batch.freeze`) stays on its layers, its frozen members and their flags held by a layer's paths;
-    a task reads its tree whole (`thaw`) and stacks that."""
-    from dew.nn.backbones.layer_names import scanned_store
+    which a quantization leaves as stored, are that bank again; one no run stacks is read where its bank
+    lies (`layer_names.materialized`). A leaf of `borrowed` (the tree a quantization reads, which its
+    task keeps) is never given up: a run holding one stacks where it lies (`layer_names.stacked_rows`). A
+    tree split for training (`dew.batch.freeze`) stays on its layers, its frozen members and their flags
+    held by a layer's paths; a task reads its tree whole (`thaw`) and stacks that."""
+    from dew.nn.backbones.layer_names import materialized, scanned_store, stacked_rows
 
     if _frozen_leaves(variables) or _flagged(variables):
-        return variables
-    return scanned_store(model, variables, stack=_handed_rows)
+        return materialized(variables)
+    kept = frozenset() if borrowed is None else frozenset(map(id, jax.tree.leaves(borrowed)))
+
+    def stack(rows: Sequence, shape: tuple[int, ...]):
+        borrows = any(id(row) in kept for row in rows)
+        return stacked_rows(rows, shape) if borrows else _handed_rows(rows, shape)
+
+    return materialized(scanned_store(model, variables, stack=stack))
 
 
 def _held_packed(model: nn.Module, variables: Variables) -> tuple[ProjectionGroup, ...]:
