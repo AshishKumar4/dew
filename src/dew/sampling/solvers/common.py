@@ -482,16 +482,38 @@ def _flat(weights: jax.Array, operands: Sequence[tuple[jax.Array, ...]]) -> tupl
 
 def _moved_by(weights: jax.Array, terms: Sequence[jax.Array]) -> jax.Array:
     """The sum of `terms` weighed plainly by `weights`, the tangents of a step's weights in the walk's times
-    (`_linear_tangent`): sum_i dw_i t_i. Every finite term is read, a term the row weighs by zero among
-    them, whose weight may move off zero (a step of no length's: its review's F1), and each product is the
-    weight's tangent times its term, never a tangent scaled by the table's binade first (a weight's of
-    2^-22 under a binade of 2^-150 read as 2^128: its review's F3), each term under the terms' largest
-    binade, so products that cancel cancel in range (2 2^127 less 2 2^127, which formed whole pass the
-    float's range first; its review); that binade the terms' values', so the sum's own derivative in the
-    terms is the weights'."""
-    held = [jnp.where(jnp.isfinite(lax.stop_gradient(term)), term, 0).astype(weights.dtype) for term in terms]
-    scale = functools.reduce(jnp.maximum, [jnp.frexp(lax.stop_gradient(term))[1] for term in held])
+    (`_linear_tangent`): sum_i dw_i t_i, a map linear in the weights (`linear_map`). Every finite term is
+    read, a term the row weighs by zero among them, whose weight may move off zero (a step of no length's:
+    its review's F1), and each product is the weight's tangent times its term, never a tangent scaled by the
+    table's binade first (a weight's of 2^-22 under a binade of 2^-150 read as 2^128: its review's F3),
+    each term under the terms' largest binade, so products that cancel cancel in range (2 2^127 less
+    2 2^127, which formed whole pass the float's range first; its review); that binade the terms' values', so
+    the sum's own derivative in the terms is the weights'. Pulled back as each term's sum under the
+    cotangent, each factor under its own binade first (`_moved_pulled`), so no order of a derivative forms a
+    product past the range that its value does not (train 1519's P-F3 contract)."""
+    held = tuple(jnp.where(jnp.isfinite(lax.stop_gradient(term)), term, 0).astype(weights.dtype)
+                 for term in terms)
+    return linear_map(_moved_applied, _moved_pulled, held, weights)
+
+
+def _moved_applied(held: tuple[jax.Array, ...], weights: jax.Array) -> jax.Array:
+    scale = _binade(held)
     return power2(sum(weights[index] * power2(term, -scale) for index, term in enumerate(held)), scale)
+
+
+def _moved_pulled(held: tuple[jax.Array, ...], cotangent: jax.Array) -> jax.Array:
+    """Each weight's cotangent, its term's sum under `cotangent`: each product formed of factors under their
+    own binades, restored under the largest the sum holds."""
+    scale, by = _binade(held), _binade((cotangent,))
+    unit = power2(cotangent, -by)
+    products = [power2(term, -scale) * unit for term in held]
+    top = jnp.max(scale + by)
+    return jnp.stack([power2(jnp.sum(power2(product, scale + by - top)), top) for product in products])
+
+
+def _binade(values: Sequence[jax.Array]) -> jax.Array:
+    """The largest binade among `values`, entry by entry (`jnp.frexp`'s exponent), of their values alone."""
+    return functools.reduce(jnp.maximum, [jnp.frexp(lax.stop_gradient(value))[1] for value in values])
 
 
 def _flushed(row: jax.Array, index: int, term: jax.Array) -> jax.Array:
