@@ -467,9 +467,14 @@ HYBRID_DIT_DATA_CELLS = [cell for cell in cells_of("hybrid_dit") if cell[2] == "
 """The hybrid DiT's data cell, its draws as armada's map tasks too: it took 129 s whole in train 1170's CI
 (row 11699) and 110 s warm, 235 s cold in main 2f6b65a64's durations record."""
 
+GEMMA4_MOE_DATA_CELLS = [cell for cell in cells_of("causal_transformer+gemma4_moe") if cell[2] == "8x1 data"]
+"""The Gemma 4 MoE decoder's data cell, its draws as armada's map tasks as its fsdp cell's are: it took 94 s
+warm and 131 s cold whole (main eda0fff1b6's durations record), its check 1's draws 73 s of a 148 s wall
+on armada and its arms' compiles 72 s (row 14217)."""
+
 SHARDED_CELLS = [*THREE_D_UNET_CELLS, *UNET_CELLS, *HIERARCHICAL_MMDIT_CELLS, *QWEN35_CELLS, *GPT_OSS_CELLS,
                  *GLM4_MOE_CELLS, *JEPA_STAGE_CELLS, *JEPA_VIDEO_CELLS, *VIDEO_DIT_CELLS, *GEMMA4_MOE_CELLS,
-                 *MLA_CELLS, *DIT_FSDP_CELLS, *HYBRID_DIT_DATA_CELLS]
+                 *MLA_CELLS, *DIT_FSDP_CELLS, *HYBRID_DIT_DATA_CELLS, *GEMMA4_MOE_DATA_CELLS]
 UNSHARDED_CELLS = [cell for cell in LAYOUT_CELLS if cell not in SHARDED_CELLS]
 
 
@@ -581,6 +586,15 @@ def test_a_hybrid_dits_data_cell_trains_as_on_one_device(case, steps, layout, tm
 def test_a_gemma4_moe_decoders_fsdp_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
     """`test_architecture_trains_on_every_layout_as_on_one_device` over the Gemma 4 MoE decoder's fsdp
     cell."""
+    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
+
+
+@pytest.mark.parametrize(("case", "steps", "layout"), GEMMA4_MOE_DATA_CELLS,
+                         ids=cell_ids(GEMMA4_MOE_DATA_CELLS))
+@pytest.mark.check1_shards(seeds=64, per_task=16)
+def test_a_gemma4_moe_decoders_data_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
+    """`test_architecture_trains_on_every_layout_as_on_one_device` over the Gemma 4 MoE decoder's data cell,
+    each arm's `fit` checked in the map task that draws its placed seed."""
     assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
 
 
