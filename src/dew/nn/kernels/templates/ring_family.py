@@ -191,24 +191,34 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
-                pingpong: bool = False, chunks: tuple[int, int] | None = None) -> None:
+                pingpong: bool = False, chunks: tuple[int, int] | None = None,
+                once: dict | None = None) -> None:
         del accumulators  # its consumers' walks carry their own
         self.pingponged(pingpong)
+        if once is not None and pingpong:
+            # A tile's once slot is released by each consumer that walks it, its owner's alone under
+            # ping-pong, whose partner passes its tiles by no once ring of its own.
+            raise NotImplementedError(f"{self.name}'s ping-pong tiles hold no once streams")
         # The producer loads every tile's steps into the rings at a counter running across the tiles, so
-        # a tile's first loads go out while the consumers store the last one (`_tiled`).
+        # a tile's first loads go out while the consumers store the last one (`_tiled`); a tile's once
+        # streams into their one-deep rings at its turn, before its steps (`rings.loads`).
         rings = self.opened(streams)
+        held = {} if once is None else self.opened(once)
         staging = self.output_staging(outputs, consumers, chunks)
         forms = tuple(map(Output.of, outputs))
         # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`).
         turns = [self.meeting(consumers)] if pingpong else []
 
         def loading():
-            loaded, _ = persistent.tiled(tiles, schedule, functools.partial(loads, rings), axis=axis)
+            loaded, turned = persistent.tiled(tiles, schedule, functools.partial(loads, rings, once=held),
+                                              axis=axis)
             drain(rings.values(), loaded)
+            drain(held.values(), turned)
 
         def consuming(smems, turns):
-            return self._tiled(rings, tiles, schedule, issue, finish, smems, axis=axis, interpret=interpret,
-                               in_flight=in_flight, unrolled=unrolled, turns=turns, forms=forms)
+            return self._tiled(rings, held, tiles, schedule, issue, finish, smems, axis=axis,
+                               interpret=interpret, in_flight=in_flight, unrolled=unrolled, turns=turns,
+                               forms=forms)
 
         def scoped(*refs):
             smems, turn_refs = refs[:len(staging)], refs[len(staging):]
@@ -217,26 +227,46 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         swizzling.run_scoped(scoped, *staging, *turns, collective_axes="wg")
 
-    def _tiled(self, rings: dict[str, Ring], tiles: tuple[int, ...], schedule: Callable, issue: Callable,
-               finish: Callable, smems, *, axis: str, interpret: bool, in_flight: int,
-               unrolled: bool, turns=None, forms: tuple[Output, ...] = ()) -> Callable:
+    def _tiled(self, rings: dict[str, Ring], held: dict[str, Ring], tiles: tuple[int, ...],
+               schedule: Callable, issue: Callable, finish: Callable, smems, *, axis: str, interpret: bool,
+               in_flight: int, unrolled: bool, turns=None, forms: tuple[Output, ...] = ()) -> Callable:
         """`persist`'s consumers: each walks its tiles' steps at a counter running across the tiles
-        (`_tile_walk`) and stores its outputs (`_stores`), each tile its owner's alone at `turns` (ping-pong,
-        `persistent.consumed`'s); the rings are left as `_ended` leaves them."""
+        (`_tile_walk`), their once streams' slots (`held`) at each tile's turn, and stores its outputs
+        (`_stores`), each tile its owner's alone at `turns` (ping-pong, `persistent.consumed`'s); the rings
+        are left as `_ended` leaves them."""
         def run(index):
             store = self._stores(smems, index, forms)
 
-            def walking(counter, active, steps, views):
-                # `counter`: the step every ring is at.
-                return self._tile_walk(rings, counter, jnp.where(active, steps, 0), views, index,
-                                       interpret=interpret, in_flight=in_flight, unrolled=unrolled)
+            def walking(counter, scheduled: persistent.Scheduled, done):
+                # `counter`: the step every ring is at; `done`: the tile's turn, its once slots'.
+                steps = jnp.where(scheduled.active, scheduled.steps, 0)
+                return self._tile_walk(rings, counter, steps, scheduled.views, index, interpret=interpret,
+                                       in_flight=in_flight, unrolled=unrolled,
+                                       once=self._tile_once(held, scheduled.once, done, index))
 
-            ended = persistent.consumed(self, tiles, schedule, issue, finish, store, index, walking,
-                                        axis=axis, turns=turns)
-            self._ended(rings, ended, index)
+            ended, turned = persistent.consumed(self, tiles, schedule, issue, finish, store, index, walking,
+                                                axis=axis, turns=turns)
+            self._ended(rings, ended, index, held=held, turned=turned)
             plgpu.wait_smem_to_gmem(0, wait_read_only=True)
 
         return run
+
+    def _tile_once(self, held: dict[str, Ring], views: dict, done, wg) -> tuple[Callable, Callable] | None:
+        """Consumer `wg`'s once streams of a persistent tile at its turn `done` (`TileWalk`'s): its slots'
+        acquisition, loaded by the producer (`rings.loads`), and their release after its walk; None where the
+        tile holds none."""
+        del views, wg
+        if not held:
+            return None
+
+        def acquire() -> dict:
+            return {name: ring.acquire(ring.turn(done)) for name, ring in held.items()}
+
+        def release() -> None:
+            for ring in held.values():
+                ring.release(ring.turn(done))
+
+        return acquire, release
 
     def _stores(self, smems, index, forms: tuple[Output, ...] = ()) -> Callable:
         """Consumer `index`'s `store(output, value, ref, place)` (`persist`'s): its share of each output
@@ -260,20 +290,21 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         return store
 
     def _tile_walk(self, rings: dict[str, Ring], counter, steps, views: dict, wg, *, interpret: bool,
-                   in_flight: int, unrolled: bool) -> Callable:
-        """`persist`'s walk of one tile's `steps` for consumer `wg` (its consumer's `walk(step, start,
-        shapes, initial=)`), the rings at `counter`, each step's index counted from the tile's first, over
-        the streams the layout gives the tile (`_tile_streams`)."""
+                   in_flight: int, unrolled: bool,
+                   once: tuple[Callable, Callable] | None = None) -> persistent.TileWalk:
+        """`persist`'s walk of one tile's `steps` for consumer `wg` (`persistent.TileWalk`: its one step or
+        its segments), the rings at `counter`, each step's index counted from the tile's first, over the
+        streams the layout gives the tile (`_tile_streams`), its `once` slots acquired and released
+        (`_tile_once`)."""
         streams = self._tile_streams(rings, counter, steps, views, wg)
 
         def walk(step, start, shapes, *, initial=None):
-            def stepped(at, slots, carry, accumulators):
-                return step(at - counter, slots, carry, accumulators)
+            segments = persistent.shifted(persistent.segmented(step, steps), counter)
+            return self.walk(streams, segments, start, shapes, interpret, in_flight=in_flight,
+                             initial=initial, unrolled=unrolled)
 
-            return self.walk(streams, ((stepped, counter, counter + steps),), start, shapes, interpret,
-                             in_flight=in_flight, initial=initial, unrolled=unrolled)
-
-        return walk
+        acquire, release = once if once is not None else (None, None)
+        return persistent.TileWalk(walk, acquire=acquire, release=release)
 
     def _tile_streams(self, rings: dict[str, Ring], counter, steps, views: dict,
                       wg) -> "dict[str, Ring] | Feed":
@@ -282,9 +313,10 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         del counter, steps, views, wg
         return rings
 
-    def _ended(self, rings: dict[str, Ring], end, wg) -> None:
-        """Consumer `wg`'s rings after `persist`'s last tile, at counter `end`: the producer drains them."""
-        del rings, end, wg
+    def _ended(self, rings: dict[str, Ring], end, wg, *, held: dict[str, Ring], turned) -> None:
+        """Consumer `wg`'s rings after `persist`'s last tile, at counter `end`, and its once rings (`held`)
+        at turn `turned`: the producer drains them."""
+        del rings, end, wg, held, turned
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,

@@ -1194,9 +1194,14 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
-                pingpong: bool = False, chunks: tuple[int, int] | None = None) -> None:
+                pingpong: bool = False, chunks: tuple[int, int] | None = None,
+                once: dict | None = None) -> None:
         del producer  # no producer role of its own
         self.pingponged(pingpong)
+        if once is not None:
+            # As its plain walk: a once block folded into its pipeline's stages exceeds its plan's one-deep
+            # holding (`walks_once`).
+            raise NotImplementedError(f"{self.name} walks no once streams (`walks_once`)")
         _most(self, consumers)
         # Each tile's pipeline fills and drains before its output copy. Synchronize at that lifetime
         # boundary so the output's shared memory can reuse the pipeline's slots. Two consumers stage their
@@ -1247,14 +1252,16 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
             swizzling.run_scoped(staged, *staging, collective_axes="wg")
 
-        def walking(counter, active, steps, views):
-            del counter, active
+        def walking(counter, scheduled: persistent.Scheduled, done):
+            # Its pipeline a tile's own, each tile's steps counted from its first.
+            del counter, done
 
             def walk(step, start, shapes, *, initial=None, prefetch=None):
-                return self.walk(self.opened(streams, views), ((step, 0, steps),), start, shapes,
-                                 interpret, initial=initial, prefetch=prefetch)
+                return self.walk(self.opened(streams, scheduled.views),
+                                 persistent.segmented(step, scheduled.steps), start, shapes, interpret,
+                                 initial=initial, prefetch=prefetch)
 
-            return walk
+            return persistent.TileWalk(walk)
 
         persistent.consumed(self, tiles, schedule, issue, finished, store, index, walking, axis=axis)
 

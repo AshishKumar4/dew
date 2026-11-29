@@ -66,6 +66,7 @@ from dew.nn.kernels import generation, recurrence_algebra as algebra, tables, tu
 from dew.nn.kernels.templates import axes, bundles, cost, mosaic, product, resources, swizzling
 from dew.nn.kernels.templates.cost import Stated, stored
 from dew.nn.kernels.templates.operands import Issuer, Parts
+from dew.nn.kernels.templates.persistent import Scheduled
 from dew.nn.kernels.templates.recurrence.table import (
     Table,
     program_refs,
@@ -1282,7 +1283,7 @@ def _program_entry(program, call: Call, *, staging: tuple, landing: dict, stream
 
             if persistent:
                 _persisted(family, streams["walked"], given, live, arrays, grid, grid_names, call.interpret,
-                           producer)
+                           producer, once=streams.get("once"))
                 return
             walked = given({axis: lax.axis_index(axis) for axis in grid_names})
             if walked is not None:
@@ -1310,10 +1311,12 @@ def _recorded(collected: list, record: "Launch", out_type, *arrays):
 
 
 def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple, grid_names: tuple,
-               interpret: bool, producer: int | None) -> None:
+               interpret: bool, producer: int | None, *, once=None) -> None:
     """A persistent launch's program (`launch_kernel`'s): `grid`'s tiles' walks, each its program's at the
     tile's indices (`given`, `_tile_at`) where `live` holds, on the family's persist, its rings running on
-    across them, its producer lowered to `producer` (the floor its launch plans with)."""
+    across them, its once streams (`mosaic.Walk.once`) its launch's `once` blocks a tile's, its producer
+    lowered to `producer` (the floor its launch plans with): each tile's whole walk, its segments, prologue
+    and read among it (`mosaic.Walk.persisted`)."""
     def tile(at: dict) -> mosaic.Walk:
         """The tile's walk, which a persistent launch's program returns."""
         walked = given(at)
@@ -1323,7 +1326,7 @@ def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple,
     def schedule(index):
         at = _tile_at(index, grid, grid_names)
         walked = tile(at)
-        return live(at, arrays), walked.steps, walked.views, at
+        return Scheduled(live(at, arrays), walked.steps, walked.views, at, walked.once)
 
     def issue(_, at, walk, *, active):
         # A tile's steps store what they compute: nothing is left to finish.
@@ -1334,7 +1337,7 @@ def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple,
         pass
 
     family.persist(streams, (math.prod(grid),), schedule, issue, finish, consumers=1, axis="programs",
-                   outputs=(), interpret=interpret, producer=producer)
+                   outputs=(), interpret=interpret, producer=producer, once=once)
 
 
 def widest_layout(call: Call) -> mosaic.Family:
