@@ -336,22 +336,26 @@ def test_a_launchs_hook_programs_key_no_trace():
 
 
 def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
-    """A closure hook (none held past its call) 64 wide at its launch's 64 x 64 tile: within one call's making
-    (`tuning.one_call`) its plan's program, which its pricing reads (`forward_block_plan`), is the program
-    its emission reads (`output_program`), where its pricing, outside the launch's table, traced its own
-    (train 1461's review); outside a call each reading traces its own, holding none of the call's."""
-    hook = _centred()
+    """A closure hook (none held past its call) in a pinned H100 forward 64 wide at its 64 x 64 tile, traced
+    as the forward lowers: its program, which the launch's plan (`forward_block_plan`) and its epilogue
+    (`output_program`) both read, traced once, a tile's call of the hook the program's one trace, where
+    each reading traced its own (train 1461's review; row 14280: the forward's own making, `tuning.one_call`
+    in `attention_mosaic.forward`, not one assembled beside it); outside a call each reading of the program
+    traces its own, holding none of the call's."""
+    queries, width = 128, 64
+    spans = template.spans(queries, queries, 1, causal=True)
+    tiles = []
+
+    def counted(out, gate):
+        tiles.append(out.shape)
+        return _centred()(out, gate)
+
+    query, key, value, gate = _wide(queries, width)(0)
+    jax.jit(_pinned(counted, UNSPLIT["sm90"], spans)).trace(query, key, value, gate)
+    traced = [shape for shape in tiles if len(shape) == 2]
+    assert traced == [(64, width)], tiles
     kinds, dtypes, tile = (template.Kind.OUTPUT,), ("bfloat16",), (64, 64)
-
-    @tuning.one_call
-    def made():
-        plan = attention_mosaic_program.forward_block_plan(64, None, jnp.bfloat16, has_output_mod=True,
-                                                           training=True, output=(hook, kinds, dtypes),
-                                                           rows=64)
-        return plan.traced, attention_mosaic_program.output_program(hook, kinds, dtypes, tile)
-
-    priced, emitted = made()
-    assert priced is not None and priced is emitted
+    hook = _centred()
     apart = [attention_mosaic_program.output_program(hook, kinds, dtypes, tile) for _ in range(2)]
     assert apart[0] is not apart[1]
 
