@@ -2217,7 +2217,7 @@ def _shadowed(batched: Callable, operands: tuple, name: Hashable):
                     "as the device's place, not the lane's (`generation._batched_pullback`): name the "
                     "batch's axis apart from the mesh's (`jax.vmap`'s `axis_name`)")
             held = equation.params.get("_prim") if equation.primitive is call_hi_primitive_p else None
-            if isinstance(held, linear):
+            if held is not None and isinstance(held, linear):
                 typed = jax.tree.map(lambda aval: jax.ShapeDtypeStruct(
                     aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat), held.in_avals)
                 read(jax.make_jaxpr(held.params["apply"])(*typed).jaxpr)
