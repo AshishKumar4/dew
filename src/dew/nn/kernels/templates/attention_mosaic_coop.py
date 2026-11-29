@@ -30,7 +30,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _Spans,
     _streamed,
     _views_of,
-    accumulated,
     modelled,
     reducing,
     stated,
@@ -264,7 +263,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         reducing_warpgroups=reduced,
         # Its walk's statement, its work its emission's (`stated`); the model's products it owns
         # (`modelled`): dQ's, dK's, dV's and dP's.
-        cost=stated(walk.spec, batch, heads, query, key, value, dout, *accumulated(dq_shape, *shapes),
+        cost=stated(walk.spec, batch, heads,
                     tile_walk=TileWalk((queries, keys_padded), (block_q, block_k), keyed=True,
                                        sharing=consumers)),
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,

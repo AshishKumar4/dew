@@ -54,6 +54,7 @@ _log = logging.getLogger(__name__)
 
 __all__ = [
     "Algebra",
+    "Issued",
     "KernelGlue",
     "Kind",
     "Protected",
@@ -424,6 +425,14 @@ class TileVisit:
     work in a trip of no walk step its tile's (`templates.emission`); inlined, it lowers to its counter."""
 
 
+class Issued:
+    """Whether a consumer's share of a tile issues its products (`Issuer.issued_unless` in
+    `dew.nn.kernels.templates.mosaic`: none past its group's rows), through a marked call, which a count of
+    the kernel's work by emission reads as the predicate its launch states the steps of
+    (`cost.Stated.issued`): the work under it counted at those steps (`templates.emission`); inlined, it
+    lowers to its value."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Activation:
     """An activation's region (`dew.nn.activations`): `name`'s activation of its operand, or where `gated` a
@@ -442,7 +451,8 @@ class Rare:
     work, as a rare call's scaled launch states none; inlined, it lowers to its value."""
 
 
-type Kind = Protected | Surrogate | KernelGlue | Algebra | WalkStep | TileVisit | Activation | Rare
+type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | TileVisit | Issued | Activation
+             | Rare)
 """What a marked span is, read as an object, never a name: to the algebra pass, or to a kernel's count."""
 
 type TangentKind = Protected | KernelGlue | Algebra
