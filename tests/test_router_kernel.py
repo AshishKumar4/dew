@@ -101,7 +101,8 @@ def test_the_fused_routers_derivative_types_its_experts_as_its_rows_under_a_chec
 
     rows = PartitionSpec("data")
     split = jax.shard_map(chosen, mesh=mesh, in_specs=rows, out_specs=(rows, rows), check_vma=True)
-    _, (_, experts_tangent) = jax.jvp(split, (logits,), (direction,))
+    with jax.set_mesh(mesh):
+        _, (_, experts_tangent) = jax.jvp(split, (logits,), (direction,))
     assert experts_tangent.dtype == jax.dtypes.float0 and experts_tangent.shape == (4, 2)
 
 
