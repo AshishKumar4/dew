@@ -2139,6 +2139,15 @@ def test_a_walks_work_an_idle_share_skips_counts_at_the_steps_whose_share_issues
         emission.launch_work(kernel, Stated(steps=8, issued=issued)) for issued in (6, None))]
     assert counts == [(6 * 128, 8 * 128), (8 * 128, 8 * 128)]
 
+    # Its estimate, which XLA and Dew's FLOP count read, its counted work rounded: 63 of 90 steps issuing
+    # (a share no binary fraction states) state 63 rows' exponentials, where a truncation stated a unit
+    # short (the review of row 14227's GEMM head: a grouped walk's FLOPs one short).
+    launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=90, issued=63)))(_ROW)
+    assert [equation.params["cost_estimate"].transcendentals for equation in programs.equations(traced.jaxpr)
+            if "cost_estimate" in equation.params] == [63 * 128]
+
 
 def test_a_share_whose_issue_the_count_knows_counts_as_it_runs():
     """A share's predicate the count holds (a warpgroup's index decides it idle) issues nothing, whatever its
