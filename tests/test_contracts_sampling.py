@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import EDGES, assert_drawn_contract, normal_draw
+from contract_support import EDGES, assert_drawn_contract, contract_draw, normal_draw
 
 from dew.diffusion.schedules.flow import time_shift
 
@@ -34,6 +34,27 @@ def test_a_time_shift_holds_every_order(edge):
 
     assert_drawn_contract(lambda t: time_shift(3.0, t), inputs, EDGES[edge], f"a time shift {edge}",
                           truth_fn=plain, plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_tabled_steps_linear_form_holds_every_order(edge):
+    """`solvers.common._linear` (a tabled step's linear form, a history difference weighed by its own map, its
+    weights' derivative the walk's times' through a rule of its own): every order finite wherever float64 is a
+    normal float32 and the plain form, w0 x + w1 (a - b), is, its weights moving with the times as its terms
+    with the sample, the mixed orders among them (train 1519's P-F3)."""
+    from jax import lax
+
+    from dew.sampling.solvers.common import _linear
+
+    def linear(timed, x, a, b):
+        row = jnp.stack([lax.stop_gradient(timed), jnp.zeros_like(timed), jnp.zeros_like(timed)], axis=-1)
+        return _linear(row, timed, [(x,), (a, b)])
+
+    def plain(timed, x, a, b):
+        return timed[0] * x + timed[1] * (a - b)
+
+    assert_drawn_contract(linear, contract_draw(1519, ((2,), (9,), (9,), (9,)), (9,)), EDGES[edge],
+                          f"a tabled step's linear form {edge}", truth_fn=plain, plain_fn=plain)
 
 
 def half_squared_over(value, mean, variance):
