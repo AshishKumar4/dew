@@ -286,8 +286,27 @@ def epilogue_truth(training: bool, form: dict | None = None):
     return truth
 
 
-ONE_PROGRAM = resources.Residents((('recurrence_alone_output', 1), ('recurrence_output', 1)))
-"""The output launch at one program a multiprocessor, a forward alone's and a training call's."""
+OUTPUTS = ('recurrence_alone_output', 'recurrence_output')
+"""The output launch's names, a forward alone's and a training call's."""
+
+ONE_PROGRAM = resources.Residents(tuple((name, 1) for name in OUTPUTS))
+"""The output launch at one program a multiprocessor."""
+
+
+def output_programs(block: int, training: bool, target: generation.GpuTarget,
+                    residents: resources.Residents = ONE_PROGRAM) -> int:
+    """The programs `epilogue_run`'s fused rule's output launch runs on `target` at `residents`, planned
+    (`template.planned`) over `epilogue_draw`'s operands as the rule takes them (the delta rule's write gate
+    in their dtype)."""
+    q, k, v, g, beta, z, weight = (jax.ShapeDtypeStruct(x.shape, x.dtype) for x in epilogue_draw(0))
+    beta = jax.ShapeDtypeStruct(beta.shape, q.dtype)
+    tiles = mainloop.Tiles(32, 1, block_o=block, chunk=64, residents=residents)
+    launches = template.planned(q, k, v, g, beta, tiles=tiles, family=template.bundle(target, q.dtype),
+                                target=target, backward=training,
+                                normed=norms.OutputNorm(1e-6, 'sigmoid', read_in='bfloat16'), gate=z,
+                                weight=weight)
+    (output,) = (launch for launch in launches if launch.name in OUTPUTS)
+    return output.programs
 
 
 @pytest.mark.parametrize('training', [False, True], ids=['forward', 'training'])
@@ -298,7 +317,10 @@ def test_each_tile_a_persistent_program_walks_takes_its_own_norm(block, training
     heads in turn: each tile's rows' sums from zero and its rows normalized past its own walk
     (`mosaic.Walk.persisted`'s read, row 14296), on par from float64 with the same launches' norm after them
     (check 1), at one value block (its row carried) and two (its rows staged in the launch's tile, each tile
-    writing them again)."""
+    writing them again). Its one program walks the tiles an H100 runs a program each (`output_programs`)."""
+    assert output_programs(block, training, ONE_MULTIPROCESSOR) == 1 < output_programs(
+        block, training, generation.gpu_target('sm90'), resources.Residents())
+
     def on_one(run):
         def ran(*operands):
             with generation.assumed(ONE_MULTIPROCESSOR, interpreted=True):
