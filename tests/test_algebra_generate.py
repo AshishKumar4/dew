@@ -220,6 +220,28 @@ def test_shared_component_preserves_layouts_constants_and_live_results():
         assert terms.jaxpr_digest(original, in_process=True) == terms.jaxpr_digest(composed, in_process=True)
 
 
+def _helpers_called(factored: dict, name: str) -> set[str]:
+    """The helpers of `factored` (its bodies, a body's own call of another by its name) body `name` calls."""
+    return {statement.value.callee for statement in factored[name].statements
+            if isinstance(statement, printed.Binding) and isinstance(statement.value, printed.Call)
+            and isinstance(statement.value.callee, str) and statement.value.callee in factored}
+
+
+def _helpers_reached(factored: dict, name: str) -> set[str]:
+    """The helpers body `name` calls, and those they call in turn (`_helpers_called`)."""
+    reached, pending = set(), [name]
+    while pending:
+        for helper in _helpers_called(factored, pending.pop()) - reached:
+            reached.add(helper)
+            pending.append(helper)
+    return reached
+
+
+def _bindings(body) -> int:
+    """How many bindings `body` states."""
+    return sum(isinstance(statement, printed.Binding) for statement in body.statements)
+
+
 def test_shared_components_hold_only_what_their_copies_hold_alike():
     """Two bodies whose runs agree in every statement but their first (a product, a difference by the same
     constant): factored together (`_component_sharing.shared`), each computes what it did, its jaxpr's digest
@@ -239,7 +261,9 @@ def test_shared_components_hold_only_what_their_copies_hold_alike():
     sources = {name: printed.formed(jax.make_jaxpr(run)(shape), borrow_shapes=True)[0]
                for name, run in programs.items()}
     factored = _component_sharing.shared(sources)
-    assert len(factored) == len(sources) + 1
+    # One helper, the run after the first statement, which both bodies call.
+    (helper,) = set(factored) - set(sources)
+    assert _helpers_called(factored, "product") == _helpers_called(factored, "difference") == {helper}
     value = np.linspace(-2.0, 2.0, shape.size, dtype=np.float32)
     for name, run in programs.items():
         loaded = printed.loaded("\n\n".join(body.render(key) for key, body in factored.items()), name)
@@ -253,7 +277,9 @@ def test_a_span_kept_from_an_earlier_search_is_shared_at_a_shorter_width():
     """Two bodies of eight bindings and two of twenty that begin with the eight's first six: the twenty's
     helper is factored first (20 statements saved against 18), then the eight's two and that helper share
     their first six (12 against 8), the eight's spans kept from the first search, which had read them eight
-    wide, taken six wide. Each body as factored computes what it did, its jaxpr's digest and its values."""
+    wide, taken six wide: each pair calls the helpers its other body does, all four reach one helper in
+    common (the eights' first six), and every body is shorter than written. Each body as factored computes
+    what it did, its jaxpr's digest and its values."""
     from dew.algebra import _component_sharing, terms
 
     def prefix(x):
@@ -274,6 +300,11 @@ def test_a_span_kept_from_an_earlier_search_is_shared_at_a_shorter_width():
     sources = {name: printed.formed(jax.make_jaxpr(run)(shape), borrow_shapes=True)[0]
                for name, run in programs.items()}
     factored = _component_sharing.shared(sources)
+    for kind in ("eight", "twenty"):
+        assert _helpers_called(factored, f"{kind}_a") == _helpers_called(factored, f"{kind}_b")
+    assert set.intersection(*(_helpers_reached(factored, name) for name in programs))
+    for name in programs:
+        assert _bindings(factored[name]) < _bindings(sources[name])
     rendered = "\n\n".join(body.render(key) for key, body in factored.items())
     value = np.linspace(-2.0, 2.0, shape.size, dtype=np.float32)
     for name, run in programs.items():
