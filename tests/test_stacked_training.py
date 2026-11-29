@@ -23,7 +23,7 @@ from test_level_stacking import (
 )
 
 from dew.nn.backbones.decoder_stack import Loop, StackView, stacked_rows
-from dew.nn.backbones.layer_names import array_rows
+from dew.nn.backbones.layer_names import array_rows, on_layers
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.adaptation import ChunkAdaptation
 
@@ -114,36 +114,65 @@ def test_a_training_step_continues_pretraining_through_the_blocks_steps():
     assert any(float(jnp.abs(leaf).max()) > 0 for leaf in jax.tree.leaves(blocks))
 
 
+def _split(view, layers):
+    """`layers` as a one-stage state holding its blocks' kernels alone stacked by stage, their biases and the
+    norms on their layers beside them (a trained leaf beside frozen ones, a block's leaves apart)."""
+    kernels = {name: {"mlp": {"kernel": layer["mlp"]["kernel"]}} for name, layer in layers.items()}
+    rest = {name: {"mlp": {"bias": layer["mlp"]["bias"]}, "norm": layer["norm"]}
+            for name, layer in layers.items()}
+    return {**rest, **view.stage_form("params", kernels, stacked_rows)}
+
+
 FORMS = {
     "scan": (lambda view, layers: view.stack({"params": layers})["params"],
              lambda view, stored: view.unstack({"params": stored})["params"]),
     "staged": (lambda view, layers: view.stage_form("params", layers, stacked_rows),
-               lambda view, stored: view.layer_form(stored, array_rows)),
+               lambda view, stored: on_layers(view, stored, array_rows)),
+    "split": (_split, lambda view, stored: on_layers(view, stored, array_rows)),
 }
-"""A one-stage store's two forms of a run, each with its inverse: the scan's own (`StackView.stack`, a bank's
-form) and a one-stage state's stacked by stage (`StackView.stage_form`, a one-stage fit's)."""
+"""A one-stage store's forms of a run, each with its inverse: the scan's own (`StackView.stack`, a bank's
+form), a one-stage state's stacked by stage (`StackView.stage_form`, a one-stage fit's), and such a state's
+trained leaves alone stacked, the others on their layers (`layer_names.on_layers` joins them)."""
 
 
 @pytest.mark.parametrize("form", FORMS)
 @pytest.mark.parametrize("period", [1, 2])
 def test_a_runs_layer_is_read_and_written_at_its_row(period, form):
     """A store a run of four layers stacks, whole or by position of its period of two, as the scan reads it
-    or stacked by stage as a one-stage state holds it, reads each layer's block at its row
-    (`StackView.stored_layer`), and a block written there (`with_stored_layer`) is that layer's alone once
-    the run is back on its layers, every other layer as stored (train 1527's review: a stage-local state's
-    run was looked for outside `stages`)."""
+    or stacked by stage as a one-stage state holds it, whole or its blocks' kernels alone, reads each layer's
+    block at its row (`StackView.stored_layer`, joined across the run and the layer), and a block written
+    there (`with_stored_layer`) is that layer's alone once the run is back on its layers, every other layer
+    as stored; the reads' and writes' derivatives, data movement alone, land on the layer's own row (train
+    1527's review: a stage-local state's run was looked for outside `stages`, then not past a layer's own
+    entry)."""
     stacked, layered = FORMS[form]
     view = StackView(((0, 4),), periods=(period,))
-    layers = {f"layers_{index}": {"mlp": {"kernel": jnp.full((2, 3), index, jnp.float32)},
+    layers = {f"layers_{index}": {"mlp": {"kernel": jnp.full((2, 3), index, jnp.float32),
+                                          "bias": jnp.full(3, 2 * index, jnp.float32)},
                                   "norm": {"scale": jnp.full(3, -index, jnp.float32)}} for index in range(4)}
     stored = stacked(view, layers)
     for index in range(4):
-        np.testing.assert_array_equal(view.stored_layer(stored, index, "mlp")["kernel"],
-                                      layers[f"layers_{index}"]["mlp"]["kernel"])
-    written = view.with_stored_layer(stored, 3, "mlp", {"kernel": jnp.full((2, 3), 9.0)})
-    unstacked = layered(view, written)
+        jax.tree.map(np.testing.assert_array_equal, view.stored_layer(stored, index, "mlp"),
+                     layers[f"layers_{index}"]["mlp"])
+    block = {"kernel": jnp.full((2, 3), 9.0), "bias": jnp.full(3, 8.0)}
+    unstacked = layered(view, view.with_stored_layer(stored, 3, "mlp", block))
     for index in range(4):
-        kernel = 9.0 if index == 3 else index
-        np.testing.assert_array_equal(unstacked[f"layers_{index}"]["mlp"]["kernel"], jnp.full((2, 3), kernel))
+        expected = block if index == 3 else layers[f"layers_{index}"]["mlp"]
+        jax.tree.map(np.testing.assert_array_equal, unstacked[f"layers_{index}"]["mlp"], expected)
         np.testing.assert_array_equal(unstacked[f"layers_{index}"]["norm"]["scale"],
                                       layers[f"layers_{index}"]["norm"]["scale"])
+
+    def read(stored):
+        return sum(jnp.sum(leaf) for leaf in jax.tree.leaves(view.stored_layer(stored, 1, "mlp")))
+
+    def written(stored):
+        return sum(jnp.sum(leaf) for leaf in jax.tree.leaves(view.with_stored_layer(stored, 3, "mlp", block)))
+
+    for derivative, layer, held in ((read, 1, 1.0), (written, 3, 0.0)):
+        gradients = layered(view, jax.grad(derivative)(stored))
+        for index in range(4):
+            mlp = gradients[f"layers_{index}"]["mlp"]
+            # A read's cotangent reaches its own layer's block alone; a write's leaves every other leaf's.
+            own = held if index == layer else 0.0 if derivative is read else 1.0
+            for leaf in jax.tree.leaves(mlp):
+                np.testing.assert_array_equal(leaf, jnp.full(leaf.shape, own))
