@@ -157,9 +157,12 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool):
             # where the weights renormalize its logit, else its score as it is.
             chosen, kept, open_scores = carried
             ranked = jnp.where(jnp.isnan(open_scores), jnp.inf, open_scores)
-            expert = jnp.min(jnp.where(ranked == jnp.max(ranked), at, width))
+            best = jnp.max(ranked)
+            expert = jnp.min(jnp.where(ranked == best, at, width))
             picked = at == expert
-            taken = jnp.max(jnp.where(picked, x if normalized else open_scores, -jnp.inf))
+            # A score is never infinite: the ranked best's infinity is a NaN score, read back as one.
+            taken = (jnp.max(jnp.where(picked, x, -jnp.inf)) if normalized
+                     else jnp.where(best == jnp.inf, jnp.nan, best))
             return (jnp.where(slot_at == slot, expert, chosen), jnp.where(slot_at == slot, taken, kept),
                     jnp.where(picked, -jnp.inf, open_scores))
 
