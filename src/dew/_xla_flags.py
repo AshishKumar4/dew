@@ -25,8 +25,9 @@ def spans(flags: str) -> list[tuple[str, str]]:
 
 def inline(flags: str) -> str:
     """`flags` (an XLA_FLAGS value) as the flags XLA reads from it, stated: a file's read once, in its place;
-    empty where XLA reads none. A value made of them is never read as a file's name."""
-    return _joined(spans(flags))
+    text past them, which XLA reads none of (a flags file's comment), left out; empty where XLA reads none. A
+    value made of them is never read as a file's name."""
+    return _joined([(name, span) for name, span in spans(flags) if name])
 
 
 def located(flags: str, directory: str | os.PathLike[str]) -> str:

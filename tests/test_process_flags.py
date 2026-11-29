@@ -310,14 +310,20 @@ def test_a_quoted_dump_path_naming_a_flag_is_no_flag_of_a_programs_target(tmp_pa
     --xla_gpu_deterministic_ops refused compatible artifacts by, nor does text past the flags (a flags file's
     comment, which refused them by its words); and a run given `dumps` drops the dump flag whole, its quoted
     path with it."""
-    from dew.training.ahead import computation_flags, dumps
+    from dew.training.ahead import BuildTarget, computation_flags, dumps
 
     quoted = '--xla_dump_to="/logs/a --xla_gpu_deterministic_ops b"'
     assert computation_flags(f"{quoted} --xla_allow_excess_precision=false") == (
         "--xla_allow_excess_precision=false",)
-    # A flags file's comment past its flags, which XLA reads none of, states nothing of the target either.
-    assert computation_flags("--xla_allow_excess_precision=false\n# the lane's rounding\n") == (
-        "--xla_allow_excess_precision=false",)
+    # A flags file's comment past its flags, which XLA reads none of, states nothing of the target either,
+    # and a build an earlier Dew recorded with one is the build recorded without it.
+    flagged = tmp_path / "xla.flags"
+    flagged.write_text("--xla_allow_excess_precision=false\n# the lane's rounding\n")
+    assert computation_flags(str(flagged)) == ("--xla_allow_excess_precision=false",)
+    rounding = "--xla_allow_excess_precision=false"
+    recorded, current = (BuildTarget("sm90", 132, 1, "jax", "jaxlib", flags, "x86_64")
+                         for flags in ((rounding, "# the lane's rounding\n"), (rounding,)))
+    assert recorded == current and not recorded.differences(current)
     assert computation_flags(quoted) == computation_flags("")
     given = dumps(tmp_path / "dumps", {"XLA_FLAGS": f"{quoted} --xla_allow_excess_precision=false"})
     xla = tmp_path / "dumps" / "xla"
