@@ -1362,9 +1362,11 @@ class StackView:
                 if f'layers_{index}' in tree] for index in range(layers)]
         for name in {name for runs in staged.values() for name in runs}:
             run = group_layers(name)
+            if run is None:
+                continue
             stacked = {collection: runs[name] for collection, runs in staged.items() if name in runs}
             period = _stacked_period(stacked.values())
-            for index in () if run is None else range(run.start, min(run.stop, layers)):
+            for index in range(run.start, min(run.stop, layers)):
                 for collection, tree in stacked.items():
                     position = tree if period == 1 else tree.get(f'layers_{(index - run.start) % period}')
                     if position is not None:
