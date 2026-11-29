@@ -318,11 +318,13 @@ def test_a_named_batchs_pullback_reads_its_lanes_name():
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("called", [False, True], ids=["in its body", "in a call within it"])
-def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(called):
+@pytest.mark.parametrize("within", ["body", "call", "map"],
+                         ids=["in its body", "in a call within it", "in a linear map within it"])
+def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(within):
     """A linear map `x (1 + i)` of each lane `i` of a batch named as the mesh's axis ("data", within a checked
     `shard_map` over it, two lanes a device; `lax.axis_index` in its apply and its pullback alike, the
-    pullback's in its body or in a call within it): its lanes mapped unnamed so a pullback's own sums read
+    pullback's in its body, in a call within it or in a linear map's apply within it, its program staged
+    apart, the head review's): its lanes mapped unnamed so a pullback's own sums read
     the mesh, its pullback would read each device's place, `[1, 1]` and `[2, 2]`, for the lanes' `[1, 2]`:
     refused, where the gradient was silently wrong (Train 1518's review, row 14278,
     `generation._shadowed`)."""
@@ -335,7 +337,10 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(ca
     def scaled(x):
         return x * (1.0 + jax.lax.axis_index("data"))
 
-    pulled = jax.jit(scaled) if called else scaled
+    def nested(cotangent):
+        return linear_map(lambda _, x: scaled(x), lambda _, cotangent: cotangent, cotangent, cotangent)
+
+    pulled = {"body": scaled, "call": jax.jit(scaled), "map": nested}[within]
 
     def lane(x):
         return linear_map(lambda _, x: scaled(x), lambda _, cotangent: pulled(cotangent), x, x)
