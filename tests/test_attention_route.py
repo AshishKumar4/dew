@@ -953,6 +953,30 @@ def test_narrowed_operands_hand_back_their_gradients_unrounded():
     assert_as_exact(jax.jit(wide), jax.jit(routed), drawn, "wide operands narrowed in the route", seeds=SEEDS)
 
 
+@pytest.mark.parametrize("narrowed", ["keys", "values"])
+def test_a_narrowed_calls_forward_mode_reads_its_operands_as_its_forward_does(narrowed):
+    """A call whose keys or values arrive wider than it computes them (`operand_dtypes` bf16), a zero query
+    at scale 1 along one column: fp32 keys `1` and `1 + 2^-10` there, which bf16 reads as one key, over
+    values `0` and `1`; or keys `0` and `1` over fp32 values `1` and `1 + 2^-10`, which bf16 reads as one
+    value. Its forward-mode derivative along that column is 0 (the narrowed values its portable arithmetic
+    holds, `_Config.held_narrowed`), where taken unnarrowed it read 2^-12 (batch 25's head reviews)."""
+    width = 8
+    spans = template.spans(1, 2, 1)
+    column = jnp.zeros((width,), jnp.float32).at[0].set(1.0)
+    query = jnp.zeros((1, 1, 1, width), jnp.bfloat16)
+    near = jnp.stack([column, column * (1.0 + 2.0 ** -10)])[None, :, None, :]
+    apart = jnp.stack([column * 0.0, column])[None, :, None, :]
+    key, value = (near, jnp.broadcast_to(apart[..., :1], near.shape)) if narrowed == "keys" else (
+        apart, jnp.broadcast_to(near[..., :1], near.shape))
+
+    def attend(query):
+        return attention_route.attend(query, key, value, spans, scale=1.0,
+                                      operand_dtypes=(jnp.bfloat16, jnp.bfloat16))
+
+    _, tangent = jax.jvp(attend, (query,), (column.astype(jnp.bfloat16)[None, None, None, :],))
+    np.testing.assert_array_equal(np.asarray(tangent, np.float32), np.zeros((1, 1, 1, width), np.float32))
+
+
 def test_the_template_reports_the_mainloop_each_pass_runs():
     """A template call reports the mainloop its forward and its backward run (`generation.route`,
     'attention_mainloop'), one route a pass, which the kernel report reads (bible §6); which mainloop runs
