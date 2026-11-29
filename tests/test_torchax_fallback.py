@@ -2294,7 +2294,8 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
     from dew.training.phase_passes import SampledPasses
 
     torch.manual_seed(0)
-    source = transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA))
+    # A torch module: pyright reads transformers' class's `state_dict` as another library's train state's.
+    source: torch.nn.Module = transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA))
     source.save_pretrained(tmp_path)
     state = source.state_dict()
     loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
