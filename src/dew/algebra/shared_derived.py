@@ -48,7 +48,7 @@ def shared_component_1(p8, p9, p0, p1, p2, p3):
     v6 = lax.or_p.bind(v1, v5)
     v7 = lax.not_p.bind(p8)
     v8 = lax.and_p.bind(v7, p9)
-    v26, = shared_component_24(v8, v0, v6, p9, p8)
+    v26, = shared_component_23(v8, v0, v6, p9, p8)
     return (v26,)
 
 
@@ -101,7 +101,7 @@ def shared_component_2(p2, p13, p0, p1, p3, p5, p7, p8, p14, p18, p25, p26, p47,
 
 def shared_component_3(p0, p1, p2, p3, p5, p6, p8, p10, p12, p15, p19, p27, p32, p34, p36, p40, p42):
     v0 = lax.bitcast_convert_type_p.bind(p0, new_dtype=p1)
-    v6, v7, v8, v21, v25 = shared_component_23(v0, p2, p3, p5, p6, p8, p10, p12, p15, p19, p27, p32, p34)
+    v6, v7, v8, v21, v25 = shared_component_22(v0, p2, p3, p5, p6, p8, p10, p12, p15, p19, p27, p32, p34)
     v26 = lax.add_p.bind(v25, np.array(p36, dtype=p12))
     v27 = lax.add_p.bind(v26, np.array(p32, dtype=p12))
     v33, = shared_component_44(p40, p12, p42, v27)
@@ -317,7 +317,7 @@ def shared_component_10(p0, p1, p2, p3, p4, p5, p6):
 
 
 def shared_component_11(p0, p35, p1, p2, p4, p5, p7, p9, p11, p14, p18, p26, p31, p33, p38, p40, p62):
-    v5, v6, v7, v20, v24 = shared_component_23(p0, p1, p2, p4, p5, p7, p9, p11, p14, p18, p26, p31, p33)
+    v5, v6, v7, v20, v24 = shared_component_22(p0, p1, p2, p4, p5, p7, p9, p11, p14, p18, p26, p31, p33)
     v25 = lax.add_p.bind(v24, p35)
     v26 = lax.add_p.bind(v25, np.array(p31, dtype=p11))
     v32, = shared_component_44(p38, p11, p40, v26)
@@ -529,28 +529,7 @@ def shared_component_20(p0, p1, p3, p4, p6, p2, p7, p8, p10, p11, p13, p14, p16,
     return (v5,)
 
 
-def shared_component_21(p0, p1, p2, p3, p5, p6, p7, p8, p9, p11, p14, p19, p20, p21, p24, p25, p47, p48, p50):
-    v7, = shared_component_35(p0, p1, p2, p3, p5, p6, p7, p8, p9)
-    v8, v9 = shared_component_13(v7, p2, p11, 23, 255, p14, 127, 8, -127, 0, p19, p20)
-    v10 = lax.sub_p.bind(np.array(p21, dtype=p14), v8)
-    v11 = lax.convert_element_type_p.bind(v10, new_dtype=p2, weak_type=False, sharding=None)
-    v12 = p24.bind(v11, np.array(p25, dtype=p2))
-    v13 = lax.bitcast_convert_type_p.bind(v12, new_dtype=p6)
-    v14 = lax.mul_p.bind(p0, v13, out_dtype=None)
-    v15 = lax.bitcast_convert_type_p.bind(v14, new_dtype=p2)
-    v16, = shared_component_4(
-        v15, p11, 31, p2, 2147483647, p19, p20, 0, 1138753536, 2139095040, 23, 4294967176, p14, p24, 21, 20,
-        32, 127, 7)
-    v17 = lax.convert_element_type_p.bind(v16, new_dtype=p47, weak_type=False, sharding=None)
-    v18 = lax.bitcast_convert_type_p.bind(v17, new_dtype=p48)
-    v19 = lax.convert_element_type_p.bind(v9, new_dtype=p47, weak_type=False, sharding=None)
-    v20 = lax.bitcast_convert_type_p.bind(v19, new_dtype=p50)
-    v21 = lax.bitcast_convert_type_p.bind(v18, new_dtype=p47)
-    v22 = lax.bitcast_convert_type_p.bind(v20, new_dtype=p47)
-    return (v21, v22)
-
-
-def shared_component_22(p0, p1, p2, p3, p4, p5):
+def shared_component_21(p0, p1, p2, p3, p4, p5):
     v0 = lax.exp_p.bind(p0, accuracy=None)
     v1 = lax.eq_p.bind(p1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
     v2 = lax.broadcast_in_dim_p.bind(
@@ -563,7 +542,7 @@ def shared_component_22(p0, p1, p2, p3, p4, p5):
     return (v0, v5, v6)
 
 
-def shared_component_23(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12):
+def shared_component_22(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12):
     v0 = lax.bitcast_convert_type_p.bind(p0, new_dtype=p1)
     v1 = lax.and_p.bind(v0, np.array(p2, dtype=p1))
     v2 = p3.bind(v0, np.array(p4, dtype=p1))
@@ -587,7 +566,7 @@ def shared_component_23(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12):
     return (v5, v6, v7, v15, v19)
 
 
-def shared_component_24(p0, p1, p2, p3, p4):
+def shared_component_23(p0, p1, p2, p3, p4):
     v0 = lax.and_p.bind(p0, p1)
     v1 = lax.or_p.bind(p2, v0)
     v2 = lax.not_p.bind(p3)
@@ -607,6 +586,23 @@ def shared_component_24(p0, p1, p2, p3, p4):
     v16 = lax.and_p.bind(v15, p1)
     v17 = lax.or_p.bind(v14, v16)
     return (v17,)
+
+
+def shared_component_24(p0, p1, p2, p3, p5, p6, p7, p8, p9, p11, p14, p19, p20, p21, p24, p25, p47):
+    v7, = shared_component_35(p0, p1, p2, p3, p5, p6, p7, p8, p9)
+    v8, v9 = shared_component_13(v7, p2, p11, 23, 255, p14, 127, 8, -127, 0, p19, p20)
+    v10 = lax.sub_p.bind(np.array(p21, dtype=p14), v8)
+    v11 = lax.convert_element_type_p.bind(v10, new_dtype=p2, weak_type=False, sharding=None)
+    v12 = p24.bind(v11, np.array(p25, dtype=p2))
+    v13 = lax.bitcast_convert_type_p.bind(v12, new_dtype=p6)
+    v14 = lax.mul_p.bind(p0, v13, out_dtype=None)
+    v15 = lax.bitcast_convert_type_p.bind(v14, new_dtype=p2)
+    v16, = shared_component_4(
+        v15, p11, 31, p2, 2147483647, p19, p20, 0, 1138753536, 2139095040, 23, 4294967176, p14, p24, 21, 20,
+        32, 127, 7)
+    v17 = lax.convert_element_type_p.bind(v16, new_dtype=p47, weak_type=False, sharding=None)
+    v18 = lax.convert_element_type_p.bind(v9, new_dtype=p47, weak_type=False, sharding=None)
+    return (v17, v18)
 
 
 def shared_component_25(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11):
@@ -853,7 +849,7 @@ def shared_component_45(p0, p1, p2, p3, p4, p5, p6, p7):
     v2 = lax.select_n_p.bind(v0, p0, v1)
     v3 = lax.broadcast_in_dim_p.bind(v2, shape=p3, broadcast_dimensions=p4, sharding=None)
     v4 = lax.sub_p.bind(p5, v3)
-    v5, v6, v7 = shared_component_22(v4, p6, p1, p2, p7, p4)
+    v5, v6, v7 = shared_component_21(v4, p6, p1, p2, p7, p4)
     return (v5, v6, v7)
 
 

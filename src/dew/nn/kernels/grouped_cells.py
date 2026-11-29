@@ -393,8 +393,9 @@ NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80', 'sm90')
 """The normed projections' receipts: what they timed, the receipt, the generations they ran on, each a
 formed product's forward and kernel gradient the template's (M-EM-65, M-EM-67)."""
 
-CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'),)
-"""An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16."""
+CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'), ('outputs', (('eqn', 0),)))
+"""An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16, that
+rounding its one output."""
 
 def _residual(place: int) -> tuple:
     """A side of the product's own extents in fp32 (`hooks.consumer_form`'s), the `place`th."""
@@ -402,9 +403,10 @@ def _residual(place: int) -> tuple:
 
 
 ADDED = (('add', (('acc',), _residual(0)), 'float32'), ('add', (('eqn', 0), _residual(1)), 'float32'),
-         ('convert_element_type', (('eqn', 1),), 'bfloat16'))
+         ('convert_element_type', (('eqn', 1),), 'bfloat16'), ('outputs', (('eqn', 2),)))
 """The other (`Timed.epilogue`): two fp32 residuals the product's own extents added to its sums in turn, then
-the convert to bf16 (Qwen3.5-4B's region as the program pass prices it in its fine-tune step)."""
+the convert to bf16, its one output (Qwen3.5-4B's region as the program pass prices it in its fine-tune
+step)."""
 
 EPILOGUED = (Timed(frozenset({(768, 3072)}), 8192, 8192, stored='bfloat16', epilogue=CONVERTED),
              Timed(frozenset({(2560, 9728)}), 2048, 2048, stored='bfloat16', epilogue=CONVERTED),

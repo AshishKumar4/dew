@@ -473,8 +473,7 @@ def test_a_launchs_quantizing_epilogue_scales_a_mixed_nan_block_as_the_quantizer
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as routes):
         out = gemm.gemm(x, w, None, epilogue=Hook(epilogue, (Side(jnp.asarray(side), ("rows", "columns")),)),
-                        out_dtype=jnp.float8_e4m3fn, out_dtypes=(jnp.float8_e4m3fn, jnp.float8_e8m0fnu),
-                        interpret_on_cpu=True)
+                        out_dtype=jnp.uint8, out_dtypes=(jnp.uint8, jnp.uint8), interpret_on_cpu=True)
     assert isinstance(out, tuple)
     codes, scales = out
     assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}, routes

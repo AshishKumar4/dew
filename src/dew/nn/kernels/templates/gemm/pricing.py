@@ -469,6 +469,12 @@ class SplitWalk:
         rate."""
         return max(self._walked(splits))
 
+    def busiest(self, splits: int) -> int:
+        """The steps the busiest multiprocessor's programs walk at `splits` slices a tile, each at its share
+        of the multiprocessor's rate (`walk`'s products, at any step's own price)."""
+        running = unit_cost.busiest_programs(self.output * splits, self.wave, self.multiprocessors)
+        return running * -(-self.steps // splits)
+
     def _walked(self, splits: int) -> tuple[float, float]:
         """The busiest program's walk at `splits` slices a tile (`walk`): its steps' products, and its
         multiprocessor's share of the operands' stream, in steps."""
@@ -477,7 +483,7 @@ class SplitWalk:
         # The busiest multiprocessor's programs' shares of the operands, at its share of the memory's rate.
         stream = unit_cost.streamed(self.operand_bytes / programs, running, self.bandwidth,
                                     self.multiprocessors) / self.step_seconds
-        return running * -(-self.steps // splits), stream
+        return self.busiest(splits), stream
 
     def seconds(self, splits: int) -> float:
         """The call's time at `splits` slices a tile: its busiest program's walk, its epilogue's store of the
@@ -499,6 +505,13 @@ class SplitWalk:
         products, stream = self._walked(splits)
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
         return max(products + drained, stream + self.stored) * self.step_seconds
+
+    def idles(self, splits: int) -> bool:
+        """Whether a multiprocessor idles while the busiest runs the walk at `splits` slices a tile: its
+        programs no even share of every multiprocessor's (a short wave, or a last one)."""
+        programs = self.output * splits
+        busiest = unit_cost.busiest_programs(programs, self.wave, self.multiprocessors)
+        return busiest * self.multiprocessors > programs
 
     def underfills(self, splits: int) -> bool:
         """Whether the call's programs at `splits` slices a tile fill less than one wave, so its time is its

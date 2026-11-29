@@ -421,6 +421,88 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _tile(self, ba, target) -> tiling.Tiles | None:
         return self._derived(ba, target)
 
+    def _filling(self, ba, target, tile: tiling.Tiles, completed: Callable) -> list[tiling.Tiles]:
+        """The tiles below `tile`'s area its launch would run (`completed(admits)`: the derivation's tile of
+        those `admits` takes, completed as the launch completes its own, split where its walk takes a split),
+        each smaller than the last, that load its busiest multiprocessor less than `tile` does (`_busiest`:
+        fewer products, and no more operand bytes through its shared memory): the walks a launch prices
+        beside its derived tile's (`_walk_seconds`), where `tile`'s dense product walked alone
+        (`_walks_alone`), its last wave unbalanced (`balanced`), leaves a multiprocessor idle
+        (`pricing.SplitWalk.idles`) on a family whose products run asynchronously
+        (`Issuer.products_overlap`: warpgroup MMA's, tcgen05's), whose steps run at the walk's price; none
+        elsewhere. mma.sync's each complete before the next, and a step's issue there is
+        the tile's shape's as much as its price: an A100's 192 x 64 tile, which fills its waves where
+        128 x 128 leaves them short, ran 1.32-2.37x cuBLAS's time where 128 x 128 ran 1.07-1.09x (M-FS-36).
+        The derivation balances a tile's reads a FLOP for a full wave (`derivation.derived`), so a walk whose
+        tiles leave a wave's share of its multiprocessors idle (its only wave short, or its last) runs as long
+        as its busiest program, which a smaller tile shortens where it fills them; a smaller tile that fills
+        them but moves more bytes a product than the fill saves is the derivation's to weigh, a step's reads
+        past the tensor rate no walk prices. On a GH200, Qwen3.5-4B's 2048 x 2560 x 1024 forward at
+        128 x 256 (32 pair tiles over 66 pairs, 0.48 of a wave) ran 1.71x XLA's dot, a hybrid LM's
+        4096 x 1024 x 256 (16) 2.18x (M-AL-7c)."""
+        from .templates.gemm import pricing
+
+        if (not self._walks_alone(ba) or not pricing.family_of(tile, ba.arguments['tokens'].dtype,
+                                                                 target).products_overlap
+                or self.balanced(ba, tile, target)):
+            return []
+        walked = self._walked(ba, tile, target)
+        if walked is None or not walked[0].idles(tile.splits):
+            return []
+        found, area = [], tile.block_m * tile.block_n
+        products, moved = self._busiest(ba, tile, target, walked)
+        while (smaller := completed(lambda each, area=area: each.block_m * each.block_n < area)) is not None:
+            area = smaller.block_m * smaller.block_n
+            fewer, bytes_moved = self._busiest(ba, smaller, target)
+            if fewer < products and bytes_moved <= moved:
+                found.append(smaller)
+        return found
+
+    def _walked(self, ba, tile: tiling.Tiles, target) -> tuple | None:
+        """The walk of `ba` at `tile` as `pricing.split_walk` prices it (unswapped) and the contraction it
+        prices, None where the device states no rate."""
+        from .templates.gemm import pricing
+
+        contraction = self._contraction(ba, tile, target)
+        walk = pricing.split_walk(dataclasses.replace(tile, swapped=False), **contraction)
+        return None if walk is None else (walk, contraction)
+
+    def _busiest(self, ba, tile: tiling.Tiles, target, walked: tuple | None = None) -> tuple[float, float]:
+        """The multiply-adds the busiest multiprocessor's programs issue walking `ba` at `tile`, and the
+        operand bytes they pass through its shared memory (`pricing.SplitWalk.busiest`'s steps, each a
+        tile's step: its products, its `pricing.step_shared_bytes`): the two loads a step's price weighs
+        (`pricing.step_seconds`) on its walk's critical path; infinite where the device states no rate
+        (`pricing.split_walk`). `walked`, its walk where built (`_walked`)."""
+        from .templates.gemm import pricing
+
+        walked = self._walked(ba, tile, target) if walked is None else walked
+        if walked is None:
+            return math.inf, math.inf
+        walk, contraction = walked
+        unswapped = dataclasses.replace(tile, swapped=False)
+        family = pricing.family_of(unswapped, ba.arguments['tokens'].dtype, target)
+        steps = walk.busiest(tile.splits)
+        return (steps * tile.block_m * pricing.tile_columns(unswapped, family) * tile.block_k,
+                steps * pricing.step_shared_bytes(unswapped, family, contraction['itemsizes']))
+
+    def _walks_alone(self, ba) -> bool:
+        """Whether `ba` is one dense product walked alone (the walk `pricing.SplitWalk` prices): every row one
+        group's, no second matrix paired with it, beside it or chained to it, no scales its steps read."""
+        call = ba.arguments
+        return (bool(call.get('dense')) and call.get('paired') is None and not call.get('beside')
+                and not call.get('chained') and not self._scaled)
+
+    def _contraction(self, ba, tile: tiling.Tiles, target) -> dict:
+        """The call's contraction as `pricing.split_walk` prices it at `tile`: each launch's own."""
+        raise NotImplementedError
+
+    def _walk_seconds(self, ba, tile: tiling.Tiles, target) -> float:
+        """The seconds the launch's walk of `ba` at `tile` takes (`pricing.walk_seconds` of its
+        `_contraction`): its busiest program's walk over its waves, its stores and a split's partials."""
+        from .templates.gemm import pricing
+
+        return pricing.walk_seconds(tile, self._contraction(ba, tile, target))
+
     def completed(self, ba, config):
         from .templates.gemm import producers
         return producers.started(self, ba, config) if isinstance(config, tiling.Tiles) else config
@@ -1108,6 +1190,11 @@ class MosaicGmm(_Mosaic):
 
         plain = self._decode_split(ba, super()._tile(ba, target), target)
         candidates = [] if plain is None else [plain]
+        if plain is not None:
+            # A dense product's walk at a smaller tile filling its idle multiprocessors (`_filling`), each
+            # split as its own is.
+            candidates.extend(self._filling(ba, target, plain, lambda admits: self._decode_split(
+                ba, self._derived(ba, target, admits), target)))
         if plain is not None and plain.warpgroups == 1:
             dtype = ba.arguments['tokens'].dtype
             family = pricing.family_of(plain, dtype, target)
@@ -1127,8 +1214,7 @@ class MosaicGmm(_Mosaic):
             candidates.append(split if splits > 1 and self.takes(ba, split, target) else tile)
         if len(candidates) <= 1:
             return candidates[0] if candidates else None
-        return min(candidates, key=lambda each: pricing.walk_seconds(
-            each, self._contraction(ba, each, target)))
+        return min(candidates, key=lambda each: self._walk_seconds(ba, each, target))
 
     def _contraction(self, ba, tile: tiling.Tiles, target) -> dict:
         """A decode-sized dense call's walk at `tile` (`pricing.decode_contraction`): swapped, its matrix
@@ -1555,21 +1641,26 @@ class MosaicTgmm(_Mosaic):
             walk = self._walk(ba, tile, target)
             if walk is None or not walk.underfills(tile.splits):
                 break
-            narrower = self._split_tile(ba, target, below=tile.block_n)
+            narrower = self._split_tile(ba, target, lambda each, below=tile.block_n: each.block_n < below)
             if narrower is None:
                 break
             walked = self._walk(ba, narrower, target)
             if walked is None or walked.seconds(narrower.splits) >= walk.seconds(tile.splits):
                 break
             tile = narrower
-        return tile
+        if tile is None:
+            return tile
+        # A dense walk whose last wave leaves a multiprocessor idle: the least walk of its smaller tiles'
+        # that fill them (`_filling`).
+        smaller = self._filling(ba, target, tile, lambda admits: self._split_tile(ba, target, admits))
+        return min((tile, *smaller), key=lambda each: self._walk_seconds(ba, each, target))
 
-    def _split_tile(self, ba, target, below: int | None = None) -> tiling.Tiles | None:
-        """The derived tile for `ba` at `target`, split across depth where unsplit underfills a wave and the
-        single-pass split walk (`pricing.best_splits`) prices cheaper."""
+    def _split_tile(self, ba, target, admits: Callable | None = None) -> tiling.Tiles | None:
+        """The derived tile for `ba` at `target` (of those `admits` takes, where given), split across depth
+        where unsplit underfills a wave and the single-pass split walk (`pricing.best_splits`) prices
+        cheaper."""
         from .templates.gemm import pricing
 
-        admits = None if below is None else (lambda tile: tile.block_n < below)
         tile = self._derived(ba, target, admits)
         if tile is None or self.balanced(ba, tile, target) or self._splits(ba, tile, target) == 1:
             return tile
