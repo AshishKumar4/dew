@@ -530,10 +530,12 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
     Off a mesh, and inside a map that already holds every axis manual (the
     sequence exchanges), the arrays are local already, and this is `local`.
 
-    On a mesh with Explicit axes, JAX's map takes an operand only where its
-    type places it as its spec does, so each operand placed otherwise (a
-    replicated query whose rows the spec splits) is resharded to its spec
-    first, as the partitioner places an Auto operand.
+    Where every axis it takes manual is Explicit, JAX's map takes an operand
+    only where its type places it as its spec does, so each operand placed
+    otherwise (a replicated query whose rows the spec splits) is resharded to
+    its spec first, as the partitioner places an Auto operand; where any is
+    Auto, JAX leaves its operands' placement to the partitioner, and so does
+    this.
     """
     mesh = jax.sharding.get_abstract_mesh()
     manual = {axis for axis in mesh.axis_names if axis not in mesh.manual_axes}
@@ -541,12 +543,11 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
         return local
     mapped = jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
                            check_vma=False)
-    if not mesh.explicit_axes:
+    if not manual <= set(mesh.explicit_axes) or in_specs is jax.sharding.Infer:
         return mapped
 
     def placed(*operands: Arguments.args, **keywords: Arguments.kwargs) -> Result:
-        whole = in_specs is None or isinstance(in_specs, jax.sharding.PartitionSpec)
-        specs = (in_specs,) * len(operands) if whole else tuple(in_specs)
+        specs = (in_specs,) * len(operands) if _is_spec(in_specs) else tuple(in_specs)
         return mapped(*jax.tree.map(_placed_as, specs, operands, is_leaf=_is_spec), **keywords)
 
     return placed
@@ -558,16 +559,18 @@ def _is_spec(spec) -> bool:
 
 def _placed_as(spec: jax.sharding.PartitionSpec | None, operands):
     """`operands` (a `manual_map` operand's leaves under one spec), each an Explicit placement resharded to
-    `spec` where its type places it otherwise."""
+    `spec`, its partitions padded to the operand's rank and its reductions kept, where its type places it
+    otherwise."""
     def placed(x):
         held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
         if held is None or spec is None:
             return x
-        wanted = (*spec, *(None,) * (x.ndim - len(spec)))
-        if tuple(map(mesh_axes, (*held.spec, *(None,) * (x.ndim - len(held.spec))))) == tuple(
-                map(mesh_axes, wanted)):
-            return x
-        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*wanted))
+        wanted = spec.update(partitions=(*spec.partitions, *(None,) * (x.ndim - len(spec.partitions))))
+        given = held.spec.update(partitions=(*held.spec.partitions,
+                                             *(None,) * (x.ndim - len(held.spec.partitions))))
+        alike = (tuple(map(mesh_axes, given.partitions)) == tuple(map(mesh_axes, wanted.partitions))
+                 and (given.reduced, given.unreduced) == (wanted.reduced, wanted.unreduced))
+        return x if alike else jax.sharding.reshard(x, wanted)
 
     return jax.tree.map(placed, operands)
 

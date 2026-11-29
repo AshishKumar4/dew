@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_forms import as_given
 from attention_oracle import traced_attention_terms
 from generation_support import INTERPRETS
 from reference_error import assert_as_exact, with_gradients
@@ -705,7 +706,8 @@ def test_products_placed_apart_on_an_explicit_mesh_attend_through_the_shard_boun
 
     placements = []
 
-    def placed(*inputs):
+    @jax.jit
+    def ours(*inputs):
         operands = [jax.sharding.reshard(x, spec) for x, spec in zip(inputs[:-1], specs, strict=True)]
         out, pull = jax.vjp(attended, *operands)
         grads = pull(jax.sharding.reshard(inputs[-1], jax.typeof(out).sharding.spec))
@@ -713,15 +715,18 @@ def test_products_placed_apart_on_an_explicit_mesh_attend_through_the_shard_boun
                            for grad, operand in zip(grads, operands, strict=True)])
         return out, *grads
 
+    def placed(*inputs):
+        with jax.set_mesh(mesh):
+            return ours(*inputs)
+
     spans, scale = template.spans(16, 16, 2, causal=True), sum(widths) ** -0.5
 
     def reference(q1, q2, k1, k2, value):
         logits = template.scores(q1, k1, spans, scale=scale) + template.scores(q2, k2, spans, scale=scale)
         return _softmax_reference(logits, value, q1.dtype)
 
-    with jax.set_mesh(mesh):
-        assert_as_exact(jax.jit(placed), jax.jit(with_gradients(reference)), draw,
-                        f"summed products through the shard boundary, {split} split", seeds=SEEDS)
+    assert_as_exact(as_given(placed), jax.jit(with_gradients(reference)), draw,
+                    f"summed products through the shard boundary, {split} split", seeds=SEEDS)
     assert all(grad == operand for each in placements for grad, operand in each), placements
 
 
@@ -746,3 +751,39 @@ def test_an_auto_meshs_operand_joins_an_explicit_meshs_on_the_explicit_mesh():
         joined = sharding.concatenated([split, other], axis=1)
     np.testing.assert_array_equal(np.asarray(joined), np.concatenate([first, second], axis=1))
     assert jax.typeof(joined).sharding.mesh == jax.typeof(split).sharding.mesh
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_template_call_on_a_mesh_of_auto_and_explicit_axes_holds_check_1():
+    """A causal template attention call on a 2 x 2 mesh whose batch axis is Auto and whose tensor axis is
+    Explicit, its query heads split on the tensor axis: through the shard boundary (`on_attention_shards`,
+    `sharding.manual_map`) its output and gradients on par with the call on one device (check 1). JAX's map
+    leaves its operands' placement to the partitioner where any axis it takes manual is Auto, so the map
+    places none (batch 29's review: a reshard naming the Auto axis, which JAX refuses)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.attention import scaled_dot_product_attention
+
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    heads = P(None, None, "tensor")
+
+    def attended(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
+
+    @jax.jit
+    def ours(query, key, value, cotangent):
+        operands = [jax.sharding.reshard(x, heads) for x in (query, key, value)]
+        out, pull = jax.vjp(attended, *operands)
+        return out, *pull(jax.sharding.reshard(cotangent, jax.typeof(out).sharding.spec))
+
+    def placed(*inputs):
+        with jax.set_mesh(mesh):
+            return ours(*inputs)
+
+    def draw(seed):
+        streams = jax.random.split(jax.random.key(seed), 4)
+        return tuple(jax.random.normal(stream, (2, 16, 4, 8), jnp.float32) for stream in streams)
+
+    assert_as_exact(as_given(placed), jax.jit(with_gradients(attended)), draw,
+                    "template attention on a mesh of an Auto and an Explicit axis", seeds=SEEDS)

@@ -20,6 +20,7 @@ from dew._devices import deterministic_ops_requested
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
+    assembled,
     attention_algebra as algebra,
     band,
     cost,
@@ -72,7 +73,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     _role_rows,
 )
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, dq_halves
-from dew.nn.kernels.templates.attention_mosaic_dq import _dq_allocations
+from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
     SplitOutput,
@@ -828,12 +829,11 @@ class MosaicForward(_Mainloop[Tiles]):
         query = ba.arguments["query"]
         family = self._named(target.generation, query.dtype, query.shape[1]).get(config.family)
         serial = isinstance(family, mosaic_sm90.WgmmaIssuer)
-        # Each launch at the residency it compiles (`emission.resident_of`), not the register model's most
-        # (`resident`): no attention launch compiles more than one program a multiprocessor, and an H100's d64
-        # forward at 64 x 64 priced at two compiled 107 to 168 registers a thread over 384 threads, one
-        # (row 14308; half of M-NA-60's miss).
+        # Each launch at the residency its plan holds (`resident`) where its compile is sure to hold it, else
+        # at what it is (`emission.resident_at`; row 14308, half of M-NA-60's miss).
+        planned = self.resident(ba, config, target)
         return sum(cost.launch_seconds(launched.work, emission.launch_programs(kernel), target,
-                                       resident=emission.resident_of(kernel),
+                                       resident=emission.resident_at(kernel, planned),
                                        warps=launched.warps if issued else 0.0, serial=serial)
                    for kernel, launched in found)
 
@@ -2066,15 +2066,19 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
             launches = self._launch_models(ba, config, target) if budgeted else ()
             unpriced = any(registers > model.cap(1) for _, registers, model in launches)
+            # Each kernel at its launch's residency: the dQ launch's kernels `DQ_KERNEL`'s, the rest the
+            # dK/dV launch's, its model the last; the launch's on a family that budgets no registers; each
+            # where its compile is sure to hold it, else at what it is (`emission.resident_at`, row 14308).
+            residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
+                         if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
             latency = cost.step_latency(target, device=False)
             total = 0.0
             for kernel, launched in found:
                 work = launched.work
-                # Each kernel at the residency it compiles (`emission.resident_of`), as the forward's (row
-                # 14308).
+                dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
                 total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
-                                             resident=emission.resident_of(kernel))
+                                             resident=emission.resident_at(kernel, residency[dq]))
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
