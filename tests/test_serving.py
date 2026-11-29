@@ -20,7 +20,14 @@ from arm_arithmetic import float64_held
 from flax import linen as nn
 from jax.experimental import checkify
 from map_judge import marked_seeds
-from model_support import Digits, attending, compiled_apply, decoder, serving_task as task
+from model_support import (
+    Digits,
+    assert_forwards_alike,
+    attending,
+    compiled_apply,
+    decoder,
+    serving_task as task,
+)
 from reference_error import as_given, assert_as_exact, dew_path
 from serving_support import (
     Served,
@@ -1797,10 +1804,16 @@ def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own
                     seeds=ADAPTED_LAYERS_SEEDS, truth_fn=alone("float64"))
 
 
+BASE_ROW_SEEDS = 8
+"""An adapter set's base row against the base model's: one function in two programs, whose errors from
+float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+
+
 @attending("reference")
-def test_a_row_of_an_adapter_sets_base_computes_the_base_bit_for_bit():
+def test_a_row_of_an_adapter_sets_base_computes_the_base():
     """A row naming no adapter of a set (-1 in the call's `adapters`) takes no branch: beside a row whose
-    adapter's factors overflow its update to inf, its logits are the base model's, bit for bit."""
+    adapter's factors overflow its update to inf, its logits are the base model's, on par with them from
+    float64 (check 1), finite where the other row's are not."""
     from pathlib import Path
 
     from dew.interop.pretrained import Pretrained
@@ -1813,12 +1826,17 @@ def test_a_row_of_an_adapter_sets_base_computes_the_base_bit_for_bit():
     huge = dataclasses.replace(fixture, variables={**fixture.variables, "params": jax.tree.map(
         lambda leaf: leaf * 1e30, fixture.variables["params"])})
     adapters = AdapterSet.of({"huge": huge})
-    tokens = jnp.asarray([[1, 5, 9, 13], [2, 4, 6, 8]], jnp.int32)
-    served = compiled_apply(adapters.model, adapters.variables, tokens,
-                            adapters=jnp.asarray([0, -1], jnp.int32))
-    base = compiled_apply(decoder.model, decoder.variables, tokens)
+    rows = jnp.asarray([0, -1], jnp.int32)
+
+    def draw(seed):
+        return (jax.random.randint(jax.random.key(seed), (2, 4), 1, 30),)
+
+    served = compiled_apply(adapters.model, adapters.variables, draw(0)[0], adapters=rows)
     assert not np.isfinite(np.asarray(served[0])).all()
-    np.testing.assert_array_equal(np.asarray(served[1]), np.asarray(base[1]))
+    # The base row against the base model's: one function in two programs, held by check 1.
+    assert_forwards_alike(lambda tokens: adapters.model.apply(adapters.variables, tokens, adapters=rows),
+                          (decoder.model, decoder.variables), draw, "an adapter set's base row",
+                          seeds=BASE_ROW_SEEDS, read=lambda logits: logits[1])
 
 
 @attending("reference")
