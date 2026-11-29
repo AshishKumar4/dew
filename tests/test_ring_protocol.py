@@ -95,7 +95,7 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                         slot[0, 0]
                     return carry, accumulators
 
-                stepped = _multiplying(family, *names[:2], False) if products else step
+                stepped = _multiplying(family, *names[:2], interpret=False) if products else step
                 shapes = (BLOCK,) if products else ()
                 if split is None:
                     walk(stepped, None, shapes)
