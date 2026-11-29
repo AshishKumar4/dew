@@ -4,8 +4,10 @@ its backend opened is refused (`dew.training.prepare_process`), not appended to 
 with them before is warned they are unproven where jaxlib had loaded, and one whose flags already hold is
 prepared again as often as its run asks (row 1901)."""
 
+import dataclasses
 import json
 import os
+import pickle
 import subprocess
 import sys
 from pathlib import Path
@@ -316,14 +318,13 @@ def test_a_quoted_dump_path_naming_a_flag_is_no_flag_of_a_programs_target(tmp_pa
     assert computation_flags(f"{quoted} --xla_allow_excess_precision=false") == (
         "--xla_allow_excess_precision=false",)
     # A flags file's comment past its flags, which XLA reads none of, states nothing of the target either,
-    # and a build an earlier Dew recorded with one is the build recorded without it.
+    # and programs an earlier Dew saved with one in their target load here (`held`) as saved, unpickled.
     flagged = tmp_path / "xla.flags"
     flagged.write_text("--xla_allow_excess_precision=false\n# the lane's rounding\n")
     assert computation_flags(str(flagged)) == ("--xla_allow_excess_precision=false",)
-    rounding = "--xla_allow_excess_precision=false"
-    recorded, current = (BuildTarget("sm90", 132, 1, "jax", "jaxlib", flags, "x86_64")
-                         for flags in ((rounding, "# the lane's rounding\n"), (rounding,)))
-    assert recorded == current and not recorded.differences(current)
+    here = BuildTarget.of(jax.devices("cpu"))
+    saved = dataclasses.replace(here, flags=(*here.flags, "# the lane's rounding\n"))
+    pickle.loads(pickle.dumps(saved)).held(jax.devices("cpu"))
     assert computation_flags(quoted) == computation_flags("")
     given = dumps(tmp_path / "dumps", {"XLA_FLAGS": f"{quoted} --xla_allow_excess_precision=false"})
     xla = tmp_path / "dumps" / "xla"
