@@ -32,15 +32,16 @@ print(json.dumps([flags_hold(flags) for flags in sys.argv[1:]]))
 def test_a_flag_holds_as_xla_reads_it_its_last_occurrence_winning():
     """A flag holds where XLA would read the value asked of it: a later occurrence overrides an earlier
     one, in XLA_FLAGS and in the flags asked alike, a bare flag reads as true, and a value may hold
-    an '='."""
+    an '='; text asked past the flags, which XLA reads no more of, asks nothing."""
     env = {**os.environ, "XLA_FLAGS": "--xla_dump_hlo_pass_re=x --xla_dump_hlo_as_text "
                                       "--xla_dump_hlo_pass_re=fusion=all",
            "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    asked = ["--xla_dump_hlo_pass_re=x", STATED, "--xla_dump_hlo_pass_re=x --xla_dump_hlo_pass_re=fusion=all"]
+    asked = ["--xla_dump_hlo_pass_re=x", STATED, "--xla_dump_hlo_pass_re=x --xla_dump_hlo_pass_re=fusion=all",
+             "--xla_dump_hlo_as_text stray"]
     done = subprocess.run([sys.executable, "-c", HOLDS, *asked], capture_output=True, text=True, env=env,
                           cwd=ROOT, check=False)
     assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == [False, True, True]
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == [False, True, True, True]
 
 
 def test_flags_that_do_not_hold_after_the_backend_opened_are_refused_where_the_process_is_prepared(
@@ -317,3 +318,36 @@ def test_a_quoted_dump_path_naming_a_flag_is_no_flag_of_a_programs_target(tmp_pa
     given = dumps(tmp_path / "dumps", {"XLA_FLAGS": f"{quoted} --xla_allow_excess_precision=false"})
     xla = tmp_path / "dumps" / "xla"
     assert given["XLA_FLAGS"] == f"--xla_allow_excess_precision=false --xla_dump_to={xla}"
+
+
+
+FILED = """
+import sys
+import dew
+from dew._devices import hold_xla_flags
+import jax
+
+hold_xla_flags(sys.argv[1])
+jax.jit(lambda x: x + 1)(1.0).block_until_ready()
+print(jax.local_device_count())
+"""
+"""A fresh process importing Dew, asking for a run's flags to hold (run again from its start with them,
+before jaxlib loads), then compiling a program and counting its devices."""
+
+
+def test_a_runs_flags_join_a_flags_file_xla_flags_names_and_xla_reads_both(tmp_path):
+    """XLA_FLAGS naming a file of flags (a value that is no flag, xla/parse_flags_from_env.cc's
+    `SetArgvFromEnv`) is set to the file's flags as `import dew` records them (`dew._devices._seen`), and a
+    run's flags join them (`dew._xla_flags.appended`): XLA reads both, the file's dump directory written as
+    the program compiles and the run's host device count the process's, where Dew's flags joined after the
+    file's name made XLA read the whole value as the name of a file none answered to, ending the process."""
+    dumped = tmp_path / "dumped"
+    flags = tmp_path / "xla.flags"
+    flags.write_text(f"--xla_dump_to={dumped}\n")
+    env = {**os.environ, "XLA_FLAGS": str(flags), "JAX_PLATFORMS": "cpu",
+           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
+    done = subprocess.run([sys.executable, "-c", FILED, "--xla_force_host_platform_device_count=2"],
+                          capture_output=True, text=True, env=env, cwd=ROOT, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().splitlines()[-1] == "2"
+    assert any(dumped.iterdir())
