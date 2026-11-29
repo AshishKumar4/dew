@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.1.post3/6bc1950cfffd497b/simple/
+--extra-index-url https://pypi.dewml.dev/staging/0.12.1.post4/0f9eb4a70f7945f3/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -2688,8 +2688,8 @@ jaraco-functools==4.6.0 \
     # via
     #   cheroot
     #   keyring
-jax==0.12.1.post3 \
-    --hash=sha256:d6db605b98382d4eff77d0413a17869f9adf5e5b58651115e0d2991daaeaa0a5
+jax==0.12.1.post4 \
+    --hash=sha256:ca3c59c2ddff1f1af20a38e1b545e75e7bd9db94a2bca37cff6370095eb54206
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
@@ -2700,19 +2700,19 @@ jax==0.12.1.post3 \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jax-cuda13-pjrt==0.12.1.post3 \
-    --hash=sha256:4463c392fdb3e2f8e5a60388b73f1823c3557a415a907e08886f04b1b5254907 \
-    --hash=sha256:f1a1c633332a77f387be6e1d7d159bcac07bacd58ef402b98d84eb70615e5d62
+jax-cuda13-pjrt==0.12.1.post4 \
+    --hash=sha256:16875351d523e5bfcdb566438862e2335c3c78508748aa9c27897f7736bb9f33 \
+    --hash=sha256:f7c6a69fb3cfd08a9f6399153f4fa934f09af9325848ab74121279cba4da93c9
     # via
     #   dewml (pyproject.toml)
     #   jax-cuda13-plugin
-jax-cuda13-plugin==0.12.1.post3 \
-    --hash=sha256:1bd6561b5f5edd7e7ea68db929a31e415922d034502a1cc32883d74c6e2d301f \
-    --hash=sha256:22caff6152a6328c588282b607fd9d4898c3245467fcb546e9788bf9582f2d28 \
-    --hash=sha256:24c28da29bdfab169d0024f0351cc598a3c2650d456593b826feb81b9118a486 \
-    --hash=sha256:472a6d38a617c2414da9d0179a66977a4a3f7c0716703ffa54dd2f2de08d9afe \
-    --hash=sha256:7602c0c5947a8171a4d168fa69379da1e0ec8107e08667731d4cf7ed5e3e892b \
-    --hash=sha256:97a71782e46293df1f0814655613c1d1e1c82a8de2a6371ce6672869525b41da
+jax-cuda13-plugin==0.12.1.post4 \
+    --hash=sha256:341fb8769e8c273867e525b01becf22f72d46635d0e42af24ba208aa54e0c153 \
+    --hash=sha256:5bc4b44986c727d5d760b60dd9242dfc24ee63933e9c99fc719628cfaac1883b \
+    --hash=sha256:6236360e50e34e865a2227b9596460c6fa5e3117784e72ea71ede220b65a61d9 \
+    --hash=sha256:ab812204e79df00ad7b07a35c236a5cd13cfd93a23ca33aa3a49d47c78708332 \
+    --hash=sha256:b974215fc41de00481ddace65f1008c076f28c13f3323af3693015a6c50ecb99 \
+    --hash=sha256:dfde44dc3a7dc35445cbbc08e4caefe1855484dc38594d129bbb375bda412a55
     # via dewml (pyproject.toml)
 jaxlib==0.12.1 ; (platform_machine != 'aarch64' and platform_machine != 'x86_64') or sys_platform != 'linux' \
     --hash=sha256:005ecb763d42e1f5e589c249c907cb7c5941da886651f60e8e9548002a674d2d \
@@ -2743,13 +2743,13 @@ jaxlib==0.12.1 ; (platform_machine != 'aarch64' and platform_machine != 'x86_64'
     #   optax
     #   qwix
     #   tokamax
-jaxlib==0.12.1.post3 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') \
-    --hash=sha256:26889211e16ec976b2af90c20b47923f06db71843323a7f0236a105aad1e08d8 \
-    --hash=sha256:26895d9bc29c780d8457a10e60aa70cf54c8bbcf7ea82bed50f81a3673c95e60 \
-    --hash=sha256:7c8e953b463a55541c488deeeb32c8d5d338ddf3afc868ff942a0157d2225f9f \
-    --hash=sha256:952ed9ef5e59711e7e5240ed26e976d105683d2470f101344f578f1a5189ea0e \
-    --hash=sha256:960006cdc181e4a8e46f5b51a70594835e91aedfbe6f644f75edec834dfa7118 \
-    --hash=sha256:e0c97a3c093c42b6512503da898c58838c2f59786df2423b836bd1101011b238
+jaxlib==0.12.1.post4 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') \
+    --hash=sha256:0d99b6044a499ee5e203dd9a3a61b18c3b13ee0d396bb3738a421150054f24f9 \
+    --hash=sha256:679c935d89b5c0d5f37cc511593c9169f52dc3d762736deebcd89754418848d7 \
+    --hash=sha256:853d2691ed6a56449c92402e197846d988ce47a69c4b12cc6969bec618ba087a \
+    --hash=sha256:87e2d0af394cecdbdcad87878bd65cd5c49f1f40365c81bd87fe27967fee5584 \
+    --hash=sha256:a8f5e892502bc7b5eefa579e5acb44120d113ae8c0218e49336fbb0a9323e9e3 \
+    --hash=sha256:ce4f185b49e10782e875b567378a0f1a452d09a43065618dc5c7139e67902ecb
     # via
     #   dewml (pyproject.toml)
     #   jax
