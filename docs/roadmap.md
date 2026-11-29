@@ -10,7 +10,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13592, 13734, 13740, 13743, 13751, 14208]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14187, 14189, 14190, 14210, 14298]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14187, 14189, 14190, 14210, 14298, 14311, 14312, 14318]
 - The kernel challenge's lessons in the templates. [5271, 14289, 14290]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11941, 11942]
 - Cached and block visibility on the template's spans. [245]
@@ -42,6 +42,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093, 14095]
 - Spec-alignment pass (kernel-templates.md §4:208-211). [14191]
 - The register model does not hold an H100's one-consumer gated kernel gradient. [14297]
+- `pricing.split_walk` counts a dense walk's CTA rows by `block_m` alone (`grid_m = cdiv(depth, block_m)`), where a clustered GMM schedules `cluster * cdiv(rows,…. [14304]
 - The fork takes no static register cap for a Mosaic GPU kernel. [12686]
 - Sm120's scaled GEMM forwards are derived at a tile their compile spills. [12687]
 - Mosaic GPU async_copy's 1D bulk shortcut (jax fork, launch_context.py is_simple_contiguous_copy) clips a contiguous slice at the whole buffer's end, linearly. [12692]
