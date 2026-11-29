@@ -385,7 +385,9 @@ def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: 
             _own_read(call, products, forms, outs, threaded, bands, landing, row=row, head=h, scale=scale)
 
         def prologue():
-            if shifts:
+            # A staging of its own where the pairs are not taken by thread (`shifts`, `()` there): a ref, no
+            # truth value of its own (JAX 0.12.1.post4's refs take theirs from their array, ambiguous).
+            if not by_thread(call):
                 own_zeroed(call, shifts)
             for summed in threaded[-1:]:
                 for o in range(len(products)):
