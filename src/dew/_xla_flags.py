@@ -1,63 +1,38 @@
-"""XLA's flags read as XLA reads XLA_FLAGS (xla/parse_flags_from_env.cc's `ParseArgvFromString`): the one
-lexer Dew's flag readers (`dew._devices`) and the test suite's lane (tests/lane_environment.py, which loads
-this file before anything imports Dew or JAX) take. Standard library alone, so importing it opens nothing."""
+"""XLA's flags read as XLA reads XLA_FLAGS (xla/parse_flags_from_env.cc's `SetArgvFromEnv` and
+`ParseArgvFromString`): the one lexer Dew's flag readers (`dew._devices`) and the test suite's lane
+(tests/lane_environment.py, which loads this file before anything imports Dew or JAX) take. Standard library
+alone, so importing it opens nothing.
+
+An XLA_FLAGS value states flags itself, or, where it states none (its first character past XLA's spaces no
+`-`), names a file of them, which XLA reads once, in its place (`spans`). What this module returns is always
+flags as stated (`inline`), never a file's name."""
 
 from __future__ import annotations
+
+import os
+from collections.abc import Callable
 
 SPACE = " \t\r\n"
 """What XLA reads as space between flags (parse_flags_from_env.cc's `kWS`): these four alone, never another
 character Python counts as whitespace."""
 
 
-def stated(flags: str) -> str:
-    """The flags an XLA_FLAGS value `flags` states, as XLA reads the variable (parse_flags_from_env.cc's
-    `SetArgvFromEnv`): the value itself where it is empty or its first character past XLA's spaces (`SPACE`)
-    is `-`; else the contents of the file the whole value names, which XLA reads in its place, its bytes as
-    they are (no line ending translated, a quoted value's own among them), from the directory the process
-    runs in. Refused (OSError) where that file cannot be read, as XLA ends the process there."""
-    if not flags or flags.lstrip(SPACE).startswith("-"):
-        return flags
-    try:
-        with open(flags, encoding="utf-8", errors="surrogateescape", newline="") as file:
-            return file.read()
-    except OSError as error:
-        raise OSError(error.errno, f"XLA_FLAGS states no flag, so XLA reads it as the name of a file of "
-                                   f"flags, which cannot be read ({error.strerror})", flags) from error
-
-
 def spans(flags: str) -> list[tuple[str, str]]:
-    """`flags` (an XLA_FLAGS value, a file of them read for its flags, `stated`) as XLA splits it: each flag
-    its name (`--xla_...`) and its whole span as written, a quoted value (`--name="a b"` or `'a b'`, a
-    backslash escaping within double quotes) whole with its quotes, an unquoted one to the next of XLA's
-    spaces (`SPACE`); read up to the first span that is no flag, as XLA gives up there, the rest kept as one
-    span of no name. A quoted value the text ends before its closing quote, which XLA takes as ended there,
-    is closed (`_quoted`), so text joined after it is never read as more of its value."""
-    flags = stated(flags)
-    found, at, end = [], 0, len(flags)
-    while at < end and flags[at] in SPACE:
-        at += 1
-    while at < end and flags[at] == "-":
-        start = at
-        while at < end and flags[at].isascii() and (flags[at] in "-_" or flags[at].isalnum()):
-            at += 1
-        name = flags[start:at]
-        if at + 1 < end and flags[at] == "=" and flags[at + 1] in "'\"":
-            quote, at = flags[at + 1], at + 2
-            while at < end and flags[at] != quote:
-                at += 2 if quote == '"' and flags[at] == "\\" and at + 1 < end else 1
-            if at == end:
-                found.append((name, _quoted(name, value(name, flags[start:end]), quote)))
-                break
-            at += 1
-        else:
-            while at < end and flags[at] not in SPACE:
-                at += 1
-        found.append((name, flags[start:at]))
-        while at < end and flags[at] in SPACE:
-            at += 1
-    if at < end:
-        found.append(("", flags[at:]))
-    return found
+    """`flags` (an XLA_FLAGS value, a file of them read for its flags, `_stated`) as XLA splits it: each flag
+    its name (`--xla_...`) and its span (`_lexed`)."""
+    return _lexed(_stated(flags))
+
+
+def inline(flags: str) -> str:
+    """`flags` (an XLA_FLAGS value) as the flags XLA reads from it, stated: a file's read once, in its place;
+    empty where XLA reads none. A value made of them is never read as a file's name."""
+    return _joined(spans(flags))
+
+
+def located(flags: str, directory: str | os.PathLike[str]) -> str:
+    """`flags` (an XLA_FLAGS value) as a process running in `directory` reads it: a file of flags named by a
+    relative path named from `directory`; any other value as it is."""
+    return os.path.join(directory, flags) if names_file(flags) and not os.path.isabs(flags) else flags
 
 
 def value(name: str, span: str) -> str:
@@ -68,17 +43,8 @@ def value(name: str, span: str) -> str:
     written = span[len(name) + 1:]
     if written[:1] not in ("'", '"'):
         return written
-    quote, body = written[0], written[1:]
-    if body.endswith(quote):
-        body = body[:-1]
-    if quote == "'":
-        return body
-    out, at = [], 0
-    while at < len(body):
-        at += body[at] == "\\" and at + 1 < len(body)
-        out.append(body[at])
-        at += 1
-    return "".join(out)
+    # A quoted span closes its quote (`_lexed`).
+    return _unquoted(written[1:-1], written[0])
 
 
 def flag(flags: str, name: str) -> str | None:
@@ -96,13 +62,16 @@ def without(flags: str, *names: str) -> str:
     return _joined([(name, span) for name, span in spans(flags) if name not in names])
 
 
-def appended(inherited: str, added: str) -> str:
+def appended(inherited: str, added: str, dropping: Callable[[str], bool] | None = None) -> str:
     """`inherited` flags with `added` after them, every flag of both kept in its order, as XLA reads a flag
     given twice (its last value; a list flag's occurrences amending one another in turn), so XLA reads them;
-    a value naming a file of flags is read for them (`stated`). Every flag Dew adds to XLA_FLAGS is added
+    but an inherited flag whose name `dropping` holds of, left out. Every flag Dew adds to XLA_FLAGS is added
     here: text joined after a file's name names another file, and after a span that is no flag is never
     read (`_composed`)."""
-    return _composed(spans(inherited), spans(added))
+    kept = spans(inherited)
+    if dropping is not None:
+        kept = [(name, span) for name, span in kept if not (name and dropping(name))]
+    return _composed(kept, spans(added))
 
 
 def overridden(inherited: str, owned: str) -> str:
@@ -119,6 +88,85 @@ def overridden(inherited: str, owned: str) -> str:
     return _composed(kept, list(mine.values()))
 
 
+def names_file(flags: str) -> bool:
+    """Whether XLA reads the XLA_FLAGS value `flags` as the name of a file of flags: one stating no flag, its
+    first character past XLA's spaces no `-`."""
+    return bool(flags) and not flags.lstrip(SPACE).startswith("-")
+
+
+def _stated(flags: str) -> str:
+    """The flags an XLA_FLAGS value `flags` states (`names_file`): the value itself, else the contents of the
+    file the whole value names, its bytes as they are (no line ending translated, a quoted value's own among
+    them), from the directory the process runs in (`located`). Refused (OSError) where that file cannot be
+    read, as XLA ends the process there."""
+    if not names_file(flags):
+        return flags
+    try:
+        with open(flags, encoding="utf-8", errors="surrogateescape", newline="") as file:
+            return file.read()
+    except OSError as error:
+        raise OSError(error.errno, f"XLA_FLAGS states no flag, so XLA reads it as the name of a file of "
+                                   f"flags, which cannot be read ({error.strerror})", flags) from error
+
+
+def _lexed(flags: str) -> list[tuple[str, str]]:
+    """Flags as stated (`_stated`'s) as XLA splits them: each flag its name (`--xla_...`) and its whole span
+    as written, a quoted value (`--name="a b"` or `'a b'`, a backslash escaping within double quotes) whole
+    with its quotes, an unquoted one to the next of XLA's spaces (`SPACE`); read up to the first span that
+    is no flag, as XLA gives up there, the rest kept as one span of no name. A quoted value the text ends
+    before its closing quote, which XLA takes as ended there, is closed (`_quoted`), so text joined after it
+    is never read as more of its value."""
+    found, at, end = [], 0, len(flags)
+    while at < end and flags[at] in SPACE:
+        at += 1
+    while at < end and flags[at] == "-":
+        start = at
+        while at < end and flags[at].isascii() and (flags[at] in "-_" or flags[at].isalnum()):
+            at += 1
+        name = flags[start:at]
+        if at + 1 < end and flags[at] == "=" and flags[at + 1] in "'\"":
+            quote, at = flags[at + 1], at + 2
+            opened = at
+            while at < end and flags[at] != quote:
+                at += 2 if quote == '"' and flags[at] == "\\" and at + 1 < end else 1
+            if at >= end:
+                found.append((name, _quoted(name, _unquoted(flags[opened:end], quote), quote)))
+                at = end
+                break
+            at += 1
+        else:
+            while at < end and flags[at] not in SPACE:
+                at += 1
+        found.append((name, flags[start:at]))
+        while at < end and flags[at] in SPACE:
+            at += 1
+    if at < end:
+        found.append(("", flags[at:]))
+    return found
+
+
+def _unquoted(body: str, quote: str) -> str:
+    """A quoted value's `body` (between its quotes) as XLA reads it: within double quotes a backslash taking
+    the character after it, a last one alone kept; within single quotes, which escape nothing, as it is."""
+    if quote == "'":
+        return body
+    out, at = [], 0
+    while at < len(body):
+        at += body[at] == "\\" and at + 1 < len(body)
+        out.append(body[at])
+        at += 1
+    return "".join(out)
+
+
+def _quoted(name: str, value: str, quote: str) -> str:
+    """Flag `name`'s span holding `value` in `quote`s, as XLA reads it back (`_unquoted`): within double
+    quotes a backslash and a double quote escaped by a backslash; within single quotes, which escape nothing,
+    the value as it is (one the text ended before its closing quote holds none)."""
+    if quote == '"':
+        value = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f"{name}={quote}{value}{quote}"
+
+
 def _composed(inherited: list[tuple[str, str]], added: list[tuple[str, str]]) -> str:
     """`inherited` spans (`spans`') with `added` after their flags and before every span that is no flag, past
     the first of which XLA reads nothing (`_joined`): each read once, no part of either opened again as a
@@ -128,16 +176,7 @@ def _composed(inherited: list[tuple[str, str]], added: list[tuple[str, str]]) ->
                     *((name, span) for name, span in [*inherited, *added] if not name)])
 
 
-def _quoted(name: str, value: str, quote: str) -> str:
-    """Flag `name`'s span holding `value` in `quote`s, as XLA reads it back (`value`): within double quotes a
-    backslash and a double quote escaped by a backslash; within single quotes, which escape nothing, the
-    value as it is (one the text ended before its closing quote holds none)."""
-    if quote == '"':
-        value = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f"{name}={quote}{value}{quote}"
-
-
 def _joined(spanned: list[tuple[str, str]]) -> str:
     """`spanned` (`spans`') as the XLA_FLAGS value XLA reads them from: none where no flag is among them, as
-    text alone that is no flag would be read as the name of a file of flags (`stated`)."""
+    text alone that is no flag would be read as the name of a file of flags (`names_file`)."""
     return " ".join(span for _, span in spanned) if any(name for name, _ in spanned) else ""

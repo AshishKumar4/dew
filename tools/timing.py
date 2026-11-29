@@ -164,14 +164,16 @@ def timed(timer, call, args: tuple, evict: bool) -> dict:
             "wall_ms": wall}
 
 
-def worker_env(env: dict, clock: str) -> dict:
-    """An arm's `env` as its worker on `clock` runs: a worker reading device time runs no command buffers,
-    which CUPTI does not read whole (`benchmark.Ungraphed`), unless the arm's own env names them; the flag
-    goes after the XLA flags the worker would inherit, whose last occurrence holds."""
+def worker_env(env: dict, clock: str, tree: Path) -> dict:
+    """An arm's `env` as its worker on `clock` runs, in `tree`: a worker reading device time runs no command
+    buffers, which CUPTI does not read whole (`benchmark.Ungraphed`), unless the arm's own env names them; the
+    flag goes after the XLA flags the worker would inherit, whose last occurrence holds. A file of flags
+    XLA_FLAGS names is read as the worker reads it, from its tree (`xla_flags.located`)."""
     ungraphed = instrument().UNGRAPHED_FLAG
-    if clock != "device" or xla_flags.flag(env.get("XLA_FLAGS", ""), ungraphed[2:-1]) is not None:
+    named = xla_flags.located(env.get("XLA_FLAGS", ""), tree)
+    if clock != "device" or xla_flags.flag(named, ungraphed[2:-1]) is not None:
         return env
-    flags = env.get("XLA_FLAGS", os.environ.get("XLA_FLAGS", ""))
+    flags = xla_flags.located(env.get("XLA_FLAGS", os.environ.get("XLA_FLAGS", "")), tree)
     return {**env, "XLA_FLAGS": xla_flags.appended(flags, ungraphed)}
 
 
@@ -180,9 +182,7 @@ class Process:
 
     def __init__(self, tree: Path, env: dict, setup: list[str], clock: str, cache: Path):
         cache.mkdir(parents=True, exist_ok=True)
-        # A flags file XLA_FLAGS names is read where the worker reads it: in its tree, where it runs.
-        with contextlib.chdir(tree):
-            env = worker_env(env, clock)
+        env = worker_env(env, clock, tree)
         # Several workers share one GPU: none preallocates it unless an arm's env says otherwise.
         variables = {**os.environ, "XLA_PYTHON_CLIENT_PREALLOCATE": "false", **env,
                      "DEW_TIMING_INSTRUMENT": str(INSTRUMENT), "JAX_COMPILATION_CACHE_DIR": str(cache),
