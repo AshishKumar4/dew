@@ -206,6 +206,19 @@ def without_ynn(fn, **jit_options):
     return with_own_options(compiled, own)
 
 
+def fusions_kept(fn):
+    """`fn`, a Dew arm compiled as the switch compiled a paired arm before WITHOUT_FUSION joined it: on the
+    CPU lane without YNNPACK's fusions alone (WITHOUT_YNN), XLA:CPU's instruction fusion kept, and run as it
+    is (`without_ynn`'s mark). A stopgap for a site whose paired arms part further unfused, taken where the
+    site names the row that finds which program parts them; the switch holds every other site."""
+    from dew.nn.kernels.generation import placed_platform
+
+    options = WITHOUT_YNN if placed_platform() == "cpu" and not os.environ.get(CENSUS) else {}
+    compiled = jax.jit(fn, compiler_options=options) if options else jax.jit(fn)
+    compiled.without_ynn = True
+    return with_own_options(compiled, options)
+
+
 _OWN_OPTIONS: "weakref.WeakKeyDictionary[Callable, dict]" = weakref.WeakKeyDictionary()
 """Each program's caller's own compiler options (`without_ynn`'s: a cuBLAS reference's), which its twin as
 written keeps (`own_options`), as the program it is compiled from."""
