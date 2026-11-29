@@ -360,6 +360,12 @@ def _held_packed(model: nn.Module, variables: Variables) -> tuple[ProjectionGrou
     return tuple(group for group, _ in _held_sites(model, variables))
 
 
+def holds_packed(model: nn.Module, variables: Variables) -> bool:
+    """Whether `variables` hold a group `model` declares packed (`_held_packed`), read off their structure
+    and shapes alone."""
+    return bool(_held_sites(model, variables))
+
+
 def _held_sites(model: nn.Module, variables: Variables
                 ) -> tuple[tuple[ProjectionGroup, tuple[tuple[str, ...], ...]], ...]:
     """`_held_packed`'s groups, each beside the module paths its layers run it at (`_declared_sites`)."""

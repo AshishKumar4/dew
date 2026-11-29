@@ -350,9 +350,10 @@ def test_a_served_cohort_after_an_update_draws_what_the_updated_policy_draws():
 def test_a_collectors_served_cohorts_share_one_server_released_between_them():
     """A collector's served cohorts (`EpisodeCollector.cache`) share one server: made for the first, each
     later cohort's snapshot reloaded into it (`Server.reload`), and its cache, states and copy of the weights
-    released when a cohort's collection returns (`Server.release`), which serves nothing until reloaded: a
+    released when a cohort's collection returns (`Server.release`), which admits nothing until reloaded: a
     later cohort draws what a fresh collector's own server draws over the same snapshot, every action and
-    likelihood (row 14230: a server made a cohort was most of a served cohort's host time)."""
+    likelihood (row 14230: a server made a cohort was most of a served cohort's host time). A cohort whose
+    keys another PRNG draws is served by a server made for it, as a fresh collector's is."""
     model = attention_model()
     first, second = (nn.unbox(jax.jit(model.init)(jax.random.key(seed), jnp.ones((1, 2), jnp.int32)))
                      for seed in (0, 1))
@@ -362,8 +363,10 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them():
     assert server is not None and server.released
     with pytest.raises(ValueError):
         server.submit([1, 2], 1, key=0)
-    again = collected(served, second)
-    assert served.served.server is server and server.released
-    fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second)
-    for name, held in fresh.items():
-        np.testing.assert_array_equal(again[name], held, err_msg=name)
+    for prng in ("threefry2x32", "rbg"):
+        with jax.default_prng_impl(prng):
+            again = collected(served, second)
+            fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second)
+        assert served.served.server.released and (served.served.server is server) == (prng == "threefry2x32")
+        for name, held in fresh.items():
+            np.testing.assert_array_equal(again[name], held, err_msg=f"{prng} {name}")
