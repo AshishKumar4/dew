@@ -325,31 +325,36 @@ def test_phases_reading_two_unnamed_torch_corpora_of_one_class_read_each_its_own
     read_each_its_own(corpus, read_as)
 
 
-def test_phases_reading_one_unindexed_file_provisioned_as_they_read_continue_it(tmp_path):
+@pytest.mark.parametrize("before", [0, 1], ids=["first", "after-another"])
+def test_phases_reading_one_unindexed_file_provisioned_as_they_read_continue_it(tmp_path, before):
     """Two phases on the step clock reading one JSON-lines file that holds no offset index yet, each its own
-    copy of the store, read indexed and provisioned as the run is prepared: the second continues the file
-    where the first left it, each corpus keyed once its store is prepared (train 1504's F5 review: looked
-    up again by its provisioned content, the first's store was no key; keyed before it, the second's copy
-    stated another content than the first's); and a read stopped in the second phase, resumed by a run
-    compiled again over the indexed file (a resume's, its stores prepared already), reads on as the read
-    never stopped does."""
+    copy of the store, read indexed and provisioned as the run is prepared, the first of the run's phases
+    or after one (`before`) reading another file: the second continues the file where the first left it,
+    each corpus keyed once its store is prepared (train 1504's F5 review: looked up again by its
+    provisioned content, the first's store was no key; keyed before it, the second's copy stated another
+    content than the first's); and a read stopped in the last phase, resumed by a run compiled again over
+    the indexed files (a resume's, its stores prepared already), reads on as the read never stopped does
+    (train 1519's P-F1: after another phase, the last's copy, its facts taken as the run keyed its corpora
+    before the file was indexed, stated no index, and its plan changed on resuming)."""
     from dew.data import Files
 
     (tmp_path / "rows.jsonl").write_text("".join(f'{{"id": {index}}}\n' for index in range(16)))
+    (tmp_path / "other.jsonl").write_text("".join(f'{{"id": {100 + index}}}\n' for index in range(16)))
 
     def compiled():
-        def corpus():
-            return Pipeline(Files(str(tmp_path / "rows.jsonl"))).repeat().batch(2)
+        def corpus(name: str = "rows.jsonl"):
+            return Pipeline(Files(str(tmp_path / name))).repeat().batch(2)
 
-        return compile(phases(DataPhase(corpus(), Steps(2)), DataPhase(corpus())), read="indexed",
-                       provision=True, loading=READ)
+        first = (DataPhase(corpus("other.jsonl"), Steps(1)),) * before
+        return compile(phases(*first, DataPhase(corpus(), Steps(2 + before)), DataPhase(corpus())),
+                       read="indexed", provision=True, loading=READ)
 
     loader = compiled()
-    whole, stream = read(loader, 4)
+    whole, stream = read(loader, 4 + before)
     assert isinstance(stream, Closeable)
     stream.close()
-    assert [ids for ids, _ in whole] == [[0, 1], [2, 3], [4, 5], [6, 7]]
-    head, stopped = read(loader, 3)
+    assert [ids for ids, _ in whole] == [[100, 101]] * before + [[0, 1], [2, 3], [4, 5], [6, 7]]
+    head, stopped = read(loader, 3 + before)
     assert isinstance(stopped, Checkpointable) and isinstance(stopped, Closeable)
     saved = stopped.get_state()
     stopped.close()

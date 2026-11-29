@@ -1403,17 +1403,19 @@ def test_a_cpu_walks_step_marks_its_own_arithmetic_and_not_the_model_it_calls():
 
 def test_a_weight_in_the_floats_top_binade_weighs_a_term_to_the_floats_largest():
     """A weight in float32's top binade, (1 + 2^-24 + 2^-46) 2^127, times 2 - 2^-22 is just under 2^128 and
-    rounds to the float's largest: a step's sum, a history's weighed difference and its pullback each form
-    it so, the pair's products formed under the power they leave and that power restored once they are
-    summed, where the pair's high part times the term was infinite (review of train 1490's P-F1)."""
-    from dew.sampling.solvers.common import _split, _sum, _weighed_apart
+    rounds to the float's largest: a step's sum, a history's difference weighed apart (w a - w b) and its
+    pullback each form it so, each product exact and their sum rounded once, where the pair's high part times
+    the term was infinite (review of train 1490's P-F1)."""
+    from dew.sampling.solvers.common import _split, _sum
 
     unit = 2.0 ** -23
-    row = jnp.asarray(_split(np.asarray([(1 + unit / 2 + unit * unit) * 2.0 ** 127]), np.float32))
+    weight = (1 + unit / 2 + unit * unit) * 2.0 ** 127
+    row = jnp.asarray(_split(np.asarray([weight]), np.float32))
     term = jnp.full((4,), 2 - 2 * unit, jnp.float32)
     largest = np.full(4, np.finfo(np.float32).max, np.float32)
     np.testing.assert_array_equal(np.asarray(_sum(row, [term])), largest)
-    applied, pullback = jax.vjp(lambda a, b: _weighed_apart(row[0], a, b), term, jnp.zeros_like(term))
+    apart = jnp.asarray(_split(np.asarray([weight, -weight]), np.float32))
+    applied, pullback = jax.vjp(lambda a, b: _sum(apart, [a, b]), term, jnp.zeros_like(term))
     np.testing.assert_array_equal(np.asarray(applied), largest)
     pulled_a, pulled_b = pullback(term)
     np.testing.assert_array_equal(np.asarray(pulled_a), largest)
@@ -1428,7 +1430,9 @@ def test_a_sum_beside_a_weight_in_the_floats_top_binade_keeps_its_other_terms_ow
     those tangents; and a term weighed by one beside one weighed by 2^127 pulls a cotangent of 2^127 back
     as 2^127, not doubled past the range first (reviews of train 1490's P-F1); two products of 2^127 under
     weights of one beside -2^128 times one, which cancel them, sum to zero, each formed under the large
-    weight's power before any is summed, not past the range at their own scale first (train 1505's F5)."""
+    weight's power before any is summed, not past the range at their own scale first (train 1505's F5); and
+    three of 2^127 under weights of 1, 1 and -1 sum to 2^127 (train 1519's P-F6: the first two summed past
+    the range)."""
     from dew.sampling.solvers.common import _split, _sum
 
     def row(*weights: float) -> jax.Array:
@@ -1449,6 +1453,8 @@ def test_a_sum_beside_a_weight_in_the_floats_top_binade_keeps_its_other_terms_ow
     np.testing.assert_array_equal(np.asarray(pulled), full(2.0 ** 127))
     np.testing.assert_array_equal(np.asarray(_sum(row(1.0, 1.0, -(2.0 ** 128)),
                                                   [full(2.0 ** 127), full(2.0 ** 127), ones])), full(0.0))
+    np.testing.assert_array_equal(np.asarray(_sum(row(1.0, 1.0, -1.0), [full(2.0 ** 127)] * 3)),
+                                  full(2.0 ** 127))
 
 
 TABLED_ORDERS = {
@@ -1552,6 +1558,35 @@ def test_a_tabled_steps_weight_tangents_that_cancel_cancel_in_range():
     np.testing.assert_array_equal(np.asarray(moved), np.zeros((1, 2), np.float32))
 
 
+@pytest.mark.parametrize("solver", [DPMSolverMultistep(order=1), DPMSolverSinglestep(order=1), DEIS(order=1)],
+                         ids=["multistep", "singlestep", "deis"])
+def test_a_tabled_steps_derivative_in_its_sample_moves_with_its_target(solver):
+    """A first-order tabled step on a rectified flow from 1/2 to t = 3/8, its clean prediction zero, takes x
+    to 2t x: its derivative in x, 2t, moves with its target time by 2, and its derivative in the time, 2x,
+    with x by 2 (train 1519's P-F3: the sample's derivative weighed by the table's fixed weights and the
+    time's with the terms held, each read 0)."""
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    denoise = process.denoiser(ZeroEndpoint(), {}, {})
+    x = jnp.ones((1, 2), jnp.float32)
+    initial = solver.init(x, np.asarray([0.5, 0.375], np.float32), process, key=jax.random.key(0))
+    target = jnp.asarray(0.375, jnp.float32)
+
+    def walked(start, end):
+        return sample(denoise, start, solver=solver, key=jax.random.key(0),
+                      times=jnp.stack([jnp.asarray(0.5, jnp.float32), end]), initial=initial,
+                      final_denoise=False)
+
+    def in_x(end):
+        return jax.jvp(lambda start: walked(start, end), (x,), (jnp.ones_like(x),))[1]
+
+    def in_time(start):
+        return jax.jvp(lambda end: walked(start, end), (target,), (jnp.ones_like(target),))[1]
+
+    for crossed in (jax.jvp(in_x, (target,), (jnp.ones_like(target),))[1],
+                    jax.jvp(in_time, (x,), (jnp.ones_like(x),))[1]):
+        np.testing.assert_allclose(np.asarray(crossed), np.full((1, 2), 2.0), rtol=2.0 ** -20)
+
+
 def test_a_noise_sde_steps_noise_weight_moves_in_range_with_its_target():
     """A float32 first-order SDE DPM-Solver (noise prediction) step of a variance-exploding walk from sigma
     2^70 to 1 (rho 1), x 0 and its clean prediction 0: the sample is the drawn noise times sqrt(2^140 - 1),
@@ -1649,6 +1684,21 @@ def test_a_tcd_step_on_a_continuous_schedule_lands_at_its_float64_target():
         alpha, sigma = process.rates(target, like=x)
         np.testing.assert_array_equal(np.asarray(landed), np.asarray(alpha * denoised + sigma * eps))
         assert landed.dtype == jnp.float64
+
+
+def test_a_tcd_step_to_a_signed_integer_grids_end_reads_its_clean_end():
+    """TCD's step at eta 0.3 on a tabulated schedule whose clean end lies past its table (`TabulatedVP`,
+    final_alpha_cumprod 1), over a signed integer grid ending at -1: its middle, -0.7, is past the table's
+    clean end as any negative time is, so the step lands on its clean prediction and draws no noise (train
+    1519's P-F4: cast back to the grid's integers, the middle was 0, the table's first row)."""
+    from dew.diffusion.schedules.source_grids import TabulatedVP
+
+    schedule = TabulatedVP(np.linspace(1e-4, 0.02, 1000), final_alpha_cumprod=1.0, stride=None)
+    process = Process(schedule, EpsilonPredictionTransform())
+    t, target = jnp.full((2,), 10, jnp.int32), jnp.full((2,), -1, jnp.int32)
+    x, denoised, eps = (jnp.full((2, 4), value, jnp.float32) for value in (1.0, 0.25, 0.5))
+    landed, _ = TCD(eta=0.3).step(x, t, target, denoised, eps, (), jax.random.key(0), process, None)
+    np.testing.assert_array_equal(np.asarray(landed), np.asarray(denoised))
 
 
 @pytest.mark.parametrize("algorithm", ["dpmsolver", "dpmsolver++"])

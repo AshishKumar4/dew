@@ -2327,9 +2327,7 @@ class OptimConfig:
             solver = optax.chain(solver, forced_weight_normalization())
         if self.ema_profiles:
             solver = power_profiles(solver, self.ema_profiles)
-        # A build of one rule over every parameter: a group split by its own patterns may label a stack's
-        # layers apart, which its build reads off the layers' paths (train 1504's F1).
-        if self.stacked() and not self.param_groups:
+        if self.stacked():
             _LAYERWISE[solver.update] = solver.init
         return solver
 
@@ -2441,10 +2439,15 @@ class OptimConfig:
 
     def stacked(self) -> bool:
         """Whether every rule of this config reads a stage-local run's stacked leaf as its stored layers
-        (`OptimizerSpec.STACKED`), with no decay mask bound to parameter names (`decay_mask`, a mapping),
-        which `whole_reading` checks against the stacked tree instead."""
+        (`OptimizerSpec.STACKED`), one rule over every parameter, with no decay mask bound to parameter names
+        (`decay_mask`, a mapping), which `whole_reading` checks against the stacked tree instead: a config
+        split into groups by its own patterns may label a stack's layers apart, which its build reads off
+        the layers' paths (train 1504's F1). The one test a trainer handed this config and one handed its
+        build alike keep a run stage-local by (`layerwise`; train 1519's P-F5: a config handed unbuilt was
+        trusted with its groups)."""
         masks = (self.decay_mask, *(group.decay_mask for group in self.param_groups))
-        return self.optimizer.STACKED and not any(isinstance(mask, Mapping) for mask in masks)
+        return (self.optimizer.STACKED and not self.param_groups
+                and not any(isinstance(mask, Mapping) for mask in masks))
 
 
 __all__ = [
