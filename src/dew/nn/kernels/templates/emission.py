@@ -171,7 +171,7 @@ class Role:
 
 def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: Sequence[int] = (),
             forms: Mapping | None = None, issued: float = 1.0,
-            cluster: Mapping[Hashable, int] = MappingProxyType({})) -> Emitted:
+            cluster: Mapping[str, int] = MappingProxyType({})) -> Emitted:
     """`body`, a kernel's jaxpr (its `mpmd_map`'s or its `pallas_call`'s), as each of a program's
     `warpgroups` warpgroups along `axis` runs it (`Emitted`; a program of one, no axis, a TPU's or an
     mma.sync family's). Its operands at the indices `device` are refs in device memory, each read and write
@@ -190,8 +190,9 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     shared = _Shared(forms, _Arrivals(), layouts(body) if forms in _KERNEL_FORMS.values() else {}, issued,
                      cluster)
     # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
-    places = [{**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
-              for cta in itertools.product(*map(range, cluster.values())) for index in range(warpgroups)]
+    places: list[dict[Hashable, int]] = [
+        {**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
+        for cta in itertools.product(*map(range, cluster.values())) for index in range(warpgroups)]
 
     def counted() -> list[Role]:
         roles = []
@@ -292,7 +293,7 @@ class _Shared:
     arrivals: _Arrivals
     laid: Mapping
     issued: float = 1.0
-    cluster: Mapping[Hashable, int] = MappingProxyType({})
+    cluster: Mapping[str, int] = MappingProxyType({})
     expansions: dict[int, tuple] = dataclasses.field(default_factory=dict)
     touched: set[int] = dataclasses.field(default_factory=set)
 
@@ -646,7 +647,7 @@ def _copied(equation) -> int:
     return resources.stored_bytes(shaped.shape, shaped.dtype)
 
 
-def _multicast(equation, cluster: Mapping[Hashable, int]) -> int:
+def _multicast(equation, cluster: Mapping[str, int]) -> int:
     """The CTAs a copy into shared memory is multicast among: a collective load no leader tracks (a ring's
     `multicast`), each CTA along its `collective_axes` loading its share of the block into every one's
     shared memory, as Mosaic GPU's launch context splits it (`LaunchContext._prepare_tma`), along the axes a
@@ -947,12 +948,13 @@ class _Counting:
             return [self.place(params["axis_name"])]
         if primitive is lax.convert_element_type_p and values[0] is _ISSUED:
             return [_ISSUED]
-        if (primitive is lax.convert_element_type_p and isinstance(values[0], _Place | _Same)
-                and equation.invars[0].aval.dtype == params["new_dtype"]):
+        if primitive is lax.convert_element_type_p and equation.invars[0].aval.dtype == params["new_dtype"]:
             # Its own dtype (a weak type made strong, which computes nothing): its operand's place or bound
             # as it holds it, so a guard reading a weak counter (`index + 1 < trips`, jnp's promotion against
             # a strong stop) is read at the trip's place (Train 1527's review, K-F3: undecided, both arms).
-            return [values[0]]
+            operand = values[0]
+            if isinstance(operand, _Place | _Same):
+                return [operand]
         if (primitive in programs.SCALAR_FOLDED and values and (operands := programs.admitted(
                 values, [atom.aval.dtype for atom in equation.invars])) is not None):
             if primitive is lax.convert_element_type_p:
