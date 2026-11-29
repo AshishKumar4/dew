@@ -226,14 +226,24 @@ NORM_FORMS = {
 `MambaRMSNormGated`'s."""
 
 
+def epilogue_norm(form: dict | None = None) -> norms.OutputNorm:
+    """`epilogue_run`'s sigmoid-gated norm of `form` (`NORM_FORMS`), its output read back in bf16."""
+    return norms.OutputNorm(1e-6, 'sigmoid', read_in='bfloat16', **(form or {}))
+
+
+def epilogue_tiles(block: int, residents: resources.Residents | None = None) -> mainloop.Tiles:
+    """`epilogue_run`'s tiles at the output launch's value `block`, its launches' programs a multiprocessor at
+    most `residents`."""
+    return mainloop.Tiles(32, 1, block_o=block, chunk=64, residents=residents or resources.Residents())
+
+
 def epilogue_run(block: int, fused: bool, training: bool, form: dict | None = None,
                  residents: resources.Residents | None = None):
     """The template's rule at the output launch's value `block` (`template.mosaic_rule`, interpreted off a
     GPU) with the sigmoid-gated norm of `form` (`NORM_FORMS`) in its output launch (`fused`), or after its
     launches (`norms.output_normed`), its launches' programs a multiprocessor at most `residents`: its output,
     or in `training` the gradients of its output's weighted sum by every operand."""
-    norm = norms.OutputNorm(1e-6, 'sigmoid', read_in='bfloat16', **(form or {}))
-    tiles = mainloop.Tiles(32, 1, block_o=block, chunk=64, residents=residents or resources.Residents())
+    norm, tiles = epilogue_norm(form), epilogue_tiles(block, residents)
 
     def output(q, k, v, g, beta, z, weight):
         if fused:
@@ -300,11 +310,9 @@ def output_programs(block: int, training: bool, target: generation.GpuTarget,
     in their dtype)."""
     q, k, v, g, beta, z, weight = (jax.ShapeDtypeStruct(x.shape, x.dtype) for x in epilogue_draw(0))
     beta = jax.ShapeDtypeStruct(beta.shape, q.dtype)
-    tiles = mainloop.Tiles(32, 1, block_o=block, chunk=64, residents=residents)
-    launches = template.planned(q, k, v, g, beta, tiles=tiles, family=template.bundle(target, q.dtype),
-                                target=target, backward=training,
-                                normed=norms.OutputNorm(1e-6, 'sigmoid', read_in='bfloat16'), gate=z,
-                                weight=weight)
+    launches = template.planned(q, k, v, g, beta, tiles=epilogue_tiles(block, residents),
+                                family=template.bundle(target, q.dtype), target=target, backward=training,
+                                normed=epilogue_norm(), gate=z, weight=weight)
     (output,) = (launch for launch in launches if launch.name in OUTPUTS)
     return output.programs
 
@@ -394,8 +402,7 @@ def test_a_named_norm_kernel_keeps_the_norm_after_the_launches():
     after the launches, its route reported (train 1473's review)."""
     from dew import kernels
 
-    hooks = recurrence.Hooks(decay='scalar', scale=0.125,
-                             output=norms.OutputNorm(1e-6, 'sigmoid', read_in='bfloat16'))
+    hooks = recurrence.Hooks(decay='scalar', scale=0.125, output=epilogue_norm())
     q, k, v, g, beta, z, weight = epilogue_draw(0)
     operands = Chunk(q, k, v, log_decay=g, beta=beta, z=z, weight=weight)
 
