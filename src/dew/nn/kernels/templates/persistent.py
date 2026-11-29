@@ -1,7 +1,7 @@
 """A persistent kernel's tile loop (`mosaic.Family.persist`'s): its tiles spread over the launch's programs,
 each tile's schedule (`Scheduled`), the step its streams are at and the accumulator turn each tile takes
 counted across them (`tiled`), a consumer role's tiles issued and finished in turn (`consumed`), a tile's
-walk (`TileWalk`: its steps or segments, its once streams' slots) and a tile's walk of no steps
+walk (`PersistentWalk`: its steps or segments, its once streams' slots) and a tile's walk of no steps
 (`unwalked`)."""
 
 from __future__ import annotations
@@ -40,17 +40,19 @@ tile_index = derivatives.marked(derivatives.TileVisit(), lambda counter: counter
 lowers: the one marker its roles' tile loops take (`tiled`), which a count of its work reads as one tile."""
 
 
-class TileWalk:
+class PersistentWalk:
     """A consumer's walk of one persistent tile (`Family.persist`'s `issue` takes it): `walk(step, start,
     shapes, *, initial=None)`, `step` the tile's one step function over its steps or its segments, each
     `(step, lo, hi)` counted from the tile's first step (`mosaic.Walk.stepped`'s), its carry and accumulators
     as the family's walk returns them. A tile with once streams (`Scheduled.once`) holds their slots one
     deep across its walk: `once()` acquires them (`mosaic.Walk.stepped`'s, after its prologue's loads start),
-    the walk acquiring any not yet acquired before its first step and giving them back after its last."""
+    the walk acquiring any not yet acquired before its first step and giving them back after its last. A
+    tile some roles walk apart (`whole` false: tcgen05's products and their read, two roles') walks no plan's
+    prologue or read (`mosaic.Walk.persisted`)."""
 
     def __init__(self, walked: Callable, *, acquire: Callable[[], dict] | None = None,
-                 release: Callable[[], None] | None = None):
-        self._walked, self._acquire, self._release = walked, acquire, release
+                 release: Callable[[], None] | None = None, whole: bool = True):
+        self._walked, self._acquire, self._release, self.whole = walked, acquire, release, whole
         self._held: dict | None = None
 
     def once(self) -> dict:
@@ -68,12 +70,21 @@ class TileWalk:
 
 
 def segmented(step, steps) -> tuple:
-    """A tile walk's `step` as segments counted from its first step (`TileWalk`'s): its own where they are
-    segments, else its one step function over `steps`."""
-    return step if isinstance(step, tuple) else ((step, 0, steps),)
+    """A tile walk's `step` as segments counted from its first step (`PersistentWalk`'s): its own where they
+    are segments, else its one step function over `steps`. Its segments take the tile's steps in order, each
+    once, as its streams load them (`rings.loads`: a step no segment takes leaves its load unreleased, and the
+    next one's waits for it forever, the review of K01-87): checked where their bounds are known."""
+    if not isinstance(step, tuple):
+        return ((step, 0, steps),)
+    bounds = [bound for _, lo, hi in step for bound in (lo, hi)]
+    known = all(isinstance(bound, int) for bound in [*bounds, steps])
+    if known and (bounds[0] != 0 or bounds[-1] != steps
+                  or any(hi != lo for hi, lo in zip(bounds[1::2], bounds[2::2], strict=False))):
+        raise ValueError(f"a tile's segments take its {steps} steps in order, each once, not {bounds}")
+    return step
 
 
-def shifted(segments: tuple, counter) -> tuple:
+def at_counter(segments: tuple, counter) -> tuple:
     """A tile's `segments` (`segmented`) at the step its streams are at (`counter`), each step given its
     index counted from the tile's first."""
     def local(step):
@@ -82,7 +93,7 @@ def shifted(segments: tuple, counter) -> tuple:
     return tuple((local(step), counter + lo, counter + hi) for step, lo, hi in segments)
 
 
-def unwalked(family: Family) -> TileWalk:
+def unwalked(family: Family) -> PersistentWalk:
     """A walk of no steps (`Family.persist`'s, where a tile streams nothing): its carry and accumulators as
     they start, no step's fragments to prefetch (`Transport.prefetches_fragments`' `prefetch`), no slots of
     once streams taken."""
@@ -90,7 +101,7 @@ def unwalked(family: Family) -> TileWalk:
         del step, prefetch
         return start, family.started(shapes, initial)
 
-    return TileWalk(walk)
+    return PersistentWalk(walk)
 
 
 def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: str,
@@ -121,22 +132,22 @@ def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: 
              store: Callable, index, walking: Callable, *, axis: str, turns=None) -> tuple[jax.Array, ...]:
     """Consumer role `index`'s tiles of a persistent kernel (`tiled`'s), issued and finished in turn
     (`Family.persist`'s `issue` and `finish`): each tile's accumulators `issue(index, tile, walk,
-    active=...)`, `walk` its steps' (`walking(counter, scheduled, done)`, a `TileWalk` built where the tile
-    is visited) where it streams any, a walk of none (`unwalked`) where not, then `finish(index, tile, accs,
-    store, active=...)`. Returns the counter and the turn past the last tile (`tiled`'s).
+    active=...)`, `walk` its steps' (`walking(counter, scheduled, done)`, a `PersistentWalk` built where the
+    tile is visited) where it streams any, a walk of none (`unwalked`) where not, then `finish(index, tile,
+    accs, store, active=...)`. Returns the counter and the turn past the last tile (`tiled`'s).
 
     With `turns` (`Family.meeting`'s two barriers of two consumers' arrivals: ping-pong, `persist`'s
     `pingpong`), each tile is its owner's alone, the active tiles' turn counted (`done`) alternating between
     the two consumers, so each walks its own tiles at the shared counter and passes over its partner's. Its
     products take the tensor cores in turn: an owner arrives at its own barrier and waits for its partner's
     arrival there, issues the tile, then arrives at its partner's barrier, and finishes the tile while its
-    partner issues the next (FlashAttention-3's alternation; consumer 1 arrives once at consumer 0's
-    barrier before its first tile, so consumer 0 goes first). No arrival overruns a phase: a consumer's next
-    arrival at a barrier comes after its own wait at its other barrier, which needs its partner's arrival
-    there, which comes only after the partner's wait at this barrier completed the phase before. Past the
-    last tile, the consumer the next tile would be its arrives at its own barrier once more and waits there,
-    completing and observing the phase its partner's last arrival opened (consumer 1's first, where no tile
-    ran), so no barrier ends with an arrival pending or a phase its waiter has not seen."""
+    partner issues the next (FlashAttention-3's alternation; consumer 1 arrives once at consumer 0's barrier
+    before its first tile, so consumer 0 goes first). No arrival overruns a phase: a consumer's next arrival
+    at a barrier comes after its own wait at its other barrier, which needs its partner's arrival there, which
+    comes only after the partner's wait at this barrier completed the phase before. Past the last tile, the
+    consumer the next tile would be its arrives at its own barrier once more and waits there, completing and
+    observing the phase its partner's last arrival opened (consumer 1's first, where no tile ran), so no
+    barrier ends with an arrival pending or a phase its waiter has not seen."""
     if turns is not None:
         pl.when(index == 1)(lambda: family.turn(turns.at[0], 2, wait=False))
 

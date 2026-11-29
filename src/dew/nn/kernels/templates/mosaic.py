@@ -58,7 +58,7 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
-from dew.nn.kernels.templates.rings import CLUSTER, Ref, Turn, besides, drain, loaded_once
+from dew.nn.kernels.templates.rings import CLUSTER, Ref, Turn, besides, drain, loaded_once, released_once
 from dew.nn.kernels.templates.stores import Output, column_chunks, column_spans, written
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
@@ -678,11 +678,16 @@ class Walk:
         return tuple((_besides(step if loaded is None else functools.partial(step, loaded=loaded), held),
                       lo, hi) for step, lo, hi in (self.segments or ((self.step, 0, self.steps),)))
 
-    def persisted(self, walk: persistent.TileWalk) -> tuple:
-        """Walked on a persistent tile (`Transport.persist`'s `walk`, a `persistent.TileWalk`), as `run`
+    def persisted(self, walk: persistent.PersistentWalk) -> tuple:
+        """Walked on a persistent tile (`Transport.persist`'s `walk`, a `persistent.PersistentWalk`), as `run`
         walks it on a launch's roles: its steps or segments, its prologue first, its once streams' slots the
-        tile's (`TileWalk.once`, acquired after the prologue's loads start), its sums held across the steps
-        and then read (`read`) once, after its last step. Its carry and sums."""
+        tile's (`PersistentWalk.once`, acquired after the prologue's loads start), its sums held across the
+        steps and then read (`read`) once, after its last step. Its carry and sums. A tile whose roles walk it
+        apart (`PersistentWalk.whole`: tcgen05's products and their read, two roles') walks no prologue or
+        read: each role would run them, one at the carry it never computed."""
+        if not walk.whole and (self.prologue is not None or self.read is not None):
+            raise NotImplementedError("a tile walked apart by two roles takes no prologue or read: each role "
+                                      "would run it, one on a carry the other computed")
         carry, sums = walk(self.stepped(walk.once if self.once else None), self.carry, self.sums)
         if self.read is not None:
             self.read(carry, sums)
@@ -1951,8 +1956,7 @@ class Transport[Allocated, Opened](abc.ABC):
             fed = self.fed(streams, views, 0, walk.steps, wg)
             stepped = walk.stepped(functools.partial(self.taken_once, held, walk.once, wg))
             carry, sums = self.walk(fed, stepped, walk.carry, walk.sums, interpret)
-            for ring in held.values():
-                ring.release(ring.turn(0))
+            released_once(held, 0)
             if walk.read is not None:
                 walk.read(carry, sums)
 
@@ -1963,7 +1967,7 @@ class Transport[Allocated, Opened](abc.ABC):
 
         self.scheduled(1, consumer, producer, floor=floor)
 
-    def walked_once(self, allocated: Allocated, views: dict, once: Allocated | None, once_views: dict
+    def walked_once(self, allocated: Allocated, views: dict, once: Allocated | None, once_views: Mapping
                     ) -> tuple[Opened, dict, dict]:
         """A walk's streams opened with their `views` beside its once streams' (`once` with `once_views`):
         the opened streams, the views its walk loads, and the once streams it holds apart (their rings, by
@@ -1978,7 +1982,7 @@ class Transport[Allocated, Opened](abc.ABC):
             raise ValueError("a walk's once streams take their allocations (`Transport.run`'s `once`)")
         return self.held_once(allocated, views, once, once_views)
 
-    def held_once(self, allocated: Allocated, views: dict, once: Allocated, once_views: dict
+    def held_once(self, allocated: Allocated, views: dict, once: Allocated, once_views: Mapping
                   ) -> tuple[Opened, dict, dict]:
         """`walked_once`'s streams where the walk has once streams: by default folded into its walked ones
         (`folded`), each step's block the one block, its view's at step zero (`loaded_once`'s)."""
@@ -2024,12 +2028,12 @@ class Transport[Allocated, Opened](abc.ABC):
         loaded once at its turn: a family whose walk loads its own blocks folds them as `run` does,
         `walked_once`). Each tile of each consumer role is issued, then finished, once for each value of
         `active`: `issue(index, tile, walk, active=...)` walks the tile by `walk(step, start, shapes, *,
-        initial=None)` (a `persistent.TileWalk`), as `walk` does, `step` its one step function or its segments
-        `(step, lo, hi)` counted from the tile's first step, a step's index the tile's own (where not active
-        it takes none, its accumulators as they start), and returns the accumulators the walk returns (a
-        `Walk`'s whole plan, its prologue, once streams and read among it: `Walk.persisted`); `finish(index,
-        tile, accs, store, active=...)` stores them by `store(output, value, ref, place)`, a consumer's
-        `value` of output `output` (`outputs`' `(shape, dtype)`) to `ref` at `place`, `store_rows`'
+        initial=None)` (a `persistent.PersistentWalk`), as `walk` does, `step` its one step function or its
+        segments `(step, lo, hi)` counted from the tile's first step, a step's index the tile's own (where not
+        active it takes none, its accumulators as they start), and returns the accumulators the walk returns
+        (a `Walk`'s whole plan, its prologue, once streams and read among it: `Walk.persisted`);
+        `finish(index, tile, accs, store, active=...)` stores them by `store(output, value, ref, place)`, a
+        consumer's `value` of output `output` (`outputs`' `(shape, dtype)`) to `ref` at `place`, `store_rows`'
         `(row_start, first, stored, column, most)` and, where the stored rows come in whole multiples,
         `least`. A family whose products a role of their own issues runs `issue` in that role and `finish` in
         its consumers'; a register family runs both in each consumer. The family owns the loads, the step

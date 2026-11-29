@@ -2,7 +2,7 @@
 consumer issues every ring's loads between its own steps (`Feed`), every consumer walking them."""
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 from jax.experimental import pallas as pl
@@ -150,7 +150,7 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
         feed.primed()
         return feed
 
-    def _tile_once(self, held: dict[str, Ring], views: dict, done, wg) -> tuple[Callable, Callable] | None:
+    def _tile_once(self, held: dict[str, Ring], views: Mapping, done, wg) -> tuple[Callable, Callable] | None:
         # Its loads its loading consumer's: a tile's once streams too, at its turn, before its consumers
         # acquire them (a slot free once every consumer has walked the tile before).
         taken = super()._tile_once(held, views, done, wg)

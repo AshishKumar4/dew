@@ -862,8 +862,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                         raise ValueError(f"a tile walks {shapes}, its launch stated {accumulators}")
                     return start, into
 
-                finish(index, tile, issue(index, tile, persistent.TileWalk(walk), active=True), store,
-                       active=True)
+                finish(index, tile, issue(index, tile, persistent.PersistentWalk(walk, whole=False),
+                                          active=True), store, active=True)
                 if turn is not None:
                     tensor.release(turn)
                 else:
@@ -890,7 +890,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                     tensor.freed(turn)
 
                 def walked(segments, start, shapes, accumulators: tuple):
-                    return self.walk(opened, persistent.shifted(segments, counter), start, shapes,
+                    return self.walk(opened, persistent.at_counter(segments, counter), start, shapes,
                                      interpret, initial=accumulators, unrolled=unrolled)
 
                 def walk(step, start, shapes, *, initial=None):
@@ -901,7 +901,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                         return walked(segments, start, shapes, held(turn))
                     if len(segments) > 1:
                         raise NotImplementedError("an exactly summed tile's windows walk its one step")
-                    ((step, _, _),) = segments
+                    step = segments[0][0]
 
                     def window(index, carry):
                         each = tensor.turn(done_turns + index)
@@ -918,7 +918,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 # product warp waits for its own turn's read, so both keep the read barrier's phases.
                 @pl.when(self.topology.leads())
                 def _():
-                    issue(0, tile, persistent.TileWalk(walk), active=True)
+                    issue(0, tile, persistent.PersistentWalk(walk, whole=False), active=True)
                     if turn is not None:
                         tensor.issued(turn)
 
