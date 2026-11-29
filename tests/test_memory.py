@@ -8,6 +8,7 @@ reading the initial network; and an orthogonalized step. Its compositions are
 
 import jax
 import jax.numpy as jnp
+import memory_matrix
 import numpy as np
 import pytest
 from flax import linen as nn
@@ -16,9 +17,11 @@ from memory_support import (
     CHUNK,
     CONFIGURATIONS,
     FEATURES,
+    GRADIENT_SEEDS,
     HEADS,
     LENGTH,
     MEMORY_SEEDS,
+    PADDED,
     ROWS,
     WIDTH,
     applied,
@@ -37,13 +40,12 @@ from dew.batch import coordinates
 from dew.nn.inputs import PLAIN_CALL, AttentionMetadata, MixerCall
 from dew.nn.memory import Gate, InContextMemory, Objective, ResidualMemory
 
-SEEDS = {"self-generated gradients": 512, "decoded gated_linear_attention": 32, "ttt_linear gradients": 128,
-         "titans_linear gradients": 256}
+SEEDS = {"self-generated gradients": 512, "decoded gated_linear_attention": 32,
+         **{f"{name} gradients": seeds for name, seeds in GRADIENT_SEEDS.items()}}
 """The sites' declared seeds where `seeds_for` on armada, each reference compared with itself, sizes them
 past `MEMORY_SEEDS`: the self-modifying memory's gradients, every parameter's leaf, at 512, a linear
 memory with retention decoding token by token at 32, and the linear memories' gradients over calls of one
-document, their gates' biases the last to resolve, at 128 (TTT-Linear) and 256 (Titans' linear memory),
-paired."""
+document (`GRADIENT_SEEDS`)."""
 
 
 @pytest.mark.parametrize("name", sorted(CONFIGURATIONS))
@@ -150,8 +152,10 @@ def test_a_memory_chosen_onto_its_mini_batched_form_runs_it_or_refuses_the_call(
     1449 and 14199), and is refused (`KernelRefused`, Dew's forced-kernel contract) under a method
     interceptor, over packed documents, for TTT-MLP's memory and for a linear memory's on the shared
     recurrence, none of which the form takes; chosen onto the general path (`'general'`), every call runs
-    (audit C9, row 14242: the route was told by its private named scope; the forms theme's review: the
-    recurrence's call ran unrefused and a refusal was a bare ValueError)."""
+    it, a linear memory's off the shared recurrence too (audit C9, row 14242: the route was told by its
+    private named scope; the forms theme's review: the recurrence's call ran unrefused and a refusal was a
+    bare ValueError; train 1531's review R-F3: a linear memory's call ran the recurrence chosen onto the
+    general path). The path a call of one document takes is its route (`generation.routes`, R-F4)."""
     from dew.kernels import KernelRefused
     from dew.nn.kernels import generation
 
@@ -165,10 +169,21 @@ def test_a_memory_chosen_onto_its_mini_batched_form_runs_it_or_refuses_the_call(
         with nn.intercept_methods(lambda next_fun, args, kwargs, context: next_fun(*args, **kwargs)):
             return module.apply(params, x)
 
-    with generation.chosen(memory_form="general"):
-        jax.eval_shape(run, params, x)
+    def taken(run) -> set[tuple[str, str]]:
+        with generation.routes() as found:
+            jax.eval_shape(run, params, x)
+        return {(route.choice, route.kernel) for route in found}
+
+    def chosen(params, x):
+        with generation.chosen(memory_form="general"):
+            return run(params, x)
+
+    general = taken(chosen)
+    if call != "packed":
+        assert ("memory_form", "general") in general and not any(
+            choice == "gated_delta_rule" for choice, _ in general), sorted(general)
     if runs:
-        jax.eval_shape(formed(run), params, x)
+        assert ("memory_form", "form") in taken(formed(run))
         return
     with pytest.raises(KernelRefused):
         jax.eval_shape(formed(run), params, x)
@@ -261,11 +276,6 @@ def test_a_mini_batched_memory_under_a_direct_qwix_rule_reaches_its_heads_produc
     assert provider.get_unused_rules() == []
 
 
-PADDED = ((np.arange(LENGTH)[None] >= np.asarray([0, 1, 3, 0, 5, 2, 0, 7])[:, None])
-          & (np.arange(LENGTH)[None] < np.asarray([12, 12, 12, 10, 12, 12, 8, 12])[:, None]))
-"""Each row's real tokens: rows left-padded by 1 to 7 tokens, two right-padded by 2 and 4, three whole."""
-
-
 @pytest.mark.parametrize("name", ["ttt_linear", "titans_linear"])
 def test_a_mini_batched_memory_reads_padded_rows_as_the_token_path_does(name):
     """Rows of one document padded left and right (`PADDED`, a `valid` mask) run on the memory's
@@ -286,32 +296,14 @@ def test_a_mini_batched_memory_reads_padded_rows_as_the_token_path_does(name):
                     truth_fn=real(applied(layer(name, dtype=jnp.float64), by_tokens)))
 
 
-@pytest.mark.parametrize("name", ["ttt_linear", "titans_linear"])
-def test_a_mini_batched_memorys_gradients_are_the_token_paths(name):
-    """The gradients of a linear memory's stream and of every parameter under a cotangent at its real tokens,
-    over rows padded left and right (`PADDED`) of one document, its mini-batched form chosen (`formed`), are
-    the token path's over the same rows packed, on par against that path in float64 (check 1): the form
+@pytest.mark.parametrize("case", memory_matrix.CASES, ids="-".join)
+def test_a_mini_batched_memorys_gradients_are_its_general_paths(case):
+    """The in-context memories' matrix (tests/memory_matrix.py), its cells on this host: a linear memory's
+    readouts and the gradients of its stream and every parameter under a cotangent at its real tokens, over
+    whole rows or rows padded left and right (`PADDED`) of one document, on its mini-batched form on par with
+    its general path from that path in float64 (check 1), the route its choice reports the form's: the form
     differentiates as the general path does (Titans' linear memory's, row 14199)."""
-    module = layer(name)
-    valid = jnp.asarray(PADDED)
-    by_mask = MixerCall(metadata=AttentionMetadata(coordinates=coordinates(valid=valid)))
-    by_tokens = packed(np.where(PADDED, 1, 0).astype(np.int32))
-    draw = drawn(module)
-
-    def draw_with_cotangent(seed: int):
-        cotangent = np.random.default_rng([1448, seed]).standard_normal((ROWS, LENGTH, WIDTH))
-        return *draw(seed), np.where(PADDED[..., None], cotangent, 0).astype(np.float32)
-
-    def run(memory, call):
-        def real(x, params):
-            # Each real token's readout; a padding token's is neither path's to state.
-            return jnp.where(valid[..., None], memory.apply(params, x, call), 0)
-
-        return jax.jit(with_gradients(real))
-
-    assert_as_exact(formed(run(module, by_mask)), run(module, by_tokens), draw_with_cotangent,
-                    f"{name} gradients", seeds=SEEDS[f"{name} gradients"],
-                    truth_fn=run(layer(name, dtype=jnp.float64), by_tokens))
+    memory_matrix.a_memorys_training_step_is_on_par(case)
 
 
 @pytest.mark.mesh(devices=2)

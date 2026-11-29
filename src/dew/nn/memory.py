@@ -439,12 +439,15 @@ class InContextMemory(LinearProducts):
         places = places.astype(jnp.int32)
         steps = _Steps(query.astype(wide), key.astype(wide), value.astype(wide), theta, mu, a, real, places,
                        self._keys(x))
-        hooks, segments = self._route(), tokens.max_segments
-        # A call chosen onto the mini-batched form (`generation.Choice.MEMORY_FORM`) that its route never
-        # takes there (a linear memory's on the shared recurrence, a cached call, one over forks or packed
-        # documents) is refused before any of it runs, its cache untouched, not run elsewhere unasked (the
-        # forms theme's review).
-        if generation.chosen_kernel(generation.Choice.MEMORY_FORM, "derived") == "form" and (
+        # A call chosen onto the general path (`generation.Choice.MEMORY_FORM`'s "general") takes it, a
+        # linear memory's off the shared recurrence too (train 1531's review R-F3: its call of one document
+        # ran the recurrence chosen so).
+        choice = generation.chosen_kernel(generation.Choice.MEMORY_FORM, "derived")
+        hooks, segments = None if choice == "general" else self._route(), tokens.max_segments
+        # A call chosen onto the mini-batched form that its route never takes there (a linear memory's on the
+        # shared recurrence, a cached call, one over forks or packed documents) is refused before any of it
+        # runs, its cache untouched, not run elsewhere unasked (the forms theme's review).
+        if choice == "form" and (
                 hooks is not None or call.decode or tokens.forks is not None or segments > 1):
             raise _form_refused("a call its mini-batched form takes none of: a linear memory's on the "
                                 "shared recurrence, a cached call, one over forks or over packed documents")
@@ -903,6 +906,10 @@ class InContextMemory(LinearProducts):
             raise _form_refused("a memory its mini-batched form does not compute: Dew's linear residual "
                                 "memory with its layer norm, its heads computed plainly, views of widths "
                                 "the form reads")
+        # The path the call takes reported as a dispatch's (`generation.route`), so a run's routes name it
+        # beside its kernels' (train 1531's review R-F4).
+        generation.route(generation.Choice.MEMORY_FORM, kernel="general" if form is None else "form",
+                         forced=None if choice == "derived" else choice)
         reads = self._chunked(heads, compacted) if form is None else self._mini_batch(heads, compacted, form)
         inverse = jnp.argsort(order, axis=1)
         return jnp.take_along_axis(reads, inverse.reshape(*inverse.shape, 1, 1), axis=1)

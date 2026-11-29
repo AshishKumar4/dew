@@ -25,6 +25,15 @@ MEMORY_SEEDS = 8
 configuration, its token-by-token, decoded, packed, cached and recurrence paths included, at 8 over the
 drawn weights, but the sites a check module's `SEEDS` names."""
 
+GRADIENT_SEEDS = {"ttt_linear": 128, "titans_linear": 256}
+"""The linear memories' gradients' declared seeds over calls of one document where `seeds_for` on armada,
+each reference compared with itself, sizes them past `MEMORY_SEEDS`, their gates' biases the last to
+resolve, paired: TTT-Linear's and Titans' linear memory's."""
+
+PADDED = ((np.arange(LENGTH)[None] >= np.asarray([0, 1, 3, 0, 5, 2, 0, 7])[:, None])
+          & (np.arange(LENGTH)[None] < np.asarray([12, 12, 12, 10, 12, 12, 8, 12])[:, None]))
+"""Each row's real tokens: rows left-padded by 1 to 7 tokens, two right-padded by 2 and 4, three whole."""
+
 
 CONFIGURATIONS = {
     # TTT-Linear (Sec 2.7): f(x) = x + LN(W x), the L2 reconstruction (Eq 4), eta(x) = eta_base sigmoid(.).
