@@ -32,7 +32,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _Spans,
     _streamed,
     _views_of,
-    accumulated,
     head_first,
     head_flat,
     head_layout,
@@ -487,8 +486,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         approx_math=walk.approx_math, name="attention_dkv_fused", reducing_warpgroups=reduced,
         reduces=fused_reduces(family, reduced), registers=walk.registers(dq=False),
         # (`modelled`): dQ's, dK's, dV's and dP's.
-        cost=stated(walk.spec, batch, heads, query, key, value, dout, *out_type,
-                    *accumulated(dq_shape, *(shapes if grouped else ())),
+        cost=stated(walk.spec, batch, heads,
                     tile_walk=TileWalk((queries, keys_padded), (block_q, block_k), consumers, keyed=True,
                                        common=family.walks_streamed)),
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,

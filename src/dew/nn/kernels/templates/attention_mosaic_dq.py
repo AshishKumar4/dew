@@ -383,7 +383,7 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
         reducing_warpgroups=reducing(family, consumers, walk.reduces), registers=walk.registers(dq=True),
         # Its walk's statement, its work its emission's (`stated`); its share of dQ's product the model's it
         # owns (`modelled`).
-        cost=stated(walk.spec, batch, heads, query, key, value, dout, *out_type,
+        cost=stated(walk.spec, batch, heads,
                     tile_walk=TileWalk((queries, key.shape[1]), (block_q, block_k), consumers,
                                        common=family.feeds_itself)),
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries, share[1]))

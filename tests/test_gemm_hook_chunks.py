@@ -124,6 +124,18 @@ def test_a_hook_its_launchs_count_cannot_price_is_refused_where_its_lowering_hol
     def branched(tile):
         return jax.lax.platform_dependent(tile, cpu=jnp.tanh, default=jnp.tan)
 
-    admitted = [template_hooks.lowers(epilogue, (tile,), target)
+    admitted = [template_hooks.lowers(epilogue, (tile,), target, None)
                 for epilogue in (jnp.tan, branched, jnp.tanh)]
     assert admitted == [False, False, True]
+
+
+def test_a_gemm_hook_is_admitted_where_the_forms_its_launch_compiles_it_in_price_it():
+    """A GEMM launch compiles its hooks without `approx_math` (`mosaic_gpu.APPROX_MATH`), whose forms state no
+    fp32 `sin` (its accurate form branches to a slow reduction a static count misstates): an epilogue's `sin`
+    is refused on an H100 (`hook_lowers`), where counted in no launch's forms, an exponential an element, it
+    was admitted (Train 1520's review, F4); its `exp`, which those forms price, is admitted."""
+    from dew.nn.kernels.templates.gemm.hooks import hook_lowers
+
+    tile = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    hopper = generation.TARGETS["sm90"]
+    assert [hook_lowers(epilogue, (tile,), hopper) for epilogue in (jnp.sin, jnp.exp)] == [False, True]
