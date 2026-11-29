@@ -37,7 +37,14 @@ import transformers
 from interop_support import token_draw
 from jax.sharding import PartitionSpec as P
 from model_support import attending
-from reference_error import as_given, assert_as_exact, equations, torch_with_gradients, with_gradients
+from reference_error import (
+    as_given,
+    assert_as_exact,
+    dew_path,
+    equations,
+    torch_with_gradients,
+    with_gradients,
+)
 
 from _dew_torch.precision import float64, float64_twin
 from dew.batch import coordinates
@@ -2245,10 +2252,16 @@ def test_a_plain_trace_nested_in_a_looped_ones_seam_runs_its_own_layers_and_leav
     np.testing.assert_array_equal(np.asarray(nested), np.asarray(alone))
 
 
+COUNTED_SEEDS = 8
+"""A counted tier 3 loop against the loop of that many passes: one function in two programs, whose errors
+from float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+
+
 def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path):
     """A source taken to tier 3 looping its first layer three passes runs a count a call gives
-    (`loop_passes`): its logits at each count are, bit for bit, the loop of that many passes' (each later pass
-    at or past the count skipped, as a native loop's counted pass, `looping.counted_branch`, row 13144); its
+    (`loop_passes`): its logits at each count are the loop of that many passes', on par (check 1: two
+    programs, from transformers' unrolled Llama in float64), each later pass at or past the count skipped,
+    as a native loop's counted pass (`looping.counted_branch`, row 13144); its
     later passes run under one scan, the block traced once, so its program is as long at six passes as at
     three; and a trainer drawing each microbatch's count (`TrainerAdvanced.sampled_passes`) steps it at more
     than one count, every loss finite."""
@@ -2257,17 +2270,45 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
     from dew.training.phase_passes import SampledPasses
 
     torch.manual_seed(0)
-    transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA)).save_pretrained(tmp_path)
+    source = transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA))
+    source.save_pretrained(tmp_path)
+    state = source.state_dict()
     loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
     looped = loaded.model.with_loop(Loop(steps=3, layers=(0, 1), step_norm=False))
     # A row a device of the trainer's data axis (a CPU run's eight).
-    (ids,) = token_draw(0x13144, LLAMA["vocab_size"], (8, 12))(0)
+    draw = token_draw(0x13144, LLAMA["vocab_size"], (8, 12))
+    (ids,) = draw(0)
     counted = jax.jit(lambda variables, ids, passes: looped.apply(variables, ids, method="logits",
                                                                   loop_passes=passes))
+
+    def unrolled(count: int):
+        """transformers' Llama of the loop at `count` passes, its first layer repeated, in float64."""
+        layers = (0,) * count + tuple(range(1, LLAMA["num_hidden_layers"]))
+        with float64():
+            built = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+                **{**LLAMA, "num_hidden_layers": len(layers)}))
+            weights = {name: value for name, value in state.items() if not name.startswith("model.layers.")}
+            for index, layer in enumerate(layers):
+                prefix = f"model.layers.{layer}."
+                weights |= {f"model.layers.{index}.{name.removeprefix(prefix)}": value
+                            for name, value in state.items() if name.startswith(prefix)}
+            built.load_state_dict(weights)
+            return built.to(torch.float64).eval()
+
+    # The counted loop and the loop of that many passes are two programs: check 1, from transformers'
+    # unrolled Llama in float64.
     for count in (1, 2, 3):
-        np.testing.assert_array_equal(
-            np.asarray(counted(loaded.variables, ids, jnp.int32(count))),
-            np.asarray(jax.jit(looped.with_passes(count).apply)(loaded.variables, ids)), err_msg=f"{count}")
+        wide = unrolled(count)
+
+        @as_given
+        def truth(ids, wide=wide):
+            with float64():
+                return torch_logits(wide, ids)
+
+        assert_as_exact(lambda ids, count=count: counted(loaded.variables, ids, jnp.int32(count)),
+                        dew_path(lambda ids, count=count: looped.with_passes(count).apply(loaded.variables,
+                                                                                          ids)),
+                        draw, f"a tier 3 loop counted at {count} passes", seeds=COUNTED_SEEDS, truth_fn=truth)
     # The block traced once under the passes' scan, whatever their count: one program as long at 3 as at 6.
     def equations_at(steps):
         model = looped.with_passes(steps)

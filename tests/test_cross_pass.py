@@ -21,10 +21,11 @@ from model_support import (
     attending,
     compiled_apply,
     decode_steps,
+    float64_twin,
     model_draw,
     with_logit_cotangent,
 )
-from reference_error import assert_as_exact, equations, with_gradients
+from reference_error import assert_as_exact, dew_path, equations, with_gradients
 
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -41,7 +42,7 @@ DELTA_NETS = {'linear_attention': {'mixer': {'class': 'gated_delta_net', 'fields
     'linear_value_head_dim': 8, 'linear_conv_kernel_dim': 4}}}}
 """Gated delta nets, a hybrid's recurrent layers, whose one input site their mixer reads."""
 
-SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "retrofitted": 8}
+SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "retrofitted": 8, "shared cache": 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` on armada (XP-SIZE, the most
 any of a site's cases asked)."""
 
@@ -409,32 +410,34 @@ def test_a_loop_passing_messages_decodes_as_it_prefills():
 def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
     """A hybrid decoder passing messages over four passes, its gates drawn off zero, prefills with one
     cache its passes share (`shared_cache`, each pass starting from the cache the step found) what it
-    prefills with a cache a pass, bit for bit: the bank crosses its scanned passes as it crosses them
+    prefills with a cache a pass: the bank crosses its scanned passes as it crosses them
     apart, its block's layers one at a time or a periodic run of two periods (`PipelineStage`); and the
     shared cache it leaves holds, layer by layer, its last pass's entries, those the cache a pass keeps
     of its last pass (`pass_offset`), and the prelude's alike."""
     from dew.nn.backbones.looping import pass_offset
 
     models = [decoder(form, steps=4, shared_cache=shared) for shared in (True, False)]
-    variables, ids = gated_draw(models[0], salt=0xC407)(0)
-    prefilled, caches = [], []
-    for model in models:
-        made, step = decode_steps(model)
-        logits, cache = step(variables, made(variables, ids.shape[0]), ids)
-        prefilled.append(np.asarray(logits))
-        caches.append(cache)
-    np.testing.assert_array_equal(*prefilled)
-    if form == "periodic":
-        return
-    shared, apart = caches
     loop = models[1].loop
     first, end = loop.layers
     offset = pass_offset(loop, models[1].num_layers, loop.steps - 1)
-    named = {f"layers_{index}": f"layers_{index}" for index in range(first)} | {
+    # The shared cache's layers, each beside the layer of the cache a pass whose entries it keeps: the
+    # prelude's own, the block's its last pass's; a periodic run's logits alone.
+    named = {} if form == "periodic" else {f"layers_{index}": f"layers_{index}" for index in range(first)} | {
         f"layers_{first + index}": f"layers_{offset + index}" for index in range(end - first)}
-    for kept, last in named.items():
-        for one, other in zip(jax.tree.leaves(shared[kept]), jax.tree.leaves(apart[last]), strict=True):
-            np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=kept)
+
+    def prefilled(model, shared: bool):
+        made, step = decode_steps(model)
+
+        def run(variables, ids):
+            logits, cache = step(variables, made(variables, ids.shape[0]), ids)
+            return {"logits": logits, "cache": {kept: cache[kept if shared else last]
+                                                for kept, last in named.items()}}
+        return run
+
+    # Two programs of one prefill, held by check 1 from the cache a pass's float64 twin.
+    assert_as_exact(prefilled(models[0], True), dew_path(prefilled(models[1], False)),
+                    gated_draw(models[0], salt=0xC407), f"a shared cache's prefill, {form}",
+                    seeds=SEEDS["shared cache"], truth_fn=prefilled(float64_twin(models[1]), False))
 
 
 @attending("reference")
