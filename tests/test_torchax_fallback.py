@@ -2296,8 +2296,7 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
     torch.manual_seed(0)
     source = transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA))
     source.save_pretrained(tmp_path)
-    # torch's own state dict (pyright reads transformers' class's `state_dict` as a train state's).
-    state = torch.nn.Module.state_dict(source)
+    tensors = source.state_dict()
     loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
     looped = loaded.model.with_loop(Loop(steps=3, layers=(0, 1), step_norm=False))
     # A row a device of the trainer's data axis (a CPU run's eight).
@@ -2312,11 +2311,11 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
         with float64():
             built = transformers.LlamaForCausalLM(transformers.LlamaConfig(
                 **{**LLAMA, "num_hidden_layers": len(layers)}))
-            weights = {name: value for name, value in state.items() if not name.startswith("model.layers.")}
+            weights = {name: value for name, value in tensors.items() if not name.startswith("model.layers.")}
             for index, layer in enumerate(layers):
                 prefix = f"model.layers.{layer}."
                 weights |= {f"model.layers.{index}.{name.removeprefix(prefix)}": value
-                            for name, value in state.items() if name.startswith(prefix)}
+                            for name, value in tensors.items() if name.startswith(prefix)}
             built.load_state_dict(weights)
             return built.to(torch.float64).eval()
 
