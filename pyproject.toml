@@ -32,7 +32,7 @@ dependencies = [
     # (Compiled.buffer_assignment). Elsewhere jaxlib is the release's own. A bump runs
     # the GPU checks docs/installation.md lists under "Bumping JAX" first: CI
     # is CPU-only.
-    "jax>=0.12.1.post4,<0.12.2",
+    "jax>=0.12.1.post5,<0.12.2",
     "jaxlib==0.12.1.post4; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
     "jaxlib==0.12.1; sys_platform != 'linux' or (platform_machine != 'x86_64' and platform_machine != 'aarch64')",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
