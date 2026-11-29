@@ -7,6 +7,7 @@ Triton kernels. The port's distance from float64 against mamba_ssm's own at trai
 gate (docs/performance.md, "The Mamba-2 SSD scan").
 """
 
+import contextlib
 import functools
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from tuned import configs_by_kernel
 from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation, mamba_ssd, tuning
+from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.mixers.mamba2 import Mamba2, chunk_ssd
 
 pytestmark = pytest.mark.kernel
@@ -234,6 +236,84 @@ def the_template_is_as_exact_as_mamba_ssm():
     # given, the prepare ran the truth's program and the run compiled Dew's on its GPU).
     assert_as_exact(jax.jit(run), reference, draw, f"the template against mamba_ssm, {case}", seeds=seeds,
                     truth_fn=truth)
+
+
+def receipt_shape(name: str) -> tuple[tuple[int, ...], int]:
+    """An SSD receipt's shape (tools/benchmark_recurrence.py's `SHAPES[name]`, the one statement of a
+    receipt's geometry, which tests/test_recurrence_cells.py's routes read too) as `mamba_ssd_draw` takes
+    it, `(rows, tokens, heads, head width, groups, state width)`, and its chunk."""
+    shape = load("benchmark_recurrence").SHAPES[name]
+    return ((shape.batch, shape.length, shape.value_heads, shape.value_width, shape.key_heads,
+             shape.key_width), shape.chunk)
+
+
+SSD_HEAD_AXES = {"x": 2, "dy": 2, "dt": 2, "a": 2, "A": 0, "D": 0, "dt_bias": 0, "h0": 1, "dfinal": 1, "y": 2,
+                 "final": 1}
+"""Each SSD draw's array's and each of `mamba_ssd_xla`'s outputs' heads axis; B's and C's groups are their
+third."""
+
+
+def first_group(arrays: dict) -> dict:
+    """An SSD draw, or its outputs and gradients (`mamba_ssd_xla`'s), at its first group's heads and states
+    alone: the group's computation whole, every head of it reading only its group's B and C, so the call
+    over the group alone gives them (heads a group's in order, `ssd_orbit` permuting heads within groups)."""
+    heads = arrays["x"].shape[2] // arrays["B"].shape[2]
+    taken = {name: jax.lax.slice_in_dim(value, 0, heads, axis=SSD_HEAD_AXES[name])
+             for name, value in arrays.items() if name in SSD_HEAD_AXES}
+    groups = {name: jax.lax.slice_in_dim(arrays[name], 0, 1, axis=2) for name in ("B", "C")}
+    return {**arrays, **taken, **groups}
+
+
+def the_template_at_nemotron_h_30bs_widths_is_as_exact_natively_as_interpreted_on_an_a100():
+    """BIBLE section 7's cutover check (row 13995; audit 2026-11-27 PT03): an A100's Nemotron-H 30B SSD
+    training moved onto the template, its port cell retired (M-JS-271b-a100), so the template's native
+    launches at the receipt's production widths and geometry (`receipt_shape`: one row of 4096 tokens, 64
+    heads of 64, eight groups of 128-wide states, chunks of 128; bf16, no documents), its output, final state
+    and every gradient at its first group's heads (`first_group`), on par with the same template interpreted
+    at the A100's route on the host over that group alone (`generation.assumed("sm80", interpreted=True)`
+    under the CPU's placement: on the GPU an interpreted assumption still issues native launches,
+    `generation.backend` reading the placement; a head review) and run as given, outside the gate's GPU
+    programs, from float64 (check 1, Dew's XLA path in float64 the truth), over eight draws; the host's
+    lowering, once in its own context, launching no Mosaic GPU kernel. One group interpreted, the eighth of
+    the receipt's heads: the whole call interpreted took 45.6 minutes of an A100's allocation for its 16.1
+    busy (M-JS-316e-a100, train 1521's review). A GPU cell (tests/test_gpu_recurrence.py, the native arm
+    forcing the template): the interpreter cannot see a native compilation's defects."""
+    shape, chunk = receipt_shape("nemotron-h-30b-ssd")
+    host = jax.devices("cpu")[0]
+
+    def native(arrays):
+        with generation.chosen(ssd="mosaic_gpu"):
+            return first_group(mamba_ssd_xla(arrays, chunk, jnp.bfloat16))
+
+    # One compilation on the host, in the reference's own context at its first draw, every draw's after.
+    hosted = jax.jit(lambda arrays: mamba_ssd_xla(arrays, chunk, jnp.bfloat16))
+    compiled = []
+
+    def interpreted(arrays):
+        with _host_interpreted(host):
+            placed = jax.device_put(first_group(arrays), host)
+            if not compiled:
+                lowered = hosted.lower(placed)
+                # The reference's launches the interpreter's, none a Mosaic GPU kernel; the native arm forces
+                # the template (`chosen`), the cell's `native` metadata classifying it for the GPU tier.
+                assert not [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
+                compiled.append(lowered.compile())
+            return compiled[0](placed)
+
+    # The reference runs as it is given (`as_given`), on the host, outside the gate's GPU programs.
+    assert_as_exact(jax.jit(native), as_given(interpreted),
+                    lambda seed: (mamba_ssd_draw(seed, shape, jnp.bfloat16, documents=False),),
+                    "the template natively against interpreted at Nemotron-H 30B's widths, an A100", seeds=8,
+                    truth_fn=jax.jit(lambda arrays: mamba_ssd_xla(first_group(arrays), chunk)))
+
+
+@contextlib.contextmanager
+def _host_interpreted(host):
+    """The template interpreted at an A100's route under the host's placement, where its launches are the
+    interpreter's (the A100 cutover cell's reference)."""
+    with jax.default_device(host), generation.assumed("sm80", interpreted=True), \
+            generation.chosen(ssd="mosaic_gpu"):
+        yield
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)

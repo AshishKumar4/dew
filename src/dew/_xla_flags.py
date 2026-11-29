@@ -74,11 +74,17 @@ def without(flags: str, *names: str) -> str:
     return " ".join(span for name, span in spans(flags) if name not in names)
 
 
-def each_once(flags: str) -> str:
-    """`flags` with each flag named once, its last value: a process configured again states each flag it sets
-    once, not again beside the inherited one."""
-    named: dict[str, str] = {}
-    for name, span in spans(flags):
-        named.pop(name or span, None)
-        named[name or span] = span
-    return " ".join(named.values())
+def overridden(inherited: str, owned: str) -> str:
+    """`inherited` flags with `owned` set over them: every inherited flag in its order, repeats kept (a list
+    flag's occurrences amend one another in turn, `--xla_gpu_enable_command_buffer=FUSION` then `=-FUSION`),
+    but those of a name `owned` states, which it replaces; then each owned flag once, its last value, before
+    what of `inherited` XLA reads no more (its first span that is no flag, `spans`), so XLA reads them. A
+    process configured again states each flag it owns once, not again beside the inherited one."""
+    mine: dict[str, str] = {}
+    for name, span in spans(owned):
+        mine.pop(name or span, None)
+        mine[name or span] = span
+    kept = [(name, span) for name, span in spans(inherited) if name not in mine]
+    flagged = [span for name, span in kept if name]
+    unread = [span for name, span in kept if not name]
+    return " ".join([*flagged, *mine.values(), *unread])

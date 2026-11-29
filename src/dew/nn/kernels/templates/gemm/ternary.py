@@ -16,7 +16,7 @@ from dew.nn import float_bits, precision
 from dew.nn.derivatives import KernelGlue, contracted, surrogate
 from dew.nn.kernels import gemm, generation, grouped_quantized, selection, xla_products
 from dew.nn.kernels.formats import TernaryWeights, scale_factor
-from dew.nn.kernels.templates.gemm import as_groups, launched_whole
+from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored, int8_epilogue
 
 TERNARY_WEIGHT_ROW = "ledger 1464"
@@ -85,10 +85,8 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     def _spec(operand):
         return jax.ShapeDtypeStruct(jnp.shape(operand), jnp.result_type(operand))
 
-    def banked(words):
-        return TernaryWeights(as_groups(words), jnp.ones((), jnp.float32), weights.form)
-
-    bank_spec = jax.eval_shape(banked, words)
+    bank_spec = jax.tree.unflatten(jax.tree.structure(weights),
+                                   [grouped_spec(words), jax.ShapeDtypeStruct((), jnp.float32)])
     bound = launch.bind(jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), bank_spec, _spec(sizes), (), (),
                         None, None, None, out_dtype="float32", trans_rhs=False, interpret=interpret_on_cpu,
                         dense=dense, exact_sums=False)
