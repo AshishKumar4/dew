@@ -114,14 +114,21 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         _one(consumers)
         return generation.shared_budget(generation.gpu_target()) // (VALUES * 4)
 
-    def value_scratch(self, blocks: dict, outputs: tuple) -> tuple:
+    def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = ()) -> tuple:
         """VMEM scratch stand-ins for operand `blocks` and fp32 `outputs` tiles (each live tile `VALUES`
         copies): a v5e refused 20.33 and 20.95 MiB at a 1024 x 512 x 2048 product and kernel gradient,
-        16.12 at a 256 x 512 x 4096 gradient, whose buffers alone counted 16.00, 16.00 and 13.0."""
+        16.12 at a 256 x 512 x 4096 gradient, whose buffers alone counted 16.00, 16.00 and 13.0. An output a
+        launch sums its products into in place (`summed`: a kernel gradient's fp32 tile, `tgmm`) holds one
+        fp32 value more: a compile-only v6e's scoped VMEM, bisected over its limit at seven tiles of the
+        Qwen3.5-4B down projection's kernel gradient and product (8192 x 9216 by 2560), held 19.8 bytes an
+        output element of a kernel gradient (its fp32 output twice, three values) against a product's 12.0
+        (its bf16 output twice, two values), so the derivation's 16 put a 1152 x 1280 x 512 gradient's
+        33.4 MiB at 29.6 and past a v6e's 32 MiB (row 14248, M-LF-5; probe/gemm-14248e). Every other
+        caller passes none, its scratch unchanged."""
         operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in blocks.values())
         values = tuple(jax.ShapeDtypeStruct(shape, jnp.float32)
                        for shape, _ in outputs for _ in range(VALUES))
-        return operands + values
+        return operands + values + tuple(jax.ShapeDtypeStruct(shape, jnp.float32) for shape, _ in summed)
     # A tile, a row and a column are values: the members the GPU's issuers lay out are plain reads.
     def zeros(self, shape: tuple[int, ...]) -> jax.Array:
         return jnp.zeros(shape, jnp.float32)
