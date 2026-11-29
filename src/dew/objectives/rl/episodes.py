@@ -912,8 +912,8 @@ class _ServedTurns:
 
         from dew import _cache
         from dew.inference.serving import row_groups
-        from dew.nn.kernels.options import compiler_options
         from dew.inference.tasks import TextGeneration
+        from dew.nn.kernels.options import compiler_options
         from dew.nn.projections import holds_packed
 
         if not isinstance(policy, TextGeneration):
