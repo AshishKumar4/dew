@@ -2,7 +2,7 @@
 consumer issues every ring's loads between its own steps (`Feed`), every consumer walking them."""
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 from jax.experimental import pallas as pl
@@ -150,7 +150,23 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
         feed.primed()
         return feed
 
-    def _ended(self, rings: dict[str, Ring], end, wg) -> None:
+    def _tile_once(self, held: dict[str, Ring], views: Mapping, done, wg) -> tuple[Callable, Callable] | None:
+        # Its loads its loading consumer's: a tile's once streams too, at its turn, before its consumers
+        # acquire them (a slot free once every consumer has walked the tile before).
+        taken = super()._tile_once(held, views, done, wg)
+        if taken is None:
+            return None
+        acquire, release = taken
+
+        def loaded() -> dict:
+            pl.when(wg == self.loader)(lambda: loaded_once(held, views, done))
+            return acquire()
+
+        return loaded, release
+
+    def _ended(self, rings: dict[str, Ring], end, wg, *, held: dict[str, Ring], turned) -> None:
         # The loading consumer has seen every release but the last ring's worth: it waits for those too, so
-        # no slot is reused or freed while another consumer reads it, and every release is seen.
+        # no slot is reused or freed while another consumer reads it, and every release is seen; its once
+        # rings' last turn alike.
         pl.when(wg == self.loader)(lambda: drain(rings.values(), end))
+        pl.when(wg == self.loader)(lambda: drain(held.values(), turned))
