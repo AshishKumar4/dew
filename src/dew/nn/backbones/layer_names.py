@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,9 @@ from dew._coordination import read_home
 from dew.batch import Variables, merge, thaw
 from dew.nn.protocols import BankedStacks, StagedStacks
 from dew.nn.sharding import leading_row
+
+if TYPE_CHECKING:
+    from .decoder_stack import RowStack
 
 LAYERS = "layers_"
 """The prefix of every stack module's name: a layer's `layers_3`, a scanned run's `layers_3_7`."""
@@ -169,7 +173,7 @@ def stored_rows(path, leaf, shape: tuple[int, ...]) -> list[StoredRow]:
             for row in range(int(np.prod(shape)))]
 
 
-def stored_layers(model, variables: Variables, *, banks: bool = False) -> Variables:
+def stored_layers(model, variables: Variables, *, banks: bool = False, lazily: bool = False) -> Variables:
     """`variables` with every run a stage-local store stacks by stage on its stored layers (`layers_N`),
     each whole, as a reader by layer name reads them: an export, an adapter's merge or save; with `banks`,
     an export's read, also every run a banked store holds as one array under the run's name
@@ -181,10 +185,12 @@ def stored_layers(model, variables: Variables, *, banks: bool = False) -> Variab
     as it is (`off_stages`). A store on one stage holds its runs stacked so too where its decoder scans
     them (`StagedStacks.stage_sites` at one stage). A site of a nested model is read below its root
     (`DecoderBank.root`: a distillation's teacher, whose frozen trees a host-owned state banks), each of
-    the collections there at the site's namespace."""
+    the collections there at the site's namespace. With `lazily`, a stage-local run's rows too are read as
+    they are read (`StoredRow`), so a reader holds one row at a time, not a copy of each run
+    (`dew.inference.tasks.TextGeneration.quantized`)."""
     stages = stage_count(variables)
     if isinstance(model, StagedStacks) and stacked_by_stage(variables):
-        sites, cut = model.stage_sites(variables, stages), array_rows
+        sites, cut = model.stage_sites(variables, stages), stored_rows if lazily else array_rows
 
         def held(node) -> bool:
             return isinstance(node, Mapping) and 'stages' in node
@@ -207,7 +213,15 @@ def stored_layers(model, variables: Variables, *, banks: bool = False) -> Variab
     return stored
 
 
-def scanned_store(model, variables: Variables) -> Variables:
+def stacked_rows(rows: Sequence, shape: tuple[int, ...]):
+    """A run's rows, in `StackView.stage_form`'s order, as one leaf whose leading `shape` they fill, where
+    they lie: host arrays on the host, a device array's rows on their devices."""
+    if all(isinstance(row, (np.ndarray, np.generic)) for row in rows):
+        return np.stack(rows).reshape((*shape, *np.shape(rows[0])))
+    return jnp.stack(rows).reshape((*shape, *jnp.shape(rows[0])))
+
+
+def scanned_store(model, variables: Variables, *, stack: RowStack = stacked_rows) -> Variables:
     """`variables`, a store held a layer at a time, with every run `model`'s scan on one stage reads stacked
     by stage as that scan reads it in place (`staged_runs` over `StagedStacks.stage_sites` at one stage, its
     decoders' runs as the stack in context scans them, a periodic run's by position of its period):
@@ -217,11 +231,12 @@ def scanned_store(model, variables: Variables) -> Variables:
     it is; so is each stack whose store holds a run's bank under the run's name, whole or beside its
     layers' own rows (a frozen base banked once, its thawed leaves on their layers,
     `decoder_stack.banked_collections`), which its scan reads as it is held, a run's rows stacked into its
-    bank as it reads them."""
+    bank as it reads them. Each run's rows stack by `stack` (`StackView.stage_form`): where they lie by
+    default, through the host where the caller gives them up (`dew.nn.projections.packed_owned`)."""
     if not isinstance(model, StagedStacks) or stacked_by_stage(variables):
         return variables
     sites = tuple(site for site in model.stage_sites(variables, 1) if not _banked(site, variables))
-    return staged_runs(sites, variables) if sites else variables
+    return staged_runs(sites, variables, stack=stack) if sites else variables
 
 
 def _banked(site, variables: Variables) -> bool:
@@ -232,16 +247,17 @@ def _banked(site, variables: Variables) -> bool:
                for tree in _below(variables, site.root).values())
 
 
-def staged_runs(sites: Sequence, variables: Variables) -> Variables:
+def staged_runs(sites: Sequence, variables: Variables, *, stack: RowStack = stacked_rows) -> Variables:
     """`variables` with the runs `sites` (`DecoderBank`s of one stage) declare stacked by stage
     (`StackView.stage_form`) in each collection that holds a run whole below a site's namespace: its
     parameters, a quantization's scales and packed weights alike; a collection that holds part of a run
-    (layers frozen by index) stays on its layers. Each run's rows stack where they lie (`_stacked`), a record
-    (a packed NVFP4 weight) field by field; the rows are left as they are, the caller's."""
+    (layers frozen by index) stays on its layers. Each run's rows stack by `stack`, where they lie
+    (`stacked_rows`) by default, a record (a packed NVFP4 weight) field by field; rows stacked where they lie
+    are left as they are, the caller's."""
     stored = dict(variables)
     for site in sites:
         def staged(tree, view=site.view, namespace=site.namespace):
-            return {name: _at(collection, namespace, functools.partial(_staged, view, name))
+            return {name: _at(collection, namespace, functools.partial(_staged, view, name, stack))
                     for name, collection in tree.items()}
         stored = _at(stored, site.root, staged)
     return stored
@@ -282,23 +298,15 @@ def _restaged(view, collection: str, served, node):
             kept[name] = traverse_util.unflatten_dict(beside)
         if stacked := {keys: leaf for keys, leaf in leaves if keys not in apart}:
             staged[name] = traverse_util.unflatten_dict(stacked)
-    return {**kept, **view.stage_form(collection, staged, _stacked)}
+    return {**kept, **view.stage_form(collection, staged, stacked_rows)}
 
 
-def _staged(view, collection: str, node):
-    """`node`, `collection`'s subtree where a stack is stored, with `view`'s runs stacked by stage
+def _staged(view, collection: str, stack: RowStack, node):
+    """`node`, `collection`'s subtree where a stack is stored, with `view`'s runs stacked by stage by `stack`
     (`staged_runs`), where it holds every run's layers it holds any of."""
     if not isinstance(node, Mapping) or not view.holds(node) or view.splits(node):
         return node
-    return view.stage_form(collection, node, _stacked)
-
-
-def _stacked(rows: Sequence, shape: tuple[int, ...]):
-    """A run's rows, in `StackView.stage_form`'s order, as one leaf whose leading `shape` they fill, where
-    they lie: host arrays on the host, a device array's rows on their devices."""
-    if all(isinstance(row, (np.ndarray, np.generic)) for row in rows):
-        return np.stack(rows).reshape((*shape, *np.shape(rows[0])))
-    return jnp.stack(rows).reshape((*shape, *jnp.shape(rows[0])))
+    return view.stage_form(collection, node, stack)
 
 
 def held_at(model, variables: Variables) -> Callable[[tuple[str, ...]], tuple[str, ...]] | None:

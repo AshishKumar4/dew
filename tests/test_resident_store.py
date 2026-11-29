@@ -1,8 +1,9 @@
 """A decode's resident store (`dew.inference.tasks.resident`): a store held on the host has each run of
 layers a scanned stack reads stacked there as its one-stage scan reads it, stacked by stage, before it is
-placed, and the cache its holders open so, which each step reads and writes where they lie (row 14219),
-drawing what the stack run unrolled draws over the same store; a store already on the devices is read where
-it lies, no second copy of it made, as are the weights a released server's reload borrows."""
+placed, and one a task owns on the devices (a load's) at its load, through the host, and the cache its
+holders open so, which each step reads and writes where they lie (row 14219), drawing what the stack run
+unrolled draws over the same store; a store a task borrows on the devices is read where it lies, no second
+copy of it made, as are the weights a released server's reload borrows."""
 
 import jax
 import jax.numpy as jnp
@@ -302,6 +303,52 @@ def test_a_borrowed_store_on_the_devices_is_read_where_it_lies():
     with generation.chosen(layer_scan="plain"):
         for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
             assert_same_draws(bound(prompt, budget, key=index), scanned[index])
+
+
+def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over():
+    """A store a task owns on the devices (a load's, `projections.staged_owned`) has each run its scan reads
+    stacked by stage through the host, each layer's arrays given up as its run's bank is placed, so the
+    devices hold one copy of the weights; no decode step stacks a run of its weights or states again (row
+    14219, where every step stacked a load's runs into their banks), and it draws what the same weights
+    held on the host draw (`tasks.resident`'s stacking)."""
+    from dew.nn.backbones.layer_names import stacked_by_stage
+    from dew.nn.projections import packed_owned, staged_owned
+
+    bound = hybrid_task(periodic_hybrid_model)
+    given = jax.tree.map(jnp.array, bound.variables)
+    layers = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(given)
+              if "layers_" in jax.tree_util.keystr(path)]
+    owned = staged_owned(bound.model, packed_owned(bound.model, given))
+    assert stacked_by_stage(owned["params"]) and all(leaf.is_deleted() for leaf in layers)
+    assert not (stacked := stacked_runs(bound.model, bound.variables, 4, held=owned)), stacked
+    loaded, host = bound.bind(owned), host_task(periodic_hybrid_model)
+    for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+        assert_same_generation(loaded(prompt, budget, key=index), host(prompt, budget, key=index))
+
+
+def test_a_quantized_stacked_store_shares_the_runs_no_rule_quantizes():
+    """A task over a store whose runs are stacked (a load's) quantized by a rule naming its MLPs alone: its
+    runs stack again as the scan reads them, each bank no rule quantizes the source's own array (no second
+    copy of it beside the quantized weights), and it draws what the same quantization of the store held a
+    layer at a time draws."""
+    pytest.importorskip("qwix")
+    from dew.nn.backbones.layer_names import stacked_by_stage
+    from dew.nn.projections import packed_owned, staged_owned
+    from dew.quantization import Quantization
+
+    bound = hybrid_task(periodic_hybrid_model)
+    owned = bound.bind(staged_owned(bound.model, packed_owned(bound.model, jax.tree.map(jnp.array,
+                                                                                       bound.variables))))
+    spec = Quantization(weight_only=True, patterns=(".*/mlp/.*_proj",))
+    served = owned.quantized(spec)
+    assert stacked_by_stage(served.variables["params"])
+    source = {id(leaf) for leaf in jax.tree.leaves(owned.variables)}
+    shared = [jax.tree_util.keystr(path) for path, leaf in
+              jax.tree_util.tree_leaves_with_path(served.variables) if id(leaf) in source]
+    assert any("stages" in path for path in shared) and not any("mlp" in path for path in shared), shared
+    layered = bound.quantized(spec)
+    for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+        assert_same_draws(served(prompt, budget, key=index), layered(prompt, budget, key=index))
 
 
 def test_a_reload_refuses_unlike_layers_before_its_runs_stack():

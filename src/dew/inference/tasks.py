@@ -68,7 +68,7 @@ from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_to
 from dew.nn.kernels import generation
 from dew.nn.precision import Numerics
 from dew.nn.progress import END, Progress
-from dew.nn.projections import packed_owned
+from dew.nn.projections import packed_owned, staged_owned
 from dew.nn.protocols import Bounded, CacheCapacity, StatesVocabulary, TokenModel, logits_width, refuse_prefix
 from dew.sampling import decoding, vocabulary
 from dew.sampling.decoding import Stopping, id_row
@@ -1313,8 +1313,9 @@ def resident(model: nn.Module, variables: Variables) -> Variables:
     step reads its runs where they lie, where a scanned run's layers were stacked into its bank at each
     call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers), and the devices hold the
     one copy placed. A store any of whose leaves is a jax.Array (a borrowed tree already on the devices, a
-    pinned-host bank) is read where it lies, never copied into a second store beside it; a call that runs
-    the stack unrolled reads a stacked store's runs cut onto their layers (`decoder_stack.off_stages`)."""
+    pinned-host bank, a load's, whose runs its load stacked, `projections.staged_owned`) is read where it
+    lies, never copied into a second store beside it; a call that runs the stack unrolled reads a stacked
+    store's runs cut onto their layers (`decoder_stack.off_stages`)."""
     stored = decoding_storage(model, variables)
     if any(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(stored)):
         return held(stored)
@@ -1373,14 +1374,18 @@ class _NativeTextTask(SavedRunTask, InItsForm):
             ) -> tuple[nn.Module, Variables, SettingsT, Processor | None]:
         """A run's model at `dtype`, as `checked` accepts it before any weight loads, its weights
         as its objective restores them, its task settings, and its host processor. The task owns
-        the weights it restored: their projections pack here, once, as a source's do at its load
-        (`dew.pipeline`), so every route reads the same packed weights."""
+        the weights it restored: their projections pack here, once, and their runs stack as its decode's
+        scan reads them, as a source's do at its load (`dew.pipeline`; `projections.packed_owned`,
+        `projections.staged_owned`), so every route reads the same weights and no step stacks a run
+        again."""
         config = saved_model(run.record, dtype)
         held = saved_settings(run.record, settings)
         model = config.build()
         checked(model, held)
         variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype)
-        return model, packed_owned(model, variables), held, _saved_processor(held, config, run.directory)
+        # A run's tree split for training is read whole, as the task holds it (`__post_init__`).
+        owned = staged_owned(model, packed_owned(model, thaw(variables)))
+        return model, owned, held, _saved_processor(held, config, run.directory)
 
     def _decoded[GenerationT: (Generation, CanvasGeneration)](self, generated: GenerationT) -> GenerationT:
         """`generated` carrying the processor's row decoder, or none without a processor."""
@@ -1502,14 +1507,24 @@ class TextGeneration(_NativeTextTask):
         arrays are quantized one kernel at a time on the default device and
         then return to host storage. If one kernel will not fit on that
         device, load the weights onto the task's mesh before quantizing them.
+        Weights holding their runs stacked as the decode's scan reads them (a
+        load's) quantize a row at a time and stack again, a run no rule
+        quantizes sharing this task's arrays, so the devices hold this task's
+        weights and the quantized ones alone.
         """
+        from dew.nn.backbones.layer_names import stored_layers
         from dew.quantization import quantize_for_serving
 
         if example is None:
             example = ((0,) * (prediction_depths(self.model) + 1),)
         inputs = prepared_inputs(None, example, images=None)
-        model, variables = quantize_for_serving(self.model, self.variables, spec,
-                                                inputs.tokens, **inputs.kwargs())
+        # A store whose runs are stacked (`projections.staged_owned`) quantizes on its stored layers, each
+        # row read where a rule quantizes it alone (`StoredRow`); its rows then stack again, the quantized
+        # ones (the quantization's own) through the host, and a run's rows left as stored are its bank.
+        layered = stored_layers(self.model, self.variables, lazily=True)
+        model, variables = quantize_for_serving(self.model, layered, spec, inputs.tokens, **inputs.kwargs())
+        if layered is not self.variables:
+            variables = staged_owned(model, variables)
         return replace(self, model=model, variables=variables)
 
     @classmethod
