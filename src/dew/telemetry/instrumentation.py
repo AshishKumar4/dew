@@ -1165,8 +1165,21 @@ def compiled_memory(executable: jax.stages.Compiled) -> CompiledMemory | None:
             int(stats.argument_size_in_bytes), int(stats.output_size_in_bytes),
             int(stats.alias_size_in_bytes), int(stats.temp_size_in_bytes),
             int(stats.generated_code_size_in_bytes),
-            int(stats.peak_memory_in_bytes) or None, bool(stats.stopped_at_memory_limit))
+            int(stats.peak_memory_in_bytes) or None, _stopped(executable, stats))
     return _ANALYSED[executable]
+
+
+def _stopped(executable: jax.stages.Compiled, stats) -> bool:
+    """Whether `executable`'s compile stopped at its memory limit (`CompiledMemory.stopped`), as Dew's JAX
+    build's jaxlib states it (`stopped_at_memory_limit`): a GPU compile's early exit
+    (`xla_gpu_memory_limit_early_exit_bytes`), which a CPU program never takes. The release's own jaxlib,
+    which Dew installs off Linux x86_64 and aarch64 (pyproject.toml's markers), states none: a CPU program
+    there stopped at none; any other backend's is read, its jaxlib Dew's."""
+    from dew.telemetry.compiles import executable_platform
+
+    if not hasattr(stats, "stopped_at_memory_limit") and executable_platform(executable) == "cpu":
+        return False
+    return bool(stats.stopped_at_memory_limit)
 
 
 def step_flops(compiled: jax.stages.Compiled) -> StepFlops | None:
