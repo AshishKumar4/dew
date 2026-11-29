@@ -17,7 +17,16 @@ from arm_forms import ROUNDED
 from fla_sites import the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU, INTERPRETS, runs
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import ROUTES, chunk_on, cotangents, formed, on_route, routed, token_by_token
+from test_recurrence_chunk import (
+    ONE_MULTIPROCESSOR,
+    ROUTES,
+    chunk_on,
+    cotangents,
+    formed,
+    on_route,
+    routed,
+    token_by_token,
+)
 from test_recurrence_mosaic import (
     COVERED,
     DTYPES,
@@ -266,34 +275,43 @@ def test_kimis_fast_backward_holds_at_a_192_wide_value_head_on_a_99kb_gpu(target
         assert template.MOSAIC.trains(bound, facts)
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_a_value_row_walked_a_few_blocks_a_step_trains_as_whole_rows_do_interpreted():
+HOPPER_OF_99KB = dataclasses.replace(ONE_MULTIPROCESSOR,
+                                     shared_limit=generation.gpu_target('sm86').shared_limit)
+"""An H100's facts on one multiprocessor with an sm86's 99 KB of shared memory a block: warpgroup MMA's bundle
+walks Kimi's 192-wide value rows a few blocks a step, its values launch persistent (its products' operands
+in shared memory, `Family.operands_in_registers`), a program walking several tiles in turn."""
+
+
+def walked_launches(bound, target) -> dict[str, mainloop.Launch]:
+    """Kimi's memory and values backward launches at `target`'s facts (a generation's, or a target's own),
+    by name, at `NARROW` tiles."""
+    facts = target if isinstance(target, generation.GpuTarget) else generation.gpu_target(target)
+    with generation.assumed(facts):
+        launches = template.MOSAIC.launches(bound, NARROW, facts, backward=True)
+    return {launch.name: launch for launch in launches
+            if launch.name in ('recurrence_key_memory_back', 'recurrence_key_values_back')}
+
+
+def a_walked_value_row_trains_as_whole_rows_do(bundled: str, walked, whole) -> None:
     """Kimi delta attention's forward and fast backward (`chunk_forward.kept_forward`,
-    `mainloop_backward.kept_backward`) at value heads 192 wide, interpreted on mma.sync's bundle at an sm86's
-    facts, whose 99 KB of shared memory a block its memory and values launches walk a value row a few blocks
-    a step in (`key_backward._key_memory_tiles`, `_key_values_walked`; row 12192), on par from float64 with
-    the same launches at an A100's facts, which take whole rows (check 1, the truth the recurrence a token at
-    a time in float64): the output, final memory and every operand's gradient in bf16."""
+    `mainloop_backward.kept_backward`) at value heads 192 wide, interpreted on `bundled`'s bundle at the
+    `walked` facts, whose shared memory its memory and values launches walk a value row a few blocks a step
+    in (`key_backward._key_memory_tiles`, `_key_values_walked`; row 12192), on par from float64 with the same
+    launches at the `whole` facts, which take whole rows (check 1, the truth the recurrence a token at a time
+    in float64): the output, final memory and every operand's gradient in bf16."""
     case = 'a decay a key dimension'
     hooks, dtype = case_hooks(case), jnp.bfloat16
     shape = {**geometry(case), 'value_width': 192}
-    bundle = bundles.of('sm86', jnp.bfloat16)
+    bundle = bundles.of(bundled, jnp.bfloat16)
     common = {'tiles': NARROW, 'family': bundle, 'interpret': True, 'delta': hooks.delta, 'rounded': True}
     (sample, _) = drawn(dtype, 0, **shape)
     bound = template_call(sample, hooks)
+    # The walked arm walks its rows where the other takes them whole: fewer bytes a step.
+    walking, taking = walked_launches(bound, walked), walked_launches(bound, whole)
+    memory = 'recurrence_key_memory_back'
+    assert walking[memory].step_bytes < taking[memory].step_bytes
 
-    def memory_steps(target: str) -> int:
-        """The bytes Kimi's memory launch streams a step at `target`'s facts (`Launch.step_bytes`)."""
-        facts = generation.gpu_target(target)
-        with generation.assumed(facts):
-            launches = template.MOSAIC.launches(bound, NARROW, facts, backward=True)
-        (memory,) = (launch for launch in launches if launch.name == 'recurrence_key_memory_back')
-        return memory.step_bytes
-
-    # The sm86 arm walks its rows where the A100's takes them whole: fewer bytes a step.
-    assert memory_steps('sm86') < memory_steps('sm80')
-
-    def at(target: str):
+    def at(target):
         def trained(given, cotangent):
             operands = (given.query, given.key, given.value, given.log_decay, given.beta, given.state)
             with generation.assumed(target, interpreted=True):
@@ -306,9 +324,31 @@ def test_a_value_row_walked_a_few_blocks_a_step_trains_as_whole_rows_do_interpre
                 for name, grad, operand in zip(names, grads[:len(names)], operands, strict=True)})
         return jax.jit(trained)
 
-    assert_as_exact(at('sm86'), at('sm80'), functools.partial(drawn, dtype, **shape),
-                    f'a value row walked on an sm86, {case}', seeds=8,
+    assert_as_exact(at(walked), at(whole), functools.partial(drawn, dtype, **shape),
+                    f'a value row walked on {bundled}, {case}', seeds=8,
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_a_value_row_walked_a_few_blocks_a_step_trains_as_whole_rows_do_interpreted():
+    """`a_walked_value_row_trains_as_whole_rows_do` on mma.sync's bundle at an sm86's facts, whose 99 KB of
+    shared memory a block walks a value row, against an A100's, which takes it whole."""
+    a_walked_value_row_trains_as_whole_rows_do('sm86', 'sm86', 'sm80')
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_a_persistent_program_walking_value_rows_trains_as_whole_rows_do_interpreted():
+    """`a_walked_value_row_trains_as_whole_rows_do` on warpgroup MMA's bundle on a Hopper of 99 KB a block
+    and one multiprocessor (`HOPPER_OF_99KB`), against an H100's whole rows: its values launch persistent as a
+    whole row's is, its walk's segments and carry each tile's (`mosaic.Walk.persisted`, row 14296's theme),
+    its one multiprocessor's programs fewer than an H100's, each walking several tiles in turn."""
+    case = 'a decay a key dimension'
+    (sample, _) = drawn(jnp.bfloat16, 0, **{**geometry(case), 'value_width': 192})
+    bound = template_call(sample, case_hooks(case))
+    values = 'recurrence_key_values_back'
+    assert (walked_launches(bound, HOPPER_OF_99KB)[values].programs
+            < walked_launches(bound, 'sm90')[values].programs)
+    a_walked_value_row_trains_as_whole_rows_do('sm90', HOPPER_OF_99KB, 'sm90')
 
 
 @pytest.mark.parametrize('case', ['a ragged length', 'a decay a key dimension'])
