@@ -678,41 +678,52 @@ def test_products_placed_apart_on_an_explicit_mesh_attend_through_the_shard_boun
     """Two products' queries and keys on a 2-device Explicit mesh, the first's split along the batch (or along
     a width of 2 beside the second's 1) and the second's replicated, summed into one call's query and key
     (`attention_products.summed`, as a model's content and rope products are) and attended through the
-    mesh's shard boundary (`scaled_dot_product_attention`'s template route, `on_attention_shards`): the
-    output and every operand's gradient those of the call on one device, each gradient placed as its operand
-    is (Train 1529's review K-F3, row 14288)."""
+    mesh's shard boundary (`scaled_dot_product_attention`'s template route, `on_attention_shards`): its
+    output and every operand's gradient on par with a softmax over the products' logits summed on one device
+    (check 1), each gradient placed as its operand is (Train 1529's review K-F3, row 14288). A width split
+    leaves the summed query replicated, which the boundary's map, splitting its rows, took only once placed
+    as its spec (`sharding.manual_map`)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.nn.attention import scaled_dot_product_attention
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    streams = jax.random.split(jax.random.key(14288), 5)
     widths = (8, 8) if split == "batch" else (2, 1)
-    queries = [jax.random.normal(stream, (2, 16, 2, width), jnp.float32)
-               for stream, width in zip(streams[:2], widths, strict=True)]
-    keys = [jax.random.normal(stream, (2, 16, 1, width), jnp.float32)
-            for stream, width in zip(streams[2:4], widths, strict=True)]
-    value = jax.random.normal(streams[4], (2, 16, 1, 8), jnp.float32)
+    first = P("data") if split == "batch" else P(None, None, None, "data")
+    specs = (first, P(), first, P(), first if split == "batch" else P())
 
     def attended(q1, q2, k1, k2, value):
         query, key = attention_products.summed((q1, q2), (k1, k2))
         return scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
 
-    operands = (*queries, *keys, value)
-    out, pull = jax.vjp(attended, *operands)
-    cotangent = jnp.arange(out.size, dtype=out.dtype).reshape(out.shape) / out.size
-    grads = pull(cotangent)
-    first = P("data") if split == "batch" else P(None, None, None, "data")
-    specs = (first, P(), first, P(), first if split == "batch" else P())
-    with jax.set_mesh(mesh):
-        placed = [jax.device_put(x, NamedSharding(mesh, spec))
-                  for x, spec in zip(operands, specs, strict=True)]
-        placed_out, placed_pull = jax.vjp(attended, *placed)
-        placed_grads = placed_pull(jax.device_put(cotangent, placed_out.sharding))
-    np.testing.assert_array_equal(np.asarray(placed_out), np.asarray(out))
-    for grad, placed_grad, operand in zip(grads, placed_grads, placed, strict=True):
-        np.testing.assert_array_equal(np.asarray(placed_grad), np.asarray(grad))
-        assert jax.typeof(placed_grad).sharding.spec == jax.typeof(operand).sharding.spec
+    def draw(seed):
+        streams = jax.random.split(jax.random.key(seed), 6)
+        shapes = [(2, 16, 2, widths[0]), (2, 16, 2, widths[1]), (2, 16, 1, widths[0]), (2, 16, 1, widths[1]),
+                  (2, 16, 1, 8), (2, 16, 2, 8)]
+        return tuple(jax.random.normal(stream, shape, jnp.float32)
+                     for stream, shape in zip(streams, shapes, strict=True))
+
+    placements = []
+
+    def placed(*inputs):
+        with jax.set_mesh(mesh):
+            operands = [jax.device_put(x, NamedSharding(mesh, spec))
+                        for x, spec in zip(inputs[:-1], specs, strict=True)]
+            out, pull = jax.vjp(attended, *operands)
+            grads = pull(jax.device_put(inputs[-1], out.sharding))
+        placements.append([(jax.typeof(grad).sharding.spec, jax.typeof(operand).sharding.spec)
+                           for grad, operand in zip(grads, operands, strict=True)])
+        return out, *grads
+
+    spans, scale = template.spans(16, 16, 2, causal=True), sum(widths) ** -0.5
+
+    def reference(q1, q2, k1, k2, value):
+        logits = template.scores(q1, k1, spans, scale=scale) + template.scores(q2, k2, spans, scale=scale)
+        return _softmax_reference(logits, value, q1.dtype)
+
+    assert_as_exact(placed, jax.jit(with_gradients(reference)), draw,
+                    f"summed products through the shard boundary, {split} split", seeds=SEEDS)
+    assert all(grad == operand for each in placements for grad, operand in each), placements
 
 
 @pytest.mark.mesh(devices=2)

@@ -529,13 +529,47 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
 
     Off a mesh, and inside a map that already holds every axis manual (the
     sequence exchanges), the arrays are local already, and this is `local`.
+
+    On a mesh with Explicit axes, JAX's map takes an operand only where its
+    type places it as its spec does, so each operand placed otherwise (a
+    replicated query whose rows the spec splits) is resharded to its spec
+    first, as the partitioner places an Auto operand.
     """
     mesh = jax.sharding.get_abstract_mesh()
     manual = {axis for axis in mesh.axis_names if axis not in mesh.manual_axes}
     if not manual:
         return local
-    return jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
-                         check_vma=False)
+    mapped = jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
+                           check_vma=False)
+    if not mesh.explicit_axes:
+        return mapped
+
+    def placed(*operands):
+        whole = in_specs is None or isinstance(in_specs, jax.sharding.PartitionSpec)
+        specs = (in_specs,) * len(operands) if whole else tuple(in_specs)
+        return mapped(*jax.tree.map(_placed_as, specs, operands, is_leaf=_is_spec))
+
+    return placed
+
+
+def _is_spec(spec) -> bool:
+    return spec is None or isinstance(spec, jax.sharding.PartitionSpec)
+
+
+def _placed_as(spec: jax.sharding.PartitionSpec | None, operands):
+    """`operands` (a `manual_map` operand's leaves under one spec), each an Explicit placement resharded to
+    `spec` where its type places it otherwise."""
+    def placed(x):
+        held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
+        if held is None or spec is None:
+            return x
+        wanted = (*spec, *(None,) * (x.ndim - len(spec)))
+        if tuple(map(mesh_axes, (*held.spec, *(None,) * (x.ndim - len(held.spec))))) == tuple(
+                map(mesh_axes, wanted)):
+            return x
+        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*wanted))
+
+    return jax.tree.map(placed, operands)
 
 
 def shard_shapes(operands: Sequence[jax.Array], specs) -> tuple[jax.ShapeDtypeStruct, ...]:
