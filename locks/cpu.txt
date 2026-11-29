@@ -6020,8 +6020,8 @@ pyzmq==27.2.0 \
     #   ipykernel
     #   jupyter-client
     #   jupyter-server
-qwix==0.1.8.post4 \
-    --hash=sha256:1a228fb6b45739f40c9f8f6c3db1fd15caa74d5f1c14019c9829d18093720a9e
+qwix==0.1.8.post5 \
+    --hash=sha256:9e630162618f004256dda41810d82c67be5e0929d722f0990fa4b604314165f8
     # via
     #   dewml (pyproject.toml)
     #   tokamax
