@@ -2166,66 +2166,42 @@ def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axe
     return pulled
 
 
-@functools.cache
-def _mesh_reductions() -> frozenset:
-    """The primitives by which a pullback whose lanes are mapped unnamed may name the mesh axis its batch's
-    name shadows (`_shadowed`): its reductions over the mesh, each device's value alike on every lane (its
-    sums to its operand's type, `sharding.summed_to`; an aligned sum's digits' range and a factored GEMM's
-    exponents, agreed across the devices before their one rounding, `aligned._levels`,
-    `factored._shared_max`) and their typing, which read the mesh's axis as they mean to; every other
-    reading of the name takes the device's place for the lane."""
-    import jax
-    from jax._src import core
-    from jax._src.lax import parallel
-
-    return frozenset({jax.lax.psum_p, jax.lax.pmax_p, jax.lax.pmin_p, parallel.psum_invariant_p,
-                      core.pvary_p})
-
-
 def _shadowed(batched: Callable, operands: tuple, name: Hashable):
     """`batched(*operands)`, a batched pullback whose lanes are mapped unnamed where the batch's `name` is a
-    mesh axis's in scope (`_batched_pullback`), traced once and run as traced; refused where an equation of
-    its program names the axis other than by a reduction over the mesh (`_mesh_reductions`), or of a program
-    within it: a call's, a loop's, a branch's, a nested linear map's apply (its `call_hi_primitive`, traced at
-    its operands' types). `lax.axis_index` and the other collectives read the device's place there, where the
-    batch's own apply reads its lane, each lane's gradient wrong (Train 1518's review, row 14278). A Pallas
-    kernel's body is not read: the axes it names are its own grid's (`programs.NATIVE_KERNELS`).
-    `lax.axis_size` is read as the program is traced, no equation holding it, so a pullback reading it is
-    not seen."""
+    mesh axis's in scope (`_batched_pullback`), traced once and run as traced; refused where its program
+    reads the axis as a device's place: an equation naming it in `axis_name`, the parameter by which JAX's
+    collectives that read a device's place name their axes (`lax.axis_index`, `ppermute`, a gather, a
+    scatter, an all-to-all), at any depth: a call's program, a loop's, a branch's, a Pallas kernel's (Mosaic
+    GPU reads a mesh axis's name in a kernel as the device's place, whatever its grid names; a kernel whose
+    own grid binds the name is refused with it). The batch's own apply reads its lane there, each lane's
+    gradient wrong (Train 1518's review, row 14278). JAX's reductions and typings over the mesh name theirs
+    in `axes` (`lax.psum`'s, beside positional dimensions): each device's value alike on every lane, they
+    read the mesh's axis as they mean to (a pullback's sums to its operand's type, `sharding.summed_to`; an
+    aligned sum's digits' range and a factored GEMM's exponents, agreed across the devices before their one
+    rounding, `aligned._levels`, `factored._shared_max`). The program is read with every high-level
+    operation in it expanded as JAX lowers it (`partial_eval.lower_jaxpr2`: a nested linear map's apply,
+    traced at its operands' own types in the axes and mesh its equation is staged in, a shard map's within
+    it among them). `lax.axis_size` is read as the program is traced, no equation holding it, and a custom
+    derivative's rule runs only where the pullback is differentiated again, so neither is seen."""
     import jax
-    from jax._src.hijax import call_hi_primitive_p
+    from jax._src.interpreters import partial_eval
     from jax.core import eval_jaxpr
     from jax.extend.core import jaxprs_in_params
 
-    from dew.nn.programs import NATIVE_KERNELS
-
-    reductions, linear = _mesh_reductions(), _linear_primitive()
-
-    def names(value) -> tuple:
-        if value is None:
-            return ()
-        return tuple(value) if isinstance(value, (tuple, list, set, frozenset)) else (value,)
-
     def read(jaxpr) -> None:
         for equation in jaxpr.eqns:
-            if equation.primitive in reductions or equation.primitive in NATIVE_KERNELS:
-                continue
-            if any(name in names(equation.params.get(key)) for key in ("axis_name", "axes")):
+            named = equation.params.get("axis_name")
+            if name in (named if isinstance(named, tuple) else (named,)):
                 raise NotImplementedError(
                     f"a batch named {name!r} within the mesh axis of that name pulls a linear map back "
                     f"through {equation.primitive.name} over {name!r}, which its lanes mapped unnamed read "
                     "as the device's place, not the lane's (`generation._batched_pullback`): name the "
                     "batch's axis apart from the mesh's (`jax.vmap`'s `axis_name`)")
-            held = equation.params.get("_prim") if equation.primitive is call_hi_primitive_p else None
-            if held is not None and isinstance(held, linear):
-                typed = jax.tree.map(lambda aval: jax.ShapeDtypeStruct(
-                    aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat), held.in_avals)
-                read(jax.make_jaxpr(held.params["apply"])(*typed).jaxpr)
             for inner in jaxprs_in_params(equation.params):
                 read(inner)
 
     traced, shapes = jax.make_jaxpr(batched, return_shape=True)(*operands)
-    read(traced.jaxpr)
+    read(partial_eval.lower_jaxpr2(traced) if traced.is_high else traced)
     return jax.tree.unflatten(jax.tree.structure(shapes),
                               eval_jaxpr(traced.jaxpr, traced.consts, *jax.tree.leaves(operands)))
 
