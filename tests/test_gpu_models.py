@@ -18,10 +18,13 @@ of its own, run through it in one process (`gpu_flow`), each cell its own file's
   sm80 or later (test_kv_cache).
 - A VAE encoder and its VJP, and a strided convolution's every linearization, compiled for the GPU are on
   par with its host's (test_models: a device whose compiler is not the host's, which a CPU lane is not).
+- The MoE router's fused kernel chooses and weighs on par with XLA's router, its gradients too, every cell
+  of the GPU's generation (router_matrix).
 """
 
 import functools
 
+import kernel_matrix
 import pytest
 import test_causal_transformer as causal
 import test_decision_packing as decision_packing
@@ -30,7 +33,7 @@ import test_hf_modernbert as modernbert
 import test_kv_cache as kv_cache
 import test_models as models
 import test_rollout_servers as rollout
-from gpu_flow import BF16_PRODUCTS, Cell, run_cells, when
+from gpu_flow import BF16_PRODUCTS, Cell, cells_of, run_cells, when
 
 from dew.nn.kernels.generation import bf16_dot_runs
 
@@ -94,3 +97,11 @@ def test_the_models_run_their_gpu_kernels_as_a_users_process_does():
         Cell("ModernBERT's states in bf16 on its GPU kernels",
              modernbert.modernbert_states_in_bf16_on_the_gpu_kernels),
     ])
+
+
+@pytest.mark.generations("sm80", "sm90")
+def test_the_router_matrix_holds_on_this_gpu():
+    """The fused router's check-1 matrix run natively (`router_matrix`), each cell of this GPU's generation:
+    a decode step's choice and weights and their gradients on the kernel on par with XLA's router. The
+    router's selector gives a GPU's calls the kernel, which only this run checks natively."""
+    run_cells(cells_of(kernel_matrix.check("router")))

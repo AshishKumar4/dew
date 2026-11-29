@@ -15,18 +15,20 @@ from arm_arithmetic import ahead_on_the_host
 from contract_support import (
     EDGES,
     FORWARD_ORDERS,
+    INTERPRETED_REMAT,
     ORDER_SETS,
     assert_contract,
     assert_drawn_contract,
     contract_draw,
     normal_draw,
 )
+from generation_support import interprets
 from reference_error import Followed, Rounded, as_given, assert_as_exact, widened
 
 from dew.nn import precision
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
-from dew.nn.kernels import formats, gemm, generation, low_rank, projections
+from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.quantization import packed_values
 
@@ -672,6 +674,38 @@ def test_an_expert_softmax_holds_every_order(edge):
     # A seed's router logits over eight experts and their direction at the edge, and a cotangent.
     assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), EDGES[edge],
                           f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_the_fused_router_holds_every_order(edge):
+    """The fused router's choice over a softmax's top three of eight experts (`kernels.router.routed`, a
+    custom derivative whose tangent reads the kernel's own outputs, `categorical.softmax_tangent`;
+    interpreted off a GPU at an H100's facts): the chosen weights renormalized over the chosen and as
+    scored, and every expert's score, every order finite wherever float64 is a normal float32 and the plain
+    formula is (jax.nn's softmax, `lax.top_k` on it, the chosen logits' softmax). Off the mesh alone: its
+    kernel reads whole rows, so a mesh's automatic axis hands a router to XLA's arithmetic
+    (`kernels.router.RouterCase.whole`), whose softmax holds its own contract
+    (`test_an_expert_softmax_holds_every_order`)."""
+    interpreted = interprets()
+
+    def fused(logits):
+        with generation.assumed("sm90" if interpreted else None, interpreted=interpreted):
+            renormalized, _, scores = router.routed(logits, top_k=3, normalized=True)
+            scored, _, _ = router.routed(logits, top_k=3, normalized=False)
+        return jnp.concatenate([renormalized.ravel(), scored.ravel(), scores.ravel()])
+
+    def plain(logits):
+        scores = jax.nn.softmax(logits, axis=-1)
+        _, indices = jax.lax.top_k(scores, 3)
+        chosen = (jax.nn.softmax(jnp.take_along_axis(logits, indices, axis=-1), axis=-1),
+                  jnp.take_along_axis(scores, indices, axis=-1), scores)
+        return jnp.concatenate([leaf.ravel() for leaf in chosen])
+
+    # A seed's logits of three tokens over eight experts and their direction at the edge, and a cotangent of
+    # the three outputs flattened.
+    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), EDGES[edge],
+                          f"the fused router {edge}", truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT,
+                          placement="local")
 
 
 FLOAT32_LARGEST = float(np.finfo(np.float32).max)
@@ -1505,10 +1539,9 @@ def test_an_fp8_codes_product_holds_every_order():
                                    matrix.astype(jnp.float32), (((1,), (1,)), ((), ())),
                                    precision=jax.lax.Precision.HIGHEST)
 
-    without = () if generation.placed_platform() == "gpu" else ("jvp of grad, remat", "second jvp, remat")
     with generation.assumed("sm80"):
         assert_contract(product, (x,), (dx,), cotangent, "fp8 codes product", truth_fn=plain, plain_fn=plain,
-                        without=without)
+                        without=INTERPRETED_REMAT)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1579,10 +1612,9 @@ def _check_ternary_weight_product_contract(edge: str) -> None:
     def plain(rows):
         return jax.lax.dot(rows.astype(jnp.bfloat16), decoded, preferred_element_type=jnp.float32)
 
-    without = () if generation.placed_platform() == "gpu" else ("jvp of grad, remat", "second jvp, remat")
     with generation.assumed("sm90"):
         assert_contract(product, (x,), (dx,), cotangent, f"ternary weight product {edge}",
-                        truth_fn=plain, plain_fn=plain, without=without)
+                        truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -1620,12 +1652,11 @@ def test_a_window_product_holds_every_order(edge):
         return jnp.concatenate([plain(rows[:24]), jax.lax.dot(rows[24:], weights[:, ::-1],
                                                               preferred_element_type=jnp.float32)])
 
-    without = () if generation.placed_platform() == "gpu" else ("jvp of grad, remat", "second jvp, remat")
     with generation.assumed("sm90"):
         assert_contract(product, (x,), (dx,), cotangent, f"window product {edge}", truth_fn=plain,
-                        plain_fn=plain, without=without)
+                        plain_fn=plain, without=INTERPRETED_REMAT)
         assert_contract(grouped, (x,), (dx,), cotangent, f"grouped window product {edge}",
-                        truth_fn=plain_grouped, plain_fn=plain_grouped, without=without)
+                        truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT)
 
 
 def test_a_scaled_partial_keeps_the_plain_products_overflow_and_non_finite_values():
