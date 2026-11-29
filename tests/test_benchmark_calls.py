@@ -771,6 +771,27 @@ def test_a_tpu_call_is_timed_by_the_ops_inside_its_run_as_a_v5e_records_them(tmp
                                       instructions=OPCODES)] == ["%all-reduce.6 = f32[8] all-reduce(%x.1)"]
 
 
+def test_a_program_compiled_within_collecting_is_timed_as_its_call_runs_it():
+    """An `OuterProgram` compiled within `collecting` over its argument's shape, then timed for a TPU over a
+    real array (`benchmark._program_of`), is timed as the executable a call of it runs, the one the collection
+    compiled, nothing compiled again (row 14273: fetched by its key alone, it compiled again)."""
+    from dew.nn.kernels.options import collecting, owned_program
+    from dew.telemetry.benchmark import _program_of
+    from dew.telemetry.compiles import Compiles
+
+    placed = jax.sharding.SingleDeviceSharding(jax.local_devices(backend="cpu")[0])
+    values = jax.device_put(np.arange(4, dtype=np.float32), placed)
+    program = owned_program(lambda values: values * 2 + 1)
+    with collecting() as collected:
+        program(jax.ShapeDtypeStruct((4,), jnp.float32, sharding=placed))
+    with Compiles(None) as compiles:
+        executable, call = _program_of(program, (values,))
+        ran = call()
+    assert [compiled.kind for compiled in compiles.programs].count("compiled") == 0
+    assert any(executable is held for held in collected.values())
+    np.testing.assert_array_equal(np.asarray(ran), np.arange(4) * 2 + 1)
+
+
 def test_a_tpu_call_is_timed_as_the_compiled_program_its_module_names_and_any_other_call_refused():
     """A TPU call is timed as a compiled program called with its dynamic operands (`benchmark._program_of`),
     or as the executable Dew's `OuterProgram` runs for its arguments, called on their dynamic part as its own
