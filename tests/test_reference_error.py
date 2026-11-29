@@ -196,14 +196,14 @@ def test_a_process_whose_xla_refuses_the_ynn_options_moves_no_site_onto_the_fusi
 
 @pytest.mark.skipif(jax.default_backend() != "cpu", reason="WITHOUT_YNN is XLA:CPU's")
 def test_without_ynn_takes_a_callers_compiler_options_over_its_own():
-    """A caller who asks for YNNPACK's dot fusion gets the dot the default XLA:CPU computes, bit for
-    bit."""
+    """A caller who asks for YNNPACK's dot fusion gets the dot that fusion computes, bit for bit, whatever
+    route the process's own flags name (`import dew` takes YNNPACK's single-dot route out)."""
     from reference_error import without_ynn
     from ynn_programs import w, x
 
     dot_fusion = {"xla_cpu_experimental_ynn_fusion_type": "LIBRARY_FUSION_TYPE_DOT"}
     np.testing.assert_array_equal(without_ynn(jnp.dot, compiler_options=dot_fusion)(x, w),
-                                  jax.jit(jnp.dot)(x, w))
+                                  jax.jit(jnp.dot, compiler_options=dot_fusion)(x, w))
 
 
 def test_over_jax_inputs_an_arm_runs_only_compiled_and_a_numpy_one_is_refused_there():
@@ -705,7 +705,11 @@ def test_an_arm_of_dew_programs_compiles_them_as_the_gate_compiles_its_other_arm
 
     mine, _ = _arms(programs, written)
     np.testing.assert_array_equal(mine(np.ones(3, np.float32)), 2 * np.ones(3, np.float32))
-    expected = switched_off() if jax.default_backend() == "cpu" else {}
+    # The switch's options but those the run's own XLA flags set (`import dew` names YNNPACK's routes).
+    from dew._devices import xla_flag
+
+    held = {name: value for name, value in switched_off().items() if xla_flag(name) is None}
+    expected = held if jax.default_backend() == "cpu" else {}
     assert seen == [expected] and options.compiler_options() == {}
     mine, _ = _arms(programs, as_given(lambda x: np.asarray(x) * 2))
     mine(np.ones(3, np.float32))
