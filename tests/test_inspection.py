@@ -27,7 +27,6 @@ from dew.data.dataset import Loader
 from dew.nn.inspection import HISTOGRAM_EDGES, statistics
 from dew.objectives.lm.objective import LMObjective
 from dew.optim import Adam
-from dew.parity import FACTOR
 from dew.telemetry.compiles import Compiles
 from dew.training import Inspection, MeshSpec, Trainer, TrainerAdvanced, inspected
 
@@ -985,12 +984,10 @@ def test_a_watched_layers_cotangent_is_summarized_as_the_losses_cotangent_there(
     expected = {"rms": np.sqrt(np.mean(np.square(cotangent))), "mean": np.mean(cotangent),
                 "non_finite": np.mean(~np.isfinite(cotangent)), "zero_fraction": np.mean(cotangent == 0)}
     # The step's float32 forward, backward and sums of the cotangent's entries: at most ROWS.size roundings
-    # along any of them, each of the entries' size.
-    bound = FACTOR * ROWS.size * float(np.finfo(np.float32).eps) * expected["rms"]
+    # along any of them, each of the entries' size (their RMS).
     for statistic in ("rms", "mean", "non_finite", "zero_fraction"):
-        apart = abs(watched[f"inspect/cotangents/Block_1/{statistic}"] - expected[statistic])
-        assert apart <= bound, (f"the watched block's cotangent {statistic} is {apart:.3e} from float64, "
-                                f"past {bound:.3e}")
+        assert_fp32_reduction_bound(watched[f"inspect/cotangents/Block_1/{statistic}"], expected[statistic],
+                                    expected["rms"], ROWS.size)
     assert {name: value for name, value in watched.items() if "/cotangents/" not in name} == unwatched
 
 

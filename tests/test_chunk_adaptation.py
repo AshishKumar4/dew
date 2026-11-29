@@ -333,8 +333,8 @@ def forward_corner(kind: str) -> None:
     descent diverges and a row's rounding grows by 10^13 over eleven steps (`CORNER_WINDOWS`), each target's
     loss is on par with the literal loop's (check 1), unweighted, and where that check stays undecided (a
     layout `CORNER_SEEDS` names), each element's error weighed by the loop's own rounding there
-    (`conditioning`, ledger 1714). A test a layout, as `gradient_corner`'s: a map task sets up its own layout's
-    programs alone, and records only that layout's units."""
+    (`conditioning`, ledger 1714). A test a layout, as `gradient_corner`'s: a map task sets up its own
+    layout's programs alone, and records only that layout's units."""
     fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
     adaptation = ChunkAdaptation(window=1, rate=0.5)
 
