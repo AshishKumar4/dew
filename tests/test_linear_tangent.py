@@ -318,16 +318,18 @@ def test_a_named_batchs_pullback_reads_its_lanes_name():
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("within", ["body", "call", "map"],
-                         ids=["in its body", "in a call within it", "in a linear map within it"])
+@pytest.mark.parametrize("within", ["body", "call", "map", "kernel"],
+                         ids=["in its body", "in a call within it", "in a linear map within it",
+                              "in a kernel within it"])
 def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(within):
     """A linear map `x (1 + i)` of each lane `i` of a batch named as the mesh's axis ("data", within a checked
     `shard_map` over it, two lanes a device; `lax.axis_index` in its apply and its pullback alike, the
-    pullback's in its body, in a call within it or in a linear map's apply within it, its program staged
-    apart, the head review's): its lanes mapped unnamed so a pullback's own sums read
-    the mesh, its pullback would read each device's place, `[1, 1]` and `[2, 2]`, for the lanes' `[1, 2]`:
-    refused, where the gradient was silently wrong (Train 1518's review, row 14278,
-    `generation._shadowed`)."""
+    pullback's in its body, in a call within it, in a linear map's apply within it, its program staged
+    apart, or in a Pallas kernel within it, which Mosaic GPU reads as the device's place): its lanes mapped
+    unnamed so a pullback's own sums read the mesh, its pullback would read each device's place, `[1, 1]`
+    and `[2, 2]`, for the lanes' `[1, 2]`: refused, where the gradient was silently wrong (Train 1518's
+    review, row 14278, `generation._shadowed`; the kernel's, batch 27's head review)."""
+    from jax.experimental import pallas as pl
     from jax.sharding import AxisType, PartitionSpec as P
 
     from dew.nn.kernels.generation import linear_map
@@ -340,7 +342,14 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
     def nested(cotangent):
         return linear_map(lambda _, x: scaled(x), lambda _, cotangent: cotangent, cotangent, cotangent)
 
-    pulled = {"body": scaled, "call": jax.jit(scaled), "map": nested}[within]
+    def kernel(cotangent):
+        def body(cotangent_ref, out_ref):
+            out_ref[...] = scaled(cotangent_ref[...])
+
+        return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct(cotangent.shape, cotangent.dtype),
+                              interpret=True)(cotangent)
+
+    pulled = {"body": scaled, "call": jax.jit(scaled), "map": nested, "kernel": kernel}[within]
 
     def lane(x):
         return linear_map(lambda _, x: scaled(x), lambda _, cotangent: pulled(cotangent), x, x)
@@ -348,4 +357,55 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
     local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
                           out_specs=P("data"))
     with pytest.raises(NotImplementedError):
-        jax.grad(lambda x: local(x).sum())(jnp.ones((4,), jnp.float32))
+        jax.grad(lambda x: local(x).sum())(jnp.ones((4, 8), jnp.float32))
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_batch_named_as_the_meshs_axis_pulls_back_through_a_shard_map_within_its_pullback():
+    """A linear map of each lane of a batch named as the mesh's axis "data" (within a checked `shard_map` over
+    it alone, the mesh's "model" left to the compiler), its pullback a `shard_map` over "model" of a linear
+    map summing its cotangent's halves (`lax.psum` over "model" in its apply): the pullback read with its
+    nested map expanded in the axes its `shard_map` binds, as JAX lowers it (`generation._shadowed`), the
+    gradient of the sum 2 an entry, where its apply traced apart from them read "model" unbound and the
+    legal pullback raised (batch 27's head review)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.kernels.generation import linear_map
+
+    mesh = jax.make_mesh((2, 2), ("data", "model"), axis_types=(AxisType.Auto,) * 2,
+                         devices=jax.devices()[:4])
+
+    def summed(cotangent):
+        return linear_map(lambda _, x: jax.lax.psum(x, "model"), lambda _, cotangent: cotangent, cotangent,
+                          cotangent)
+
+    within = jax.shard_map(summed, in_specs=P("model"), out_specs=P("model"), axis_names={"model"})
+
+    def lane(x):
+        return linear_map(lambda _, x: x, lambda _, cotangent: within(cotangent), x, x)
+
+    local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
+                          out_specs=P("data"), axis_names={"data"})
+    gradient = jax.jit(jax.grad(lambda x: local(x).sum()))(jnp.ones((4, 4), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(gradient), np.full((4, 4), 2.0, np.float32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_batch_named_as_an_integer_mesh_axis_pulls_back_a_positional_sum():
+    """A linear map broadcasting each lane of a batch named as the mesh's axis `1` (an integer label, which
+    `jax.sharding.Mesh` takes as any hashable) to three entries, its pullback their sum: batched, the sum is
+    over the cotangent's positional dimension 1 (`lax.reduce_sum`'s `axes`), no reading of the mesh's axis,
+    so the gradient is 3 an entry, where an audit reading positional dimensions as names refused it
+    (`generation._shadowed`, batch 27's head review)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.kernels.generation import linear_map
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), (1,), axis_types=(AxisType.Auto,))
+
+    def lane(x):
+        return linear_map(lambda _, x: jnp.broadcast_to(x, (3,)), lambda _, cotangent: cotangent.sum(0), x, x)
+
+    local = jax.shard_map(jax.vmap(lane, axis_name=1), mesh=mesh, in_specs=P(1), out_specs=P(1))
+    gradient = jax.grad(lambda x: local(x).sum())(jnp.ones((4,), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(gradient), np.full((4,), 3.0, np.float32))
