@@ -1589,6 +1589,23 @@ def test_a_tabled_steps_derivative_in_its_sample_moves_with_its_target(solver):
         assert_computes_the_oracle(np.asarray(moved), np.full((1, 2), 2.0), label, roundings=64)
 
 
+def test_a_tabled_steps_tangent_reads_no_direction_its_row_weighs_by_nothing():
+    """A float32 first-order DPM-Solver++ step on a rectified flow from 1/2 to 3/8, its clean prediction
+    zero, along a direction of 2^127 in x: its tangent is 0.75 2^127, finite, though its noise prediction's
+    direction, x's over sigma 1/2, is 2^128, past the range, which the step weighs by nothing (train 1519's
+    P-F3 review: a factor of no value beside it read NaN)."""
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    denoise = process.denoiser(ZeroEndpoint(), {}, {})
+    x = jnp.ones((1, 2), jnp.float32)
+    solver = DPMSolverMultistep(order=1)
+    times = np.asarray([0.5, 0.375], np.float32)
+    initial = solver.init(x, times, process, key=jax.random.key(0))
+    _, moved = jax.jvp(lambda start: sample(denoise, start, solver=solver, key=jax.random.key(0),
+                                            times=jnp.asarray(times), initial=initial, final_denoise=False),
+                       (x,), (jnp.full((1, 2), 2.0 ** 127, jnp.float32),))
+    np.testing.assert_array_equal(np.asarray(moved), np.full((1, 2), 0.75 * 2.0 ** 127, np.float32))
+
+
 def test_a_noise_sde_steps_noise_weight_moves_in_range_with_its_target():
     """A float32 first-order SDE DPM-Solver (noise prediction) step of a variance-exploding walk from sigma
     2^70 to 1 (rho 1), x 0 and its clean prediction 0: the sample is the drawn noise times sqrt(2^140 - 1),

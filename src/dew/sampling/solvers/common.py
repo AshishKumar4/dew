@@ -15,7 +15,7 @@ from typing_extensions import TypeVar
 
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import GeneralizedNoiseScheduler
-from dew.nn.derivatives import straight_through
+from dew.nn.derivatives import Protected, contracted, declared_tangent, straight_through
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32, ordered_two_sum, power2, summed_once, two_product
 from dew.nn.programs import on_host
@@ -415,42 +415,69 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
             plain.append(term)
     if apart:
         plain_row = jnp.concatenate([plain_row, jnp.stack(weights)])
-    over = functools.reduce(jnp.logical_or, [term.over & active for term, active in special], False)
-    finite = functools.reduce(jnp.logical_and, [term.finite | ~active for term, active in special], True)
+    over = functools.reduce(jnp.logical_or, [term.over & active for term, active in special],
+                            jnp.zeros((), bool))
+    finite = functools.reduce(jnp.logical_and, [term.finite | ~active for term, active in special],
+                              jnp.ones((), bool))
     stepped = jnp.where((over | flushed | ~jnp.isfinite(total)) & finite, _sum(plain_row, [*plain, *apart]),
                         total)
     # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
     # difference's tangent formed before it is weighed passes the float's range where the step's does not:
     # x = m = 1, their tangents 2^127 and -2^127; train 1430's P0) and each history's difference as its two
     # operands; and, where the row moves with the walk's times (`timed`), in them (`_linear`).
-    rows, read, moving = _unshifted(partnered, row, terms, timed)
-    return straight_through(_sum(rows, read) if moving is None else _linear(rows, moving, read), stepped)
+    rows, operands, moving = _unshifted(partnered, row, terms, timed)
+    return straight_through(_formed(rows, operands) if moving is None else _linear(rows, moving, operands),
+                            stepped)
 
 
-@jax.custom_jvp
-def _linear(row: jax.Array, timed: jax.Array, terms: list[jax.Array]) -> jax.Array:
-    """A step's linear form, its terms each weighed by its entry of `row` (`_sum`), whose weights the walk
-    forms from its times as `timed` (`_timed_weights`): one rule its derivatives at every order follow, the
-    product's (`_linear_tangent`)."""
+def _formed(row: jax.Array, operands: Sequence[tuple[jax.Array, ...]]) -> jax.Array:
+    """The step's linear form in its `operands` (`_unshifted`'s), each column's weighed by its entry of `row`
+    (`_sum`), a history's difference (two operands) by a map of its own (`_weighed_apart`) under a unit
+    weight, which cancels its two before it weighs them: their tangents of 2^127 cancel beside a least
+    normal's (train 1519's P-F3 review)."""
+    read, weights = [], row
+    for index, operand in enumerate(operands):
+        if len(operand) == 2:
+            read.append(_weighed_apart(row[index], *operand))
+            weights = weights.at[index].set(jnp.zeros_like(row[index]).at[0].set(1))
+        else:
+            read.append(operand[0])
+    return _sum(weights, read)
+
+
+def _linear_value(row: jax.Array, timed: jax.Array, operands: list[tuple[jax.Array, ...]]) -> jax.Array:
+    """`_formed`, its row's weights the walk forms from its times as `timed` (`_timed_weights`), which its
+    derivatives read (`_linear_tangent`)."""
     del timed
-    return _sum(row, terms)
+    return _formed(row, operands)
 
 
-@_linear.defjvp
 def _linear_tangent(primals, tangents):
-    """`_linear`'s tangent, the product's: its terms' tangents weighed by the row (`_sum`), beside the
-    weights' tangents weighing the terms (`_moved_by`), and beside those each term's tangent under its
-    weight's move, of no value here, whose own derivative in the times is the step's second across the
-    times and its terms (train 1519's P-F3: the row fixed under the terms' tangents and the terms held under
-    the weights', a walk's derivative in its times of its derivative in its sample read zero)."""
-    row, timed, terms = primals
+    """`_linear`'s tangent, the product's: its operands' directions under the row, `_linear` itself, so its
+    derivative in the times is the walk's weights' tangents under those directions; beside them, the weights'
+    tangents under the operands (`_moved_by`), whose derivative in the operands is the other order's. No term
+    of no value multiplies a direction a column weighs by zero (train 1519's P-F3 and its review: the terms
+    held under the weights' tangents read a mixed derivative of zero; a zero factor beside an unused
+    infinite direction read NaN)."""
+    row, timed, operands = primals
     _, moved, directions = tangents
-    # The weights of no value, their derivatives theirs at every order, an infinite one's finite move too.
-    still = straight_through(timed, jnp.zeros_like(timed))
-    crossed = [still[index] * direction for index, direction in enumerate(directions)]
-    stepped = _sum(row, directions)
-    return (_linear(row, timed, terms),
-            stepped + (_moved_by(moved, terms) + functools.reduce(jnp.add, crossed)).astype(stepped.dtype))
+    weights, flat = _flat(moved, operands)
+    formed = _linear(row, timed, directions)
+    return _linear(row, timed, operands), formed + _moved_by(weights, flat).astype(formed.dtype)
+
+
+_linear = contracted("test_a_tabled_steps_linear_form_holds_every_order")(
+    declared_tangent(Protected(), _linear_value, _linear_tangent))
+"""A tabled step's linear form in its operands (`_formed`) with its weights' derivative in the walk's times
+(`timed`): one rule its derivatives at every order follow (`_linear_tangent`)."""
+
+
+def _flat(weights: jax.Array, operands: Sequence[tuple[jax.Array, ...]]) -> tuple[jax.Array, list[jax.Array]]:
+    """Each operand under its column's entry of `weights`, a history difference's second under it negated:
+    the step's linear form as one plain sum (`_moved_by`)."""
+    signed = [sign * weights[index] for index, operand in enumerate(operands)
+              for sign in (1, -1)[:len(operand)]]
+    return jnp.stack(signed), [part for operand in operands for part in operand]
 
 
 def _moved_by(weights: jax.Array, terms: Sequence[jax.Array]) -> jax.Array:
@@ -489,29 +516,51 @@ def _partnered(row: jax.Array, terms: Sequence[Term], weights: jax.Array | None 
 
 
 def _unshifted(partnered: jax.Array, row: jax.Array, terms: Sequence[Term], timed: jax.Array | None
-               ) -> tuple[jax.Array, list[jax.Array], jax.Array | None]:
-    """The step's linear form in its operands (`_weighted`), every derivative of it the step's own: its row,
-    its partners' weights unshifted (`partnered`, `row`'s `_partnered`), with every shifted difference
-    (`Moved`) read as its x and every history's (`Apart`) as its two operands, b under its weight negated in
-    a row of its own, whatever their values; and the weights the walk forms from its times (`timed`) alike,
-    where given."""
-    rows, moving = partnered, None if timed is None else _partnered(row, terms, timed)
-    read, apart = [], []
-    for index, term in enumerate(terms):
+               ) -> tuple[jax.Array, list[tuple[jax.Array, ...]], jax.Array | None]:
+    """The step's linear form in its operands (`_weighted`, `_formed`), every derivative of it the step's own:
+    its row, its partners' weights unshifted (`partnered`, `row`'s `_partnered`), with every shifted
+    difference (`Moved`) read as its x and every history's (`Apart`) as its two operands, whatever their
+    values; and the weights the walk forms from its times (`timed`) alike, where given."""
+    operands: list[tuple[jax.Array, ...]] = []
+    for term in terms:
         match term:
             case Moved():
-                read.append(term.x)
+                operands.append((term.x,))
             case Apart():
-                read.append(term.a)
-                apart.append((index, term.b))
+                operands.append((term.a, term.b))
             case _:
-                read.append(term)
-    if not apart:
-        return rows, read, moving
-    rows = jnp.concatenate([rows, jnp.stack([rows[index].at[:2].multiply(-1) for index, _ in apart])])
-    if moving is not None:
-        moving = jnp.concatenate([moving, jnp.stack([-moving[index] for index, _ in apart])])
-    return rows, [*read, *(b for _, b in apart)], moving
+                operands.append((term,))
+    return partnered, operands, None if timed is None else _partnered(row, terms, timed)
+
+
+def _weighed_apart(weight: jax.Array, a: jax.Array, b: jax.Array) -> jax.Array:
+    """A history's difference a - b weighed by `weight` (its row's pair, `_split`'s), a map linear in a and b
+    (`linear_map`) whose tangent and transpose are each in range wherever the weighed difference is: the
+    difference formed whole, then weighed, where it is in range (tangents of -1.5 2^-126 and 1.5 2^-126 under
+    a weight of 11, where halving each first flushes both; train 1452's P0), and taken at half scale where it
+    is not (two of 2^127 and -2^127 under a weight below a half); pulled back as each operand's weight, which
+    forms no difference. Zero where the row weighs it by zero, as `_sum` reads no term it weighs so."""
+    return linear_map(_apart_applied, _apart_pulled, weight, (a, b))
+
+
+def _apart_applied(weight: jax.Array, moving: tuple[jax.Array, jax.Array]) -> jax.Array:
+    a, b = moving
+    whole = a - b
+    formed = jnp.isfinite(whole)
+    held = jnp.where(formed, whole, 0)
+    half = 0.5 * jnp.where(formed, 0, a) - 0.5 * jnp.where(formed, 0, b)
+    # Of the two, the one taken is the other's zero, which lifts nothing (`_lift`).
+    lift = _lift([(weight, held), (weight, half)])
+    whole_hi, whole_lo, held = _scaled(weight, held, lift)
+    half_hi, half_lo, half = _scaled(weight, half, lift)
+    weighed = power2(jnp.where(formed, whole_hi * held + whole_lo * held,
+                               (half_hi * half + half_lo * half) * 2), lift)
+    return jnp.where(weight[0] == 0, jnp.zeros_like(weighed), weighed)
+
+
+def _apart_pulled(weight: jax.Array, cotangent: jax.Array) -> tuple[jax.Array, jax.Array]:
+    pulled = jnp.where(weight[0] == 0, jnp.zeros_like(cotangent), _times(weight, cotangent))
+    return pulled, -pulled
 
 
 def _shifted(xp, a, b, shift):

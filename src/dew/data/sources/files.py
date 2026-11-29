@@ -373,9 +373,16 @@ _EXPORTING = re.compile(r"(^|/)shards/[0-9a-f]{32}/")
 
 
 _PREPARED: set[str] = set()
-"""What this process's preparation of files wrote, by URL: each offset index (`Files.provision`) and each
-ArrayRecord export's root (its manifest), which another store of those files read before states none of
-(`Files._stale`)."""
+"""What this process's preparation of files wrote, by its storage's own name for it (`_prepared`): each
+offset index (`Files.provision`) and each ArrayRecord export's root (its manifest), which another store of
+those files read before states none of (`Files._stale`)."""
+
+
+def _prepared(url: str, options: Mapping[str, object] | None) -> str:
+    """`url` as its storage names it (`Store.resolve`, the filesystem's own URL of its path), which every
+    spelling of it shares: a local file's path and its file:// URL alike (train 1519's P-F1 review)."""
+    fs, path = Store(url, options).resolve()
+    return fs.unstrip_protocol(path)
 
 
 @dataclass(frozen=True)
@@ -565,7 +572,7 @@ class Files(Dataset):
         return f"files:{self.kind}:{self.url}"
 
     def fingerprint(self) -> Mapping[str, object]:
-        if self._stale():
+        if _PREPARED and self._stale():
             self._reacquired()
         return self._snapshot
 
@@ -674,6 +681,10 @@ class Files(Dataset):
                 for entry in (*named, *lengths)}
 
     def supports(self, read: Read) -> bool:
+        # Facts taken before this process prepared its files are none of what it reads now (`_stale`): an
+        # export's manifest read as none would be committed again.
+        if _PREPARED and self._stale():
+            self._reacquired()
         if read != "indexed" or self.kind == "files":
             return True
         if self.kind == "array_record":
@@ -714,11 +725,12 @@ class Files(Dataset):
         of itself (`_metadata`, its rows as an index counts them) name an index; a manifest read as none
         (`committed`) names no export."""
         if indexes is None:
-            if self.__dict__.get("committed", False) is None and str(self.url) in _PREPARED:
+            if (self.__dict__.get("committed", False) is None and isinstance(self.url, str)
+                    and _prepared(self.url, self.storage_options) in _PREPARED):
                 return True
             if "_file_facts" not in self.__dict__ and "_metadata" not in self.__dict__:
                 return False
-            indexes = set(self._indexes) & _PREPARED
+            indexes = {url for url in self._indexes if _prepared(url, self.storage_options) in _PREPARED}
         facts, stated = self.__dict__.get("_file_facts"), self.__dict__.get("_metadata")
         return bool(indexes) and ((facts is not None and not indexes <= {url for url, _ in facts})
                                   or (stated is not None and "rows" not in stated))
@@ -771,7 +783,7 @@ class Files(Dataset):
                 allow_pickle=False,
             )
             Store(self._index_url(url), self.storage_options).write(encoded.getvalue())
-            _PREPARED.add(self._index_url(url))
+            _PREPARED.add(_prepared(self._index_url(url), self.storage_options))
         self._reacquired()
         return self
 
@@ -804,7 +816,7 @@ class Files(Dataset):
             )
         commit_export(root, format="array_record", codec=None, rows=sum(entry["rows"] for entry in files),
                       files=files)
-        _PREPARED.add(str(self.url))
+        _PREPARED.add(_prepared(str(self.url), self.storage_options))
         self._reacquired()
         return self
 
