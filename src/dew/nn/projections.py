@@ -162,9 +162,8 @@ def _declared_sites(model: Serving, variables: Variables
     its own path for a store held a layer at a time; for a store that holds its runs stacked on one
     stage (`layer_names.scanned_store`) the group declared over its layers is held at the path its run's
     bank holds it (`layer_names.held_at`), once a run, beside each of the run's layers' paths: packed
-    there, every layer of the run is packed at once, so each must pack alike. A run whose bank lacks a
-    field of the group's members at one of its layers, which that layer holds apart, keeps the group at
-    each layer's own path."""
+    there, every layer of the run is packed at once, so each must pack alike. A run whose layers hold the
+    group on their own entries is read there; one split between the bank and the layers declares none."""
     leaves, structure = jax.tree.flatten(variables)
     return _declared_over(model, (structure, tuple(
         (np.shape(leaf), leaf.dtype if isinstance(leaf, (jax.Array, np.ndarray)) else jnp.result_type(leaf))
@@ -187,18 +186,27 @@ def _declared_over(model: Serving, signature: _Signature
         return tuple((group, (group.path,)) for group in model.inference_projection_groups(tree))
     layered = jax.eval_shape(lambda tree: stored_layers(model, tree), tree)
     groups = model.inference_projection_groups(layered)
-    # A run's bank packs a group only where it holds every field of the group's members at each of the run's
-    # layers. Where a layer holds one apart (a one-stage fit's frozen bias on its stored layer beside its
-    # trained kernel in the bank), the bank would pack the kernels alone, which a biased layer reads with no
-    # bias: such a run's groups stay at their layers' own paths, where what each holds apart packs nothing.
-    apart = {(held(group.path), group.packed) for group in groups
-             if held(group.path) != group.path and any(
-                 member in _node(tree, collection, group.path)
-                 for collection in ("params", QUANTIZATION) for member in group.members)}
+
+    def holds(path: tuple[str, ...], group: ProjectionGroup) -> bool:
+        return any(member in _node(tree, collection, path) for collection in ("params", QUANTIZATION)
+                   for member in group.members)
+
+    # Where a run holds each layer's group: in its bank, on the layer's own entry, or split between them (a
+    # one-stage fit's trained kernels in the bank beside its frozen biases on the layer, or the reverse). A
+    # group packs where every one of its run's layers holds it whole in one place; a split one packs
+    # nowhere, where it packed a member's fields apart from the rest, which a biased layer reads with no bias.
+    places: dict[tuple[tuple[str, ...], str], set[str]] = {}
+    for group in groups:
+        if held(group.path) != group.path:
+            banked, local = holds(held(group.path), group), holds(group.path, group)
+            places.setdefault((held(group.path), group.packed), set()).add(
+                "split" if banked and local else "local" if local else "bank")
     sites: dict[ProjectionGroup, list[tuple[str, ...]]] = {}
     for group in groups:
-        path = group.path if (held(group.path), group.packed) in apart else held(group.path)
-        sites.setdefault(dataclasses.replace(group, path=path), []).append(group.path)
+        place = places.get((held(group.path), group.packed), {"local"})
+        if len(place) == 1 and place != {"split"}:
+            path = held(group.path) if place == {"bank"} else group.path
+            sites.setdefault(dataclasses.replace(group, path=path), []).append(group.path)
     return tuple((group, tuple(paths)) for group, paths in sites.items())
 
 

@@ -1651,9 +1651,9 @@ class CausalTransformer(LinearProducts):
         each collection the layer's own entry joined with its row of each run that holds it, found through the
         views the store holds its runs by (`StackView.run_at`) and projected to shapes once, the row's axes
         dropped. The views are the decoder's banks (`groups`: a store banked by run, a bank beside its
-        layers' rows) and its runs as a stage-local state stacks them, a pipeline's or one stage's, or as one
-        stage's scan reads them (`stage_sites`: a decode cache opened so, `decoder_cache.trunk_cache`, a
-        periodic run's at the layer's position)."""
+        layers' rows, at a collection's top alone) and its runs as a stage-local state stacks them, a
+        pipeline's or one stage's, or as one stage's scan reads them (`stage_sites`: a decode cache opened so,
+        `decoder_cache.trunk_cache`, a periodic run's at the layer's position)."""
         if run is None:
             run = next(position for position, (start, count) in enumerate(self.groups)
                        if start <= index < start + count)
@@ -1662,8 +1662,7 @@ class CausalTransformer(LinearProducts):
         if reader is not None:
             return reader.shapes()
         layer = f'layers_{index}'
-        sites = self.stage_sites(self.variables, stage_count(self.variables))
-        views = (banks, *(site.view for site in sites))
+        views = tuple(site.view for site in self.stage_sites(self.variables, stage_count(self.variables)))
 
         def row_shapes(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...]):
             node = functools.reduce(lambda node, key: node[key], keys, tree)
@@ -1673,7 +1672,10 @@ class CausalTransformer(LinearProducts):
         for collection, tree in self.variables.items():
             if collection == _INTERMEDIATES:
                 continue
-            found = (view.run_at(tree, layer) for view in views)
+            # The decoder's banks are its runs' names at the top of a collection alone: under `stages` a
+            # pipeline's runs are named within their stage, and only the stage view reads them.
+            found = (banks.run_at({key: node for key, node in tree.items() if key != 'stages'}, layer),
+                     *(view.run_at(tree, layer) for view in views))
             places = [*([((layer,), ())] if layer in tree else []),
                       *dict.fromkeys(place for place in found if place is not None)]
             if places:

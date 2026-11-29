@@ -168,12 +168,14 @@ def test_a_generation_from_an_unpacked_one_stage_store_packs_its_runs_in_their_b
                       generate(model, variables, [[1, 2, 3, 4]], 6, key=0, sampling=greedy))
 
 
-def test_a_one_stage_fits_store_with_its_biases_on_their_layers_keeps_its_banks_qkv_apart():
-    """A generation over a one-stage fit's store of a biased attention stack, its kernels trained and stacked
-    in the run's bank as its scan reads them and its biases frozen on their stored layers
-    (`dew.training.stages`), keeps its attention's QKV apart, where the bank alone packed the kernels and the
-    layer, biased, read the packed projection with no bias (train 1531's review), packs its MLP's gate and
-    up, which hold no bias, at the bank, and draws what the same weights held a layer at a time draw."""
+@pytest.mark.parametrize("frozen", ["bias", "kernel"])
+def test_a_one_stage_fits_store_split_between_its_bank_and_layers_keeps_its_qkv_apart(frozen):
+    """A generation over a one-stage fit's store of a biased attention stack whose attention's biases, or
+    its kernels, stayed frozen on their stored layers while the rest trained, stacked in the run's bank as
+    its scan reads them (`dew.training.stages`), keeps the attention's QKV apart, where the bank's or the
+    layers' kernels packed alone and the layer, biased, read the packed projection with no bias (train
+    1531's review, either way), packs its MLP's gate and up, held whole in the bank, there, and draws what
+    the same weights held a layer at a time draw."""
     from flax import traverse_util
 
     from dew.batch import merge
@@ -184,25 +186,31 @@ def test_a_one_stage_fits_store_with_its_biases_on_their_layers_keeps_its_banks_
     model = attention_stack().clone(attention_bias=True)
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     flat = traverse_util.flatten_dict(variables["params"])
-    frozen = {path: leaf for path, leaf in flat.items() if "self_attn" in path and path[-1] == "bias"}
-    trained = traverse_util.unflatten_dict({path: leaf for path, leaf in flat.items() if path not in frozen})
+    held = {path: leaf for path, leaf in flat.items() if "self_attn" in path and path[-1] == frozen}
+    trained = traverse_util.unflatten_dict({path: leaf for path, leaf in flat.items() if path not in held})
     (site,) = model.stage_sites(variables, 1)
     store = {"params": merge(site.view.stage_form("params", trained, stacked_rows),
-                             traverse_util.unflatten_dict(frozen))}
+                             traverse_util.unflatten_dict(held))}
     assert {(group.path[0], group.packed) for group in pending(model, store)} == {("stages", "gate_up_proj")}
     greedy = Sampling(temperature=0)
     assert_same_draws(generate(model, store, [[1, 2, 3, 4]], 6, key=0, sampling=greedy),
                       generate(model, variables, [[1, 2, 3, 4]], 6, key=0, sampling=greedy))
 
 
-def test_a_released_server_reloads_weights_it_borrows_where_they_lie():
+@pytest.mark.parametrize("stacked", [False, True], ids=["a layer at a time", "stacked as its scan reads it"])
+def test_a_released_server_reloads_weights_it_borrows_where_they_lie(stacked):
     """A released server reloaded with weights it borrows (`reload(..., borrowed=True)`, an episode
     collector's cohort's snapshot of its trainer's tree, held unchanged while the cohort is served) serves
-    each leaf already on its placement and in its dtype as it is, where a reload of its own places a copy
-    of every leaf (train 1531's review: each later cohort copied its trainer's tree); both draw alike."""
-    model = decoder().clone(max_seq_len=128)
+    each leaf already on its placement and in its dtype as it is, a store stacked as its scan reads it (a
+    one-stage fit's) its banks among them, never cut onto its layers and stacked again, where a reload of its
+    own places a copy of every leaf (train 1531's review: each later cohort copied its trainer's tree); both
+    draw alike."""
+    from dew.nn.backbones.layer_names import scanned_store
+
+    model = attention_stack()
     init = jax.jit(lambda *args: nn.unbox(model.init(*args)))
     params = init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    params = scanned_store(model, params) if stacked else params
     task = TextGeneration(model, params, RunProcessor(Digits()),
                           sampling=Sampling(temperature=0, eos_token_ids=None))
     trained = jax.tree.map(lambda leaf: leaf * 1.5, params)
@@ -215,7 +223,8 @@ def test_a_released_server_reloads_weights_it_borrows_where_they_lie():
         server = Server.from_task(task, slots=2, capacity=128)
         server.release()
         server.reload(trained, borrowed=borrowed)
-        shared[borrowed] = buffers(server.variables) & buffers(trained)
+        part = (lambda tree: tree["params"]["stages"]) if stacked else (lambda tree: tree)
+        shared[borrowed] = buffers(part(server.variables)) & buffers(part(trained))
         drawn[borrowed] = server([[3, 4, 5]], 5, key=3)
     assert shared[True] and not shared[False], shared
     for actual, expected in zip(drawn[True], drawn[False], strict=True):

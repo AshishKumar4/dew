@@ -1229,10 +1229,18 @@ class Server:
         # store's runs as the served layout's were planned (a pipeline's banks a layer each under
         # `layer_scan="plain"`), whatever thread reloads it.
         sites, staged, served = self._scanned
+        # A tree laid out as the served one already, leaf for leaf (a one-stage state's next snapshot), is
+        # checked whole where it lies, its banks never cut and stacked again; any other layout is cut onto
+        # its layers first.
+        laid_out = staged and [path for path, _ in jax.tree_util.tree_flatten_with_path(variables)[0]] == [
+            path for path, _ in self._source_shapes]
         with self._context():
-            incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
-            if staged:
-                incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
+            if laid_out:
+                incoming = normalized(variables, self._source_shapes)
+            else:
+                incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
+                if staged:
+                    incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).
