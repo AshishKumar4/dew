@@ -1773,8 +1773,9 @@ def _launched(kernel, stated: Stated) -> "Launched":
     rereads = sum(max(0.0, read(at) - stored(body.invars[at].aval)) for at in counted.touched)
     # The tiles on its critical path: its programs' mean share, one where it states none.
     visited = 1 if stated.tiles is None else stated.tiles / programs
+    # Its reads by buffer spent on its L2 bytes, none carried past the launch.
     work = Work(**{unit: issued(unit) for unit in ISSUED_UNITS if unit != "issue_excess"},
-                device_bytes=compulsory, l2_bytes=rereads,
+                device_bytes=compulsory, l2_bytes=rereads, device_reads=(),
                 span=walked, kernels=1, chains=counted.paths(walked, visited))
     # Its walking roles' issue slots, the most one of them issues a step (`Work.issue_excess`).
     issuing = counted.issued(issue_slots, stated.steps, programs, stated.tiles)
