@@ -8,7 +8,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13592, 13734, 13740, 13743, 13751, 14208]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13592, 13734, 13740, 13743, 13751, 14208, 14247]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14181, 14187, 14188, 14189, 14190, 14210]
 - The kernel challenge's lessons in the templates. [5271]
@@ -23,7 +23,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Convolution repairs above their owner. [5665]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
 - The recurrence suite's wall: every case within CI's group target. [12429]
-- Attention tests to the bible's §6 and §7 test rules. [12432, 12778, 12873, 13489]
+- Attention tests to the bible's §6 and §7 test rules. [12432, 12778, 12873, 13489, 14246]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
 - Every consumer runs the template's program. [13741]
 - Log-linear bf16 training backward regression. [13750]
@@ -72,6 +72,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Gradients held to an update placed after the backward are parameter-sized temporaries. [6698]
 - A single process driving two H100s (Mesh fsdp=2, CUDA 12, driver 570.148.08, NCCL_RUNTIME_CONNECT=0, Dew's default XLA_FLAGS) deadlocks at the first execution…. [12714]
 - The published schedulers' walks (SourceSchedule over Diffusers' own scheduler classes, tests/test_source_schedulers.py…. [13657]
+- Training & Data's tests on check 1. [14244]
 - Narrow copies at the Qwen3.5-4B decision step. [6638]
 - A program compiled ahead without its GPU that holds a convolution is refused and compiled on its GPU. [8527]
 - sampled_passes over a loop that chooses its passes itself. [12300]
@@ -95,7 +96,8 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235]
 - Released checkpoints judged on GPUs. [1703, 11674]
-- Dew's CI, test cache and compile-ahead tests. [5670]
+- Dew's CI, test cache and compile-ahead tests. [5670, 14243]
+- algebra.md and the engine agree. [14245]
 - VLLM engine's last_loop cache diverges from its own model code past the sliding window. [638]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]
 - Reference comparisons held by derived bounds. [1719, 2094]
