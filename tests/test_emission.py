@@ -2229,14 +2229,19 @@ def test_a_launch_stating_no_bytes_moves_its_blocked_buffers_whole_and_an_aliase
 def test_a_buffer_a_loops_first_trip_alone_reads_is_moved():
     """A buffer a loop of no walk reads on its first trip alone (its place decides it), stating no bytes, is
     moved once beside its row and output, 1,024 bytes of a 256-wide row (the review of k01-86: no count of
-    the loop's work visits that trip)."""
+    the loop's work visits that trip); one its first trip reads at an odd index, which a range from 0 never
+    takes, is not (the review of K01-88: that trip tried at either parity)."""
     first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
 
-    def body(row, other, out, staged, wide, barrier):
+    def body(row, other, never, out, staged, wide, barrier):
         _read(row, staged, barrier)
 
         def trip(index, carry):
-            lax.cond(index == 0, lambda: _read(other, wide, barrier), lambda: None)
+            def opened():
+                _read(other, wide, barrier)
+                lax.cond(lax.rem(index, 2) == 1, lambda: _read(never, staged, barrier), lambda: None)
+
+            lax.cond(index == 0, opened, lambda: None)
             return carry
 
         lax.fori_loop(0, staged[0].astype(jnp.int32), trip, 0)
@@ -2245,7 +2250,8 @@ def test_a_buffer_a_loops_first_trip_alone_reads_is_moved():
     launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
                           scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
                                          plgpu.Barrier()])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+    jaxpr = jax.make_jaxpr(launch)(first, second, first).jaxpr
+    (kernel,) = [equation for equation in programs.equations(jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 1024 + 512
 
@@ -2284,22 +2290,26 @@ def test_a_buffer_a_loops_odd_last_trip_alone_reads_is_moved():
 
 def test_a_guard_on_a_weak_counters_place_is_read_at_each_trip():
     """A walk over a range from a Python 0 (its counter weakly typed, so `index + 1 < trips` casts it to the
-    stop's strong type) whose every step but the last takes a row's exponentials: its guard read at each
-    trip's place through that cast, its four steps take three rows' (Train 1527's review, K-F3: the cast lost
-    the place, both arms taken at every trip, four rows)."""
+    stop's strong type) whose every step but the last takes a row's exponentials, and every step reads its
+    512-byte row: its guard read at each trip's place through that cast, its four steps take three rows'
+    (Train 1527's review, K-F3: the cast lost the place, both arms taken at every trip, four rows), and
+    its reads every trip makes count, four past the row's first, 2,048 bytes (the review of K01-88: a trip
+    that read its place had counted no read)."""
     def body(row, out, staged, barrier):
         _read(row, staged, barrier)
         trips = staged[0].astype(jnp.int32)
 
         def step(index, carry):
             index = mosaic.step_index(index)
+            _read(row, staged, barrier)
             pl.when(index + 1 < trips)(lambda: staged.__setitem__(..., jnp.exp(staged[...])))
             return carry
 
         lax.fori_loop(0, trips, step, 0)
         _stored(staged, out)
 
-    assert emission.launch_work(_row_kernel(body), Stated(steps=4)).exponentials == 3 * 128
+    work = emission.launch_work(_row_kernel(body), Stated(steps=4))
+    assert (work.exponentials, work.l2_bytes) == (3 * 128, 4 * 512)
 
 
 def test_a_clusters_ctas_each_count_their_own_work_and_the_leaders_alone_once():
@@ -2329,14 +2339,16 @@ def test_a_clusters_ctas_each_count_their_own_work_and_the_leaders_alone_once():
     assert emission.launch_programs(kernel) == 4
 
 
-def test_a_multicast_loads_device_reads_are_each_ctas_share():
+@pytest.mark.parametrize("tracked", [None, plgpu.CopyPartition.REPLICATED], ids=["multicast", "replicated"])
+def test_a_multicast_loads_device_reads_are_each_ctas_share(tracked):
     """A cluster of two CTAs loading a 512-byte row three times multicast between them (each CTA its half,
-    every one's shared memory the whole, as Mosaic GPU splits a collective load) reads it three times a
-    cluster, 2,560 bytes past it over two clusters, and each CTA's shared memory takes the whole row each
-    time and its store's (row 14275: each CTA counted at its place, its whole row read twice a cluster)."""
+    every one's shared memory the whole, as Mosaic GPU splits a collective load not partitioned: its leader
+    tracking it replicated or not) reads it three times a cluster, 2,560 bytes past it over two clusters,
+    and each CTA's shared memory takes the whole row each time and its store's (row 14275: each CTA counted
+    at its place, its whole row read twice a cluster; the review of K01-88: a replicated load so too)."""
     def body(row, out, staged, barrier):
         for _ in range(3):
-            plgpu.copy_gmem_to_smem(row, staged, barrier, collective_axes="cluster")
+            plgpu.copy_gmem_to_smem(row, staged, barrier, collective_axes="cluster", leader_tracked=tracked)
             plgpu.barrier_wait(barrier)
         _stored(staged, out)
 
