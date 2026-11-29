@@ -425,7 +425,7 @@ def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
     named = {} if form == "periodic" else {f"layers_{index}": f"layers_{index}" for index in range(first)} | {
         f"layers_{first + index}": f"layers_{offset + index}" for index in range(end - first)}
 
-    def prefilled(model, shared: bool):
+    def prefilled(model, *, shared: bool):
         made, step = decode_steps(model)
 
         def run(variables, ids):
@@ -435,9 +435,9 @@ def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
         return run
 
     # Two programs of one prefill, held by check 1 from the cache a pass's float64 twin.
-    assert_as_exact(prefilled(models[0], True), dew_path(prefilled(models[1], False)),
+    assert_as_exact(prefilled(models[0], shared=True), dew_path(prefilled(models[1], shared=False)),
                     gated_draw(models[0], salt=0xC407), f"a shared cache's prefill, {form}",
-                    seeds=SEEDS["shared cache"], truth_fn=prefilled(float64_twin(models[1]), False))
+                    seeds=SEEDS["shared cache"], truth_fn=prefilled(float64_twin(models[1]), shared=False))
 
 
 @attending("reference")
