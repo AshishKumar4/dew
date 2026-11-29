@@ -1140,9 +1140,9 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * sizes.shape[0]
     def spec(array):
         return None if array is None else jax.ShapeDtypeStruct(jnp.shape(array), jnp.result_type(array))
-
     # The launch's matrix: the bank grouped as it lies (`NvFp4`, each factor deferred to the epilogue).
-    banked = jax.tree.map(grouped_spec, NvFp4(words, scales, jnp.ones(grouped_shape(words.shape)[:1])))
+    unit = jax.ShapeDtypeStruct(grouped_shape(words.shape)[:1], jnp.float32)
+    banked = jax.tree.unflatten(jax.tree.structure(matrix), [grouped_spec(words), grouped_spec(scales), unit])
     bound = launch.bind(spec(rows), banked, spec(sizes), (), (), None,
                         spec(first), spec(gather), out_dtype='float32', trans_rhs=False,
                         interpret=interpret_on_cpu, dense=group_sizes is None, exact_sums=True)
