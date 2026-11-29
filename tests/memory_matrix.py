@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 from gpu_flow import cell
 from kernel_matrix import AXES
-from memory_support import GRADIENT_SEEDS, LENGTH, PADDED, ROWS, WIDTH, drawn, layer
+from memory_support import GRADIENT_SEEDS, LENGTH, PADDED, ROWS, drawn, layer, with_cotangent
 from reference_error import assert_as_exact, with_gradients
 
 from dew.batch import coordinates
@@ -68,12 +68,7 @@ def _step(memory: str, rows: str, kernel: str, dtype=jnp.float32):
 
 def _drawn(memory: str, rows: str):
     """A seed's stream, the layer's weights and a cotangent at the real tokens."""
-    draw, real = drawn(layer(memory)), _real(rows)
-
-    def drawing(seed: int):
-        cotangent = np.random.default_rng([14300, seed]).standard_normal((ROWS, LENGTH, WIDTH))
-        return *draw(seed), np.where(real[..., None], cotangent, 0).astype(np.float32)
-    return drawing
+    return with_cotangent(drawn(layer(memory)), 14300, _real(rows))
 
 
 def routed(memory: str, rows: str, kernel: str) -> set[tuple[str, str, str | None]]:
