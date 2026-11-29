@@ -2000,6 +2000,30 @@ def test_a_flowed_step_pulls_a_replicated_prediction_back_across_its_split_rows(
     np.testing.assert_array_equal(np.asarray(pulled), np.full((1, 4), 1.0, np.float32))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_tabled_steps_weights_tangents_spread_each_devices_cotangent_before_pooling_it():
+    """Under a checked `jax.shard_map` over two devices, a tabled step's weights' tangents (`_pulled_by`),
+    which vary over the map's axis as its cotangent does, spread back onto an operand replicated over it:
+    each device's cotangent summed to the operand's shape, weighed by its own weight, then the devices
+    pooled, 2 (1 + 1) + 3 (3 + 3) = 22 (review of row 14281: the devices pooled before weighing, 40)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.sampling.solvers.common import _pulled_by, _typed
+
+    mesh = jax.make_mesh((2,), ("rows",), devices=jax.devices()[:2])
+    specs = (PartitionSpec("rows"), PartitionSpec(None, "rows"), PartitionSpec())
+
+    def local(weights, cotangent, operand):
+        return _pulled_by(weights, cotangent, ((_typed(operand),),))[0][0]
+
+    spread = jax.shard_map(local, mesh=mesh, in_specs=specs, out_specs=PartitionSpec())
+    values = (jnp.asarray([2.0, 3.0]), jnp.asarray([[1.0, 1.0, 3.0, 3.0]]), jnp.zeros((1, 1)))
+    placed = [jax.device_put(value, NamedSharding(mesh, spec))
+              for value, spec in zip(values, specs, strict=True)]
+    pooled = jax.jit(spread)(*placed)
+    np.testing.assert_array_equal(np.asarray(pooled), np.full((1, 1), 22.0, np.float32))
+
+
 def test_an_euler_steps_tangent_in_its_clean_prediction_forms_its_difference_whole():
     """A variance-exploding Euler step from sigma 1 to 1/2 at x = 1 and a clean prediction of 1, its
     prediction moved by 2^-125, moves x by (1/2) 2^-125 = 2^-126: halving the difference's operands
