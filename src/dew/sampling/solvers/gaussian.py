@@ -274,7 +274,10 @@ class TCD:
         """The time the deterministic step lands at, (1 - eta) `t_next`: formed in float32, the
         reference's width, where `process`'s schedule truncates it to an index (train 1490's P-F4), at
         `t_next`'s own width otherwise (a float64 walk's interior target, which float32 rounds to
-        another time)."""
+        another time). A float, whatever `t_next`'s type, which the schedule reads: an integer grid's -1
+        lands at -0.7, past the table's clean end as any negative time is (train 1519's P-F4: cast back to
+        the grid's integers, it was 0, the table's first row)."""
         if not isinstance(process.sampler_schedule, DiscreteNoiseScheduler):
             return (1 - self.eta) * t_next
-        return ((1 - self.eta) * jnp.asarray(t_next, jnp.float32)).astype(jnp.result_type(t_next))
+        middle = (1 - self.eta) * jnp.asarray(t_next, jnp.float32)
+        return middle.astype(jnp.promote_types(jnp.result_type(t_next), jnp.float32))
