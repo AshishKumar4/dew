@@ -42,8 +42,8 @@ from jax import lax
 from dew.algebra import _generated
 from dew.algebra.shared_derived import (
     shared_component_4,
+    shared_component_12,
     shared_component_13,
-    shared_component_14,
     shared_component_18,
     shared_component_21,
     shared_component_24,
@@ -52,9 +52,9 @@ from dew.algebra.shared_derived import (
     shared_component_33,
     shared_component_39,
     shared_component_40,
-    shared_component_46,
+    shared_component_45,
+    shared_component_47,
     shared_component_48,
-    shared_component_49,
 )
 
 
@@ -123,7 +123,7 @@ def _e8m0_exponents_0(x1):
 
 
 def _fp8_epilogue_0(x1):
-    v2, v26, v218 = shared_component_14(
+    v2, v26, v218 = shared_component_13(
         x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (32, 1, 128), jnp.dtype('uint32'), 2147483648, (2,),
         (x1.shape[0], 1, x1.shape[1]), (0, 1), (32, 128), lax.shift_right_logical_p, 23, 255, 8388607,
         jnp.dtype('int32'), 127, 0, (x1.shape[0], x1.shape[1]), (), lax.shift_left_p, 254, jnp.dtype('uint8'),
@@ -132,7 +132,7 @@ def _fp8_epilogue_0(x1):
 
 
 def _fp8_epilogue_1(x1):
-    v2, v26, v218 = shared_component_14(
+    v2, v26, v218 = shared_component_13(
         x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (64, 2, 128), jnp.dtype('uint32'), 2147483648, (2,),
         (x1.shape[0], 2, 128), (0, 1), (64, 256), lax.shift_right_logical_p, 23, 255, 8388607,
         jnp.dtype('int32'), 127, 0, (x1.shape[0], x1.shape[1]), (), lax.shift_left_p, 254, jnp.dtype('uint8'),
@@ -181,7 +181,7 @@ def _gemm_partial_scale_0(x1, x2, x3):
 
 
 def _mxfp8_block_decode_0(x1, x2):
-    v130, = shared_component_48(
+    v130, = shared_component_47(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
         (x1.shape[0], x2.shape[1], x1.shape[0]), (0, 1), (32, 256), jnp.dtype('float8_e4m3fn'),
         jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p,
@@ -190,7 +190,7 @@ def _mxfp8_block_decode_0(x1, x2):
 
 
 def _mxfp8_block_decode_1(x1, x2):
-    v130, = shared_component_48(
+    v130, = shared_component_47(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
         (x1.shape[0], x2.shape[1], 32), (0, 1), (64, 128), jnp.dtype('float8_e4m3fn'), jnp.dtype('float32'),
         jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p, (x1.shape[0], x1.shape[1]), ())
@@ -198,7 +198,7 @@ def _mxfp8_block_decode_1(x1, x2):
 
 
 def _mxfp8_block_decode_bf16_0(x1, x2):
-    v132, = shared_component_46(
+    v132, = shared_component_45(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
         (x1.shape[0], x2.shape[1], x1.shape[0]), (0, 1), (32, 256), jnp.dtype('float8_e4m3fn'),
         jnp.dtype('float32'), jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p,
@@ -207,7 +207,7 @@ def _mxfp8_block_decode_bf16_0(x1, x2):
 
 
 def _mxfp8_block_decode_bf16_1(x1, x2):
-    v132, = shared_component_46(
+    v132, = shared_component_45(
         x2, x1, jnp.dtype('float8_e8m0fnu'), jnp.dtype('uint8'), jnp.dtype('int32'),
         (x1.shape[0], x2.shape[1], 32), (0, 1), (64, 128), jnp.dtype('float8_e4m3fn'), jnp.dtype('float32'),
         jnp.dtype('uint32'), lax.shift_right_logical_p, lax.shift_left_p, (x1.shape[0], x1.shape[1]), (), 16,
@@ -217,7 +217,7 @@ def _mxfp8_block_decode_bf16_1(x1, x2):
 
 def _mxfp8_scale_0(x1):
     v2 = lax.bitcast_convert_type_p.bind(x1, new_dtype=jnp.dtype('float32'))
-    v19, v25 = shared_component_13(
+    v19, v25 = shared_component_12(
         v2, jnp.dtype('uint32'), lax.shift_right_logical_p, 23, 255, jnp.dtype('int32'), 127, 8, -127, 0,
         (x1.shape[0], x1.shape[1]), ())
     return (v19, v25)
@@ -540,9 +540,9 @@ def quantized_ste_tangent(*operands, policy: str = 'default', target: str = 'sm9
 
 _rounded_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (((16, 32), 'float32'),)):
-        functools.partial(shared_component_49, p1=jnp.dtype('bfloat16'), p2=jnp.dtype('float32')),
+        functools.partial(shared_component_48, p1=jnp.dtype('bfloat16'), p2=jnp.dtype('float32')),
     ('default', 'sm90', (((8, 64), 'float32'),)):
-        functools.partial(shared_component_49, p1=jnp.dtype('bfloat16'), p2=jnp.dtype('float32')),
+        functools.partial(shared_component_48, p1=jnp.dtype('bfloat16'), p2=jnp.dtype('float32')),
 })
 
 
@@ -553,9 +553,9 @@ def rounded(*operands, policy: str = 'default', target: str = 'sm90'):
 
 _rounded_fp16_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (((16, 32), 'float32'),)):
-        functools.partial(shared_component_49, p1=jnp.dtype('float16'), p2=jnp.dtype('float32')),
+        functools.partial(shared_component_48, p1=jnp.dtype('float16'), p2=jnp.dtype('float32')),
     ('default', 'sm90', (((8, 64), 'float32'),)):
-        functools.partial(shared_component_49, p1=jnp.dtype('float16'), p2=jnp.dtype('float32')),
+        functools.partial(shared_component_48, p1=jnp.dtype('float16'), p2=jnp.dtype('float32')),
 })
 
 
