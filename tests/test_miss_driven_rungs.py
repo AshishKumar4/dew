@@ -54,10 +54,12 @@ def _needed(ahead: AheadOfTime) -> int:
 @pytest.mark.parametrize("stack", ["plain", "scanned", "rows"])
 def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_short_of(stack):
     """A step of one row, which no split shrinks, whose MLPs' forward values hold most of its temporaries,
-    that misses its devices at no remat on an H100 between what 'save_dot_except_mlp' needs and what
-    'minimal' needs, its stack a layer at a time, asks 'save_dot_except_mlp' next, the rung its miss reads
-    as dropping what it was short of (`RecomputeStatement`), passing over 'minimal', which drops too little,
-    and is admitted there: two compiles, where the climb a rung at a time compiled 'minimal' between them.
+    that misses its devices at no remat on an H100 between what 'save_dot_except_mlp' and 'minimal' need
+    compiled with memory unbounded, its stack a layer at a time, asks next the rung its miss reads as
+    dropping what it was short of (`RecomputeStatement`) and is admitted there: two compiles. Under JAX
+    0.12.1.post4 that rung is 'minimal': its miss is 169.2 MB short, its schedule prices 'minimal' (which
+    keeps every projection's output and drops the elementwise values between them) at 183.6 MB freed, and
+    XLA's schedule of it within the devices' 521.5 MB fits, though unbounded it takes 562.7 MB.
     Its stack scanned, the residuals at its peak are the scan's stacked outputs, which no block's scope
     names (`dew.nn.protocols.RUNG_SCOPE`): the miss reads no rung, and the search climbs the ladder in its
     order to the rung that fits, asking each once. Scanned reading a frozen base's rows where they lie
@@ -83,10 +85,10 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
         rung = {name: ahead_at(name, 2 ** 34)[0] for name in ("minimal", "save_dot_except_mlp")}
         assert all(ahead is not None for ahead in rung.values()), rung
         lighter, dropping = (_needed(ahead) for ahead in rung.values() if ahead is not None)
-        # Its devices between the two rungs' needs: 'minimal' misses there, 'save_dot_except_mlp' fits.
+        # Its devices between the two rungs' needs as compiled with memory unbounded.
         assert dropping < lighter, (dropping, lighter)
         ahead, probes = ahead_at(None, (dropping + lighter) // 2)
-    admitted = "full" if stack == "rows" else "save_dot_except_mlp"
+    admitted = {"plain": "minimal", "scanned": "save_dot_except_mlp", "rows": "full"}[stack]
     assert ahead is not None and ahead.plan["remat"] == admitted, probes
     asked = [probe["remat"] for probe in probes]
     climbed = [None, "minimal", "save_dot_except_mlp"]
