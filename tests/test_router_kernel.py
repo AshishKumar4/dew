@@ -84,12 +84,15 @@ def test_the_fused_routers_derivative_types_its_experts_as_its_rows_under_a_chec
     (`jax.shard_map(check_vma=True)`, the kernel interpreted off a GPU as an H100): its experts' zero tangent
     is typed as the rows it was chosen for vary, a float0 the map takes, where a host array's float0 varied
     over no axis and JAX refused the derivative."""
-    from jax.sharding import PartitionSpec
+    from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.kernels.router import routed as fused
 
     mesh = jax.make_mesh((2,), ("data",), devices=jax.devices()[:2])
-    logits, direction = (jax.random.normal(jax.random.key(seed), (4, 128)) for seed in (0, 1))
+    # Placed as the map splits them: an explicit mesh's map takes its operands as they are split.
+    logits, direction = (jax.device_put(jax.random.normal(jax.random.key(seed), (4, 128)),
+                                        NamedSharding(mesh, PartitionSpec("data")))
+                         for seed in (0, 1))
 
     def chosen(logits):
         with generation.assumed("sm90", interpreted=True) if INTERPRETED else contextlib.nullcontext():
