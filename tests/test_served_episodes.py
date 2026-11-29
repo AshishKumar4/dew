@@ -345,3 +345,25 @@ def test_a_served_cohort_after_an_update_draws_what_the_updated_policy_draws():
     theirs = collected(collector(model, stepped, SAMPLED), stepped)
     np.testing.assert_array_equal(ours["contexts"], theirs["contexts"])
     np.testing.assert_array_equal(ours["tokens"], theirs["tokens"])
+
+
+def test_a_collectors_served_cohorts_share_one_server_released_between_them():
+    """A collector's served cohorts (`EpisodeCollector.cache`) share one server: made for the first, each
+    later cohort's snapshot reloaded into it (`Server.reload`), and its cache, states and copy of the weights
+    released when a cohort's collection returns (`Server.release`), which serves nothing until reloaded: a
+    later cohort draws what a fresh collector's own server draws over the same snapshot, every action and
+    likelihood (row 14230: a server made a cohort was most of a served cohort's host time)."""
+    model = attention_model()
+    first, second = (nn.unbox(jax.jit(model.init)(jax.random.key(seed), jnp.ones((1, 2), jnp.int32)))
+                     for seed in (0, 1))
+    served = collector(model, first, GREEDY, cache=PagedKV(page_size=2))
+    collected(served, first)
+    server = served.served.server
+    assert server is not None and server.released
+    with pytest.raises(ValueError):
+        server.submit([1, 2], 1, key=0)
+    again = collected(served, second)
+    assert served.served.server is server and server.released
+    fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second)
+    for name, held in fresh.items():
+        np.testing.assert_array_equal(again[name], held, err_msg=name)
