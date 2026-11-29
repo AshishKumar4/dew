@@ -218,7 +218,21 @@ FORWARD_ONLY = ("cfg.epsilon",)
 """The seeded cases whose seeds hold their walk and not its gradient (SEEDED_CASES)."""
 
 
-def seeds(destination: Path) -> None:
+def reads_draws(name: str) -> bool:
+    """Whether seeded case `name`'s float32 walk reads its per-step draws: from one draw's initial state and
+    cotangent, its latents and VJP under the draws Dew's solver makes and under zeros differ."""
+    case, module = CASES[name], scheduler_module(CASES[name].scheduler)
+    case = replace(case, steps=SEEDED_STEPS.get(name, case.steps))
+    generator = torch.Generator().manual_seed(0)
+    initial, cotangent = (torch.randn(SEEDED_SHAPE, generator=generator) for _ in range(2))
+    noises = step_noise(SEEDED_SHAPE, STEPS, np.float64)
+    drawn = trajectory(module, case, initial, cotangent, torch.float32, noises)
+    still = trajectory(module, case, initial, cotangent, torch.float32,
+                       [np.zeros_like(noise) for noise in noises])
+    return any(not np.array_equal(drawn[leaf], still[leaf]) for leaf in drawn)
+
+
+def seeds(destination: Path, drawing: bool = False) -> None:
     """Each seeded case's walk over the seeds check 1 draws (`record_case`): a seed's initial state of
     SEEDED_SHAPE at the scheduler's `init_noise_sigma` and its cotangent, the float32 walk from it and the
     float64 one (`trajectory`: its latents and, outside FORWARD_ONLY, its VJP), each kept whole: Dew's
@@ -228,7 +242,9 @@ def seeds(destination: Path) -> None:
     (tests/diffusion_support.py's `source_walked`), over the case's steps or SEEDED_STEPS', which
     `<case>.steps` records. A thresholding case's draw
     clears its clip by `selection_margins.MARGIN` (`threshold_clearance`): a seed takes its first draw that
-    does (`selection_margins.clearing`)."""
+    does (`selection_margins.clearing`). With `drawing`, only the cases whose walk reads those draws
+    (`reads_draws`) are recorded again, every other case kept as `destination`'s recording holds it: what a
+    change of JAX's normal draws moves (JAX 0.12.1's accurate erf_inv)."""
     import diffusers
     import jax
 
@@ -240,7 +256,14 @@ def seeds(destination: Path) -> None:
     torch.set_num_threads(2)
     noises = step_noise(SEEDED_SHAPE, STEPS, np.float64)
     arrays: dict[str, np.ndarray] = {}
-    for name in SEEDED_CASES:
+    names = SEEDED_CASES
+    if drawing:
+        from reference_error import recording
+
+        names = tuple(name for name in SEEDED_CASES if reads_draws(name))
+        arrays = {key: value for key, value in recording(destination).items()
+                  if key != "provenance" and not any(key.startswith(f"{name}.") for name in names)}
+    for name in names:
         case, module = CASES[name], scheduler_module(CASES[name].scheduler)
         case = replace(case, steps=SEEDED_STEPS.get(name, case.steps))
         scheduler = getattr(module, case.scheduler)(**case.config)
@@ -280,7 +303,8 @@ def seeds(destination: Path) -> None:
         arrays.update(record_case(name, draw, evaluate, dew=jax.jit(walked)))
         arrays[f"{name}.steps"] = np.asarray(case.steps)
     version = diffusers.__version__
-    command = f"python tools/diffusers_source_reference.py seeds {destination}"
+    command = (f"python tools/diffusers_source_reference.py seeds {destination}"
+               + (" --drawing" if drawing else ""))
     save(destination, {**arrays, "provenance": provenance("diffusers", version, "cpu", command,
                                                           torch=torch.__version__)},
          reference=f"huggingface/diffusers {version}", license="Apache-2.0")
@@ -610,7 +634,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["rounding"]:
         rounding(Path(sys.argv[2]))
     elif sys.argv[1:2] == ["seeds"]:
-        seeds(Path(sys.argv[2]))
+        seeds(Path(sys.argv[2]), drawing="--drawing" in sys.argv[3:])
     elif sys.argv[1:2] == ["sde"]:
         sde(Path(sys.argv[2]))
     elif sys.argv[1:2] == ["cases"]:
