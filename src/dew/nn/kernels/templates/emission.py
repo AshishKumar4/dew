@@ -135,18 +135,25 @@ class Emitted:
         return sum(step is not None for step in self.stepped)
 
     def ended(self, unit: Callable[[Work], float], steps: float, programs: int) -> float:
-        """Its `programs`' walks' end trips in `unit` (`Role.ends`, `Role.only`: walks of a step a trip), each
-        program walking a walking warpgroup's equal share of `steps` (`read`'s): a program of two steps or
-        more its first and last trips' (`ends`), of one its one trip's (`only`), of none none; at a share
-        between, the programs of the counts about it in proportion (row 14298: both ends' corrections taken
-        from a program's one step, a walk of one trip a program priced below its one trip's work, below
-        none)."""
+        """Its `programs`' walks' end trips in `unit` (`Role.ends`, `Role.only`), each program walking a
+        walking warpgroup's equal share of `steps` (`read`'s), its trips as its role's walk marks them
+        (`Role.trips`): a program of two trips or more its first and last trips' (`ends`), of one its one
+        trip's (`only`), of none none; at a share between, the programs of the counts about it in proportion
+        (row 14298: both ends' corrections taken from a program's one step, a walk of one trip a program
+        priced below its one trip's work, below none)."""
         if not (self.walking and programs):
             return 0.0
         each = steps / (programs * self.walking)
-        both = min(max(each - 1.0, 0.0), 1.0)
-        one = min(max(each, 0.0), 1.0) - both
-        return programs * (unit(self.ends) * both + unit(self.only) * one)
+        total = 0.0
+        for role in self.roles:
+            if role.trips is None:
+                continue
+            offset, per = role.trips
+            trips = (each - offset) / per
+            both = min(max(trips - 1.0, 0.0), 1.0)
+            one = min(max(trips, 0.0), 1.0) - both
+            total += unit(role.ends) * both + unit(role.only) * one
+        return programs * total
 
     def read(self, at: int, steps: float, programs: int, tiles: float) -> float:
         """The bytes a launch's copies read of the buffer at `at` (`Work.device_reads`): its walk's reads,
@@ -190,12 +197,16 @@ class Role:
     their steps' (`walks`)."""
     ends: Work = dataclasses.field(default_factory=Work)
     """Its walks' first and last trips' work past two steady trips' (`_Counting.loop`, where a guard reads
-    which trip it is, each trip of the walk a step), a program's that walks two steps or more
-    (`Emitted.ended`). A walk whose trips mark other counts of steps (a drain trip marking none) takes its
-    ends in its work outside its walks (`fixed`), every program's."""
+    which trip it is), a program's that walks two trips or more (`Emitted.ended`)."""
     only: Work = dataclasses.field(default_factory=Work)
     """Its walks' one trip's work past a steady trip's (a range of one, `_ENDS`), a program's that walks one
-    step (`Emitted.ended`)."""
+    trip (`Emitted.ended`)."""
+    trips: tuple[float, float] | None = None
+    """How its walks' trips follow from the steps a program walks, `(offset, per)`: `(steps - offset) / per`
+    trips, its steady trip marking `per` steps and its first and last together `2 per + offset` (a walk of a
+    step a trip `(0, 1)`; one whose last trip marks none, a drain, `(-1, 1)`); None where it holds no ends.
+    Its walks' ends one mapping's: a walk of another's takes its ends in its work outside its walks
+    (`_Counting.joined`)."""
 
     def step(self, unit: Callable[[Work], float]) -> float | None:
         """One step of the role's walk in `unit` (a `Work` field's reading): the mean of its loops' steps
@@ -240,7 +251,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
             counting = _Counting(place, shared)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, counting.ends,
-                              counting.only))
+                              counting.only, counting.trips))
         return roles
 
     roles = counted()
@@ -799,6 +810,11 @@ def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
     return trips == 1 if at == "only" else trips >= 2
 
 
+def _past(work: Work, base: Work) -> Work:
+    """`work`'s units past `base`'s, its paths none (a walk's ends' corrections, `Role.ends`)."""
+    return dataclasses.replace(work + repeated(base, -1), chains=())
+
+
 def _least(reads: Sequence[tuple[float, ...]]) -> tuple[float, ...]:
     """Each buffer's least of `reads` (`Work.device_reads`' vectors, a buffer one reads none of its none): the
     reads every one of them makes."""
@@ -839,9 +855,11 @@ class _Counting:
         self.fixed = Work()
         self.walks: list[Work] = []
         self.tiled = Work()
-        # Its walks' end trips' work past steady ones' (`Role.ends`, `Role.only`).
+        # Its walks' end trips' work past steady ones' and how their trips follow from its steps (`Role.ends`,
+        # `Role.only`, `Role.trips`).
         self.ends = Work()
         self.only = Work()
+        self.trips: tuple[float, float] | None = None
         self.loops = [_Loop() for _ in range(loops)]
         # The variables the program's constants alone decide (`run`, `_static`), and the provenance of the
         # last body's outputs it ran.
@@ -1263,24 +1281,37 @@ class _Counting:
         self.ended(found, walks=True)
         if corrected:
             # Each end's trip in place of a steady one's, apart from the work outside its walks: a program's
-            # walk of two steps or more takes its first and last trips' (`ends`), one of one its one trip's
-            # (`only`), as many as its program walks (`Emitted.ended`); their paths its work's (`fixed`), as
-            # they always were. An end's reads none past every trip's bound: each trip's counted at the least.
-            # Only where every trip is a step are a program's trips its steps; else (a drain trip marking
-            # none, a trip marking two) every program's, as before (the review of K01-90).
-            stepwise = all(each.loops[-1].marks == 1
-                           for each in (steady, *(each for taken in ends.values() for each in taken)))
+            # walk of two trips or more takes its first and last trips' (`ends`), one of one its one trip's
+            # (`only`), as many as its program walks (`Emitted.ended`), its trips following from its steps by
+            # the steps each trip marks (`Role.trips`: a drain trip marking none; the review of K01-90); their
+            # paths its work's (`fixed`), as they always were. An end's reads none past every trip's bound:
+            # each trip's counted at the least.
+            def marked(at: str) -> float:
+                taken = ends.get(at)
+                return (sum(each.loops[-1].marks for each in taken) / len(taken) if taken
+                        else steady.loops[-1].marks)
+
+            per = steady.loops[-1].marks
+            corrections = {}
             for at in (*_PLACES[1:], "only"):
                 taken = _mean([each.loops[-1].work for each in ends[at]]) if ends.get(at) else found.work
-                past = _unread(taken) + repeated(_unread(found.work), -1)
-                if not stepwise:
-                    if at != "only":
-                        self.fixed = self.fixed + past
-                elif at == "only":
-                    self.only = self.only + dataclasses.replace(past, chains=())
-                else:
-                    self.fixed = self.fixed + Work(chains=past.chains)
-                    self.ends = self.ends + dataclasses.replace(past, chains=())
+                corrections[at] = _unread(taken) + repeated(_unread(found.work), -1)
+            both = corrections["first"] + corrections["last"]
+            self.fixed = self.fixed + Work(chains=both.chains)
+            trips = (marked("first") + marked("last") - 2 * per, per)
+            self.joined(_past(both, Work()), _past(corrections["only"], Work()), trips)
+
+    def joined(self, ends: Work, only: Work, trips: tuple[float, float] | None) -> None:
+        """Walk ends (`Role.ends`, `Role.only`) its trips' mapping `trips` holds, with the count's own where
+        theirs agree (or it holds none); where another mapping holds the count's, its first and last trips'
+        in its work outside its walks, every program's, and its one trip's none, as before row 14298."""
+        if trips is None:
+            return
+        if self.trips in (None, trips):
+            self.trips = trips
+            self.ends, self.only = self.ends + ends, self.only + only
+        else:
+            self.fixed = self.fixed + ends
 
     def warps(self, equation, values: list, given: list[bool]) -> None:
         """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`: tcgen05's load and
@@ -1308,7 +1339,7 @@ class _Counting:
                 self.shared.arrivals.left(counted.landing)
             self.fixed = self.fixed + counted.fixed
             self.tiled = self.tiled + counted.tiled
-            self.ends, self.only = self.ends + counted.ends, self.only + counted.only
+            self.joined(counted.ends, counted.only, counted.trips)
             if counted.walks:
                 steps.append(_mean(counted.walks))
             if self.loops:
@@ -1412,11 +1443,23 @@ class _Counting:
                 self.shared.arrivals.left(trial.landing)
             trials.append(trial)
         taken = most if index is not _ISSUED else functools.partial(_shared, issued=self.shared.issued)
-        # Outside every loop an arm's walk ends ride with its own work (every program's, as before), so the
-        # arms' envelope takes each arm's whole (the review of K01-90: enveloped apart, one arm's work beside
-        # another's ends).
-        self.fixed = self.fixed + taken([trial.fixed if self.loops else trial.held() + trial.ends
-                                         for trial in trials])
+        if self.loops:
+            self.fixed = self.fixed + taken([trial.fixed for trial in trials])
+        else:
+            # Outside every loop each arm's whole enveloped at each count of trips a program may walk (its
+            # work and its walk's ends: none, one trip, two or more), so the launch's blend of them takes an
+            # arm's whole, not one arm's work and another's ends (the review of K01-90); arms whose walks'
+            # trips follow their steps apart take their ends at two trips or more, every program's.
+            held = [trial.held() for trial in trials]
+            mappings = {trial.trips for trial in trials} - {None}
+            two = taken([each + trial.ends for each, trial in zip(held, trials, strict=True)])
+            if len(mappings) > 1:
+                self.fixed = self.fixed + two
+            else:
+                none = taken(held)
+                one = taken([each + trial.only for each, trial in zip(held, trials, strict=True)])
+                self.fixed = self.fixed + none
+                self.joined(_past(two, none), _past(one, none), next(iter(mappings), None))
         if any(trial.walks for trial in trials):
             self.walks.append(taken([_mean(trial.walks) if trial.walks else Work() for trial in trials]))
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
