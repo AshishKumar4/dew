@@ -163,7 +163,8 @@ def test_the_gpu_lane_runs_a_files_gpu_marked_tests_alone(tmp_path, lane):
     ("--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=1", "--a=2",
      "--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=2"),
     ("--a=1 --xla_dump_to='/logs/run", "--b=1", "--a=1 --xla_dump_to='/logs/run' --b=1"),
-    ('--xla_dump_to="/logs/a\\', "--b=1", '--xla_dump_to="/logs/a\\\\" --b=1')])
+    ('--xla_dump_to="/logs/a\\', "--b=1", '--xla_dump_to="/logs/a\\\\" --b=1'),
+    ('--xla_dump_to="/logs/end\\"', "--b=1", '--xla_dump_to="/logs/end\\"" --b=1')])
 def test_the_lanes_flags_replace_their_own_names_and_keep_the_rest_as_inherited(inherited, owned, set):
     """The lane's flags (`owned`) set over the inherited ones as XLA reads XLA_FLAGS
     (xla/parse_flags_from_env.cc, `_xla_flags.overridden`): each of its names replaces every inherited
@@ -171,7 +172,7 @@ def test_the_lanes_flags_replace_their_own_names_and_keep_the_rest_as_inherited(
     and all, a list flag's occurrences amending one another as stated (18:00Z audit C10); a quoted value
     holding spaces one flag; the lane's set before a span that is no flag, past which XLA reads nothing; a
     quoted value the flags end before its closing quote, which XLA ends there, closed before the lane's
-    (a trailing backslash kept as the one XLA reads), never swallowing them."""
+    (a trailing backslash and an escaped quote kept as the ones XLA reads), never swallowing them."""
     import lane_environment
 
     assert lane_environment.xla_flags.overridden(inherited, owned) == set
