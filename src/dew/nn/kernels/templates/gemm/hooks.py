@@ -199,17 +199,30 @@ def hook_forms(family) -> Mapping | None:
     return emission.forms_of(family.compiled_with(approx_math=APPROX_MATH))
 
 
+def _hook_bundle(dtype, target):
+    """The bundle a launch on `target` of operands of `dtype` issues its hooks on: its most capable
+    (`bundles.of`); None on a TPU core."""
+    from dew.nn.kernels.templates import bundles
+
+    return None if generation.tpu(target) else bundles.of(target.generation, dtype, stated=True)
+
+
+def _epilogue_layout(dtype, target):
+    """An epilogue's accumulator register layout for a launch on `target` of operands of `dtype`: its issuing
+    GPU bundle's (`_hook_bundle`) where it budgets registers, else None (a TPU core's, row 12038)."""
+    family = _hook_bundle(dtype, target)
+    return family.layout if family is not None and family.budgets_registers else None
+
+
 def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool:
     """`hooks.lowers` of `hook` on its `tiles` and its side tiles for a launch on `target` of operands of
-    `dtype`, on its most capable bundle (`bundles.of`; a TPU core's none): an `epilogue`'s accumulator in
-    the bundle's register layout where it budgets registers (`quantized.epilogue_layout`), a prologue's in
-    none, its special functions in the forms the launch compiles them in (`hook_forms`)."""
-    from dew.nn.kernels.templates import bundles
+    `dtype` (`_hook_bundle`): an `epilogue`'s accumulator in its register layout (`_epilogue_layout`,
+    `quantized.epilogue_layout`), a prologue's in none, its special functions in the forms the launch
+    compiles them in (`hook_forms`)."""
     from dew.nn.kernels.templates.gemm import quantized
 
-    family = None if generation.tpu(target) else bundles.of(target.generation, dtype, stated=True)
-    layout = family.layout if epilogue and family is not None and family.budgets_registers else None
-    with quantized.epilogue_layout(layout):
+    family = _hook_bundle(dtype, target)
+    with quantized.epilogue_layout(_epilogue_layout(dtype, target) if epilogue else None):
         return lowers(hook, (*tiles, *sides), target, None if family is None else hook_forms(family))
 
 
