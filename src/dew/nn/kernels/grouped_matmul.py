@@ -58,7 +58,7 @@ from .grouped_launch import INTERPRETED, _GroupedLaunch
 from .grouped_triton import Gmm, Tgmm, _gradient_sides, _product_sides
 from .templates import base, copies
 from .templates.gemm import tiling
-from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, sides_in_order
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms, sides_in_order
 from .templates.product import Product, eight
 
 if TYPE_CHECKING:
@@ -2156,12 +2156,9 @@ def resident(hooked: Sequence[tuple[base.Call, str]],
 
 def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
     """The special functions' forms the last launch `weighed` collected compiles its hooks' in, where it is a
-    Mosaic template's at a tile it derives: those of the compiler parameters its family compiles with
-    (`mosaic.Transport.compiled_with` at `mosaic_gpu.APPROX_MATH`), read as a kernel equation's are
-    (`emission.forms_of`); None for any other launch, or none (one MUFU an element,
-    `emission.operation_work`)."""
-    from .templates import emission
-    from .templates.gemm import mosaic_gpu, pricing
+    Mosaic template's at a tile it derives: its family's (`hook_forms`); None for any other launch, or
+    none (one MUFU an element, `emission.operation_work`)."""
+    from .templates.gemm import pricing
 
     launched = _mosaic_launch(hooked)
     if launched is None:
@@ -2171,8 +2168,7 @@ def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
     config = template.derived(ba, target)
     if config is None:
         return None
-    family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-    return emission.forms_of(family.compiled_with(approx_math=mosaic_gpu.APPROX_MATH))
+    return hook_forms(pricing.family_of(config, ba.arguments['tokens'].dtype, target))
 
 
 def _mosaic_launch(hooked: Sequence[tuple[base.Call, str]]

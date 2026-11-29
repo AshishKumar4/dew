@@ -23,7 +23,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Convolution repairs above their owner. [5665]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
 - The recurrence suite's wall: every case within CI's group target. [12429]
-- Attention tests to the bible's §6 and §7 test rules. [12432, 12778, 12873, 13489, 14246]
+- Attention tests to the bible's §6 and §7 test rules. [12432, 12778, 12873, 13489]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
 - Every consumer runs the template's program. [13741]
 - Log-linear bf16 training backward regression. [13750]

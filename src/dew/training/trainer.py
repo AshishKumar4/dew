@@ -865,7 +865,8 @@ class Trainer(Generic[Loss, Effects]):
         shardings, validation = self._validated(abstract)
         return Start(initializer, key, abstract, draw.through, draw.built, step, shardings, draw.replay,
                      validation.device_bytes, kept=stated is not None,
-                     numerics_admitted=known is not None and known.numerics_admitted)
+                     numerics_admitted=known is not None and known.numerics_admitted,
+                     training=None if known is None else known.training)
 
     def _placed(self, start: Start, *, positioned: bool
                 ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
@@ -925,8 +926,9 @@ class Trainer(Generic[Loss, Effects]):
         self._compiler.resume_rung(checkpoints._rung(resume))
         # At the rung it trained on, the run's computation is the checkpoint's or the resume is refused.
         refuse_other_computation(self, checkpoints, resume, numerics_admitted=start.numerics_admitted)
-        # The phases its checkpoint trained, which every later checkpoint of the run records (`read`).
-        self.phase_passes.resumed(checkpoints.training(resume))
+        # The phases its checkpoint trained, which every later checkpoint of the run records (`read`): as its
+        # run admitted them, where it read them (`Start.training`).
+        self.phase_passes.resumed(checkpoints.training(resume) if start.training is None else start.training)
         # The code and machine that wrote the step's data position, which decide none of its rows: warned of.
         wrote = checkpoints.environment(resume)
         if wrote is not None:
@@ -1694,7 +1696,8 @@ class Trainer(Generic[Loss, Effects]):
                     raise
                 differs = tuple(changed.differs)
         resumed = Resumed(step, position, differs,
-                          numerics_admitted=seeded is not None and seeded.numerics_admitted)
+                          numerics_admitted=seeded is not None and seeded.numerics_admitted,
+                          training=None if seeded is None else seeded.training)
         run.resumed = resumed
         return resumed
 
