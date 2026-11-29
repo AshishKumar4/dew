@@ -425,8 +425,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The tiles below `tile`'s area its launch would run (`completed(admits)`: the derivation's tile of
         those `admits` takes, completed as the launch completes its own, split where its walk takes a split),
         each smaller than the last, that load its busiest multiprocessor less than `tile` does (`_busiest`:
-        fewer products, and no more operand bytes through its shared memory): the walks a launch prices
-        beside its derived tile's (`_walk_seconds`), where `tile`'s dense product walked alone
+        fewer products, and no more operand bytes through its shared memory) and keep two consumers
+        resident on it where `tile` does: the walks a launch prices beside its derived tile's
+        (`_walk_seconds`), where `tile`'s dense product walked alone
         (`_walks_alone`), its last wave unbalanced (`balanced`), leaves a multiprocessor idle
         (`pricing.SplitWalk.idles`) on a family whose products run asynchronously
         (`Issuer.products_overlap`: warpgroup MMA's, tcgen05's), whose steps run at the walk's price; none
@@ -451,10 +452,17 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return []
         found, area = [], tile.block_m * tile.block_n
         products, moved = self._busiest(ba, tile, target, walked)
+        # No fewer consumer warpgroups resident on a multiprocessor than two, where the derived tile's are: a
+        # lone warpgroup waits on its own products and stores with none beside it to issue. On a GH200 a
+        # hybrid LM's 4096 x 1024 x 32 fused convert at 64 x 64, one consumer and one program, ran 2.21x its
+        # 256 x 64 two consumers' time, where the plain product at 64 x 64, two programs, ran 0.78x
+        # (M-NG-82u-gh200).
+        resident = min(2, tile.programs * tile.warpgroups)
         while (smaller := completed(lambda each, area=area: each.block_m * each.block_n < area)) is not None:
             area = smaller.block_m * smaller.block_n
             fewer, bytes_moved = self._busiest(ba, smaller, target)
-            if fewer < products and bytes_moved <= moved:
+            kept = smaller.programs * smaller.warpgroups >= resident
+            if fewer < products and bytes_moved <= moved and kept:
                 found.append(smaller)
         return found
 
