@@ -804,8 +804,8 @@ def test_a_warpgroup_waits_on_the_products_it_drains(allowed, waited):
 @pytest.mark.parametrize(("depth", "columns", "instructions"), [(64, 128, 4), (128, 128, 8), (64, 256, 4)])
 def test_a_warpgroup_products_instructions_each_take_an_issue_slot_of_each_of_its_warps(depth, columns,
                                                                                          instructions):
-    """A warpgroup product of 16-bit operands, its sums stored, issues its wgmma instructions, 64 rows, at most
-    256 columns and 16 of its depth each (PTX ISA's `wgmma.mma_async` shapes), every warp of its warpgroup
+    """A warpgroup product of 16-bit operands, its sums stored, issues its wgmma instructions, 64 rows, at
+    most 256 columns and 16 of its depth each (PTX ISA's `wgmma.mma_async` shapes), every warp of its warpgroup
     each: 128 lanes' issue slots an instruction (`Work.control`; row 14308: M-NA-41's executed SASS, 16
     HGMMAs a warp a step of a 64 x 128 tile at width 128, as this counts them), beside its tensor FLOPs. The
     kernel lowers for an H100 as counted."""
