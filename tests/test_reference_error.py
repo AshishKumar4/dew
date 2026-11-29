@@ -684,10 +684,11 @@ def test_a_float64_truth_runs_as_one_compiled_program():
 @pytest.mark.usefixtures("switched")
 def test_an_arm_of_dew_programs_compiles_them_as_the_gate_compiles_its_other_arm(monkeypatch):
     """Beside another Dew arm, an arm of Dew's own programs (`dew_programs`) runs with Dew's compile
-    seam holding WITHOUT_YNN open (`compiled_with`), so a program it compiles through the seam
-    (`dew.nn.kernels.options.program`) carries the option, and beside an arm `as_given` it runs as it
-    is; the seam adds nothing once the arm returns, and a run's own XLA flag for an option wins."""
-    from arm_forms import WITHOUT_YNN, _arms
+    seam holding the gate's switch open (`switched_off`, `compiled_with`), so a program it compiles
+    through the seam (`dew.nn.kernels.options.program`) carries its options, and beside an arm `as_given`
+    it runs as it is; the seam adds nothing once the arm returns, and a run's own XLA flag for an option
+    wins."""
+    from arm_forms import _arms, switched_off
     from reference_error import as_given, dew_programs
 
     from dew.nn.kernels import options
@@ -704,7 +705,7 @@ def test_an_arm_of_dew_programs_compiles_them_as_the_gate_compiles_its_other_arm
 
     mine, _ = _arms(programs, written)
     np.testing.assert_array_equal(mine(np.ones(3, np.float32)), 2 * np.ones(3, np.float32))
-    expected = WITHOUT_YNN if jax.default_backend() == "cpu" else {}
+    expected = switched_off() if jax.default_backend() == "cpu" else {}
     assert seen == [expected] and options.compiler_options() == {}
     mine, _ = _arms(programs, as_given(lambda x: np.asarray(x) * 2))
     mine(np.ones(3, np.float32))

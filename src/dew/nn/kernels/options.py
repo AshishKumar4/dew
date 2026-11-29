@@ -89,7 +89,8 @@ def merged(*options: Mapping[str, Option] | None) -> dict[str, Option]:
     """`options` in order, a later one's value of an option over an earlier one's, but for the passes a
     program compiles without (`DISABLED_PASSES`), to which each adds its own: a step's
     (`dew.training.memory.COLLECTIVES`' rematerialization) beside the compile seam's (`compiled_with`: the
-    accuracy gate's fusion), neither dropping the other."""
+    accuracy gate's fusion), neither dropping the other. The union never re-enables a pass: a later option
+    adds passes to those disabled and removes none."""
     found: dict[str, Option] = {}
     for given in options:
         for name, value in (given or {}).items():
