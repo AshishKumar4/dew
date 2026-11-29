@@ -1650,7 +1650,9 @@ class StackView:
             row = group.layers.index(layer)
             if _holds_keys(staged, group.keys):
                 return ('stages', *group.keys), tuple(int(at) for at in np.unravel_index(row, group.staged))
-            if _holds_keys(tree, group.keys):
+            # A pipeline's run lies under `stages` alone, its name within its stage: an entry of that name at
+            # the top is a layer's own (a run of one a stage names it `layers_0`) or another view's run.
+            if self.stages == 1 and _holds_keys(tree, group.keys):
                 return group.keys, (row,)
         return None
 
