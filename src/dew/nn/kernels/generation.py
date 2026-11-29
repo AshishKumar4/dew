@@ -139,6 +139,11 @@ class Choice(enum.StrEnum):
     scanned body; "plain" runs every layer unrolled."""
     LINEAR_CE = 'linear_ce'
     LOW_RANK = 'low_rank'
+    MEMORY_FORM = 'memory_form'
+    """How an in-context memory's call of rows of one document runs, decided without a selector
+    (`dew.nn.memory.InContextMemory`): "derived", the default, on its mini-batched form where the memory is
+    one (`dew.nn.kernels.recurrence_inner`) and on its general path otherwise; "form" on its form, refusing a
+    call the form cannot take; "general" on its general path."""
     MERGE = 'merge'
     """How a split walk's slices merge (`dew.nn.kernels.templates.merged`), decided without a selector:
     "mosaic", Mosaic GPU's launch, or "triton", Pallas Triton's (the default `merged._uses_mosaic` states)."""
@@ -163,7 +168,8 @@ CHOICES = frozenset(choice.value for choice in Choice)
 
 SITE_KERNELS: dict[Choice, frozenset[str]] = {Choice.NARROW_COPIES: frozenset({'on', 'off'}),
                                                Choice.LAYER_SCAN: frozenset({'plain', 'scanned'}),
-                                               Choice.MERGE: frozenset({'mosaic', 'triton'})}
+                                               Choice.MERGE: frozenset({'mosaic', 'triton'}),
+                                               Choice.MEMORY_FORM: frozenset({'derived', 'form', 'general'})}
 """The kernels of each choice a site decides without a selector (`chosen_kernel`), which `chosen` names
 among: a selector's are its op's own, which its selection refuses a name outside of (`selection.select`);
 one of these a site reads by name alone, a misspelt name read as not its kernel (`narrow_copies="of"`,

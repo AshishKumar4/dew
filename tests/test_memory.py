@@ -124,32 +124,105 @@ def test_the_chunk_parallel_memory_is_the_token_by_token_one(name):
                     truth_fn=written(module, dtype=jnp.float64))
 
 
-def test_a_one_document_ttt_memory_alone_runs_the_mini_batched_kernel():
-    """A TTT-Linear memory's call of rows of one document runs its mini-batched kernel (its program holds the
-    kernel's scope, `memory.MINI_BATCHED`), and a packed call, a call under a method interceptor and a Titans
-    memory's call take the general path, whose programs hold none (train 1495's review: the route's tests
-    held its numbers, which the general path meets too)."""
-    from dew.nn.memory import MINI_BATCHED
-    from dew.nn.programs import equations
+def formed(run):
+    """`run` with an in-context memory's call of one document chosen onto its mini-batched form
+    (`generation.Choice.MEMORY_FORM`), which refuses a call the form cannot take: a site's arm that runs the
+    form, configured, not derived."""
+    from dew.nn.kernels import generation
 
-    def routed(module, *call, intercepted=False):
-        x, params = drawn(module)(0)
+    def chosen(*args):
+        with generation.chosen(memory_form="form"):
+            return run(*args)
+    return chosen
 
-        def run(params, x):
-            if not intercepted:
-                return module.apply(params, x, *call)
-            with nn.intercept_methods(lambda next_fun, args, kwargs, context: next_fun(*args, **kwargs)):
-                return module.apply(params, x, *call)
 
-        program = jax.make_jaxpr(run)(params, x).jaxpr
-        return any(getattr(scope, "name", None) == MINI_BATCHED for equation in equations(program)
-                   for scope in equation.source_info.name_stack.stack)
+@pytest.mark.parametrize(("name", "call", "runs"), [("ttt_linear", "plain", True),
+                                                    ("titans_linear", "plain", True),
+                                                    ("ttt_linear", "intercepted", False),
+                                                    ("ttt_linear", "packed", False),
+                                                    ("ttt_mlp", "plain", False),
+                                                    ("delta_rule", "plain", False)],
+                         ids=["ttt_linear", "titans_linear", "ttt_linear intercepted", "ttt_linear packed",
+                              "ttt_mlp", "delta_rule"])
+def test_a_memory_chosen_onto_its_mini_batched_form_runs_it_or_refuses_the_call(name, call, runs):
+    """An in-context memory's call chosen onto its mini-batched form (`chosen(memory_form='form')`) runs it
+    where the call is one document's and the memory is one, TTT-Linear's and Titans' linear memory's (rows
+    1449 and 14199), and is refused (`KernelRefused`, Dew's forced-kernel contract) under a method
+    interceptor, over packed documents, for TTT-MLP's memory and for a linear memory's on the shared
+    recurrence, none of which the form takes; chosen onto the general path (`'general'`), every call runs
+    (audit C9, row 14242: the route was told by its private named scope; the forms theme's review: the
+    recurrence's call ran unrefused and a refusal was a bare ValueError)."""
+    from dew.kernels import KernelRefused
+    from dew.nn.kernels import generation
 
-    ttt = layer("ttt_linear")
-    assert routed(ttt)
-    assert not routed(ttt, packed(np.ones((ROWS, LENGTH), np.int32)))
-    assert not routed(ttt, intercepted=True)
-    assert not routed(layer("titans_linear"))
+    module = layer(name)
+    x, params = drawn(module)(0)
+    called = (packed(np.ones((ROWS, LENGTH), np.int32)),) if call == "packed" else ()
+
+    def run(params, x):
+        if call != "intercepted":
+            return module.apply(params, x, *called)
+        with nn.intercept_methods(lambda next_fun, args, kwargs, context: next_fun(*args, **kwargs)):
+            return module.apply(params, x)
+
+    with generation.chosen(memory_form="general"):
+        jax.eval_shape(run, params, x)
+    if runs:
+        jax.eval_shape(formed(run), params, x)
+        return
+    with pytest.raises(KernelRefused):
+        jax.eval_shape(formed(run), params, x)
+
+
+def test_a_decode_chosen_onto_the_mini_batched_form_is_refused_before_its_cache():
+    """A cached call (a decode token) of Titans' linear memory chosen onto its mini-batched form, which takes
+    no cached call, is refused (`KernelRefused`) before it reads the cache, none of which the call opened
+    (the forms theme's review: the cache was read first and a missing collection raised Flax's error)."""
+    from dew.kernels import KernelRefused
+
+    module = layer("titans_linear")
+    x = jnp.zeros((1, 1, WIDTH), jnp.float32)
+    params = module.init(jax.random.key(0), x)
+    with pytest.raises(KernelRefused):
+        formed(module.apply)(params, x, MixerCall(decode=True))
+
+
+def test_a_memory_whose_target_the_form_cannot_read_runs_its_general_path():
+    """Titans' linear memory of one head of one feature over a stream of width two, its values unprojected:
+    its loss broadcasts the memory's one-wide output against the two-wide target, which the mini-batched form
+    does not compute, so a call of one document runs its general path, exactly as chosen onto it, and chosen
+    onto the form is refused (the forms theme's review: the form took the call and its broadcast of the
+    keys to the target's width raised)."""
+    from dew.kernels import KernelRefused
+    from dew.nn.kernels import generation
+
+    module = layer("titans_linear").clone(heads=1, head_features=1, project_value=False)
+    x = jnp.asarray(np.random.default_rng(14199).standard_normal((1, LENGTH, 2)), jnp.float32)
+    params = module.init(jax.random.key(0), x)
+    with generation.chosen(memory_form="general"):
+        general = module.apply(params, x)
+    np.testing.assert_array_equal(np.asarray(module.apply(params, x)), np.asarray(general))
+    with pytest.raises(KernelRefused):
+        formed(module.apply)(params, x)
+
+
+def test_a_mini_batched_memory_broadcasts_an_unprojected_value_as_its_general_path_does():
+    """TTT-Linear's memory of one head of two features over a stream of width one, its values unprojected (the
+    stream's one feature): a call of one document runs its form, the values the stream's feature broadcast
+    over the head's width as the general path's loss broadcasts it, on par with the token path over
+    the same rows packed against that path in float64 (check 1), where the form refused values `[B, S, 1, 1]`
+    beside keys `[B, S, 1, 2]` (train 1519's review)."""
+    module = layer("ttt_linear").clone(heads=1, head_features=2, project_value=False)
+    init = jax.jit(lambda key: nn.unbox(module.init(key, jnp.zeros((1, LENGTH, 1)))))
+
+    def draw(seed: int):
+        x = np.random.default_rng([1519, seed]).standard_normal((ROWS, LENGTH, 1)).astype(np.float32)
+        return x, jax.tree.map(np.asarray, init(jax.random.key(seed)))
+
+    by_tokens = packed(np.ones((ROWS, LENGTH), np.int32))
+    assert_as_exact(formed(applied(module)), applied(module, by_tokens), draw,
+                    "ttt_linear, its value unprojected", seeds=MEMORY_SEEDS,
+                    truth_fn=applied(module.clone(dtype=jnp.float64), by_tokens))
 
 
 @pytest.mark.parametrize("name", ["ttt_linear"])
@@ -195,11 +268,11 @@ PADDED = ((np.arange(LENGTH)[None] >= np.asarray([0, 1, 3, 0, 5, 2, 0, 7])[:, No
 
 @pytest.mark.parametrize("name", ["ttt_linear", "titans_linear"])
 def test_a_mini_batched_memory_reads_padded_rows_as_the_token_path_does(name):
-    """Rows of one document padded left and right (`PADDED`, a `valid` mask) run on TTT-Linear's
-    mini-batched kernel and Titans' chunked path, their real tokens compacted and their chunks counted from
-    each row's first real token, and
-    read every real token as the token path does over the same rows packed (pads a segment of none), on
-    par against that path in float64 (check 1); a padding token's readout is no real token's."""
+    """Rows of one document padded left and right (`PADDED`, a `valid` mask) run on the memory's
+    mini-batched form, chosen (`formed`: TTT-Linear's, Titans' linear memory's, rows 1449 and 14199), their
+    real tokens compacted and their chunks counted from each row's first real token, and read every real
+    token as the token path does over the same rows packed (pads a segment of none), on par against that
+    path in float64 (check 1); a padding token's readout is no real token's."""
     module = layer(name)
     valid = jnp.asarray(PADDED)
     by_mask = MixerCall(metadata=AttentionMetadata(coordinates=coordinates(valid=valid)))
@@ -208,7 +281,7 @@ def test_a_mini_batched_memory_reads_padded_rows_as_the_token_path_does(name):
     def real(run):
         return jax.jit(lambda x, params: jnp.where(valid[..., None], run(x, params), 0))
 
-    assert_as_exact(real(applied(module, by_mask)), real(applied(module, by_tokens)), drawn(module),
+    assert_as_exact(formed(real(applied(module, by_mask))), real(applied(module, by_tokens)), drawn(module),
                     f"{name} padded", seeds=MEMORY_SEEDS,
                     truth_fn=real(applied(layer(name, dtype=jnp.float64), by_tokens)))
 
@@ -216,9 +289,9 @@ def test_a_mini_batched_memory_reads_padded_rows_as_the_token_path_does(name):
 @pytest.mark.parametrize("name", ["ttt_linear", "titans_linear"])
 def test_a_mini_batched_memorys_gradients_are_the_token_paths(name):
     """The gradients of a linear memory's stream and of every parameter under a cotangent at its real tokens,
-    over rows padded left and right (`PADDED`) of one document (TTT-Linear's on its mini-batched kernel), are
-    the token path's over the same rows packed, on par against that path in float64 (check 1): the route
-    differentiates as the general path does."""
+    over rows padded left and right (`PADDED`) of one document, its mini-batched form chosen (`formed`), are
+    the token path's over the same rows packed, on par against that path in float64 (check 1): the form
+    differentiates as the general path does (Titans' linear memory's, row 14199)."""
     module = layer(name)
     valid = jnp.asarray(PADDED)
     by_mask = MixerCall(metadata=AttentionMetadata(coordinates=coordinates(valid=valid)))
@@ -236,18 +309,19 @@ def test_a_mini_batched_memorys_gradients_are_the_token_paths(name):
 
         return jax.jit(with_gradients(real))
 
-    assert_as_exact(run(module, by_mask), run(module, by_tokens), draw_with_cotangent, f"{name} gradients",
-                    seeds=SEEDS[f"{name} gradients"], truth_fn=run(layer(name, dtype=jnp.float64), by_tokens))
+    assert_as_exact(formed(run(module, by_mask)), run(module, by_tokens), draw_with_cotangent,
+                    f"{name} gradients", seeds=SEEDS[f"{name} gradients"],
+                    truth_fn=run(layer(name, dtype=jnp.float64), by_tokens))
 
 
 @pytest.mark.mesh(devices=2)
 def test_a_mini_batched_memory_with_its_weights_placed_apart_is_as_exact_on_an_explicit_mesh():
     """A TTT-Linear memory of one head on two devices of an Explicit tensor axis, its head's memory split by
     its outputs (`head_0/down/kernel` placed `P(None, 'tensor')`) and its bias whole: over a call of one
-    document, which its mini-batched kernel takes, its output and the gradients of its stream and every weight
-    are the unsplit call's, on par against float64 (check 1), where the route joined the memory and its bias
-    into the op's one state as they were placed and the concatenation refused their two placements (train
-    1517's review)."""
+    document on its mini-batched form (chosen, `formed`), its output and the gradients of its stream and every
+    weight are the unsplit call's, on par against float64 (check 1), where the route joined the memory and its
+    bias into one state as they were placed and the concatenation refused their two placements (train 1517's
+    review)."""
     from flax import traverse_util
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
     from reference_error import as_given
@@ -261,7 +335,7 @@ def test_a_mini_batched_memory_with_its_weights_placed_apart_is_as_exact_on_an_e
     def memory_kernel(path: tuple) -> bool:
         return "head_0" in path and path[-2:] == ("down", "kernel")
 
-    unsplit = run(module)
+    unsplit = formed(run(module))
 
     @as_given
     def split(x, params, cotangent):
@@ -341,23 +415,21 @@ def test_a_mini_batched_memorys_layer_norm_takes_its_epsilon_as_its_general_path
 
 def linear_residual_memory(bias: bool, epsilon: float, chunk: int, rate: float) -> InContextMemory:
     """One head's linear residual memory over a width of two, its layer norm slow, unprojected queries and
-    keys beside projected values, at a constant rate: TTT-Linear's form with its `bias`, whose call of one
-    document runs on its mini-batched kernel, and Titans' without, whose call runs its chunked path."""
+    keys beside projected values, at a constant rate: TTT-Linear's form with its `bias` and Titans' without,
+    each of whose calls of one document runs on its mini-batched form."""
     return InContextMemory(network=ResidualMemory(hidden=None, norm=True, bias=bias, epsilon=epsilon),
                            slow=("norm",), project_query=False, project_key=False, output=False, chunk=chunk,
                            learning_rate=Gate(value=rate))
 
 
 def mini_batched_and_general(module: InContextMemory, params, x: jax.Array) -> tuple[np.ndarray, np.ndarray]:
-    """A call of one document on the memory's mini-batched kernel, and under a method interceptor that
-    passes every call through on its general path, whose chunk holds its steps apart from the state it
-    entered (`dense.watched_or_owned`)."""
-    def passing(next_fun, args, kwargs, context):
-        return next_fun(*args, **kwargs)
+    """A call of one document on the memory's mini-batched form and on its general path, whose chunk holds
+    its steps apart from the state it entered, each chosen (`generation.Choice.MEMORY_FORM`)."""
+    from dew.nn.kernels import generation
 
-    with nn.intercept_methods(passing):
+    with generation.chosen(memory_form="general"):
         general = module.apply(params, x)
-    return np.asarray(module.apply(params, x)), np.asarray(general)
+    return np.asarray(formed(module.apply)(params, x)), np.asarray(general)
 
 
 @pytest.mark.parametrize("bias", [True, False])
@@ -383,9 +455,9 @@ def test_a_one_document_memory_keeps_the_steps_below_its_entering_states_last_pl
     """Four tokens of one mini-batch, each stepping a linear memory (TTT-Linear's with its bias, Titans'
     without) whose entries are 2^25 by about 0.98, less than half their last place: the memory holds their
     sum apart from the state the mini-batch entered, as its general path holds a chunk's steps, so the last
-    token reads `2^25 -+ 4` and its readout's layer norm `[1, -1]` on its mini-batched kernel (TTT-Linear's;
-    Titans' form takes the general path) as on its general path (79g's review: the kernels stepped the
-    rounded state token by token, every step rounded away, and read `[1, 0]`)."""
+    token reads `2^25 -+ 4` and its readout's layer norm `[1, -1]` on its mini-batched form (TTT-Linear's,
+    Titans', row 14199) as on its general path (79g's review: the kernels stepped the rounded state token by
+    token, every step rounded away, and read `[1, 0]`)."""
     module = linear_residual_memory(bias=bias, epsilon=1e-6, chunk=4, rate=2.0**-10)
     x = jnp.asarray([[[1.0, 0.0]] * 4], jnp.float32)
     params = jax.tree.map(jnp.zeros_like, module.init(jax.random.key(0), x))
