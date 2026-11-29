@@ -33,6 +33,7 @@ from jax._src.pallas.triton import core as triton_core
 from jax._src.state import primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
+from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 from jax.experimental.mosaic.gpu.mma import MMALayouts
 
 from dew.nn import derivatives, division, programs
@@ -648,13 +649,15 @@ def _copied(equation) -> int:
 
 
 def _multicast(equation, cluster: Mapping[str, int]) -> int:
-    """The CTAs a copy into shared memory is multicast among: a collective load no leader tracks (a ring's
-    `multicast`), each CTA along its `collective_axes` loading its share of the block into every one's
-    shared memory, as Mosaic GPU's launch context splits it (`LaunchContext._prepare_tma`), along the axes a
-    count's `cluster` holds; 1 for any other copy (a leader-tracked one each CTA's own partition or the
-    whole, replicated)."""
+    """The CTAs a copy into shared memory is multicast among: a collective load not partitioned (a ring's
+    `multicast`, or one its leader tracks replicated), each CTA along its `collective_axes` loading its share
+    of the block into every one's shared memory, as Mosaic GPU's launch context splits it
+    (`LaunchContext._prepare_tma`), along the axes a count's `cluster` holds; 1 for any other copy (a
+    partitioned one's destination each CTA's own part; the review of K01-88: a replicated one is
+    multicast)."""
     params = equation.params
-    if equation.primitive is not gpu.copy_gmem_to_smem_p or params.get("leader_tracked") is not None:
+    if (equation.primitive is not gpu.copy_gmem_to_smem_p
+            or isinstance(params.get("leader_tracked"), CopyPartition.PARTITIONED)):
         return 1
     axes = params.get("collective_axes") or ()
     return math.prod(cluster.get(axis, 1) for axis in ((axes,) if isinstance(axes, str) else axes))
@@ -694,8 +697,9 @@ type _Bound = int | np.integer | _Same
 @dataclasses.dataclass(frozen=True)
 class _Place:
     """A data-decided loop's trip counter (a `fori_loop`'s) as one of its trips holds it, `plus` past it: its
-    first trip (`at` "first"), its last ("last") or one between ("steady"), at its `parity`; `start` and
-    `stop` its range's bounds as the count holds them. A step's guard on its place (`index == lo`,
+    first trip (`at` "first"), its last ("last"), one between ("steady") or the one trip of a range of one
+    ("only": its first and its last), at its `parity`; `start` and `stop` its range's bounds as the count
+    holds them. A step's guard on its place (`index == lo`,
     `index + 1 < hi`: a walk's first step opening its own slots, every step but the last reading the next's,
     `rings.Slots`) and on its parity (`index % 2`: the accumulator of two a step issues ahead into) read
     concretely at each."""
@@ -715,10 +719,10 @@ class _Place:
         its parity; None otherwise."""
         if primitive is lax.eq_p and self.plus == 0 and other == self.start:
             self.consulted.add("at")
-            return self.at == "first"
+            return self.at in ("first", "only")
         if primitive is lax.lt_p and self.plus == 1 and other == self.stop:
             self.consulted.add("at")
-            return self.at != "last"
+            return self.at not in ("last", "only")
         if primitive is lax.rem_p and other == 2:
             self.consulted.add("parity")
             return (self.parity + self.plus) % 2
@@ -726,8 +730,39 @@ class _Place:
 
 
 _PLACES = ("steady", "first", "last")
-"""The trips a data-decided loop's guards on its place tell apart (`_Place`), its steady trip first, each
-counted at either parity and their mean taken."""
+"""The trips a data-decided loop's guards on its place tell apart (`_Place`) whose work a walk counts, its
+steady trip first, each counted at the parities it may take and their mean taken (`_parities`)."""
+
+_ENDS = ("first", "last", "only")
+"""The trips of a data-decided loop past its steady one (`_Place`): its first, its last, and the one trip of a
+range of one, each of whose accesses touch (`Emitted.touched`) and whose reads bound every trip's
+(`_least`)."""
+
+
+def _parities(at: str, start: _Bound, stop: _Bound) -> tuple[int, ...]:
+    """The parities a trip `at` of a range from `start` to `stop` may take (`_Place.parity`, its index's): a
+    first trip's or a range of one's its start's, a last trip's its stop's less one, where the count holds
+    that bound; either where it does not (the review of K01-88: an odd first trip of a range from 0 read a
+    buffer no run reads)."""
+    bound = start if at in ("first", "only") else stop - 1 if programs.integral_scalar(stop) else None
+    return (int(bound) % 2,) if programs.integral_scalar(bound) else (0, 1)
+
+
+def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
+    """Whether a range from `start` to `stop` may take a trip `at` (`_ENDS`): a first and a last one where it
+    may run two trips or more, its one where it may run one; any where the count holds no bound."""
+    if not (programs.integral_scalar(start) and programs.integral_scalar(stop)):
+        return True
+    trips = int(stop) - int(start)
+    return trips == 1 if at == "only" else trips >= 2
+
+
+def _least(works: Sequence[Work]) -> tuple[float, ...]:
+    """Each buffer's least reads among `works` (`Work.device_reads`, a buffer one reads none of its none): the
+    reads every one of them makes."""
+    width = max((len(work.device_reads) for work in works), default=0)
+    return tuple(min(work.device_reads[at] if at < len(work.device_reads) else 0.0 for work in works)
+                 for at in range(width))
 
 
 class _Counting:
@@ -1140,28 +1175,34 @@ class _Counting:
         # other trips' places.
         steady = trip("steady", 0)
         odd = trip("steady", 1) if "parity" in consulted else steady
-        # Its reads a bound every run makes (`Work.device_reads`): a trip that read its place or parity reads
-        # as they decide, one trip may be every place at once, and a loop no walk marks counts its one trip
-        # where it stands, which may never run where its data decides its trips: such a loop's count none.
         marked = steady.loops[-1].marks > 0 or steady.loops[-1].tiles > 0
-        unread = bool(consulted) or not (marked or (ranged is not None and _runs(*ranged[1:3])))
+        # The first and last trips of a walk each take their own work in place of a steady one's, where a
+        # guard read which trip it is (`corrected`, their landings left for the next count's waits).
+        corrected = ranged is not None and steady.loops[-1].marks > 0 and not self.loops
+        # Each end's trips (`_ENDS`: its first, its last and its one, each at the parities it may take), where
+        # a guard read which trip it is: their accesses touch, which no count of its work takes (a buffer its
+        # first trip alone reads: the review of k01-86; its odd last trip alone: Train 1527's review, K-F3).
+        ends = {at: [trip(at, parity, landing=corrected and at != "only")
+                     for parity in _parities(at, *ranged[1:3])]
+                for at in _ENDS if "at" in consulted and ranged is not None and _takes(at, *ranged[1:3])}
+        # Its reads a bound every run makes (`Work.device_reads`): each buffer's least over every trip it may
+        # take, its place's and parity's as they decide (one trip may be every place at once); none where it
+        # may never run (a loop no walk marks counts its one trip where it stands, which may run none where
+        # its data decides its trips). A walk nested in a trip that read its place reads none (the review of
+        # K01-88: every read of a trip that read its place had counted none).
+        runs = marked or (ranged is not None and _runs(*ranged[1:3]))
+        trials = [steady, odd, *(each for taken in ends.values() for each in taken)]
+        reads = _least([each.loops[-1].work for each in trials]) if runs else ()
         self.fixed = self.fixed + steady.fixed
-        self.walks.extend(_unread(walk) if unread else walk for walk in steady.walks)
-        work = _mean([steady.loops[-1].work, odd.loops[-1].work])
-        found = _Loop(_unread(work) if unread else work, steady.loops[-1].marks, steady.loops[-1].tiles)
+        self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
+        work = dataclasses.replace(_mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
+        found = _Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles)
         self.ended(found, walks=True)
-        if ranged is not None and found.marks and not self.loops:
-            # The first and last trips each take their own work in place of a steady one's.
+        if corrected:
+            # An end's reads none past every trip's bound: each trip's counted at the least.
             for at in _PLACES[1:]:
-                taken = (_mean([trip(at, parity).loops[-1].work for parity in (0, 1)]) if "at" in consulted
-                         else found.work)
-                self.fixed = self.fixed + (_unread(taken) if unread else taken) + repeated(found.work, -1)
-        elif "at" in consulted:
-            # Its first and last trips' accesses at either parity, which no count of its work takes (a buffer
-            # its first trip alone reads: the review of k01-86; one its odd last trip alone reads: Train
-            # 1527's review, K-F3).
-            for at, parity in itertools.product(_PLACES[1:], (0, 1)):
-                trip(at, parity, landing=False)
+                taken = _mean([each.loops[-1].work for each in ends[at]]) if ends.get(at) else found.work
+                self.fixed = self.fixed + _unread(taken) + repeated(_unread(found.work), -1)
 
     def warps(self, equation, values: list, given: list[bool]) -> None:
         """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`: tcgen05's load and
