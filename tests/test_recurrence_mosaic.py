@@ -1119,6 +1119,18 @@ def test_the_template_refuses_a_skip_beside_the_delta_rule(product):
         jax.eval_shape(traced, *operands)
 
 
+def refused_ladder(identity: str, bound, tiles: mainloop.Tiles, kernels) -> list[mainloop.Tiles]:
+    """`tiles` and each rung of its ladder (`Mosaic.rungs`) refused for `kernels`, as a compile spilling them
+    at every rung refuses it (`tuning.KernelOp._climbed`): each rung's refusal recorded before the walk asks
+    the next, which steps the kernels its rung's own compile refused. Its rungs, in order."""
+    report.refuse([(identity, tiles, kernels)])
+    rungs = []
+    for rung in template.MOSAIC.rungs(bound, tiles):
+        report.refuse([(identity, rung, kernels)])
+        rungs.append(rung)
+    return rungs
+
+
 def _route_loss(options: dict):
     """A loss over the chunked op's route to the template (`recurrence_chunk.template_rule`) under `options`,
     as a training step takes its output and final memory."""
@@ -1150,8 +1162,11 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
         shallower = dataclasses.replace(tiles, stages=tiles.stages - 1)
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
         spilled, identity = {'recurrence_reverse'}, report._identity(template.MOSAIC, bound, target)
+        # The ladder a compile spilling the reverse walk at every rung walks, in a scope of its own whose
+        # refusals go with it: each history below is recorded whole in its own.
+        with report.refusals():
+            held, *upper, foot = refused_ladder(identity, bound, tiles, spilled)
         report.refuse([(identity, tiles, spilled)])
-        held, *upper, foot = template.MOSAIC.rungs(bound, tiles)
         # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
         report.refuse([(identity, foot, spilled)])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
@@ -1159,7 +1174,8 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
         report.refuse([(identity, held, {'recurrence_states'})])
         report.refuse([(identity, rung, spilled) for rung in upper])
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
-        report.refuse([(identity, held, spilled)])
+    with report.refusals(), generation.assumed('sm90'):
+        report.refuse([(identity, rung, spilled) for rung in (tiles, held, *upper, foot)])
         assert template.MOSAIC._refused(bound, shallower, target, training=True)
 
 
@@ -1204,8 +1220,7 @@ def test_a_refusal_under_the_remat_rung_reaches_the_route():
         # fewer (row 6855).
         while (tiles := template.MOSAIC.derived(bound, target)) is not None:
             names = {launch.name for launch in template.MOSAIC.launches(bound, tiles, target, backward=True)}
-            report.refuse([(identity, tiles, names)])
-            report.refuse([(identity, rung, names) for rung in template.MOSAIC.rungs(bound, tiles)])
+            refused_ladder(identity, bound, tiles, names)
         with pytest.raises(KernelRefused) as refused:
             named()
         assert refused.value.refusals[0].code == 'launch'
