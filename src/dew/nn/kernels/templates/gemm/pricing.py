@@ -489,14 +489,16 @@ class SplitWalk:
         its tiles take two accumulator turns (`turns`) and a program walks several (more than one wave),
         unsplit, each tile is stored while the next one's products fill the other turn: its products and its
         last wave's stores after them, or, the longer, its operands' reads and its stores at the memory's
-        one rate (row 14189). One wave stores after its products as one turn does, and a split's partials
-        and their sum pass after its walk."""
+        one rate (row 14189), its last wave's tiles' share of the stores drained (150 tiles over 148
+        multiprocessors drain 2 of them). One wave stores after its products as one turn does, and a split's
+        partials and their sum pass after its walk."""
         added = 2 * splits * self.passes + self.launch if splits > 1 else 0.0
         waves = unit_cost.spread(self.output * splits, self.wave)
         if self.turns < 2 or waves < 2 or splits > 1:
             return (self.walk(splits) + self.stored + added) * self.step_seconds
         products, stream = self._walked(splits)
-        return max(products + self.stored / waves, stream + self.stored) * self.step_seconds
+        drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
+        return max(products + drained, stream + self.stored) * self.step_seconds
 
     def underfills(self, splits: int) -> bool:
         """Whether the call's programs at `splits` slices a tile fill less than one wave, so its time is its
