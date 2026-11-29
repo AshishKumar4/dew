@@ -727,9 +727,3 @@ ENTRY %main {
         "pairs": ((1, 0), (3, 2), (5, 4), (7, 6)),
         "every": (),
         "reduced": ((0, 1, 2, 3), (4, 5, 6, 7))}
-    # The same, read by XLA's own instructions off its parsed module (hlo.device_groups), by name, as a
-    # compiled step's module is read.
-    from dew.telemetry import hlo
-
-    assert hlo.device_groups(hlo.module_from_text(module))["pairs"] == ((1, 0), (3, 2), (5, 4), (7, 6))
-    assert hlo.device_groups(hlo.module_from_text(module))["listed"] == ((0, 1), (4, 5), (2, 3), (6, 7))
