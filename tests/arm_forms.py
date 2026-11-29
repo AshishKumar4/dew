@@ -160,12 +160,25 @@ check 1 between the two across PARITY by host; without the fusions the verdicts 
 of different instruction sets, though the bits still part with the host (docs/performance.md, "The
 SSD kernel's host check 1 without YNNPACK"); and XLA:CPU's fusion choices are not Dew's (rows 4520, 4522).
 The empty list, not the documented `-individual_dot`, because compiler options take no such spelling and
-that one leaves a scan's reductions fused. The census (`CENSUS`) compiles without it (`switched_off`)."""
+that one leaves a scan's reductions fused. The switch takes it beside WITHOUT_FUSION; the census (`CENSUS`)
+compiles without either (`switched_off`)."""
+
+
+WITHOUT_FUSION = {"xla_disable_hlo_passes": "fusion"}
+"""XLA:CPU's compiler options with its instruction fusion off (the `fusion` pass): from JAX 0.12.1 it rounds
+one computation differently in each program it fuses it into (a square summed into its reduction or apart),
+so two Dew paths compiled apart part by an ulp a draw, and a paired check's ratio, its typical draw's 1.00,
+read tails a draw apart: test_in_backward's scanned step against its unrolled one was Inconclusive at 1280
+seeds (train 1533). Its fusions are XLA:CPU's choices, not Dew's, as YNNPACK's are (`WITHOUT_YNN`); each
+operation left unfused runs as a fusion of its own (XLA:CPU's fusion wrapper), so a program's count of
+fusions does not say whether this held. The census (`CENSUS`) compiles without it (`switched_off`)."""
 
 
 def switched_off() -> dict:
-    """WITHOUT_YNN, or none under the census (`CENSUS`), read when the gate compiles."""
-    return {} if os.environ.get(CENSUS) else WITHOUT_YNN
+    """WITHOUT_YNN and WITHOUT_FUSION, or none under the census (`CENSUS`), read when the gate compiles."""
+    from dew.nn.kernels.options import merged
+
+    return {} if os.environ.get(CENSUS) else merged(WITHOUT_YNN, WITHOUT_FUSION)
 
 
 def without_ynn(fn, **jit_options):
@@ -178,14 +191,16 @@ def without_ynn(fn, **jit_options):
     with the fusions, as they do. On the CPU lane its compiler options refuse to be nested in another
     jit, differentiated through or batched, so the gate compiles an arm whole; a site passes its arms
     as functions and never calls this. A caller's own compiler options take precedence over
-    WITHOUT_YNN's; `fn` already compiled so is returned as it is."""
+    the switch's, but for the passes it compiles without, which add to its (`options.merged`); `fn` already
+    compiled so is returned as it is."""
     from dew.nn.kernels.generation import placed_platform
+    from dew.nn.kernels.options import merged
 
     if getattr(fn, "without_ynn", False):
         return fn
     own = jit_options.get("compiler_options")
     if placed_platform() == "cpu":
-        jit_options["compiler_options"] = {**switched_off(), **(own or {})}
+        jit_options["compiler_options"] = merged(switched_off(), own)
     compiled = jax.jit(fn, **jit_options)
     compiled.without_ynn = True
     return with_own_options(compiled, own)
@@ -397,6 +412,8 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     rewrites, its products held from its fusions, the twin an accuracy claim bounds Dew's arm by,
     `_written_twin`), a `without_ynn`
     program from its own function; else with them, as Dew's arm is."""
+    from dew.nn.kernels.options import merged
+
     run = unrewritten if reference and not _declared(fn) else _as_is
     if isinstance(fn, _RunToRun):
         return _RunToRun(_compiled(fn.fn, compile, pairing, reference=reference, written=written), fn.why)
@@ -411,7 +428,7 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     if getattr(fn, "dew_programs", False):
         plain = _with_options(fn, options) if written else fn
         return run(plain) if compile is jax.jit else _Paired(
-            pairing, run(_with_options(fn, lambda: {**_switched_off_here(), **options()})), run(plain))
+            pairing, run(_with_options(fn, lambda: merged(_switched_off_here(), options()))), run(plain))
     if isinstance(fn, _Windowed):
         return _Windowed(_compiled(fn.fn, compile, pairing, reference=reference, written=written))
     if written:
