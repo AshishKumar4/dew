@@ -578,7 +578,7 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
     does, on par alike (review of row 12076's fix: finite values alone were checked); a loss that
     scoring a run twice updates it as unscanned too
     (`test_a_scanned_step_planned_in_its_backward_but_no_once_read_run_updates_as_unrolled`)."""
-    from arm_forms import as_given
+    from arm_forms import as_given, dew_programs
     from decision_support import decision_rows
     from test_stage_local import wide
 
@@ -638,10 +638,13 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
         return made[drawn]
 
     def stepped(*, scan: bool, exact: bool = False):
-        # Its stack scanned or a layer at a time, compiled and stepped under that choice (`stacked_as`).
+        # Its stack scanned or a layer at a time, compiled and stepped under that choice (`stacked_as`); the
+        # float64 truth as given, each other arm one of Dew's own programs, which the gate compiles beside the
+        # other as it compiles its own arms (`dew_programs`: without XLA:CPU's fusions, which JAX 0.12.1's
+        # rounds apart in each program; train 1533).
         compiled = []
 
-        @as_given
+        @(as_given if exact else dew_programs)
         @stacked_as("scanned" if scan else "plain")
         def run(drawn):
             if not compiled:
@@ -896,7 +899,7 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
     every `batches` of them each split in `split`, `objective`'s loss (`OBJECTIVES`), in `dtype`, clipped
     at `clip`, over a periodic stack where `periodic`, on two devices splitting its parameters, against
     one device's float64 unrolled step."""
-    from arm_forms import as_given
+    from arm_forms import as_given, dew_programs
     from test_stage_local import wide
 
 
@@ -932,10 +935,11 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
 
     def stepped(*, scan: bool, exact: bool = False):
         # Its stack scanned or a layer at a time, a bf16 step reading narrow copies, compiled and stepped
-        # under those choices (`under_kernels`).
+        # under those choices (`under_kernels`); the float64 truth as given, each other arm one of Dew's own
+        # programs (`dew_programs`), as the decision step's are.
         compiled = []
 
-        @as_given
+        @(as_given if exact else dew_programs)
         @under_kernels(layer_scan="scanned" if scan else "plain",
                        narrow_copies="on" if dtype == "bfloat16" and not exact else "off")
         def run(tokens, drawn):
