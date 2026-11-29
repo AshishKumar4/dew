@@ -704,8 +704,8 @@ def test_the_fused_router_holds_every_order(edge):
     # A seed's logits of three tokens over eight experts and their direction at the edge, and a cotangent of
     # the three outputs flattened.
     assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), EDGES[edge],
-                          f"the fused router {edge}", truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT,
-                          placement="local")
+                          f"the fused router {edge}", truth_fn=plain, plain_fn=plain,
+                          without=INTERPRETED_REMAT, placement="local")
 
 
 FLOAT32_LARGEST = float(np.finfo(np.float32).max)
