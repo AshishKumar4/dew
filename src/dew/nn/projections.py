@@ -270,12 +270,12 @@ def _handed_over(leaves: Sequence[_Array]) -> _Array:
     (`_through_host`), the packed leaf at their placement: they share one that leaves their last axis
     whole (`_placed_alike`), so each packed shard is its members' shards side by side. Host leaves, and a
     group of host and device members, concatenate on the host (`_concatenated`)."""
-    first = leaves[0]
-    if not all(isinstance(leaf, jax.Array) for leaf in leaves):
+    arrays = [leaf for leaf in leaves if isinstance(leaf, jax.Array)]
+    if len(arrays) != len(leaves):
         return _concatenated(leaves)
-    assert isinstance(first, jax.Array)
-    return _through_host(list(leaves), functools.partial(np.concatenate, axis=-1),
-                         (*first.shape[:-1], sum(np.shape(leaf)[-1] for leaf in leaves)), first.sharding)
+    first = arrays[0]
+    return _through_host(arrays, functools.partial(np.concatenate, axis=-1),
+                         (*first.shape[:-1], sum(leaf.shape[-1] for leaf in arrays)), first.sharding)
 
 
 def _handed_rows(rows: Sequence, shape: tuple[int, ...]):

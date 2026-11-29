@@ -337,7 +337,7 @@ def test_a_loaded_tasks_store_holds_its_runs_as_its_scan_reads_them():
 
     source = Path(__file__).resolve().parent / "fixtures" / "hf" / "llama-tiny"
     task = dew.pipeline(str(source), dtype="float32")
-    assert stacked_by_stage(task.variables["params"])
+    assert isinstance(task, TextGeneration) and stacked_by_stage(task.variables["params"])
     layered = stored_layers(task.model, task.variables)
     assert not (stacked := stacked_runs(task.model, layered, 2, held=task.placed)), stacked
 
