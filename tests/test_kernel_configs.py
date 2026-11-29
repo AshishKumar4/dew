@@ -677,6 +677,23 @@ class GemmCase(NamedTuple):
     case: support.KernelCase
 
 
+@pytest.mark.parametrize(("form", "block_n", "held"), [("paired swiglu forward", 128, False),
+                                                       ("paired swiglu forward", 64, True),
+                                                       ("paired forward", 128, True)])
+def test_an_sm100_swiglu_pairs_model_holds_the_next_chunks_loads_beside_its_hook(form, block_n, held):
+    """A paired SwiGLU's hook on sm100 runs on one tensor-memory chunk of both accumulators while the next
+    chunk's are loaded (`Tcgen05Issuer.chunks`): its two-chunk tile at one consumer (128 x 128), which spilled
+    28 bytes at its 248 registers under JAX 0.12.1.post4 where its model held 176, is past the registers its
+    model leaves a consumer; its one-chunk tile (128 x 64) and the unhooked pair's two-chunk tile, each of
+    which compiled spill-free there, within them (probe/gemm-pin4e 1cfed0f492, compile-only sm100)."""
+    (name, launch, args, options), = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3 gate"])
+                                      if call[0] == form]
+    tile = tiling.Tiles(128, block_n, 64, 3, 1, warpgroups=1, family="tcgen05")
+    with generation.assumed("sm100"):
+        ba = launch.bind(*args, **options)
+        assert launch.legal(ba, tile, generation.gpu_target()) == held, (name, launch.registers(ba, tile))
+
+
 def _gemm_mainloop_cases(generation_name: str, shape: str, *, every_consumer_count: bool = False,
                          form: str | None = None, settled: bool = False) -> list[GemmCase]:
     """Each GEMM Mosaic launch form a `generation_name` GPU runs at the projection `shape`
@@ -712,12 +729,13 @@ def _gemm_mainloop_cases(generation_name: str, shape: str, *, every_consumer_cou
                     residencies = dict.fromkeys((config.programs, 1))
                     # At the derived step's depth, else twice it.
                     depths = dict.fromkeys((config.block_k, 2 * config.block_k))
-                    # At more than one consumer, half the derived tile's columns first, else its own: two
-                    # consumers' registers are the scarce ones, so the contract's witness there is the form's
-                    # geometry with the fewest registers a consumer (sm120's two-consumer forward spills at
-                    # every 256-column tile of the derived one's search).
-                    widths = dict.fromkeys((config.block_n // 2, config.block_n) if consumers > 1
-                                           else (config.block_n,))
+                    # Half the derived tile's columns first, else its own: the contract's witness is the
+                    # form's geometry with the fewest registers a consumer, which a family's contract holds
+                    # wherever its derivation holds its tiles (sm120's two-consumer forward spills at every
+                    # 256-column tile of the derived one's search; under JAX 0.12.1.post4 an H100's
+                    # one-consumer gated kernel gradient at 64 x 256 spills 40 bytes at its 248 registers,
+                    # its model 226, where the derivation takes two consumers' 128 x 256: row 14297).
+                    widths = dict.fromkeys((config.block_n // 2, config.block_n))
                     staged = (_replaced(config, warpgroups=consumers, block_m=rows_, block_n=columns,
                                         block_k=depth, stages=stages, programs=programs,
                                         cluster=config.cluster if consumers > 1 else 1)
