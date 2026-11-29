@@ -1150,6 +1150,26 @@ def _holds_keys(tree: Mapping, keys: tuple[str, ...]) -> bool:
     return True
 
 
+def _written_at(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...], held: Mapping,
+                value: Mapping) -> dict:
+    """`tree` with the subtree `held` at `keys` written from `value`'s leaves at its own paths
+    (`layer_names.mapped_leaves`): replaced where `rows` is empty, else each leaf's row at `rows` written in
+    place, cast to the run's dtype."""
+    given = dict(mapped_leaves(value))
+    structure = jax.tree.structure(held, is_leaf=lambda node: not isinstance(node, Mapping))
+    own = jax.tree.unflatten(structure, [given[keys] for keys, _ in mapped_leaves(held)])
+
+    def row_written(stacked, leaf):
+        leaf = leaf.astype(stacked.dtype)[(None,) * len(rows)]
+        return jax.lax.dynamic_update_slice(stacked, leaf, (*rows, *(0,) * (leaf.ndim - len(rows))))
+
+    def written(node: Mapping, depth: int) -> dict:
+        if depth < len(keys) - 1:
+            return {**node, keys[depth]: written(node[keys[depth]], depth + 1)}
+        return {**node, keys[-1]: jax.tree.map(row_written, held, own) if rows else own}
+    return written(tree, 0)
+
+
 def _stacked_period(runs: Iterable[Mapping]) -> int:
     """The period a run stacked by stage on one stage was stacked by (`StackView.stage_form`), read off the
     subtrees `runs` that hold it, one a collection: a periodic run's held by position of its period
@@ -1586,39 +1606,42 @@ class StackView:
 
     def stored_layer(self, tree: Mapping, layer: int, part: str, prefix: str = 'layers_'):
         """Stored layer `layer`'s subtree `part` (its `mlp`) in `tree`, a collection's where the stack is
-        stored on one stage, read where `stored_at` finds it: the layer's own entry, or its row of the run
-        that holds it, taken with `index_in_dim` as `_leaf` takes a layer's."""
-        keys, rows = self._stored(tree, f'{prefix}{layer}')
-        held = functools.reduce(lambda node, key: node[key], keys, tree)[part]
-        return jax.tree.map(lambda leaf: functools.reduce(
+        stored on one stage, read where `tree` holds it (`_parts`): the layer's own entry, its row of the run
+        that holds it (`run_at`), taken with `index_in_dim` as `_leaf` takes a layer's, or both joined where
+        its leaves lie apart between them (a one-stage state's trained leaves stacked by stage, its frozen
+        ones on the layer beside them, joined into its parameters)."""
+        return functools.reduce(merge, [jax.tree.map(lambda leaf, rows=rows: functools.reduce(
             lambda leaf, row: jax.lax.index_in_dim(leaf, row, keepdims=False), rows, leaf), held)
+            for _, rows, held in self._parts(tree, f'{prefix}{layer}', part)])
 
     def with_stored_layer(self, tree: Mapping, layer: int, part: str, value, prefix: str = 'layers_') -> dict:
-        """`tree` with stored layer `layer`'s subtree `part` replaced by `value`, written where
-        `stored_layer` reads it: a run's row in place, cast to the run's dtypes, its other rows as
-        stored."""
-        keys, rows = self._stored(tree, f'{prefix}{layer}')
+        """`tree` with stored layer `layer`'s subtree `part` replaced by `value`, each leaf written where
+        `stored_layer` read it: on the layer's own entry, or at its row of a run in place, cast to the run's
+        dtypes, its other rows as stored."""
+        for keys, rows, held in self._parts(tree, f'{prefix}{layer}', part):
+            tree = _written_at(tree, (*keys, part), rows, held, value)
+        return dict(tree)
 
-        def row_written(stacked, leaf):
-            leaf = leaf.astype(stacked.dtype)[(None,) * len(rows)]
-            return jax.lax.dynamic_update_slice(stacked, leaf, (*rows, *(0,) * (leaf.ndim - len(rows))))
+    def _parts(self, tree: Mapping, layer: str, part: str
+               ) -> list[tuple[tuple[str, ...], tuple[int, ...], Mapping]]:
+        """Each place `tree` holds some of stored layer `layer`'s `part`, its own entry's first: the keys down
+        to the subtree that holds it, the row's indices there (`run_at`; none on its own entry), and `part`'s
+        subtree there."""
+        places = [*([((layer,), ())] if layer in tree else []), *filter(None, [self.run_at(tree, layer)])]
+        found = [(keys, rows, node[part]) for keys, rows in places
+                 if part in (node := functools.reduce(lambda node, key: node[key], keys, tree))]
+        if not found:
+            raise ValueError(f"no stored layer holds {layer}'s {part}")
+        return found
 
-        def written(node: Mapping, depth: int) -> dict:
-            if depth < len(keys):
-                return {**node, keys[depth]: written(node[keys[depth]], depth + 1)}
-            return {**node, part: jax.tree.map(row_written, node[part], value) if rows else value}
-        return written(tree, 0)
-
-    def stored_at(self, tree: Mapping, layer: str) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
+    def run_at(self, tree: Mapping, layer: str) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
         """Where `tree`, a collection's subtree where the stack is stored on one stage, holds stored layer
-        `layer` (`layers_5`): the keys down to the subtree holding its leaves and its row's index along each
-        of their leading axes, None where it holds none. Its own entry has none; a run held as the scan
-        reads it (`stack`: a bank, a decode cache opened so) has the layer's row in it, a periodic run's at
-        its position's repeat (`_stacked_periods`); a run a one-stage state holds stacked by stage
-        (`stage_form`) has the one stage's index before it (`staged_shape`). Every form is read off the one
-        enumeration of the view's groups (`_stacked_groups`)."""
-        if layer in tree:
-            return (layer,), ()
+        `layer` (`layers_5`) in a run: the keys down to the run's subtree and the layer's row's index along
+        each of its leaves' leading axes, None where no run holds it. A run held as the scan reads it
+        (`stack`: a bank, a decode cache opened so) has the layer's row in it, a periodic run's at its
+        position's repeat (`_stacked_periods`); a run a one-stage state holds stacked by stage (`stage_form`)
+        has the one stage's index before it (`staged_shape`). Every form is read off the one enumeration of
+        the view's groups (`_stacked_groups`)."""
         staged = tree.get('stages', {})
         for group in self._stacked_groups():
             if layer not in group.layers:
@@ -1629,13 +1652,6 @@ class StackView:
             if _holds_keys(tree, group.keys):
                 return group.keys, (row,)
         return None
-
-    def _stored(self, tree: Mapping, layer: str) -> tuple[tuple[str, ...], tuple[int, ...]]:
-        """`stored_at`'s answer, where `tree` holds `layer`."""
-        found = self.stored_at(tree, layer)
-        if found is None:
-            raise ValueError(f"no stored layer holds {layer}")
-        return found
 
     def scan_form[Row](self, rows: Mapping[str, Row], stack: Callable[[list[Row]], Row]) -> dict:
         """`rows`, subtrees by stored layer name (`layers_5`), as the view's scan on one stage reads them
