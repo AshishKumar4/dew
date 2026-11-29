@@ -215,7 +215,12 @@ class Work:
     """The bytes a body reduces into global memory an element at a time through L2's atomic units
     (`red.global`: mma.sync's dQ adds, `atomic_store_p`), each its own memory instruction a lane, at the
     rate its multiprocessor's requests reach them (`Architecture.global_reduction_bytes_per_clock`); a TMA
-    reduction (`copy_smem_to_gmem`'s `add`) is a copy's bytes, not these."""
+    reduction's are `bulk_reductions`."""
+    bulk_reductions: float = 0.0
+    """The bytes a body reduces into global memory a tile at a time (a TMA reduction, `copy_smem_to_gmem`'s
+    `reduction_op`: attention's dQ adds from a staged chunk), whole sectors at L2's reduction input
+    (`Architecture.l2_reduction_bytes_per_clock`), none of a lane's instructions; priced at nothing before
+    row 14290, so a launch reducing by TMA priced its adds free beside one adding element-wise."""
     chains: tuple[Chain, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
 
     def __add__(self, other: "Work") -> "Work":
@@ -267,10 +272,10 @@ class Rates(NamedTuple):
     """A target's rate of each unit `units` prices, per second (`rates`), read by name: the tensor cores'
     16-bit, TF32 and FP8 modes, the CUDA cores, the special-function units, shared memory, the on-chip memory
     XLA's fusion keeps its kernels' operands and results in, the integer units (a CUDA multiprocessor's
-    ALU), its FMA pipe's integer multiply-adds, device memory, the element-wise reductions into global
-    memory and a multiprocessor's schedulers' issue slots, and the adds fused into multiplies (none of a CUDA
-    multiprocessor's time, infinite; a TPU's at its vector units'); None where the target states none. Named,
-    so a unit added among them misreads no consumer (the review of train 1074, F5)."""
+    ALU), its FMA pipe's integer multiply-adds, device memory, the element-wise and the TMA reductions into
+    global memory and a multiprocessor's schedulers' issue slots, and the adds fused into multiplies (none of
+    a CUDA multiprocessor's time, infinite; a TPU's at its vector units'); None where the target states none.
+    Named, so a unit added among them misreads no consumer (the review of train 1074, F5)."""
 
     tensor: float | None
     tf32: float | None
@@ -284,6 +289,7 @@ class Rates(NamedTuple):
     device: float | None
     l2: float | None
     reductions: float | None
+    bulk_reductions: float | None
     issue: float | None
     fused: float | None
 
@@ -296,7 +302,8 @@ def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
     XLA's fusion keeps its kernels' operands and results in (`Work.kept_bytes`), the integer units (a CUDA
     multiprocessor's ALU, `Architecture.integer_per_clock`), its FMA pipe's integer multiply-adds
     (`Architecture.integer_multiply_adds_per_clock`), device memory, the element-wise reductions into
-    global memory (`Architecture.global_reduction_bytes_per_clock`) and the instructions its schedulers
+    global memory (`Architecture.global_reduction_bytes_per_clock`), the TMA ones
+    (`Architecture.l2_reduction_bytes_per_clock`) and the instructions its schedulers
     issue (`Multiprocessor.issue_per_clock`). A CUDA multiprocessor's vector units are its fp32 lanes, an
     instruction a lane a clock (`Architecture.vector_per_clock` their FLOPs, two a lane). Each is a
     multiprocessor's at
@@ -345,7 +352,8 @@ def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
                  # A part with no measured L2 prices its rereads at none, as every part did before row
                  # 14180, rather than leave every candidate with rereads priced in part (`units`' second).
                  l2=(target.l2_rate or math.inf) if device else math.inf,
-                 reductions=rate(architecture.global_reduction_bytes_per_clock), issue=issue,
+                 reductions=rate(architecture.global_reduction_bytes_per_clock),
+                 bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,
                  fused=rate(vector) if held is None else math.inf)
 
 
@@ -372,7 +380,8 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
     fusion keeps there, one memory's two levels, so a TPU's one VMEM is one unit), device memory (its
     compulsory bytes at its stream, `Work.device_bytes`, then the bytes a launch's copies read again at the
     L2's plateau, `Work.l2_bytes`: one memory's two levels, none where the part measured no L2), the integer
-    units, the element-wise reductions into global memory, the issue slots every instruction of those units
+    units, the element-wise and TMA reductions into global memory (one unit, L2's reduction input, each at
+    its own rate), the issue slots every instruction of those units
     takes (`issued`) and the operations no rule prices (`Work.unpriced_operations`, at no rate); and, level
     by level, the work at a rate the target states none of, which no time prices (0 where one does)."""
     grouped = {"tensor": ((work.flops, at.tensor), (work.tf32_flops, at.tf32), (work.fp8_flops, at.eight)),
@@ -382,7 +391,10 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
                "on_chip": ((work.shared_bytes, at.shared), (work.kept_bytes, at.kept)),
                "device": ((work.device_bytes, at.device), (work.l2_bytes, at.l2)),
                "integer": ((work.integer_operations, at.integer),),
-               "reductions": ((work.global_reductions, at.reductions),), "issue": ((issued(work), at.issue),),
+               # Element-wise and TMA reductions both reach L2's reduction input, each at its own rate.
+               "reductions": ((work.global_reductions, at.reductions),
+                              (work.bulk_reductions, at.bulk_reductions)),
+               "issue": ((issued(work), at.issue),),
                "unpriced": ((work.unpriced_operations, None),)}
     priced = UnitSeconds(**{name: sum((amount / per_second for amount, per_second in unit
                                        if amount and per_second is not None), 0.0)
