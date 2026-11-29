@@ -17,7 +17,7 @@ import itertools
 import math
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -708,7 +708,7 @@ class _Counting:
     of its warpgroup's warps where it is one's (`warps`); what every count of its body shares `shared`'s
     (`_Shared`)."""
 
-    def __init__(self, places: Mapping[Hashable, int], shared: _Shared, *, loops: int = 0,
+    def __init__(self, places: Mapping[Any, int], shared: _Shared, *, loops: int = 0,
                  lanes: int | None = None, hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
                  guaranteed: bool = True, issuing: bool | None = None):
         # Its concrete index along each axis it holds one on: its warpgroup's, its CTA's in a cluster, its
