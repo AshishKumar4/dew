@@ -155,3 +155,33 @@ def test_a_portable_choice_reads_no_parts_l2():
     assert server.l2_rate is not None and workstation.l2_rate is None
     for target in (server, workstation):
         assert cost.rates(attention_mosaic_derivation._priced(target), device=True).l2 == math.inf
+
+
+def test_a_forward_prices_each_launch_at_the_residency_it_compiles(monkeypatch):
+    """An H100's d64 causal inference forward (B2 S8192, 32 query heads over 8) at Tiles(64, 64, 3, 2): its
+    register model holds two programs a multiprocessor (`MosaicForward.resident`), but its launch compiles
+    for one (`emission.resident_of`: no attention launch states a `min_blocks_per_sm`), so its price is twice
+    the one at the model's two, issued or not; a tile the model holds at one prices alike either way (row
+    14308: the 64 x 64 tile priced at two led M-NA-60's issued pick, +19.4% on a GH200)."""
+    from test_attention_mosaic import _forward_call
+
+    from dew.nn.kernels.templates import attention as template, cost
+
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    op, ba = _forward_call((2, 8192, 32, 8), 64, 64, template.Kept.NONE)
+    narrow = attention_mosaic.Tiles(64, 64, 3, 2, family=WGMMA)
+    wide = attention_mosaic.Tiles(64, 256, 3, 2, family=WGMMA)
+    seen = []
+    original = cost.launch_seconds
+
+    def recorded(work, programs, target, *, resident, **keywords):
+        seen.append(resident)
+        return original(work, programs, target, resident=resident, **keywords)
+
+    monkeypatch.setattr(cost, "launch_seconds", recorded)
+    with generation.assumed("sm90"):
+        assert op.resident(ba, narrow, target) == 2 and op.resident(ba, wide, target) == 1
+        for config in (narrow, wide):
+            for issued in (False, True):
+                op.price_config(ba, config, target, issued=issued)
+    assert seen and set(seen) == {1}, seen
