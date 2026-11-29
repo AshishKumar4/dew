@@ -795,7 +795,8 @@ def _padded(rows: int, family) -> int:
 
 
 def _persisted_products(x, w, *, family, interpret, rows: int | None = None, resident: int = 1,
-                        staging: tuple[int, int] | None = None, consumers: int = 1):
+                        staging: tuple[int, int] | None = None, consumers: int = 1,
+                        segments: Callable = lambda step: step):
     """`x @ w` a tile at a time through `family`'s persistent walk (`Family.persist`): each tile the
     family's least rows covering `rows` (its own least where None; `_padded`), of which it stores `rows`,
     tile `t` the tiles' rows `t` on, each step `PERSISTED_DEPTH` of the contraction, the middle tile
@@ -803,7 +804,8 @@ def _persisted_products(x, w, *, family, interpret, rows: int | None = None, res
     chunk stored at its columns), on the family's roles, launched for `resident` programs a multiprocessor,
     its output staged in `staging`'s chunk columns and buffers (`stores.output_staging`'s by default).
     Two `consumers` each walk every tile, and the first alone stores it, as a balanced tail's last program
-    to arrive does."""
+    to arrive does. Each tile walks `segments(step)` (`PersistentWalk`'s step or segments; its one step by
+    default)."""
     stored = family.rows if rows is None else rows
     rows, columns = _padded(stored, family), w.shape[1]
     family = family.specialized(rows, columns)
@@ -820,7 +822,7 @@ def _persisted_products(x, w, *, family, interpret, rows: int | None = None, res
             def issue(wg, tile, walk, *, active):
                 del wg, tile, active
 
-                return walk(_multiplying(family, 'x', 'w', interpret), None, (shape,))[1]
+                return walk(segments(_multiplying(family, 'x', 'w', interpret)), None, (shape,))[1]
 
             def finish(wg, tile, accs, store, *, active):
                 del active
@@ -870,6 +872,19 @@ def test_two_mma_sync_consumers_finish_each_tile_when_one_alone_stores_it():
     family = bundles.named("mma.sync", jnp.bfloat16, None)
     x, w = _persisted_operands(family.rows)
     got = _persisted_products(x, w, family=family, interpret=INTERPRETED, consumers=2)
+    np.testing.assert_array_equal(np.asarray(got), _persisted_expected(x, w, family.rows))
+
+
+@INTERPRETS
+def test_two_mma_sync_consumers_walk_a_persistent_tiles_segments_together():
+    """Interpreted: two mma.sync consumers' persistent tiles each walked in two adjacent segments, the
+    tile's range agreed between them (`CpAsync.walk_own`'s, every consumer's segments alike), each segment a
+    pipeline of its own: every tile exactly `x @ w` (Train 1530's review F1: unagreed, the walk of several
+    segments was refused)."""
+    family = bundles.named("mma.sync", jnp.bfloat16, None)
+    x, w = _persisted_operands(family.rows)
+    got = _persisted_products(x, w, family=family, interpret=INTERPRETED, consumers=2,
+                              segments=lambda step: ((step, 0, 1), (step, 1, PERSISTED_STEPS)))
     np.testing.assert_array_equal(np.asarray(got), _persisted_expected(x, w, family.rows))
 
 

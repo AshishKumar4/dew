@@ -1253,13 +1253,21 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             swizzling.run_scoped(staged, *staging, collective_axes="wg")
 
         def walking(counter, scheduled: persistent.Scheduled, done):
-            # Its pipeline a tile's own, each tile's steps counted from its first.
+            # Its pipeline a tile's own, each tile's steps counted from its first. Two consumers walk a tile's
+            # whole range together, their segments its own alike (`walk_own`'s agreement, `common`), so each
+            # segment runs a pipeline of its own as one consumer's do (Train 1530's review F1: unagreed,
+            # several segments were refused).
             del counter, done
+            steps = (0, scheduled.steps)
 
             def walk(step, start, shapes, *, initial=None, prefetch=None):
-                return self.walk(self.opened(streams, scheduled.views),
-                                 persistent.segmented(step, scheduled.steps), start, shapes, interpret,
-                                 initial=initial, prefetch=prefetch)
+                def walked(agreed, lo, hi, first):
+                    del lo, hi, first  # the tile's whole range, its segments' own bounds
+                    return self.walk(agreed, persistent.segmented(step, scheduled.steps), start, shapes,
+                                     interpret, initial=initial, prefetch=prefetch)
+
+                return self.walk_own(self.opened(streams, scheduled.views), scheduled.views, steps, steps,
+                                     index, walked, common=True)
 
             return persistent.PersistentWalk(walk)
 
