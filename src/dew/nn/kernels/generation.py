@@ -2112,8 +2112,11 @@ def _linear_primitive() -> type:
             def applied(residuals, moving):
                 return jax.vmap(self.apply, in_axes=(residual_axes, moving_axes), **mapped)(residuals, moving)
 
-            pulled = _batched_pullback(self.pullback, jax.tree.leaves(self.in_avals[1]), residual_axes,
-                                       moving_axes, mapped, summed_first=self.summed_first)
+            # The moving operands' types as the batch holds them, every lane together: a batch split over a
+            # mesh axis (`spmd_axis_name`) types each lane without the axis (`in_avals`'), which its lanes
+            # together vary over.
+            pulled = _batched_pullback(self.pullback, [jax.typeof(leaf) for leaf in jax.tree.leaves(args[1])],
+                                       residual_axes, moving_axes, mapped, summed_first=self.summed_first)
             return (linear_map(applied, pulled, *args, zero_cotangents=self.zero_cotangents,
                                traced_tangent=self.traced_tangent, summed_first=self.summed_first),
                     jax.tree.map(lambda _: 0, self.out_aval))
@@ -2124,15 +2127,21 @@ def _linear_primitive() -> type:
 def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axes, mapped: dict, *,
                       summed_first: bool) -> Callable:
     """A batched linear map's pullback (`linear_map`'s batch rule) of its lane's `pullback`, the moving
-    operands' types `types` and their batch axes (`moving_axes`, None where unbatched): each lane's
+    operands' types `types` as the batch holds them, its lanes together (a batch split over a mesh axis,
+    `spmd_axis_name`, types each lane without the axis: summed to a lane's type, each device's own lanes were
+    summed across the mesh and the accumulator refused them, batch 23's head review), and their batch axes
+    (`moving_axes`, None where unbatched): each lane's
     cotangents summed to their operand's type (`sharding.summed_to`) before a shared operand's lanes add, as
     the map's transpose sums an unbatched pullback's, so each lane cancels across devices before the lanes
     sum (a lane's partials `2^127` and `-2^127` read 0, not `inf - inf`). Its lanes mapped under the batch's
     name (`mapped`'s `axis_name`), so a pullback reads its lane (`lax.axis_index`), but for a name a mesh
     axis in scope holds, mapped unnamed: the mesh's sums of every level's pullback, an inner batch's within
     it, read the mesh's axes, where a batch named as one of them took them for its own (train 1511's
-    reviews). With `summed_first`, a batch reaching the map through its cotangent alone pulled back once,
-    its cotangent summed (`linear_map`)."""
+    reviews), a pullback's own sums to its operand's type among them (a factored GEMM's, a scan's: under
+    the name a checked map refused them, batch 25's head review). A pullback reading such a batch's lane by
+    its name reads the device's place (Train 1518's open P1), until no pullback sums over the mesh itself.
+    With `summed_first`, a batch reaching the map through its cotangent alone pulled back once, its
+    cotangent summed (`linear_map`)."""
     import jax
     import jax.numpy as jnp
 

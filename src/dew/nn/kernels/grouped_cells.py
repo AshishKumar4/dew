@@ -44,6 +44,11 @@ class Kind(NamedTuple):
     the algebra's recognition fused into the product, `fused_gemm`), its call one that reads the rows the
     prologue forms them from: a forward's or a kernel gradient's, a cell of its own where a receipt timed one
     (`MEASURED`)."""
+    epilogued: bool = False
+    """Whether an epilogue the kernel runs tile by tile writes its output from the product's (the elementwise
+    consumers the algebra's recognition fused into it, `fused_gemm`: a convert, a residual's adds), its call
+    one that writes no product for them to read back: a forward's, a cell of its own where a receipt timed
+    one so (`EPILOGUED`), a formed call's its formed cell's."""
     together: bool = False
     """Whether it is several products in one launch: matrices side by side (`gmm_call`'s `beside`, a layer's
     query, key and value), or their input gradient's products chained over their joined depths (`chained`),
@@ -57,7 +62,8 @@ class Kind(NamedTuple):
 
     def __str__(self) -> str:
         parts = (('fp8',) * self.fp8 + ('gathered',) * self.gathered + ('scattered',) * self.scattered
-                 + ('formed',) * self.formed + ('together',) * self.together)
+                 + ('formed',) * self.formed + ('epilogued',) * self.epilogued
+                 + ('together',) * self.together)
         rows = () if self.span is None else (f'at {self.span[0]}-{self.span[1]} rows',)
         timed = () if self.matrix is None else ('x'.join(map(str, self.matrix)), *rows)
         return ' '.join(('dense' if self.dense else 'grouped', self.made.value, *parts, *timed))
@@ -84,12 +90,16 @@ class Timed(NamedTuple):
     stored: str | None = None
     """The output's dtype it timed, which a launch's staging and memory read; None where its record states
     none."""
+    epilogue: tuple | None = None
+    """What the epilogue its products' launch ran computed, as the epilogue states it (`hooks.consumer_form`:
+    each consumer's primitive, operands and output dtype); None where it timed none."""
 
-    def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None) -> bool:
-        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, stored in `stored`, is one
-        these receipts timed."""
+    def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None,
+              epilogue: tuple | None = None) -> bool:
+        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, stored in `stored` through an
+        epilogue computing `epilogue` (where these receipts timed one), is one these receipts timed."""
         return (matrix in self.matrices and self.fewest <= rows <= self.most and dtype == self.dtype
-                and self.stored in (None, stored))
+                and self.stored in (None, stored) and self.epilogue in (None, epilogue))
 
     @property
     def span(self) -> tuple[int, int]:
@@ -137,9 +147,9 @@ TEMPLATE, REFERENCE = 'mosaic', 'xla'
 
 class Timing(NamedTuple):
     """One product a receipt timed, the one record its cell is recognized by (`MEASURED`, `Kind.span`) and
-    declared from (`grouped_matmul.DECLARED`): its `generation`, what it `made`, its `matrix` `[in, out]` and
-    whether a prologue formed its rows (`formed`), the rows and arithmetic it was timed at (`timed`), the
-    route that won it (`winner`) and the receipt (`evidence`)."""
+    declared from (`grouped_matmul.DECLARED`): its `generation`, what it `made`, its `matrix` `[in, out]`,
+    whether a prologue formed its rows (`formed`) and an epilogue wrote its output (`epilogued`), the rows and
+    arithmetic it was timed at (`timed`), the route that won it (`winner`) and the receipt (`evidence`)."""
 
     generation: str
     made: Made
@@ -148,6 +158,7 @@ class Timing(NamedTuple):
     winner: str
     evidence: str
     formed: bool = False
+    epilogued: bool = False
 
 
 class Scoreboard(NamedTuple):
@@ -382,28 +393,60 @@ NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80', 'sm90')
 """The normed projections' receipts: what they timed, the receipt, the generations they ran on, each a
 formed product's forward and kernel gradient the template's (M-EM-65, M-EM-67)."""
 
-Cell = tuple[str, Made, bool]
-"""A receipt's cells' generation, what they make and whether a prologue forms their rows (`MEASURED`)."""
+CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'),)
+"""An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16."""
+
+def _residual(place: int) -> tuple:
+    """A side of the product's own extents in fp32 (`hooks.consumer_form`'s), the `place`th."""
+    return ('side', place, 'float32', (True, True), 2)
+
+
+ADDED = (('add', (('acc',), _residual(0)), 'float32'), ('add', (('eqn', 0), _residual(1)), 'float32'),
+         ('convert_element_type', (('eqn', 1),), 'bfloat16'))
+"""The other (`Timed.epilogue`): two fp32 residuals the product's own extents added to its sums in turn, then
+the convert to bf16 (Qwen3.5-4B's region as the program pass prices it in its fine-tune step)."""
+
+EPILOGUED = (Timed(frozenset({(768, 3072)}), 8192, 8192, stored='bfloat16', epilogue=CONVERTED),
+             Timed(frozenset({(2560, 9728)}), 2048, 2048, stored='bfloat16', epilogue=CONVERTED),
+             Timed(frozenset({(1024, 2560)}), 2048, 2048, stored='bfloat16', epilogue=ADDED),
+             Timed(frozenset({(1024, 4096)}), 4096, 4096, stored='bfloat16', epilogue=CONVERTED))
+"""The dense bf16 forwards M-AL-7 timed on a GH200 with their elementwise consumers in the template's
+epilogue (`M_AL_7`), each one product's one bf16 output, `[in, out]` over the tokens each step held: DiT-B's
+MLP up at 32 images' 8,192 tokens, Qwen3.5-4B's MLP up and a 1,024-wide projection into its residual (two
+adds) at a fine-tune's 2,048 tokens, and a hybrid LM's MLP up at 4 x 1,024."""
+
+M_AL_7 = ("M-AL-7c-gh200 and M-AL-7d-gh200 (a GH200, main 3e92ca8fe, CUPTI medians of 5 x 20 interleaved, "
+          "the A/A within 0.5%, check 1 on 8 seeds against float64 truth): the product with its epilogue in "
+          "the template's launch against XLA's dot and its epilogue's fusion, 0.866x/0.863x at DiT-B's "
+          "8192 x 768 -> 3072 (a convert), 0.900x at Qwen3.5-4B's 2048 x 2560 -> 9728 (a convert), "
+          "0.896x/0.900x at its 2048 x 1024 -> 2560 (two adds and a convert), 0.927x/0.922x at a hybrid "
+          "LM's 4096 x 1024 -> 4096 (a convert); the template with the epilogue apart 1.2-1.9x XLA's")
+
+Cell = tuple[str, Made, bool, bool]
+"""A receipt's cells' generation, what they make, and whether a prologue forms their rows and an epilogue
+writes their output (`MEASURED`)."""
 
 
 def timings() -> tuple[Timing, ...]:
     """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), the normed projections'
-    (`NORMED`) and each scoreboard's (`SCOREBOARDS`), the one source `MEASURED` and
-    `grouped_matmul.DECLARED` both read."""
+    (`NORMED`), the epilogued ones' (`EPILOGUED`) and each scoreboard's (`SCOREBOARDS`), the one source
+    `MEASURED` and `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
             *(Timing(generation, made, matrix, timed, TEMPLATE, evidence, formed=True)
               for timed, evidence, generations in NORMED for generation in generations
               for made in (Made.FORWARD, Made.KERNEL_GRADIENT) for matrix in sorted(timed.matrices)),
+            *(Timing('sm90', Made.FORWARD, matrix, timed, TEMPLATE, M_AL_7, epilogued=True)
+              for timed in EPILOGUED for matrix in sorted(timed.matrices)),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
 
 
 def _measured() -> dict[Cell, tuple[Timed, ...]]:
-    """Each receipt's scope by its cells' generation, what they make and whether a prologue forms their rows
-    (`MEASURED`), from `timings`."""
+    """Each receipt's scope by its cells' generation, what they make, and whether a prologue forms their rows
+    and an epilogue writes their output (`MEASURED`), from `timings`."""
     measured: dict[Cell, tuple[Timed, ...]] = {}
     for timing in timings():
-        key = (timing.generation, timing.made, timing.formed)
+        key = (timing.generation, timing.made, timing.formed, timing.epilogued)
         measured[key] = (*measured.get(key, ()), timing.timed)
     return measured
 

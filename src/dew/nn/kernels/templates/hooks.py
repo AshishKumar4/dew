@@ -112,15 +112,17 @@ def lowering_rules(target) -> dict:
     return mosaic_gpu_lowering.mosaic_lowering_rules[plgpu_core.WGxWG_SEMANTICS]
 
 
-def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], target) -> bool:
+def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], target,
+           forms: Mapping | None) -> bool:
     """Whether `target`'s Pallas lowering (`lowering_rules`) holds a rule for every primitive of `fn` on its
     site's `arguments` (its tiles, then its side tiles), traced as a launch's body for `target` traces it
     (`launches.tracing_body`, `generation.assumed`: a platform's branch its own): Mosaic GPU's, at warpgroup
     semantics, have none for a transpose, which Triton's lowering takes. A marked span
     (`derivatives.marked_call_p`) lowers as its body, whose primitives are read. And whether the count a
-    launch states its cost by prices each of them for `target` (`emission.priced`, which no kernel's forms
-    decide: a form a kernel lacks prices as its software), so a launch admits no operation its count refuses.
-    No hook lowers anywhere."""
+    launch states its cost by prices each of them for `target` in the special functions' `forms` its launch
+    compiles them in (`emission.priced`, `emission.forms_of` its family's parameters: a GEMM's accurate ones
+    state no `sin`), so a launch admits no operation its count refuses or leaves unpriced. No hook lowers
+    anywhere."""
     from dew.nn.kernels.templates import emission
 
     if fn is None:
@@ -129,5 +131,5 @@ def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], targe
     with generation.assumed(target), launches.tracing_body(interpret=False):
         traced = jax.make_jaxpr(fn)(*arguments)
         return all(equation.primitive in rules or equation.primitive is marked_call_p
-                   for equation in equations(traced.jaxpr)) and emission.priced(traced.jaxpr)
+                   for equation in equations(traced.jaxpr)) and emission.priced(traced.jaxpr, forms)
 

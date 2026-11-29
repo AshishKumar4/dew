@@ -86,8 +86,11 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
     """
     environ.setdefault("JAX_PLATFORMS", "cpu")
     platforms = environ["JAX_PLATFORMS"].split(",")
-    flags = [environ.get("XLA_FLAGS", "")]
-    if xla_flags.flag(flags[0], "xla_allow_excess_precision") is None:
+    inherited = environ.get("XLA_FLAGS", "")
+    # The lane's own flags, each replacing an inherited one of its name; every other inherited flag kept as
+    # stated, in its order (`_xla_flags.overridden`).
+    flags = []
+    if xla_flags.flag(inherited, "xla_allow_excess_precision") is None:
         # Every rounding the program states, as a run keeps them
         # (`dew._devices.keep_roundings`).
         flags.append("--xla_allow_excess_precision=false")
@@ -118,7 +121,7 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
             environ["JAX_PLATFORMS"] = ",".join([*platforms, "cpu"])
         cpu_devices = max(1, local[flagged](environ))
     flags.append(f"--xla_force_host_platform_device_count={cpu_devices}")
-    environ["XLA_FLAGS"] = xla_flags.each_once(" ".join(flags))
+    environ["XLA_FLAGS"] = xla_flags.overridden(inherited, " ".join(flags))
     # XLA:CPU runs every device of a launch on one pool of max(cores,
     # devices) threads (PJRT_NPROC overrides the cores), each held until the
     # launch's collectives meet, and dispatches the next launch on the same

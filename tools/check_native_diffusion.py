@@ -317,12 +317,14 @@ def check_pipeline(directory, parts: tuple[str, ...] = PARTS, streamed: bool = F
     print(json.dumps({"directory": str(directory), "reload": 0.0, "training": training}))
 
 
-def walk_leaves(name, source, meta, key, start, wanted=None, bypassed=False):
+def walk_leaves(name, source, meta, key, start, wanted=None, bypassed=False, allowed=False):
     """Dew's leaves `wanted` (all of the task's `leaves`, by default) from `start`'s prompts, noise and
     pixels: the prompt's states, the autoencoder's encode of the pixels and decode of the noise, the walk's
     start (`public_start`), last latents and images before any safety checker through the public task call,
-    its finish aside, and the checker's transform and tower on the draw's own inputs, each as the recording
-    keeps it. Only what the wanted leaves read is computed: the walk where a walk leaf is wanted."""
+    its finish aside (or, `allowed`, on under a checker that flags no concept, `checking`: the pixels its
+    finish lets through), and the checker's transform and tower on the draw's own inputs, each as the
+    recording keeps it. Only what the wanted leaves read is computed: the walk where a walk leaf is
+    wanted."""
     wanted = leaves(name) if wanted is None else wanted
     autoencoder = source.variables["autoencoder"]
     computed = {}
@@ -339,7 +341,8 @@ def walk_leaves(name, source, meta, key, start, wanted=None, bypassed=False):
         given, null, process, times = selection(source, meta, prompts(start))
         task = source.text_to_image()
         prepared = public_start(task, source, start, meta, key, given, null, process, times, bypassed)
-        walk = replace(task, finish=None)(prepared, steps=meta.get("steps", 2), guidance=3.0, key=key).host()
+        walked = checking(task, 2.0) if allowed else replace(task, finish=None)
+        walk = walked(prepared, steps=meta.get("steps", 2), guidance=3.0, key=key).host()
         computed.update(start=prepared.noise[:prepared.rows], final_latents=walk.latents,
                         images=(np.asarray(walk.images, np.float64) + 1) / 2)
     if set(GROUPS["checker"]) & set(wanted):
@@ -364,9 +367,9 @@ def qualified(name, source, reference, meta, key, label=""):
     draw = draw_for(name)
     mask = {"mask": reference["mask"]} if "mask" in reference else {}
 
-    def dew(wanted, bypassed=False):
+    def dew(wanted, bypassed=False, allowed=False):
         return as_given(lambda index, inputs: walk_leaves(name, source, meta, key, {**inputs, **mask}, wanted,
-                                                          bypassed))
+                                                          bypassed, allowed))
 
     for group, held in groups(name).items():
         seeds, stored = WALK_SEEDS[name][group], recording(RECORDINGS / f"{name}-{group}.npz")
@@ -384,6 +387,13 @@ def qualified(name, source, reference, meta, key, label=""):
                         f"{label}{name} bypassed start against the pixels' start", seeds=seeds,
                         truth_fn=truth)
     if source.finish is not None:
+        # The images its finish lets through, on par as the walk's own are: a finish that allows a row
+        # changes none of its pixels.
+        seeds, stored = WALK_SEEDS[name]["walk"], recording(RECORDINGS / f"{name}-walk.npz")
+        drawn, recorded, truth = indexed_recording(stored, f"native-{name}-walk", seeds, inputs_of=draw,
+                                                   leaves=("images",))
+        assert_as_exact(dew(("images",), allowed=True), recorded, drawn,
+                        f"{label}{name} images its finish allows", seeds=seeds, truth_fn=truth)
         finished(source, reference, meta, key)
 
 
@@ -405,12 +415,19 @@ def finished(source, reference, meta, key):
     unchecked = called(replace(task, finish=None))
     decided = blocked(np.asarray(source.finish(task.variables, jnp.asarray(unchecked))))
     np.testing.assert_array_equal(blocked(called(task)), decided)
+    assert blocked(called(checking(task, -2.0))).all()
+
+
+def checking(task, threshold: float):
+    """`task` with its finish's checker thresholding every concept at `threshold`: past any cosine
+    similarity's reach, 2 flags none and -2 every one (Diffusers' StableDiffusionSafetyChecker's score, a
+    similarity less its threshold)."""
     safety = task.variables["encoders"]["safety"]
     weights = safety["concept_embeds_weights"]
-    flagging = {**safety, "concept_embeds_weights": jax.device_put(jnp.full_like(weights, -2.0),
-                                                                   weights.sharding)}
-    variables = {**task.variables, "encoders": {**task.variables["encoders"], "safety": flagging}}
-    assert blocked(called(replace(task, variables=variables))).all()
+    held = {**safety,
+            "concept_embeds_weights": jax.device_put(jnp.full_like(weights, threshold), weights.sharding)}
+    encoders = {**task.variables["encoders"], "safety": held}
+    return replace(task, variables={**task.variables, "encoders": encoders})
 
 
 def streamed_parity(directory, whole, reference, meta, key):

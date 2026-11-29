@@ -13,8 +13,10 @@ multiprocessor's (`generation.Multiprocessor.shared_bytes_per_clock`). Nothing r
 
 import dataclasses
 import functools
+import itertools
 import math
-from collections.abc import Sequence
+import operator
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -49,17 +51,23 @@ class Stated:
     """What a launch states of its cost beside its kernel's emission, which counts the rest
     (`emission.costed`): the steps of its walks, every consumer's over the call's batch and heads (`steps`,
     attention's `walks`, the recurrence's `launch_kernel`'s: a laid call's mean chunks a sequence over
-    its sequences), the trips its data decides, which the count multiplies a step's work by; and the bytes it
-    reads and writes, each of its operands and outputs once (`bytes_accessed`, `estimate`'s); and the most
-    steps one of its programs walks (`longest`, its critical path) where its programs walk unequal shares (a
-    causal walk's tiles), None where each walks their mean; and the output tiles a persistent launch's
-    programs visit together (`tiles`, `persistent.tiled`'s), each role's work a tile its visit's
-    (`emission.Role.tiled`), None where each program visits one."""
+    its sequences), the trips its data decides, which the count multiplies a step's work by; the bytes it
+    reads and writes where it reads a part of a buffer (`bytes_accessed`: a laid recurrence's operand at the
+    extent it reads), None where they are each buffer its body touches once, which its count finds
+    (`emission.Emitted.touched`; audit C3, row 14238: a statement of its arrays left a backward's row
+    statistics unpriced); the most steps one of its programs walks (`longest`, its critical path) where its
+    programs walk unequal shares (a causal walk's tiles), None where each walks their mean; the output tiles a
+    persistent launch's programs visit together (`tiles`, `persistent.tiled`'s), each role's work a tile its
+    visit's (`emission.Role.tiled`), None where each program visits one; and the steps of `steps` whose
+    consumer's share issues its products (`issued`: a share past its group's rows issues none,
+    `mosaic.Issuer.issued_unless`), the work under that predicate counted that many steps, the rest every
+    step, None where every share issues (row 14227)."""
 
     steps: float
-    bytes_accessed: int
+    bytes_accessed: int | None = None
     longest: float | None = None
     tiles: float | None = None
+    issued: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -155,14 +163,16 @@ class Work:
     conversions: float = 0.0
     device_bytes: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
     l2_bytes: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
-    """The bytes a launch's copies read from device memory past its operands' and outputs' whole, each
-    once (`emission.launch_work`), so at most its rereads: a tile's repeated reads of an operand other
+    """The bytes a launch's copies read from device memory past each buffer's whole, its own reads of it
+    past it (`emission.launch_work`), so at most its rereads: a tile's repeated reads of an operand other
     programs read, met in the L2 (`GpuTarget.l2_rate`), the device memory's own unit's rate a level up
     (`units`: row 14180, the two-level memory a launch's body counts)."""
-    device_reads: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
+    device_reads: tuple[float, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
     """The bytes of a body's `device_bytes` its copies into shared memory read on every path its data may
-    take (no store or reduction, nor a copy under a conditional its data decides), which a launch's
-    `l2_bytes` reads past its buffers (`emission.launch_work`)."""
+    take (no store or reduction, nor a copy under a conditional its data decides), each buffer's at its place
+    among the body's inputs (`emission._Buffer`), which a launch's `l2_bytes` reads past that buffer's whole
+    (`emission.launch_work`): summed, repeated and taken at their most buffer by buffer, so one buffer's
+    rereads hide no other's reads (Train 1520's review, F3)."""
     shared_bytes: float = 0.0
     tf32_flops: float = 0.0
     span: float = dataclasses.field(default=0.0, metadata=_NOT_ISSUED)
@@ -213,15 +223,25 @@ class Work:
         # which the term that chains them states (`dew.algebra.linear_scan`).
         summed = {name: getattr(self, name) + getattr(other, name) for name in SUMMED_UNITS}
         summed["span"] = max(self.span, other.span)
-        # Each path no other outlasts, the side with none's kept as the other's.
+        # Each path no other outlasts, the side with none's kept as the other's; reads buffer by buffer.
         summed["chains"] = (_kept(self.chains + other.chains) if self.chains and other.chains
                             else self.chains or other.chains)
+        summed["device_reads"] = (_by_buffer(operator.add, self.device_reads, other.device_reads)
+                                  if self.device_reads and other.device_reads
+                                  else self.device_reads or other.device_reads)
         return _work_of(summed)
 
 
-SUMMED_UNITS = tuple(field.name for field in dataclasses.fields(Work) if field.name not in ("span", "chains"))
-"""The fields of `Work` two works side by side sum (`Work.__add__`): every field but the span and the
-paths."""
+SUMMED_UNITS = tuple(field.name for field in dataclasses.fields(Work)
+                     if field.name not in ("span", "chains", "device_reads"))
+"""The fields of `Work` two works side by side sum (`Work.__add__`): every field but the span, the paths and
+the reads by buffer (`Work.device_reads`), each of which it takes as its own."""
+
+
+def _by_buffer(combined: Callable[[float, float], float], *reads: tuple[float, ...]) -> tuple[float, ...]:
+    """`reads` (`Work.device_reads`), each buffer's `combined` (a sum's, a most's), a buffer one reads none
+    of its 0."""
+    return tuple(functools.reduce(combined, each) for each in itertools.zip_longest(*reads, fillvalue=0.0))
 
 
 def _work_of(values: dict) -> Work:
@@ -377,7 +397,8 @@ def repeated(work: Work, count: float) -> Work:
     """`work` repeated `count` times in a chain: its every unit's, its span and each of its paths'; its
     kernels its own (a loop's trips run in one), `emission`'s and `inline_work`'s alike."""
     return Work(**{field.name: getattr(work, field.name) * count for field in dataclasses.fields(Work)
-                   if field.name not in ("kernels", "chains")}, kernels=work.kernels,
+                   if field.name not in ("kernels", "chains", "device_reads")}, kernels=work.kernels,
+                device_reads=tuple(read * count for read in work.device_reads),
                 chains=tuple(chain.times(count) for chain in work.chains))
 
 def most(works: Sequence[Work]) -> Work:
@@ -388,7 +409,9 @@ def most(works: Sequence[Work]) -> Work:
     if not works:
         return Work()
     taken = Work(**{field.name: max(getattr(work, field.name) for work in works)
-                    for field in dataclasses.fields(Work) if field.name not in ("chains", "issue_excess")},
+                    for field in dataclasses.fields(Work)
+                    if field.name not in ("chains", "issue_excess", "device_reads")},
+                 device_reads=_by_buffer(max, *(work.device_reads for work in works)),
                  chains=sum(works, Work()).chains)
     return dataclasses.replace(taken, issue_excess=max(0.0, issued(taken) - max(map(issued, works))))
 

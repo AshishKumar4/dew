@@ -58,7 +58,7 @@ from .grouped_launch import INTERPRETED, _GroupedLaunch
 from .grouped_triton import Gmm, Tgmm, _gradient_sides, _product_sides
 from .templates import base, copies
 from .templates.gemm import tiling
-from .templates.gemm.hooks import NO_HOOKS, Hooks
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms, sides_in_order
 from .templates.product import Product, eight
 
 if TYPE_CHECKING:
@@ -372,7 +372,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         where a side operand's axes are out of the launch's order (`hooks.sides_in_order`, row 14207), before
         any tile is searched."""
         from .templates import bundles
-        from .templates.gemm.hooks import sides_in_order
 
         if not generation.tpu(target) and not sides_in_order(ba.arguments['hooks']):
             return ()
@@ -1798,7 +1797,7 @@ class GroupedCase:
         name = self.call.target.generation
         if self.kind.matrix is None or (name, self.kind) in DECLARED:
             return name, self.kind
-        return name, self.kind._replace(matrix=None, span=None, formed=False)
+        return name, self.kind._replace(matrix=None, span=None, formed=False, epilogued=False)
 
 
 _Need = selection.Requirement[GroupedCase]
@@ -1925,7 +1924,8 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
         kind = XLA if (timing.generation, Kind(dense=True, made=timing.made)) in cells else MOSAIC
         if routes[timing.winner] is not kind:
             cells[timing.generation, Kind(dense=True, made=timing.made, matrix=timing.matrix,
-                                          formed=timing.formed, span=timing.timed.span)] = (
+                                          formed=timing.formed, epilogued=timing.epilogued,
+                                          span=timing.timed.span)] = (
                 routes[timing.winner], timing.evidence)
     return cells
 
@@ -1979,26 +1979,33 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     extents = _extents_of(launches, arguments, options)
     rows = extents[0]
     # A left operand a prologue forms (a norm's, fused by the algebra's recognition) is a cell of its own
-    # where a receipt timed it formed; elsewhere it is its matrix's cell as any call's (train 977 F1: the
-    # 4B's normed projections keep the template FOUR_B's receipts measured).
+    # where a receipt timed it formed, and an output an epilogue writes where one timed it so (M-AL-7);
+    # elsewhere it is its matrix's cell as any call's (train 977 F1: the 4B's normed projections keep the
+    # template FOUR_B's receipts measured).
     name = call.target.generation
 
     arithmetic = jnp.dtype(arguments[0].dtype).name
     stored = jnp.dtype(options['out_dtype']).name
 
-    def timed(*, formed: bool) -> Timed | None:
+    def timed(*, formed: bool = False, epilogue: tuple | None = None) -> Timed | None:
         """The receipt timing this product's matrix over its rows in its arithmetic and output dtype, formed
-        or not, None where none did."""
+        or not, through an epilogue computing `epilogue` or none, None where none did."""
         return None if matrix is None else next(
-            (timed for timed in MEASURED.get((name, made, formed), ())
-             if timed.holds(matrix, rows, arithmetic, stored)), None)
+            (timed for timed in MEASURED.get((name, made, formed, epilogue is not None), ())
+             if timed.holds(matrix, rows, arithmetic, stored, epilogue)), None)
 
-    formed_by = timed(formed=True) if options['hooks'].prologue is not None else None
-    formed = formed_by is not None
-    # Products side by side or chained are one launch's, a cell of their own, keyed by their joined matrix
-    # where a receipt timed it (`TOGETHER`), whatever their first matrix's.
+    hooks = options['hooks']
+    formed_by = timed(formed=True) if hooks.prologue is not None else None
+    # Products side by side, paired or chained are one launch's, a cell of their own, keyed by their joined
+    # matrix where a receipt timed it (`TOGETHER`), whatever their first matrix's.
     compound = _compound(call)
     together = _together(compound, matrix)
+    # An epilogue a receipt timed on one product's rows as given (`EPILOGUED`), as the epilogue states it
+    # (`stated_consumers`), the product's own bf16 arithmetic (not an fp32 product's parts' probe): a formed
+    # call's, a pair's and several products' no cell of theirs.
+    stated = stated_consumers(hooks.epilogue)
+    epilogued_by = (timed(epilogue=stated) if stated is not None and hooks.prologue is None
+                    and compound is None and product.compute == jnp.dtype(jnp.bfloat16) else None)
     if together is not None:
         # Of the arithmetic the receipt timed: its operands' dtype too (base review b68fc2382 F4: an fp16
         # chain inherited the bf16 win).
@@ -2006,17 +2013,26 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
                       and (receipt.generation, receipt.made) == (name, made)), None)
         matrix_of = together if found is not None else None
     else:
-        found = formed_by if formed else timed(formed=False)
+        found = next((each for each in (formed_by, epilogued_by) if each is not None), None) or timed()
         matrix_of = matrix if found is not None else None
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
-                matrix=matrix_of, formed=formed, together=together is not None,
-                span=None if found is None else found.span)
+                matrix=matrix_of, formed=formed_by is not None, epilogued=epilogued_by is not None,
+                together=together is not None, span=None if found is None else found.span)
     cuda = generation.capability(call.target.generation)
     floor = cuda is not None and cuda[0] * 10 + cuda[1] >= generation.BF16_GPU
     placed = generation.tpu(call.target) or floor
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None)
+
+
+def stated_consumers(epilogue) -> tuple | None:
+    """The consumers an epilogue states it computes (`hooks.StatedEpilogue`, `fused_gemm`'s, as a launch takes
+    it, `tuning.Prepared`'s source), None where it states none: no hook is traced to read them."""
+    from . import tuning
+
+    source = epilogue.source if isinstance(epilogue, tuning.Prepared) else epilogue
+    return source.consumers if isinstance(source, StatedEpilogue) else None
 
 
 def _compound(call) -> tuple[str, tuple] | None:
@@ -2147,12 +2163,9 @@ def resident(hooked: Sequence[tuple[base.Call, str]],
 
 def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
     """The special functions' forms the last launch `weighed` collected compiles its hooks' in, where it is a
-    Mosaic template's at a tile it derives: those of the compiler parameters its family compiles with
-    (`mosaic.Transport.compiled_with` at `mosaic_gpu.APPROX_MATH`), read as a kernel equation's are
-    (`emission.forms_of`); None for any other launch, or none (one MUFU an element,
-    `emission.operation_work`)."""
-    from .templates import emission
-    from .templates.gemm import mosaic_gpu, pricing
+    Mosaic template's at a tile it derives: its family's (`hook_forms`); None for any other launch, or
+    none (one MUFU an element, `emission.operation_work`)."""
+    from .templates.gemm import pricing
 
     launched = _mosaic_launch(hooked)
     if launched is None:
@@ -2162,8 +2175,7 @@ def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
     config = template.derived(ba, target)
     if config is None:
         return None
-    family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-    return emission.forms_of(family.compiled_with(approx_math=mosaic_gpu.APPROX_MATH))
+    return hook_forms(pricing.family_of(config, ba.arguments['tokens'].dtype, target))
 
 
 def _mosaic_launch(hooked: Sequence[tuple[base.Call, str]]

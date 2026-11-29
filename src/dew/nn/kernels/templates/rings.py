@@ -7,7 +7,7 @@ them). The families and walks that compose them are `mosaic`'s."""
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import jax
@@ -225,13 +225,19 @@ def _lead(group: dict) -> "Ring":
     return next(iter(group.values()))
 
 
-def loads(rings: dict, counter, active, steps, views: dict, tile, done) -> None:
-    """A producer's loads of one persistent tile (`persistent.tiled`'s visit): each of its steps' blocks
-    into its stream's ring at the step the rings are at (`counter`), none where it streams nothing; a ring
-    whose views read memory to address a step (`reads_ahead`) given the next step's view (`Ahead`), so it
-    reads that step's addresses under this one's copies (an emulated B200's gathered kernel gradient waited
-    805 cycles of its load warps' 1,700-1,900 a step for its table entries, its slot's release 72: em7x-3)."""
-    del tile, done
+def loads(rings: dict, counter, scheduled, done, *, once: dict | None = None) -> None:
+    """A producer's loads of one persistent tile (`persistent.tiled`'s visit of its `Scheduled`): its once
+    streams' blocks first (`Scheduled.once`), each into its one-deep ring at the tile's turn (`done`, the
+    active tiles before it), then each of its steps' blocks into its stream's ring at the step the rings are
+    at (`counter`), none where it streams nothing; a ring whose views read memory to address a step
+    (`reads_ahead`) given the next step's view (`Ahead`), so it reads that step's addresses under this one's
+    copies (an emulated B200's gathered kernel gradient waited 805 cycles of its load warps' 1,700-1,900 a
+    step for its table entries, its slot's release 72: em7x-3). A tile's once blocks load before its steps':
+    its consumers wait for them before their first step, and a once slot is free once every consumer has
+    walked the tile before."""
+    active, steps, views = scheduled.active, scheduled.steps, scheduled.views
+    if once:
+        pl.when(active)(lambda: loaded_once(once, scheduled.once, done))
     walked = jnp.where(active, steps, 0)
 
     @pl.loop(0, walked)
@@ -255,11 +261,18 @@ def loads(rings: dict, counter, active, steps, views: dict, tile, done) -> None:
                    lambda name, ring: ring.viewed(fixed[name], step), ahead)
 
 
-def loaded_once(rings: dict, views: dict) -> None:
+def loaded_once(rings: dict, views: Mapping, counter=0) -> None:
     """A producer's loads of a walk's once streams (`Walk.once`): each its block, which every step reads,
-    into its one-deep ring's slot."""
-    for name, ring in rings.items():
-        ring.load(ring.turn(0), ring.viewed(views[name], 0))
+    into its one-deep ring's slot at `counter` (a persistent tile's turn, `loads`; a walk's one, 0), a barrier
+    pair at a time (`stepped_in`: a joined pair's slot freed once, the review of K01-87)."""
+    stepped_in(rings, lambda name, ring: ring.turn(counter), lambda name, ring: ring.viewed(views[name], 0))
+
+
+def released_once(rings: dict, counter) -> None:
+    """A walk's once streams' slots at `counter` given back after its last step (`loaded_once`'s), once a
+    barrier pair (`released`: a joined pair's one release barrier arrived at once, the review of K01-87)."""
+    if rings:
+        released(rings, next(iter(rings.values())).turn(counter))
 
 
 def streamed(rings: tuple, views, lo, hi, *, counted=0) -> None:
