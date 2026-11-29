@@ -645,12 +645,9 @@ def softplus_series(x) -> jax.Array:
     float64 where this holds it at 1.4e-6 (row 7062). Its leading term `2 s` formed as `y / (1 + y / 2)`,
     normal wherever `y` is, the series in `s^2` alone: `s` itself, half of `y` near fp32's least normal
     (`x` near -87), is subnormal, which a target flushing them (a TPU's, a GPU's) made zero, and the softplus
-    with it, where `y` is the answer; `s^2` underflowing leaves the series its first term, one. Its sum is
-    `y` itself plus the small rest, `2 s (s^2 / 3 + ...)` less `y^2 / (2 + y)` (`2 s` is `y - y^2 / (2 + y)`),
-    so its one large rounding is that last sum's: as exact as XLA's own `log1p` on a CPU, where `2 s` times
-    the series rounded twice over held it at 1.5 to 1.8 times its error from float64 (jax 0.12.1). Formed in
-    at least float32 and rounded once to `x`'s dtype; its derivative Dew's one logistic
-    (`activations.logistic`)."""
+    with it, where `y` is the answer; `s^2` underflowing leaves the series its first term, one. Summed as `y`
+    plus `2 s (s^2 / 3 + ...) - y^2 / (2 + y)`, its one large rounding the last, as exact as XLA's CPU `log1p`
+    (jax 0.12.1). In at least float32, rounded once to `x`'s dtype; derivative `activations.logistic`."""
     given = jnp.asarray(x)
     x = given.astype(at_least_fp32(given.dtype))
     y = accurate_exp(-jnp.abs(x))
