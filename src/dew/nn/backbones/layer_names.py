@@ -7,9 +7,10 @@ them."""
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from dew._coordination import read_home
@@ -203,6 +204,89 @@ def stored_layers(model, variables: Variables, *, banks: bool = False) -> Variab
             return {name: _at(collection, namespace, layered) for name, collection in tree.items()}
         stored = _at(stored, site.root, collections)
     return stored
+
+
+def scanned_store(model, variables: Variables) -> Variables:
+    """`variables`, a store held a layer at a time, with every run `model`'s scan on one stage reads stacked
+    by stage as that scan reads it in place (`staged_runs` over `StagedStacks.stage_sites` at one stage, its
+    decoders' runs as the stack in context scans them, a periodic run's by position of its period):
+    `stored_layers`' inverse on one stage, what a decode reads with no copy of its weights stacked each
+    call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). A store that holds its runs
+    stacked already, or that `model` declares no run of (a stack run unrolled, a pipeline's), is returned as
+    it is."""
+    if not isinstance(model, StagedStacks) or stacked_by_stage(variables):
+        return variables
+    sites = model.stage_sites(variables, 1)
+    return staged_runs(sites, variables) if sites else variables
+
+
+def staged_runs(sites: Sequence, variables: Variables,
+                collections: Collection[str] | None = None) -> Variables:
+    """`variables` with the runs `sites` (`DecoderBank`s of one stage) declare stacked by stage
+    (`StackView.stage_form`) in each collection that holds a run whole below a site's namespace (of
+    `collections` where given, as a served store holds them: `Server.reload`): its parameters, a
+    quantization's scales and packed weights alike; a collection that holds part of a run (layers frozen by
+    index) stays on its layers. Each run's rows stack where they lie (`_stacked`), a record (a packed NVFP4
+    weight) field by field; the rows are left as they are, the caller's."""
+    stored = dict(variables)
+    for site in sites:
+        def staged(tree, view=site.view, namespace=site.namespace):
+            return {name: _at(collection, namespace, functools.partial(_staged, view, name))
+                    if collections is None or name in collections else collection
+                    for name, collection in tree.items()}
+        stored = _at(stored, site.root, staged)
+    return stored
+
+
+def _staged(view, collection: str, node):
+    """`node`, `collection`'s subtree where a stack is stored, with `view`'s runs stacked by stage
+    (`staged_runs`), where it holds every run's layers it holds any of."""
+    if not isinstance(node, Mapping) or not view.holds(node) or view.splits(node):
+        return node
+    return view.stage_form(collection, node, _stacked)
+
+
+def _stacked(rows: Sequence, shape: tuple[int, ...]):
+    """A run's rows, in `StackView.stage_form`'s order, as one leaf whose leading `shape` they fill, where
+    they lie: host arrays on the host, a device array's rows on their devices."""
+    if all(isinstance(row, (np.ndarray, np.generic)) for row in rows):
+        return np.stack(rows).reshape((*shape, *np.shape(rows[0])))
+    return jnp.stack(rows).reshape((*shape, *jnp.shape(rows[0])))
+
+
+def held_at(model, variables: Variables) -> Callable[[tuple[str, ...]], tuple[str, ...]] | None:
+    """Where `variables`, a store `scanned_store` stacked on one stage, holds a stored layer's module path
+    in `params`: `layers_5/attn` as `stages/layers_4_7/layers_1/attn` (a periodic run's position) or
+    `stages/layers_4_7/attn`, a decoder's below its namespace, a layer no run stacks where it is; the map a
+    reader of its layers' paths (a projection group, `dew.nn.projections`) takes back to the store. None for
+    a store held a layer at a time or over a pipeline's stages, and for one that holds some of a run's
+    layers in another collection on their stored layers, where no one path holds a layer."""
+    if not isinstance(model, StagedStacks) or not stacked_by_stage(variables.get('params', {})) or (
+            stage_count(variables) != 1):
+        return None
+    sites = [site for site in model.stage_sites(variables, 1) if not site.root]
+    for site in sites:
+        for tree in variables.values():
+            node = _below(tree, site.namespace)
+            if isinstance(node, Mapping) and site.view.holds(node) and 'stages' not in node:
+                return None
+
+    def held(path: tuple[str, ...]) -> tuple[str, ...]:
+        for site in sites:
+            depth = len(site.namespace)
+            if path[:depth] == site.namespace and len(path) > depth:
+                keys = site.view.staged_keys(path[depth])
+                if keys is not None:
+                    return (*path[:depth], 'stages', *keys, *path[depth + 1:])
+        return path
+    return held
+
+
+def _below(tree, namespace: tuple[str, ...]):
+    """`tree`'s node at `namespace`, an empty one where it holds none."""
+    for name in namespace:
+        tree = tree.get(name, {}) if isinstance(tree, Mapping) else {}
+    return tree
 
 
 def stacked_by_stage(tree: Mapping) -> bool:

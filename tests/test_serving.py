@@ -29,6 +29,7 @@ from serving_support import (
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
     assert_served_to_the_bit,
+    stacked_runs,
 )
 from sharded import assert_sharded
 from steady_state import guarded, steady_state
@@ -337,8 +338,12 @@ def test_a_task_places_loaded_weights_on_the_default_device_as_its_compute_reads
     assert {leaf.devices().pop() for leaf in jax.tree.leaves(placed)} == {jax.devices()[1]}
     # Committed there, so a call made outside the context runs on them rather than moving them.
     assert all(leaf.committed for leaf in jax.tree.leaves(placed))
+    from dew.nn.backbones.layer_names import stored_layers
+
     cast = decoding_storage(bound.model, bound.variables)
-    for leaf, host in zip(jax.tree.leaves(placed), jax.tree.leaves(cast), strict=True):
+    # Each run held as its scan reads it (`resident`), read back on its layers.
+    for leaf, host in zip(jax.tree.leaves(stored_layers(bound.model, placed)), jax.tree.leaves(cast),
+                          strict=True):
         assert leaf.dtype == host.dtype
         np.testing.assert_array_equal(np.asarray(leaf), host)
     assert jnp.dtype(jnp.bfloat16) in {leaf.dtype for leaf in jax.tree.leaves(placed)}
@@ -928,6 +933,120 @@ def test_a_hybrid_stack_serves_each_rows_own_state_beside_its_pages(options, sta
     _, tickets = served_alongside(bound, **options)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
+
+
+def periodic_hybrid_model(vocab_size: int = VOCAB, width: int = 16) -> CausalTransformer:
+    """`LM_HYBRID`'s pattern at toy size, two periods of three gated delta nets to an attention layer, which
+    a scanned stack runs as one periodic run (`decoder_stages.one_stage_runs`)."""
+    return CausalTransformer(
+        vocab_size=vocab_size, emb_features=width, num_layers=8, num_heads=2, num_kv_heads=2, head_dim=8,
+        mlp_features=2 * width, max_seq_len=64, dtype="float32",
+        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 2,
+        kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": DELTA_NET}}})
+
+
+def test_a_resident_hybrid_decode_step_stacks_no_run_of_its_weights_or_states():
+    """A scanned decode step over a task's resident store and the cache its holders open reads each run's
+    weights and states where they lie: no concatenate of the step makes a run's bank, a layer's leaf
+    stacked over the run's repeats, where over a store held a layer at a time each step stacked every run's
+    weights and states into its bank and cut the states apart after (row 14219: 47 concatenates at
+    `LM_HYBRID`'s first eight layers)."""
+    model = periodic_hybrid_model()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((4, 1), jnp.int32)))
+    assert not (stacked := stacked_runs(model, variables, 4)), stacked
+
+
+@pytest.mark.parametrize("stack", [hybrid_model, periodic_hybrid_model], ids=["runs", "periodic"])
+def test_a_tasks_resident_store_draws_scanned_what_it_draws_unrolled(stack):
+    """A task's one resident store, its runs held as its scan reads them, draws under the scan what the
+    stack run unrolled draws over it, its runs cut onto their layers (`off_stages`); a call over it packs no
+    projection of a run in its program, its projections packed in its banks."""
+    from dew.nn.kernels import generation
+    from dew.nn.projections import pending
+
+    bound = hybrid_task(stack)
+    scanned = [bound(prompt, budget, key=index)
+               for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    assert not [group for group in pending(bound.model, bound.placed) if "stages" in group.path]
+    with generation.chosen(layer_scan="plain"):
+        for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+            assert_same_draws(bound(prompt, budget, key=index), scanned[index])
+
+
+def attention_stack() -> CausalTransformer:
+    """Four like attention layers at toy size, which a scanned stack runs as one run, their attention's
+    and their MLP's projections in groups (`ProjectionGroup`)."""
+    return CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=4, num_heads=2, num_kv_heads=2,
+                             head_dim=8, mlp_features=32, max_seq_len=128, dtype="float32")
+
+
+def alternately_quantized_stack() -> CausalTransformer:
+    """`attention_stack` whose first and third layers read their queries' input through a checkpoint's FP8
+    quantizer (`InputQuantization`): layers that differ by their scales alone, every other one, which a
+    scanned stack runs as one run of period two (`StackView.layer_structures`)."""
+    from dew.quantization import InputQuantization
+
+    sites = tuple((f"layers_{index}/self_attn/q_proj", "fp8") for index in (0, 2))
+    return InputQuantization(sites=sites).apply(attention_stack())
+
+
+def test_layers_quantized_alternately_draw_scanned_what_they_draw_unrolled():
+    """Layers that differ by an input quantization's scales alone, every other one, run scanned as one run of
+    period two, which the scan reads in that period from a task's resident store stacked by it and from the
+    layers as stored beside the cache its scan opens by it (`StackView.layer_structures`): each draws under
+    the scan what the stack run unrolled draws."""
+    from dew.nn.kernels import generation
+    from dew.sampling.text import generate
+
+    bound = hybrid_task(alternately_quantized_stack)
+
+    def drawn() -> list:
+        greedy = Sampling(temperature=0)
+        return [*(bound(prompt, budget, key=index)
+                  for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))),
+                generate(bound.model, bound.variables, [[1, 2, 3, 4]], 6, key=0, sampling=greedy)]
+
+    scanned = drawn()
+    with generation.chosen(layer_scan="plain"):
+        unrolled = drawn()
+    for mine, theirs in zip(scanned, unrolled, strict=True):
+        assert_same_draws(mine, theirs)
+
+
+def test_a_generation_from_an_unpacked_one_stage_store_packs_its_runs_in_their_banks():
+    """A generation over a store holding its runs stacked as one stage's scan reads them, unpacked (a
+    one-stage `fit`'s state, `layer_names.scanned_store`'s), packs its runs' projection groups at their
+    banks inside its call (`pending`, `packed_in_call`), the form `pending` compared, and draws what the
+    same weights held a layer at a time draw."""
+    from dew.nn.backbones.layer_names import scanned_store
+    from dew.nn.projections import pending
+    from dew.sampling.text import generate
+
+    model = attention_stack()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    staged = scanned_store(model, variables)
+    assert {group.path[0] for group in pending(model, staged)} == {"stages"}
+    greedy = Sampling(temperature=0)
+    assert_same_draws(generate(model, staged, [[1, 2, 3, 4]], 6, key=0, sampling=greedy),
+                      generate(model, variables, [[1, 2, 3, 4]], 6, key=0, sampling=greedy))
+
+
+def test_a_rule_quantizing_one_member_of_a_run_packs_no_group_of_its_bank():
+    """A quantization whose rule selects a run's queries alone (`layers_[0-9_]+/self_attn/q_proj`) packs no
+    QKV of the run where its store holds it stacked as its scan reads it, as where it holds the run a layer
+    at a time, and packs its MLP's gate and up, which no rule selects: its rules read at each layer's own
+    path, which they name, not at its bank's (`stages/...`), which none does
+    (`projections._selected_alike`)."""
+    pytest.importorskip("qwix")
+    from dew.nn.backbones.layer_names import scanned_store
+    from dew.nn.projections import pending
+    from dew.quantization import Quantization
+
+    model = Quantization(patterns=("layers_[0-9_]+/self_attn/q_proj",)).apply(attention_stack())
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    packed = [{group.packed for group in pending(model, store)}
+              for store in (variables, scanned_store(model, variables))]
+    assert packed == [{"gate_up_proj"}] * 2, packed
 
 
 HYBRID_CACHE = PagedKV(page_size=4, pages=40, prefix_cache=True)
@@ -2359,13 +2478,16 @@ def test_a_cache_config_beside_an_offloaded_cache_configures_nothing():
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("weights", ["host", "resident"])
 @pytest.mark.parametrize("kv_cache", [KVCache(page_size=16), KVCache()], ids=["paged", "dense"])
-def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache):
-    """An offloaded cache's decode step over scanned layers whose banks lie in host memory (read a layer at
-    a time) compiles for an A100 (`compile_programs`): its first and last layers read and
-    write their keys, values and weights at a constant index of a host bank, which XLA:GPU takes where each
-    copy keeps the bank's axis in host memory and reshapes in device memory (`dew.nn.host_memory`), the one
-    owner of that movement for the stack and the cache alike."""
+def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache, weights):
+    """An offloaded cache's decode step over scanned layers compiles for an A100 (`compile_programs`),
+    whether the layers' banks lie in host memory (read a layer at a time) or in device memory, held as the
+    scan reads them (`layer_names.scanned_store`, a task's resident store, whose cache the scan carries,
+    `decoder_stack._scanned_run`): each layer reads and writes its keys and values at its index of a host
+    bank, which XLA:GPU takes where each copy keeps the bank's axis in host memory and reshapes in device
+    memory (`dew.nn.host_memory`), the one owner of that movement for the stack and the cache alike."""
+    from dew.nn.backbones.layer_names import scanned_store
     from dew.nn.kv_cache import offloaded
     from dew.training.ahead import compile_programs
 
@@ -2376,9 +2498,11 @@ def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache):
 
     def decoded(*arguments):
         params = jax.tree.unflatten(tree, arguments[:-1])
-        # Its layers' banks in host memory, as a held-banks server keeps them, read a layer at a time.
-        variables = {"params": {name: jax.device_put(held, jax.memory.Space.Host)
-                                if name.startswith("layers_") else held for name, held in params.items()}}
+        # Its layers' banks in host memory, as a held-banks server keeps them, read a layer at a time; or
+        # its runs stacked in device memory, as a task's resident store holds them.
+        variables = ({"params": {name: jax.device_put(held, jax.memory.Space.Host)
+                                 if name.startswith("layers_") else held for name, held in params.items()}}
+                     if weights == "host" else scanned_store(model, {"params": params}))
         _, made = model.apply(variables, 2, method=CausalTransformer.init_cache, mutable=["cache"])
         cache = offloaded(made["cache"], model.kv_cache)
         logits, _ = model.apply({**variables, "cache": cache}, arguments[-1], decode=True, mutable=["cache"])

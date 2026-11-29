@@ -22,6 +22,7 @@ splits back into its members each in the collection it was in.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypeGuard
@@ -126,12 +127,15 @@ def _quantization(model: nn.Module | Serving) -> Quantization | None:
     return layer._dew_quantization if isinstance(layer, QuantizedClass) else None
 
 
-def _selected_alike(spec: Quantization | None, group: ProjectionGroup) -> bool:
+def _selected_alike(spec: Quantization | None, group: ProjectionGroup,
+                    sites: Sequence[tuple[str, ...]]) -> bool:
     """Whether `spec`'s rules select a group's packed site and its members alike (one rule, or none, for
-    all of them), so the group computes the same packed or apart; any group where nothing quantizes."""
+    all of them) at each of its `sites`, the module paths its layers run it at (`_declared_sites`), so the
+    group computes the same packed or apart; any group where nothing quantizes."""
     if spec is None:
         return True
-    return len({spec.rule_for((*group.path, name)) for name in (*group.members, group.packed)}) == 1
+    return all(len({spec.rule_for((*site, name)) for name in (*group.members, group.packed)}) == 1
+               for site in sites)
 
 
 def _projection_groups(model: nn.Module, variables: dict) -> tuple[ProjectionGroup, ...]:
@@ -139,14 +143,26 @@ def _projection_groups(model: nn.Module, variables: dict) -> tuple[ProjectionGro
     if not _declares(model):
         return ()
     spec = _quantization(model)
-    return tuple(group for group in _declared(model, variables)
-                 if _concatenates(variables, group) and _selected_alike(spec, group))
+    return tuple(group for group, sites in _declared_sites(model, variables)
+                 if _concatenates(variables, group) and _selected_alike(spec, group, sites))
 
 
 def _declared(model: Serving, variables: Variables) -> tuple[ProjectionGroup, ...]:
+    """`model.inference_projection_groups` over `variables` (`_declared_sites`), each group where
+    `variables` hold it."""
+    return tuple(group for group, _ in _declared_sites(model, variables))
+
+
+def _declared_sites(model: Serving, variables: Variables
+                    ) -> tuple[tuple[ProjectionGroup, tuple[tuple[str, ...], ...]], ...]:
     """`model.inference_projection_groups` over `variables`, once per model and tree shape: the
     groups read which parameters the layers hold, never their values (`Serving`), and binding a
-    model to find them took 50 ms of each generate call on a 28-layer decoder."""
+    model to find them took 50 ms of each generate call on a 28-layer decoder. Each group comes beside
+    the module paths its layers run it at, which a quantization's rules select by (`_selected_alike`):
+    its own path for a store held a layer at a time; for a store that holds its runs stacked on one
+    stage (`layer_names.scanned_store`) the group declared over its layers is held at the path its run's
+    bank holds it (`layer_names.held_at`), once a run, beside each of the run's layers' paths: packed
+    there, every layer of the run is packed at once, so each must pack alike."""
     leaves, structure = jax.tree.flatten(variables)
     return _declared_over(model, (structure, tuple(
         (np.shape(leaf), leaf.dtype if isinstance(leaf, (jax.Array, np.ndarray)) else jnp.result_type(leaf))
@@ -158,10 +174,20 @@ _Signature = tuple[jax.tree_util.PyTreeDef, tuple[tuple[tuple[int, ...], np.dtyp
 
 
 @functools.lru_cache(maxsize=32)
-def _declared_over(model: Serving, signature: _Signature) -> tuple[ProjectionGroup, ...]:
+def _declared_over(model: Serving, signature: _Signature
+                   ) -> tuple[tuple[ProjectionGroup, tuple[tuple[str, ...], ...]], ...]:
+    from dew.nn.backbones.layer_names import held_at, stored_layers
+
     structure, shapes = signature
-    return tuple(model.inference_projection_groups(jax.tree.unflatten(
-        structure, [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in shapes])))
+    tree = jax.tree.unflatten(structure, [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in shapes])
+    held = held_at(model, tree)
+    if held is None:
+        return tuple((group, (group.path,)) for group in model.inference_projection_groups(tree))
+    layered = jax.eval_shape(lambda tree: stored_layers(model, tree), tree)
+    sites: dict[ProjectionGroup, list[tuple[str, ...]]] = {}
+    for group in model.inference_projection_groups(layered):
+        sites.setdefault(dataclasses.replace(group, path=held(group.path)), []).append(group.path)
+    return tuple((group, tuple(paths)) for group, paths in sites.items())
 
 
 def pack_projections(variables: Variables, groups: Sequence[ProjectionGroup]) -> Variables:
@@ -271,35 +297,58 @@ def _packed_leaf(leaves: Sequence[_Array | jax.ShapeDtypeStruct],
 def pending(model: nn.Module, variables: Variables) -> tuple[ProjectionGroup, ...]:
     """The groups `model` reads packed that `variables` hold unpacked and can pack
     (`projection_groups`), compared on these concrete values: what a generation over a borrowed
-    tree, a live objective's, packs inside its compiled call (`packed_in_call`). A stage-local run's
-    store, which the call cuts onto its layers first (`stored_layers`), is compared as that cut, by
-    its shapes alone: the call lays the packed leaves out."""
-    from dew.nn.backbones.layer_names import stage_count, stored_layers
-
+    tree, a live objective's, packs inside its compiled call (`packed_in_call`), in the form that call
+    packs it in (`_unstaged`): a store stacked over a pipeline's stages, which the call cuts onto its
+    layers first, compared as that cut, by its shapes alone (the call lays the packed leaves out); a
+    store held as one stage's scan reads it, at its runs' banks (`layer_names.held_at`)."""
     variables = unfreeze(dict(variables))
-    if stage_count(variables) > 1:
-        variables = unfreeze(dict(jax.eval_shape(lambda tree: stored_layers(model, tree), variables)))
+    if _cut(variables):
+        variables = unfreeze(dict(jax.eval_shape(functools.partial(_unstaged, model), variables)))
     return tuple(group for group in _projection_groups(model, variables)
                  if group.packed not in _node(variables, "params", group.path))
 
 
-def packed_in_call(variables: Variables, groups: Sequence[ProjectionGroup]) -> Variables:
-    """`variables` with `groups` (`pending`'s) packed inside a compiled call, before its decode
-    loop: once per call, from the weights it is handed, the packed copy freed when it returns, so
-    a live objective's generation reads its current state packed without holding a second copy.
-    The packed tree is held as written (`optimization_barrier`), so the loop reads packed kernels,
-    not a concatenation XLA could fuse into the products inside it."""
-    return jax.lax.optimization_barrier(_joined(variables, groups)) if groups else variables
+def _cut(variables: Variables) -> bool:
+    """Whether a generation cuts `variables` onto their stored layers before it packs and reads them
+    (`_unstaged`): a store stacked over a pipeline's stages, which no mesh of the call pipelines. A store
+    held as one stage's scan reads it is read where it lies."""
+    from dew.nn.backbones.layer_names import stage_count
+
+    return stage_count(variables) > 1
 
 
-def packed_owned(model: nn.Module, variables: Variables) -> Variables:
+def _unstaged(model: nn.Module, variables: Variables) -> Variables:
+    """`variables` as a generation packs and reads them (`pending`, `packed_in_call`): cut onto their
+    stored layers where it cuts them (`_cut`, `stored_layers`), else as they are."""
+    from dew.nn.backbones.layer_names import stored_layers
+
+    return stored_layers(model, variables) if _cut(variables) else variables
+
+
+def packed_in_call(model: nn.Module, variables: Variables,
+                   groups: Sequence[ProjectionGroup]) -> Variables:
+    """`variables` with `groups` (`pending`'s over them) packed inside a compiled call, before its decode
+    loop, in the form `pending` compared them in (`_unstaged`): once per call, from the weights it is
+    handed, the packed copy freed when it returns, so a live objective's generation reads its current
+    state packed without holding a second copy. The packed tree is held as written
+    (`optimization_barrier`), so the loop reads packed kernels, not a concatenation XLA could fuse into
+    the products inside it."""
+    if not groups:
+        return variables
+    return jax.lax.optimization_barrier(_joined(_unstaged(model, variables), groups))
+
+
+def packed_owned(model: nn.Module, variables: Variables, *, banks: bool = False) -> Variables:
     """`variables`, a tree its caller owns and gives up (a source's or a saved run's placed
     weights), with its groups packed one at a time through the host (`_handed_over`): each packed
     kernel and bias placed where its members were (`_placed_alike`), the members' buffers freed
     first, so the devices hold one copy of the weights throughout. A host tree packs on the host,
-    and a tree split for training packs as its whole tree does (`_frozen_packed`)."""
+    and a tree split for training packs as its whole tree does (`_frozen_packed`). With `banks`, the
+    tree's caller owns the banks of the runs it holds stacked by stage alone (`layer_names.scanned_store`'s,
+    a decode's resident store, `dew.inference.tasks.resident`), whose groups pack, every layer of a run at
+    once; a layer held apart keeps the arrays it borrows, which a call packs (`pending`)."""
     whole = thaw(variables)
-    groups = pending(model, whole)
+    groups = tuple(group for group in pending(model, whole) if not banks or 'stages' in group.path)
     frozen, flags = _frozen_packed(_frozen_leaves(variables), whole, groups)
     return _held_apart(_joined(whole, groups, _handed_over), frozen, {**_flags(variables), **flags})
 

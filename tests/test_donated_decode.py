@@ -34,7 +34,7 @@ from dew.nn.linear import decode_gated_delta_rule
 from dew.nn.progress import END
 from dew.registry import models
 from dew.sampling.decoding import Finishing
-from dew.sampling.strategies import Sample
+from dew.sampling.strategies import Beam, Sample
 from dew.sampling.text import _checked, decode_ops, prefill_state
 from dew.telemetry import hlo
 from tools.benchmark_cases import LM_HYBRID
@@ -207,15 +207,16 @@ def _steps(module, state: tuple[int, ...], *, holder: Holder) -> tuple[list[_Ste
     return launches, [op.name for op in every if op.opcode == 'copy' and stated(op.computation, op.name)]
 
 
-def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, scanned: bool) -> None:
-    """Every launch of `executable` reading a gated delta net's state (`STATE`) writes it in place, where its
-    `holder` holds it unless `scanned` (`_steps`), and the program copies no such state. A scanned run's
-    launches step the run's bank, which a decode over a store held a layer at a time packs from the holder's
-    states each call and cuts apart after (row 14219), so no launch reads its holder's state there yet."""
+def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, steps: int,
+                           regrouped: bool = False) -> None:
+    """`executable` holds `steps` launches reading a gated delta net's state (`STATE`), none of its layers'
+    steps left to the portable math, each writing its state in place where its `holder` holds it (`_steps`):
+    a scanned run's on the run's bank, which the cache holds as the scan reads it (row 14219); a step over
+    rows a search regroups (`regrouped`) on the rows it gathered. The program copies no such state."""
     (module,) = executable.runtime_executable().hlo_modules()
     launches, copies = _steps(module, STATE, holder=holder)
-    stepped = all(launch.in_place if scanned else launch.held for launch in launches)
-    assert launches and stepped and not copies, (launches, copies)
+    stepped = all(launch.in_place if regrouped else launch.held for launch in launches)
+    assert len(launches) == steps and stepped and not copies, (launches, copies)
 
 
 def _decode_module(target: str, delta_decode: str):
@@ -399,12 +400,15 @@ def test_a_servers_step_updates_each_recurrent_state_in_place(layer_scan):
                 step, _ = decode_programs(formats, None, {})
                 resident, carried = split_donated(_placed(state, shardings))
                 step.compiled(model, variables, 0, Dense(), steps, resident, carried, None, *policies)
-    _assert_steps_in_place(kept[-1], holder='program', scanned=layer_scan == 'scanned')
+    # The step's first iteration and its loop's body, each every gated delta net's launch: the three
+    # layers' unrolled, the run's one scanned.
+    _assert_steps_in_place(kept[-1], holder='program', steps=2 * (1 if layer_scan == 'scanned' else 3))
 
 
 @COMPILES_ON_CPU
+@pytest.mark.parametrize('strategy', [Sample(), Beam(width=2)], ids=['sampled', 'beam'])
 @pytest.mark.parametrize('layer_scan', ['scanned', 'plain'])
-def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan):
+def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan, strategy):
     """A hybrid model's generation, eight rows drawing four tokens each, its program compiled for an H100 as
     `generate` compiles it (`sampling.text._checked` through Dew's compile point), its prompt prefilled on
     the portable recurrence so its only launches reading a state are its tokens' steps, its gated delta nets
@@ -412,7 +416,9 @@ def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan):
     carries it (`_sample_rows`' `advance` in `donated_state`, each step's state the loop's own; scanned, on
     the run's bank, packed from the carry each step: row 14219), and the program copies no such state,
     where a launch writing the next state apart had the loop's carry copy it back, 4 MiB a layer a step
-    (row 14174). The loop's start is the state its prefill made, read once a request."""
+    (row 14174). The loop's start is the state its prefill made, read once a request. A beam's step
+    (`Beam`) steps the rows it gathered from their parents in place, its seam's own
+    (`strategies._beam_search`)."""
     model = _hybrid(**PERIOD)
     mesh = _device('sm90')
     whole = NamedSharding(mesh, PartitionSpec())
@@ -426,5 +432,7 @@ def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan):
                           jnp.int32(4)), whole)
         generating = options.program(_checked, static_argnames=('model', 'trips', 'pad_id', 'n', 'packing'))
         with compiling_for('sm90', mesh):
-            executable = generating.compiled(model, *placed, 4, 0, 1, (), Finishing((), ()), Sample(), END)
-    _assert_steps_in_place(executable, holder='loop', scanned=layer_scan == 'scanned')
+            executable = generating.compiled(model, *placed, 4, 0, 1, (), Finishing((), ()), strategy, END)
+    # The loop's body, every gated delta net's launch: the three layers' unrolled, the run's one scanned.
+    _assert_steps_in_place(executable, holder='loop', steps=1 if layer_scan == 'scanned' else 3,
+                           regrouped=isinstance(strategy, Beam))

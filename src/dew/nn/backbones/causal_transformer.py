@@ -823,7 +823,7 @@ class CausalTransformer(LinearProducts):
                                for index, key in enumerate(zip(specs, structures, strict=True)))
         self.block = block
         self.layers = [block(index, f'layers_{index}') for index in range(self.num_layers)]
-        self.groups = (tuple((first + start, count) for first, end in self._loop_spans()
+        self.groups = (tuple((first + start, count) for first, end in self.loop_spans()
                              for start, count in scan_groups(self.scan_keys[first:end], self.bank_layers))
                        if decoder_stages.scanned() else tuple((index, 1) for index in range(self.num_layers)))
         self.mtp = decoder_predictions.depths(self, types, kinds, mixer_spec, gated_mlp, routed, wiring)
@@ -1531,10 +1531,12 @@ class CausalTransformer(LinearProducts):
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """Where the run a pipeline over `stages` (or one stage's scan) stacks is stored in `store`, the
-        variables a stage-local state is made from (`decoder_stages.stage_view`): none for a looped stack, nor
-        on one stage where no scan stacks a run (a stack that does not scan, or whose runs are one layer
-        each)."""
-        if self.loop is not None:
+        variables a stage-local state is made from (`decoder_stages.stage_view`): on one stage each run its
+        scan reads, a looped stack's each part's apart (`loop_spans`), a block whose training passes read
+        it gathered by layer marked so (`DecoderBank.gathered`, `Loop.gathered`), which a decode reads
+        stacked; none for a looped stack over a pipeline, which runs it whole, nor on one stage where no
+        scan stacks a run (a stack that does not scan, or whose runs are one layer each)."""
+        if self.loop is not None and stages > 1:
             return ()
         # A one-stage state another run stacked, which this stack does not scan, holds the runs this stack
         # scanning would (its periods among them): read as that stack's, it goes back onto its layers.
@@ -1547,11 +1549,13 @@ class CausalTransformer(LinearProducts):
         frozen = (stages == 1 and not view.holds(dict(store).get('params', {}))
                   and any(isinstance(tree, Mapping) and view.holds(tree)
                           for name, tree in store.items() if name != 'params'))
-        return (DecoderBank((), view, frozen=frozen),)
+        return (DecoderBank((), view, frozen=frozen, gathered=self.loop is not None and self.loop.gathered),)
 
-    def _loop_spans(self) -> tuple[tuple[int, int], ...]:
+    @nn.nowrap
+    def loop_spans(self) -> tuple[tuple[int, int], ...]:
         """The layer ranges this decoder runs separately (`run_loop`), in order: the whole stack without a
-        loop, or its prelude, its block (each message block apart under `Loop.messages`) and its coda."""
+        loop, or its prelude, its block (each message block apart under `Loop.messages`) and its coda: no
+        scanned run crosses from one into the next (`groups`, `decoder_stages.one_stage_runs`)."""
         if self.loop is None:
             return ((0, self.num_layers),)
         first, end = self.loop.layers or (0, self.num_layers)
@@ -1679,6 +1683,16 @@ class CausalTransformer(LinearProducts):
                         stage, rows = stage['layers_0'], 2
                     held = merge(held, jax.tree.map(
                         lambda leaf, rows=rows: jax.ShapeDtypeStruct(leaf.shape[rows:], leaf.dtype), stage))
+            for name, value in tree.items():
+                layers = group_layers(name)
+                # A run of the one-stage scan that holds the layer under its name (a decode cache opened as
+                # the scan reads it, `decoder_cache.trunk_cache`), a periodic run's at the layer's position.
+                if name == bank or layers is None or len(layers) < 2 or index not in layers:
+                    continue
+                period = run_period(self.scan_keys, layers.start, len(layers))
+                position = value.get(f'layers_{(index - layers.start) % period}') if period > 1 else value
+                if position is not None:
+                    held = merge(held, jax.tree.map(functools.partial(shapes, drop=True), position))
             if held:
                 variables[collection] = held
         return variables

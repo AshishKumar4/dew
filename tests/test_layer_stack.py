@@ -599,9 +599,9 @@ def drawn_ids(stream: int, length: int):
 def test_a_decode_step_scans_a_periodic_stack_as_one_body_and_decodes_as_the_loop():
     """A decode step over resident weights scans a stack whose layers repeat one
     period as one body of the period's layers (`scan_groups(periodic=True)`): the step is one scan
-    over the period's repeats, its body the same for two periods as for six, its cache in the plain
-    loop's layout, and its steps decode as exactly as the plain loop's, both from the loop's own
-    float64 steps (check 1)."""
+    over the period's repeats, its body the same for two periods as for six, its cache held as its scan
+    reads it, a layer at a time the plain loop's (row 14219), and its steps decode as exactly as the plain
+    loop's, both from the loop's own float64 steps (check 1)."""
     ids = jax.random.randint(jax.random.key(1), (2, 10), 0, VOCAB)
 
     def program(model, variables):
@@ -619,7 +619,9 @@ def test_a_decode_step_scans_a_periodic_stack_as_one_body_and_decodes_as_the_loo
     assert (two, six) == (2, 6) and shallow == body
     plain = hybrid(6)
     variables = nn.unbox(plain.init(jax.random.key(0), ids))
-    assert decoded(deep, variables, ids)[1] == unrolled(decoded)(plain, variables, ids)[1]
+    (site,) = deep.stage_sites(variables, 1)
+    held = stepped_decode(deep, variables, ids)[1]
+    assert paths(site.view.layer_form(dict(held), array_rows)) == unrolled(decoded)(plain, variables, ids)[1]
 
     draw = drawn_ids(0x9E, 10)
 
