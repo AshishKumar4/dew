@@ -2175,7 +2175,7 @@ typing, which read the mesh's axis as they mean to; every other reading of the n
 for the lane."""
 
 
-def _shadowed(batched: Callable, operands: tuple, name: str):
+def _shadowed(batched: Callable, operands: tuple, name: Hashable):
     """`batched(*operands)`, a batched pullback whose lanes are mapped unnamed where the batch's `name` is a
     mesh axis's in scope (`_batched_pullback`), traced once and run as traced; refused where an equation of
     its program, or of one within it, names the axis other than by a reduction over the mesh
