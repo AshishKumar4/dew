@@ -45,8 +45,8 @@ from dew.eval.psnr import PSNR
 from dew.inference import Images, RunProcessor, TextGeneration, TextToImage
 from dew.inputs import Field, TextCondition, unit_range
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.backbones.layer_names import stored_layers
 from dew.nn.backbones.dit import SimpleDiT
+from dew.nn.backbones.layer_names import stored_layers
 from dew.nn.projections import inference_projections
 from dew.objectives.diffusion.objective import DiffusionObjective
 from dew.registry import ModelConfig, to_record
@@ -740,6 +740,7 @@ def test_every_route_generates_through_the_same_packed_projections(tmp_path):
     routes = {"run": dew.pipeline(str(run)), "source": dew.pipeline(str(tmp_path / "source")),
               "objective": objective.pipeline(state)}
     for name, task in routes.items():
+        assert isinstance(task, TextGeneration), name
         # A loaded task holds its runs stacked as its scan reads them; a reader by layer reads them so.
         attention = stored_layers(task.model, task.variables)["params"]["layers_0"]["self_attn"]
         owned = name != "objective"
@@ -837,6 +838,7 @@ def test_a_run_on_a_mesh_packs_the_projections_its_layout_keeps_whole(tmp_path):
     for spec, packed in ((MeshSpec(fsdp=3), {"qkv_proj", "gate_up_proj"}),
                          (MeshSpec(tensor=3), {"gate_up_proj"})):
         task = dew.pipeline(str(run), mesh=spec.build(devices), layout=layout)
+        assert isinstance(task, TextGeneration)
         layer = stored_layers(task.model, task.variables)["params"]["layers_0"]
         held = {*layer["self_attn"], *layer["mlp"]}
         assert held & {"qkv_proj", "gate_up_proj"} == packed, spec
