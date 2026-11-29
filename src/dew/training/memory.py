@@ -36,7 +36,7 @@ from dew.distributed.placement import parameter_axes
 from dew.mesh import batch_axes, mesh_axes
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
-from dew.nn.kernels.options import Option, compiler_options
+from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import report
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, TritonGemm
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
@@ -181,8 +181,7 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
             and modules and not any(isinstance(module, TritonGemm) and module.keeps_triton_gemm
                                     for module in modules)):
         options['xla_gpu_enable_triton_gemm'] = False
-    options.update(compiler_options())
-    return options or None
+    return merged(options, compiler_options()) or None
 
 
 def admitted_or_missed(take: Callable[[], jax.stages.Compiled],
