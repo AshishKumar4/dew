@@ -2327,3 +2327,23 @@ def test_a_clusters_ctas_each_count_their_own_work_and_the_leaders_alone_once():
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     assert emission.launch_work(kernel, Stated(steps=0, tiles=3)).exponentials == (3 * 2 + 2) * 128
     assert emission.launch_programs(kernel) == 4
+
+
+def test_a_multicast_loads_device_reads_are_each_ctas_share():
+    """A cluster of two CTAs loading a 512-byte row three times multicast between them (each CTA its half,
+    every one's shared memory the whole, as Mosaic GPU splits a collective load) reads it three times a
+    cluster, 2,560 bytes past it over two clusters, and each CTA's shared memory takes the whole row each
+    time and its store's (row 14275: each CTA counted at its place, its whole row read twice a cluster)."""
+    def body(row, out, staged, barrier):
+        for _ in range(3):
+            plgpu.copy_gmem_to_smem(row, staged, barrier, collective_axes="cluster")
+            plgpu.barrier_wait(barrier)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=_ROW, grid=(2,), grid_names=("programs",), cluster=(2,),
+                          cluster_names=("cluster",), num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    work = emission.launch_work(kernel, Stated(steps=0))
+    assert (work.l2_bytes, work.shared_bytes) == (2 * 3 * 512 - 512, 4 * 3 * 512 + 4 * 512)
