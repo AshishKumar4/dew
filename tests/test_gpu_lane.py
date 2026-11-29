@@ -220,8 +220,10 @@ def test_a_flags_file_xla_flags_names_is_read_for_its_flags_and_the_lanes_set_ov
             for name in ("xla_dump_to", "xla_allow_excess_precision", "xla_force_host_platform_device_count")}
     assert read == {"xla_dump_to": "/logs/two  spaces", "xla_allow_excess_precision": "true",
                     "xla_force_host_platform_device_count": str(lane_environment.MESH_DEVICES)}
-    with pytest.raises(OSError, match="file of flags"):
-        lane_environment.configured({"JAX_PLATFORMS": "cpu", "XLA_FLAGS": str(tmp_path / "absent.flags")})
+    absent = tmp_path / "absent.flags"
+    with pytest.raises(OSError) as refused:
+        lane_environment.configured({"JAX_PLATFORMS": "cpu", "XLA_FLAGS": str(absent)})
+    assert refused.value.filename == str(absent)
 
 
 def test_a_lane_configured_again_states_each_xla_flag_once():
