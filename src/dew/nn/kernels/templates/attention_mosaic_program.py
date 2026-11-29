@@ -1324,9 +1324,10 @@ class TileWalk(NamedTuple):
     splits: int = 1
 
 
-def walks(spec: algebra.Forward, tile_walk: TileWalk) -> tuple[int, int] | None:
-    """The steps a launch walking `tile_walk` takes, every consumer's of a head, and the steps the longest of
-    its programs walks, from one traversal of its holders' tiles (`_tile_ranges`). Its steps: each tile
+def walks(spec: algebra.Forward, tile_walk: TileWalk) -> tuple[int, int, int] | None:
+    """The steps a launch walking `tile_walk` takes, every consumer's of a head, the steps the longest of
+    its programs walks, and the steps of tiles its query blocks see whole (`_whole_tiles`; none of a key
+    block's walk, `keyed`), from one traversal of its holders' tiles (`_tile_ranges`). Its steps: each tile
     holding a pair its call's form reaches, whole, the first key aligned to the first query, as its program
     reads them (a query block's key tiles up to its diagonal, `_Program.walked`, or a key block's query tiles
     from it, `_Program.readers`): every padded row's (a padded consumer walks its keys as a real one does), a
@@ -1345,17 +1346,36 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk) -> tuple[int, int] | None:
     if ranges is None:
         return None
     holders, splits = tile_walk.holders, tile_walk.splits
-    steps = longest = 0
+    steps = longest = whole = 0
     for first in range(0, len(ranges), holders):
         program = ranges[first:first + holders]
+        seen = [0 if tile_walk.keyed else _whole_tiles(spec, tile_walk, first + at, hi)
+                for at, (_, hi) in enumerate(program)]
         for split in range(splits):
             # Each holder's slice first, then the tiles any of them reads, as the kernel streams them
             # (`_Program.reach`, `_streamed`): a common walk's every holder walks them all.
             reaches = [slice_of(lo, hi, split, splits, operator.floordiv) for lo, hi in program]
             lo, hi = _streamed(reaches, min, max)
-            steps += len(program) * (hi - lo) if tile_walk.common else sum(hi - lo for lo, hi in reaches)
+            walked = [(lo, hi)] * len(program) if tile_walk.common else reaches
+            steps += sum(stop - start for start, stop in walked)
+            whole += sum(max(0, min(count, stop) - start)
+                         for (start, stop), count in zip(walked, seen, strict=True))
             longest = max(longest, hi - lo)
-    return steps * tile_walk.sharing, longest
+    return steps * tile_walk.sharing, longest, whole * tile_walk.sharing
+
+
+def _whole_tiles(spec: algebra.Forward, tile_walk: TileWalk, tile: int, hi: int) -> int:
+    """The key tiles from the first that query block `tile` of `tile_walk` sees whole, of the `hi` it walks,
+    as its program reads them (`_Program.whole`, `padded`): those holding the call's keys alone, below its
+    diagonal where causal; none where it holds padding rows."""
+    block_q, block_k = tile_walk.blocks
+    first = tile * block_q
+    if spec.queries is not None and first + block_q > spec.queries:
+        return 0
+    whole = spec.keys // block_k
+    if spec.form == "causal":
+        whole = min(first // block_k, whole)
+    return min(max(whole, 0), hi)
 
 
 def _tile_ranges(spec: algebra.Forward, tile_walk: TileWalk) -> list[tuple[int, int]] | None:
@@ -1392,14 +1412,23 @@ def _chosen(condition: bool, chosen, otherwise):
     return chosen if condition else otherwise
 
 
-def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk) -> Stated | None:
+def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk,
+           segmented: bool = False) -> Stated | None:
     """A launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`): the steps its walk takes, every head's, and its longest program's (`walks`), its
     bytes each buffer its body touches once, which its count finds (audit C3: a backward's row statistics);
+    and, where its query blocks walk the tiles they see whole apart from their masked ones (`segmented`:
+    `_Program.segmented` of `forward_whole_run`'s run), those two segments' shares of its steps (row 14308).
     None for a spans call, whose steps no launch knows (`reached`): its cost counts as unsized, never as 0.
     The model's share of its work the launch declares apart (`modelled`)."""
     walked = walks(spec, tile_walk)
-    return None if walked is None else Stated(walked[0] * batch * heads, longest=walked[1])
+    if walked is None:
+        return None
+    steps, longest, whole = walked
+    if segmented and tile_walk.keyed:
+        raise ValueError("a key block's walk segments by `whole_run`'s run, which `walks` does not count")
+    segments = (whole / steps, 1 - whole / steps) if segmented and steps else None
+    return Stated(steps * batch * heads, longest=longest, segments=segments)
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:

@@ -1,14 +1,15 @@
 """A launch's work by emission (row 5895): its kernel body's jaxpr, each equation priced in Dew's units
 (`cost.Work`) as each of a program's warpgroups runs it, its roles' branches resolved by its warpgroup's index
-(`handoffs.Schedule.run`'s conditionals and switch on `lax.axis_index`). A loop of trips its jaxpr states
-(`scan`) counts each trip as it runs, where it stands. The outermost loop whose trips its data decides
-(`while`) and that runs its walk's steps (`derivatives.WalkStep` marks, `mosaic.stepped`) counts one step of
-its walk (`Role.step`), a trip's work over the steps the trip runs, which the launch's statement of its walk's
-steps multiplies; any other such loop its body once. A tensor-core product counts its logical operands' shapes
-(its refs' transforms applied), by its operands' precision; an exponential, a conversion and each other
-operation of the CUDA cores its output's elements; a copy between memories its bytes, in device memory and in
-shared memory. A primitive no rule here prices raises (`Unpriced`): the count states every instruction a
-kernel emits."""
+(`handoffs.Schedule.run`'s conditionals and switch on `lax.axis_index`), an equation its lowering drops (a
+pure one nothing reads, `_emitted_equations`) none. A loop of trips its jaxpr states (`scan`) counts each
+trip as it runs, where it stands. The outermost loop whose trips its data decides (`while`) and that runs its
+walk's steps (`derivatives.WalkStep` marks, `mosaic.stepped`) counts one step of its walk
+(`Emitted.stepped`), a trip's work over the steps the trip runs, which the launch's statement of its walk's
+steps multiplies; any other such loop its body once. A tensor-core product counts its logical operands'
+shapes (its refs' transforms applied), by its operands' precision; an exponential, a conversion and each
+other operation of the CUDA cores its output's elements; a copy between memories its bytes, in device memory
+and in shared memory. A primitive no rule here prices raises (`Unpriced`): the count states every
+instruction a kernel emits."""
 
 import collections
 import dataclasses
@@ -91,6 +92,13 @@ class Emitted:
     """The CTAs of the cluster a program of the count is (`emitted`'s `cluster`), its roles each CTA's
     warpgroups at its place in the cluster: what one CTA alone issues (a pair's leader's products) counted
     once, what each issues (its rows' finish) each's (row 14275)."""
+    segments: tuple[float, ...] | None = None
+    """The share of a walk's steps each segment of a walking warpgroup's walk takes, in the order it walks
+    them, each an equal run of its loops (`cost.Stated.segments`), None where its loops step alike
+    (`stepped`)."""
+    step_control: tuple[float, float] | None = None
+    """The instructions a consumer's warp and a producer's warp issue a step of the walk beside its body's
+    arithmetic and products (`cost.Stated.step_control`), None where unmeasured (`stepped`)."""
 
     @functools.cached_property
     def fixed(self) -> Work:
@@ -99,10 +107,21 @@ class Emitted:
 
     @functools.cached_property
     def stepped(self) -> tuple[Work | None, ...]:
-        """Each warpgroup's step of its walk (`Role.step`'s), None for one walking nothing; with `fixed` and
-        `tiled` summed once a count, which every reading of the launch's work takes (`issued`, `paths`:
-        `launch_work` reads it a unit at a time; Train 1520's review, F5)."""
-        return tuple(_mean(role.walks) if role.walks else None for role in self.roles)
+        """Each warpgroup's step of its walk, None for one walking nothing: its loops' steps (`Role.walks`)
+        each at its share of the walk's steps (`segments`: a causal walk's tiles it sees whole, then its
+        masked ones), else their mean, the walk's step wherever its loops step alike in it (a rotation's,
+        `mosaic.stepping`) and where its loops split one walk into parts that together take as many of its
+        steps' work as they mark (a pipelined walk's opening, steady and closing loops: the opening issuing a
+        step ahead, the closing none); with `fixed` and `tiled` summed once a count, which every reading of
+        the launch's work takes (`issued`, `paths`: `launch_work` reads it a unit at a time; Train 1520's
+        review, F5). A loop's guards on its steps' place are read at their trips (`_Place`). Each step its
+        walk's control beside (`step_control`): its warps' own, and its program's other warpgroup's (its
+        producer's, walking its tiles once for all of them) shared by its walking ones."""
+        walking = sum(bool(role.walks) for role in self.roles)
+        control = (Work() if self.step_control is None or not walking else Work(control=resources.THREADS * (
+            self.step_control[0] + self.step_control[1] / walking)))
+        return tuple(_mean(role.walks, self.segments) + control if role.walks else None
+                     for role in self.roles)
 
     @functools.cached_property
     def tiled(self) -> Work:
@@ -210,20 +229,17 @@ class Role:
     (`_Counting.joined`)."""
 
     def step(self, unit: Callable[[Work], float]) -> float | None:
-        """One step of the role's walk in `unit` (a `Work` field's reading): the mean of its loops' steps
-        (`walks`), none where it walks nothing. It is the walk's step wherever its loops step alike in it (a
-        rotation's, `mosaic.stepping`; its products and exponentials over a causal walk's segments), and
-        where a walk's parts its loops split it into take together as many of its steps' work as they mark
-        (a pipelined walk's opening, steady and closing loops: the opening issuing a step ahead, the closing
-        none). The trips of each loop would be a statement the count does not have: a unit a causal walk's
-        masked segment takes more of (the CUDA cores' operations) is its segments' mean. A loop's guards on
-        its steps' place are read at their trips (`_Place`)."""
+        """One step of the role's walk in `unit` (a `Work` field's reading), its loops' mean (`_mean`), none
+        where it walks nothing: a launch stating its walk's segments weighs its loops by them
+        (`Emitted.stepped`)."""
         return unit(_mean(self.walks)) if self.walks else None
 
 
 def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: Sequence[int] = (),
             forms: Mapping | None = None, issued: float = 1.0,
-            cluster: Mapping[str, int] = MappingProxyType({})) -> Emitted:
+            cluster: Mapping[str, int] = MappingProxyType({}),
+            segments: tuple[float, ...] | None = None,
+            step_control: tuple[float, float] | None = None) -> Emitted:
     """`body`, a kernel's jaxpr (its `mpmd_map`'s or its `pallas_call`'s), as each of a program's
     `warpgroups` warpgroups along `axis` runs it (`Emitted`; a program of one, no axis, a TPU's or an
     mma.sync family's). Its operands at the indices `device` are refs in device memory, each read and write
@@ -236,7 +252,10 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     counts at `issued`, the share of its steps whose share does (`Stated.issued`'s, `_Counting.cond`). A
     program of a `cluster` (its CTAs along each of its axes, a core map's) counts each CTA's warpgroups at
     its place in the cluster, its roles the cluster's (`Emitted.ctas`): what one CTA alone issues (a pair's
-    leader's products) counted once, what each issues (its rows' finish) each's (row 14275)."""
+    leader's products) counted once, what each issues (its rows' finish) each's (row 14275). A walking
+    warpgroup's loops step at the `segments` of its walk's steps it states (`Stated.segments`, an equal run of
+    its loops a segment), their mean where None; segments its loops do not divide into are refused
+    (`ValueError`); each step beside its body its walk's `step_control` (`Stated.step_control`)."""
     values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
               for at, var in enumerate(body.invars)]
     shared = _Shared(forms, _Arrivals(), layouts(body) if forms in _KERNEL_FORMS.values() else {}, issued,
@@ -256,8 +275,11 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
         return roles
 
     roles = counted()
+    if segments is not None and any(role.walks and len(role.walks) % len(segments) for role in roles):
+        raise ValueError(f"a launch states {len(segments)} segments of its walk where its warpgroups walk "
+                         f"{sorted({len(role.walks) for role in roles if role.walks})} loops")
     return Emitted(tuple(counted() if shared.arrivals.collected() else roles), frozenset(shared.touched),
-                   math.prod(cluster.values()))
+                   math.prod(cluster.values()), segments, step_control)
 
 
 _DEVICE = object()
@@ -638,9 +660,18 @@ def _logical(aval, tree, leaves: Sequence) -> tuple[int, ...]:
 
 
 def _product(equation) -> Work:
-    """A tensor-core product's work, `2 m n k` in its operands' mode (`_shape`)."""
+    """A tensor-core product's work, `2 m n k` in its operands' mode (`_shape`), and a warpgroup product's
+    instructions (`wgmma`: 64 rows, at most 256 columns and 32 bytes of its depth each, PTX ISA's
+    `wgmma.mma_async` shapes), each of its warpgroup's warps issuing each (`Work.control`: M-NA-41's executed
+    SASS, 16 HGMMAs a warp a step of a 64 by 128 tile at width 128, as counted); a `tcgen05.mma`'s, one
+    thread's, unmeasured."""
     m, n, k = _shape(equation)
-    return _tensor(equation.invars[1].aval.dtype, 2 * m * n * k)
+    dtype = equation.invars[1].aval.dtype
+    work = _tensor(dtype, 2 * m * n * k)
+    if equation.primitive is not gpu.wgmma_ref_p:
+        return work
+    instructions = -(-m // 64) * -(-n // 256) * -(-k * jnp.dtype(dtype).itemsize // 32)
+    return dataclasses.replace(work, control=instructions * resources.THREADS)
 
 
 def _columns(equation) -> float:
@@ -946,16 +977,18 @@ class _Counting:
                 return np.asarray(atom.val)[()] if np.ndim(atom.val) == 0 else atom.val
             return held.get(atom)
 
-        # How often a later equation or the jaxpr's outputs read each variable: a swap's old value is live
-        # where read, and a multiply an add alone reads fuses with it (`fused`).
-        live = collections.Counter(atom for atoms in (*(equation.invars for equation in jaxpr.eqns),
+        # The equations the lowering emits (`_emitted_equations`), and how often a later one of them or the
+        # jaxpr's outputs read each variable: a swap's old value is live where read, and a multiply an add
+        # alone reads fuses with it (`fused`).
+        equations = _emitted_equations(jaxpr)
+        live = collections.Counter(atom for atoms in (*(equation.invars for equation in equations),
                                                       jaxpr.outvars)
                                    for atom in atoms if isinstance(atom, jax_core.Var))
         products: set = set()
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
         # the lowering's CSE merges it (Mosaic GPU's `canonicalize,cse`).
         computed: dict = {}
-        for equation in jaxpr.eqns:
+        for equation in equations:
             computes = _computes(equation)
             if computes is not None and (first := computed.get(computes)) is not None:
                 held.update(zip(equation.outvars, (held.get(variable) for variable in first), strict=True))
@@ -1423,7 +1456,7 @@ class _Counting:
         """A conditional: its branch where its index is concrete (a role's, by its warpgroup), else every
         branch's envelope, unit by unit (the most of each any branch issues, as the custom call's FLOP count
         takes a conditional), its steps' marks likewise; the walks its branches hold one walk, a step of it
-        the most of each unit any branch's walks take a step (their mean, `Role.step`). A conditional on
+        the most of each unit any branch's walks take a step (their mean, `_mean`). A conditional on
         whether a consumer's share issues its products (`_ISSUED`) takes its arms at their shares of the
         walk's steps instead (`_shared`: row 14227, a share past its group's rows issuing none)."""
         index, operands = values[0], values[1:]
@@ -1795,6 +1828,30 @@ _PURE = _ARITHMETIC | frozenset({lax.broadcast_in_dim_p, lax.reshape_p, lax.sque
 """What computes its outputs of its operands' values alone, nothing read of memory nor of a thread's place:
 elementwise arithmetic and a value's elements rearranged, which of static operands is static (`_static`)."""
 
+_EMITTED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, tuple]" = weakref.WeakKeyDictionary()
+"""Each counted jaxpr's equations its lowering emits (`_emitted_equations`), found once: a body runs once a
+warpgroup and a loop's body once a trial."""
+
+
+def _emitted_equations(jaxpr: jax_core.Jaxpr) -> tuple:
+    """`jaxpr`'s equations but those its lowering drops: a pure one (`_PURE`, of no effect) whose outputs no
+    equation it emits reads, nor `jaxpr`'s outputs, transitively, as MLIR's canonicalization and LLVM's
+    dead-code elimination drop it (row 14308: a forward's unmasked step formed its queries' and keys' index
+    tiles no mask read and a multiply of its logits no one read, which also kept the multiply the exponent
+    reads from fusing with its subtraction; M-NA-41's executed SASS holds none of them)."""
+    if (found := _EMITTED.get(jaxpr)) is not None:
+        return found
+    read = {atom for atom in jaxpr.outvars if isinstance(atom, jax_core.Var)}
+    kept = []
+    for equation in reversed(jaxpr.eqns):
+        if (equation.primitive in _PURE and not equation.effects and equation.outvars
+                and read.isdisjoint(equation.outvars)):
+            continue
+        kept.append(equation)
+        read.update(atom for atom in equation.invars if isinstance(atom, jax_core.Var))
+    found = _EMITTED[jaxpr] = tuple(reversed(kept))
+    return found
+
 
 def _static(equation, given: Sequence[bool]) -> bool:
     """Whether `equation`'s outputs are of the program's constants alone: an iota's (a tile's row and column
@@ -1909,11 +1966,18 @@ def _shared(arms: Sequence[Work], issued: float) -> Work:
     return dataclasses.replace(mean, span=envelope.span, chains=envelope.chains)
 
 
-def _mean(walks: Sequence[Work]) -> Work:
-    """A step of `walks`, a role's loops: their steps' mean (`Role.step`), their paths followed one by the
-    next through the ring they share (`cost.followed`), each loop's weight kept, before the mean."""
-    paths = functools.reduce(followed, (walk.chains for walk in walks))
-    return repeated(dataclasses.replace(sum(walks, Work()), chains=paths), 1 / len(walks))
+def _mean(walks: Sequence[Work], shares: Sequence[float] | None = None) -> Work:
+    """A step of `walks`, a role's loops: their steps' mean (`Emitted.stepped`), their paths followed one by
+    the next through the ring they share (`cost.followed`), each loop's weight kept, before the mean; or, at
+    `shares` (its walk's segments' shares of its steps, `Emitted.segments`), each segment's step, the mean of
+    its loops (an equal run of them a segment, in order: a pipelined walk's parts), at its share."""
+    if shares is None:
+        paths = functools.reduce(followed, (walk.chains for walk in walks))
+        return repeated(dataclasses.replace(sum(walks, Work()), chains=paths), 1 / len(walks))
+    each = len(walks) // len(shares)
+    taken = [repeated(_mean(walks[at * each:(at + 1) * each]), share) for at, share in enumerate(shares)]
+    paths = functools.reduce(followed, (step.chains for step in taken))
+    return dataclasses.replace(sum(taken, Work()), chains=paths)
 
 
 def built_with(cost: pl.CostEstimate | Stated | None) -> pl.CostEstimate | None:
@@ -2017,9 +2081,11 @@ def _launched(kernel, stated: Stated) -> "Launched":
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
-                          cluster=_cluster(kernel))
+                          cluster=_cluster(kernel), segments=stated.segments,
+                          step_control=stated.step_control)
     else:
-        counted = emitted(body, 1, None, forms=forms, issued=share)
+        counted = emitted(body, 1, None, forms=forms, issued=share, segments=stated.segments,
+                          step_control=stated.step_control)
     # Its programs as its count's: a cluster's CTAs one program of the count (`Emitted.ctas`), each CTA a
     # multiprocessor's program (`launch_programs`).
     programs = math.prod(_grid(kernel))

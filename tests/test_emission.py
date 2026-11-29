@@ -687,6 +687,38 @@ def test_a_walks_serial_loops_compose_their_paths_before_their_mean():
     assert role.step(lambda work: cost.chained(work, target)) == target.barrier_seconds
 
 
+def test_a_launch_stating_its_walks_segments_takes_each_segments_loops_at_its_share():
+    """A walk of two segments, a loop each (a causal walk's tiles it sees whole, then its masked ones), steps
+    at the shares of its steps its launch states (`Stated.segments`; row 14308: a causal forward's masked
+    loop, a step in 32, was counted as half of its walk): three quarters at one exponential a row and a
+    quarter at two, 1.25 a row a step, where unstated their mean is 1.5. Segments its loops do not divide
+    into are refused."""
+    def segmented(row, trips):
+        return _walked(lambda row: jnp.exp(jnp.exp(row)))(_walked(jnp.exp)(row, trips), trips)
+
+    jaxpr = jax.make_jaxpr(segmented, axis_env=[("wg", 2)])(_ROW, _TRIPS)
+    stated = emission.emitted(jaxpr, 2, "wg", segments=(0.75, 0.25))
+    assert [_exponentials(step) for step in stated.stepped] == [1.25 * 128] * 2
+    assert [_exponentials(step) for step in emission.emitted(jaxpr, 2, "wg").stepped] == [1.5 * 128] * 2
+    with pytest.raises(ValueError, match="segments"):
+        emission.emitted(jaxpr, 2, "wg", segments=(0.5, 0.25, 0.25))
+
+
+def test_a_walks_control_issues_beside_each_walking_warpgroups_step_its_producers_shared():
+    """A walk's control a step, as its family measured it (`Stated.step_control`: a consumer's warp's
+    instructions and its producer's, `mosaic_sm90.Wgmma`'s 79 and 73 from M-NA-41's executed SASS, row
+    14308), issues beside each walking warpgroup's step, every warp of it each, 128 lanes' slots an
+    instruction: its own warps' and its producer's, which walks its tiles once for both, half each. A launch
+    walking nothing (a recurrence's chunked launch) takes none."""
+    walking_nothing = emission.emitted(jax.make_jaxpr(jnp.exp)(_ROW), 1, None, step_control=(79.0, 73.5))
+    assert walking_nothing.stepped == (None,)
+    jaxpr = jax.make_jaxpr(_walked(jnp.exp), axis_env=[("wg", 2)])(_ROW, _TRIPS)
+    stated = emission.emitted(jaxpr, 2, "wg", step_control=(79.0, 73.0)).stepped
+    alone = emission.emitted(jaxpr, 2, "wg").stepped
+    assert [(step.control, cost.issued(step) - cost.issued(plain))
+            for step, plain in zip(stated, alone, strict=True)] == [(128 * 115.5, 128 * 115.5)] * 2
+
+
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
     """Two works side by side (`Work.__add__`, built past its `__init__`), every field of each drawn
     nonzero: each unit the two's sum, field by field as `dataclasses.fields(Work)` lists them, its span the
@@ -764,6 +796,30 @@ def test_a_warpgroup_waits_on_the_products_it_drains(allowed, waited):
 
     assert _waits(body, plgpu.SMEM((64, 64), jnp.bfloat16, transforms=_SWIZZLED),
                   plgpu.SMEM((64, 128), jnp.bfloat16, transforms=_SWIZZLED)) == (waited,)
+
+
+@pytest.mark.parametrize(("depth", "columns", "instructions"), [(64, 128, 4), (128, 128, 8), (64, 512, 8)])
+def test_a_warpgroup_products_instructions_each_take_an_issue_slot_of_each_of_its_warps(depth, columns,
+                                                                                         instructions):
+    """A warpgroup product of 16-bit operands issues its wgmma instructions, 64 rows, at most 256 columns and
+    16 of its depth each (PTX ISA's `wgmma.mma_async` shapes), every warp of its warpgroup each: 128 lanes'
+    issue slots an instruction (`Work.control`; row 14308: M-NA-41's executed SASS, 16 HGMMAs a warp a step
+    of a 64 x 128 tile at width 128, as this counts them)."""
+    def body(out_gmem, a, b):
+        del out_gmem
+
+        def scope(acc):
+            plgpu.wgmma(acc, a, b)
+            plgpu.wgmma_wait(0)
+            return acc[...]
+
+        swizzling.run_scoped(scope, plgpu.ACC((64, columns), jnp.float32))
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+        plgpu.SMEM((64, depth), jnp.bfloat16, transforms=_SWIZZLED),
+        plgpu.SMEM((depth, columns), jnp.bfloat16, transforms=_SWIZZLED)])
+    (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg").roles
+    assert role.fixed.control == instructions * 128, role.fixed
 
 
 def test_a_warpgroup_waits_on_a_copy_its_barrier_lands_or_on_another_warpgroups_arrival():
@@ -1454,6 +1510,23 @@ def test_an_fp32_multiply_whose_one_use_is_an_add_counts_as_one_fused_instructio
     row = jax.ShapeDtypeStruct((1, 128), jnp.float32)
     role = _emitted(body, row, row, row).roles[0]
     assert role.fixed.fused_multiply_adds == fused, role.fixed
+
+
+def test_a_value_nothing_reads_issues_nothing_and_leaves_the_product_it_read_to_fuse():
+    """A pure value no instruction the body keeps reads, through any chain of them (a step's index tiles no
+    mask reads; a multiply of its logits no one reads), is none its lowering emits (MLIR's canonicalization
+    and LLVM's dead-code elimination; row 14308: none of a GH200 forward's in M-NA-41's executed SASS): it
+    issues nothing, and the product it read, read now by an add alone, is one FFMA with it."""
+    row = jax.ShapeDtypeStruct((1, 128), jnp.float32)
+
+    def body(x, y, z):
+        product = x * y
+        unread = (product * 2.0 > z) & (lax.iota(jnp.int32, 128) + 1 < 64)
+        del unread
+        return product + z
+
+    work = _emitted(body, row, row, row).roles[0].fixed
+    assert (work.operations, work.fused_multiply_adds, work.integer_operations) == (128, 128, 0), work
 
 
 def test_a_walk_issuing_one_warp_a_scheduler_waits_each_instructions_dependent_latency():

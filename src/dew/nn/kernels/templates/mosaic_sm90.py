@@ -253,6 +253,12 @@ class Wgmma(WgmmaIssuer, ring_family.RingFamily):
     # program takes.
     consumers = 3
     cluster = 2  # TMA multicast to a pair, CUTLASS's grouped GEMM's and cuBLASLt's on an H100
+    # A walk step's control: the attention forward's executed SASS on a GH200 (M-NA-41-gh200, B2 S8192 32/8
+    # d128 causal, ncu source counts): its consumer's unmasked loop 472 instructions a warp a step at 64 x 128
+    # (378 its arithmetic's, 16 HGMMAs) and 322 at 64 x 64 on three consumers (234 and 8), the rest 78 and
+    # 80, uniform-datapath descriptor and slot arithmetic, branches, barrier waits and arrivals, wgmma
+    # fences and waits; its producer's loop 74 and 73 a warp a step.
+    step_control = (79.0, 73.5)
 
 
 WGMMA = Wgmma()
@@ -265,6 +271,7 @@ class WgmmaFed(fed.ConsumerFed, Wgmma):
     them takes."""
 
     name = "wgmma.fed"
+    step_control = None  # its consumers' own loads a step, no producer: unmeasured
 
 
 FED = WgmmaFed()
