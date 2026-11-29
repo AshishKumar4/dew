@@ -773,22 +773,36 @@ def test_a_tpu_call_is_timed_by_the_ops_inside_its_run_as_a_v5e_records_them(tmp
 
 def test_a_tpu_call_is_timed_as_the_compiled_program_its_module_names_and_any_other_call_refused():
     """A TPU call is timed as a compiled program called with its dynamic operands (`benchmark._program_of`),
-    whose module names its runs and whose instructions its ops (`_module_of`); a jitted function, whose call
-    may run no program (with JIT disabled) or take other operands than its compile (static arguments), and a
-    plain function are refused (`AmbiguousCapture`)."""
+    or as the executable Dew's `OuterProgram` runs for its arguments, called on their dynamic part as its own
+    call is (row 14249: the recurrence benchmark's jax arms on a TPU), whose module names its runs and whose
+    instructions its ops (`_module_of`); a jitted function, whose call may run no program (with JIT
+    disabled) or take other operands than its compile (static arguments), and a plain function are refused
+    (`AmbiguousCapture`)."""
+    from dew.nn.kernels.options import OuterProgram
     from dew.telemetry.benchmark import AmbiguousCapture, _module_of, _program_of
 
     def scaled(x):
         return x * 2.0
 
+    def times(x, factor):
+        return x * factor
+
+    ones = jnp.ones((8,), jnp.float32)
     # On this host's CPU, whatever device a prepare makes the default (a compile-only GPU's holds no array).
     with jax.default_device(jax.local_devices(backend="cpu")[0]):
         jitted = jax.jit(scaled)
-        compiled = jitted.lower(jnp.ones((8,), jnp.float32)).compile()
+        compiled = jitted.lower(ones).compile()
+        # Its static argument named from the end, as jit takes it: dropped from the executable's operands.
+        outer = OuterProgram(times, static_argnums=(-1,))
+        program, call = _program_of(outer, (ones, 3.0))
+        np.testing.assert_array_equal(np.asarray(call()), np.asarray(outer(ones, 3.0)))
+        assert program is outer.executable(ones, 3.0)
+        with jax.disable_jit(), pytest.raises(AmbiguousCapture):
+            _program_of(outer, (ones, 3.0))
     name, instructions = _module_of(compiled)
-    assert _program_of(compiled) is compiled and name == "jit_scaled"
+    assert _program_of(compiled, (ones,))[0] is compiled and name == "jit_scaled"
     # Its instructions' opcodes by name, which its ops name on a TPU (`tpu_ops`): its product among them.
     assert "multiply" in instructions.values()
     for refused in (jitted, scaled):
         with pytest.raises(AmbiguousCapture):
-            _program_of(refused)
+            _program_of(refused, (ones,))
