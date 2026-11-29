@@ -714,6 +714,8 @@ def test_an_arm_of_dew_programs_compiles_them_as_the_gate_compiles_its_other_arm
     mine, _ = _arms(programs, as_given(lambda x: np.asarray(x) * 2))
     mine(np.ones(3, np.float32))
     assert seen[-1] == {}
+    # A run naming no flag for the option takes the seam's; one naming it keeps its own.
+    monkeypatch.setenv("XLA_FLAGS", "")
     with options.compiled_with({"xla_cpu_experimental_ynn_fusion_type": ""}):
         assert options.compiler_options() == {"xla_cpu_experimental_ynn_fusion_type": ""}
         monkeypatch.setenv("XLA_FLAGS", "--xla_cpu_experimental_ynn_fusion_type=dot")
