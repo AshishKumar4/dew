@@ -44,6 +44,7 @@ from dew.nn.kernels.templates.cost import (
     Chain,
     Stated,
     Work,
+    by_buffer,
     followed,
     issued as issue_slots,
     launch_seconds,
@@ -528,9 +529,16 @@ def _surely(value) -> bool:
     return programs.integral_scalar(value) and bool(value)
 
 
+def _known(bound) -> int | None:
+    """A range's bound as the count holds it, where it holds it concretely (`programs.integral_scalar`): its
+    integer; None for any other (a `_Same`, a trip's place, an unknown)."""
+    return int(bound) if programs.integral_scalar(bound) else None
+
+
 def _runs(start, stop) -> bool:
     """Whether a range from `start` to `stop`, as the count holds them, takes a trip: both known, apart."""
-    return programs.integral_scalar(start) and programs.integral_scalar(stop) and int(stop) > int(start)
+    lo, hi = _known(start), _known(stop)
+    return lo is not None and hi is not None and hi > lo
 
 
 def _unread(work: Work) -> Work:
@@ -787,7 +795,7 @@ steady trip first, each counted at the parities it may take and their mean taken
 _ENDS = ("first", "last", "only")
 """The trips of a data-decided loop past its steady one (`_Place`): its first, its last, and the one trip of a
 range of one, each of whose accesses touch (`Emitted.touched`) and whose reads bound every trip's
-(`_least`)."""
+(`by_buffer`'s least)."""
 
 
 def _parities(at: str, start: _Bound, stop: _Bound) -> tuple[int, ...]:
@@ -795,31 +803,24 @@ def _parities(at: str, start: _Bound, stop: _Bound) -> tuple[int, ...]:
     first trip's its start's, a last trip's its stop's less one, a range of one's either, where the count
     holds that bound; either where it holds none (the review of K01-88: an odd first trip of a range from 0
     read a buffer no run reads)."""
-    indices = {"first": (start, None), "last": (None, stop), "only": (start, stop)}[at]
-    known = [int(bound) - (place == 1) for place, bound in enumerate(indices)
-             if isinstance(bound, int | np.integer)]
-    return (known[0] % 2,) if known else (0, 1)
+    lo, hi = {"first": (_known(start), None), "last": (None, _known(stop)),
+              "only": (_known(start), _known(stop))}[at]
+    index = lo if lo is not None else None if hi is None else hi - 1
+    return (index % 2,) if index is not None else (0, 1)
 
 
 def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
     """Whether a range from `start` to `stop` may take a trip `at` (`_ENDS`): a first and a last one where it
     may run two trips or more, its one where it may run one; any where the count holds no bound."""
-    if not (isinstance(start, int | np.integer) and isinstance(stop, int | np.integer)):
+    lo, hi = _known(start), _known(stop)
+    if lo is None or hi is None:
         return True
-    trips = int(stop) - int(start)
-    return trips == 1 if at == "only" else trips >= 2
+    return hi - lo == 1 if at == "only" else hi - lo >= 2
 
 
 def _past(work: Work, base: Work) -> Work:
     """`work`'s units past `base`'s, its paths none (a walk's ends' corrections, `Role.ends`)."""
     return dataclasses.replace(work + repeated(base, -1), chains=())
-
-
-def _least(reads: Sequence[tuple[float, ...]]) -> tuple[float, ...]:
-    """Each buffer's least of `reads` (`Work.device_reads`' vectors, a buffer one reads none of its none): the
-    reads every one of them makes."""
-    width = max(map(len, reads), default=0)
-    return tuple(min(each[at] if at < len(each) else 0.0 for each in reads) for at in range(width))
 
 
 class _Counting:
@@ -1271,9 +1272,8 @@ class _Counting:
 
         trials = [each for each in (steady, odd, *(each for taken in ends.values() for each in taken))
                   if units(each) > 0]
-        reads = (tuple(units(steady) * read for read in _least(
-            [tuple(read / units(each) for read in each.loops[-1].work.device_reads) for each in trials]))
-            if runs else ())
+        stepwise = [tuple(read / units(each) for read in each.loops[-1].work.device_reads) for each in trials]
+        reads = tuple(units(steady) * read for read in by_buffer(min, *stepwise)) if runs else ()
         self.fixed = self.fixed + steady.fixed
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         work = dataclasses.replace(_mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
