@@ -407,6 +407,9 @@ def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: 
                          held=_own_held(call, keys, len(products), anchors),
                          staging=staging, landing=landing, name=_named("recurrence_intra_own", products),
                          issues=anchors, reducing=anchors,
+                         # Persistent: its walk's carry, prologue and read each tile's
+                         # (`mosaic.Walk.persisted`).
+                         persistent=True,
                          swizzles={name: resources.widest_swizzle(dtype, keys)
                                    for name, (_, dtype) in blocks.items()})(*inputs)
 

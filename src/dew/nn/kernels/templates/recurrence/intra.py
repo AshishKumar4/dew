@@ -271,7 +271,9 @@ def _prefix(g, taken, call: Call):
                          grid_names=("chunks", "heads", "blocks"), blocks=blocks, stages=1,
                          live=chunk_liveness(1), steps=steps, model=chunk * keys, held=held,
                          staging=_prefix_staging(chunk, keys, running=running), landing=landing,
-                         issues=False, swizzles=_plain_decays(running=running))(g, taken)
+                         issues=False, swizzles=_plain_decays(running=running),
+                         # Persistent: its walk's prologue each tile's (`mosaic.Walk.persisted`).
+                         persistent=True)(g, taken)
 
 
 def _plain_decays(*, running: bool) -> dict[str, int] | None:
