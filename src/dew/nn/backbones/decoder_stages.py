@@ -145,8 +145,8 @@ def _formed(decoder: CausalTransformer, view: StackView, decode: bool) -> tuple[
     a store banked by run's, and every other that holds the view's runs as its scan reads them
     (`StackView.formed`), a decode cache opened so (`decoder_cache.trunk_cache`), which the view would
     otherwise cut onto its layers on the way out; and a decode's cache it opens, holding no entry of the
-    view's runs yet, over weights it reads where they lie and under no capture of any method (which runs the layers
-    unrolled, `_one_stage`), which it opens so as `init_cache` would."""
+    view's runs yet, over weights it reads where they lie and under no capture of any method (which runs
+    the layers unrolled, `_one_stage`), which it opens so as `init_cache` would."""
     formed = [name for name, tree in decoder.variables.items()
               if name not in view.banked and name not in view.staged and isinstance(tree, Mapping)
               and view.formed(tree)]
