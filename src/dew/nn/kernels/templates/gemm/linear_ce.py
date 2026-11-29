@@ -38,6 +38,8 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     _walked_products,
     multicast,
     pair_takes,
+    walk_cost,
+    walked_shares,
 )
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
@@ -321,7 +323,8 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                            cluster=pair, resident=tiles.programs, scalars=0, registers=registers,
                            reduces=True, reducing_warpgroups=consumers,
                            producer=tiles.producers.of(LINEAR_CE), shared=shared, moves=MOVES,
-                           cost=unit_cost.estimate(flops, *operands, *summary_type))
+                           model_flops=flops,
+                           cost=walk_cost(walked_shares(tiles, total_tiles), steps, *operands, *summary_type))
     return kernel(*operands)
 
 

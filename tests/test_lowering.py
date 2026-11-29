@@ -150,9 +150,11 @@ def test_a_steps_kernel_report_names_its_launches_and_the_flop_count_sizes_them_
     """A grouped GEMM's step lowered for the GPU (row 1895): its kernel report lists the program's
     launches, the template's by kernel name with the FLOPs each states, a Triton launch's stating none,
     and the FLOP count of the same program counts the stated FLOPs and leaves out, as unsized, the
-    launches the report does. Two same-shape layers, whose kernels lower once and run from each layer's
-    call (row 2905), or under a scan whose body runs them once a trip (row 2933), make twice one layer's
-    launches and FLOPs in both."""
+    launches the report does. Each template launch states the hardware's work its walk emits (row 14181:
+    its groups' tiles, each group past the first starting one more where the data puts its boundary in a
+    tile, at least its products' own) and declares the model's apart, its products' exactly. Two
+    same-shape layers, whose kernels lower once and run from each layer's call (row 2905), or under a scan
+    whose body runs them once a trip (row 2933), make twice one layer's launches and FLOPs in both."""
     from dew.telemetry.instrumentation import hlo_flops
 
     layers = 1 if stacked == "one" else 2
@@ -164,13 +166,14 @@ def test_a_steps_kernel_report_names_its_launches_and_the_flop_count_sizes_them_
         assert once and templated_calls(record) == {name: layers * calls for name, calls in once.items()}
     launches = {entry["name"]: entry for entry in record["launches"]}
     templated = [entry for entry in record["launches"] if entry["kind"] == "mosaic_gpu"]
-    assert all(entry["flops"] == entry["calls"] * GMM for entry in templated)
+    assert all(entry["flops"] >= entry["calls"] * GMM for entry in templated)
     assert launches["doubled"]["kind"] == "triton" and launches["doubled"]["flops"] is None
     unstated = sum(entry["calls"] for entry in record["launches"] if entry["flops"] is None)
     assert record["unsized"] == unstated
     flops = hlo_flops(lowered.as_text(dialect="hlo"))
     assert flops is not None
     assert (flops.hardware, flops.unsized) == (sum(entry["flops"] for entry in templated), unstated)
+    assert flops.model == sum(entry["calls"] for entry in templated) * GMM
 
 
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
@@ -331,8 +334,9 @@ def test_a_cutlass_grouped_gemm_is_sized_by_its_shapes_and_an_unknown_call_is_un
 
 def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
     """The grouped GEMM's two launches on a TPU core (the template's, on the MXU's bundle), lowered for a TPU
-    on this CPU, state their products' FLOPs (`templates.cost.estimate`), which the kernel report and the
-    FLOP count both read."""
+    on this CPU, state the work their walks emit (row 14181: 256 rows in two groups at 128-row tiles,
+    three tiles where the data puts the groups' boundary within one, its 1.5x the products'), which the
+    kernel report and the FLOP count both read, and declare the model's apart, its products' exactly."""
     from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
     from dew.telemetry.instrumentation import hlo_flops
 
@@ -353,11 +357,11 @@ def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
         lowered = jax.jit(step).trace(lhs, rhs, sizes).lower(lowering_platforms=("tpu",))
     record = kernel_report((), lowered).record()
     assert {(entry["kind"], entry["name"]): entry["flops"] for entry in record["launches"]} == {
-        ("mosaic_tpu", "dew_gmm"): GMM, ("mosaic_tpu", "dew_tgmm"): GMM}
+        ("mosaic_tpu", "dew_gmm"): 3 * GMM / 2, ("mosaic_tpu", "dew_tgmm"): 3 * GMM / 2}
     assert record["unsized"] == 0
     flops = hlo_flops(lowered.as_text(dialect="hlo"))
     assert flops is not None
-    assert (flops.hardware, flops.unsized) == (2 * GMM, 0)
+    assert (flops.model, flops.hardware, flops.unsized) == (2 * GMM, 3 * GMM, 0)
 
 
 def test_a_tpu_launch_declares_the_models_share_of_its_work():
