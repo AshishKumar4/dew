@@ -325,7 +325,8 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
     """A linear map `x (1 + i)` of each lane `i` of a batch named as the mesh's axis ("data", within a checked
     `shard_map` over it, two lanes a device; `lax.axis_index` in its apply and its pullback alike, the
     pullback's in its body, in a call within it, in a linear map's apply within it, its program staged
-    apart, or in a Pallas kernel within it, which Mosaic GPU reads as the device's place): its lanes mapped
+    apart, or in a Pallas kernel within it, which Mosaic GPU reads as the device's place, its `shard_map`
+    unchecked as JAX's distributed kernels run): its lanes mapped
     unnamed so a pullback's own sums read the mesh, its pullback would read each device's place, `[1, 1]`
     and `[2, 2]`, for the lanes' `[1, 2]`: refused, where the gradient was silently wrong (Train 1518's
     review, row 14278, `generation._shadowed`; the kernel's, batch 27's head review)."""
@@ -346,9 +347,7 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
         def body(cotangent_ref, out_ref):
             out_ref[...] = scaled(cotangent_ref[...])
 
-        typed = jax.typeof(cotangent)
-        return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct(typed.shape, typed.dtype,
-                                                                   manual_axis_type=typed.mat),
+        return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct(cotangent.shape, cotangent.dtype),
                               interpret=True)(cotangent)
 
     pulled = {"body": scaled, "call": jax.jit(scaled), "map": nested, "kernel": kernel}[within]
@@ -357,7 +356,7 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
         return linear_map(lambda _, x: scaled(x), lambda _, cotangent: pulled(cotangent), x, x)
 
     local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
-                          out_specs=P("data"))
+                          out_specs=P("data"), check_vma=within != "kernel")
     with pytest.raises(NotImplementedError):
         jax.grad(lambda x: local(x).sum())(jnp.ones((4, 8), jnp.float32))
 
