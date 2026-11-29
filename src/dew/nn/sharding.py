@@ -543,11 +543,12 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
         return local
     mapped = jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
                            check_vma=False)
-    if not manual <= set(mesh.explicit_axes) or in_specs is jax.sharding.Infer:
+    # Specs JAX infers from its operands (`Infer`) left to it: none to place them as.
+    if not manual <= set(mesh.explicit_axes) or not (_is_spec(in_specs) or isinstance(in_specs, tuple)):
         return mapped
 
     def placed(*operands: Arguments.args, **keywords: Arguments.kwargs) -> Result:
-        specs = (in_specs,) * len(operands) if _is_spec(in_specs) else tuple(in_specs)
+        specs = (in_specs,) * len(operands) if _is_spec(in_specs) else in_specs
         return mapped(*jax.tree.map(_placed_as, specs, operands, is_leaf=_is_spec), **keywords)
 
     return placed
