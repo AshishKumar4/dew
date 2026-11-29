@@ -799,6 +799,38 @@ def test_a_converted_epilogue_holds_its_value_and_gradients_fused():
         np.testing.assert_array_equal(np.asarray(fused_leaf, np.float32), np.asarray(plain_leaf, np.float32))
 
 
+@pytest.mark.parametrize("sides", [0, 2], ids=["converted", "added"])
+def test_a_fused_epilogue_passing_its_cotangent_multiplies_it_in_the_products_dtype(sides):
+    """A fused region whose epilogue hands its product the cotangent its bf16 output took, exactly (M-AL-7's
+    convert, and its two fp32 residuals' adds then the convert: `grouped_cells.CONVERTED`, `ADDED`), pulls it
+    back through bf16 products, the rows' and the matrix's gradients each summed in fp32, as the product's
+    own derivative does unfused (`gemm._worked`): its declared derivative transposes the convert inside its
+    call (`fused_gemm._declared`), which the cotangent's dtype is read through (row 14270; at its parent every
+    backward product read the cotangent widened to fp32, an H100's TF32 GEMMs at half the bf16 rate)."""
+    from jax.core import ShapedArray
+
+    rows, width = 64, 128
+    x = jax.ShapeDtypeStruct((rows, width), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((width, width), jnp.bfloat16)
+    added = (jax.ShapeDtypeStruct((rows, width), jnp.float32),) * sides
+
+    def region(x, w, *added):
+        return consumed(fused_gemm.product(x, w, out_dtype=jnp.float32), *added)
+
+    def loss(x, w, *added):
+        return jnp.sum(jnp.asarray(fused_gemm.fused(region, x, w, *added), jnp.float32))
+
+    with generation.chosen(gemm_epilogue="fused"):
+        program = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1)))(x, w, *added).jaxpr
+    # The forward's, the rows' gradient's and the matrix's: none reads an operand wider than bf16 (a 16-bit
+    # product is the product itself on every platform, no wide CPU branch: `precision.accumulated`).
+    multiplied = {var.aval.dtype for equation in programs.equations(program)
+                  if equation.primitive.name in ("dot_general", "ragged_dot_general")
+                  for var in equation.invars[:2]
+                  if isinstance(var.aval, ShapedArray)}
+    assert multiplied == {jnp.dtype(jnp.bfloat16)}, multiplied
+
+
 @pytest.mark.check1_shards(seeds=32, per_task=8)
 def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
     """`fused_gemm.product(..., gather=..., scatter=...)` over a token-order RMSNorm producer (top-k routes,

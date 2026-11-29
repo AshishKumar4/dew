@@ -8,6 +8,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from dew.nn.kernels import gemm, generation, grouped_cells, grouped_matmul, selection
@@ -286,3 +287,45 @@ def test_an_epilogued_cell_holds_the_epilogue_its_receipt_timed_as_its_hook_stat
                       _epilogued_case(matrix, count, stated, sides, paired=True),
                       _epilogued_case(matrix, count, stated, sides, compute=jnp.float32)):
         assert not unmatched.kind.epilogued and _route(unmatched) == "xla", unmatched.kind
+
+
+@pytest.mark.parametrize(("timed", "matrix"), RECEIPTS.values(), ids=RECEIPTS)
+def test_a_receipts_epilogue_is_the_form_its_program_states_and_a_named_one_another(timed, matrix):
+    """The epilogue a receipt timed (`grouped_cells.EPILOGUED`) is the form `hooks.consumer_form` states of
+    the consumer program `fused_gemm` rewrites for it (`_rewritten_consumer`: its sides, then the product's
+    fp32 sums), written inline or through a call of its own (a jitted helper, run in the program as the
+    kernel's body runs it), the value it returns among it; the same consumer naming its fp32 product
+    (`checkpoint_name`, which `fused_gemm._named` lifts to a second output the launch writes: the product
+    itself) states another form, which takes no receipt's cell (train 1526's review F1: its equations alone
+    matched `CONVERTED`)."""
+    from jax.ad_checkpoint import checkpoint_name
+
+    from dew.nn.kernels import fused_gemm
+    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, consumer_form
+
+    rows, width = timed.fewest, matrix[1]
+    sides = residuals(timed.epilogue or ())
+    held = [jnp.full((rows, width), 0.5 + place, jnp.float32) for place in range(sides)]
+    acc = jnp.linspace(-3.0, 3.0, rows * width, dtype=jnp.float32).reshape(rows, width)
+
+    def stated(consumer) -> tuple:
+        return consumer_form(fused_gemm._rewritten_consumer(consumer, held, acc)[2], sides)
+
+    def inline(values, acc):
+        return consumed(acc, *values)
+
+    def called(values, acc):
+        return jax.jit(consumed)(acc, *values)
+
+    def named(values, acc):
+        return consumed(checkpoint_name(acc, "acc"), *values)
+
+    assert stated(inline) == stated(called) == timed.epilogue
+    lifted, names = fused_gemm._named(named, held, acc)
+    outputs, kept = lifted(held, acc)
+    assert names == ("acc",)
+    np.testing.assert_array_equal(np.asarray(kept[0]), np.asarray(acc))
+    np.testing.assert_array_equal(np.asarray(outputs, np.float32), np.asarray(inline(held, acc), np.float32))
+    form = stated(lifted)
+    assert form != timed.epilogue
+    assert not _epilogued_case(matrix, rows, StatedEpilogue(consumed, form), sides).kind.epilogued

@@ -556,7 +556,7 @@ def test_a_fused_gemm_epilogue_holds_every_order(edge):
 
     shape = jax.ShapeDtypeStruct((6, 16), jnp.float32)
     treedef = jax.tree.structure((shape,))
-    written, inlined = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
+    written, inlined, _ = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
     epilogue = fused_gemm._declared(
         lambda acc, *tiles: inlined(jax.tree.unflatten(treedef, list(tiles)), acc), written, treedef,
         jax.tree.structure(shape), shape)
