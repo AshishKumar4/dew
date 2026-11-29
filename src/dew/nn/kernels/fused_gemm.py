@@ -61,6 +61,7 @@ from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import cost, emission
 from dew.nn.kernels.templates.gemm import rows_permuted
+from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, consumer_form
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.sharding import computed_from
 
@@ -410,11 +411,13 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return _rewritten_consumer(named_consumer, values, acc)[0](values, plain())
     out_leaves, out_treedef = jax.tree.flatten(jax.eval_shape(consumer, values, acc))
     value_types = tuple(jax.typeof(leaf) for leaf in leaves)
+    program = jax.make_jaxpr(consumer)(values, acc).jaxpr
     # Its stage and declared derivative, from the consumer's program the algebra pass rewrote
-    # (`_rewritten_consumer`), the launch takes as they are (`tuning.prepared_as`).
-    epilogue = tuning.prepared_as(_declared(
+    # (`_rewritten_consumer`), the launch takes as they are (`tuning.prepared_as`), stating what it
+    # computes (`hooks.consumer_form`), which a receipt keys the product's cell by.
+    epilogue = tuning.prepared_as(StatedEpilogue(_declared(
         functools.partial(_tiled, consumer, treedef, value_types, out_treedef, acc), written, treedef,
-        out_treedef, acc))
+        out_treedef, acc), consumer_form(program, len(leaves))))
     dtypes = tuple(leaf.dtype for leaf in out_leaves)
     several = len(dtypes) > 1
     # Each value the program names (`checkpoint_name`) an output of the launch's, a residual of its
@@ -440,7 +443,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         consumed, resident, forms = weighed(hooked)
         collected.append(Region(
             rows_count, lhs.shape[-1], width, jnp.dtype(lhs.dtype), jnp.dtype(out_dtype), precision,
-            operand_bytes, jax.make_jaxpr(consumer)(values, acc).jaxpr,
+            operand_bytes, program,
             float(sum(leaf.size * leaf.dtype.itemsize for leaf in leaves)),
             float(sum(math.prod(out.shape) * out.dtype.itemsize for out in out_leaves)), formed, forms=forms,
             resident=resident, permuted_bytes=0.0 if scatter is None else float(sum(
