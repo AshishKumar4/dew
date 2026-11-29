@@ -9,4 +9,4 @@ from reference_source import loaded
 
 _LEXER = loaded("_dew_xla_flags", Path(__file__).resolve().parents[1] / "src" / "dew" / "_xla_flags.py")
 
-spans, value, flag = _LEXER.spans, _LEXER.value, _LEXER.flag
+spans, value, flag, appended = _LEXER.spans, _LEXER.value, _LEXER.flag, _LEXER.appended
