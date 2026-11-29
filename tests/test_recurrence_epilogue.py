@@ -10,18 +10,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, lowers
+from generation_support import COMPILES_ON_CPU, ONE_MULTIPROCESSOR, lowers
 from reference_error import assert_as_exact
-from test_recurrence_chunk import (
-    CHUNK,
-    KEY_WIDTH,
-    ONE_MULTIPROCESSOR,
-    PACKED,
-    chunk_on,
-    draw,
-    hosted,
-    token_by_token,
-)
+from test_recurrence_chunk import CHUNK, KEY_WIDTH, PACKED, chunk_on, draw, hosted, token_by_token
 
 from dew.nn import norms
 from dew.nn.kda import KimiDeltaAttention
@@ -236,13 +227,13 @@ NORM_FORMS = {
 
 
 def epilogue_run(block: int, fused: bool, training: bool, form: dict | None = None,
-                 residents: resources.Residents = resources.Residents()):
+                 residents: resources.Residents | None = None):
     """The template's rule at the output launch's value `block` (`template.mosaic_rule`, interpreted off a
     GPU) with the sigmoid-gated norm of `form` (`NORM_FORMS`) in its output launch (`fused`), or after its
     launches (`norms.output_normed`), its launches' programs a multiprocessor at most `residents`: its output,
     or in `training` the gradients of its output's weighted sum by every operand."""
     norm = norms.OutputNorm(1e-6, 'sigmoid', read_in='bfloat16', **(form or {}))
-    tiles = mainloop.Tiles(32, 1, block_o=block, chunk=64, residents=residents)
+    tiles = mainloop.Tiles(32, 1, block_o=block, chunk=64, residents=residents or resources.Residents())
 
     def output(q, k, v, g, beta, z, weight):
         if fused:
