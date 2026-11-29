@@ -2346,16 +2346,78 @@ def test_a_multicast_loads_device_reads_are_each_ctas_share(tracked):
     tracking it replicated or not) reads it three times a cluster, 2,560 bytes past it over two clusters,
     and each CTA's shared memory takes the whole row each time and its store's (row 14275: each CTA counted
     at its place, its whole row read twice a cluster; the review of K01-88: a replicated load so too)."""
-    def body(row, out, staged, barrier):
+    def body(row, out, staged, barrier, met):
         for _ in range(3):
             plgpu.copy_gmem_to_smem(row, staged, barrier, collective_axes="cluster", leader_tracked=tracked)
-            plgpu.barrier_wait(barrier)
+            if tracked is None:
+                plgpu.barrier_wait(barrier)
+                continue
+            # A replicated load's completions its leader's alone: the cluster meets past its wait.
+            pl.when(lax.axis_index("cluster") == 0)(lambda: plgpu.barrier_wait(barrier))
+            plgpu.barrier_arrive(met)
+            plgpu.barrier_wait(met)
         _stored(staged, out)
 
     launch = plgpu.kernel(body, out_type=_ROW, grid=(2,), grid_names=("programs",), cluster=(2,),
                           cluster_names=("cluster",), num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier(),
+                                         plgpu.ClusterBarrier(collective_axes=("cluster",))])
     (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     work = emission.launch_work(kernel, Stated(steps=0))
     assert (work.l2_bytes, work.shared_bytes) == (2 * 3 * 512 - 512, 4 * 3 * 512 + 4 * 512)
+
+
+def test_a_walks_reads_are_bounded_a_step_at_the_steps_each_trip_marks():
+    """A walk whose trips each copy its 512-byte row once and mark a step, its last trip marking a second (two
+    trips of three steps): a step's reads bounded at the least a step of any trip makes, a last trip's row
+    over its two steps, so three steps read 768 bytes past the row's first read, where each trip's row
+    counted over the steady trip's one step read 1,536, a third trip's no run takes (the review of
+    K01-88)."""
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def step(index, carry):
+            index = mosaic.step_index(index)
+            _read(row, staged, barrier)
+
+            def marked_again():
+                # Its last trip's second step.
+                staged[0] = staged[0] + mosaic.step_index(index).astype(jnp.float32)
+
+            pl.when(~(index + 1 < trips))(marked_again)
+            return carry
+
+        lax.fori_loop(0, trips, step, 0)
+        _stored(staged, out)
+
+    assert emission.launch_work(_row_kernel(body), Stated(steps=3)).l2_bytes == 768
+
+
+def test_a_one_trip_ranges_parity_is_its_known_stops():
+    """A loop from a start its data decides to a stop of 1, whose one trip alone (its first and its last)
+    reads a 256-wide buffer at an odd index: a range of one takes index 0 alone, so the buffer is never
+    moved, its row and output alone (the review of K01-88: the one trip tried at either parity)."""
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def body(row, other, out, staged, wide, barrier):
+        _read(row, staged, barrier)
+        lo = staged[0].astype(jnp.int32)
+
+        def trip(index, carry):
+            def only():
+                lax.cond(lax.rem(index, 2) == 1, lambda: _read(other, wide, barrier), lambda: None)
+
+            lax.cond((index == lo) & ~(index + 1 < 1), only, lambda: None)
+            return carry
+
+        lax.fori_loop(lo, 1, trip, 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 512
