@@ -220,21 +220,17 @@ def test_shared_component_preserves_layouts_constants_and_live_results():
         assert terms.jaxpr_digest(original, in_process=True) == terms.jaxpr_digest(composed, in_process=True)
 
 
-def _helpers_called(factored: dict, name: str) -> set[str]:
-    """The helpers of `factored` (its bodies, a body's own call of another by its name) body `name` calls."""
-    return {statement.value.callee for statement in factored[name].statements
-            if isinstance(statement, printed.Binding) and isinstance(statement.value, printed.Call)
-            and isinstance(statement.value.callee, str) and statement.value.callee in factored}
+def _helpers_called(factored: dict, sources: dict, name: str) -> set[str]:
+    """The helpers `_component_sharing.shared` made of `sources` (its bodies none of theirs) that body `name`
+    calls, as generation reads them for its imports (`generate._helper_reads`: calls nested anywhere)."""
+    helpers = {key: body for key, body in factored.items() if key not in sources}
+    return set(generate._helper_reads([factored[name]], helpers))
 
 
-def _helpers_reached(factored: dict, name: str) -> set[str]:
-    """The helpers body `name` calls, and those they call in turn (`_helpers_called`)."""
-    reached, pending = set(), [name]
-    while pending:
-        for helper in _helpers_called(factored, pending.pop()) - reached:
-            reached.add(helper)
-            pending.append(helper)
-    return reached
+def _helpers_reached(factored: dict, sources: dict, name: str) -> set[str]:
+    """Those helpers body `name` calls and those they call in turn (`generate._closure`)."""
+    helpers = {key: body for key, body in factored.items() if key not in sources}
+    return set(generate._closure(generate._helper_reads([factored[name]], helpers), helpers))
 
 
 def _bindings(body) -> int:
@@ -263,7 +259,8 @@ def test_shared_components_hold_only_what_their_copies_hold_alike():
     factored = _component_sharing.shared(sources)
     # One helper, the run after the first statement, which both bodies call.
     (helper,) = set(factored) - set(sources)
-    assert _helpers_called(factored, "product") == _helpers_called(factored, "difference") == {helper}
+    for name in programs:
+        assert _helpers_called(factored, sources, name) == {helper}
     value = np.linspace(-2.0, 2.0, shape.size, dtype=np.float32)
     for name, run in programs.items():
         loaded = printed.loaded("\n\n".join(body.render(key) for key, body in factored.items()), name)
@@ -301,8 +298,9 @@ def test_a_span_kept_from_an_earlier_search_is_shared_at_a_shorter_width():
                for name, run in programs.items()}
     factored = _component_sharing.shared(sources)
     for kind in ("eight", "twenty"):
-        assert _helpers_called(factored, f"{kind}_a") == _helpers_called(factored, f"{kind}_b")
-    assert set.intersection(*(_helpers_reached(factored, name) for name in programs))
+        called = _helpers_called(factored, sources, f"{kind}_a")
+        assert called and _helpers_called(factored, sources, f"{kind}_b") == called
+    assert set.intersection(*(_helpers_reached(factored, sources, name) for name in programs))
     for name in programs:
         assert _bindings(factored[name]) < _bindings(sources[name])
     rendered = "\n\n".join(body.render(key) for key, body in factored.items())
