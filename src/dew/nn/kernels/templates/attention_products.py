@@ -37,7 +37,7 @@ from dew.nn.kernels.templates.attention import (
     widened_places,
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
-from dew.nn.sharding import concatenated
+from dew.nn.sharding import concatenated, whole_along
 
 SUM = "sum"
 """The combine summing a step's products (`summed`)."""
@@ -94,7 +94,10 @@ def selected(queries: Sequence[jax.Array], keys: Sequence[jax.Array], value: jax
         raise ValueError(f"each product's keys and the value are the spans' {count} keys")
     widths = [query.shape[-1] for query in queries]
     query = concatenated(queries, -1)
-    key = concatenated([jnp.pad(key, ((0, 0), (0, 0), (0, 0), (sum(widths[:p]), sum(widths[p + 1:]))))
+    # Each key whole along its width before padding takes it to the call's (`sharding.whole_along`): a split
+    # width the padding leaves indivisible JAX refuses to place (a width of 2 over two devices padded to 3).
+    key = concatenated([jnp.pad(whole_along(key, -1),
+                                ((0, 0), (0, 0), (0, 0), (sum(widths[:p]), sum(widths[p + 1:]))))
                         for p, key in enumerate(keys)], 1)
     value = jnp.concatenate([value] * products, axis=1)
     wide = _wide(*queries, *keys, value, hooks=hooks)

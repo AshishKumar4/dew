@@ -294,21 +294,25 @@ def test_a_banded_calls_value_copies_sum_before_they_round_at_every_order():
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("combine", ["sum", "banded"])
-def test_products_placed_apart_on_an_explicit_mesh_join_as_one_call(combine):
-    """Two products' queries and keys on a 2-device Explicit mesh, the first split along the batch and the
-    second replicated (row 14237: JAX refusing their join): the one call's query, key and value they join
-    into (`summed`'s, `selected`'s under `Banded((3,))`) those of the products on one device, placed at
-    their common placement, the batch split (`sharding.placed_alike`), and each operand's gradient through
-    them its own on one device, placed as its operand is. The call itself runs per shard, as every attention
-    call on a mesh does (`dew.nn.attention`'s `on_attention_shards`)."""
+@pytest.mark.parametrize(("combine", "split"), [("sum", "batch"), ("banded", "batch"), ("banded", "width")])
+def test_products_placed_apart_on_an_explicit_mesh_join_as_one_call(combine, split):
+    """Two products' queries and keys on a 2-device Explicit mesh, the first's split along the batch (or
+    along a width of 2 beside the second's 1) and the second's replicated (row 14237: JAX refusing their
+    join; batch 25's head review: a split width the banded keys' padding left indivisible): the one call's
+    query, key and value they join into (`summed`'s, `selected`'s under `Banded((3,))`) those of the
+    products on one device, a batch split kept (`sharding.placed_alike`), and each operand's gradient
+    through them its own on one device, placed as its operand is. The call itself runs per shard, as every
+    attention call on a mesh does (`dew.nn.attention`'s `on_attention_shards`)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     spans = template.spans(16, 16, 2, causal=True)
     streams = jax.random.split(jax.random.key(14237), 5)
-    q1, q2 = (jax.random.normal(stream, (2, 16, 2, 8), jnp.float32) for stream in streams[:2])
-    k1, k2 = (jax.random.normal(stream, (2, 16, 1, 8), jnp.float32) for stream in streams[2:4])
+    widths = (8, 8) if split == "batch" else (2, 1)
+    q1, q2 = (jax.random.normal(stream, (2, 16, 2, width), jnp.float32)
+              for stream, width in zip(streams[:2], widths, strict=True))
+    k1, k2 = (jax.random.normal(stream, (2, 16, 1, width), jnp.float32)
+              for stream, width in zip(streams[2:4], widths, strict=True))
     value = jax.random.normal(streams[4], (2, 16, 1, 8), jnp.float32)
 
     def joined(q1, q2, k1, k2, value):
@@ -321,16 +325,19 @@ def test_products_placed_apart_on_an_explicit_mesh_join_as_one_call(combine):
     out, pull = jax.vjp(joined, *operands)
     cotangents = tuple(jnp.arange(x.size, dtype=x.dtype).reshape(x.shape) for x in out)
     grads = pull(cotangents)
-    specs = (P("data"), P(), P("data"), P(), P("data"))
+    first = P("data") if split == "batch" else P(None, None, None, "data")
+    specs = (first, P(), first, P(), first if split == "batch" else P())
     with jax.set_mesh(mesh):
         placed = [jax.device_put(x, NamedSharding(mesh, spec))
                   for x, spec in zip(operands, specs, strict=True)]
         placed_out, placed_pull = jax.vjp(joined, *placed)
-        split = NamedSharding(mesh, P("data"))
-        placed_grads = placed_pull(tuple(jax.device_put(x, split) for x in cotangents))
+        placed_grads = placed_pull(tuple(jax.device_put(x, found.sharding)
+                                         for x, found in zip(cotangents, placed_out, strict=True)))
     for found, expected in zip(placed_out, out, strict=True):
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
-        assert jax.typeof(found).sharding.spec == jax.typeof(placed[0]).sharding.spec
+    if split == "batch":
+        assert all(jax.typeof(found).sharding.spec == jax.typeof(placed[0]).sharding.spec
+                   for found in placed_out)
     for grad, placed_grad, operand in zip(grads, placed_grads, placed, strict=True):
         np.testing.assert_array_equal(np.asarray(placed_grad), np.asarray(grad))
         assert jax.typeof(placed_grad).sharding.spec == jax.typeof(operand).sharding.spec
