@@ -62,6 +62,42 @@ def test_tied_experts_go_to_the_lower_one_as_xlas_top_k_takes_them(experts, top_
     assert fused.tolist() == plain.tolist() == [expected]
 
 
+@pytest.mark.parametrize("normalized", [True, False], ids=["normalized", "scored"])
+def test_a_row_of_nan_scores_routes_to_the_experts_xlas_top_k_takes(normalized):
+    """A token whose largest gate logit is infinite scores NaN throughout, the padding past its 60 experts
+    too; the fused kernel routes it to the experts XLA's router (`lax.top_k`) gives it, none past its own,
+    where every slot took the padding's index and the experts' dispatch dropped the token."""
+    module = Router(num_experts=60, in_features=1, top_k=2, normalize_weights=normalized)
+    variables = {"params": {"kernel": jnp.asarray([[np.inf] + [0.0] * 59], jnp.float32)}}
+    x = jnp.ones((1, 1), jnp.float32)
+    _, fused, taken = routed(module, variables, x, "fused")
+    _, plain, _ = routed(module, variables, x, "xla")
+    assert (ROUTER.choice, "fused") in taken
+    assert fused.tolist() == plain.tolist() and fused.max() < 60, (fused, plain)
+
+
+def test_the_fused_routers_derivative_types_its_experts_as_its_rows_under_a_checked_map():
+    """The fused router's forward derivative over token rows a checked map splits between two devices
+    (`jax.shard_map(check_vma=True)`, the kernel interpreted off a GPU as an H100): its experts' zero tangent
+    typed as the rows it was chosen for vary, where a host array's float0 varied over no axis and JAX refused
+    the derivative, and its weights' tangent each device's rows' own, as the rows routed whole take it."""
+    from jax.sharding import PartitionSpec
+
+    from dew.nn.kernels.router import routed as fused
+
+    mesh = jax.make_mesh((2,), ("data",), devices=jax.devices()[:2])
+    logits, direction = (jax.random.normal(jax.random.key(seed), (4, 128)) for seed in (0, 1))
+
+    def weighed(logits):
+        with generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED):
+            return fused(logits, top_k=2, normalized=True)[0]
+
+    split = jax.shard_map(weighed, mesh=mesh, in_specs=PartitionSpec("data"), out_specs=PartitionSpec("data"),
+                          check_vma=True)
+    np.testing.assert_array_equal(jax.jvp(split, (logits,), (direction,))[1],
+                                  jax.jvp(weighed, (logits,), (direction,))[1])
+
+
 REFUSED = {
     "a balancing bias": {"expert_bias": True},
     "sigmoid scores": {"score_function": "sigmoid"},
