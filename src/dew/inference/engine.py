@@ -79,13 +79,14 @@ def normalized(variables: Variables, source: list) -> Variables:
 
 def reloaded(incoming: Variables, served: Variables) -> Variables:
     """`incoming`, a tree of `served`'s leaves (`normalized`), copied onto `served`'s placement and
-    dtypes, so the caller may donate its buffers right after."""
+    dtypes, so the caller may donate its buffers right after: `served` its arrays, or their shapes, dtypes
+    and placements alone (`jax.ShapeDtypeStruct`, a released server's, `Server.release`)."""
     leaves = []
     incoming_leaves, _ = jax.tree_util.tree_flatten_with_path(incoming)
     served_leaves, structure = jax.tree_util.tree_flatten_with_path(served)
     for (_, new), (_, old) in zip(incoming_leaves, served_leaves, strict=True):
-        served_kind = jnp.result_type(old)
-        placement = old.sharding if isinstance(old, jax.Array) else None
+        served_kind = old.dtype if isinstance(old, jax.ShapeDtypeStruct) else jnp.result_type(old)
+        placement = old.sharding if isinstance(old, (jax.Array, jax.ShapeDtypeStruct)) else None
         if not isinstance(new, jax.Array):
             # A host leaf placed once, from a buffer of its own: a placement on a CPU may alias the host
             # array it is given, which the caller may change after the reload.

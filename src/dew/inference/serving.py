@@ -408,6 +408,13 @@ class DenseRows:
         """A dense cache shares nothing across rows to invalidate."""
 
 
+def _abstract(tree):
+    """`tree` with each array its shape, dtype and placement alone (`jax.ShapeDtypeStruct`), its buffers freed
+    where nothing else holds them (`Server.release`)."""
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(jnp.shape(leaf), jnp.result_type(leaf),
+                                                          sharding=getattr(leaf, "sharding", None)), tree)
+
+
 def _nbytes(leaf) -> int:
     """A cache leaf's bytes, an array's or its shape's."""
     return int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize
@@ -868,10 +875,8 @@ class Server:
                 # The compile that chose the layout is the decoding step: compiling it again at the
                 # formats would repeat the server's largest compile (`resident_formats`).
                 self._step = chosen
-            self._resident, self._carried = split_donated(
-                opened_in(formats)(model, self.variables, self.pad_id, slots, capacity, rows.placement.plan,
-                                   self.prng, types))
-            self._keep_states(formats)
+            self._formats, self._types = formats, types
+            self._open()
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -889,6 +894,40 @@ class Server:
         layered = jax.eval_shape(functools.partial(stored_layers, model), source_shapes) if staged else (
             source_shapes)
         self._layered_shapes = jax.tree_util.tree_flatten_with_path(layered)[0]
+
+    def _open(self) -> None:
+        """Open the cache in the formats the step reads it in (`opened_in`), every slot free, and the store of
+        row states beside it (`_keep_states`)."""
+        self._resident, self._carried = split_donated(opened_in(self._formats)(
+            self.model, self.variables, self.pad_id, self.slots, self.capacity, self.rows.placement.plan,
+            self.prng, self._types))
+        self._keep_states(self._formats)
+        self._released = False
+
+    def release(self) -> None:
+        """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
+        sleeps through the trainer's update (verl's vLLM `sleep`): its cache's pages and row states and its
+        copy of the weights, each prefix page forgotten; what it planned and compiled it keeps. Refused while
+        a request runs or waits. A released server serves again once `reload` hands it weights, its cache
+        opened anew: an episode collector's served cohorts, one server reloaded with each cohort's snapshot
+        (`dew.objectives.rl.EpisodeCollector.cache`)."""
+        if self.busy:
+            raise ValueError("a server releases its cache and weights with no request running or waiting; "
+                             "settle them (run) first")
+        # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
+        # weights by.
+        self.variables = _abstract(self.variables)
+        if self.prefill_mesh is not None:
+            self._prefill_variables = _abstract(self._prefill_variables)
+        self._resident, self._carried = _abstract(self._resident), _abstract(self._carried)
+        self._states = None
+        self.rows.reloaded()
+        self._released = True
+
+    @property
+    def released(self) -> bool:
+        """Whether the server holds no cache and no weights (`release`) until `reload` hands it some."""
+        return self._released
 
     def _prefill_apart(self, mesh: Mesh | None) -> None:
         """Prefill the admitted prompts on `mesh`, apart from the decoding mesh (`from_task`'s
@@ -1145,7 +1184,9 @@ class Server:
         not thread-safe against `step`, so the caller must serialize the two.
         A server drawing speculative blocks reloads between requests alone: a
         running row's next block opens on the boundary logits its last block
-        verified under the old weights, which no next-step draw recomputes.
+        verified under the old weights, which no next-step draw recomputes. A
+        released server (`release`) places the weights where its own were and
+        opens its cache anew.
         """
         if self.rows.placement.plan is not None and self._rows:
             raise ValueError("a server drawing speculative blocks reloads with no row running, as a running "
@@ -1179,6 +1220,8 @@ class Server:
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()
+        if self.released:
+            self._open()
 
     def submit(self, prompt: Prompt, max_new_tokens: int | None = None, *,
                key: int | jax.Array, adapter: str | None = None) -> Ticket:
@@ -1201,6 +1244,8 @@ class Server:
         a request draws what a task over that adapter alone draws, and the
         base model's where it names none.
         """
+        if self.released:
+            raise ValueError("a released server serves again once reload hands it weights")
         # One row's key, folded the way `RowPlan.keys` folds row zero.
         return self._enqueued(prompt, max_new_tokens, _seed(key, self.prng), 0, adapter)
 
