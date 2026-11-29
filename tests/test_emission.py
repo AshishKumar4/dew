@@ -1606,6 +1606,37 @@ def test_a_launch_states_the_residency_its_plan_compiled_it_for():
     assert emission.resident_of(launched(None)[1]) == 1
 
 
+def test_a_launch_holds_as_many_programs_as_its_compile_is_sure_of():
+    """A Mosaic GPU launch compiled for one program a multiprocessor (`mosaic.compiler_params`'s default) is
+    sure to hold as many as its register file holds at the most registers its compile lets a thread take
+    (`emission.held_of`): one warpgroup's 128 threads two on an A100 even at 255 registers a thread, three
+    warpgroups' 384 one on an H100 (168 registers a thread at most); so a plan's two programs a
+    multiprocessor price at two for the first and at one for the second (`emission.resident_at`, row 14308:
+    an H100's d64 forward planned at two compiled to one)."""
+    from dew.nn.kernels.templates import mosaic as mosaic_templates
+
+    row = jax.ShapeDtypeStruct((128,), jnp.float32)
+
+    def doubled(x_ref, o_ref):
+        o_ref[...] = x_ref[...] * 2.0
+
+    def launched(warpgroups: int):
+        threads = {} if warpgroups == 1 else {"num_threads": warpgroups, "thread_name": "wg"}
+        launch = plgpu.kernel(doubled, out_type=row, grid=(4,), grid_names=("p",),
+                              compiler_params=mosaic_templates.compiler_params(), **threads)
+        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(row).jaxpr
+        (kernel,) = [equation for equation in programs.equations(traced)
+                     if "cost_estimate" in equation.params]
+        return kernel
+
+    with generation.assumed("sm80"):
+        one = launched(1)
+        assert (emission.held_of(one), emission.resident_at(one, 2)) == (2, 2)
+    with generation.assumed("sm90"):
+        three = launched(3)
+        assert (emission.held_of(three), emission.resident_at(three, 2)) == (1, 1)
+
+
 def test_a_programs_launches_price_in_sequence_and_an_uncounted_one_leaves_it_unknown():
     """A program of two costed launches (`emission.launches_seconds`) prices each at its own launch's seconds
     (`cost.launch_seconds` of its work, programs and warps), their sum, through a call alike; one launch its
