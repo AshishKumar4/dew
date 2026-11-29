@@ -731,12 +731,14 @@ def test_a_walks_serial_loops_compose_their_paths_before_their_mean():
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
     """Two works side by side (`Work.__add__`, built past its `__init__`), every field of each drawn
     nonzero: each unit the two's sum, field by field as `dataclasses.fields(Work)` lists them, its span the
-    longer, and its paths those neither side's outlasts (a path outlasted dropped, two apart both kept, one
-    side's alone where the other has none); equal to, and hashed as, the work `Work(...)` builds of those
+    longer, its paths those neither side's outlasts (a path outlasted dropped, two apart both kept, one
+    side's alone where the other has none), and its reads buffer by buffer, a buffer one side reads none of
+    the other's (Train 1520's review, F3); equal to, and hashed as, the work `Work(...)` builds of those
     values, rebuilt through `__init__` (`dataclasses.replace`) and pickled as it is; a unit a subclass holds
     on its class read as any other."""
     rng = np.random.default_rng(14214)
-    names = [field.name for field in dataclasses.fields(Work) if field.name not in ("span", "chains")]
+    names = [field.name for field in dataclasses.fields(Work)
+             if field.name not in ("span", "chains", "device_reads")]
     barriers, products = cost.Chain(barriers=2), cost.Chain(products=3)
     both = cost.Chain(products=3, barriers=2)
     paths = [((barriers, products), (cost.Chain(barriers=1), both), (both,)),
@@ -744,10 +746,14 @@ def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_no
              ((), (barriers,), (barriers,))]
     for mine, theirs, kept_paths in paths:
         a, b = (Work(**dict(zip(names, rng.uniform(1.0, 9.0, len(names)), strict=True)),
-                     span=float(rng.uniform(1.0, 9.0)), chains=chains) for chains in (mine, theirs))
+                     span=float(rng.uniform(1.0, 9.0)), chains=chains,
+                     device_reads=tuple(rng.uniform(1.0, 9.0, buffers).tolist()))
+                for chains, buffers in ((mine, 2), (theirs, 3)))
         summed = a + b
         expected = Work(**{name: getattr(a, name) + getattr(b, name) for name in names},
-                        span=max(a.span, b.span), chains=kept_paths)
+                        span=max(a.span, b.span), chains=kept_paths,
+                        device_reads=(a.device_reads[0] + b.device_reads[0],
+                                      a.device_reads[1] + b.device_reads[1], b.device_reads[2]))
         assert summed == expected and hash(summed) == hash(expected)
         assert all(getattr(summed, name) != getattr(a, name) for name in names)
         assert dataclasses.replace(summed) == summed and pickle.loads(pickle.dumps(summed)) == summed
@@ -2070,7 +2076,7 @@ def test_a_launch_stating_no_bytes_moves_each_buffer_its_body_touches_once():
     def body(row, stats, unused, out, staged, barrier):
         del unused
         _read(row, staged, barrier, times=3)
-        staged[pl.ds(0, 16)] = plgpu.load(stats, (), layout=plgpu.Layout.WG_SPLAT) * 2.0
+        staged[pl.ds(0, 16)] = plgpu.load(stats) * 2.0
         _stored(staged, out)
 
     launch = plgpu.kernel(body, out_type=row, num_threads=1, thread_name="wg",
