@@ -830,14 +830,7 @@ class Server:
 
         self._prefill_apart(prefill_mesh)
         with self._context():
-            groups, source_shapes = packed_layout(model, variables)
-            self._weight_groups.extend(groups)
-            self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
-            # The runs the served weights hold stacked as their scan reads them (`resident`) and the
-            # collections holding them so, which `reload` stacks the weights it is handed into.
-            staged = tuple(name for name, tree in variables.items() if stacked_by_stage(tree))
-            self._scanned = (model.stage_sites(variables, 1) if staged and isinstance(model, StagedStacks)
-                             else (), staged)
+            self._hold_layout(model, variables)
             # The free slots' types beside their cache: an admission's prefill's (`_admitted_types`).
             shapes = jax.eval_shape(functools.partial(
                 opened, model, pad_id=self.pad_id, slots=slots, capacity=capacity, plan=rows.placement.plan,
@@ -879,6 +872,17 @@ class Server:
                 opened_in(formats)(model, self.variables, self.pad_id, slots, capacity, rows.placement.plan,
                                    self.prng, types))
             self._keep_states(formats)
+
+    def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
+        """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
+        projection groups held packed (`packed_layout`), each leaf's shape as its source reads it, and the
+        runs they hold stacked as their scan reads them (`resident`) with the collections holding them so."""
+        groups, source_shapes = packed_layout(model, variables)
+        self._weight_groups.extend(groups)
+        self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
+        staged = tuple(name for name, tree in variables.items() if stacked_by_stage(tree))
+        sites = model.stage_sites(variables, 1) if staged and isinstance(model, StagedStacks) else ()
+        self._scanned = (sites, staged)
 
     def _prefill_apart(self, mesh: Mesh | None) -> None:
         """Prefill the admitted prompts on `mesh`, apart from the decoding mesh (`from_task`'s

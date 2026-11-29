@@ -413,11 +413,12 @@ def unpacked(model: nn.Module, variables: Variables) -> Variables:
 
     spec = _quantization(model)
     whole = thaw(variables)
+    sites = dict(_declared_sites(model, whole)) if _declares(model) else {}
 
     def splits(group: ProjectionGroup) -> bool:
         stored = _node(whole, "params", group.path)[group.packed].values()
         plain = all(isinstance(leaf, (jax.Array, np.ndarray)) for leaf in stored)
-        return plain or spec is None or spec.weight_only or _selected_alike(spec, group)
+        return plain or spec is None or spec.weight_only or _selected_alike(spec, group, sites[group])
 
     groups = tuple(group for group in _held_packed(model, whole) if splits(group))
     if not groups:
