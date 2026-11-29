@@ -877,6 +877,7 @@ class Server:
                 self._step = chosen
             self._formats, self._types = formats, types
             self._open()
+            self._move_programs(formats)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -908,9 +909,10 @@ class Server:
         """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
         sleeps through the trainer's update (verl's vLLM `sleep`): its cache's pages and row states and its
         copy of the weights, each prefix page forgotten; what it planned and compiled it keeps. Refused while
-        a request runs or waits. A released server serves again once `reload` hands it weights, its cache
-        opened anew: an episode collector's served cohorts, one server reloaded with each cohort's snapshot
-        (`dew.objectives.rl.EpisodeCollector.cache`)."""
+        a request runs or waits, and, as `reload`, not thread-safe against `step` or a request's admission,
+        which the caller serializes it with. A released server admits no request until `reload` hands it
+        weights, its cache opened anew: an episode collector's served cohorts, one server reloaded with each
+        cohort's snapshot (`dew.objectives.rl.EpisodeCollector.cache`)."""
         if self.busy:
             raise ValueError("a server releases its cache and weights with no request running or waiting; "
                              "settle them (run) first")
@@ -920,7 +922,7 @@ class Server:
         if self.prefill_mesh is not None:
             self._prefill_variables = _abstract(self._prefill_variables)
         self._resident, self._carried = _abstract(self._resident), _abstract(self._carried)
-        self._states = None
+        self._states = self._host = self._host_states = None
         self.rows.reloaded()
         self._released = True
 
@@ -951,8 +953,8 @@ class Server:
 
     def _keep_states(self, formats) -> None:
         """Open the store of row states a shared prefix is read with, where the rows keep state beside
-        their pages (`PagedRows.stateful`), and the programs that move them (`state_programs`), each run by
-        its executable as the steps are (`Fetched`): its slots and entries are padded to fixed sizes."""
+        their pages (`PagedRows.stateful`), and the host tiers' stores, every entry free: its slots and
+        entries are padded to fixed sizes. The programs that move them are the server's (`_move_programs`)."""
         self._states: Variables | None = None
         """Each row state leaf (`row_state`) with its slot axis holding the groups' `States` entries,
         placed as the slots are; None where rows keep none."""
@@ -983,9 +985,7 @@ class Server:
                 return jax.device_put(jnp.zeros((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]),
                                                 leaf.dtype), leaf.sharding) if row_state(path) else None
 
-            states = jax.tree_util.tree_map_with_path(store, self.cache)
-            self._states = states
-            self._restored, self._captured = map(Fetched, state_programs(formats, states))
+            self._states = jax.tree_util.tree_map_with_path(store, self.cache)
         self._host_states: dict[int, list[np.ndarray]] | None = None
         """The row state store's host tier: each of this process's host slots, by the slot's global index,
         its entry of each state leaf (`dew.inference.pages.States`); None without one."""
@@ -993,13 +993,23 @@ class Server:
                        and rows.pages[0].states is not None else 0)
         if self._states is not None and states_host:
             self._host_states = {}
-            self._read_entries, self._written_entries = map(Fetched, entry_programs(self._states,
-                                                                                    self._admitted))
         self._host: dict[int, list[np.ndarray]] | None = None
         """The prefix cache's host tier: each of this process's host slots, by the slot's global index, its
         page of each pool leaf (`dew.inference.pages.Transfers`); None without one."""
         if isinstance(rows, PagedRows) and rows.pages[0].host:
             self._host = {}
+
+    def _move_programs(self, formats) -> None:
+        """The programs that move row states between the cache and their store (`state_programs`) and the
+        store's entries and the pool's pages to and from the host (`entry_programs`, `page_programs`), each
+        run by its executable as the steps are (`Fetched`): made once a server, by the placements alone,
+        which every opening of its cache (`_open`) keeps."""
+        if self._states is not None:
+            self._restored, self._captured = map(Fetched, state_programs(formats, self._states))
+            if self._host_states is not None:
+                self._read_entries, self._written_entries = map(Fetched, entry_programs(self._states,
+                                                                                        self._admitted))
+        if self._host is not None:
             self._read_pages, self._written_pages = map(Fetched, page_programs(formats, self._admitted))
 
     @contextlib.contextmanager
@@ -1221,7 +1231,8 @@ class Server:
             self.progress = progress
         self.rows.reloaded()
         if self.released:
-            self._open()
+            with self._context():
+                self._open()
 
     def submit(self, prompt: Prompt, max_new_tokens: int | None = None, *,
                key: int | jax.Array, adapter: str | None = None) -> Ticket:
@@ -1244,8 +1255,6 @@ class Server:
         a request draws what a task over that adapter alone draws, and the
         base model's where it names none.
         """
-        if self.released:
-            raise ValueError("a released server serves again once reload hands it weights")
         # One row's key, folded the way `RowPlan.keys` folds row zero.
         return self._enqueued(prompt, max_new_tokens, _seed(key, self.prng), 0, adapter)
 
@@ -1255,6 +1264,8 @@ class Server:
         a continuation (`_Row.continuation`) with its own tokens and pages, all on the request's one ticket,
         which the first seated claims (`_claimed`) and the last finished settles with their generations in
         order (`_finish`)."""
+        if self.released:
+            raise ValueError("a released server admits a request once reload hands it weights")
         first = self._prepared(prompt, max_new_tokens, seed, fold, adapter)
         ticket = self._queued(first)
         for continuation in range(1, self.n):
