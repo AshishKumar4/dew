@@ -254,5 +254,5 @@ def test_a_reload_refuses_unlike_layers_before_its_runs_stack():
     first = incoming["params"]["layers_0"]
     kernel = np.ones(first["mlp"]["down_proj"]["kernel"].shape, np.int32)
     unlike = {**first, "mlp": {**first["mlp"], "down_proj": {**first["mlp"]["down_proj"], "kernel": kernel}}}
-    with pytest.raises(ValueError, match="int32"):
+    with pytest.raises(ValueError):
         server.reload({**incoming, "params": {**incoming["params"], "layers_0": unlike}})

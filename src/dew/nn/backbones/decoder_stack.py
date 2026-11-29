@@ -1142,10 +1142,11 @@ def _popped(tree: dict, keys: tuple[str, ...]):
 
 def _holds_keys(tree: Mapping, keys: tuple[str, ...]) -> bool:
     """Whether `tree` holds an entry under the nested `keys`."""
+    node: object = tree
     for key in keys:
-        if not isinstance(tree, Mapping) or key not in tree:
+        if not isinstance(node, Mapping) or key not in node:
             return False
-        tree = tree[key]
+        node = node[key]
     return True
 
 
