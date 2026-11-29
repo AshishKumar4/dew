@@ -1194,7 +1194,9 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     summed = _query_key_summed(call, splits, holds)
     tiles, once = _walked_once(call, _query_key_streams(call, vq))
     # Persistent (without the delta rule its first step's scores products a segment of their own, which a
-    # persistent tile walks in order as any walk does, `mosaic.Walk.persisted`): a program a tile
+    # persistent tile walks in order as any walk does, `mosaic.Walk.persisted`), but without it where its
+    # products read registers: the persistent walk's state beside them spilled a forked 4B SSD's training on
+    # an sm80 at every rung (scratch jsf-fgspill, at block_v 16), as `_key_values_back`'s. A program a tile
     # paid each tile's setup, its chunk's table entries' dependent loads and its ring's and done barriers,
     # most of a modelled B200's CTA (44.3k cycles for three tiles against a persistent one's 11.6k a tile).
     # Two deep at most, nor past its steps (row 11831), as its plan hides latency: 30B's A100 560 -> 516 us.
@@ -1205,7 +1207,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
         steps=call.group, model=_query_key_model(call) / splits,
         held=_query_key_held(call, vq, vb, holds=holds), swizzles=_query_key_swizzles(call, vq, vb),
         landing=_query_key_landing(call, splits, summed), staging=_query_key_staging(call) if holds else (),
-        persistent=True, together=(call.block,) * (2 + call.delta + 2 * (splits == 1)))(
+        persistent=call.delta or not call.family.operands_in_registers,
+        together=(call.block,) * (2 + call.delta + 2 * (splits == 1)))(
         q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta)
     # The splits' own sums added (one split's, as they are, where a program takes every value column).
     if splits > 1:
