@@ -13,11 +13,10 @@ kernel emits."""
 import collections
 import dataclasses
 import functools
-import itertools
 import math
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -179,12 +178,10 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
               for at, var in enumerate(body.invars)]
     shared = _Shared(forms, _Arrivals(), layouts(body) if forms in _KERNEL_FORMS.values() else {}, issued)
 
-    places = [{axis: index} if axis is not None else {} for index in range(warpgroups)]
-
     def counted() -> list[Role]:
         roles = []
-        for place in places:
-            counting = _Counting(place, shared)
+        for index in range(warpgroups):
+            counting = _Counting(axis, index, shared)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled))
         return roles
@@ -708,12 +705,11 @@ class _Counting:
     of its warpgroup's warps where it is one's (`warps`); what every count of its body shares `shared`'s
     (`_Shared`)."""
 
-    def __init__(self, places: Mapping[Any, int], shared: _Shared, *, loops: int = 0,
-                 lanes: int | None = None, hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
-                 guaranteed: bool = True, issuing: bool | None = None):
-        # Its concrete index along each axis it holds one on: its warpgroup's, its CTA's in a cluster, its
-        # warp's among its warpgroup's warps (`place`).
-        self.places, self.shared = places, shared
+    def __init__(self, axis: str | None, index: int, shared: _Shared, *, loops: int = 0,
+                 warp: tuple | None = None, lanes: int | None = None,
+                 hoisted: dict[tuple, Work] | None = None, sites: Sequence = (), guaranteed: bool = True,
+                 issuing: bool | None = None):
+        self.axis, self.index, self.warp, self.shared = axis, index, warp, shared
         # Whether its consumer's share issues its products, where an arm of a conditional on it holds it
         # (`cond`, `_ISSUED`): a predicate of the same share within the arm its known value (`marked`).
         self.issuing = issuing
@@ -1046,10 +1042,10 @@ class _Counting:
         return self.run(params["call_jaxpr"], values, static=given)
 
     def place(self, name) -> int | None:
-        """The concrete index along axis `name` (or a tuple of it alone) where the count holds one
-        (`places`); None along any other."""
-        held = name[0] if isinstance(name, tuple) and len(name) == 1 else name
-        return self.places.get(held) if isinstance(held, Hashable) else None
+        """The concrete index along axis `name`: its warp's among its warpgroup's warps (`warp`), its
+        warpgroup's along `axis`; None along any other."""
+        found = dict([(self.axis, self.index), *([self.warp] if self.warp is not None else [])])
+        return next((index for axis, index in found.items() if name in (axis, (axis,))), None)
 
     def scoped(self, equation, values: list, given: list[bool]) -> list:
         """A scope (`run_scoped`): its operands the refs its body closes over, its constants where it holds
@@ -1085,9 +1081,9 @@ class _Counting:
                 counter, start, stop, bound = ranged
                 inputs[len(consts) + counter] = _Place(at, start, stop, parity, consulted=consulted)
                 inputs[len(consts) + bound] = stop
-            trial = _Counting(self.places, self.shared, loops=len(self.loops) + 1, lanes=self.lanes,
-                              hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
-                              issuing=self.issuing)
+            trial = _Counting(self.axis, self.index, self.shared, loops=len(self.loops) + 1, warp=self.warp,
+                              lanes=self.lanes, hoisted=self.hoisted, sites=self.sites,
+                              guaranteed=self.guaranteed, issuing=self.issuing)
             trial.run(body, inputs, static=static)
             if landing:
                 self.shared.arrivals.left(trial.landing)
@@ -1095,7 +1091,7 @@ class _Counting:
 
         # Its condition's accesses (a condition reading a buffer, `Emitted.touched`), its work none of a
         # trip's counted.
-        _Counting(self.places, self.shared, lanes=self.lanes, sites=self.sites,
+        _Counting(self.axis, self.index, self.shared, warp=self.warp, lanes=self.lanes, sites=self.sites,
                   issuing=self.issuing).run(params["cond_jaxpr"],
                                             [*held[:params["cond_nconsts"]], *([None] * carry)])
         # A trip whose count read nothing of its place (`_Place.consulted`) is every trip: its count holds the
@@ -1121,11 +1117,10 @@ class _Counting:
                          else found.work)
                 self.fixed = self.fixed + (_unread(taken) if unread else taken) + repeated(found.work, -1)
         elif "at" in consulted:
-            # Its first and last trips' accesses at either parity, which no count of its work takes (a buffer
-            # its first trip alone reads: the review of k01-86; one its odd last trip alone reads: Train
-            # 1527's review, K-F3).
-            for at, parity in itertools.product(_PLACES[1:], (0, 1)):
-                trip(at, parity, landing=False)
+            # Its first and last trips' accesses, which no count of its work takes (a buffer its first trip
+            # alone reads: the review of k01-86).
+            for at in _PLACES[1:]:
+                trip(at, 0, landing=False)
 
     def warps(self, equation, values: list, given: list[bool]) -> None:
         """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`: tcgen05's load and
@@ -1144,7 +1139,7 @@ class _Counting:
                     for var, held in zip(inner.invars, captured, strict=True)]
         for warp in range(count):
             # Each warp's static work its own (its instructions), its sites marked by its warp.
-            counted = _Counting({**self.places, name: warp}, self.shared, loops=len(self.loops),
+            counted = _Counting(self.axis, self.index, self.shared, loops=len(self.loops), warp=(name, warp),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
                                 guaranteed=self.guaranteed, issuing=self.issuing)
@@ -1248,9 +1243,9 @@ class _Counting:
             # Inside a loop its arms' hoisted work leaves the loop with every trip's (shared); outside every
             # loop an arm's stays in the arm (its own), under the arms' envelope with the arm's other work.
             # An arm of a share's issue holds whether it issues (the idle arm first).
-            trial = _Counting(self.places, self.shared, loops=len(self.loops), lanes=self.lanes,
-                              hoisted=self.hoisted if self.loops else {}, sites=self.sites, guaranteed=False,
-                              issuing=bool(arm) if index is _ISSUED else self.issuing)
+            trial = _Counting(self.axis, self.index, self.shared, loops=len(self.loops), warp=self.warp,
+                              lanes=self.lanes, hoisted=self.hoisted if self.loops else {}, sites=self.sites,
+                              guaranteed=False, issuing=bool(arm) if index is _ISSUED else self.issuing)
             trial.run(branch, operands, static=given[1:])
             if self.loops:
                 self.shared.arrivals.left(trial.landing)
@@ -1788,6 +1783,7 @@ def launch_work(kernel, stated: Stated) -> Work:
 def _launched(kernel, stated: Stated) -> "Launched":
     """`launch_work`'s work, and the warps a program's issue spreads over (`warps_of`)."""
     forms = forms_of(kernel.params["compiler_params"])
+    programs = launch_programs(kernel)
     body = _body(kernel)
     # The share of its walk's steps whose consumer's share issues its products, each where it states none.
     share = 1.0 if stated.issued is None or not stated.steps else stated.issued / stated.steps
@@ -1796,7 +1792,6 @@ def _launched(kernel, stated: Stated) -> "Launched":
         counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share)
     else:
         counted = emitted(body, 1, None, forms=forms, issued=share)
-    programs = launch_programs(kernel)
 
     def issued(field: str) -> float:
         return counted.issued(lambda work: getattr(work, field), stated.steps, programs, stated.tiles)
