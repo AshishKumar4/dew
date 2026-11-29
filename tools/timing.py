@@ -170,11 +170,15 @@ def worker_env(env: dict, clock: str, tree: Path) -> dict:
     flag goes after the XLA flags the worker would inherit, whose last occurrence holds. A file of flags
     XLA_FLAGS names is read as the worker reads it, from its tree (`xla_flags.located`)."""
     ungraphed = instrument().UNGRAPHED_FLAG
-    named = xla_flags.located(env.get("XLA_FLAGS", ""), tree)
-    if clock != "device" or xla_flags.flag(named, ungraphed[2:-1]) is not None:
+    if clock != "device":
         return env
-    flags = xla_flags.located(env.get("XLA_FLAGS", os.environ.get("XLA_FLAGS", "")), tree)
-    return {**env, "XLA_FLAGS": xla_flags.appended(flags, ungraphed)}
+    # The arm's flags read once (a file of them, `xla_flags.inline`), what its check and its worker both read.
+    named = xla_flags.inline(xla_flags.located(env.get("XLA_FLAGS", ""), tree))
+    if xla_flags.flag(named, ungraphed[2:-1]) is not None:
+        return env if named == env.get("XLA_FLAGS", "") else {**env, "XLA_FLAGS": named}
+    inherited = named if "XLA_FLAGS" in env else xla_flags.inline(
+        xla_flags.located(os.environ.get("XLA_FLAGS", ""), tree))
+    return {**env, "XLA_FLAGS": xla_flags.appended(inherited, ungraphed)}
 
 
 class Process:

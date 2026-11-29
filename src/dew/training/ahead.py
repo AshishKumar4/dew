@@ -562,11 +562,12 @@ and its run the GPUs it holds, each its host devices (tests/lane_environment.py)
 def computation_flags(flags: str | None = None) -> tuple[str, ...]:
     """The XLA flags, `XLA_FLAGS` by default, that decide what a program computes (Dew's rounding and
     division, dew/__init__.py, among them): every one but a phase's own (`PHASE_FLAGS`) and its host's
-    (`HOST_FLAGS`), in their order, as XLA reads a flag given twice by its last value."""
+    (`HOST_FLAGS`), in their order, as XLA reads a flag given twice by its last value; text XLA reads past
+    them, which states nothing (a flags file's comment), none of them."""
     given = os.environ.get("XLA_FLAGS", "") if flags is None else flags
     # Each flag read whole as XLA reads it (`dew._xla_flags`): a quoted dump path naming a flag is no flag.
     return tuple(span for name, span in _xla_flags.spans(given)
-                 if not name.startswith((*PHASE_FLAGS, *HOST_FLAGS)))
+                 if name and not name.startswith((*PHASE_FLAGS, *HOST_FLAGS)))
 
 
 @dataclasses.dataclass(frozen=True)

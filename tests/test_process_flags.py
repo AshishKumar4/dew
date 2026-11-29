@@ -307,12 +307,16 @@ def test_a_process_that_may_open_more_than_one_gpu_graphs_nothing_unless_its_run
 def test_a_quoted_dump_path_naming_a_flag_is_no_flag_of_a_programs_target(tmp_path):
     """A dump path quoted in XLA_FLAGS that names a flag is no flag (dew._xla_flags, as XLA reads it): it
     states nothing of what a program computes (`computation_flags`), whose target a path naming
-    --xla_gpu_deterministic_ops refused compatible artifacts by, and a run given `dumps` drops the dump flag
-    whole, its quoted path with it."""
+    --xla_gpu_deterministic_ops refused compatible artifacts by, nor does text past the flags (a flags file's
+    comment, which refused them by its words); and a run given `dumps` drops the dump flag whole, its quoted
+    path with it."""
     from dew.training.ahead import computation_flags, dumps
 
     quoted = '--xla_dump_to="/logs/a --xla_gpu_deterministic_ops b"'
     assert computation_flags(f"{quoted} --xla_allow_excess_precision=false") == (
+        "--xla_allow_excess_precision=false",)
+    # A flags file's comment past its flags, which XLA reads none of, states nothing of the target either.
+    assert computation_flags("--xla_allow_excess_precision=false\n# the lane's rounding\n") == (
         "--xla_allow_excess_precision=false",)
     assert computation_flags(quoted) == computation_flags("")
     given = dumps(tmp_path / "dumps", {"XLA_FLAGS": f"{quoted} --xla_allow_excess_precision=false"})
