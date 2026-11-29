@@ -62,7 +62,7 @@ def test_a_dense_products_stated_work_is_its_issuing_shares_products():
     """A dense product of 136 rows, its two tiles' four shares scheduled and three issuing products (the
     last tile's second share starts past the rows, its products skipped by a predicate, `mosaic_gpu._idle`):
     the model's work its rows' alone, and the work its launch states the three shares' products, each of
-    its four steps (`mosaic_gpu.issued_shares`, row 14227), where a statement of every scheduled share
+    its four steps (`mosaic_gpu._gmm_cost`, row 14227), where a statement of every scheduled share
     counted the idle one's; a declared estimate stated the model's work as the hardware's."""
     model, hardware = _gmm(136, None)
     assert model == 2 * 136 * DEPTH * WIDTH
@@ -88,7 +88,7 @@ def test_a_grouped_products_stated_work_is_the_most_its_groups_issue():
     """A grouped product of 200 rows in groups of 70, 60 and 70: the model's work its rows' alone, and the
     work its launch states the six shares its groups issue on (the first group's two of the first tile, the
     second's one of each tile, the last's two of the second), the most three groups' 200 rows issue on
-    (`mosaic_gpu.issued_shares`: four shares' rows, and a share more a group past the first, row 14227),
+    (`mosaic_gpu._gmm_cost`: four shares' rows, and a share more a group past the first, row 14227),
     of its walk's four tiles' eight (`walked_tiles`), where a declared estimate stated the model's work as
     the hardware's and so priced the tiles' padding at nothing."""
     model, hardware = _gmm(200, (70, 60, 70))
