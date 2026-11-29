@@ -60,11 +60,6 @@ ROWS, LENGTH, KEY_HEADS, VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH = 2, 70, 1, 2, 16, 
 CHUNK = 16
 """Tokens a chunk: 70 tokens are four whole chunks and a ragged six."""
 
-ONE_MULTIPROCESSOR = dataclasses.replace(generation.gpu_target('sm90'), multiprocessors=1)
-"""An H100's facts on one multiprocessor (`generation.assumed`, interpreted): a persistent launch's programs
-as many as one multiprocessor holds, fewer than a call's tiles, each walking several in turn
-(`templates.recurrence.mainloop._persisted`)."""
-
 NORMED_WIDTH = 32
 """The values' width under the epilogue's norm: a row of 8 can have its RMS come near zero, where the
 norm magnifies every rounding before it, and the reference compared with itself then does not

@@ -15,18 +15,9 @@ import numpy as np
 import pytest
 from arm_forms import ROUNDED
 from fla_sites import the_template_is_as_exact_as_fla
-from generation_support import COMPILES_ON_CPU, INTERPRETS, runs
+from generation_support import COMPILES_ON_CPU, INTERPRETS, ONE_MULTIPROCESSOR, runs
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import (
-    ONE_MULTIPROCESSOR,
-    ROUTES,
-    chunk_on,
-    cotangents,
-    formed,
-    on_route,
-    routed,
-    token_by_token,
-)
+from test_recurrence_chunk import ROUTES, chunk_on, cotangents, formed, on_route, routed, token_by_token
 from test_recurrence_mosaic import (
     COVERED,
     DTYPES,

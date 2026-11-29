@@ -10,8 +10,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from fla_sites import LIGHTNING_LEAVES, chunk_of, sites, the_template_is_as_exact_as_fla
+from generation_support import ONE_MULTIPROCESSOR
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import ONE_MULTIPROCESSOR, chunk_on, draw as hooked_draw, formed, token_by_token
+from test_recurrence_chunk import chunk_on, draw as hooked_draw, formed, token_by_token
 from test_recurrence_mosaic import template_call
 
 from dew.nn.kernels import generation, recurrence

@@ -1863,9 +1863,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
                          # training call that forms both: one name, its two modules were read as one, the
                          # one that spilled (8 bytes at every stage depth on a B200) unseen by the gate.
                          name=None if call.delta else "recurrence_decayed_keys",
-                         # Persistent, a key block's walk as a decay a head's one step: a persistent tile's
-                         # plan its segments, once streams and prologue (`mosaic.Walk.persisted`, row 14296's
-                         # theme), each tile's setup paid a program, not a tile.
+                         # Persistent, a key block's walk too (`mosaic.Walk.persisted`, row 14296).
                          persistent=True,
                          swizzles=_weighted_swizzles(call, keyed))(*inputs)
 
