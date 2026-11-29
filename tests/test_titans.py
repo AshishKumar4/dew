@@ -401,12 +401,10 @@ def test_a_later_tokens_overflowing_update_leaves_an_earlier_read_as_it_is():
     np.testing.assert_array_equal(np.asarray(out)[0, 0], np.zeros((1, 2), np.float32))
 
 
-@pytest.mark.parametrize('memory', ['titans', 'ttt'])
-def test_a_calls_absent_tail_leaves_it_the_call_on_its_real_tokens(memory):
+def absent_tail(memory: str):
     """Titans' or TTT-Linear's fp32 call over five tokens of two heads in mini-batches of two, its last two
-    absent (`valid`) and holding `2^120` in every operand: its outputs at its real tokens and its final state
-    bit for bit the call over its three real tokens alone, an absent token's operands zeroed before any
-    product (an in-context memory's compacted rows' tails, rows 1448/1449's consumer)."""
+    absent (`valid`) and holding `2^120` in every operand, the inner loss's affine bias nonzero: `(run, the
+    call's operands with the absent tokens', its real tokens' operands alone, valid)`."""
     rng = np.random.default_rng(1448)
 
     def normal(*shape):
@@ -416,17 +414,60 @@ def test_a_calls_absent_tail_leaves_it_the_call_on_its_real_tokens(memory):
     gates = [jnp.asarray(rng.uniform(0.05, 0.3, (1, 5, 2)), jnp.float32)
              for _ in range(3 if memory == 'titans' else 1)]
     affine = (1 + normal(2, 4), normal(2, 4))
-    run = functools.partial(titans if memory == 'titans' else ttt_linear, chunk=2)
 
     def junk(x):
         return x.at[:, 3:].set(2.0 ** 120)
 
-    found, found_state = run(*map(junk, (q, k, v)), *affine, *map(junk, gates),
-                             valid=jnp.asarray([[True, True, True, False, False]]))
-    expected, expected_state = run(q[:, :3], k[:, :3], v[:, :3], *affine, *(gate[:, :3] for gate in gates))
+    whole = (*map(junk, (q, k, v)), *affine, *map(junk, gates))
+    alone = (q[:, :3], k[:, :3], v[:, :3], *affine, *(gate[:, :3] for gate in gates))
+    run = functools.partial(titans if memory == 'titans' else ttt_linear, chunk=2)
+    return run, whole, alone, jnp.asarray([[True, True, True, False, False]])
+
+
+@pytest.mark.parametrize('memory', ['titans', 'ttt'])
+def test_a_calls_absent_tail_leaves_it_the_call_on_its_real_tokens(memory):
+    """A call over five tokens, its last two absent and holding `2^120` (`absent_tail`): its outputs at its
+    real tokens and its final state bit for bit the call over its three real tokens alone, an absent token's
+    operands zeroed before any product (an in-context memory's compacted rows' tails, rows 1448/1449's
+    consumer)."""
+    run, whole, alone, valid = absent_tail(memory)
+    found, found_state = run(*whole, valid=valid)
+    expected, expected_state = run(*alone)
     np.testing.assert_array_equal(np.asarray(found)[:, :3], np.asarray(expected))
-    for state, alone in zip(found_state, expected_state, strict=True):
-        np.testing.assert_array_equal(np.asarray(state), np.asarray(alone))
+    for state, kept in zip(found_state, expected_state, strict=True):
+        np.testing.assert_array_equal(np.asarray(state), np.asarray(kept))
+
+
+def absent_outputs_pull_back_nothing(memory: str, valid, **options) -> None:
+    """`absent_tail`'s call under the token mask `valid` `[1, 5]` and `options`: its outputs at its absent
+    tokens zero, and a cotangent on them alone pulls nothing back to any operand."""
+    run, whole, _, _ = absent_tail(memory)
+    (out, state), pullback = jax.vjp(lambda *operands: run(*operands, valid=valid, **options), *whole)
+    absent = ~np.asarray(valid)[..., None, None]
+    np.testing.assert_array_equal(np.where(absent, np.asarray(out), 0.0), 0.0)
+    cotangent = jnp.where(absent, jnp.ones_like(out), jnp.zeros_like(out))
+    for gradient in jax.tree.leaves(pullback((cotangent, jax.tree.map(jnp.zeros_like, state)))):
+        np.testing.assert_array_equal(np.asarray(gradient), 0.0)
+
+
+@pytest.mark.parametrize('memory', ['titans', 'ttt'])
+def test_an_absent_tokens_output_is_zero_and_pulls_back_nothing(memory):
+    """A call over five tokens, its last two absent (`absent_tail`), the inner loss's affine bias nonzero:
+    its outputs there zero, and a cotangent on them alone pulls nothing back to any operand, where each output
+    the affine's bias (its zero readout's LayerNorm) and pulled its cotangent back to the bias (the 2026-11-28
+    audit's C5, row 14239)."""
+    absent_outputs_pull_back_nothing(memory, absent_tail(memory)[3])
+
+
+@pytest.mark.parametrize('eps', [0.0, -0.75], ids=['no epsilon', 'a negative epsilon'])
+@pytest.mark.parametrize('memory', ['titans', 'ttt'])
+def test_an_absent_call_at_any_epsilon_outputs_zero_and_pulls_back_nothing(memory, eps):
+    """A call over five tokens every one absent, the inner loss's affine bias nonzero, its LayerNorm's
+    epsilon zero or below (a layer's own, taken as given): its outputs zero, and a cotangent on each pulls
+    nothing back to any operand, its absent rows' roots one (`titans.layer_normed`'s `live`), where a zero
+    row's `0 / 0` or a negative epsilon's root met its zero cotangent as NaN (the head review of row
+    14239's fix)."""
+    absent_outputs_pull_back_nothing(memory, jnp.zeros((1, 5), bool), eps=eps)
 
 
 def test_titans_write_coefficient_is_one_factor_of_its_product():

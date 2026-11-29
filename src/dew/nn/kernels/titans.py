@@ -35,7 +35,7 @@ from dew.nn.precision import at_least_fp32
 from dew.nn.residuals import memory_chunks
 
 
-def layer_normed(x, weight, bias, eps: float):
+def layer_normed(x, weight, bias, eps: float, live=None):
     """`x`'s LayerNorm over its last axis under the affine `weight` and `bias`, `(x - mean x) / sqrt(var +
     eps) w + b`: its rows less their shift first (`norms.row_shift`, Dew's layer norm's own, which the
     memory's general path reads: train 1484's review, `[2^24, 2^24 + 2]` normalized unshifted to `[0, 1.15]`
@@ -52,23 +52,27 @@ def layer_normed(x, weight, bias, eps: float):
     `2^50` underflows, a weight of `2^100` over a small root overflows (its third). Each order's operands are
     held at zero in the other's entries, so no derivative meets a range its value does not reach. A quotient
     by the root, not a product by `rsqrt`, whose derivative `rsqrt(v) / v` passes the range first (2^150 at
-    `eps` 2^-100, its product with a zero NaN)."""
+    `eps` 2^-100, its product with a zero NaN). A row `live` (`[..., 1]`, where given) marks absent takes a
+    root of one: its zero row's root, `sqrt(eps)`, is zero or NaN at an epsilon of zero or below (the layer's
+    own, `ResidualMemory(epsilon=...)`), which its caller's masked result's zero cotangent met as NaN."""
     shifted = x - row_shift(x, -1)
     centered = shifted - jnp.mean(shifted, axis=-1, keepdims=True)
-    root = jnp.sqrt(jnp.mean(centered * centered, axis=-1, keepdims=True) + eps)
+    variance = jnp.mean(centered * centered, axis=-1, keepdims=True) + eps
+    root = jnp.sqrt(variance if live is None else jnp.where(live, variance, jnp.ones((), variance.dtype)))
     folds = (root > 1) & (jnp.abs(weight) > 1)
     folded = jnp.where(folds, centered, 0) * (jnp.where(folds, weight, 0) / jnp.where(folds, root, 1))
     plain = (jnp.where(folds, 0, centered) / jnp.where(folds, 1, root)) * jnp.where(folds, 0, weight)
     return jnp.where(folds, folded, plain) + bias
 
 
-def inner_gradient(k, v, km, weight, bias, eps: float):
+def inner_gradient(k, v, km, weight, bias, eps: float, live=None):
     """Half the inner loss's gradient at the memory's readout `km` (`k M`), `[..., D]`: the memory's output
     `k + (LN(km) w + b)` (the residual around its key, as `dew.nn.memory`'s `ResidualMemory`) against the
     value `v`, through the affine LayerNorm's pullback (autodiff's, `layer_normed`). The residual first, as
     the memory computes its output: against `v - k`, a key of 2^100 beside a value of 1 rounded the target and
-    erased the error (a head review)."""
-    normed, pullback = jax.vjp(functools.partial(layer_normed, weight=weight, bias=bias, eps=eps), km)
+    erased the error (a head review). `live` is `layer_normed`'s."""
+    normed, pullback = jax.vjp(functools.partial(layer_normed, weight=weight, bias=bias, eps=eps, live=live),
+                               km)
     (gradient,) = pullback((k + normed) - v)
     return gradient
 
@@ -92,17 +96,24 @@ def real_gradients(k, v, readout, real, weight, bias, eps: float):
     """Each real token's inner gradient at its `readout` (`inner_gradient`), an absent one's zero, its
     readout zero before the LayerNorm sees it (an entering bias of 2^127 overflowed its variance, NaN)."""
     live, zeros = real[..., None], jnp.zeros_like(readout)
-    return jnp.where(live, inner_gradient(k, v, jnp.where(live, readout, zeros), weight, bias, eps), zeros)
+    gradient = inner_gradient(k, v, jnp.where(live, readout, zeros), weight, bias, eps, live)
+    return jnp.where(live, gradient, zeros)
 
 
-def read_out(reads, queries, weight, bias, eps: float):
+def read_out(reads, queries, weight, bias, eps: float, real):
     """A mini-batch's outputs `[B, H, C, D]`: each query (as the walk read it) plus its readout's (`reads`,
     `[B, H, C, D]`) LayerNorm under the inner loss's affine, the memory's residual around its input (Dew's
     `ResidualMemory`, the TTT paper's Sec 2.7), formed in the mini-batch's own step (`memory_chunks`), so a
     run that recomputes its chunks (`CHUNK`) recomputes the norm's intermediates with them and none lives
     across the sequence (train 1495's review). The affine whole before the residual, as the memory's norm
-    applies it: `q + (LN w + c)`, where `(q + LN w) + c` lost the query to an affine its bias cancels."""
-    return queries + layer_normed(reads, weight, bias, eps)
+    applies it: `q + (LN w + c)`, where `(q + LN w) + c` lost the query to an affine its bias cancels. A token
+    `real` (`[B, H, C]`) marks absent outputs zero, its cotangent reaching no operand: its readout zero before
+    the LayerNorm reads it (TTT's kept bias of 2^127 overflowed its variance, NaN through the absent output's
+    zero cotangent), whose LayerNorm is the affine's bias, which it output and pulled its cotangent back to
+    (the 2026-11-28 audit's C5)."""
+    live = real[..., None]
+    out = queries + layer_normed(jnp.where(live, reads, jnp.zeros((), reads.dtype)), weight, bias, eps, live)
+    return jnp.where(live, out, jnp.zeros((), out.dtype))
 
 
 def assembled(outputs, length: int, dtype):
@@ -217,7 +228,7 @@ def titans(query, key, value, weight, bias, theta, alpha, eta, state=None, *, ch
 
         tokens = tuple(jnp.moveaxis(x, 2, 0) for x in (q, k, gradient, theta, alpha, eta, real))
         pair, reads = jax.lax.scan(token, pair, tokens)
-        return pair, read_out(jnp.moveaxis(reads, 0, 2), q, weight, bias, eps)
+        return pair, read_out(jnp.moveaxis(reads, 0, 2), q, weight, bias, eps, real)
 
     keys, *rest = mini_batches(chunk, k, q, v, theta, alpha, eta, valid=valid)
     final, out = memory_chunks(mini_batch, states, (rest[0], keys, *rest[1:]))

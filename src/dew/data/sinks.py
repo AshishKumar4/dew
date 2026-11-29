@@ -27,7 +27,7 @@ from dew.data.sources.codec import Value, encode
 from dew.data.sources.files import Format, _arrow_filesystem, declared_format
 from dew.data.sources.index import length_index
 from dew.data.steps.text import count_rules, stated_rules
-from dew.data.storage import EXPORT_MANIFEST, Store, commit_export
+from dew.data.storage import EXPORT_MANIFEST, Store, commit_export, hub_head, hub_repository
 
 if TYPE_CHECKING:
     from dew.data.pipeline import Dataset, Pipeline
@@ -47,17 +47,13 @@ def _chunks(values: Iterable[Batch | bytes | None], rows: int) -> Iterator[list[
 def _hub_export(
     values, url: str, *, format, rows_per_shard, partitioning, storage_options, metadata, length_field
 ) -> Mapping[str, object]:
-    from huggingface_hub import CommitOperationAdd, HfApi, HfFileSystem
-    from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
+    from huggingface_hub import CommitOperationAdd, HfFileSystem
 
     fs, path = Store(url, storage_options).resolve()
     if not isinstance(fs, HfFileSystem):
         raise ValueError(f"HF export URL did not resolve to HfFileSystem: {url}")
-    resolved = fs.resolve_path(path)
-    if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
-        raise ValueError(f"HF export needs a repository URL, not a bucket URL: {url}")
-    api = HfApi(endpoint=fs.endpoint, token=fs.token)
-    parent = api.repo_info(resolved.repo_id, repo_type=resolved.repo_type, revision=resolved.revision).sha
+    resolved, api = hub_repository(fs, path, f"HF export needs a repository URL, not a bucket URL: {url}")
+    parent = hub_head(api, resolved)
     if parent is None:
         raise ValueError(f"HF export has no parent commit at {url}")
     if fs.exists(path.rstrip("/") + "/" + EXPORT_MANIFEST):
