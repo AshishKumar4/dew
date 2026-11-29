@@ -1961,9 +1961,11 @@ def _warps(counted: Emitted) -> float:
 
 def _estimate(work: Work) -> pl.CostEstimate:
     """A kernel's cost estimate from its launch's work (`launch_work`): its tensor work (every precision's
-    FLOPs), its exponentials and the bytes it states."""
-    return pl.CostEstimate(flops=int(work.flops + work.tf32_flops + work.fp8_flops),
-                           transcendentals=int(work.exponentials), bytes_accessed=int(work.device_bytes))
+    FLOPs), its exponentials and the bytes it states, each the nearest whole count (a share's work at a
+    fraction of its steps no binary fraction states, `Stated.issued`, a hair under its whole: truncated,
+    a unit short, the review of row 14227's GEMM head)."""
+    return pl.CostEstimate(flops=round(work.flops + work.tf32_flops + work.fp8_flops),
+                           transcendentals=round(work.exponentials), bytes_accessed=round(work.device_bytes))
 
 
 class Launched(NamedTuple):
