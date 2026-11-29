@@ -2056,6 +2056,16 @@ ONCE_BUNDLES = [pytest.param("wgmma", marks=INTERPRETS), pytest.param("fed", mar
 TPU core's fold, its kernels interpreted on any host."""
 
 
+def _adding_loaded(step):
+    """`step` adding its walk's prologue value (`loaded`, `Walk.prologue`'s) to the walk's carry beside its
+    products."""
+    def added(index, slots, carry, accumulators, *, loaded):
+        carry, accumulators = step(index, slots, carry, accumulators)
+        return carry + loaded.astype(jnp.float32), accumulators
+
+    return added
+
+
 def _walked_once(x, w, *, family, interpret, all_once=False, prologue=False):
     """`x[:, :PERSISTED_DEPTH] @` the sum of `w`'s `PERSISTED_STEPS` step blocks through one plain walk
     (`Transport.run`) on `family`'s roles: `x`'s block a once stream (`Walk.once`), its view's at step zero
@@ -2092,9 +2102,7 @@ def _walked_once(x, w, *, family, interpret, all_once=False, prologue=False):
                 once, views = {**once, **views}, {}
             step = _multiplying(family, 'x', 'w', interpret)
             if prologue:
-                def step(index, slots, carry, accumulators, *, loaded, multiplied=step):
-                    carry, accumulators = multiplied(index, slots, carry, accumulators)
-                    return carry + loaded.astype(jnp.float32), accumulators
+                step = _adding_loaded(step)
 
             walk = mosaic.Walk(views, step, steps=PERSISTED_STEPS, sums=(shape,), read=read, once=once,
                                carry=jnp.zeros((columns,), jnp.float32) if prologue else (),
