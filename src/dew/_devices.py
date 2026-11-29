@@ -61,9 +61,10 @@ Dew was imported: flags a backend that opened since may have read."""
 
 def _seen() -> None:
     """Record XLA_FLAGS where no XLA runtime can have parsed them yet (`_UNPARSED`) and where no backend
-    has opened (`_UNOPENED`)."""
+    has opened (`_UNOPENED`): a file of flags XLA_FLAGS names read now (`_xla_flags.stated`), as XLA reads it
+    once, so what a runtime that loaded since parsed is read as it was, whatever the file says later."""
     global _UNPARSED, _UNOPENED
-    flags = os.environ.get('XLA_FLAGS', '')
+    flags = _xla_flags.stated(os.environ.get('XLA_FLAGS', ''))
     if "jaxlib" not in sys.modules:
         _UNPARSED = flags
     if not backend_open():

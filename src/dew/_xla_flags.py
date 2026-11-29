@@ -12,12 +12,13 @@ character Python counts as whitespace."""
 def stated(flags: str) -> str:
     """The flags an XLA_FLAGS value `flags` states, as XLA reads the variable (parse_flags_from_env.cc's
     `SetArgvFromEnv`): the value itself where it is empty or its first character past XLA's spaces (`SPACE`)
-    is `-`; else the contents of the file the whole value names, which XLA reads in its place. Refused
-    (OSError) where that file cannot be read, as XLA ends the process there."""
+    is `-`; else the contents of the file the whole value names, which XLA reads in its place, its bytes as
+    they are (no line ending translated, a quoted value's own among them), from the directory the process
+    runs in. Refused (OSError) where that file cannot be read, as XLA ends the process there."""
     if not flags or flags.lstrip(SPACE).startswith("-"):
         return flags
     try:
-        with open(flags, encoding="utf-8", errors="surrogateescape") as file:
+        with open(flags, encoding="utf-8", errors="surrogateescape", newline="") as file:
             return file.read()
     except OSError as error:
         raise OSError(error.errno, f"XLA_FLAGS states no flag, so XLA reads it as the name of a file of "
@@ -29,7 +30,8 @@ def spans(flags: str) -> list[tuple[str, str]]:
     its name (`--xla_...`) and its whole span as written, a quoted value (`--name="a b"` or `'a b'`, a
     backslash escaping within double quotes) whole with its quotes, an unquoted one to the next of XLA's
     spaces (`SPACE`); read up to the first span that is no flag, as XLA gives up there, the rest kept as one
-    span of no name."""
+    span of no name. A quoted value the text ends before its closing quote, which XLA takes as ended there,
+    is closed (`_quoted`), so text joined after it is never read as more of its value."""
     flags = stated(flags)
     found, at, end = [], 0, len(flags)
     while at < end and flags[at] in SPACE:
@@ -43,7 +45,10 @@ def spans(flags: str) -> list[tuple[str, str]]:
             quote, at = flags[at + 1], at + 2
             while at < end and flags[at] != quote:
                 at += 2 if quote == '"' and flags[at] == "\\" and at + 1 < end else 1
-            at = min(at + 1, end)
+            if at == end:
+                found.append((name, _quoted(name, value(name, flags[start:end]), quote)))
+                break
+            at += 1
         else:
             while at < end and flags[at] not in SPACE:
                 at += 1
@@ -93,26 +98,43 @@ def without(flags: str, *names: str) -> str:
 
 def appended(inherited: str, added: str) -> str:
     """`inherited` flags with `added` after them, every flag of both kept in its order, as XLA reads a flag
-    given twice (its last value; a list flag's occurrences amending one another in turn), before what of
-    `inherited` XLA reads no more (its first span that is no flag, `spans`), so XLA reads them; a value
-    naming a file of flags is read for them (`stated`). Every flag Dew adds to XLA_FLAGS is added here: text
-    joined after a file's name names another file, and after a span that is no flag is never read."""
-    kept = spans(inherited)
-    return _joined([*((name, span) for name, span in kept if name), *spans(added),
-                    *((name, span) for name, span in kept if not name)])
+    given twice (its last value; a list flag's occurrences amending one another in turn), so XLA reads them;
+    a value naming a file of flags is read for them (`stated`). Every flag Dew adds to XLA_FLAGS is added
+    here: text joined after a file's name names another file, and after a span that is no flag is never
+    read (`_composed`)."""
+    return _composed(spans(inherited), spans(added))
 
 
 def overridden(inherited: str, owned: str) -> str:
     """`inherited` flags with `owned` set over them: every inherited flag in its order, repeats kept (a list
     flag's occurrences amend one another in turn, `--xla_gpu_enable_command_buffer=FUSION` then `=-FUSION`),
     but those of a name `owned` states, which it replaces; then each owned flag once, its last value
-    (`appended`). A process configured again states each flag it owns once, not again beside the inherited
+    (`_composed`). A process configured again states each flag it owns once, not again beside the inherited
     one."""
-    mine: dict[str, str] = {}
+    mine: dict[str, tuple[str, str]] = {}
     for name, span in spans(owned):
         mine.pop(name or span, None)
-        mine[name or span] = span
-    return appended(without(inherited, *mine), " ".join(mine.values()))
+        mine[name or span] = (name, span)
+    kept = [(name, span) for name, span in spans(inherited) if name not in mine]
+    return _composed(kept, list(mine.values()))
+
+
+def _composed(inherited: list[tuple[str, str]], added: list[tuple[str, str]]) -> str:
+    """`inherited` spans (`spans`') with `added` after their flags and before every span that is no flag, past
+    the first of which XLA reads nothing (`_joined`): each read once, no part of either opened again as a
+    file's name."""
+    return _joined([*((name, span) for name, span in inherited if name),
+                    *((name, span) for name, span in added if name),
+                    *((name, span) for name, span in [*inherited, *added] if not name)])
+
+
+def _quoted(name: str, value: str, quote: str) -> str:
+    """Flag `name`'s span holding `value` in `quote`s, as XLA reads it back (`value`): within double quotes a
+    backslash and a double quote escaped by a backslash; within single quotes, which escape nothing, the
+    value as it is (one the text ended before its closing quote holds none)."""
+    if quote == '"':
+        value = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f"{name}={quote}{value}{quote}"
 
 
 def _joined(spanned: list[tuple[str, str]]) -> str:
