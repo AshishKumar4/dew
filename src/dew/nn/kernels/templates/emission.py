@@ -1286,7 +1286,7 @@ class _Counting:
             # the steps each trip marks (`Role.trips`: a drain trip marking none; the review of K01-90); their
             # paths its work's (`fixed`), as they always were. An end's reads none past every trip's bound:
             # each trip's counted at the least.
-            def marked(at: str) -> float:
+            def marks_at(at: str) -> float:
                 taken = ends.get(at)
                 return (sum(each.loops[-1].marks for each in taken) / len(taken) if taken
                         else steady.loops[-1].marks)
@@ -1298,7 +1298,7 @@ class _Counting:
                 corrections[at] = _unread(taken) + repeated(_unread(found.work), -1)
             both = corrections["first"] + corrections["last"]
             self.fixed = self.fixed + Work(chains=both.chains)
-            trips = (marked("first") + marked("last") - 2 * per, per)
+            trips = (marks_at("first") + marks_at("last") - 2 * per, per)
             self.joined(_past(both, Work()), _past(corrections["only"], Work()), trips)
 
     def joined(self, ends: Work, only: Work, trips: tuple[float, float] | None) -> None:
