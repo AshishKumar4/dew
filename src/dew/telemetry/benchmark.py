@@ -587,7 +587,7 @@ def _devices_of(tree) -> set[int]:
             for device in leaf.devices()}
 
 
-def _program_of(fn: Callable, args: tuple) -> tuple[jax.stages.Compiled, Callable[[], object]]:
+def _program_of[R](fn: Callable[..., R], args: tuple) -> tuple[jax.stages.Compiled, Callable[[], R]]:
     """The one executable a TPU call of `fn(*args)` is timed as, and the call that runs it, so the program its
     module names is the one that runs: `fn` itself, compiled (`jax.stages.Compiled`, the kernel tuner's),
     called with its dynamic operands; or the executable Dew's `OuterProgram` `fn` runs for `args`
