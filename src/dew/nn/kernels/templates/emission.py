@@ -741,11 +741,13 @@ range of one, each of whose accesses touch (`Emitted.touched`) and whose reads b
 
 def _parities(at: str, start: _Bound, stop: _Bound) -> tuple[int, ...]:
     """The parities a trip `at` of a range from `start` to `stop` may take (`_Place.parity`, its index's): a
-    first trip's or a range of one's its start's, a last trip's its stop's less one, where the count holds
-    that bound; either where it does not (the review of K01-88: an odd first trip of a range from 0 read a
-    buffer no run reads)."""
-    bound = start if at in ("first", "only") else stop - 1 if isinstance(stop, int | np.integer) else None
-    return (int(bound) % 2,) if isinstance(bound, int | np.integer) else (0, 1)
+    first trip's its start's, a last trip's its stop's less one, a range of one's either, where the count
+    holds that bound; either where it holds none (the review of K01-88: an odd first trip of a range from 0
+    read a buffer no run reads)."""
+    indices = {"first": (start, None), "last": (None, stop), "only": (start, stop)}[at]
+    known = [int(bound) - (place == 1) for place, bound in enumerate(indices)
+             if isinstance(bound, int | np.integer)]
+    return (known[0] % 2,) if known else (0, 1)
 
 
 def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
@@ -757,12 +759,11 @@ def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
     return trips == 1 if at == "only" else trips >= 2
 
 
-def _least(works: Sequence[Work]) -> tuple[float, ...]:
-    """Each buffer's least reads among `works` (`Work.device_reads`, a buffer one reads none of its none): the
+def _least(reads: Sequence[tuple[float, ...]]) -> tuple[float, ...]:
+    """Each buffer's least of `reads` (`Work.device_reads`' vectors, a buffer one reads none of its none): the
     reads every one of them makes."""
-    width = max((len(work.device_reads) for work in works), default=0)
-    return tuple(min(work.device_reads[at] if at < len(work.device_reads) else 0.0 for work in works)
-                 for at in range(width))
+    width = max(map(len, reads), default=0)
+    return tuple(min(each[at] if at < len(each) else 0.0 for each in reads) for at in range(width))
 
 
 class _Counting:
@@ -1190,9 +1191,20 @@ class _Counting:
         # may never run (a loop no walk marks counts its one trip where it stands, which may run none where
         # its data decides its trips). A walk nested in a trip that read its place reads none (the review of
         # K01-88: every read of a trip that read its place had counted none).
+        # Each trip's reads over the steps it marks (or the tiles it visits), as `ended` divides the steady
+        # trip's by its own, so a trip marking more steps bounds a step at its share (the review of K01-88); a
+        # trip marking none bounds none.
         runs = marked or (ranged is not None and _runs(*ranged[1:3]))
-        trials = [steady, odd, *(each for taken in ends.values() for each in taken)]
-        reads = _least([each.loops[-1].work for each in trials]) if runs else ()
+        unit = "marks" if steady.loops[-1].marks else "tiles" if steady.loops[-1].tiles else None
+
+        def units(trial: "_Counting") -> float:
+            return 1 if unit is None else getattr(trial.loops[-1], unit)
+
+        trials = [each for each in (steady, odd, *(each for taken in ends.values() for each in taken))
+                  if units(each) > 0]
+        reads = (tuple(units(steady) * read for read in _least(
+            [tuple(read / units(each) for read in each.loops[-1].work.device_reads) for each in trials]))
+            if runs else ())
         self.fixed = self.fixed + steady.fixed
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         work = dataclasses.replace(_mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
