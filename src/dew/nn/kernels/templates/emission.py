@@ -744,14 +744,14 @@ def _parities(at: str, start: _Bound, stop: _Bound) -> tuple[int, ...]:
     first trip's or a range of one's its start's, a last trip's its stop's less one, where the count holds
     that bound; either where it does not (the review of K01-88: an odd first trip of a range from 0 read a
     buffer no run reads)."""
-    bound = start if at in ("first", "only") else stop - 1 if programs.integral_scalar(stop) else None
-    return (int(bound) % 2,) if programs.integral_scalar(bound) else (0, 1)
+    bound = start if at in ("first", "only") else stop - 1 if isinstance(stop, int | np.integer) else None
+    return (int(bound) % 2,) if isinstance(bound, int | np.integer) else (0, 1)
 
 
 def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
     """Whether a range from `start` to `stop` may take a trip `at` (`_ENDS`): a first and a last one where it
     may run two trips or more, its one where it may run one; any where the count holds no bound."""
-    if not (programs.integral_scalar(start) and programs.integral_scalar(stop)):
+    if not (isinstance(start, int | np.integer) and isinstance(stop, int | np.integer)):
         return True
     trips = int(stop) - int(start)
     return trips == 1 if at == "only" else trips >= 2
