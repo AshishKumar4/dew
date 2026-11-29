@@ -209,3 +209,24 @@ def test_a_pipelines_prefix_layer_reads_its_shapes_from_its_own_entry_not_a_stag
     shapes = model.bind(staged).layer_shapes(0)["params"]
     assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes) == jax.tree.map(
         lambda leaf: (leaf.shape, leaf.dtype), params["layers_0"])
+
+
+def test_a_pipelines_layer_held_whole_beside_a_collection_its_stages_stack_reads_its_own_entry():
+    """A store over two stages of two like layers, one a stage, whose parameters are held a layer at a time
+    beside another collection the stages hold stacked (a mixed layout a pipeline stages on entry): the first
+    layer's parameter shapes (`CausalTransformer.layer_shapes`) are its own entry's, where the pipeline's
+    view read that entry, `layers_0`, as its stage run of the same name and dropped its first axis (the
+    confirm review's R3b)."""
+    from flax import linen as nn
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, num_kv_heads=2,
+                              head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32")
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))["params"]
+    (site,) = model.stage_sites({"params": params}, 2)
+    store = {"params": params, "other": site.view.stage_form("other", params, stacked_rows)}
+    assert "layers_0" in store["other"]["stages"], list(store["other"]["stages"])
+    shapes = model.bind(store).layer_shapes(0)["params"]
+    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes) == jax.tree.map(
+        lambda leaf: (leaf.shape, leaf.dtype), params["layers_0"])
