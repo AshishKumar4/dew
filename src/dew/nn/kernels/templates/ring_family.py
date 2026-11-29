@@ -163,7 +163,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     def held_once(self, allocated: dict, views: dict, once: dict, once_views: Mapping
                   ) -> tuple[dict[str, Ring], dict, dict[str, Ring]]:
         # Its once streams held apart, one deep, beside its rings.
-        return self.opened(allocated, views), views, self.opened(once, once_views)
+        return self.opened(allocated, views), views, self.opened(once, dict(once_views))
 
     def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None) -> None:
         rings = tuple(streams.values())
