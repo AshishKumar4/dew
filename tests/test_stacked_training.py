@@ -135,18 +135,25 @@ form), a one-stage state's stacked by stage (`StackView.stage_form`, a one-stage
 trained leaves alone stacked, the others on their layers (`layer_names.on_layers` joins them)."""
 
 
-@pytest.mark.parametrize("form", FORMS)
-@pytest.mark.parametrize("period", [1, 2])
-def test_a_runs_layer_is_read_and_written_at_its_row(period, form):
+VIEWS = {"one stage": StackView(((0, 4),)), "a period of two": StackView(((0, 4),), periods=(2,)),
+         "two stages": StackView(((0, 2),), stages=2)}
+"""Views of a run of four stored layers: one stage's, whole or by position of its period of two, and a
+pipeline's of two stages, two layers each."""
+
+
+@pytest.mark.parametrize(("view", "form"), [(view, form) for view in VIEWS for form in FORMS
+                                            if VIEWS[view].stages == 1 or form != "scan"])
+def test_a_runs_layer_is_read_and_written_at_its_row(view, form):
     """A store a run of four layers stacks, whole or by position of its period of two, as the scan reads it
-    or stacked by stage as a one-stage state holds it, whole or its blocks' kernels alone, reads each layer's
-    block at its row (`StackView.stored_layer`, joined across the run and the layer), and a block written
-    there (`with_stored_layer`) is that layer's alone once the run is back on its layers, every other layer
-    as stored; the reads' and writes' derivatives, data movement alone, land on the layer's own row (train
+    or stacked by stage as a one-stage state or a pipeline of two stages holds it, whole or its blocks'
+    kernels alone, reads each layer's block at its row (`StackView.stored_layer`, joined across the run and
+    the layer; a pipeline's at its stage and its place there, `StackView.run_at`), and a block written there
+    (`with_stored_layer`) is that layer's alone once the run is back on its layers, every other layer as
+    stored; the reads' and writes' derivatives, data movement alone, land on the layer's own row (train
     1527's review: a stage-local state's run was looked for outside `stages`, then not past a layer's own
-    entry)."""
+    entry; train 1531's review: a pipeline's run was read on one stage alone)."""
     stacked, layered = FORMS[form]
-    view = StackView(((0, 4),), periods=(period,))
+    view = VIEWS[view]
     layers = {f"layers_{index}": {"mlp": {"kernel": jnp.full((2, 3), index, jnp.float32),
                                           "bias": jnp.full(3, 2 * index, jnp.float32)},
                                   "norm": {"scale": jnp.full(3, -index, jnp.float32)}} for index in range(4)}

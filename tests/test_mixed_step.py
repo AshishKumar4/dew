@@ -27,10 +27,18 @@ def cache_of(model, params, rows):
     return model.apply(params, rows, method=CausalTransformer.init_cache, mutable=["cache"])[1]["cache"]
 
 
-def tables_of(cache, rows):
+def attention_caches(model, params, cache) -> list:
+    """Each layer's attention cache in `cache`: its row of the run a scanned stack's cache holds it in, as the
+    scan reads and writes it (`StackView.stored_layer`, the one-stage scan's view, `stage_sites`), or its
+    own entry where no scan stacks a run."""
+    sites = model.stage_sites(params, 1)
+    return [sites[0].view.stored_layer(cache, index, "self_attn") if sites
+            else cache[f"layers_{index}"]["self_attn"] for index in range(model.num_layers)]
+
+
+def tables_of(model, params, cache, rows):
     """The page-table rows of `rows` in a paged cache's first layer."""
-    first = next(iter(cache.values()))["self_attn"]
-    return first["page_table"][jnp.asarray(rows)]
+    return attention_caches(model, params, cache)[0]["page_table"][jnp.asarray(rows)]
 
 
 def prefilled(model, params):
@@ -96,18 +104,17 @@ def test_a_mixed_call_decodes_and_prefills_as_the_separate_calls_do(continuing, 
                                   attention_mask=(prompt > 0)[None], decode=True, mutable=["cache"])
     np.testing.assert_allclose(logits[0, :2], decoded[:2, 0], atol=2e-5)
     np.testing.assert_allclose(logits[0, 4], alone[0, -1], atol=2e-5)
-    for layer, held in mixed["cache"].items():
-        attention = held["self_attn"]
+    layers = zip(*(attention_caches(model, params, held)
+                   for held in (mixed["cache"], stepped["cache"], admitted["cache"], cache)), strict=True)
+    for attention, decoded_layer, alone_layer, before in layers:
         np.testing.assert_array_equal(attention["cache_index"], [4, 6, 0, 4])
         if paged or "quantized" in FEATURES[feature]:
             continue  # the pool's pages or codes: the logits read them, and `cache_index` is checked
         for name in ("cached_key", "cached_value"):
             written = np.asarray(attention[name])
-            decoded_rows = np.asarray(stepped["cache"][layer]["self_attn"][name])[:2]
-            np.testing.assert_allclose(written[:2], decoded_rows, atol=2e-6)
-            alone_row = np.asarray(admitted["cache"][layer]["self_attn"][name])[0, :4]
-            np.testing.assert_allclose(written[3, :4], alone_row, atol=2e-6)
-            np.testing.assert_array_equal(attention[name][2], cache[layer]["self_attn"][name][2])
+            np.testing.assert_allclose(written[:2], np.asarray(decoded_layer[name])[:2], atol=2e-6)
+            np.testing.assert_allclose(written[3, :4], np.asarray(alone_layer[name])[0, :4], atol=2e-6)
+            np.testing.assert_array_equal(written[2], before[name][2])
 
 
 WIDE = {"head_dim": 64, "max_seq_len": 128, "dtype": jnp.bfloat16}
@@ -139,8 +146,9 @@ def test_a_mixed_call_through_one_template_work_list_is_on_par_interpreted(conti
     def mixed(model):
         def logits(params):
             cache = prefilled(model, params)
+            tables = tables_of(model, params, cache, [3, 0]) if paged else None
             admitted = Admitted(slots=jnp.asarray([3, ROWS]), cursors=jnp.asarray([0, 0]),
-                                continuing=continuing, tables=tables_of(cache, [3, 0]) if paged else None)
+                                continuing=continuing, tables=tables)
             # An H100's choices interpreted on this CPU (`generation.assumed`'s `interpreted`: a prompt's mask
             # takes xla, cuDNN running on no GPU this process places), its norms', feed-forwards' and decode
             # rows' Pallas kernels aside (this host interprets the attention template's alone).

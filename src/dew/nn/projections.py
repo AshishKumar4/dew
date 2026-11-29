@@ -162,7 +162,9 @@ def _declared_sites(model: Serving, variables: Variables
     its own path for a store held a layer at a time; for a store that holds its runs stacked on one
     stage (`layer_names.scanned_store`) the group declared over its layers is held at the path its run's
     bank holds it (`layer_names.held_at`), once a run, beside each of the run's layers' paths: packed
-    there, every layer of the run is packed at once, so each must pack alike."""
+    there, every layer of the run is packed at once, so each must pack alike. A run whose bank lacks a
+    field of the group's members at one of its layers, which that layer holds apart, keeps the group at
+    each layer's own path."""
     leaves, structure = jax.tree.flatten(variables)
     return _declared_over(model, (structure, tuple(
         (np.shape(leaf), leaf.dtype if isinstance(leaf, (jax.Array, np.ndarray)) else jnp.result_type(leaf))
@@ -184,9 +186,19 @@ def _declared_over(model: Serving, signature: _Signature
     if held is None:
         return tuple((group, (group.path,)) for group in model.inference_projection_groups(tree))
     layered = jax.eval_shape(lambda tree: stored_layers(model, tree), tree)
+    groups = model.inference_projection_groups(layered)
+    # A run's bank packs a group only where it holds every field of the group's members at each of the run's
+    # layers. Where a layer holds one apart (a one-stage fit's frozen bias on its stored layer beside its
+    # trained kernel in the bank), the bank would pack the kernels alone, which a biased layer reads with no
+    # bias: such a run's groups stay at their layers' own paths, where what each holds apart packs nothing.
+    apart = {(held(group.path), group.packed) for group in groups
+             if held(group.path) != group.path and any(
+                 member in _node(tree, collection, group.path)
+                 for collection in ("params", QUANTIZATION) for member in group.members)}
     sites: dict[ProjectionGroup, list[tuple[str, ...]]] = {}
-    for group in model.inference_projection_groups(layered):
-        sites.setdefault(dataclasses.replace(group, path=held(group.path)), []).append(group.path)
+    for group in groups:
+        path = group.path if (held(group.path), group.packed) in apart else held(group.path)
+        sites.setdefault(dataclasses.replace(group, path=path), []).append(group.path)
     return tuple((group, tuple(paths)) for group, paths in sites.items())
 
 

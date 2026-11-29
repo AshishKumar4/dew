@@ -1635,20 +1635,21 @@ class StackView:
         return found
 
     def run_at(self, tree: Mapping, layer: str) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
-        """Where `tree`, a collection's subtree where the stack is stored on one stage, holds stored layer
-        `layer` (`layers_5`) in a run: the keys down to the run's subtree and the layer's row's index along
-        each of its leaves' leading axes, None where no run holds it. A run held as the scan reads it
-        (`stack`: a bank, a decode cache opened so) has the layer's row in it, a periodic run's at its
-        position's repeat (`_stacked_periods`); a run a one-stage state holds stacked by stage (`stage_form`)
-        has the one stage's index before it (`staged_shape`). Every form is read off the one enumeration of
-        the view's groups (`_stacked_groups`)."""
+        """Where `tree`, a collection's subtree where the stack is stored, holds stored layer `layer`
+        (`layers_5`) in a run: the keys down to the run's subtree and the layer's row's index along each of
+        its leaves' leading axes, None where no run holds it. A run held as the scan reads it (`stack`: a
+        bank, a decode cache opened so) has the layer's row in it, a periodic run's at its position's repeat
+        (`_stacked_periods`); a run a stage-local state holds stacked by stage (`stage_form`) has it at its
+        place in the run's stage-major rows over their staged dimensions (`staged_shape`): a pipeline's
+        stage and the layer's place in it, or on one stage the one stage's index before its row. Every form
+        is read off the one enumeration of the view's groups (`_stacked_groups`)."""
         staged = tree.get('stages', {})
         for group in self._stacked_groups():
             if layer not in group.layers:
                 continue
             row = group.layers.index(layer)
-            if self.stages == 1 and _holds_keys(staged, group.keys):
-                return ('stages', *group.keys), (0, row)
+            if _holds_keys(staged, group.keys):
+                return ('stages', *group.keys), tuple(int(at) for at in np.unravel_index(row, group.staged))
             if _holds_keys(tree, group.keys):
                 return group.keys, (row,)
         return None

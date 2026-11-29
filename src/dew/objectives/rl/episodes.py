@@ -43,6 +43,7 @@ from .sessions import Call, Session, Snapshot, Status, Task, Transcript, finite_
 
 if TYPE_CHECKING:
     from dew.inference.serving import PagedKV, Server
+    from dew.inference.tasks import TextGeneration
 
     from .journal import EpisodeJournal, JournalRun
 
@@ -817,10 +818,10 @@ class _CohortServer:
     """The released server an episode collector's served cohorts share (`EpisodeCollector.cache`): made for
     the first, each later cohort's snapshot reloaded into it, and released between them, held here only
     while no cohort holds it, so a cohort serves on a server of its own; made again for a cohort it was not
-    made for (`made_for`: its slots, its sampling, the PRNG its keys are drawn by, and the snapshot's tree,
-    each leaf's shape, dtype and placement), and held by no process once a cohort fails on any, which may
-    leave a request in it. The record is taken and published under a lock: a host thread's cohort never
-    takes a server another's comparison was made against."""
+    made for (`made_for`: its slots, capacity and cache, its sampling, the trace states it serves under,
+    and the snapshot's tree, each leaf's shape, dtype and placement), and held by no process once a cohort
+    fails on any, which may leave a request in it. The record is taken and published under a lock: a host
+    thread's cohort never takes a server another's comparison was made against."""
 
     def __init__(self) -> None:
         self._held: tuple[tuple, Server] | None = None
@@ -871,10 +872,46 @@ class _ServedTurns:
              rows: int) -> _ServedTurns:
         """`policy`, a bound `TextGeneration`, served for a cohort of `rows` rows of this process under
         `sampling`, the policy the cohort draws under (`EpisodeCollector._effective`): a slot a row, each
-        holding the cohort's whole allowed context and draw, its pool's pages the cache's."""
+        holding the cohort's whole allowed context and draw, its pool's pages the cache's. Every process
+        checks the policy and takes the server it holds for the cohort, or none, in one agreed round
+        (`_taken`): a process refusing the policy stops every process there, where one refusing alone left
+        the others waiting at the agreement; where some hold a server and others none, every process is
+        refused and none holds one after (`episodes`)."""
+        from dew.inference.serving import Server
+
+        capacity = collector.max_prompt_tokens + collector.max_new_tokens
+        taken: list[tuple[TextGeneration, int, tuple | None, Server | None]] = []
+
+        def take() -> bool:
+            taken.append(cls._taken(policy, collector, sampling, rows, capacity))
+            return taken[0][3] is not None
+
+        agreed_same("episode cohort server", take)
+        [(task, slots, made_for, held)] = taken
+        if held is not None:
+            # The cohort's snapshot into the server the last cohort released (`Server.release`), borrowed: the
+            # cohort runs whole before its trainer's next update and releases the server after, so the
+            # trainer's tree is served where it lies, checked as any reload's, no copy of it placed.
+            agreed("episode cohort server reload",
+                   lambda: held.reload(task.variables, task.progress, borrowed=True))
+            server = held
+        else:
+            server = agreed("episode cohort server", lambda: Server.from_task(
+                task, slots=slots, capacity=capacity, cache=collector.cache))
+        # A pool's rows fold by their global row, this process's from its rank's first on.
+        first = jax.process_index() * rows if server.pooled else 0
+        return cls(server, sampling, first, collector.served, made_for)
+
+    @staticmethod
+    def _taken(policy: EpisodeInference, collector: EpisodeCollector, sampling: Sampling, rows: int,
+               capacity: int) -> tuple[TextGeneration, int, tuple | None, Server | None]:
+        """`policy` checked and under `sampling` (the task the cohort serves), its slots, what a server made
+        for it over `capacity` tokens a slot is made for, and the server `collector` holds made so
+        (`_CohortServer.taken`), no longer held."""
         from dataclasses import replace
 
-        from dew.inference.serving import Server, row_groups
+        from dew import _cache
+        from dew.inference.serving import row_groups
         from dew.inference.tasks import TextGeneration
         from dew.nn.projections import holds_packed
 
@@ -893,35 +930,23 @@ class _ServedTurns:
         processes = 1 if mesh is None else len({device.process_index for device in mesh.devices.flat})
         groups = row_groups(mesh)
         slots = -(-rows * processes // groups) * groups
-        # What a server made for the snapshot is made for: its slots, its sampling, the PRNG its rows' keys
-        # are drawn by and the snapshot's tree, each leaf's shape, dtype and placement, which choose its mesh,
-        # rows and storage; a snapshot holding a projection group packed (a loaded task's) is served by a
-        # server of its own, which `reload`, taking a tree as it is stored, does not take.
+        # What a server made for the snapshot is made for: its slots, its capacity and cache, its sampling,
+        # the trace states its programs are traced and its host leaves placed under (`_cache.trace_states`:
+        # the kernel choices, the PRNG its rows' keys are drawn by, the default device among them), and the
+        # snapshot's tree, each leaf's shape, dtype and placement, which choose its mesh, rows and storage;
+        # a snapshot holding a projection group packed (a loaded task's) is served by a server of its own,
+        # which `reload`, taking a tree as it is stored, does not take.
         leaves, structure = jax.tree.flatten(task.variables)
         made_for = (None if holds_packed(task.model, task.variables) else
-                    (slots, sampling, str(jax.config.jax_default_prng_impl), structure,
+                    (slots, capacity, collector.cache, sampling, _cache.trace_states(), structure,
                      tuple((np.shape(leaf), jnp.result_type(leaf), getattr(leaf, "sharding", None))
                            for leaf in leaves)))
-        held = collector.served.taken(made_for)
-        # Every process reloads the server it holds or every one makes one, whose programs the pool runs
-        # together; where they differ, every process is refused and none holds one after (`episodes`).
-        agreed_same("episode cohort server", lambda: held is not None)
-        if held is not None:
-            # The cohort's snapshot into the server the last cohort released (`Server.release`).
-            agreed("episode cohort server reload", lambda: held.reload(task.variables, task.progress))
-            server = held
-        else:
-            server = agreed("episode cohort server", lambda: Server.from_task(
-                task, slots=slots, capacity=collector.max_prompt_tokens + collector.max_new_tokens,
-                cache=collector.cache))
-        # A pool's rows fold by their global row, this process's from its rank's first on.
-        first = jax.process_index() * rows if server.pooled else 0
-        return cls(server, sampling, first, collector.served, made_for)
+        return task, slots, made_for, collector.served.taken(made_for)
 
     def released(self) -> None:
         """The cohort's collection returned on every process: the server's cache, states and weights
         released (`Server.release`) and held for the next cohort to reload, where it can be shared."""
-        if self.made_for is not None and not self.server.busy:
+        if self.made_for is not None and self.server.idle():
             self.server.release()
             self.shared.held(self.made_for, self.server)
 
