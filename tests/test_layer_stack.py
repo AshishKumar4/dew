@@ -1429,7 +1429,8 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
     and cache as exact as the resident's own, both measured from the resident stack in
     float64 (tests/reference_error.py), the two paths compiling the same layers apart. Its
     512 seeds took 78 s alone cold, most of it their draws' arms and truth computing, on armada's CI
-    CPU and 123 s in train 1021's CI: CI draws them in map tasks of 128 (row 7860)."""
+    CPU and 123 s in train 1021's CI: CI draws them in map tasks of 128 (row 7860). Each decode cache is
+    compared a layer at a time: the resident stack opens its as its scan reads it (row 14219)."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import Mixture
 
@@ -1470,8 +1471,16 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
             cache = {"cache": state["cache"]}
         return calls
 
+    (site,) = model.stage_sites(variables, 1)
+
+    def layered(calls):
+        """`calls` with each decode cache a layer at a time: the resident stack's opens as its scan reads it
+        (row 14219), the host-resident one's a layer at a time, each layer's entries the same."""
+        return [(logits, {**state, "cache": site.view.layer_form(dict(state["cache"]), array_rows)}
+                 if site.view.formed(state.get("cache", {})) else state) for logits, state in calls]
+
     compiled = jax.jit(lambda tree, tokens: run(model, tree, tokens))
-    resident, hosted = compiled(variables, tokens), compiled(on_host, tokens)
+    resident, hosted = layered(compiled(variables, tokens)), layered(compiled(on_host, tokens))
     with jax.enable_x64(new_val=True):
         wide = model.clone(dtype=jnp.float64)
         wide_variables = widened(variables)
@@ -1487,13 +1496,13 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
         return [leaf for leaf in jax.tree.leaves(tree) if np.issubdtype(leaf.dtype, np.floating)]
 
     def dew_fn(tokens):
-        return floating(compiled(on_host, tokens))
+        return floating(layered(compiled(on_host, tokens)))
 
     def reference_fn(tokens):
-        return floating(compiled(variables, tokens))
+        return floating(layered(compiled(variables, tokens)))
 
     def truth_fn(tokens):
-        return floating(wide_run(wide_variables, tokens))
+        return floating(layered(wide_run(wide_variables, tokens)))
 
     assert_as_exact(dew_fn, reference_fn, draw, "host-resident scanned stack", seeds=HOST_STACK_SEEDS,
                     truth_fn=truth_fn)
