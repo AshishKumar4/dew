@@ -183,3 +183,29 @@ def test_a_runs_layer_is_read_and_written_at_its_row(view, form):
             own = held if index == layer else 0.0 if derivative is read else 1.0
             for leaf in jax.tree.leaves(mlp):
                 np.testing.assert_array_equal(leaf, jnp.full(leaf.shape, own))
+
+
+def test_a_pipelines_prefix_layer_reads_its_shapes_from_its_own_entry_not_a_stage_run_of_its_name():
+    """A two-stage store of a decoder whose two first layers (gated delta nets) the stages replicate before
+    the four attention layers they hold stacked under `stages`, a stage's run named within its stage as the
+    prefix's own run is (`layers_0_1`): the prefix's first layer's shapes (`CausalTransformer.layer_shapes`)
+    are its own entry's alone, none of the stage run's (train 1531's review: the decoder's banks were looked
+    for under `stages`)."""
+    from flax import linen as nn
+    from test_serving import DELTA_NET
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    model = CausalTransformer(
+        vocab_size=VOCAB, emb_features=16, num_layers=6, num_heads=2, num_kv_heads=2, head_dim=8,
+        mlp_features=32, max_seq_len=16, dtype="float32",
+        layer_types=("linear_attention",) * 2 + ("full_attention",) * 4,
+        kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": DELTA_NET}}})
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))["params"]
+    (site,) = model.stage_sites({"params": params}, 2)
+    staged = {"params": site.view.stage_form("params", params, stacked_rows)}
+    held = staged["params"]
+    assert "layers_0" in held and "layers_0_1" in held["stages"], list(held)
+    shapes = model.bind(staged).layer_shapes(0)["params"]
+    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes) == jax.tree.map(
+        lambda leaf: (leaf.shape, leaf.dtype), params["layers_0"])
