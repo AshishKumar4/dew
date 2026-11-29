@@ -490,8 +490,13 @@ def launched(family: mosaic.Family, multiprocessors: int, walked: int,
     persistent walk's time on Mixtral-8x7B's down and DeepSeek-V3's gate input gradients, 0.80x and 0.90x
     on Mixtral's and Qwen3-30B-A3B's gate forwards, 0.88-0.95x on four grouped kernel gradients and 0.63x on
     Qwen3-32B's gate_up input gradient (a 51200-deep walk), and 0.99-1.03x on three shorter dense rows, the
-    outputs bitwise equal (NS-P8-WALK-a100, NS-P8-WALK2-a100)."""
-    return multiprocessors if tail is not None or not family.walks_scoped else max(walked, 1)
+    outputs bitwise equal (NS-P8-WALK-a100, NS-P8-WALK2-a100). A persistent walk of fewer tiles than its
+    residency holds programs launches a program a tile, no more: its idle programs, resident beside the
+    walking ones, ran a GH200's 32 x 768 -> 3072 product's 48 tiles at three programs a multiprocessor in
+    21-40 us where 132 programs ran them in 9-11 (row 14225, M-NG-80c-gh200)."""
+    if tail is not None:
+        return multiprocessors
+    return min(multiprocessors, max(walked, 1)) if not family.walks_scoped else max(walked, 1)
 
 
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',
@@ -1903,7 +1908,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles
     # A tile summed across programs adds their exact partials by IEEE adds (`Family.fixed_up`), as a split's.
     tail = _dense_tail(tiles, lhs.dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
                        balanced=balanced if dense else False, stored=jnp.dtype(out_dtype).itemsize)
-    walked = g * -(-m // tile_rows(tiles, family)) * (n // tile_columns(tiles, family))
+    # Its tiles' CTAs: a pair's tile (`tile_rows`, `tile_columns`) each of its cluster's multiprocessors'.
+    walked = g * -(-m // tile_rows(tiles, family)) * (n // tile_columns(tiles, family)) * tiles.cluster
     programs = launched(family, multiprocessors, walked, tail)
     return _tgmm_streamed(
         (lhs, rhs, *tables), (group_sizes, group_starts, group_ends, group_num_blocks, group_block_starts,
