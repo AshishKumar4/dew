@@ -319,31 +319,34 @@ def test_a_quoted_dump_path_naming_a_flag_is_no_flag_of_a_programs_target(tmp_pa
     assert given["XLA_FLAGS"] == f"--xla_allow_excess_precision=false --xla_dump_to={xla}"
 
 
+
 FILED = """
-import json, sys
+import sys
 import dew
+from dew._devices import hold_xla_flags
 import jax
-from dew._devices import flags_hold
 
+hold_xla_flags(sys.argv[1])
 jax.jit(lambda x: x + 1)(1.0).block_until_ready()
-print(json.dumps(flags_hold("--xla_allow_excess_precision=false")))
+print(jax.local_device_count())
 """
-"""A fresh process importing Dew, then compiling a program."""
+"""A fresh process importing Dew, asking for a run's flags to hold (run again from its start with them,
+before jaxlib loads), then compiling a program and counting its devices."""
 
 
-def test_dews_own_flags_join_a_flags_file_xla_flags_names_and_xla_reads_both(tmp_path):
+def test_a_runs_flags_join_a_flags_file_xla_flags_names_and_xla_reads_both(tmp_path):
     """XLA_FLAGS naming a file of flags (a value that is no flag, xla/parse_flags_from_env.cc's
-    `SetArgvFromEnv`) keeps the file's flags where `import dew` adds its own (`dew._xla_flags.appended`):
-    XLA reads both, the file's dump directory written as the program compiles and Dew's flags holding, where
-    Dew's joined after the file's name made XLA read the whole value as the name of a file none answered to,
-    ending the process."""
+    `SetArgvFromEnv`) keeps the file's flags where Dew adds a run's (`dew._xla_flags.appended`): XLA reads
+    both, the file's dump directory written as the program compiles and the run's host device count the
+    process's, where Dew's flags joined after the file's name made XLA read the whole value as the name of
+    a file none answered to, ending the process."""
     dumped = tmp_path / "dumped"
     flags = tmp_path / "xla.flags"
     flags.write_text(f"--xla_dump_to={dumped}\n")
     env = {**os.environ, "XLA_FLAGS": str(flags), "JAX_PLATFORMS": "cpu",
            "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
-    done = subprocess.run([sys.executable, "-c", FILED], capture_output=True, text=True, env=env, cwd=ROOT,
-                          check=False)
+    done = subprocess.run([sys.executable, "-c", FILED, "--xla_force_host_platform_device_count=2"],
+                          capture_output=True, text=True, env=env, cwd=ROOT, check=False)
     assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) is True
+    assert done.stdout.strip().splitlines()[-1] == "2"
     assert any(dumped.iterdir())

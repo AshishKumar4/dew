@@ -590,9 +590,8 @@ def with_deterministic_ops(monkeypatch):
     """--xla_gpu_deterministic_ops set for the test, whatever the lane's flags: a test of a kernel's
     deterministic schedule, which Dew's kernels choose from the flag as they trace (on a CPU lane too,
     which sets no flag of its own)."""
-    flags = lane_environment.without_deterministic_ops(os.environ.get("XLA_FLAGS", ""))
-    asked = lane_environment.xla_flags.appended(flags, lane_environment.DETERMINISTIC_OPS)
-    monkeypatch.setenv("XLA_FLAGS", asked)
+    flags, deterministic = os.environ.get("XLA_FLAGS", ""), lane_environment.DETERMINISTIC_OPS
+    monkeypatch.setenv("XLA_FLAGS", lane_environment.xla_flags.overridden(flags, deterministic))
 
 
 @pytest.fixture

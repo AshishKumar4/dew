@@ -180,7 +180,9 @@ class Process:
 
     def __init__(self, tree: Path, env: dict, setup: list[str], clock: str, cache: Path):
         cache.mkdir(parents=True, exist_ok=True)
-        env = worker_env(env, clock)
+        # A flags file XLA_FLAGS names is read where the worker reads it: in its tree, where it runs.
+        with contextlib.chdir(tree):
+            env = worker_env(env, clock)
         # Several workers share one GPU: none preallocates it unless an arm's env says otherwise.
         variables = {**os.environ, "XLA_PYTHON_CLIENT_PREALLOCATE": "false", **env,
                      "DEW_TIMING_INSTRUMENT": str(INSTRUMENT), "JAX_COMPILATION_CACHE_DIR": str(cache),
