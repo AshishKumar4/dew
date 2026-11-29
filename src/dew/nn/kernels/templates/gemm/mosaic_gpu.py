@@ -98,14 +98,15 @@ JOINED = 'joined'
 matrix's into the one accumulator."""
 
 
-def walk_cost(shares: int, steps: int, *arrays) -> unit_cost.Stated:
+def walk_cost(shares: int, steps: int, *arrays, tiles: int) -> unit_cost.Stated:
     """A GEMM launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`, kernel-templates.md §6: a kernel's work read from what it emits, row 14181): the
     steps its walk issues, each of its `shares` (a consumer's share of a tile on a multiprocessor,
-    `walked_shares`) `steps` deep, and the bytes each of `arrays`, the operands it is called with and its
-    outputs, takes in memory once (`cost.stored`: a barrier or a semaphore none). The model's share of its
-    work its launch declares apart (`Family.kernel`'s `model_flops`)."""
-    return unit_cost.Stated(shares * steps, unit_cost.stored(*arrays))
+    `walked_shares`) `steps` deep, the output tiles its programs visit together (`tiles`, each its finish's
+    work once, row 14189), and the bytes each of `arrays`, the operands it is called with and its outputs,
+    takes in memory once (`cost.stored`: a barrier or a semaphore none). The model's share of its work its
+    launch declares apart (`Family.kernel`'s `model_flops`)."""
+    return unit_cost.Stated(shares * steps, unit_cost.stored(*arrays), tiles=tiles)
 
 
 def walked_shares(tiles: Tiles, walked: int) -> int:
@@ -125,11 +126,15 @@ def walked_tiles(extent: int, tile: int, groups: int | None, rows: int | None = 
     return whole if groups is None else whole + max(min(groups, extent if rows is None else rows) - 1, 0)
 
 
-def _gmm_shares(tiles: Tiles, extents: tuple[int, int | None], groups: int | None) -> int:
-    """The consumer shares a `gmm` walk over `extents`, its padded rows and the call's, schedules a column of
-    tiles (`walked_shares`): its pairs' row tiles (`walked_tiles`: a grouped walk's the most its `groups`
-    take, no more of them nonempty than the call's rows)."""
-    return walked_shares(tiles, walked_tiles(extents[0], tiles.block_m * tiles.cluster, groups, extents[1]))
+def _gmm_cost(tiles: Tiles, extents: tuple[int, int | None], groups: int | None, grid: tuple[int, int],
+              steps: int, *arrays) -> unit_cost.Stated:
+    """A `gmm` walk's statement (`walk_cost`) over `extents`, its padded rows and the call's: its pairs' row
+    tiles (`walked_tiles`: a grouped walk's the most its `groups` take, no more of them nonempty than the
+    call's rows), a column of tiles each, every share of them (`walked_shares`) `steps` deep; and the tiles
+    its programs visit, its `grid`'s every slot, each slice of a split tile its own: a slot no group's rows
+    reach finishes as a routed one does (a grouped walk's unrouted rows)."""
+    walked = walked_tiles(extents[0], tiles.block_m * tiles.cluster, groups, extents[1]) * grid[1]
+    return walk_cost(walked_shares(tiles, walked), steps, *arrays, tiles=grid[0] * grid[1] * tiles.splits)
 
 
 def row_unit(family: mosaic.Family, dtype) -> int:
@@ -646,8 +651,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            name=GMM if when is None else GUARDED_GMM, cluster=pair, resident=tiles.programs,
                            scalars=0 if dense else 1, registers=registers, producer=tiles.producers.of(GMM),
                            model_flops=0 if when is not None else 2 * (rows or m) * n * k * len(matrices),
-                           cost=walk_cost(_gmm_shares(tiles, (m, rows), None if dense else g) * grid[1],
-                                          steps, *called, *out_type), shared=shared, moves=MOVES,
+                           cost=_gmm_cost(tiles, (m, rows), None if dense else g, grid, steps, *called,
+                                          *out_type), shared=shared, moves=MOVES,
                            **_prefetched(tiles, grid, k // block_k, transpose_rhs, interpret, dense=dense,
                                          parts=(tail, scales if scales is not None else packed_format,
                                                 mx_scales, gather, chained), beside=beside))
@@ -2196,7 +2201,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                            producer=tiles.producers.of(TGMM), shared=shared, moves=MOVES,
                            resident=tiles.programs, scalars=len(groups), model_flops=2 * rows * m * n,
                            cost=walk_cost(walked_shares(tiles, grid[0] * grid[1]), depth_steps, *called,
-                                          out_type))
+                                          out_type, tiles=g * grid[0] * grid[1]))
     return kernel(*called)
 
 def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Family, tiles: Tiles, m: int,
