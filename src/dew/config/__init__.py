@@ -925,22 +925,24 @@ class RunConfig:
             raise ValueError(f"the run's model names {self.model.name}, and the source this "
                              f"{type(self).__name__} starts from decides its architecture; name none")
 
-    def _resumed_apart(self, name: str, before: JSON, now: JSON) -> bool:
-        """Whether field `name`'s change from `before` to `now` is one the checkpoint's own training record
-        judges (`dew.training.startup.refuse_other_computation`, which `train` runs), not this record: none
+    def _resumed_apart(self, name: str, before: JSON, now: JSON, training: JSON) -> bool:
+        """Whether field `name`'s change from `before` to `now` is one the training record of the step the
+        run resumes (`training`, `Checkpoints.training`) judges, through the trainer's admission
+        (`dew.training.startup.refuse_other_computation`, which `train` runs), not this record: none
         here."""
-        del name, before, now
+        del name, before, now, training
         return False
 
-    def check_resume(self, saved: Mapping[str, object], *, numerics_stated: bool = False) -> None:
+    def check_resume(self, saved: Mapping[str, object], *, training: JSON = None) -> None:
         """Refuse to resume the run whose record is `saved` as this one where they train different
         things: another class, or a field outside `RESUMABLE` that differs. A changed `rope_theta`
         keeps every shape, so it would otherwise continue the old weights under new semantics. The
         saved fields are read back as this class reads them (`from_dict`), so a field the record
         predates takes its default, and one it left to its build unresolved takes this build's. Its
-        `trainer.precision` is held to this one's where the step it resumes states no numerics of its
-        own (`numerics_stated`), which the trainer holds to what they computed instead
-        (`dew.training.startup.numerics_differs`, row 13708)."""
+        `trainer.precision` is held to this one's where the training record of the step it resumes
+        (`training`, `Checkpoints.training`; None where it states none) states no numerics of its own,
+        which the trainer holds to what they computed instead (`dew.training.startup.numerics_differs`,
+        row 13708)."""
         recorded = self._saved_as(saved)
         if recorded is None:
             raise ValueError(f"the run to resume is no {type(self).__name__}; resume it as the run it "
@@ -952,7 +954,7 @@ class RunConfig:
         changed = sorted(name for name in now.keys() | before.keys()
                          if name not in self.RESUMABLE and name not in unresolved and name != "model"
                          and now.get(name) != before.get(name)
-                         and not self._resumed_apart(name, before.get(name), now.get(name)))
+                         and not self._resumed_apart(name, before.get(name), now.get(name), training))
         changed += _model_changes(recorded.model, before.get("model"), now.get("model"))
         if "objective" in changed and _learns_alike(recorded.objective, self.objective):
             changed.remove("objective")
@@ -964,6 +966,7 @@ class RunConfig:
             changed.remove("data_plan_version")
         if recorded.trainer.quantization != self.trainer.quantization:
             changed.append("trainer.quantization")
+        numerics_stated = isinstance(training, dict) and isinstance(training.get("numerics"), dict)
         if not numerics_stated and recorded.trainer.precision != self.trainer.precision:
             changed.append("trainer.precision")
         if changed:
@@ -1711,8 +1714,7 @@ class RunConfig:
             training = checkpoints.training(step)
             record = self._saved_record(checkpoints.directory, checkpoints)
             if record is not None:
-                self.check_resume(record, numerics_stated=isinstance(training, dict)
-                                  and isinstance(training.get("numerics"), dict))
+                self.check_resume(record, training=training)
             # The trainer's admission of its numerics, under the numerics its steps trace under (the run's,
             # then its trainer's own), before the record is replaced: a refusal leaves the run's record as it
             # was (row 13708).
@@ -1900,13 +1902,20 @@ class DecoderRunConfig(RunConfig):
                   {"sampled_passes": self.passes} if isinstance(self.passes, SampledPasses) else {})
         return super().built(objective, mesh, rollout, **phased, **resources)
 
-    def _resumed_apart(self, name: str, before: JSON, now: JSON) -> bool:
-        """A count a phase on either side: the checkpoint's record holds the run to the counts of the phases
-        it trained alone (`PhasePasses.trained`), so a phase appended or one not yet reached may change
-        (train 1504's F3: the whole tuple compared, an append refused)."""
+    def _resumed_apart(self, name: str, before: JSON, now: JSON, training: JSON) -> bool:
+        """A count a phase on either side: a checkpoint's record of its phases' passes (`training`'s) holds
+        the run to the counts of the phases it trained alone (`PhasePasses.trained`), so a phase appended or
+        one not yet reached may change (train 1504's F3: the whole tuple compared, an append refused); one
+        that records none (written before a checkpoint did) holds it to the saved run's count of each phase
+        that run named, as though it trained them all, a phase appended after them free (train 1519's
+        P-F2: waived whatever the checkpoint recorded, such a checkpoint resumed changed counts and its
+        run's record was replaced)."""
+        from dew.training.phase_passes import trained_counts
+
         match name, before, now:
             case "passes", list(), list():
-                return True
+                return ((isinstance(training, dict) and "phase_passes" in training)
+                        or trained_counts(before, now) == before)
             case _:
                 return False
 

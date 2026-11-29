@@ -691,7 +691,27 @@ class Files(Dataset):
         if not all(self._present(url) for url in self._indexes):
             return False
         self.__dict__["indexes_present"] = True
+        # Facts taken before they were found state none (another store of these files provisioned them: a
+        # later phase's copy of a file an earlier phase indexes): taken again, as a run started over the
+        # indexed files takes them (train 1519's P-F1: the copy's plan stated no index, and its resume
+        # changed it).
+        if self._unindexed():
+            self._retaken()
         return True
+
+    def _unindexed(self) -> bool:
+        """Whether facts it holds were taken before its offset indexes were found, stating none of them: its
+        files' (`_file_facts`, which hold each index found) or what it states of itself (`_metadata`, its rows
+        as an index counts them)."""
+        facts = self.__dict__.get("_file_facts")
+        return ((facts is not None and not set(self._indexes) <= {url for url, _ in facts})
+                or ("_metadata" in self.__dict__ and "rows" not in self.__dict__["_metadata"]))
+
+    def _retaken(self) -> None:
+        """Its facts, each taken again when next read: its files', its identity and what it states of itself
+        (`_file_facts`, `_snapshot`, `_metadata`), which hold its offset indexes where they are found."""
+        for name in ("_file_facts", "_snapshot", "_metadata"):
+            self.__dict__.pop(name, None)
 
     def _present(self, url: str) -> bool:
         """Whether the index at `url` exists: stated by the files' producer,
@@ -734,10 +754,8 @@ class Files(Dataset):
             )
             Store(self._index_url(url), self.storage_options).write(encoded.getvalue())
         self.__dict__.pop("paths", None)
-        self.__dict__.pop("_file_facts", None)
-        self.__dict__.pop("_snapshot", None)
-        self.__dict__.pop("_metadata", None)
         self.__dict__.pop("indexes_present", None)
+        self._retaken()
         return self
 
     def _provision_arrayrecord(self) -> Files:
@@ -772,9 +790,7 @@ class Files(Dataset):
         self.__dict__.pop("committed", None)
         self.__dict__.pop("declared", None)
         self.__dict__.pop("_declared_objects", None)
-        self.__dict__.pop("_file_facts", None)
-        self.__dict__.pop("_snapshot", None)
-        self.__dict__.pop("_metadata", None)
+        self._retaken()
         return self
 
     def records(self, read: Read) -> Records:

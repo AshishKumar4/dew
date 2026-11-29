@@ -679,13 +679,15 @@ def exact_fit(directory, data, counts: tuple[int, ...], steps: int, **options):
 
 def test_a_runs_trained_phases_are_those_it_stepped_or_resumed():
     """The phases whose passes a checkpoint records (`PhasePasses.trained`): none for a fresh state before
-    its first step, so a checkpoint of no step records none and binds no count; every one for a state the
-    fit was handed; then each its main loop's batches were read in (`took`) and those the checkpoint it
+    its first step, so a checkpoint of no step records none and binds no count, its record an empty list,
+    which no checkpoint written before they were recorded holds (train 1519's P-F2); every one for a state
+    the fit was handed; then each its main loop's batches were read in (`took`) and those the checkpoint it
     resumed recorded (an older one's full list each of its phases), so a resume that moves its data back a
     phase forgets none it trained, while a batch it only compiles or a cooldown reads (`at`) adds none, and
     a phase a step crossed into the next of is recorded null; a resume's counts compare at the trained
     phases alone (`trained_counts`) (reviews of train 1490's P-F3, train 1504's F4)."""
     from dew.training.phase_passes import PhasePasses, trained_counts
+    from dew.training.startup import training_differs
 
     objective = LMObjective(looped(), 16)
     passes = PhasePasses.of(objective, (1, 2, STEPS))
@@ -694,7 +696,10 @@ def test_a_runs_trained_phases_are_those_it_stepped_or_resumed():
         return passes.training_record(objective, trained=passes.trained).get("phase_passes")
 
     passes.began(handed=False)
-    assert recorded() is None
+    assert recorded() == []
+    # It binds no count: a run that states none, or other counts, resumes it.
+    for now in ({}, {"phase_passes": [2, 2, STEPS]}):
+        assert training_differs({"phase_passes": recorded()}, now) == []
     passes.at({PHASE: Phase(1)})
     passes.took({PHASE: Phase(0)})
     passes.took({PHASE: Phase(2)})

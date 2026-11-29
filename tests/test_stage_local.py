@@ -624,9 +624,9 @@ WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(
          # A layer-wise spec's build split into groups by the layers' own paths, which label a stack's
          # layers apart: its update one rule a group, plain SGD's, which holds no state (train 1504's F1:
          # trusted, it crashed at its first commit).
-         "sgd-split-groups-built": lambda: OptimConfig(
-             optimizer=LayerwiseSgd(), lr=1e-3,
-             param_groups=(ParamGroup("first", ("layers_0/*",)), ParamGroup("rest", ("*",)))).build(8),
+         "sgd-split-groups-built": lambda: split_sgd().build(8),
+         # The same config handed unbuilt, which the trainer builds (train 1519's P-F5: trusted).
+         "sgd-split-groups-config": split_sgd,
          # A user's own spec returning optax.lamb, which states no layer-wise rule (train 1504's F2: trusted,
          # one trust ratio across a stack's layers), and one subclassing AdamW to return it (its review:
          # trusted by the rule AdamW states).
@@ -634,6 +634,13 @@ WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(
          "adamw-lamb-built": lambda: OptimConfig(optimizer=AdamWLamb(), lr=1e-3).build(8)}
 """Transformations whose update reads a leaf whole, or whose build reads its tree's shapes: each keeps every
 layer whole on every stage."""
+
+
+def split_sgd() -> OptimConfig:
+    """A layer-wise spec's config split into groups by the layers' own paths, which label a stack's layers
+    apart."""
+    return OptimConfig(optimizer=LayerwiseSgd(), lr=1e-3,
+                       param_groups=(ParamGroup("first", ("layers_0/*",)), ParamGroup("rest", ("*",))))
 
 
 @dataclasses.dataclass(frozen=True)
