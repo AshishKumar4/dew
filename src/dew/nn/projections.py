@@ -357,10 +357,16 @@ def _held_packed(model: nn.Module, variables: Variables) -> tuple[ProjectionGrou
     """The groups `model` declares (`Serving`) that `variables` hold packed: what the tree stores,
     whatever a quantization would now let `projection_groups` pack anew. An adapted model's tree
     holds none (`_declares`)."""
+    return tuple(group for group, _ in _held_sites(model, variables))
+
+
+def _held_sites(model: nn.Module, variables: Variables
+                ) -> tuple[tuple[ProjectionGroup, tuple[tuple[str, ...], ...]], ...]:
+    """`_held_packed`'s groups, each beside the module paths its layers run it at (`_declared_sites`)."""
     if not _declares(model):
         return ()
     variables = unfreeze(dict(variables))
-    return tuple(group for group in _declared(model, variables)
+    return tuple((group, sites) for group, sites in _declared_sites(model, variables)
                  if group.packed in _node(variables, "params", group.path))
 
 
@@ -413,14 +419,13 @@ def unpacked(model: nn.Module, variables: Variables) -> Variables:
 
     spec = _quantization(model)
     whole = thaw(variables)
-    sites = dict(_declared_sites(model, whole)) if _declares(model) else {}
 
-    def splits(group: ProjectionGroup) -> bool:
+    def splits(group: ProjectionGroup, sites: Sequence[tuple[str, ...]]) -> bool:
         stored = _node(whole, "params", group.path)[group.packed].values()
         plain = all(isinstance(leaf, (jax.Array, np.ndarray)) for leaf in stored)
-        return plain or spec is None or spec.weight_only or _selected_alike(spec, group, sites[group])
+        return plain or spec is None or spec.weight_only or _selected_alike(spec, group, sites)
 
-    groups = tuple(group for group in _held_packed(model, whole) if splits(group))
+    groups = tuple(group for group, sites in _held_sites(model, whole) if splits(group, sites))
     if not groups:
         return variables
     # A packed leaf an export reads as a bank's row (`stored_layers`), or decodes as it reads it
