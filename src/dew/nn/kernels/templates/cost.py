@@ -231,7 +231,7 @@ class Work:
         # Each path no other outlasts, the side with none's kept as the other's; reads buffer by buffer.
         summed["chains"] = (_kept(self.chains + other.chains) if self.chains and other.chains
                             else self.chains or other.chains)
-        summed["device_reads"] = (_by_buffer(operator.add, self.device_reads, other.device_reads)
+        summed["device_reads"] = (by_buffer(operator.add, self.device_reads, other.device_reads)
                                   if self.device_reads and other.device_reads
                                   else self.device_reads or other.device_reads)
         return _work_of(summed)
@@ -243,7 +243,7 @@ SUMMED_UNITS = tuple(field.name for field in dataclasses.fields(Work)
 the reads by buffer (`Work.device_reads`), each of which it takes as its own."""
 
 
-def _by_buffer(combined: Callable[[float, float], float], *reads: tuple[float, ...]) -> tuple[float, ...]:
+def by_buffer(combined: Callable[[float, float], float], *reads: tuple[float, ...]) -> tuple[float, ...]:
     """`reads` (`Work.device_reads`), each buffer's `combined` (a sum's, a most's), a buffer one reads none
     of its 0."""
     return tuple(functools.reduce(combined, each) for each in itertools.zip_longest(*reads, fillvalue=0.0))
@@ -423,7 +423,7 @@ def most(works: Sequence[Work]) -> Work:
     taken = Work(**{field.name: max(getattr(work, field.name) for work in works)
                     for field in dataclasses.fields(Work)
                     if field.name not in ("chains", "issue_excess", "device_reads")},
-                 device_reads=_by_buffer(max, *(work.device_reads for work in works)),
+                 device_reads=by_buffer(max, *(work.device_reads for work in works)),
                  chains=sum(works, Work()).chains)
     return dataclasses.replace(taken, issue_excess=max(0.0, issued(taken) - max(map(issued, works))))
 
