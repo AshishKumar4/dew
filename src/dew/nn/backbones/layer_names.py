@@ -213,11 +213,22 @@ def scanned_store(model, variables: Variables) -> Variables:
     `stored_layers`' inverse on one stage, what a decode reads with no copy of its weights stacked each
     call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). A store that holds its runs
     stacked already, or that `model` declares no run of (a stack run unrolled, a pipeline's), is returned as
-    it is."""
+    it is; so is each stack whose store holds a run's bank under the run's name, whole or beside its
+    layers' own rows (a frozen base banked once, its thawed leaves on their layers,
+    `decoder_stack.banked_collections`), which its scan reads as it is held, a run's rows stacked into its
+    bank as it reads them."""
     if not isinstance(model, StagedStacks) or stacked_by_stage(variables):
         return variables
-    sites = model.stage_sites(variables, 1)
+    sites = tuple(site for site in model.stage_sites(variables, 1) if not _banked(site, variables))
     return staged_runs(sites, variables) if sites else variables
+
+
+def _banked(site, variables: Variables) -> bool:
+    """Whether a collection of `variables` holds a run of `site`'s stack under the run's name below its
+    namespace (`layers_3_7`, `dew.inference.banks`), outside `stages`."""
+    return any(isinstance(node := _below(tree, site.namespace), Mapping)
+               and any(len(group_layers(name) or ()) > 1 for name in node)
+               for tree in _below(variables, site.root).values())
 
 
 def staged_runs(sites: Sequence, variables: Variables,
@@ -287,6 +298,15 @@ def _below(tree, namespace: tuple[str, ...]):
     for name in namespace:
         tree = tree.get(name, {}) if isinstance(tree, Mapping) else {}
     return tree
+
+
+def mapped_leaves(tree: Mapping) -> list[tuple[tuple[str, ...], object]]:
+    """Each value `tree` holds that is no mapping, beside the keys down to it: a leaf, or a record held
+    whole (a packed NVFP4 weight, `dew.nn.kernels.formats`), whose fields are no keys of the tree; what a
+    bank stacks a leaf at a time and refuses to hold beside its layer's own (`dew.inference.banks.banked`,
+    `decoder_stack.banked_collections`)."""
+    return [(tuple(entry.key for entry in path), leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(
+        tree, is_leaf=lambda node: not isinstance(node, Mapping))]
 
 
 def stacked_by_stage(tree: Mapping) -> bool:

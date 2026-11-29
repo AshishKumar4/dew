@@ -565,9 +565,10 @@ def allocating(monkeypatch, limit: int, pool: int, in_use: int = 0) -> None:
 def saved_past_arguments(fn: Callable, *arguments) -> list:
     """The values `fn`'s derivative over `arguments` saves past the arguments themselves, as
     `jax.ad_checkpoint.print_saved_residuals` lists them, read off the traced program, never off a
-    diagnostic's wording: each residual leaf `jax.vjp` holds, once each, traced back through a precision
-    rounding (`reduce_precision`, `precision.rounded_to`) to the value it rounds as JAX's listing traces
-    it, but an input of the trace (an argument saved as it is held, rounded or not)."""
+    diagnostic's wording: each residual leaf `jax.vjp` holds, once each by its own identity, but an input
+    of the trace, which a precision rounding (`reduce_precision`, `precision.rounded_to`) is traced back
+    through as JAX's listing traces it (an argument saved as it is held, rounded or not). A value saved
+    beside its own rounding is two values saved."""
     def residuals(*arguments):
         return jax.tree.leaves(jax.vjp(fn, *arguments)[1])
 
@@ -581,5 +582,5 @@ def saved_past_arguments(fn: Callable, *arguments) -> list:
         return value
 
     inputs = {id(value) for value in program.invars}
-    saved = {id(value): value.aval for value in map(source, program.outvars) if id(value) not in inputs}
+    saved = {id(value): value.aval for value in program.outvars if id(source(value)) not in inputs}
     return list(saved.values())

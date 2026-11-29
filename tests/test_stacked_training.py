@@ -22,7 +22,8 @@ from test_level_stacking import (
     stacked,
 )
 
-from dew.nn.backbones.decoder_stack import StackView
+from dew.nn.backbones.decoder_stack import Loop, StackView, stacked_rows
+from dew.nn.backbones.layer_names import array_rows
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.adaptation import ChunkAdaptation
 
@@ -47,6 +48,35 @@ def test_a_banked_stores_blocks_step_as_the_literal_chunk_loop(layers, windows):
 
 
 @attending("xla")
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("loop", [None, Loop(2)], ids=["stack", "looped"])
+def test_a_one_stage_states_blocks_step_as_its_layers_do(loop):
+    """A one-stage state holding the decoder's run stacked by stage (`StageLocal` on one stage, a one-stage
+    fit's), a looped block's among them, steps its first block in context where the stage's run holds it
+    (`StackView.stored_at`): its loss is the same weights' held a layer at a time, and its gradient reaches
+    the block (train 1527's review: the stored-layer seam looked under no `stages`, `no stored layer holds
+    layer 0`)."""
+    from dew.objectives.base import Step
+
+    objective = LMObjective(STACKED.clone(loop=loop), LENGTH,
+                            adaptation=ChunkAdaptation(window=3, rate=0.05, layers=(0,)))
+    variables = objective.init(jax.random.key(0))
+    (site,) = objective.stage_sites(variables, 1)
+    staged = {**variables, "params": site.view.stage_form("params", variables["params"], stacked_rows)}
+    tokens = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (ROWS, LENGTH + 1)), jnp.int32)
+
+    def loss(params):
+        step = Step(jnp.asarray(0), jax.random.key(0), None)
+        statistics, _ = objective.loss(params, {"text": tokens}, step)
+        return statistics.mean()[0]
+
+    value, gradient = jax.value_and_grad(loss)(staged)
+    assert float(value) == float(loss(variables))
+    block = site.view.stored_layer(gradient["params"], 0, "mlp")
+    assert any(float(jnp.abs(leaf).max()) > 0 for leaf in jax.tree.leaves(block))
+
+
+@attending("xla")
 def test_a_training_step_continues_pretraining_through_the_blocks_steps():
     """A training step's loss (`LMObjective.loss`, its summed head and z-loss) of a decoder stepping its
     own blocks in context is finite and moves the blocks' starts, as continued pre-training trains them."""
@@ -68,19 +98,34 @@ def test_a_training_step_continues_pretraining_through_the_blocks_steps():
     assert any(float(jnp.abs(leaf).max()) > 0 for leaf in jax.tree.leaves(blocks))
 
 
-def test_a_periodic_runs_layer_is_read_and_written_at_its_position():
-    """A store a periodic run's positions stack (`StackView.stack` over a period of two) reads each layer's
-    block at its position's repeat (`StackView.stored_layer`), and a block written there
-    (`with_stored_layer`) is that layer's alone once the run is unstacked, every other layer as stored."""
-    view = StackView(((0, 4),), periods=(2,))
+FORMS = {
+    "scan": (lambda view, layers: view.stack({"params": layers})["params"],
+             lambda view, stored: view.unstack({"params": stored})["params"]),
+    "staged": (lambda view, layers: view.stage_form("params", layers, stacked_rows),
+               lambda view, stored: view.layer_form(stored, array_rows)),
+}
+"""A one-stage store's two forms of a run, each with its inverse: the scan's own (`StackView.stack`, a bank's
+form) and a one-stage state's stacked by stage (`StackView.stage_form`, a one-stage fit's)."""
+
+
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("period", [1, 2])
+def test_a_runs_layer_is_read_and_written_at_its_row(period, form):
+    """A store a run of four layers stacks, whole or by position of its period of two, as the scan reads it
+    or stacked by stage as a one-stage state holds it, reads each layer's block at its row
+    (`StackView.stored_layer`), and a block written there (`with_stored_layer`) is that layer's alone once
+    the run is back on its layers, every other layer as stored (train 1527's review: a stage-local state's
+    run was looked for outside `stages`)."""
+    stacked, layered = FORMS[form]
+    view = StackView(((0, 4),), periods=(period,))
     layers = {f"layers_{index}": {"mlp": {"kernel": jnp.full((2, 3), index, jnp.float32)},
                                   "norm": {"scale": jnp.full(3, -index, jnp.float32)}} for index in range(4)}
-    stored = view.stack({"params": layers})["params"]
+    stored = stacked(view, layers)
     for index in range(4):
         np.testing.assert_array_equal(view.stored_layer(stored, index, "mlp")["kernel"],
                                       layers[f"layers_{index}"]["mlp"]["kernel"])
     written = view.with_stored_layer(stored, 3, "mlp", {"kernel": jnp.full((2, 3), 9.0)})
-    unstacked = view.unstack({"params": written})["params"]
+    unstacked = layered(view, written)
     for index in range(4):
         kernel = 9.0 if index == 3 else index
         np.testing.assert_array_equal(unstacked[f"layers_{index}"]["mlp"]["kernel"], jnp.full((2, 3), kernel))

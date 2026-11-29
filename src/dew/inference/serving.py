@@ -875,14 +875,18 @@ class Server:
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
-        projection groups held packed (`packed_layout`), each leaf's shape as its source reads it, and the
-        runs they hold stacked as their scan reads them (`resident`) with the collections holding them so."""
+        projection groups held packed (`packed_layout`), the runs they hold stacked as their scan reads them
+        (`resident`) with the collections holding them so, and each leaf's shape and dtype as its source
+        reads it, on its stored layer (`stored_layers`): a reload's leaves are checked and cast a layer at a
+        time, before their runs stack."""
         groups, source_shapes = packed_layout(model, variables)
         self._weight_groups.extend(groups)
-        self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
         staged = tuple(name for name, tree in variables.items() if stacked_by_stage(tree))
         sites = model.stage_sites(variables, 1) if staged and isinstance(model, StagedStacks) else ()
         self._scanned = (sites, staged)
+        layered = jax.eval_shape(functools.partial(stored_layers, model), source_shapes) if staged else (
+            source_shapes)
+        self._source_shapes = jax.tree_util.tree_flatten_with_path(layered)[0]
 
     def _prefill_apart(self, mesh: Mesh | None) -> None:
         """Prefill the admitted prompts on `mesh`, apart from the decoding mesh (`from_task`'s
@@ -1148,14 +1152,16 @@ class Server:
         if progress is not None and (progress.updates is None) != (self.progress.updates is None):
             raise ValueError("a server serves the run's end or a run's progress, as it was built; build it "
                              "from a task at a run's progress (LMObjective.policy) to serve a run's versions")
-        # A stage-local run's state is read on its stored layers, then stacked as the served tree holds its
-        # runs (`resident`): a policy's snapshot a trainer hands over a layer at a time (row 14219).
+        # Each leaf read on its stored layer (a stage-local run's state cut back onto them), checked against
+        # the served leaf's layer and cast where it lies (`normalized`), then stacked as the served tree holds
+        # its runs (`resident`, row 14219): checked before they stack, a layer's rows of unlike dtypes
+        # (int32 beside float32) never promote into one float bank that reads as a float cast.
         sites, staged = self._scanned
-        incoming = staged_runs(sites, stored_layers(self.model, variables), staged)
+        incoming = normalized(stored_layers(self.model, variables), self._source_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).
-        packed = pack_projections(normalized(incoming, self._source_shapes), self._weight_groups)
+        packed = pack_projections(staged_runs(sites, incoming, staged), self._weight_groups)
         self.variables = reloaded(packed, self.variables)
         if self.prefill_mesh is not None:
             self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)
