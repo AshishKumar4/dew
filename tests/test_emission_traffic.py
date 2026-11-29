@@ -657,8 +657,9 @@ def test_a_walks_end_trips_count_as_many_as_each_program_walks():
 
 def test_a_walks_ends_ride_with_their_own_work_where_its_trips_are_not_its_steps():
     """A walk's end work where its trips are not each a step (a last trip marking none, its exponentials
-    there alone) counts every program's, as before the end corrections were held apart: a walk of one
-    marked step takes its last trip's 128 (the review of K01-90: taken as a one-trip program's, none)."""
+    there alone, its trips one past its steps): a walk of one marked step, two trips, takes its last trip's
+    128 (the review of K01-90: taken as a one-trip program's, none), and an empty one, its one trip the
+    drain at its first, none (the review's second round: every program charged its last trip's)."""
     def drained(row, out, staged, barrier):
         _read(row, staged, barrier)
         trips = staged[0].astype(jnp.int32)
@@ -673,7 +674,8 @@ def test_a_walks_ends_ride_with_their_own_work_where_its_trips_are_not_its_steps
         lax.fori_loop(0, trips, step, 0)
         _stored(staged, out)
 
-    assert emission.launch_work(_row_kernel(drained), Stated(steps=1)).exponentials == 128
+    kernel = _row_kernel(drained)
+    assert [emission.launch_work(kernel, Stated(steps=steps)).exponentials for steps in (1, 0)] == [128, 0]
 
 
 def test_a_data_decided_arms_walk_ends_envelope_with_its_own_work():
@@ -701,3 +703,34 @@ def test_a_data_decided_arms_walk_ends_envelope_with_its_own_work():
         _stored(staged, out)
 
     assert emission.launch_work(_row_kernel(armed), Stated(steps=4)).exponentials == 128
+
+
+@pytest.mark.parametrize(("guard", "counts"), [
+    ("only", [0, 128, 0]),
+    ("first", [0, 128, 128]),
+], ids=["one-trip", "first-trip"])
+def test_a_data_decided_arms_walk_ends_count_at_the_trips_each_program_walks(guard, counts):
+    """Under a conditional its data decides, one arm's walk taking a row's exponentials on its one trip
+    alone (a range of one) or on its first, the other's walk none: at none, one and four steps a program,
+    the one trip's 128 at one step alone and the first trip's at one or more, none at none (the review of
+    K01-90, second round: each arm's ends folded into its work, the one trip's dropped and the first's
+    charged at no step)."""
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def walked(guarded):
+            def step(index, carry):
+                index = mosaic.step_index(index)
+                if guarded:
+                    taken = (index == 0) & ~(index + 1 < trips) if guard == "only" else index == 0
+                    pl.when(taken)(lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+                return carry
+
+            lax.fori_loop(0, trips, step, 0)
+
+        lax.cond(staged[1] > 0, functools.partial(walked, guarded=True), functools.partial(walked, guarded=False))
+        _stored(staged, out)
+
+    kernel = _row_kernel(body)
+    assert [emission.launch_work(kernel, Stated(steps=steps)).exponentials for steps in (0, 1, 4)] == counts
