@@ -290,9 +290,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         inactive tile's none, as a loading consumer primes them where the tile is visited), its `once` slots
         acquired and released (`_tile_once`). Its segments are read against the steps the schedule states
         (`persistent.segmented`'s check where they are known; masked first, a literal count was a value no
-        check reads, Train 1530's review F2); its one step walks its active steps, a count no compile knows
-        (a literal trip count's loop unrolled, and a Hopper's blockwise-scaled FP8 product spilled at every
-        tile: Train 1533's return of K01-89)."""
+        check reads, Train 1530's review F2); its one step walks its active steps, a traced count, as it
+        compiled before that check (walked at the schedule's literal count, a Hopper's blockwise-scaled FP8
+        product spilled at every tile and found no config: Train 1533's return of K01-89)."""
         steps, walked = scheduled.steps, jnp.where(scheduled.active, scheduled.steps, 0)
         streams = self._tile_streams(rings, counter, walked, scheduled.views, wg)
 
