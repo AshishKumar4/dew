@@ -118,7 +118,8 @@ def _differentiated(top_k: int, normalized: bool):
         scores_tangent = categorical.softmax_tangent(scores, direction)
         chosen = jnp.take_along_axis(direction if normalized else scores_tangent, indices, axis=-1)
         weights_tangent = categorical.softmax_tangent(weights, chosen) if normalized else chosen
-        return (weights, indices, scores), (weights_tangent, np.zeros(indices.shape, jax.dtypes.float0),
+        # The experts' zero tangent typed from their own primal (a checked map's varying rows among it).
+        return (weights, indices, scores), (weights_tangent, jax.custom_derivatives.zero_from_primal(indices),
                                             scores_tangent)
 
     rule = contracted("test_the_fused_router_holds_every_order")(
@@ -151,13 +152,14 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool):
         slot_at = _laid(lax.broadcasted_iota(jnp.int32, (SLOTS,), 0), slots, interpret)
 
         def chose(slot, carried):
-            # The best open score, the lowest expert holding it (`lax.top_k`'s order), and where the weights
-            # renormalize its logit, else its score.
+            # The best open score, a NaN above every number as `lax.top_k` ranks it (a row whose largest logit
+            # is infinite scores NaN throughout), the lowest expert holding it (`lax.top_k`'s order), and
+            # where the weights renormalize its logit, else its score as it is.
             chosen, kept, open_scores = carried
-            best = jnp.max(open_scores)
-            expert = jnp.min(jnp.where(open_scores == best, at, width))
+            ranked = jnp.where(jnp.isnan(open_scores), jnp.inf, open_scores)
+            expert = jnp.min(jnp.where(ranked == jnp.max(ranked), at, width))
             picked = at == expert
-            taken = jnp.max(jnp.where(picked, x, -jnp.inf)) if normalized else best
+            taken = jnp.max(jnp.where(picked, x if normalized else open_scores, -jnp.inf))
             return (jnp.where(slot_at == slot, expert, chosen), jnp.where(slot_at == slot, taken, kept),
                     jnp.where(picked, -jnp.inf, open_scores))
 

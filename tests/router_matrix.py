@@ -5,9 +5,10 @@ Its cells run generation.CHOICES' `router` (`kernels.router.ROUTER`): `moe.Route
 its kernel named (`generation.chosen`, 'fused'), its chosen experts weighed by their logits' softmax or by
 their scores as they are, scaled. The gates its tokens' experts take (each chosen expert's weight at its place
 among the experts, zero elsewhere: what the layer combines its experts by), every expert's score (the
-router's sown statistics, which a balance loss reads), and the gradients of the router's kernel and its
-input are held to the same router on XLA's ('xla', check 1), the router in float64 the truth. Interpreted off
-a GPU, as the case's GPU. What it serves is its selector's (`ROUTER`, as the router asks it).
+router's sown statistics, which a balance loss reads), the gradients of the router's kernel and its input
+and the kernel's gradient's derivative are held to the same router on XLA's ('xla', check 1), the router in
+float64 the truth. Interpreted off a GPU, as the case's GPU. What it serves is its selector's (`ROUTER`, as
+the router asks it).
 """
 
 import functools
@@ -57,8 +58,8 @@ def _router(case: dict[str, str]) -> Router:
 
 def _step(case: dict[str, str], kernel: str):
     """`case`'s router on `kernel` (interpreted off a GPU as the case's GPU): the gates its tokens' experts
-    take, every expert's score, and the gradients of its kernel and its input along the gates' and the
-    scores' cotangents."""
+    take, every expert's score, the gradients of its kernel and its input along the gates' and the scores'
+    cotangents, and the kernel's gradient's derivative along `direction`."""
     module = _router(case)
     experts = int(case["experts"])
 
@@ -71,24 +72,31 @@ def _step(case: dict[str, str], kernel: str):
         gates = jnp.sum(jax.nn.one_hot(indices, experts, dtype=weights.dtype) * weights[..., None], axis=-2)
         return gates, scores
 
-    def step(weight, x, gate_cotangent, score_cotangent):
+    def step(weight, x, gate_cotangent, score_cotangent, direction):
         (gates, scores), pullback = jax.vjp(routed, weight, x)
-        return gates, scores, pullback((gate_cotangent, score_cotangent))
+
+        def kernel_gradient(weight):
+            return jax.vjp(lambda weight: routed(weight, x), weight)[1]((gate_cotangent, score_cotangent))[0]
+
+        # The kernel's gradient's derivative along `direction`, a second order of the router's.
+        second = jax.jvp(kernel_gradient, (weight,), (direction,))[1]
+        return gates, scores, pullback((gate_cotangent, score_cotangent)), second
 
     return step
 
 
 def _drawn(case: dict[str, str]):
-    """A draw of `case`'s router kernel (its logits of unit scale), its tokens and the gates' and the
-    scores' cotangents by seed."""
+    """A draw of `case`'s router kernel (its logits of unit scale), its tokens, the gates' and the scores'
+    cotangents and a direction of the kernel by seed."""
     experts = int(case["experts"])
 
     def draw(seed: int):
+        # Host arrays, which the gate places: a GPU tier part's prepare holds a compile-only default device.
         rng = np.random.default_rng([14176, seed])
         drawn = (rng.standard_normal((FEATURES, experts)) / np.sqrt(FEATURES),
                  rng.standard_normal((*TOKENS, FEATURES)), rng.standard_normal((*TOKENS, experts)),
-                 rng.standard_normal((*TOKENS, experts)))
-        return tuple(jnp.asarray(values, jnp.float32) for values in drawn)
+                 rng.standard_normal((*TOKENS, experts)), rng.standard_normal((FEATURES, experts)))
+        return tuple(values.astype(np.float32) for values in drawn)
 
     return draw
 
@@ -133,9 +141,9 @@ def a_routers_choice_is_on_par(case: tuple[str, ...]) -> None:
 
 def on_par(case: tuple[str, ...]) -> None:
     """`case`'s router over a decode step's tokens on the kernel, on par with XLA's router (check 1, the
-    router in float64 the truth): the gates its tokens' experts take, every expert's score, and the
-    gradients of its kernel and its input; its routes, read from one draw's trace, the kernel's at the
-    router."""
+    router in float64 the truth): the gates its tokens' experts take, every expert's score, the gradients
+    of its kernel and its input, and a second order of the kernel's; its routes, read from one draw's trace,
+    the kernel's at the router."""
     named = dict(zip(AXES["router"], case, strict=True))
     draw = _drawn(named)
     with generation.routes() as found:

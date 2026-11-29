@@ -102,6 +102,13 @@ def test_the_models_run_their_gpu_kernels_as_a_users_process_does():
 @pytest.mark.generations("sm80", "sm90")
 def test_the_router_matrix_holds_on_this_gpu():
     """The fused router's check-1 matrix run natively (`router_matrix`), each cell of this GPU's generation:
-    a decode step's choice and weights and their gradients on the kernel on par with XLA's router. The
-    router's selector gives a GPU's calls the kernel, which only this run checks natively."""
-    run_cells(cells_of(kernel_matrix.check("router")))
+    a decode step's choice and weights and their derivatives on the kernel on par with XLA's router; and its
+    derivative contract at every order, its rematerialized ones among them, which the interpreter's ordered
+    callbacks take on no CPU (`contract_support.INTERPRETED_REMAT`). The router's selector gives a GPU's
+    calls the kernel, which only this run checks natively."""
+    import test_contracts_gemm as contracts_gemm
+
+    run_cells([*cells_of(kernel_matrix.check("router")),
+               *(Cell(f"the fused router holds every order: {edge}",
+                      functools.partial(contracts_gemm.test_the_fused_router_holds_every_order, edge))
+                 for edge in contracts_gemm.EDGES)])
