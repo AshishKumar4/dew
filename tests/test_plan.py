@@ -2404,7 +2404,12 @@ def test_a_fit_whose_step_fits_only_recomputing_searches_it_once_and_compiles_it
         return needs(monkeypatch, trainer, lambda: trained(trainer, steps=0, batch=LONG_BATCH))
 
     recomputing, whole = measured(remat=REMAT_POLICIES["minimal"]), measured()
-    room = (recomputing + whole) // 2
+    # The search runs before the state is placed, its bytes beside the step: the room holds them too, so
+    # 'minimal' fits and no recomputation misses by half their needs' difference (JAX 0.12.1's XLA left
+    # 123 KB between them, its half short of the state's 174 KB).
+    state, _, _ = lm(**fields).place()
+    room = (recomputing + whole) // 2 + placed_bytes(state)
+    del state
     free(monkeypatch, room)
     trainer = lm(**fields, **({"remat": REMAT_POLICIES["minimal"]} if stated else {}))
     data = Pipeline(Memory({"text": np.asarray(LONG_BATCH["text"])})).repeat().batch(ROWS)

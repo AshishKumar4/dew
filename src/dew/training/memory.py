@@ -55,6 +55,7 @@ COLLECTIVES = {
     'xla_gpu_enable_all_gather_combine_by_dim': False,
     'xla_gpu_enable_reduce_scatter_combine_by_dim': False,
     'xla_disable_hlo_passes': 'rematerialization',
+    'xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes': -1,
 }
 """NVIDIA JAX-Toolbox's collective options for a GPU step over several devices: the scheduler overlaps
 each collective with compute, and the collectives combine into few large ones. Measured in
@@ -66,7 +67,11 @@ room by its own ladder (`dew.training.planning.FitSearch`), and XLA's pass, agai
 the plan's, recomputes what it picks at a rung that already fits, a sharded weight's all-gather among them.
 Qwen3-8B's step over four compile-only H100s (fsdp 2 x tensor 2, two 4096-token rows a data shard, 48 GiB
 stated) settled at `minimal` either way, 19.2 GB of temporaries; with the pass on it gathered 14
-rematerialized all-gathers more, 16.8 GB a step against 11.7, 78 of them synchronous against 66."""
+rematerialized all-gathers more, 16.8 GB a step against 11.7, 78 of them synchronous against 66.
+
+The scheduler's memory fencing is off for the same reason: XLA turns it on from JAX 0.12.1 (a limit of 1% of
+its own), and against it a four-H100 step stating 1.2 times its need gathered a layer's down projection
+twice, 4 MiB more a step than the same step at 80 GiB (tests/test_tensor_parallel_remat.py)."""
 
 GATHER_THRESHOLD = 'xla_gpu_all_gather_combine_threshold_bytes'
 """The bytes XLA combines a step's all-gathers up to (`COLLECTIVES`, `step_compiler_options`)."""
