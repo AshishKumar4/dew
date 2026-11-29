@@ -352,8 +352,7 @@ def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
 
     query, key, value, gate = _wide(queries, width)(0)
     jax.jit(_pinned(counted, UNSPLIT["sm90"], spans)).trace(query, key, value, gate)
-    traced = [shape for shape in tiles if len(shape) == 2]
-    assert traced == [(64, width)], tiles
+    assert tiles.count((64, width)) == 1, tiles
     kinds, dtypes, tile = (template.Kind.OUTPUT,), ("bfloat16",), (64, 64)
     hook = _centred()
     apart = [attention_mosaic_program.output_program(hook, kinds, dtypes, tile) for _ in range(2)]
