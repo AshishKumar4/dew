@@ -47,6 +47,8 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     operand_streams,
     pair_takes,
     row_unit,
+    walk_cost,
+    walked_shares,
 )
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
@@ -530,7 +532,8 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
                            consumers=consumers, interpret=interpret, approx_math=APPROX_MATH, name=SYRK,
                            cluster=pair, resident=tiles.programs, scalars=1 if has_poly else 0,
                            registers=registers, producer=tiles.producers.of(SYRK), shared=shared, moves=MOVES,
-                           cost=unit_cost.estimate(flops, *operands, out_type))
+                           model_flops=flops,
+                           cost=walk_cost(walked_shares(tiles, total_tiles), steps, *operands, out_type))
     return kernel(*operands)
 
 
