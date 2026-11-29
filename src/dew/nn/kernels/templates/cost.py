@@ -83,10 +83,12 @@ class Chain:
     """One dependent path through a tile walk, counted, its latencies a part's (`chained`): its dependent
     reductions (`span`, each `GpuTarget.kernel_step_seconds`), the warpgroup products it waits on (`products`)
     and their columns (`columns`, each a 16-bit step of 64 of their depth), its warpgroups' barrier round
-    trips (`barriers`), and the tile copies it waits on (`copies`, their `copy_bytes`) through a ring of
-    `stages`, whose S - 1 steps ahead hide what of a copy a step outlasts; and `seconds` already priced, paths
-    of launches one after another each priced at its own rings (`path`), whatever events they were. A walk of
-    K such steps counts K times each and keeps its stages."""
+    trips (`barriers`), the tile copies it waits on (`copies`, their `copy_bytes`) through a ring of
+    `stages`, whose S - 1 steps ahead hide what of a copy a step outlasts, and those it waits on whole
+    (`whole_copies`, their `whole_copy_bytes`: a copy no ring's slot ahead hides, a program's one tile copied
+    before its walk, `then`); and `seconds` already priced, paths of launches one after another each priced
+    at its own rings (`path`), whatever events they were. A walk of K such steps counts K times each and
+    keeps its stages."""
 
     span: float = 0.0
     products: float = 0.0
@@ -94,19 +96,37 @@ class Chain:
     barriers: float = 0.0
     copies: float = 0.0
     copy_bytes: float = 0.0
+    whole_copies: float = 0.0
+    whole_copy_bytes: float = 0.0
     seconds: float = 0.0
     stages: int = 1
 
     def then(self, other: "Chain") -> "Chain":
         """This path followed by `other`: their events one after another, waited through the one ring a walk's
-        loops share (the shallower one's where both wait on copies through rings apart, which hides less)."""
-        stages = (min(self.stages, other.stages) if self.copied and other.copied
-                  else self.stages if self.copied else other.stages)
-        return Chain(**{name: getattr(self, name) + getattr(other, name) for name in _COUNTED}, stages=stages)
+        loops share (the shallower one's where both wait on copies through rings apart, which hides less); a
+        copy of one stage beside another's ring waited whole (`whole`), never the ring's depth, which it
+        does not take (row 14308: a GH200 forward's queries' copy before its walk read its walk's 256 copies
+        through its three-stage ring as one stage, its 64-key tiles priced 5.64 ms where they ran 1.66)."""
+        first, second = self, other
+        if first.copied and second.copied and 1 in (first.stages, second.stages):
+            first, second = first.whole(), second.whole()
+        stages = (min(first.stages, second.stages) if first.copied and second.copied
+                  else first.stages if first.copied else second.stages)
+        return Chain(**{name: getattr(first, name) + getattr(second, name) for name in _COUNTED},
+                     stages=stages)
+
+    def whole(self) -> "Chain":
+        """This path with the copies it waits on through a ring of one stage waited whole: none of them a
+        slot ahead hides (a slot waited on right after its copy, `emission._Counting.waited`)."""
+        if self.stages > 1 or not self.copied:
+            return self
+        return dataclasses.replace(self, copies=0.0, copy_bytes=0.0,
+                                   whole_copies=self.whole_copies + self.copies,
+                                   whole_copy_bytes=self.whole_copy_bytes + self.copy_bytes)
 
     @property
     def copied(self) -> bool:
-        """Whether the path waits on a tile copy."""
+        """Whether the path waits on a tile copy through its ring (`stages`)."""
         return bool(self.copies or self.copy_bytes)
 
     def times(self, count: float) -> "Chain":
@@ -120,7 +140,8 @@ class Chain:
         return counted and (self.stages <= other.stages or not other.copied)
 
 
-_COUNTED = ("span", "products", "columns", "barriers", "copies", "copy_bytes", "seconds")
+_COUNTED = ("span", "products", "columns", "barriers", "copies", "copy_bytes", "whole_copies",
+            "whole_copy_bytes", "seconds")
 
 
 def _kept(chains: tuple[Chain, ...]) -> tuple[Chain, ...]:
@@ -502,10 +523,10 @@ def path(work: Work, target: generation.GpuTarget) -> float:
 
 def chained(work: Work, target: generation.GpuTarget) -> float:
     """The longest of `work`'s paths (`Work.chains`) at `target`'s part's latencies: a path's events waited
-    one after another, C, and its copies, L, waited past what its ring hides, max(C, (L + C) / stages), and
-    its seconds already priced after them; an
-    event the part measured no latency of priced by none (`GpuTarget.product_latency`, `barrier_seconds`,
-    `copy_latency`, `kernel_step_seconds`)."""
+    one after another, C, its copies waited whole among them, and its ring's copies, L, waited past what its
+    ring hides, max(C, (L + C) / stages), and its seconds already priced after them; an event the part
+    measured no latency of priced by none (`GpuTarget.product_latency`, `barrier_seconds`, `copy_latency`,
+    `kernel_step_seconds`)."""
     step = target.kernel_step_seconds or 0.0
     fixed, per_column = target.product_latency or (0.0, 0.0)
     barrier = target.barrier_seconds or 0.0
@@ -513,7 +534,8 @@ def chained(work: Work, target: generation.GpuTarget) -> float:
 
     def seconds(chain: Chain) -> float:
         waited = (chain.span * step + chain.products * fixed + chain.columns * per_column
-                  + chain.barriers * barrier)
+                  + chain.barriers * barrier + chain.whole_copies * copied
+                  + chain.whole_copy_bytes * per_byte)
         # Seconds already priced (`Chain.seconds`: launches one after another, each at its own rings) wait
         # beside the ring's overlap, none of them hidden by it.
         return (max(waited, (chain.copies * copied + chain.copy_bytes * per_byte + waited) / chain.stages)
