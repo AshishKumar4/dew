@@ -50,11 +50,11 @@ def test_a_timed_product_is_recognized_over_its_receipts_rows_and_arithmetic_alo
     took the 4B key's cell and its launches made the step's products 1.75 ms slower) nor in another
     arithmetic (a float32 call's TF32 kernel) or output dtype (another staging and memory)."""
     for timing in grouped_cells.timings():
-        if timing.formed:
+        if timing.formed or timing.epilogued:
             continue
         rows = timing.timed.fewest
         assert _dense_case(timing.generation, timing.made, timing.matrix, rows).kind.span == timing.timed.span
-        others = grouped_cells.MEASURED[timing.generation, timing.made, False]
+        others = grouped_cells.MEASURED[timing.generation, timing.made, False, False]
         stored = jnp.dtype(grouped_cells.STORED[timing.made]).name
         if not any(timed.holds(timing.matrix, rows - 1, timing.timed.dtype, stored) for timed in others):
             assert _dense_case(timing.generation, timing.made, timing.matrix, rows - 1).kind.matrix is None
@@ -222,3 +222,67 @@ def test_a_two_turn_walk_stores_its_tiles_under_the_next_tiles_products():
     for walk, splits in ((walk_of(64, 1024, 4), 1), (deep, 2)):
         assert walk.seconds(splits) == dataclasses.replace(walk, turns=1).seconds(splits), splits
     assert walk_of(64, 1024, 4).output <= walk_of(64, 1024, 4).wave
+
+
+RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
+            for timed in grouped_cells.EPILOGUED for matrix in sorted(timed.matrices)}
+"""Each product M-AL-7 timed with its epilogue fused (`grouped_cells.EPILOGUED`), its receipt and matrix."""
+
+
+def residuals(form: tuple) -> int:
+    """The fp32 sides a receipt's epilogue adds to the product's sums (`grouped_cells.EPILOGUED`)."""
+    return sum(1 for primitive, *_ in form if primitive == "add")
+
+
+def consumed(tile, *sides):
+    """M-AL-7's epilogues (`grouped_cells.CONVERTED`, `ADDED`): each side added to a product's fp32 sums in
+    turn, then their convert to bf16."""
+    for side in sides:
+        tile = tile + side
+    return tile.astype(jnp.bfloat16)
+
+
+def _epilogued_case(matrix: tuple[int, int], rows: int, epilogue, sides: int, stored=jnp.bfloat16,
+                    paired: bool = False, compute=jnp.bfloat16) -> grouped_matmul.GroupedCase:
+    """The `GroupedCase` of an H100's dense forward of bf16 operands, `matrix` `[in, out]` over `rows` tokens
+    through `epilogue` reading `sides` fp32 arrays of the product's extents, into `stored`, a pair's second
+    matrix beside it where `paired`, its product declared in `compute` (an fp32 product's bf16 parts' probe,
+    `gemm._parts_launched`, where fp32)."""
+    from dew.nn.kernels.templates.gemm.hooks import Hooks
+    from dew.nn.kernels.templates.product import declared
+
+    width_in, width_out = matrix
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    kernel = shaped((1, width_in, width_out))
+    with generation.assumed("sm90"):
+        sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+        held = (jax.ShapeDtypeStruct((rows, width_out), jnp.float32),) * sides
+        hooks = Hooks(epilogue=epilogue, epilogue_axes=(("rows", "columns"),) * sides)
+        call = grouped_matmul.gmm_call(shaped((rows, width_in)), kernel, sizes, (), held,
+                                       paired=kernel if paired else None, out_dtype=stored, trans_rhs=False,
+                                       interpret=False, dense=True, hooks=hooks)
+        product = declared(compute, None, outputs=(jnp.dtype(stored),))
+        return grouped_matmul.grouped_case(*call, product=product, whole=True)
+
+
+@pytest.mark.parametrize(("timed", "matrix"), RECEIPTS.values(), ids=RECEIPTS)
+def test_an_epilogued_cell_holds_the_epilogue_its_receipt_timed_as_its_hook_states_it(timed, matrix):
+    """A dense forward's launch through an epilogue (`grouped_cells.EPILOGUED`, M-AL-7) is the template's cell
+    where its epilogue states it computes what its receipt timed (`hooks.StatedEpilogue`, fused_gemm's), into
+    its one bf16 output, one bf16 product's, over the rows timed; and its matrix's cell, XLA's, where the same
+    convert states nothing (a direct hook is never traced to read it), states other consumers, the output is
+    fp32, the product is a pair's, or the call is an fp32 product's bf16 parts' probe."""
+    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue
+
+    form = timed.epilogue or ()
+    count, sides = timed.fewest, residuals(form)
+    stated = StatedEpilogue(consumed, form)
+    case = _epilogued_case(matrix, count, stated, sides)
+    assert case.kind.epilogued and case.kind.matrix == matrix and _route(case) == "mosaic"
+    other = StatedEpilogue(consumed, (("tanh", (("acc",),), "float32"), *form))
+    for unmatched in (_epilogued_case(matrix, count, consumed, sides),
+                      _epilogued_case(matrix, count, other, sides),
+                      _epilogued_case(matrix, count, stated, sides, stored=jnp.float32),
+                      _epilogued_case(matrix, count, stated, sides, paired=True),
+                      _epilogued_case(matrix, count, stated, sides, compute=jnp.float32)):
+        assert not unmatched.kind.epilogued and _route(unmatched) == "xla", unmatched.kind

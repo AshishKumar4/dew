@@ -13,6 +13,7 @@ from generation_support import INTERPRETS
 from reference_error import assert_as_exact
 from test_algebra import traces_cheaper
 from test_algebra_program import _scaled_twice
+from test_gemm_cells import RECEIPTS, consumed, residuals
 
 import dew
 from dew import algebra
@@ -712,6 +713,90 @@ def test_a_normed_projection_takes_the_template_where_a_receipt_timed_it(hidden,
         jax.jit(algebra.rewritten(normed, kernels=True)).trace(x, scale, w)
     found = {(route.choice, route.kernel) for route in routes}
     assert (("grouped_matmul", "mosaic") in found) == (gpu in taken), found
+
+
+@pytest.mark.parametrize(("timed", "matrix"), RECEIPTS.values(), ids=RECEIPTS)
+def test_an_epilogued_product_takes_the_template_where_a_receipt_timed_it(timed, matrix):
+    """A bf16 product summed in fp32, its fp32 residuals added and converted to bf16 as its receipt timed
+    them, its program through the algebra's pass, which fuses them into the product's epilogue and states
+    them (`hooks.StatedEpilogue`, its form the receipt's, `grouped_cells.EPILOGUED`): on an H100, over the
+    rows M-AL-7 timed on a GH200 (`grouped_cells.EPILOGUED`: 0.87-0.93x XLA's dot and its epilogue's
+    fusion), the launch is the template's; over twice those rows, on an A100 (which no receipt timed so) and
+    with the product bare, XLA's dot, every dense forward's cell of their families (DENSE1; the receipt
+    timed the template 1.2-1.9x XLA's with its epilogue apart)."""
+    from dew import algebra
+
+    hidden, width = matrix
+    sides = residuals(timed.epilogue or ())
+
+    def converted(x, w, *added):
+        return consumed(jnp.dot(x, w, preferred_element_type=jnp.float32), *added)
+
+    def bare(x, w):
+        return jnp.dot(x, w)
+
+    def taken(program, gpu: str, rows: int) -> bool:
+        added = (jax.ShapeDtypeStruct((rows, width), jnp.float32),) * (sides if program is converted else 0)
+        arrays = (jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
+                  jax.ShapeDtypeStruct((hidden, width), jnp.bfloat16), *added)
+        with generation.assumed(gpu), generation.routes() as routes:
+            jax.jit(algebra.rewritten(program, kernels=True)).trace(*arrays)
+        return ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}
+
+    assert taken(converted, "sm90", timed.fewest)
+    assert not taken(converted, "sm90", 2 * timed.most)
+    assert not taken(converted, "sm80", timed.fewest)
+    assert not taken(bare, "sm90", timed.fewest)
+
+
+def test_a_gated_product_at_a_timed_geometry_runs_on_xla_as_named():
+    """A gated MLP's wide product (`wide.gated_product`, its epilogue the gate and up's gated product, which
+    reads whole 64-column pairs) at DiT-B's receipt's 8,192 tokens of 768, XLA's named: its launch's epilogue
+    states nothing, so no receipt's cell is read for it, and no hook is traced to read one (a selection-time
+    trace at a 16-column tile raised in `wide.deinterleaved`, theme 29's head review)."""
+    from dew.nn.kernels.templates.gemm import wide
+
+    def gated(rows, matrix):
+        return wide.gated_product(rows, matrix, lambda gate, up: jax.nn.silu(gate) * up,
+                                  out_dtype=jnp.bfloat16, saved=False)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), generation.routes() as routes:
+        jax.make_jaxpr(gated)(jax.ShapeDtypeStruct((8192, 768), jnp.bfloat16),
+                              jax.ShapeDtypeStruct((768, 2 * 3072), jnp.bfloat16))
+    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"xla"}, routes
+
+
+@INTERPRETS
+def test_a_converted_epilogue_holds_its_value_and_gradients_fused():
+    """M-AL-7's epilogue (`grouped_cells.CONVERTED`: the fp32 sums converted to bf16) fused into the
+    template's launch on an H100 (interpreted) through `fused_gemm.fused`: the region's output and its rows'
+    and matrix's gradients under a nonuniform cotangent are its plain program's bitwise, over integers whose
+    fp32 sums are exact and pass bf16's 256 (the convert rounds them, the fused launch as XLA's program)."""
+    keys = jax.random.split(jax.random.key(14225), 3)
+    x = jax.random.randint(keys[0], (64, 128), -3, 4).astype(jnp.bfloat16)
+    w = jax.random.randint(keys[1], (128, 128), -3, 4).astype(jnp.bfloat16)
+    cotangent = jax.random.randint(keys[2], (64, 128), -3, 4).astype(jnp.float32)
+
+    def region(x, w):
+        return fused_gemm.product(x, w, out_dtype=jnp.float32, interpret_on_cpu=True).astype(jnp.bfloat16)
+
+    def program(x, w):
+        return jnp.dot(x, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    def pulled(apply):
+        def loss(x, w):
+            out = apply(x, w)
+            return jnp.sum(out.astype(jnp.float32) * cotangent), out
+
+        return jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(x, w)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w)
+        assert found.epilogue is not None and found.epilogue.kernel == "fused", found
+        got = pulled(functools.partial(fused_gemm.fused, region))
+    want = pulled(program)
+    for fused_leaf, plain_leaf in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(fused_leaf, np.float32), np.asarray(plain_leaf, np.float32))
 
 
 @pytest.mark.check1_shards(seeds=32, per_task=8)
