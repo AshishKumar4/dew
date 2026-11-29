@@ -1,13 +1,13 @@
 """Fresh SSD inputs and exact head, channel and state-coordinate orbits, and the recurrence's float64
 oracle (`stepwise_scan`)."""
 
+import atexit
 import contextlib
 import functools
 import itertools
 import json
 import os
-import subprocess
-import tempfile
+import threading
 from pathlib import Path
 
 import jax
@@ -19,6 +19,8 @@ from tool_support import load
 
 from dew.nn.mixers.mamba2 import Mamba2, chunk_ssd, recurrent_ssd
 
+# By path (`tool_support.load`), as the recorder CLIs run with tools/ on their path and no package of it.
+reference_worker = load("reference_worker")
 _mamba_ssm = load("mamba_ssd_reference")
 
 LAYER_SHAPES = {"in_proj.weight": (72, 12), "conv1d.weight": (44, 1, 4), "conv1d.bias": (44,),
@@ -407,43 +409,8 @@ def mamba2_site(site):
     return mamba2_model_draw, mamba2_model_site_run
 
 
-MAMBA_SIDE = '''
-import sys, time, numpy as np, torch
-from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
-begun = time.perf_counter()
-given, chunk = np.load(sys.argv[1]), int(sys.argv[3])
-leaves = str(given["leaves"]).split(",")
-kinds = dict(zip(leaves, str(given["dtypes"]).split(",")))
-seq = torch.from_numpy(given["seq"]).to("cuda", torch.int32) if "seq" in given else None
-held = {name: torch.from_numpy(given[name]).to("cuda", getattr(torch, kinds[name])).requires_grad_()
-        for name in leaves}
-draws, rows, length = held["value"].shape[:3]
-def fold(x):
-    # [N, B, S, H, ...] to one call's rows, each draw's heads (groups) its own: [B, S, N H, ...].
-    x = x.movedim(0, 2)
-    return x.reshape(rows, length, -1, *x.shape[4:])
-state = held["state"].movedim(0, 1).reshape(rows, -1, *held["state"].shape[-2:]).transpose(-1, -2)
-torch.cuda.synchronize()
-staged = time.perf_counter()
-y, final = mamba_chunk_scan_combined(
-    fold(held["value"]), fold(held["beta"]), held["rate"].reshape(-1), fold(held["key"]), fold(held["query"]),
-    chunk, D=held["skip"].reshape(-1), initial_states=state, seq_idx=seq, return_final_states=True)
-y = y.reshape(rows, length, draws, -1, *y.shape[3:]).movedim(2, 0)
-final = final.transpose(-1, -2).reshape(rows, draws, -1, *final.shape[-2:][::-1]).movedim(1, 0)
-d_out, d_final = (torch.from_numpy(given[name]).to("cuda", torch.float32) for name in ("d_out", "d_final"))
-torch.autograd.backward((y.float(), final.float()), (d_out, d_final))
-torch.cuda.synchronize()
-ran = time.perf_counter()
-found = {"out": y, "final": final, **{f"d_{n}": held[n].grad for n in leaves}}
-np.savez(sys.argv[2], **{name: value.detach().float().cpu().numpy() for name, value in found.items()})
-print(f"K mamba_ssm {draws} draws: staged {staged - begun:.2f} s, kernels {ran - staged:.2f} s, "
-      f"back {time.perf_counter() - ran:.2f} s", flush=True)
-'''
-"""mamba_ssm's own `mamba_chunk_scan_combined`, in the interpreter `DEW_MAMBA_PYTHON` names, over a block of
-draws run as one call (each draw's heads and groups its own of one call's, its rate and skip per head) of
-Dew's rated scan (`recurrence_chunk.chunk`'s names: the values `x`, the keys `B`, the queries `C`,
-the write gate the step `dt`, the rate `A`, the skip `D` and the memory, keys by values, mamba_ssm's
-transposed), each leaf in its own dtype; a row's documents mamba_ssm's `seq_idx`."""
+MAMBA_WORKER = Path(__file__).resolve().parents[1] / "tools" / "mamba_ssd_worker.py"
+"""mamba_ssm's scan on blocks of draws, the worker `mamba_side` asks (tools/reference_worker.py's)."""
 
 
 MAMBA_SSM = "2.3.2.post1"
@@ -453,7 +420,7 @@ what a recording of mamba_ssm states (tools/matrix_reference.py refuses another)
 
 
 def mamba_side(leaves: dict, cotangents: tuple, starts, chunk: int) -> dict:
-    """mamba_ssm's scan (`MAMBA_SIDE`) on draws stacked on a leading axis, `leaves` Dew's operands by name
+    """mamba_ssm's scan (`MAMBA_WORKER`) on draws stacked on a leading axis, `leaves` Dew's operands by name
     `[N, B, S, ...]` and `cotangents` of its output and final memory: its outputs and every leaf's gradient
     by name (`out`, `final`, `d_<leaf>`), each stacked. `starts` `[B, S]` marks the rows' documents (None:
     one sequence a row): each token's document the starts before it, a row's first entering its memory."""
@@ -467,9 +434,34 @@ def mamba_side(leaves: dict, cotangents: tuple, starts, chunk: int) -> dict:
         "d_out": np.asarray(cotangents[0], np.float32), "d_final": np.asarray(cotangents[1], np.float32)}
     if starts is not None:
         given["seq"] = np.cumsum(np.asarray(starts, np.int32), axis=1).astype(np.int32)
-    with tempfile.TemporaryDirectory() as root:
-        np.savez(Path(root) / "in.npz", **given)
-        subprocess.run([python, "-c", MAMBA_SIDE, Path(root) / "in.npz", Path(root) / "out.npz", str(chunk)],
-                       check=True)
-        with np.load(Path(root) / "out.npz") as found:
-            return dict(found)
+    given["chunk"] = np.asarray(chunk)
+    with _ASKING:
+        stack, worker = _worker(python)
+        try:
+            return worker.ask(given)
+        except Exception as error:
+            # A failed request ends its worker (`reference_worker.serve`): the next call starts another. Its
+            # stack closed under the request's error, so a dead worker's broken pipe on closing its stdin
+            # leaves the request's diagnostic the one raised.
+            del _WORKERS[python]
+            stack.__exit__(type(error), error, error.__traceback__)
+            raise
+
+
+_WORKERS: dict[str, tuple[contextlib.ExitStack, reference_worker.Session]] = {}
+"""Each interpreter's worker (`MAMBA_WORKER`'s session) and the stack that ends it, started at its first
+request and held until the process exits, so mamba_ssm's autotuned kernels (about 120 Triton configs over its
+scan's forward and backward) tune once a process: a process a call tuned them each time, 13.6 s a call of 16
+draws on an A100 against milliseconds of their work (M-JS-299b)."""
+
+_ASKING = threading.Lock()
+
+
+def _worker(python: str) -> tuple[contextlib.ExitStack, reference_worker.Session]:
+    """`python`'s worker (`_WORKERS`), started where none is held."""
+    if python not in _WORKERS:
+        stack = contextlib.ExitStack()
+        worker = stack.enter_context(reference_worker.session([python, str(MAMBA_WORKER)]))
+        atexit.register(stack.close)
+        _WORKERS[python] = stack, worker
+    return _WORKERS[python]

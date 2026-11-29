@@ -32,15 +32,15 @@ RECORDED = Path(__file__).resolve().parent / "fixtures" / "mamba2" / "stability_
 """mamba_ssm's recording at every site (tools/mamba_stability_reference.py)."""
 
 OPERANDS = ("value", "beta", "rate", "key", "query", "skip", "state")
-"""The rated scan's operands mamba_ssm takes (`ssd_support.MAMBA_SIDE`'s leaves, `Chunk`'s names): its values
+"""The rated scan's operands mamba_ssm takes (tools/mamba_ssd_worker.py's leaves, `Chunk`'s names): its values
 `x`, its step `dt`, its rate `A`, its keys `B`, its queries `C`, its skip `D` and the memory entering."""
 
 FORWARD = ("out", "final")
 """A forward's site's leaves."""
 
 LEAVES = (*FORWARD, *(f"d_{name}" for name in OPERANDS))
-"""A gradient's site's leaves: the output and final memory, then each operand's gradient (`MAMBA_SIDE`'s
-names)."""
+"""A gradient's site's leaves: the output and final memory, then each operand's gradient
+(tools/mamba_ssd_worker.py's names)."""
 
 
 class Site(NamedTuple):
