@@ -1606,13 +1606,13 @@ def test_a_launch_states_the_residency_its_plan_compiled_it_for():
     assert emission.resident_of(launched(None)[1]) == 1
 
 
-def test_a_launch_holds_as_many_programs_as_its_compile_is_sure_of():
-    """A Mosaic GPU launch compiled for one program a multiprocessor (`mosaic.compiler_params`'s default) is
-    sure to hold as many as the target's register file holds at the most registers its compile lets a
-    thread take (`emission.held_of`): one warpgroup's 128 threads two on an A100 even at 255 registers a
-    thread, three warpgroups' 384 one on an H100 (168 registers a thread at most); so a plan's two programs
-    a multiprocessor price at two for the first and at one for the second (`emission.resident_at`, row
-    14308: an H100's d64 forward planned at two compiled to one)."""
+def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_allow():
+    """A Mosaic GPU launch compiled for one program a multiprocessor (`mosaic.compiler_params`'s default) can
+    hold, by its registers, blocks and threads, as many as the target's register file holds at the most
+    registers its compile lets a thread take (`emission.held_of`): one warpgroup's 128 threads two on an A100
+    even at 255 registers a thread, three warpgroups' 384 one on an H100 (168 registers a thread at most); so
+    a plan's two programs a multiprocessor price at two for the first and at one for the second
+    (`emission.resident_at`, row 14308: an H100's d64 forward planned at two compiled to one)."""
     from dew.nn.kernels.templates import mosaic as mosaic_templates
 
     row = jax.ShapeDtypeStruct((128,), jnp.float32)

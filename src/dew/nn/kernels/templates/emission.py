@@ -1903,15 +1903,15 @@ def resident_of(kernel) -> int:
 
 
 def held_of(kernel, target: generation.GpuTarget) -> int | None:
-    """The programs a multiprocessor of `target` is sure to hold at once of a Mosaic GPU launch as its plan
-    compiled it: as many as its register file holds at the most registers its compile lets a thread take (its
-    `min_blocks_per_sm` programs' share, at most a thread's 255, `resources.thread_share`), at least those,
-    within the blocks and threads a multiprocessor holds (`Multiprocessor.resident_blocks`,
-    `resident_threads`); None for another backend's launch. A launch whose roles raise their registers
-    (setmaxnreg) takes its residency's share whole (`resources.RAISES_HONORED`), so it holds its
-    `min_blocks_per_sm` alone; one of few threads holds more however many registers its compile takes (an
-    A100's 128-thread forward, two at 255 registers a thread). It reads no shared memory, which a caller's
-    plan bounds (`resident_at`)."""
+    """The programs a multiprocessor of `target` can hold at once of a Mosaic GPU launch as its plan compiled
+    it, by its registers, blocks and threads: as many as its register file holds at the most registers its
+    compile lets a thread take (its `min_blocks_per_sm` programs' share, at most a thread's 255,
+    `resources.thread_share`), at least those, within the blocks and threads a multiprocessor holds
+    (`Multiprocessor.resident_blocks`, `resident_threads`); None for another backend's launch. A launch whose
+    roles raise their registers (setmaxnreg) takes its residency's share whole (`resources.RAISES_HONORED`),
+    so it holds its `min_blocks_per_sm` alone; one of few threads holds more however many registers its
+    compile takes (an A100's 128-thread forward, two at 255 registers a thread). It reads no shared memory,
+    which a caller's plan bounds (`resident_at`)."""
     if kernel.primitive is not mpmd.mpmd_map_p:
         return None
     (mesh,) = kernel.params["meshes"]
@@ -1925,7 +1925,7 @@ def held_of(kernel, target: generation.GpuTarget) -> int | None:
 
 def resident_at(kernel, planned: int, target: generation.GpuTarget) -> int:
     """The programs a multiprocessor of `target` runs at once of a kernel equation's launch its plan holds
-    `planned` of: at most those its compile is sure to hold (`held_of`), where it compiled for fewer (no
+    `planned` of: at most those its compile can hold (`held_of`), where it compiled for fewer (no
     attention launch states its plan's residency, row 14308: an H100's d64 forward at 64 x 64, planned at
     two, compiled 107 to 168 registers a thread over 384 threads, one); `planned` for another backend's."""
     held = held_of(kernel, target)
@@ -1958,8 +1958,9 @@ def launches_seconds(jaxpr: jax_core.Jaxpr, target: generation.GpuTarget, *,
                      resident: Callable[[jax_core.JaxprEqn], int] | None = None) -> float | None:
     """A traced program's native launches (`launched_kernels`) priced on `target`, in sequence: each
     kernel's work as its costed launch counted it, over its programs (`launch_programs`) at the residency its
-    plan gives it (`resident`; by default the programs its compile is sure to hold, `held_of`, or its compiled
-    plan's, `resident_of`, for another backend's) and the warps it issues over, through
+    plan gives it (`resident`; by default the programs its compile can hold by its registers, blocks and
+    threads, `held_of`, or its compiled plan's, `resident_of`, for another backend's) and the warps it issues
+    over, through
     `cost.launch_seconds`; None where `launched_kernels` is. What XLA runs beside them is the algebra's to
     price (`dew.algebra.program.priced`)."""
     if (found := launched_kernels(jaxpr)) is None:

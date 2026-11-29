@@ -829,8 +829,8 @@ class MosaicForward(_Mainloop[Tiles]):
         query = ba.arguments["query"]
         family = self._named(target.generation, query.dtype, query.shape[1]).get(config.family)
         serial = isinstance(family, mosaic_sm90.WgmmaIssuer)
-        # Each launch at the residency its plan holds (`resident`) where its compile is sure to hold it, else
-        # at what it is (`emission.resident_at`; row 14308, half of M-NA-60's miss).
+        # Each launch at the residency its plan holds (`resident`) where its compile can hold it, else at what
+        # it can (`emission.resident_at`; row 14308, half of M-NA-60's miss).
         planned = self.resident(ba, config, target)
         return sum(cost.launch_seconds(launched.work, emission.launch_programs(kernel), target,
                                        resident=emission.resident_at(kernel, planned, target),
@@ -2068,7 +2068,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             unpriced = any(registers > model.cap(1) for _, registers, model in launches)
             # Each kernel at its launch's residency: the dQ launch's kernels `DQ_KERNEL`'s, the rest the
             # dK/dV launch's, its model the last; the launch's on a family that budgets no registers; each
-            # where its compile is sure to hold it, else at what it is (`emission.resident_at`, row 14308).
+            # where its compile can hold it, else at what it can (`emission.resident_at`, row 14308).
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
