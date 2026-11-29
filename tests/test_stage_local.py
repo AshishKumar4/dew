@@ -21,13 +21,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from model_support import TINY_DECODER, stacked
-from reference_error import (
-    as_given,
-    assert_as_exact,
-    assert_fp32_reduction_bound,
-    dew_programs,
-    widened,
-)
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, dew_programs, widened
 from token_support import token_rows
 
 from dew.batch import FROZEN, freeze, merge
