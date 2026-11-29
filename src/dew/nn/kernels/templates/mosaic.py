@@ -1266,6 +1266,14 @@ class Issuer[Accumulator](abc.ABC):
         (`chunk_columns`) where the issuer reads out no fewer."""
         return self.chunk_columns(columns)
 
+    def shared_chunk(self, columns: int, held: int) -> int:
+        """The columns of a `columns`-wide tile's accumulators a consumer reads out at once where a hook
+        holds `held` fp32 tiles of each chunk beside each other (its accumulators and its side tiles of the
+        tile's shape, `gemm.pricing.hook_staging`): its read-out chunk (`chunk_columns`), whatever it holds,
+        where its accumulators are in registers whole or read out so."""
+        del held
+        return self.chunk_columns(columns)
+
     def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:
         """A tile's accumulators (its walk's) as its consumer reads them out: `(first_column, values)` a
         chunk of `chunk_columns` columns each, `values` each accumulator's, each chunk's load issued as it
