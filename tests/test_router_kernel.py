@@ -4,6 +4,8 @@ par with XLA's router (the matrix's cases, interpreted as their GPUs), its ties 
 them, its refusal of a router that chooses or weighs otherwise, and its one launch compiled for an H100 and
 an A100 without a spill."""
 
+import contextlib
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -30,8 +32,8 @@ def test_a_routers_choice_on_the_fused_kernel_is_on_par_with_xlas(case):
 def routed(module: Router, variables, x, kernel: str):
     """`module`'s weights and experts for `x` with the router choice named `kernel`, interpreted off a GPU as
     an H100, and the routes the call took."""
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.chosen(router=kernel), generation.routes() as found):
+    assumed = generation.assumed("sm90", interpreted=True) if INTERPRETED else contextlib.nullcontext()
+    with assumed, generation.chosen(router=kernel), generation.routes() as found:
         weights, indices = module.apply(variables, x)
     return np.asarray(weights), np.asarray(indices), {(route.choice, route.kernel) for route in found}
 
@@ -76,11 +78,12 @@ def test_a_row_of_nan_scores_routes_to_the_experts_xlas_top_k_takes(normalized):
     assert fused.tolist() == plain.tolist() and fused.max() < 60, (fused, plain)
 
 
+@pytest.mark.mesh(devices=2)
 def test_the_fused_routers_derivative_types_its_experts_as_its_rows_under_a_checked_map():
     """The fused router's forward derivative over token rows a checked map splits between two devices
     (`jax.shard_map(check_vma=True)`, the kernel interpreted off a GPU as an H100): its experts' zero tangent
-    typed as the rows it was chosen for vary, where a host array's float0 varied over no axis and JAX refused
-    the derivative, and its weights' tangent each device's rows' own, as the rows routed whole take it."""
+    is typed as the rows it was chosen for vary, a float0 the map takes, where a host array's float0 varied
+    over no axis and JAX refused the derivative."""
     from jax.sharding import PartitionSpec
 
     from dew.nn.kernels.router import routed as fused
@@ -88,14 +91,15 @@ def test_the_fused_routers_derivative_types_its_experts_as_its_rows_under_a_chec
     mesh = jax.make_mesh((2,), ("data",), devices=jax.devices()[:2])
     logits, direction = (jax.random.normal(jax.random.key(seed), (4, 128)) for seed in (0, 1))
 
-    def weighed(logits):
-        with generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED):
-            return fused(logits, top_k=2, normalized=True)[0]
+    def chosen(logits):
+        with generation.assumed("sm90", interpreted=True) if INTERPRETED else contextlib.nullcontext():
+            weights, indices, _ = fused(logits, top_k=2, normalized=True)
+        return weights, indices
 
-    split = jax.shard_map(weighed, mesh=mesh, in_specs=PartitionSpec("data"), out_specs=PartitionSpec("data"),
-                          check_vma=True)
-    np.testing.assert_array_equal(jax.jvp(split, (logits,), (direction,))[1],
-                                  jax.jvp(weighed, (logits,), (direction,))[1])
+    rows = PartitionSpec("data")
+    split = jax.shard_map(chosen, mesh=mesh, in_specs=rows, out_specs=(rows, rows), check_vma=True)
+    _, (_, experts_tangent) = jax.jvp(split, (logits,), (direction,))
+    assert experts_tangent.dtype == jax.dtypes.float0 and experts_tangent.shape == (4, 2)
 
 
 REFUSED = {

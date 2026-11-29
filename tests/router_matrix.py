@@ -11,6 +11,7 @@ float64 the truth. Interpreted off a GPU, as the case's GPU. What it serves is i
 the router asks it).
 """
 
+import contextlib
 import functools
 
 import generation_support
@@ -64,8 +65,10 @@ def _step(case: dict[str, str], kernel: str):
     experts = int(case["experts"])
 
     def routed(weight, x):
-        with (generation.assumed(case["generation"] if INTERPRETED else None, interpreted=INTERPRETED),
-              generation.chosen(router=kernel)):
+        # Natively the target in effect stays, a GPU tier part's prepare's among them.
+        assumed = (generation.assumed(case["generation"], interpreted=True) if INTERPRETED
+                   else contextlib.nullcontext())
+        with assumed, generation.chosen(router=kernel):
             (weights, indices), sown = module.apply({"params": {"kernel": weight}}, x,
                                                     mutable=[ROUTER_COLLECTION])
         (scores,) = sown[ROUTER_COLLECTION][ROUTER_SCORES]
@@ -85,18 +88,39 @@ def _step(case: dict[str, str], kernel: str):
     return step
 
 
+MARGIN = 1e-5
+"""The least float64 gap a drawn token keeps between its `top_k`-th and next score (`cutoff_gap`, as
+tests/test_router_source.py's draws keep theirs): float32's router and the float64 truth choose its experts
+alike, so check 1 charges no expert one arm chose and the other did not to arithmetic."""
+
+
+def cutoff_gap(logits: np.ndarray, top_k: int) -> float:
+    """The float64 softmax of `logits`' gap between its `top_k`-th score and the next."""
+    scores = np.exp(logits - logits.max())
+    ordered = -np.sort(-scores / scores.sum())
+    return float(ordered[top_k - 1] - ordered[top_k])
+
+
 def _drawn(case: dict[str, str]):
-    """A draw of `case`'s router kernel (its logits of unit scale), its tokens, the gates' and the scores'
-    cotangents and a direction of the kernel by seed."""
+    """A draw of `case`'s router kernel (its logits of unit scale), its tokens, each drawn until its choice
+    clears `MARGIN`, the gates' and the scores' cotangents and a direction of the kernel by seed."""
     experts = int(case["experts"])
+
+    top_k = int(case["top_k"])
 
     def draw(seed: int):
         # Host arrays, which the gate places: a GPU tier part's prepare holds a compile-only default device.
         rng = np.random.default_rng([14176, seed])
-        drawn = (rng.standard_normal((FEATURES, experts)) / np.sqrt(FEATURES),
-                 rng.standard_normal((*TOKENS, FEATURES)), rng.standard_normal((*TOKENS, experts)),
-                 rng.standard_normal((*TOKENS, experts)), rng.standard_normal((FEATURES, experts)))
-        return tuple(values.astype(np.float32) for values in drawn)
+        weight = (rng.standard_normal((FEATURES, experts)) / np.sqrt(FEATURES)).astype(np.float32)
+        tokens = []
+        while len(tokens) < np.prod(TOKENS):
+            token = rng.standard_normal(FEATURES).astype(np.float32)
+            if cutoff_gap(token.astype(np.float64) @ weight.astype(np.float64), top_k) >= MARGIN:
+                tokens.append(token)
+        drawn = (rng.standard_normal((*TOKENS, experts)), rng.standard_normal((*TOKENS, experts)),
+                 rng.standard_normal((FEATURES, experts)))
+        return (weight, np.stack(tokens).reshape(*TOKENS, FEATURES),
+                *(values.astype(np.float32) for values in drawn))
 
     return draw
 

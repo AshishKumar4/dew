@@ -686,10 +686,11 @@ def test_the_fused_router_holds_every_order(edge):
     kernel reads whole rows, so a mesh's automatic axis hands a router to XLA's arithmetic
     (`kernels.router.RouterCase.whole`), whose softmax holds its own contract
     (`test_an_expert_softmax_holds_every_order`)."""
+    # Natively the target in effect stays, a GPU tier part's prepare's among them.
     interpreted = interprets()
 
     def fused(logits):
-        with generation.assumed("sm90" if interpreted else None, interpreted=interpreted):
+        with generation.assumed("sm90", interpreted=True) if interpreted else contextlib.nullcontext():
             renormalized, _, scores = router.routed(logits, top_k=3, normalized=True)
             scored, _, _ = router.routed(logits, top_k=3, normalized=False)
         return jnp.concatenate([renormalized.ravel(), scored.ravel(), scores.ravel()])
