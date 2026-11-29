@@ -139,7 +139,7 @@ from dew.inference.tasks import (
 )
 from dew.lora import adapter_names
 from dew.mesh import batch_axes
-from dew.nn.backbones.layer_names import stacked_by_stage, staged_runs, stored_layers
+from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import (
     CONTEXT,
@@ -882,11 +882,13 @@ class Server:
         groups, source_shapes = packed_layout(model, variables)
         self._weight_groups.extend(groups)
         staged = tuple(name for name, tree in variables.items() if stacked_by_stage(tree))
-        sites = model.stage_sites(variables, 1) if staged and isinstance(model, StagedStacks) else ()
-        self._scanned = (sites, staged)
+        sites = (model.stage_sites(source_shapes, stage_count(source_shapes))
+                 if staged and isinstance(model, StagedStacks) else ())
+        self._scanned = (sites, staged, source_shapes)
+        self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
         layered = jax.eval_shape(functools.partial(stored_layers, model), source_shapes) if staged else (
             source_shapes)
-        self._source_shapes = jax.tree_util.tree_flatten_with_path(layered)[0]
+        self._layered_shapes = jax.tree_util.tree_flatten_with_path(layered)[0]
 
     def _prefill_apart(self, mesh: Mesh | None) -> None:
         """Prefill the admitted prompts on `mesh`, apart from the decoding mesh (`from_task`'s
@@ -1153,15 +1155,20 @@ class Server:
             raise ValueError("a server serves the run's end or a run's progress, as it was built; build it "
                              "from a task at a run's progress (LMObjective.policy) to serve a run's versions")
         # Each leaf read on its stored layer (a stage-local run's state cut back onto them), checked against
-        # the served leaf's layer and cast where it lies (`normalized`), then stacked as the served tree holds
-        # its runs (`resident`, row 14219): checked before they stack, a layer's rows of unlike dtypes
-        # (int32 beside float32) never promote into one float bank that reads as a float cast.
-        sites, staged = self._scanned
-        incoming = normalized(stored_layers(self.model, variables), self._source_shapes)
+        # the served leaf's layer and cast where it lies (`normalized`): checked before they stack, a layer's
+        # rows of unlike dtypes (int32 beside float32) never promote into one float bank that reads as a
+        # float cast. A served tree holding its runs stacked by stage (`resident`, row 14219, or a
+        # stage-local state's, over its stages) has the leaves laid out as it holds them (`restaged`: its
+        # runs stacked over its stages, the leaves it keeps on their layers left there), then checked
+        # against it whole, so a layout the rebuild misses is refused, never placed over another's.
+        sites, staged, served = self._scanned
+        incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
+        if staged:
+            incoming = normalized(restaged(sites, incoming, served, staged), self._source_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).
-        packed = pack_projections(staged_runs(sites, incoming, staged), self._weight_groups)
+        packed = pack_projections(incoming, self._weight_groups)
         self.variables = reloaded(packed, self.variables)
         if self.prefill_mesh is not None:
             self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)

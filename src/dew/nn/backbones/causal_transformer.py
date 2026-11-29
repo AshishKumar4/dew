@@ -1693,20 +1693,21 @@ class CausalTransformer(LinearProducts):
                         stage, rows = stage['layers_0'], 2
                     held = merge(held, jax.tree.map(
                         lambda leaf, rows=rows: jax.ShapeDtypeStruct(leaf.shape[rows:], leaf.dtype), stage))
-            for name, value in tree.items():
+            for name in tree:
                 layers = group_layers(name)
                 # A run of the one-stage scan that holds the layer under its name (a decode cache opened as
                 # the scan reads it, `decoder_cache.trunk_cache`), read where the run's view holds it, a
-                # periodic run's at the layer's position (`StackView.stored_at`).
+                # periodic run's at the layer's position, its row's axes dropped (`StackView.run_at`).
                 if name == bank or layers is None or len(layers) < 2 or index not in layers:
                     continue
                 span = (layers.start, len(layers))
-                found = StackView((span,), periods=(run_period(self.scan_keys, *span),)).stored_at(
-                    {name: value}, layer)
+                found = StackView((span,), periods=(run_period(self.scan_keys, *span),)).run_at(tree, layer)
                 if found is not None:
-                    keys, _ = found
-                    position = functools.reduce(lambda node, key: node[key], keys, {name: value})
-                    held = merge(held, jax.tree.map(functools.partial(shapes, drop=True), position))
+                    keys, rows = found
+                    position = functools.reduce(lambda node, key: node[key], keys, tree)
+                    held = merge(held, jax.tree.map(
+                        lambda leaf, rows=rows: jax.ShapeDtypeStruct(leaf.shape[len(rows):], leaf.dtype),
+                        position))
             if held:
                 variables[collection] = held
         return variables

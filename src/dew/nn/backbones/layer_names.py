@@ -12,6 +12,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax import traverse_util
 
 from dew._coordination import read_home
 from dew.batch import Variables, merge, thaw
@@ -231,22 +232,58 @@ def _banked(site, variables: Variables) -> bool:
                for tree in _below(variables, site.root).values())
 
 
-def staged_runs(sites: Sequence, variables: Variables,
-                collections: Collection[str] | None = None) -> Variables:
+def staged_runs(sites: Sequence, variables: Variables) -> Variables:
     """`variables` with the runs `sites` (`DecoderBank`s of one stage) declare stacked by stage
-    (`StackView.stage_form`) in each collection that holds a run whole below a site's namespace (of
-    `collections` where given, as a served store holds them: `Server.reload`): its parameters, a
-    quantization's scales and packed weights alike; a collection that holds part of a run (layers frozen by
-    index) stays on its layers. Each run's rows stack where they lie (`_stacked`), a record (a packed NVFP4
-    weight) field by field; the rows are left as they are, the caller's."""
+    (`StackView.stage_form`) in each collection that holds a run whole below a site's namespace: its
+    parameters, a quantization's scales and packed weights alike; a collection that holds part of a run
+    (layers frozen by index) stays on its layers. Each run's rows stack where they lie (`_stacked`), a record
+    (a packed NVFP4 weight) field by field; the rows are left as they are, the caller's."""
     stored = dict(variables)
     for site in sites:
         def staged(tree, view=site.view, namespace=site.namespace):
             return {name: _at(collection, namespace, functools.partial(_staged, view, name))
-                    if collections is None or name in collections else collection
                     for name, collection in tree.items()}
         stored = _at(stored, site.root, staged)
     return stored
+
+
+def restaged(sites: Sequence, variables: Variables, served: Variables,
+             collections: Collection[str]) -> Variables:
+    """`variables`, a store held a layer at a time (`stored_layers`'), laid out as `served` holds them
+    (`Server.reload`): in each of `collections`, each run `sites` declare stacked by stage
+    (`StackView.stage_form`, over the stages `served` stacks it over), but the leaves `served` keeps on a
+    run's layers apart from it, which stay there (a frozen base beside a one-stage state's trained leaves);
+    `stored_layers`' inverse over `served`'s form. A store `served` holds otherwise is returned as it is,
+    which the caller's check against `served` refuses."""
+    stored = dict(variables)
+    for site in sites:
+        held = _below(served, site.root)
+
+        def collections_at(tree, view=site.view, namespace=site.namespace, held=held):
+            return {name: _at(collection, namespace, functools.partial(
+                _restaged, view, name, _below(held.get(name, {}), namespace)))
+                    if name in collections else collection for name, collection in tree.items()}
+        stored = _at(stored, site.root, collections_at)
+    return stored
+
+
+def _restaged(view, collection: str, served, node):
+    """`node`, `collection`'s subtree where a stack is stored a layer at a time, laid out as `served`, its
+    subtree where the served store holds it, does (`restaged`)."""
+    if not isinstance(node, Mapping) or not isinstance(served, Mapping) or 'stages' not in served:
+        return node
+    kept, staged = {}, {}
+    for name, value in node.items():
+        if view.staged_keys(name) is None or not isinstance(value, Mapping):
+            kept[name] = value
+            continue
+        apart = {keys for keys, _ in mapped_leaves(served.get(name, {}))}
+        leaves = mapped_leaves(value)
+        if beside := {keys: leaf for keys, leaf in leaves if keys in apart}:
+            kept[name] = traverse_util.unflatten_dict(beside)
+        if stacked := {keys: leaf for keys, leaf in leaves if keys not in apart}:
+            staged[name] = traverse_util.unflatten_dict(stacked)
+    return {**kept, **view.stage_form(collection, staged, _stacked)}
 
 
 def _staged(view, collection: str, node):

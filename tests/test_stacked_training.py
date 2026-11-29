@@ -47,35 +47,49 @@ def test_a_banked_stores_blocks_step_as_the_literal_chunk_loop(layers, windows):
                     seeds=STACKING_SEEDS[layers, windows], truth_fn=literal(TRUTH, truth=True))
 
 
+def staged(variables):
+    """`variables` with the decoder's two like layers stacked by stage on one stage as a one-stage fit's state
+    holds them (`StackView.stage_form`, `dew.training.stages`), under `stages/layers_0_1`."""
+    (site,) = STACKED.stage_sites(variables, 1)
+    return {**variables, "params": site.view.stage_form("params", variables["params"], stacked_rows)}
+
+
+def staged_beside_frozen(variables):
+    """`variables` as a one-stage fit that trains the blocks' down projections alone holds them, joined
+    into its parameters: those stacked by stage (`staged`), every other leaf, the blocks' gate and up among
+    them, on its layer beside them, as its frozen base is held (`dew.training.stages`)."""
+    (site,) = STACKED.stage_sites(variables, 1)
+    params = dict(variables["params"])
+    layers = {name: dict(params[name]) for name in ("layers_0", "layers_1")}
+    trained = {name: {"mlp": {"down_proj": layer["mlp"]["down_proj"]}} for name, layer in layers.items()}
+    frozen = {name: {**layer, "mlp": {key: value for key, value in layer["mlp"].items()
+                                      if key != "down_proj"}} for name, layer in layers.items()}
+    stacked_trained = site.view.stage_form("params", trained, stacked_rows)
+    return {**variables, "params": {**params, **frozen, **stacked_trained}}
+
+
+STAGED = {"staged": staged, "beside-frozen": staged_beside_frozen}
+"""A one-stage state's stores: its run stacked by stage whole, and its trained leaves alone stacked beside
+the frozen ones on their layers, a block's leaves apart between them."""
+
+
 @attending("xla")
 @pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("store", STAGED)
 @pytest.mark.parametrize("loop", [None, Loop(2)], ids=["stack", "looped"])
-def test_a_one_stage_states_blocks_step_as_its_layers_do(loop):
+def test_a_one_stage_states_blocks_step_as_its_layers_do(loop, store):
     """A one-stage state holding the decoder's run stacked by stage (`StageLocal` on one stage, a one-stage
-    fit's), a looped block's among them, steps its first block in context where the stage's run holds it
-    (`StackView.stored_at`): its loss is the same weights' held a layer at a time, and its gradient reaches
-    the block (train 1527's review: the stored-layer seam looked under no `stages`, `no stored layer holds
-    layer 0`)."""
-    from dew.objectives.base import Ratio, Step
-
-    objective = LMObjective(STACKED.clone(loop=loop), LENGTH,
-                            adaptation=ChunkAdaptation(window=3, rate=0.05, layers=(0,)))
-    variables = objective.init(jax.random.key(0))
-    (site,) = objective.stage_sites(variables, 1)
-    staged = {**variables, "params": site.view.stage_form("params", variables["params"], stacked_rows)}
-    tokens = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (ROWS, LENGTH + 1)), jnp.int32)
-
-    def loss(params):
-        step = Step(jnp.asarray(0), jax.random.key(0), None)
-        statistics, _ = objective.loss(params, {"text": tokens}, step)
-        # A dense decoder's statistics, no router's terms beside them.
-        assert isinstance(statistics, Ratio)
-        return statistics.mean()[0]
-
-    value, gradient = jax.value_and_grad(loss)(staged)
-    assert float(value) == float(loss(variables))
-    block = site.view.stored_layer(gradient["params"], 0, "mlp")
-    assert any(float(jnp.abs(leaf).max()) > 0 for leaf in jax.tree.leaves(block))
+    fit's), whole or its trained leaves beside its frozen ones on their layers, a looped block's among them,
+    steps its blocks in context read and written where the state holds each leaf (`StackView.stored_layer`,
+    a block's leaves joined across the stage's run and its layer): each target's loss on par with the same
+    blocks stepped over their layers' store (check 1; train 1527's review: the stored-layer seam looked
+    under no `stages`, `no stored layer holds layer 0`, then not past a layer's own entry)."""
+    adaptation = ChunkAdaptation(window=(3, 6), rate=(0.1, 0.05), layers=(0, 1))
+    model = STACKED.clone(loop=loop)
+    assert_as_exact(jax.jit(stacked(adaptation, model, STAGED[store])), jax.jit(stacked(adaptation, model)),
+                    draw, f"{store} one-stage blocks of {'a looped' if loop else 'a'} stack",
+                    seeds=STACKING_SEEDS[(0, 1), (3, 6)],
+                    truth_fn=jax.jit(stacked(adaptation, TRUTH.clone(loop=loop))))
 
 
 @attending("xla")

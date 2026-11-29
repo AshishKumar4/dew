@@ -256,3 +256,49 @@ def test_a_reload_refuses_unlike_layers_before_its_runs_stack():
     unlike = {**first, "mlp": {**first["mlp"], "down_proj": {**first["mlp"]["down_proj"], "kernel": kernel}}}
     with pytest.raises(ValueError):
         server.reload({**incoming, "params": {**incoming["params"], "layers_0": unlike}})
+
+
+def mixed_store(model: CausalTransformer, variables) -> dict:
+    """`variables` as a one-stage fit that trains the blocks alone holds them, joined into its parameters: the
+    blocks stacked by stage (`StackView.stage_form`), every other leaf on its layer beside them, as its frozen
+    base is held (`dew.training.stages`)."""
+    from dew.nn.backbones.decoder_stack import stacked_rows
+
+    (site,) = model.stage_sites(variables, 1)
+    params = dict(variables["params"])
+    layers = [name for name in params if name.startswith("layers_")]
+    blocks = {name: {"mlp": params[name]["mlp"]} for name in layers}
+    frozen = {name: {key: value for key, value in params[name].items() if key != "mlp"} for name in layers}
+    stacked_blocks = site.view.stage_form("params", blocks, stacked_rows)
+    return {**variables, "params": {**params, **frozen, **stacked_blocks}}
+
+
+def pipelined_store(model: CausalTransformer, variables) -> dict:
+    """`variables` stacked over two pipeline stages, as a pipelined fit's state holds them
+    (`StackView.stage_form` over `stage_sites` at two stages)."""
+    from dew.nn.backbones.decoder_stack import stacked_rows
+
+    (site,) = model.stage_sites(variables, 2)
+    return {**variables, "params": site.view.stage_form("params", dict(variables["params"]), stacked_rows)}
+
+
+@pytest.mark.parametrize("held", [mixed_store, pipelined_store], ids=["beside-frozen", "two-stages"])
+def test_a_server_over_a_stacked_store_reloads_weights_held_a_layer_at_a_time(held):
+    """A server over a store holding its runs stacked by stage as a fit holds them, its blocks alone beside
+    its frozen leaves on their layers or its whole stack over two pipeline stages, reloads weights held a
+    layer at a time into its own layout (`layer_names.restaged`) and draws what a task over those weights
+    draws (a confirm review of train 1527's fixes: the reload stacked every layer whole on one stage, which
+    the first store refused and the second placed over its own banks)."""
+    from dew.inference.serving import Server
+
+    model = attention_stack()
+    variables = jax.device_get(nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))))
+    sampling = Sampling(temperature=0, eos_token_ids=EOS)
+    server = Server.from_task(TextGeneration(model, held(model, variables), RunProcessor(Digits()),
+                                             sampling=sampling), slots=2, capacity=64)
+    assert "stages" in server.variables["params"], list(server.variables["params"])
+    other = jax.device_get(nn.unbox(model.init(jax.random.key(1), jnp.ones((1, 2), jnp.int32))))
+    server.reload(other)
+    alone = TextGeneration(model, other, RunProcessor(Digits()), sampling=sampling)
+    for index, (prompt, budget) in enumerate(zip(PROMPTS[:2], BUDGETS[:2], strict=True)):
+        assert_same_draws(server([prompt], budget, key=index)[0], alone(prompt, budget, key=index))
