@@ -1,5 +1,5 @@
-"""The MoE router's check-1 matrix (tests/kernel_matrix.py): a softmax router's choice and weights over a decode
-step's tokens on the fused kernel on par with XLA's router.
+"""The MoE router's check-1 matrix (tests/kernel_matrix.py): a softmax router's choice and weights over a
+decode step's tokens on the fused kernel on par with XLA's router.
 
 Its cells run generation.CHOICES' `router` (`kernels.router.ROUTER`): `moe.Router` as an MoE layer calls it,
 its kernel named (`generation.chosen`, 'fused'), its chosen experts weighed by their logits' softmax or by

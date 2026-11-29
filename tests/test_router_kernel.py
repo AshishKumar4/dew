@@ -1,11 +1,12 @@
-"""The MoE router's fused kernel (`dew.nn.kernels.router`, row 14176): a softmax router's choice and weights in one
-Mosaic GPU launch, as `moe.Router` takes it where its selector or a block names it. Its routing on par with
-XLA's router (the matrix's cases, interpreted as their GPUs), its ties broken as XLA's top-k breaks them, its
-refusal of a router that chooses or weighs otherwise, and its one launch compiled for an H100 and an A100
-without a spill."""
+"""The MoE router's fused kernel (`dew.nn.kernels.router`, row 14176): a softmax router's choice and weights
+in one Mosaic GPU launch, as `moe.Router` takes it where its selector or a block names it. Its routing on
+par with XLA's router (the matrix's cases, interpreted as their GPUs), its ties broken as XLA's top-k breaks
+them, its refusal of a router that chooses or weighs otherwise, and its one launch compiled for an H100 and
+an A100 without a spill."""
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 import router_matrix
 from generation_support import COMPILES_ON_CPU, interprets
@@ -32,7 +33,7 @@ def routed(module: Router, variables, x, kernel: str):
     with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
           generation.chosen(router=kernel), generation.routes() as found):
         weights, indices = module.apply(variables, x)
-    return weights, indices, {(route.choice, route.kernel) for route in found}
+    return np.asarray(weights), np.asarray(indices), {(route.choice, route.kernel) for route in found}
 
 
 TIES = {

@@ -116,13 +116,14 @@ def _differentiated(top_k: int, normalized: bool):
         (logits,), (direction,) = primals, tangents
         weights, indices, scores = rule(logits)
         scores_tangent = categorical.softmax_tangent(scores, direction)
-        weights_tangent = (categorical.softmax_tangent(weights, jnp.take_along_axis(direction, indices, axis=-1))
-                           if normalized else jnp.take_along_axis(scores_tangent, indices, axis=-1))
+        chosen = jnp.take_along_axis(direction if normalized else scores_tangent, indices, axis=-1)
+        weights_tangent = categorical.softmax_tangent(weights, chosen) if normalized else chosen
         return (weights, indices, scores), (weights_tangent, np.zeros(indices.shape, jax.dtypes.float0),
                                             scores_tangent)
 
-    rule = declared_tangent(KernelGlue(), value, tangent)
-    return contracted("test_the_fused_router_holds_every_order")(rule)
+    rule = contracted("test_the_fused_router_holds_every_order")(
+        declared_tangent(KernelGlue(), value, tangent))
+    return rule
 
 
 def _launch(logits: jax.Array, top_k: int, normalized: bool):
@@ -181,8 +182,8 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool):
 
 
 def _laid(values: jax.Array, layout, interpret: bool) -> jax.Array:
-    """`values`, an iota's or a constant's, in `layout`, the one the arrays it meets hold; interpreted, as they
-    are."""
+    """`values`, an iota's or a constant's, in `layout`, the one the arrays it meets hold; interpreted, as
+    they are."""
     return values if interpret else plgpu.layout_cast(values, layout)
 
 
@@ -221,6 +222,6 @@ def _total(values: jax.Array, held, interpret: bool) -> jax.Array:
         for half, limb in enumerate(pair):
             plgpu.store(held.at[half, pl.ds(0, LANES)], limb, optimized=False)
         mosaic.synced(interpret)
-        later = tuple(jnp.where(lane < lanes_on, read(half, lanes_on), zero) for half in (0, 1))
-        pair = renormalized_sum(pair, later)
+        pair = renormalized_sum(pair, (jnp.where(lane < lanes_on, read(0, lanes_on), zero),
+                                       jnp.where(lane < lanes_on, read(1, lanes_on), zero)))
     return jnp.sum(jnp.where(lane == 0, pair[0] + pair[1], zero))
