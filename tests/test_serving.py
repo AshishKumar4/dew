@@ -338,11 +338,13 @@ def test_a_task_places_loaded_weights_on_the_default_device_as_its_compute_reads
     # Committed there, so a call made outside the context runs on them rather than moving them.
     assert all(leaf.committed for leaf in jax.tree.leaves(placed))
     from dew.nn.backbones.layer_names import stored_layers
+    from dew.nn.projections import unpacked
 
     cast = decoding_storage(bound.model, bound.variables)
-    # Each run held as its scan reads it (`resident`), read back on its layers.
-    for leaf, host in zip(jax.tree.leaves(stored_layers(bound.model, placed)), jax.tree.leaves(cast),
-                          strict=True):
+    # Each run held as its scan reads it with its projections packed in its bank (`resident`), read back as
+    # the model's own tree on its layers.
+    layered = stored_layers(bound.model, unpacked(bound.model, placed))
+    for leaf, host in zip(jax.tree.leaves(layered), jax.tree.leaves(cast), strict=True):
         assert leaf.dtype == host.dtype
         np.testing.assert_array_equal(np.asarray(leaf), host)
     assert jnp.dtype(jnp.bfloat16) in {leaf.dtype for leaf in jax.tree.leaves(placed)}
@@ -2390,8 +2392,10 @@ def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache, weights
                      if weights == "host" else scanned_store(model, {"params": params}))
         _, made = model.apply(variables, 2, method=CausalTransformer.init_cache, mutable=["cache"])
         cache = offloaded(made["cache"], model.kv_cache)
-        logits, _ = model.apply({**variables, "cache": cache}, arguments[-1], decode=True, mutable=["cache"])
-        return logits
+        # The step's cache returned beside its logits, so its writes back where the bank lies stay live.
+        logits, written = model.apply({**variables, "cache": cache}, arguments[-1], decode=True,
+                                      mutable=["cache"])
+        return logits, written["cache"]
 
     shapes = [jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for leaf in leaves]
     compile_programs({"decode": (decoded, [*shapes, jax.ShapeDtypeStruct((2, 4), jnp.int32)])}, "sm80")

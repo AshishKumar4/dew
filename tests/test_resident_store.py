@@ -4,12 +4,14 @@ reads and writes where they lie (row 14219), drawing what the stack run unrolled
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import decoder
+from model_support import Digits, decoder
 from serving_support import assert_same_draws, stacked_runs
-from test_serving import BUDGETS, DELTA_NET, PROMPTS, VOCAB, hybrid_model, hybrid_task
+from test_serving import BUDGETS, DELTA_NET, EOS, PROMPTS, VOCAB, hybrid_model, hybrid_task
 
+from dew.inference import RunProcessor, TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.sampling import Sampling
 
@@ -91,6 +93,51 @@ def test_layers_quantized_alternately_draw_scanned_what_they_draw_unrolled():
         assert_same_draws(mine, theirs)
 
 
+def test_a_run_stacked_by_its_period_keeps_it_once_its_positions_pack_alike():
+    """A store whose first and third layers hold their attention's projections packed (`qkv_proj`) and whose
+    others hold them apart stacks as one run of period two, and a task's resident store packs the other
+    position's group in its bank (`projections.packed_owned`), so its two positions come to hold alike: the
+    scan still reads the run by the period it was stacked by (`StackView.layer_structures`), drawing what the
+    stack run unrolled draws."""
+    from dew.nn.kernels import generation
+    from dew.nn.projections import declared_groups, pack_projections
+
+    model = attention_stack()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    alternate = [group for group in declared_groups(model, variables)
+                 if group.packed == "qkv_proj" and group.path[0] in ("layers_0", "layers_2")]
+    bound = TextGeneration(model, pack_projections(variables, alternate), RunProcessor(Digits()),
+                           sampling=Sampling(temperature=0, eos_token_ids=EOS))
+    scanned = [bound(prompt, budget, key=index)
+               for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    with generation.chosen(layer_scan="plain"):
+        for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+            assert_same_draws(bound(prompt, budget, key=index), scanned[index])
+
+
+def test_a_one_stage_store_beside_its_frozen_base_runs_unrolled_with_the_base():
+    """A one-stage store holding an adapter's factors stacked as the scan reads them and its frozen base on
+    its stored layers (a one-stage LoRA run's state joined into its parameters, `dew.training.stages`) runs
+    unrolled with each layer's base beside its cut factors (`layer_names.on_layers`): what the same factors
+    held a layer at a time compute, bit for bit, one program over one tree."""
+    from dew.batch import FROZEN, merge
+    from dew.lora import LoRA
+    from dew.nn.backbones.decoder_stack import stacked_rows
+    from dew.nn.kernels import generation
+
+    model = attention_stack()
+    tokens = jnp.ones((1, 4), jnp.int32)
+    adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(model, model.init(jax.random.key(0), tokens),
+                                                                 key=1)
+    factors, frozen = adapter.variables["params"], adapter.variables[FROZEN]
+    (site,) = adapter.model.stage_sites({"params": merge(factors, frozen)}, 1)
+    staged = site.view.stage_form("params", dict(factors), stacked_rows)
+    with generation.chosen(layer_scan="plain"):
+        split, whole = (jax.jit(adapter.model.apply)({"params": merge(held, frozen)}, tokens)
+                        for held in (staged, factors))
+    np.testing.assert_array_equal(np.asarray(split), np.asarray(whole))
+
+
 def test_a_generation_from_an_unpacked_one_stage_store_packs_its_runs_in_their_banks():
     """A generation over a store holding its runs stacked as one stage's scan reads them, unpacked (a
     one-stage `fit`'s state, `layer_names.scanned_store`'s), packs its runs' projection groups at their
@@ -109,19 +156,22 @@ def test_a_generation_from_an_unpacked_one_stage_store_packs_its_runs_in_their_b
                       generate(model, variables, [[1, 2, 3, 4]], 6, key=0, sampling=greedy))
 
 
-def test_a_rule_quantizing_one_member_of_a_run_packs_no_group_of_its_bank():
-    """A quantization whose rule selects a run's queries alone (`layers_[0-9_]+/self_attn/q_proj`) packs no
-    QKV of the run where its store holds it stacked as its scan reads it, as where it holds the run a layer
-    at a time, and packs its MLP's gate and up, which no rule selects: its rules read at each layer's own
-    path, which they name, not at its bank's (`stages/...`), which none does
-    (`projections._selected_alike`)."""
+def test_a_rule_quantizing_one_layers_queries_packs_no_qkv_of_its_runs_bank():
+    """A quantization whose rule selects one later layer's queries alone (`layers_3/self_attn/q_proj`) keeps
+    that layer's QKV apart where its store holds the run a layer at a time, the other layers' packing; where
+    the store holds the run stacked as its scan reads it, one bank of the four layers, it packs no QKV of the
+    bank, whose every layer packs at once, and packs its MLP's gate and up, which no rule selects: its rules
+    read at each of the bank's layers' own paths, which they name, not at the bank's (`stages/...`), which
+    none does, nor at its first layer's alone (`projections._selected_alike`)."""
     pytest.importorskip("qwix")
     from dew.nn.backbones.layer_names import scanned_store
     from dew.nn.projections import pending
     from dew.quantization import Quantization
 
-    model = Quantization(patterns=("layers_[0-9_]+/self_attn/q_proj",)).apply(attention_stack())
+    model = Quantization(patterns=("layers_3/self_attn/q_proj",)).apply(attention_stack())
     variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    packed = [{group.packed for group in pending(model, store)}
-              for store in (variables, scanned_store(model, variables))]
-    assert packed == [{"gate_up_proj"}] * 2, packed
+    (site,) = model.stage_sites(variables, 1)
+    assert site.view.groups == ((0, 4),), site.view.groups
+    layered = {(group.path[0], group.packed) for group in pending(model, variables)}
+    assert {name for name, packed in layered if packed == "qkv_proj"} == {"layers_0", "layers_1", "layers_2"}
+    assert {group.packed for group in pending(model, scanned_store(model, variables))} == {"gate_up_proj"}

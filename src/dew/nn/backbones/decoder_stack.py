@@ -48,7 +48,7 @@ from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart
 from ..residuals import RESIDUALS
 from ..sharding import constrained, microbatched, microbatches, pipeline_stage, pipeline_stages
 from .decoder_block import DecoderBlock, RematPolicy, scanned_remat
-from .layer_names import array_rows, group_layers, group_name, layer_index, stage_count
+from .layer_names import array_rows, group_layers, group_name, layer_index, on_layers, stage_count
 from .layer_plan import LayerSpec, run_period
 
 Block = Callable[[int, str], DecoderBlock]
@@ -1333,8 +1333,10 @@ class StackView:
         at its position of the period the store stacked the run by
         (`layers_0_3/layers_1`), its stacking axes off: as layers a checkpoint
         quantizes differently, or adapts in part or at their own ranks (a LoRA
-        rank pattern), differ, so a stacked run is read in the period it was
-        stacked by. A banked run stays the run its store holds (`bank_sites`),
+        rank pattern), differ. A stacked run is read in the period it was
+        stacked by, each position apart, however alike its positions have come
+        to be held since (a projection group packed in one position's bank,
+        `projections.packed_owned`). A banked run stays the run its store holds (`bank_sites`),
         each of its layers read as its first, so rows it holds unlike are
         refused by name where they stack (`StackView.stack`); a decode cache
         opened as the scan reads it (`decoder_cache.trunk_cache`) keeps the runs
@@ -1367,8 +1369,13 @@ class StackView:
             stacked = {collection: runs[name] for collection, runs in staged.items() if name in runs}
             period = _stacked_period(stacked.values())
             for index in range(run.start, min(run.stop, layers)):
+                offset = f'layers_{(index - run.start) % period}'
+                if period > 1:
+                    # The position it is stored at, which keeps the period the run was stacked by where its
+                    # positions have come to hold alike (a projection group packed in one position's bank).
+                    banks[index] += (f'{name}/{offset}',)
                 for collection, tree in stacked.items():
-                    position = tree if period == 1 else tree.get(f'layers_{(index - run.start) % period}')
+                    position = tree if period == 1 else tree.get(offset)
                     if position is not None:
                         # The stage's index and the run's layers (a position's repeats) lead (`staged_shape`).
                         own[index].append((collection, *held(position, 2)))
@@ -1881,13 +1888,14 @@ def on_stored_layers[M: nn.Module, **P, R](method: Callable[Concatenate[M, P], R
                                            ) -> Callable[Concatenate[M, P], R]:
     """`method` reading a stack's store on the stored layers `view` stacks: the collections `staged` hold
     each run stacked by stage (`StackView.stage_form`), and `formed` as the view's scan reads it
-    (`StackView.formed`, a decode cache opened so), each run's rows cut back onto its layers on the way in
-    (`StackView.layer_form`, `StackView.unstack`) and stacked again as they were held on the way out
+    (`StackView.formed`, a decode cache opened so), each run's rows cut back onto its layers on the way in,
+    joined by what each layer holds apart from its run (`layer_names.on_layers`, `StackView.unstack`: a frozen
+    base beside a one-stage state's adapter factors), and stacked again as they were held on the way out
     (`stage_form`, `StackView.stack`), so the call reads the one store, held once, and keeps no copy of it:
     a model off the mesh its stage-local store was stacked for (`off_stages`), and a call that runs the
     stack unrolled over a one-stage store (`decoder_stages`), alike."""
     def layered(variables):
-        cut = {name: view.layer_form(tree, array_rows) if name in staged else tree
+        cut = {name: on_layers(view, tree, array_rows) if name in staged else tree
                for name, tree in variables.items() if name not in formed}
         return {**cut, **view.unstack({name: tree for name, tree in variables.items() if name in formed})}
 

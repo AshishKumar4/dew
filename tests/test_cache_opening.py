@@ -149,6 +149,17 @@ def test_a_stage_local_stores_cache_opens_as_its_scan_reads_it_as_its_decode_ope
     assert_opens_as_it_decodes(scanned, staged)
 
 
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_loops_block_opens_its_cache_as_its_scan_reads_it_after_its_preludes_layer():
+    """A scanned looped stack over weights held a layer at a time, a prelude layer of its own before its
+    block's run, opens its block's cache as the scan reads it, under the run's name, as its decode over none
+    opens it after opening the prelude's layer, and as its prefill and step leave it (row 14219): the
+    block's opening reads what the cache holds of its own runs, not the prelude's entry."""
+    model = tiny(num_layers=6, max_seq_len=16, loop=Loop(2, layers=(1, 4)))
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, PROMPT), jnp.int32)))
+    assert_opens_as_it_decodes(model, variables)
+
+
 @pytest.mark.parametrize("kind", ["attention", "mla", "recurrent"])
 def test_prediction_depths_open_their_caches_as_their_steps_write_them(kind):
     """A decoder's prediction depths open their caches apart from the trunk's (`init_mtp_cache`), tracing no

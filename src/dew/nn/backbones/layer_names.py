@@ -198,7 +198,7 @@ def stored_layers(model, variables: Variables, *, banks: bool = False) -> Variab
     stored = dict(variables)
     for site in sites:
         def layered(node, view=site.view):
-            return _with_apart(node, view.layer_form(node, cut)) if held(node) else node
+            return on_layers(view, node, cut) if held(node) else node
 
         def collections(tree, namespace=site.namespace, layered=layered):
             return {name: _at(collection, namespace, layered) for name, collection in tree.items()}
@@ -296,9 +296,13 @@ def stacked_by_stage(tree: Mapping) -> bool:
                                    for child in tree.values())
 
 
-def _with_apart(node: Mapping, layers: dict) -> dict:
-    """`layers`, `node` with its runs cut onto their layers (`StackView.layer_form`), each cut layer joined
-    by what `node` held of it apart from its run (a DEX layer's own parameters beside a bank)."""
+def on_layers(view, node: Mapping, cut) -> dict:
+    """`node`, a collection's subtree where a stack is stored, with `view`'s runs cut onto their layers by
+    `cut` (`StackView.layer_form`), each cut layer joined by what `node` holds of it apart from its run: a
+    DEX layer's own parameters beside a bank, a frozen base beside a one-stage state's adapter factors
+    (`dew.training.stages`). What a reader by layer name reads (`stored_layers`), and a call that runs the
+    stack unrolled (`decoder_stack.on_stored_layers`)."""
+    layers = view.layer_form(node, cut)
     return {name: merge(node[name], tree) if name in node and tree is not node[name] else tree
             for name, tree in layers.items()}
 
