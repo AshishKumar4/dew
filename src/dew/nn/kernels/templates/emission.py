@@ -13,9 +13,11 @@ kernel emits."""
 import collections
 import dataclasses
 import functools
+import itertools
 import math
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
+from types import MappingProxyType
 from typing import NamedTuple
 
 import jax
@@ -82,6 +84,10 @@ class Emitted:
     takes on any path its data may take: a copy's either way, a load, a store, a read or a swap of a ref, an
     atomic update, a TPU core's copy (`_Counting.equation`): the buffers a launch moves, each once, its
     compulsory bytes where it states none (`launch_work`; audit C3, row 14238)."""
+    ctas: int = 1
+    """The CTAs of the cluster a program of the count is (`emitted`'s `cluster`), its roles each CTA's
+    warpgroups at its place in the cluster: what one CTA alone issues (a pair's leader's products) counted
+    once, what each issues (its rows' finish) each's (row 14275)."""
 
     @functools.cached_property
     def fixed(self) -> Work:
@@ -111,17 +117,18 @@ class Emitted:
                 + unit(self.tiled) * (programs if tiles is None else tiles))
 
     def read(self, at: int, steps: float, programs: int, tiles: float) -> float:
-        """The bytes a launch's copies read of the buffer at `at` (`Work.device_reads`): its walk's reads, the
-        most a walking warpgroup's reads a step its `steps` times (`issued`'s count of them all), shared among
-        its buffers as its walking warpgroups' reads a step together are (a role copying a buffer another
-        does not adds none of its reads to it: the review of k01-86); its reads outside its walks each of its
-        `programs`', and a tile's its `tiles` times."""
+        """The bytes a launch's copies read of the buffer at `at` (`Work.device_reads`): its walk's reads,
+        each walking warpgroup's reads of it a step its own steps' times, its equal share of `steps`
+        (`cost.Stated` counts every consumer's steps, its walking warpgroups' together), so a role copying a
+        buffer another does not adds none of its reads or steps to it (the review of k01-86; Train 1527's
+        review, K-F2: the busiest role's reads at every step, shared by the roles' read ratio, read a 512-byte
+        row one role copied once a step as 683 bytes); its reads outside its walks each of its `programs`',
+        and a tile's its `tiles` times."""
         def of(work: Work) -> float:
             return work.device_reads[at] if at < len(work.device_reads) else 0.0
 
         stepped = [step for step in self.stepped if step is not None]
-        each = [sum(step.device_reads) for step in stepped]
-        walked = max(each, default=0.0) * steps * sum(map(of, stepped)) / sum(each) if sum(each) else 0.0
+        walked = sum(map(of, stepped)) * steps / len(stepped) if stepped else 0.0
         return walked + of(self.fixed) * programs + of(self.tiled) * tiles
 
     def paths(self, steps: float, tiles: float = 1) -> tuple[Chain, ...]:
@@ -163,7 +170,8 @@ class Role:
 
 
 def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: Sequence[int] = (),
-            forms: Mapping | None = None, issued: float = 1.0) -> Emitted:
+            forms: Mapping | None = None, issued: float = 1.0,
+            cluster: Mapping[Hashable, int] = MappingProxyType({})) -> Emitted:
     """`body`, a kernel's jaxpr (its `mpmd_map`'s or its `pallas_call`'s), as each of a program's
     `warpgroups` warpgroups along `axis` runs it (`Emitted`; a program of one, no axis, a TPU's or an
     mma.sync family's). Its operands at the indices `device` are refs in device memory, each read and write
@@ -173,21 +181,28 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     answers waits for what another warpgroup or an earlier trip of a loop lands on it (a producer's copies, a
     pipelined walk's next step's, `_Arrivals`), its roles counted again where a first count found any (row
     4123). The work a consumer's share issues only where it meets its group's rows (`derivatives.Issued`)
-    counts at `issued`, the share of its steps whose share does (`Stated.issued`'s, `_Counting.cond`)."""
+    counts at `issued`, the share of its steps whose share does (`Stated.issued`'s, `_Counting.cond`). A
+    program of a `cluster` (its CTAs along each of its axes, a core map's) counts each CTA's warpgroups at
+    its place in the cluster, its roles the cluster's (`Emitted.ctas`): what one CTA alone issues (a pair's
+    leader's products) counted once, what each issues (its rows' finish) each's (row 14275)."""
     values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
               for at, var in enumerate(body.invars)]
     shared = _Shared(forms, _Arrivals(), layouts(body) if forms in _KERNEL_FORMS.values() else {}, issued)
+    # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
+    places = [{**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
+              for cta in itertools.product(*map(range, cluster.values())) for index in range(warpgroups)]
 
     def counted() -> list[Role]:
         roles = []
-        for index in range(warpgroups):
-            counting = _Counting(axis, index, shared)
+        for place in places:
+            counting = _Counting(place, shared)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled))
         return roles
 
     roles = counted()
-    return Emitted(tuple(counted() if shared.arrivals.collected() else roles), frozenset(shared.touched))
+    return Emitted(tuple(counted() if shared.arrivals.collected() else roles), frozenset(shared.touched),
+                   math.prod(cluster.values()))
 
 
 _DEVICE = object()
@@ -699,17 +714,16 @@ counted at either parity and their mean taken."""
 
 
 class _Counting:
-    """A walk of a jaxpr as warpgroup `index` along `axis` runs it: its work outside its walks (`fixed`)
-    and a step of each walk (`walks`), each scalar its index's arithmetic decides held concretely; within
-    `loops` loops where it starts (a conditional's branch, `cond`), and as warp `warp` (its axis and index)
-    of its warpgroup's warps where it is one's (`warps`); what every count of its body shares `shared`'s
-    (`_Shared`)."""
+    """A walk of a jaxpr as a warpgroup at `places` runs it (its concrete index along each axis it holds
+    one on: its own along its warpgroups' axis, its CTA's along a cluster's, its warp's among its
+    warpgroup's where it is one's, `warps`): its work outside its walks (`fixed`) and a step of each walk
+    (`walks`), each scalar its indices' arithmetic decides held concretely; within `loops` loops where it
+    starts (a conditional's branch, `cond`); what every count of its body shares `shared`'s (`_Shared`)."""
 
-    def __init__(self, axis: str | None, index: int, shared: _Shared, *, loops: int = 0,
-                 warp: tuple | None = None, lanes: int | None = None,
-                 hoisted: dict[tuple, Work] | None = None, sites: Sequence = (), guaranteed: bool = True,
-                 issuing: bool | None = None):
-        self.axis, self.index, self.warp, self.shared = axis, index, warp, shared
+    def __init__(self, places: Mapping[Hashable, int], shared: _Shared, *, loops: int = 0,
+                 lanes: int | None = None, hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
+                 guaranteed: bool = True, issuing: bool | None = None):
+        self.places, self.shared = places, shared
         # Whether its consumer's share issues its products, where an arm of a conditional on it holds it
         # (`cond`, `_ISSUED`): a predicate of the same share within the arm its known value (`marked`).
         self.issuing = issuing
@@ -917,6 +931,12 @@ class _Counting:
             return [self.place(params["axis_name"])]
         if primitive is lax.convert_element_type_p and values[0] is _ISSUED:
             return [_ISSUED]
+        if (primitive is lax.convert_element_type_p and isinstance(values[0], _Place | _Same)
+                and equation.invars[0].aval.dtype == params["new_dtype"]):
+            # Its own dtype (a weak type made strong, which computes nothing): its operand's place or bound
+            # as it holds it, so a guard reading a weak counter (`index + 1 < trips`, jnp's promotion against
+            # a strong stop) is read at the trip's place (Train 1527's review, K-F3: undecided, both arms).
+            return [values[0]]
         if (primitive in programs.SCALAR_FOLDED and values and (operands := programs.admitted(
                 values, [atom.aval.dtype for atom in equation.invars])) is not None):
             if primitive is lax.convert_element_type_p:
@@ -1042,10 +1062,10 @@ class _Counting:
         return self.run(params["call_jaxpr"], values, static=given)
 
     def place(self, name) -> int | None:
-        """The concrete index along axis `name`: its warp's among its warpgroup's warps (`warp`), its
-        warpgroup's along `axis`; None along any other."""
-        found = dict([(self.axis, self.index), *([self.warp] if self.warp is not None else [])])
-        return next((index for axis, index in found.items() if name in (axis, (axis,))), None)
+        """The concrete index along axis `name` (or a tuple of it alone) where the count holds one
+        (`places`); None along any other."""
+        held = name[0] if isinstance(name, tuple) and len(name) == 1 else name
+        return self.places.get(held) if not isinstance(held, tuple) else None
 
     def scoped(self, equation, values: list, given: list[bool]) -> list:
         """A scope (`run_scoped`): its operands the refs its body closes over, its constants where it holds
@@ -1081,9 +1101,9 @@ class _Counting:
                 counter, start, stop, bound = ranged
                 inputs[len(consts) + counter] = _Place(at, start, stop, parity, consulted=consulted)
                 inputs[len(consts) + bound] = stop
-            trial = _Counting(self.axis, self.index, self.shared, loops=len(self.loops) + 1, warp=self.warp,
-                              lanes=self.lanes, hoisted=self.hoisted, sites=self.sites,
-                              guaranteed=self.guaranteed, issuing=self.issuing)
+            trial = _Counting(self.places, self.shared, loops=len(self.loops) + 1, lanes=self.lanes,
+                              hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
+                              issuing=self.issuing)
             trial.run(body, inputs, static=static)
             if landing:
                 self.shared.arrivals.left(trial.landing)
@@ -1091,7 +1111,7 @@ class _Counting:
 
         # Its condition's accesses (a condition reading a buffer, `Emitted.touched`), its work none of a
         # trip's counted.
-        _Counting(self.axis, self.index, self.shared, warp=self.warp, lanes=self.lanes, sites=self.sites,
+        _Counting(self.places, self.shared, lanes=self.lanes, sites=self.sites,
                   issuing=self.issuing).run(params["cond_jaxpr"],
                                             [*held[:params["cond_nconsts"]], *([None] * carry)])
         # A trip whose count read nothing of its place (`_Place.consulted`) is every trip: its count holds the
@@ -1117,10 +1137,11 @@ class _Counting:
                          else found.work)
                 self.fixed = self.fixed + (_unread(taken) if unread else taken) + repeated(found.work, -1)
         elif "at" in consulted:
-            # Its first and last trips' accesses, which no count of its work takes (a buffer its first trip
-            # alone reads: the review of k01-86).
-            for at in _PLACES[1:]:
-                trip(at, 0, landing=False)
+            # Its first and last trips' accesses at either parity, which no count of its work takes (a buffer
+            # its first trip alone reads: the review of k01-86; one its odd last trip alone reads: Train
+            # 1527's review, K-F3).
+            for at, parity in itertools.product(_PLACES[1:], (0, 1)):
+                trip(at, parity, landing=False)
 
     def warps(self, equation, values: list, given: list[bool]) -> None:
         """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`: tcgen05's load and
@@ -1139,7 +1160,7 @@ class _Counting:
                     for var, held in zip(inner.invars, captured, strict=True)]
         for warp in range(count):
             # Each warp's static work its own (its instructions), its sites marked by its warp.
-            counted = _Counting(self.axis, self.index, self.shared, loops=len(self.loops), warp=(name, warp),
+            counted = _Counting({**self.places, name: warp}, self.shared, loops=len(self.loops),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
                                 guaranteed=self.guaranteed, issuing=self.issuing)
@@ -1243,9 +1264,9 @@ class _Counting:
             # Inside a loop its arms' hoisted work leaves the loop with every trip's (shared); outside every
             # loop an arm's stays in the arm (its own), under the arms' envelope with the arm's other work.
             # An arm of a share's issue holds whether it issues (the idle arm first).
-            trial = _Counting(self.axis, self.index, self.shared, loops=len(self.loops), warp=self.warp,
-                              lanes=self.lanes, hoisted=self.hoisted if self.loops else {}, sites=self.sites,
-                              guaranteed=False, issuing=bool(arm) if index is _ISSUED else self.issuing)
+            trial = _Counting(self.places, self.shared, loops=len(self.loops), lanes=self.lanes,
+                              hoisted=self.hoisted if self.loops else {}, sites=self.sites, guaranteed=False,
+                              issuing=bool(arm) if index is _ISSUED else self.issuing)
             trial.run(branch, operands, static=given[1:])
             if self.loops:
                 self.shared.arrivals.left(trial.landing)
@@ -1743,11 +1764,27 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
 
 
 def launch_programs(kernel) -> int:
-    """The programs launched by `kernel` (`mpmd_map` or `pallas_call`), its grid's product."""
+    """The programs launched by `kernel` (`mpmd_map` or `pallas_call`), each a multiprocessor's: its grid's
+    product, a core map's each cluster's CTAs (`_cluster`; its grid's clusters, as Mosaic GPU launches them,
+    the CUDA grid its grid times its cluster)."""
+    return math.prod(_grid(kernel)) * math.prod(_cluster(kernel).values())
+
+
+def _grid(kernel) -> tuple[int, ...]:
+    """A kernel equation's grid: a core map's (its clusters), a `pallas_call`'s."""
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
-        return math.prod(mesh.grid)
-    return math.prod(kernel.params["grid_mapping"].grid)
+        return tuple(mesh.grid)
+    return tuple(kernel.params["grid_mapping"].grid)
+
+
+def _cluster(kernel) -> dict[str, int]:
+    """A kernel equation's cluster, its CTAs along each of its axes by name (a core map's); none for a
+    `pallas_call`."""
+    if kernel.primitive is not mpmd.mpmd_map_p:
+        return {}
+    (mesh,) = kernel.params["meshes"]
+    return dict(zip(mesh.cluster_names, mesh.cluster, strict=True))
 
 
 def _buffers(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
@@ -1783,21 +1820,25 @@ def launch_work(kernel, stated: Stated) -> Work:
 def _launched(kernel, stated: Stated) -> "Launched":
     """`launch_work`'s work, and the warps a program's issue spreads over (`warps_of`)."""
     forms = forms_of(kernel.params["compiler_params"])
-    programs = launch_programs(kernel)
     body = _body(kernel)
     # The share of its walk's steps whose consumer's share issues its products, each where it states none.
     share = 1.0 if stated.issued is None or not stated.steps else stated.issued / stated.steps
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
-        counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share)
+        counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
+                          cluster=_cluster(kernel))
     else:
         counted = emitted(body, 1, None, forms=forms, issued=share)
+    # Its programs as its count's: a cluster's CTAs one program of the count (`Emitted.ctas`), each CTA a
+    # multiprocessor's program (`launch_programs`).
+    programs = math.prod(_grid(kernel))
 
     def issued(field: str) -> float:
         return counted.issued(lambda work: getattr(work, field), stated.steps, programs, stated.tiles)
 
-    # The steps on its critical path: its longest program's walk where it states one, else their mean.
-    walked = stated.steps / programs if stated.longest is None else stated.longest
+    # The steps on its critical path: its longest program's walk where it states one, else their mean, a
+    # CTA's.
+    walked = stated.steps / (programs * counted.ctas) if stated.longest is None else stated.longest
     # Its buffers its body touches, each once, an output aliased to an input the input's.
     buffers = _buffers(kernel)
     touched = {buffers[at][0]: buffers[at][1] for at in counted.touched if at in buffers}
@@ -1834,14 +1875,15 @@ def _warps(counted: Emitted) -> float:
     (`Emitted.issued`: the busiest walking warpgroup's step, the steps they walk together): each warpgroup
     whose step is of the busiest's scale (at least half its issue slots) its four, weighted by its share of
     the busiest's, a step of its walk's where any walks, else outside it. A warpgroup issuing a sliver of
-    them (a producer's copies) hides no interval the slots count (the review of lane/toolkit 61dd3c7d2)."""
+    them (a producer's copies) hides no interval the slots count (the review of lane/toolkit 61dd3c7d2). A
+    program is a CTA's: a cluster's warpgroups (`Emitted.ctas`) its CTAs' together."""
     stepped = [step for step in counted.stepped if step is not None]
     slots = ([issue_slots(step) for step in stepped] if stepped
              else [issue_slots(role.fixed + role.tiled) for role in counted.roles])
     busiest = max(slots, default=0.0)
     if busiest <= 0:
         return 0.0
-    return 4 * sum(each for each in slots if 2 * each >= busiest) / busiest
+    return 4 * sum(each for each in slots if 2 * each >= busiest) / busiest / counted.ctas
 
 
 def _estimate(work: Work) -> pl.CostEstimate:
