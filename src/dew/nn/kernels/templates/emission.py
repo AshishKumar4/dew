@@ -939,7 +939,7 @@ class _Counting:
             waited = _slot(equation.invars[1:1 + equation.params["transforms_treedef"].num_leaves])
             if landed is not None and waited in self.slots.pop(barrier(0), set()):
                 # Waited on the slot it was just copied into: no turn of the ring between, nothing hidden.
-                landed = dataclasses.replace(landed, stages=1)
+                landed = dataclasses.replace(landed, stages=1).whole()
             arrived = () if landed is not None else self.shared.arrivals.arriving(barrier(0))
             self.add(Work(chains=(landed,) if landed is not None else arrived or (Chain(barriers=1),)))
 
