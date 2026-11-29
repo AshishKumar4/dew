@@ -457,6 +457,15 @@ draws on an A100 against milliseconds of their work (M-JS-299b)."""
 _ASKING = threading.Lock()
 
 
+def mamba_release(python: str) -> tuple[str, str]:
+    """`python`'s mamba_ssm release (its installed version) and its device, as its worker started (`serve`'s
+    ready line, `Session.started`): the one account of the torch side a recording checks against the tier's
+    release before any GPU time is spent, its worker the one its cells then ask."""
+    _, worker = _worker(python)
+    served, device = worker.started.split(maxsplit=1)
+    return served.removeprefix("mamba_ssm-"), device
+
+
 def _worker(python: str) -> tuple[contextlib.ExitStack, reference_worker.Session]:
     """`python`'s worker (`_WORKERS`), started where none is held."""
     if python not in _WORKERS:

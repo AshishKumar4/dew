@@ -1100,7 +1100,7 @@ def summed_like(cotangent, like):
     which JAX's accumulator refuses unsummed); and placed as `like` is where an Explicit axis places it, as
     `templates.gemm.factored` places its rows' (a replicated value's cotangent left split as a split
     exponent's was; train 1398's review). One transpose's reduction for every declared rule that broadcasts
-    an operand (`dew.algebra.scan`'s, `dew.nn.kernels.titans`'; train 1430's review)."""
+    an operand (`dew.algebra.scan`'s, `dew.nn.kernels.recurrence_inner`'s; train 1430's review)."""
     summing = jnp.promote_types(jnp.promote_types(cotangent.dtype, like.dtype), jnp.float32)
     total = summed_to(unbroadcast(cotangent.astype(summing), like.shape), like)
     placed = explicit_placement(jax.typeof(like))

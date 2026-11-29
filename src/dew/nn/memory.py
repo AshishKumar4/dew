@@ -66,13 +66,14 @@ rounded once to the layer's dtype. Its decode cache holds the recurrence's state
 takes, as a call's wrappers may take it off the recurrence (an adapter's dropout on a training
 forward), whose general path steps the weights that state makes (`_stepped_from_recurrence`).
 
-TTT-Linear's memory (a linear residual memory with its layer norm and its bias, `ResidualMemory`, the norm
-slow, on the l2 objective, each token reading its own step, no momentum or retention) runs a call of rows of
-one document on the recurrence's chunked op's form for it (`recurrence.TTT`, `_mini_batch`): the rows
-compacted as the chunked path compacts them, each mini-batch its chunk, the kernel its whole computation in at
-least float32, a mini-batch's steps held apart from the state it entered as the chunked path holds a chunk's.
-A packed row, a cached call, a call over forks, a head a wrapper computes otherwise and Titans' form (row
-14199) take the general path.
+A linear residual memory with its layer norm (`ResidualMemory`, the norm slow, on the l2 objective, each
+token reading its own step) runs a call of rows of one document on its mini-batched form
+(`recurrence_inner.chunk`, `_mini_batch`): TTT-Linear's with its bias and no momentum or retention
+(`recurrence_inner.TTT`), Titans' without its bias, with or without them (`recurrence_inner.Titans`, rows 1449
+and 14199). The rows are compacted as the chunked path compacts them, each mini-batch its chunk, the form's
+whole computation in at least float32, a mini-batch's steps composed apart from the state it entered as the
+chunked path composes a chunk's. A packed row, a cached call, a call over forks and a head a wrapper computes
+otherwise take the general path.
 """
 
 from __future__ import annotations
@@ -97,8 +98,7 @@ from dew.nn import linear
 from dew.nn.activations import logistic
 from dew.nn.dense import Dense
 from dew.nn.documents import within_documents
-from dew.nn.kernels import recurrence, recurrence_chunk
-from dew.nn.kernels.titans import placed_alike
+from dew.nn.kernels import generation, recurrence, recurrence_chunk, recurrence_inner, selection
 from dew.nn.kv_cache import ROUNDING_KEYS, Opened, cache_variables, kept, stated
 from dew.nn.precision import softplus
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, memory_chunks
@@ -123,9 +123,6 @@ CHUNK = MEMORY_RESIDUALS[1]
 (`dew.nn.residuals.RESIDUALS`), and of a chunk's own values, which a rung naming it recomputes from that
 state (`residuals.RECOMPUTED`: the heaviest rung's, `decoder_block.recomputed_inside`)."""
 
-MINI_BATCHED = "memory_mini_batched"
-"""The scope a call's mini-batched kernel runs under (`jax.named_scope`, `InContextMemory._mini_batch`): the
-route a call of rows of one document takes, told apart from the general path by a program's reader."""
 STATE, MOMENTUM, START, COUNT = "memory_state", "memory_momentum", "memory_start", "memory_count"
 """The decode cache's variables: the network's fast parameters now, the momentum, the parameters at the
 chunk's start, and the real tokens of each row's current document seen, rows first. A row that has
@@ -443,6 +440,14 @@ class InContextMemory(LinearProducts):
         steps = _Steps(query.astype(wide), key.astype(wide), value.astype(wide), theta, mu, a, real, places,
                        self._keys(x))
         hooks, segments = self._route(), tokens.max_segments
+        # A call chosen onto the mini-batched form (`generation.Choice.MEMORY_FORM`) that its route never
+        # takes there (a linear memory's on the shared recurrence, a cached call, one over forks or packed
+        # documents) is refused before any of it runs, its cache untouched, not run elsewhere unasked (the
+        # forms theme's review).
+        if generation.chosen_kernel(generation.Choice.MEMORY_FORM, "derived") == "form" and (
+                hooks is not None or call.decode or tokens.forks is not None or segments > 1):
+            raise _form_refused("a call its mini-batched form takes none of: a linear memory's on the "
+                                "shared recurrence, a cached call, one over forks or over packed documents")
         # A cached call's tokens at their places in the row's document, which the cache counts, and its
         # rounding stream from the row's key where the call brings none (`_cached`).
         cached, counted = self._cached(steps, tokens) if call.decode else (None, None)
@@ -695,73 +700,87 @@ class InContextMemory(LinearProducts):
                            * _kernel(head.initial)[None] for index, head in enumerate(heads)], axis=1)
         return reads, jnp.where(_lead(jnp.any(real, axis=1), held), after, held), share
 
-    # TTT-Linear's linear memory on its mini-batched kernel.
+    # A linear residual memory on its mini-batched form.
 
-    MINI_BATCHED: ClassVar[frozenset[tuple[str, ...]]] = frozenset({("down", "kernel"), ("down", "bias")})
-    """The moving weights a head steps on the mini-batched kernel (`_mini_batched`): TTT-Linear's memory and
-    bias (`recurrence.TTT`, the chunked op's state)."""
-
-    def _mini_batched(self, heads: tuple[_Head, ...], features: int) -> bool:
-        """Whether this call of rows of one document runs on TTT-Linear's mini-batched kernel (`_mini_batch`):
-        Dew's own linear residual memory with its layer norm and its bias (`ResidualMemory(hidden=None,
-        norm=True)`, no subclass, whose function the kernel states) on Dew's own l2 objective (no subclass)
-        and its given target, its layer norm slow and its linear map fast, each token reading its own step,
-        no orthogonalized step, no momentum or retention. The kernel computes in at least float32, so the
-        layer's readout must too (its `dtype` None or that wide: a narrower one reads the state rounded to
-        it), its linear map at the run's precision and in no projection recipe (`recipe_takes`). Each head
-        computes the plain network: its weights its network's own (no adapter, no other collection) and its
-        product the linear map of its input by the kernel its state moves (`linear_product`), which draws
-        from no RNG stream a call may carry. Titans' form (no bias) takes the general path: its kernel
-        (`dew.nn.kernels.titans`) rounds each step into the memory, where the general path holds a chunk's
-        steps apart from the state it entered (79g's review; row 14199)."""
+    def _mini_batched(self, heads: tuple[_Head, ...], features: int, widths: tuple[int, int, int]) -> \
+            recurrence_inner.TTT | recurrence_inner.Titans | None:
+        """The mini-batched form this call of rows of one document runs on (`_mini_batch`), None for the
+        general path: Dew's own linear residual memory with its layer norm (`ResidualMemory(hidden=None,
+        norm=True)`, no subclass, whose function the form states) on Dew's own l2 objective (no subclass) and
+        its given target, its layer norm slow and its linear map fast, each token reading its own step, no
+        orthogonalized step: TTT-Linear's form with its bias and no momentum or retention
+        (`recurrence_inner.TTT`), Titans' without its bias (`recurrence_inner.Titans`, its momentum and
+        retention the layer's or none, its write the half loss's, coefficient 1), neither with a bias and
+        momentum or retention. The form computes in at least float32, so the layer's readout must too (its
+        `dtype` None or that wide: a narrower one reads the state rounded to it), its linear map at the run's
+        precision and in no projection recipe (`recipe_takes`). Each head computes the plain network: its
+        weights its network's own (no adapter, no other collection) and its product the linear map of its
+        input by the kernel its state moves (`linear_product`), which draws from no RNG stream a call may
+        carry. Its views' `widths` (queries', keys', values') are ones the form reads: the queries' the keys',
+        each the memory's input, and the values' theirs or one, a target the general path's loss broadcasts
+        to them; a target of another width, which the loss broadcasts the memory's output against (one
+        feature over a stream of two, its values unprojected), the general path computes alone (the forms
+        theme's review)."""
         from dew.nn.kernels import projections
 
+        query, key, value = widths
+        if query != key or value not in (1, key):
+            return None
+
         network = self.network
-        own = (type(network) is ResidualMemory and network.hidden is None and network.norm and network.bias
+        own = (type(network) is ResidualMemory and network.hidden is None and network.norm
                and network.precision is None and type(self.objective) is Objective)
         if not (own and self.objective.kind == "l2" and self.target == "given" and self.commit == "token"
                 and not self.orthogonalize and tuple(self.slow) == ("norm",)
-                and self.momentum is None and self.retention is None
                 and (self.dtype is None or jnp.dtype(self.dtype) == at_least_fp32(self.dtype))
                 and not projections.recipe_takes(features, features)):
-            return False
+            return None
+        assert isinstance(network, ResidualMemory)
+        if not network.bias:
+            form = recurrence_inner.Titans(mini_batch=self.chunk, epsilon=network.epsilon, coefficient=1.0)
+        elif self.momentum is None and self.retention is None:
+            form = recurrence_inner.TTT(mini_batch=self.chunk, epsilon=network.epsilon)
+        else:
+            return None
         from dew.nn.dense import watched_or_owned
 
         # No call of a head a wrapper must see (`dense.watched_or_owned`, as a joined projection asks): a
         # Flax method interceptor that may intercept it, a capture of its outputs, a quantization scope of
-        # Dew's or a direct Qwix provider, whose rules may name its `down` (`head_0/down`): the kernel reads
+        # Dew's or a direct Qwix provider, whose rules may name its `down` (`head_0/down`): the form reads
         # its weights, never its call (train 1478's review: an interceptor zeroing `head_0`'s call, the
         # general path read zeros and the kernel the weights; train 1484's: a direct Qwix rule on
         # `head_0/down` left unused).
-        return all(set(traverse_util.flatten_dict(head.initial)) == self.MINI_BATCHED
-                   and set(traverse_util.flatten_dict(head.held)) == {("norm", "scale"), ("norm", "bias")}
-                   and not head.collections and self.linear_product(f"head_{index}")
-                   and not watched_or_owned(getattr(self, f"head_{index}"))
-                   for index, head in enumerate(heads))
+        moving = {("down", "kernel"), ("down", "bias")} if network.bias else {("down", "kernel")}
+        plain = all(set(traverse_util.flatten_dict(head.initial)) == moving
+                    and set(traverse_util.flatten_dict(head.held)) == {("norm", "scale"), ("norm", "bias")}
+                    and not head.collections and self.linear_product(f"head_{index}")
+                    and not watched_or_owned(getattr(self, f"head_{index}"))
+                    for index, head in enumerate(heads))
+        return form if plain else None
 
-    def _mini_batch(self, heads: tuple[_Head, ...], steps: _Steps) -> jax.Array:
-        """The readouts `[B, S', H, F]` of compacted rows of one document (`_compacted`) on TTT-Linear's
-        kernel (`_mini_batched`): its mini-batches its chunks, counted from its first real token, the
-        compacted tail absent (`valid`), each head's W_0 and bias the state it enters, its layer norm's affine
-        the inner loss's. The kernel takes each gradient at its mini-batch's start and steps it at its own
-        token's rate, as the general path does, and names and recomputes its mini-batches as `_chunk`'s
-        (`CARRY`, `CHUNK`)."""
-        network = self.network
-        assert isinstance(network, ResidualMemory)
+    def _mini_batch(self, heads: tuple[_Head, ...], steps: _Steps,
+                    form: recurrence_inner.TTT | recurrence_inner.Titans) -> jax.Array:
+        """The readouts `[B, S', H, F]` of compacted rows of one document (`_compacted`) on its mini-batched
+        `form` (`_mini_batched`): its mini-batches its chunks, counted from its first real token, the
+        compacted tail absent (`valid`), each head's W_0 and its bias (TTT-Linear's) or a zero momentum
+        (Titans') the state it enters, its layer norm's affine the inner loss's. The form takes each gradient
+        at its mini-batch's start and steps it at its own token's rate, as the general path does, and names
+        and recomputes its mini-batches as `_chunk`'s (`CARRY`, `CHUNK`)."""
         rows = [_rows(head.initial, steps.real)["down"] for head in heads]
         weight, bias = (jnp.stack([head.held["norm"][name] for head in heads]) for name in ("scale", "bias"))
         memory = jnp.stack([row["kernel"] for row in rows], axis=1)
-        offset = jnp.stack([row["bias"] for row in rows], axis=1)[:, :, None]
-        # The memory and its bias placed alike before they join the op's one state, as the op places a
-        # mini-batched memory's states (`titans.placed_alike`): a head's memory split by its outputs on an
-        # Explicit axis beside its whole bias refused their concatenation (train 1517's review).
-        _, (memory, offset) = placed_alike((), memory, offset)
-        hooks = recurrence.Hooks(decay="none", delta=False, write_gate=True, scale=1.0,
-                                 inner=recurrence.TTT(mini_batch=self.chunk, epsilon=network.epsilon))
-        with jax.named_scope(MINI_BATCHED):
-            return recurrence_chunk.chunk(hooks, recurrence_chunk.Chunk(
-                steps.query, steps.key, steps.value, beta=steps.theta, inner_scale=weight, inner_bias=bias,
-                state=jnp.concatenate([memory, offset], axis=2), valid=steps.real))[0]
+        titans = isinstance(form, recurrence_inner.Titans)
+        second = (jnp.zeros_like(memory) if titans
+                  else jnp.stack([row["bias"] for row in rows], axis=1)[:, :, None])
+        # Every head's queries, keys and values at the views' width, as the general path's reads and loss
+        # broadcast an unprojected view's one head and a stream's width of one (train 1519's review: a plain
+        # memory of two features over a stream of width one, its values unprojected, refused).
+        shape = (*steps.theta.shape, steps.key.shape[-1])
+        query, key, value = (jnp.broadcast_to(x, shape) for x in (steps.query, steps.key, steps.value))
+        operands = recurrence_inner.MiniBatch(
+            query, key, value, weight, bias, steps.theta, momentum=steps.mu if titans else None,
+            kept=steps.a if titans else None, state=(memory, second), valid=steps.real)
+        return recurrence_inner.chunk(form, operands)[0]
 
     # The function, token by token and chunk by chunk.
 
@@ -869,13 +888,22 @@ class InContextMemory(LinearProducts):
     def _one_document(self, heads: tuple[_Head, ...], steps: _Steps,
                       features: int | None = None) -> jax.Array:
         """The readouts `[B, S, H, F]` of rows of one document: their real tokens compacted to the front
-        (`valid_order`), so a chunk counts from its row's first real token, run on TTT-Linear's mini-batched
-        kernel where the memory is its form (`_mini_batched`, the views' width `features` given: a call's own
-        rows, not a fork's) and chunk by chunk otherwise (`_chunked`), each readout read back at its token."""
+        (`valid_order`), so a chunk counts from its row's first real token, run on its mini-batched form where
+        the memory is one (`_mini_batched`, the views' width `features` given: a call's own rows, not a
+        fork's) and chunk by chunk otherwise (`_chunked`), each readout read back at its token: as the
+        choice of its route names (`generation.Choice.MEMORY_FORM`), "form" refusing a call its form cannot
+        take and "general" taking the general path."""
         order, _ = valid_order(steps.real)
         compacted = jax.tree.map(lambda field: gather_positions(field, order), steps)
-        kernel = features is not None and self._mini_batched(heads, features)
-        reads = self._mini_batch(heads, compacted) if kernel else self._chunked(heads, compacted)
+        choice = generation.chosen_kernel(generation.Choice.MEMORY_FORM, "derived")
+        widths = (steps.query.shape[-1], steps.key.shape[-1], steps.value.shape[-1])
+        form = (None if features is None or choice == "general"
+                else self._mini_batched(heads, features, widths))
+        if form is None and choice == "form":
+            raise _form_refused("a memory its mini-batched form does not compute: Dew's linear residual "
+                                "memory with its layer norm, its heads computed plainly, views of widths "
+                                "the form reads")
+        reads = self._chunked(heads, compacted) if form is None else self._mini_batch(heads, compacted, form)
         inverse = jnp.argsort(order, axis=1)
         return jnp.take_along_axis(reads, inverse.reshape(*inverse.shape, 1, 1), axis=1)
 
@@ -900,32 +928,25 @@ class InContextMemory(LinearProducts):
         The carry holds each head's state and momentum, rows first; its names are its driver's
         (`residuals.memory_chunks`)."""
         state, momentum = carry
-        real = step.real[..., None]
-        theta, mu, a = (jnp.where(real, field, fill) for field, fill in
-                        ((step.theta, 0.0), (step.mu, 1.0), (step.a, 1.0)))
-        # Each token's affine step of (S, W): S' = mu S + u, W' = a W + c S + u, with c = mu for a
-        # real token and 0 for a padding one, which leaves both as they are.
-        c = jnp.where(real, mu, 0.0)
-        matrices = jnp.stack([jnp.stack([mu, jnp.zeros_like(mu)], -1), jnp.stack([c, a], -1)], -2)
-        laid = [self._chunk_head(head, state[index], momentum[index], step, theta[:, :, index],
-                                 matrices[:, :, index], index) for index, head in enumerate(heads)]
+        # A padding token steps nothing: its rate zero, and its affine step the identity (`momentum_walk`).
+        theta = jnp.where(step.real[..., None], step.theta, 0.0)
+        laid = [self._chunk_head(head, state[index], momentum[index], step, theta[:, :, index], index)
+                for index, head in enumerate(heads)]
         lasts, moments, reads = zip(*laid, strict=True)
         return (lasts, moments), jnp.stack(reads, axis=2)
 
     def _chunk_head(self, head: _Head, state: dict, momentum: dict, step: _Steps, theta: jax.Array,
-                    matrices: jax.Array, index: int) -> tuple[dict, dict, jax.Array]:
-        """One head's chunk of every row (`_chunk`), from its state and momentum `[B, ...]`, its step
-        sizes `[B, C]` and affine steps `[B, C, 2, 2]`: its state and momentum after the chunk and its
-        readouts `[B, C, F]`."""
+                    index: int) -> tuple[dict, dict, jax.Array]:
+        """One head's chunk of every row (`_chunk`), from its state and momentum `[B, ...]` and its step
+        sizes `[B, C]`: its state and momentum after the chunk and its readouts `[B, C, F]`."""
         keys = _at(step.keys, index, 2)
         gradient = jax.vmap(jax.vmap(functools.partial(self._step, head), in_axes=(None, 0, 0, 0)))(
             state, step.key[:, :, index], step.value[:, :, index], keys)
         update = _flattened(jax.tree.map(lambda g: -_lead(theta, g) * g, gradient), 2)
-        # One scan, each step's arithmetic per entry as it would be per leaf, whatever the network's tree.
-        composed, offsets = jax.lax.associative_scan(_composed, (matrices, (update, update)), axis=1)
-        s0, w0 = _flattened(momentum, 1), _flattened(state, 1)
-        moment = _scaled(composed[..., 0, 0], s0) + offsets[0]
-        states = _scaled(composed[..., 1, 0], s0) + _scaled(composed[..., 1, 1], w0) + offsets[1]
+        # One walk, each step's arithmetic per entry as it would be per leaf, whatever the network's tree:
+        # Titans' form's own (`recurrence_inner.momentum_walk`).
+        moment, states = recurrence_inner.momentum_walk(step.mu[:, :, index], step.a[:, :, index], step.real,
+                                                        update, _flattened(momentum, 1), _flattened(state, 1))
         # Each token reads its own state, or with commit per chunk the state the chunk entered.
         read, mapped = (_unflattened(states, state), 0) if self.commit == "token" else (state, None)
         reads = jax.vmap(jax.vmap(functools.partial(self._read, head), in_axes=(mapped, 0, 0)))(
@@ -1175,24 +1196,11 @@ def _unflattened(flat: jax.Array, like: dict) -> dict:
                                           for piece, leaf in zip(pieces, leaves, strict=True)])
 
 
-def _scaled(scalars: jax.Array, leaf: jax.Array) -> jax.Array:
-    """`leaf` `[B, ...]` times `scalars` `[B, C]`, broadcast to `[B, C, ...]`."""
-    return scalars.reshape(*scalars.shape, *(1,) * (leaf.ndim - 1)) * leaf[:, None]
-
-
-def _composed(first: tuple, second: tuple) -> tuple:
-    """Two affine steps of (S, W) as one, the first applied first: `(M2 M1, M2 b1 + b2)`."""
-    matrix_1, (s_1, w_1) = first
-    matrix_2, (s_2, w_2) = second
-    matrix = jnp.einsum("...ij,...jk->...ik", matrix_2, matrix_1)
-
-    def weigh(row: int, column: int, leaf: jax.Array) -> jax.Array:
-        scalars = matrix_2[..., row, column]
-        return scalars.reshape(*scalars.shape, *(1,) * (leaf.ndim - scalars.ndim)) * leaf
-
-    s = jax.tree.map(lambda s1, w1, s2: weigh(0, 0, s1) + weigh(0, 1, w1) + s2, s_1, w_1, s_2)
-    w = jax.tree.map(lambda s1, w1, w2: weigh(1, 0, s1) + weigh(1, 1, w1) + w2, s_1, w_1, w_2)
-    return matrix, (s, w)
+def _form_refused(detail: str) -> selection.KernelRefused:
+    """The refusal of a call chosen onto an in-context memory's mini-batched form that the form does not take
+    (`generation.Choice.MEMORY_FORM`, its kernel "form"), Dew's forced-kernel contract (`KernelRefused`)."""
+    return selection.KernelRefused(generation.Choice.MEMORY_FORM.value, "form",
+                                   selection.Refusal("memory_form", detail), iter(()))
 
 
 __all__ = ["CARRY", "Gate", "InContextMemory", "LinearMemory", "MLPMemory", "Objective",
