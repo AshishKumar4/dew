@@ -204,6 +204,26 @@ def test_deterministic_ops_are_asked_for_as_xla_reads_its_flags(monkeypatch, fla
     assert deterministic_ops_requested() is asked
 
 
+def test_a_flags_file_xla_flags_names_is_read_for_its_flags_and_the_lanes_set_over_them(tmp_path):
+    """XLA_FLAGS naming a file of flags (a value that is no flag, xla/parse_flags_from_env.cc's
+    `SetArgvFromEnv`) is read for the file's flags, as XLA reads it: the lane's own set over them, every other
+    one kept, in a value XLA reads them all from (train 1525 F1: the lane's flags joined before the file's
+    name, XLA read them and never the file). A name no file answers to is refused, as XLA ends the process
+    there."""
+    import lane_environment
+
+    flags = tmp_path / "xla.flags"
+    flags.write_text('--xla_dump_to="/logs/two  spaces"\n--xla_allow_excess_precision=true\n'
+                     "--xla_force_host_platform_device_count=3\n")
+    environ = lane_environment.configured({"JAX_PLATFORMS": "cpu", "XLA_FLAGS": str(flags)})
+    read = {name: lane_environment.xla_flags.flag(environ["XLA_FLAGS"], name)
+            for name in ("xla_dump_to", "xla_allow_excess_precision", "xla_force_host_platform_device_count")}
+    assert read == {"xla_dump_to": "/logs/two  spaces", "xla_allow_excess_precision": "true",
+                    "xla_force_host_platform_device_count": str(lane_environment.MESH_DEVICES)}
+    with pytest.raises(OSError, match="file of flags"):
+        lane_environment.configured({"JAX_PLATFORMS": "cpu", "XLA_FLAGS": str(tmp_path / "absent.flags")})
+
+
 def test_a_lane_configured_again_states_each_xla_flag_once():
     """The suite's environment (tests/lane_environment.py's `configured`), set again on an environment it
     set (a second import of the suite's conftest, or a child of a process that ran it): each XLA flag it sets

@@ -9,11 +9,28 @@ SPACE = " \t\r\n"
 character Python counts as whitespace."""
 
 
+def stated(flags: str) -> str:
+    """The flags an XLA_FLAGS value `flags` states, as XLA reads the variable (parse_flags_from_env.cc's
+    `SetArgvFromEnv`): the value itself where it is empty or its first character past XLA's spaces (`SPACE`)
+    is `-`; else the contents of the file the whole value names, which XLA reads in its place. Refused
+    (OSError) where that file cannot be read, as XLA ends the process there."""
+    if not flags or flags.lstrip(SPACE).startswith("-"):
+        return flags
+    try:
+        with open(flags, encoding="utf-8", errors="surrogateescape") as file:
+            return file.read()
+    except OSError as error:
+        raise OSError(error.errno, f"XLA_FLAGS states no flag, so XLA reads it as the name of a file of "
+                                   f"flags, which cannot be read ({error.strerror})", flags) from error
+
+
 def spans(flags: str) -> list[tuple[str, str]]:
-    """`flags` (an XLA_FLAGS value) as XLA splits it: each flag its name (`--xla_...`) and its whole span as
-    written, a quoted value (`--name="a b"` or `'a b'`, a backslash escaping within double quotes) whole with
-    its quotes, an unquoted one to the next of XLA's spaces (`SPACE`); read up to the first span that is no
-    flag, as XLA gives up there, the rest kept as one span of no name."""
+    """`flags` (an XLA_FLAGS value, a file of them read for its flags, `stated`) as XLA splits it: each flag
+    its name (`--xla_...`) and its whole span as written, a quoted value (`--name="a b"` or `'a b'`, a
+    backslash escaping within double quotes) whole with its quotes, an unquoted one to the next of XLA's
+    spaces (`SPACE`); read up to the first span that is no flag, as XLA gives up there, the rest kept as one
+    span of no name."""
+    flags = stated(flags)
     found, at, end = [], 0, len(flags)
     while at < end and flags[at] in SPACE:
         at += 1
@@ -71,20 +88,34 @@ def flag(flags: str, name: str) -> str | None:
 
 def without(flags: str, *names: str) -> str:
     """`flags` without each flag of `names` (`--xla_...`), whatever value it carries, each read whole."""
-    return " ".join(span for name, span in spans(flags) if name not in names)
+    return _joined([(name, span) for name, span in spans(flags) if name not in names])
+
+
+def appended(inherited: str, added: str) -> str:
+    """`inherited` flags with `added` after them, every flag of both kept in its order, as XLA reads a flag
+    given twice (its last value; a list flag's occurrences amending one another in turn), before what of
+    `inherited` XLA reads no more (its first span that is no flag, `spans`), so XLA reads them; a value
+    naming a file of flags is read for them (`stated`). Every flag Dew adds to XLA_FLAGS is added here: text
+    joined after a file's name names another file, and after a span that is no flag is never read."""
+    kept = spans(inherited)
+    return _joined([*((name, span) for name, span in kept if name), *spans(added),
+                    *((name, span) for name, span in kept if not name)])
 
 
 def overridden(inherited: str, owned: str) -> str:
     """`inherited` flags with `owned` set over them: every inherited flag in its order, repeats kept (a list
     flag's occurrences amend one another in turn, `--xla_gpu_enable_command_buffer=FUSION` then `=-FUSION`),
-    but those of a name `owned` states, which it replaces; then each owned flag once, its last value, before
-    what of `inherited` XLA reads no more (its first span that is no flag, `spans`), so XLA reads them. A
-    process configured again states each flag it owns once, not again beside the inherited one."""
+    but those of a name `owned` states, which it replaces; then each owned flag once, its last value
+    (`appended`). A process configured again states each flag it owns once, not again beside the inherited
+    one."""
     mine: dict[str, str] = {}
     for name, span in spans(owned):
         mine.pop(name or span, None)
         mine[name or span] = span
-    kept = [(name, span) for name, span in spans(inherited) if name not in mine]
-    flagged = [span for name, span in kept if name]
-    unread = [span for name, span in kept if not name]
-    return " ".join([*flagged, *mine.values(), *unread])
+    return appended(without(inherited, *mine), " ".join(mine.values()))
+
+
+def _joined(spanned: list[tuple[str, str]]) -> str:
+    """`spanned` (`spans`') as the XLA_FLAGS value XLA reads them from: none where no flag is among them, as
+    text alone that is no flag would be read as the name of a file of flags (`stated`)."""
+    return " ".join(span for _, span in spanned) if any(name for name, _ in spanned) else ""

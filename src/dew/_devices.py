@@ -45,8 +45,7 @@ def apply_xla_flags(flags: str | None) -> None:
     """
     if not flags:
         return
-    existing = os.environ.get('XLA_FLAGS', '')
-    os.environ['XLA_FLAGS'] = f"{existing} {flags}".strip()
+    os.environ['XLA_FLAGS'] = _xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags)
     _seen()
 
 
@@ -99,10 +98,10 @@ def hold_xla_flags(flags: str | None) -> None:
     goes on as it is."""
     if not flags or flags_hold(flags) or _UNPARSED is None:
         return
-    existing = os.environ.get('XLA_FLAGS', '')
+    held = _xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags)
     sys.stdout.flush()
     sys.stderr.flush()
-    os.execve(sys.executable, sys.orig_argv, {**os.environ, 'XLA_FLAGS': f"{existing} {flags}".strip()})
+    os.execve(sys.executable, sys.orig_argv, {**os.environ, 'XLA_FLAGS': held})
 
 
 def _carries(loaded: str, flags: str) -> bool:

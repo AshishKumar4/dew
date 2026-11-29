@@ -76,11 +76,12 @@ def capture(out: Path) -> dict:
 
 def variant(name: str, out: Path) -> dict:
     """`capture` in a child process with its variant's flags, and what XLA logged."""
+    from dew._xla_flags import appended
     from dew.telemetry.benchmark import UNGRAPHED_FLAG
 
     flags = os.environ.get("XLA_FLAGS", "")
     env = {**os.environ, "TF_CPP_VMODULE": "command_buffer_thunk=1", "TF_CPP_MIN_LOG_LEVEL": "0",
-           "XLA_FLAGS": f"{flags} {UNGRAPHED_FLAG}".strip() if name == "attributed" else flags,
+           "XLA_FLAGS": appended(flags, UNGRAPHED_FLAG) if name == "attributed" else flags,
            "PYTHONPATH": os.pathsep.join(filter(None, (str(Path(__file__).parent),
                                                        os.environ.get("PYTHONPATH"))))}
     done = subprocess.run([sys.executable, __file__, "--capture", str(out / name)], env=env,
