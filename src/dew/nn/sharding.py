@@ -544,10 +544,10 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
     if not mesh.explicit_axes:
         return mapped
 
-    def placed(*operands):
+    def placed(*operands: Arguments.args, **keywords: Arguments.kwargs) -> Result:
         whole = in_specs is None or isinstance(in_specs, jax.sharding.PartitionSpec)
         specs = (in_specs,) * len(operands) if whole else tuple(in_specs)
-        return mapped(*jax.tree.map(_placed_as, specs, operands, is_leaf=_is_spec))
+        return mapped(*jax.tree.map(_placed_as, specs, operands, is_leaf=_is_spec), **keywords)
 
     return placed
 
