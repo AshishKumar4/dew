@@ -597,6 +597,13 @@ def spread_sums() -> optax.GradientTransformation:
     return optax.GradientTransformation(lambda params: optax.EmptyState(), update)
 
 
+def split_sgd() -> OptimConfig:
+    """A layer-wise spec's config split into groups by the layers' own paths, which label a stack's layers
+    apart."""
+    return OptimConfig(optimizer=LayerwiseSgd(), lr=1e-3,
+                       param_groups=(ParamGroup("first", ("layers_0/*",)), ParamGroup("rest", ("*",))))
+
+
 STAGE_LOCAL = {"adam": lambda: optax.adam(1e-3), "sgd-momentum": lambda: optax.sgd(1e-3, momentum=0.9),
                "adamw-scheduled": lambda: optax.adamw(optax.cosine_decay_schedule(1e-3, 8), weight_decay=0.1),
                "progress-scaled": lambda: optax.chain(scaled_by_progress(), optax.sgd(1e-3)),
@@ -634,13 +641,6 @@ WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(
          "adamw-lamb-built": lambda: OptimConfig(optimizer=AdamWLamb(), lr=1e-3).build(8)}
 """Transformations whose update reads a leaf whole, or whose build reads its tree's shapes: each keeps every
 layer whole on every stage."""
-
-
-def split_sgd() -> OptimConfig:
-    """A layer-wise spec's config split into groups by the layers' own paths, which label a stack's layers
-    apart."""
-    return OptimConfig(optimizer=LayerwiseSgd(), lr=1e-3,
-                       param_groups=(ParamGroup("first", ("layers_0/*",)), ParamGroup("rest", ("*",))))
 
 
 @dataclasses.dataclass(frozen=True)

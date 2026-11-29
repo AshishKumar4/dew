@@ -1562,29 +1562,31 @@ def test_a_tabled_steps_weight_tangents_that_cancel_cancel_in_range():
                          ids=["multistep", "singlestep", "deis"])
 def test_a_tabled_steps_derivative_in_its_sample_moves_with_its_target(solver):
     """A first-order tabled step on a rectified flow from 1/2 to t = 3/8, its clean prediction zero, takes x
-    to 2t x: its derivative in x, 2t, moves with its target time by 2, and its derivative in the time, 2x,
-    with x by 2 (train 1519's P-F3: the sample's derivative weighed by the table's fixed weights and the
-    time's with the terms held, each read 0)."""
-    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
-    denoise = process.denoiser(ZeroEndpoint(), {}, {})
-    x = jnp.ones((1, 2), jnp.float32)
-    initial = solver.init(x, np.asarray([0.5, 0.375], np.float32), process, key=jax.random.key(0))
-    target = jnp.asarray(0.375, jnp.float32)
+    to 2t x, in float64 as the equation does: its derivative in x, 2t, moves with its target time by 2, and
+    its derivative in the time, 2x, moves with x by 2 (train 1519's P-F3: the sample's derivative weighed by
+    the table's fixed weights and the time's with the terms held, each read 0)."""
+    with jax.enable_x64(new_val=True):
+        process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+        denoise = process.denoiser(ZeroEndpoint(), {}, {})
+        x = jnp.ones((1, 2), jnp.float64)
+        initial = solver.init(x, np.asarray([0.5, 0.375]), process, key=jax.random.key(0))
+        target = jnp.asarray(0.375, jnp.float64)
 
-    def walked(start, end):
-        return sample(denoise, start, solver=solver, key=jax.random.key(0),
-                      times=jnp.stack([jnp.asarray(0.5, jnp.float32), end]), initial=initial,
-                      final_denoise=False)
+        def walked(start, end):
+            return sample(denoise, start, solver=solver, key=jax.random.key(0),
+                          times=jnp.stack([jnp.asarray(0.5, jnp.float64), end]), initial=initial,
+                          final_denoise=False)
 
-    def in_x(end):
-        return jax.jvp(lambda start: walked(start, end), (x,), (jnp.ones_like(x),))[1]
+        def in_x(end):
+            return jax.jvp(lambda start: walked(start, end), (x,), (jnp.ones_like(x),))[1]
 
-    def in_time(start):
-        return jax.jvp(lambda end: walked(start, end), (target,), (jnp.ones_like(target),))[1]
+        def in_time(start):
+            return jax.jvp(lambda end: walked(start, end), (target,), (jnp.ones_like(target),))[1]
 
-    for crossed in (jax.jvp(in_x, (target,), (jnp.ones_like(target),))[1],
-                    jax.jvp(in_time, (x,), (jnp.ones_like(x),))[1]):
-        np.testing.assert_allclose(np.asarray(crossed), np.full((1, 2), 2.0), rtol=2.0 ** -20)
+        crossed = {"time of x": jax.jvp(in_x, (target,), (jnp.ones_like(target),))[1],
+                   "x of time": jax.jvp(in_time, (x,), (jnp.ones_like(x),))[1]}
+    for label, moved in crossed.items():
+        assert_computes_the_oracle(np.asarray(moved), np.full((1, 2), 2.0), label, roundings=64)
 
 
 def test_a_noise_sde_steps_noise_weight_moves_in_range_with_its_target():
@@ -1689,8 +1691,9 @@ def test_a_tcd_step_on_a_continuous_schedule_lands_at_its_float64_target():
 def test_a_tcd_step_to_a_signed_integer_grids_end_reads_its_clean_end():
     """TCD's step at eta 0.3 on a tabulated schedule whose clean end lies past its table (`TabulatedVP`,
     final_alpha_cumprod 1), over a signed integer grid ending at -1: its middle, -0.7, is past the table's
-    clean end as any negative time is, so the step lands on its clean prediction and draws no noise (train
-    1519's P-F4: cast back to the grid's integers, the middle was 0, the table's first row)."""
+    clean end as any negative time is, so the step lands on its clean prediction, its noise weighed by
+    nothing (train 1519's P-F4: cast back to the grid's integers, the middle was 0, the table's first
+    row)."""
     from dew.diffusion.schedules.source_grids import TabulatedVP
 
     schedule = TabulatedVP(np.linspace(1e-4, 0.02, 1000), final_alpha_cumprod=1.0, stride=None)

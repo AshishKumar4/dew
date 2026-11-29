@@ -1355,6 +1355,10 @@ class Resumed:
     read: bool = True
     """Whether its data's position was read (`position`, `differs`); where not (a configured run holding no
     record of the run it resumes reads none before its fit), its fit reads it (`Trainer._resumed`)."""
+    training: JSON = None
+    """The training record its run admitted the step by (`RunConfig._trained_record`: a checkpoint's own,
+    the passes of a checkpoint's phases that records none its run's), which its restore takes the phases
+    it trained from (`PhasePasses.resumed`); None for the checkpoint's own, read at its restore."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1382,6 +1386,9 @@ class Start:
     numerics_admitted: bool = False
     """Whether its run admitted the numerics of the step it resumes already (`Resumed.numerics_admitted`),
     which its placing then holds to the rest of the computation alone (`refuse_other_computation`)."""
+    training: JSON = None
+    """The training record its run admitted the step it resumes by (`Resumed.training`), None for the
+    checkpoint's own."""
 
     @property
     def placed_variables(self) -> Variables:

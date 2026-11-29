@@ -372,6 +372,12 @@ _EXPORTING = re.compile(r"(^|/)shards/[0-9a-f]{32}/")
 `shards/<writer>`), which a directory's raw discovery refuses (row 9015)."""
 
 
+_PREPARED: set[str] = set()
+"""What this process's preparation of files wrote, by URL: each offset index (`Files.provision`) and each
+ArrayRecord export's root (its manifest), which another store of those files read before states none of
+(`Files._stale`)."""
+
+
 @dataclass(frozen=True)
 class Files(Dataset):
     """Files at URLs, with producer indexes or explicit provisioning for text.
@@ -559,6 +565,8 @@ class Files(Dataset):
         return f"files:{self.kind}:{self.url}"
 
     def fingerprint(self) -> Mapping[str, object]:
+        if self._stale():
+            self._reacquired()
         return self._snapshot
 
     @property
@@ -690,27 +698,37 @@ class Files(Dataset):
             return True
         if not all(self._present(url) for url in self._indexes):
             return False
+        # Facts taken before they were found state none (another store of these files provisioned them):
+        # taken again, as a run started over the indexed files takes them (train 1519's P-F1).
+        if self._stale(set(self._indexes)):
+            self._reacquired()
         self.__dict__["indexes_present"] = True
-        # Facts taken before they were found state none (another store of these files provisioned them: a
-        # later phase's copy of a file an earlier phase indexes): taken again, as a run started over the
-        # indexed files takes them (train 1519's P-F1: the copy's plan stated no index, and its resume
-        # changed it).
-        if self._unindexed():
-            self._retaken()
         return True
 
-    def _unindexed(self) -> bool:
-        """Whether facts it holds were taken before its offset indexes were found, stating none of them: its
-        files' (`_file_facts`, which hold each index found) or what it states of itself (`_metadata`, its rows
-        as an index counts them)."""
-        facts = self.__dict__.get("_file_facts")
-        return ((facts is not None and not set(self._indexes) <= {url for url, _ in facts})
-                or ("_metadata" in self.__dict__ and "rows" not in self.__dict__["_metadata"]))
+    def _stale(self, indexes: set[str] | None = None) -> bool:
+        """Whether facts it holds were taken before its files were prepared, stating none of what the
+        preparation wrote: offset `indexes` it found (`supports`), or by default those of its files and its
+        export's manifest this process's preparation wrote since (`_PREPARED`: another store of these files
+        provisioned them, a later phase's copy of a file an earlier phase indexes, its corpus keyed before;
+        train 1519's P-F1). Its files' facts (`_file_facts`, which hold each index found) and what it states
+        of itself (`_metadata`, its rows as an index counts them) name an index; a manifest read as none
+        (`committed`) names no export."""
+        if indexes is None:
+            if self.__dict__.get("committed", False) is None and str(self.url) in _PREPARED:
+                return True
+            if "_file_facts" not in self.__dict__ and "_metadata" not in self.__dict__:
+                return False
+            indexes = set(self._indexes) & _PREPARED
+        facts, stated = self.__dict__.get("_file_facts"), self.__dict__.get("_metadata")
+        return bool(indexes) and ((facts is not None and not indexes <= {url for url, _ in facts})
+                                  or (stated is not None and "rows" not in stated))
 
-    def _retaken(self) -> None:
-        """Its facts, each taken again when next read: its files', its identity and what it states of itself
-        (`_file_facts`, `_snapshot`, `_metadata`), which hold its offset indexes where they are found."""
-        for name in ("_file_facts", "_snapshot", "_metadata"):
+    def _reacquired(self) -> None:
+        """Every fact it took of its files (each cached property: their listing, manifest, declarations,
+        places, facts and identity), and its offset indexes' presence, taken again when next read: its
+        files' preparation moved them (`provision`, `_stale`)."""
+        for name in {name for kind in type(self).__mro__ for name, member in vars(kind).items()
+                     if isinstance(member, cached_property)} | {"indexes_present", "_file_counts"}:
             self.__dict__.pop(name, None)
 
     def _present(self, url: str) -> bool:
@@ -753,9 +771,8 @@ class Files(Dataset):
                 allow_pickle=False,
             )
             Store(self._index_url(url), self.storage_options).write(encoded.getvalue())
-        self.__dict__.pop("paths", None)
-        self.__dict__.pop("indexes_present", None)
-        self._retaken()
+            _PREPARED.add(self._index_url(url))
+        self._reacquired()
         return self
 
     def _provision_arrayrecord(self) -> Files:
@@ -787,10 +804,8 @@ class Files(Dataset):
             )
         commit_export(root, format="array_record", codec=None, rows=sum(entry["rows"] for entry in files),
                       files=files)
-        self.__dict__.pop("committed", None)
-        self.__dict__.pop("declared", None)
-        self.__dict__.pop("_declared_objects", None)
-        self._retaken()
+        _PREPARED.add(str(self.url))
+        self._reacquired()
         return self
 
     def records(self, read: Read) -> Records:
