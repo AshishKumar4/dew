@@ -31,7 +31,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - A per-key decay's recurrence walk traced the portable pairs once per sub-chunk block. [14081]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1463, 1465, 1317, 1466]
-- Native TPU GEMM dispatch. [1560]
+- Native TPU GEMM dispatch. [1560, 14266]
 - Flax's dot_product_attention with force_fp32_for_softmax keeps the softmax's float32 probabilities into the PV product (a float32 output), a legitimate…. [4860]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [5327]
 - A forked chunked call whose readout reads the memory entering its token or weighs its own write (recurrence.Hooks.reads 'before', Hooks.own_weight: RWKV6's)…. [6267]
@@ -96,8 +96,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235]
 - Released checkpoints judged on GPUs. [1703, 11674]
-- Dew's CI, test cache and compile-ahead tests. [5670, 14243]
-- algebra.md and the engine agree. [14245]
+- Dew's CI, test cache and compile-ahead tests. [5670]
 - VLLM engine's last_loop cache diverges from its own model code past the sliding window. [638]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]
 - Reference comparisons held by derived bounds. [1719, 2094]
