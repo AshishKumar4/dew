@@ -2053,6 +2053,8 @@ def _serving_parameters(parameters: Variables, shaped: Variables) -> Variables:
     """Quantize one kernel at a time, retaining its host or device placement. A parameter no rule quantizes
     (its shape a plain array's) stays as given: a run's row read as it is read (`layer_names.StoredRow`) is
     still that, read only where a rule quantizes it."""
+    from dew.nn.backbones.layer_names import StoredRow
+
     qwix = _qwix()
     shapes = flatten_dict(shaped)
     quantized = {}
@@ -2061,7 +2063,7 @@ def _serving_parameters(parameters: Variables, shaped: Variables) -> Variables:
             quantized[path] = parameter
             continue
         # A row read as it is read (`layer_names.StoredRow`) is where its bank is.
-        host = isinstance(getattr(parameter, "bank", parameter), np.ndarray)
+        host = isinstance(parameter.bank if isinstance(parameter, StoredRow) else parameter, np.ndarray)
         converted = qwix.quantize_params(
             {"weight": parameter if isinstance(parameter, jax.Array) else jnp.asarray(parameter)},
             {"weight": shapes[path]})["weight"]
