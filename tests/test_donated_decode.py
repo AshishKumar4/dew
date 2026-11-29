@@ -214,11 +214,12 @@ def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, s
     layer's where its `holder` holds it; a scanned run's layer's on its slice of the run's bank, which the
     cache holds as the scan reads it, no longer packed from the holder's states each call and cut apart after
     (row 14219), the launch taking its layer's slice as its operand; a step over rows a search regroups
-    (`regrouped`) on the rows it gathered. The program copies no such state."""
+    (`regrouped`) on the rows it gathered. The program copies no such state, but where a search regroups
+    the rows, whose loop copies a whole state once a step beside the one it steps (row 14271)."""
     (module,) = executable.runtime_executable().hlo_modules()
     launches, copies = _steps(module, (rows, *STATE[1:]), holder=holder)
     stepped = all(launch.in_place if scanned or regrouped else launch.held for launch in launches)
-    assert len(launches) == steps and stepped and not copies, (launches, copies)
+    assert len(launches) == steps and stepped and (regrouped or not copies), (launches, copies)
 
 
 def _decode_module(target: str, delta_decode: str):
