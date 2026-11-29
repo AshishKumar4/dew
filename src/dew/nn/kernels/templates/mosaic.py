@@ -50,6 +50,7 @@ from dew.nn.kernels.templates import (
     handoffs,
     inline_forms,
     outputs,
+    persistent,
     product,
     report,
     resources,
@@ -647,7 +648,7 @@ class Walk:
     of its own for some of them). Where a `prologue` is given, the consumer runs it before its walk waits on
     the streams' first tiles, and each step takes what it returns (`loaded`): its own loads from global
     memory in flight beside the streams', not after them. A launch runs it on its roles (`Transport.run`),
-    a persistent launch's tile through `persist`'s walk (`persisted`)."""
+    a persistent launch's tile the same plan through `persist`'s walk (`persisted`; row 14188)."""
 
     views: dict
     step: Callable
@@ -677,15 +678,15 @@ class Walk:
         return tuple((_besides(step if loaded is None else functools.partial(step, loaded=loaded), held),
                       lo, hi) for step, lo, hi in (self.segments or ((self.step, 0, self.steps),)))
 
-    def persisted(self, walk: Callable) -> None:
-        """Its one step walked by a persistent tile's `walk(step, start, shapes)` (`Transport.persist`'s)."""
-        if self.segments or self.once:
-            raise ValueError("a persistent tile walks its one step, not segments of its own nor once "
-                             "streams")
-        if self.sums or self.read is not None:
-            raise ValueError("a persistent tile's sums are its own accumulators (`Transport.persist`'s)")
-        ((step, _, _),) = self.stepped()
-        walk(step, self.carry, ())
+    def persisted(self, walk: persistent.TileWalk) -> tuple:
+        """Walked on a persistent tile (`Transport.persist`'s `walk`, a `persistent.TileWalk`), as `run`
+        walks it on a launch's roles: its steps or segments, its prologue first, its once streams' slots the
+        tile's (`TileWalk.once`, acquired after the prologue's loads start), its sums held across the steps
+        and then read (`read`) once, after its last step. Its carry and sums."""
+        carry, sums = walk(self.stepped(walk.once if self.once else None), self.carry, self.sums)
+        if self.read is not None:
+            self.read(carry, sums)
+        return carry, sums
 
 
 def _besides(step: Callable, once: dict | None) -> Callable:
@@ -2013,30 +2014,36 @@ class Transport[Allocated, Opened](abc.ABC):
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
-                pingpong: bool = False, chunks: tuple[int, int] | None = None) -> None:
+                pingpong: bool = False, chunks: tuple[int, int] | None = None,
+                once: Allocated | None = None) -> None:
         """A persistent kernel's tiles, the grid `tiles` spread over the launch's programs along `axis`, its
         streams (`streams`, as `scoped` hands them) running on across them: `schedule(index)` gives a tile's
-        `(active, steps, views, tile)`, whether it streams anything, its step count, each stream's view
-        (`viewed`: a ref and the block indices of the tile's step `j`, counted from 0) and what its consumers
-        are given. Each tile of each consumer role is issued, then finished, once for each value of `active`:
-        `issue(index, tile, walk, active=...)` walks the tile's steps by `walk(step, start, shapes, *,
-        initial=None)`, as `walk` does, a step's index the tile's own (where not active it takes none, its
-        accumulators as they start), and returns the accumulators the walk returns; `finish(index, tile, accs,
-        store, active=...)` stores them by `store(output, value, ref, place)`, a consumer's `value` of output
-        `output` (`outputs`' `(shape, dtype)`) to `ref` at `place`, `store_rows`' `(row_start, first, stored,
-        column, most)` and, where the stored rows come in whole multiples, `least`. A family whose products a
-        role of their own issues runs `issue` in that role and `finish` in its consumers'; a register family
-        runs both in each consumer. The family owns the loads, the step counter across tiles, the streams'
-        drain, the outputs' staging and the stores' completion. A cluster's programs run the same tiles: where
-        a stream is multicast (`streams`), `schedule` gives each of them the same `active`, `steps` and view
-        of it. `walk`'s `in_flight` and `unrolled` are its consumers' walks'. `accumulators` are the shapes of
-        the fp32 accumulators a tile's walk issues into, which a family holding them outside its consumers'
-        registers allocates (tcgen05's tensor memory, read out by `Issuer.chunks`); a register family's walk
-        carries its own. Its producer lowers to `producer` registers a thread (`roles`' floor,
-        `resources.producer_floor` where None), the floor its launch plans with; a family without a producer
-        role takes none. With `pingpong`, on a family that takes it (`takes_pingpong`), its two consumers take
-        alternate tiles whole, their products in turn (`persistent.consumed`'s `turns`), each consumer's tile
-        its own share (`gemm.tiling.Tiles.pingpong`)."""
+        `persistent.Scheduled`, whether it streams anything, its step count, each stream's view (`viewed`: a
+        ref and the block indices of the tile's step `j`, counted from 0), what its consumers are given and
+        the views of its once streams (`Walk.once`'s, held one deep in `once`'s allocations, each tile's
+        loaded once at its turn: a family whose walk loads its own blocks folds them as `run` does,
+        `walked_once`). Each tile of each consumer role is issued, then finished, once for each value of
+        `active`: `issue(index, tile, walk, active=...)` walks the tile by `walk(step, start, shapes, *,
+        initial=None)` (a `persistent.TileWalk`), as `walk` does, `step` its one step function or its segments
+        `(step, lo, hi)` counted from the tile's first step, a step's index the tile's own (where not active
+        it takes none, its accumulators as they start), and returns the accumulators the walk returns (a
+        `Walk`'s whole plan, its prologue, once streams and read among it: `Walk.persisted`); `finish(index,
+        tile, accs, store, active=...)` stores them by `store(output, value, ref, place)`, a consumer's
+        `value` of output `output` (`outputs`' `(shape, dtype)`) to `ref` at `place`, `store_rows`'
+        `(row_start, first, stored, column, most)` and, where the stored rows come in whole multiples,
+        `least`. A family whose products a role of their own issues runs `issue` in that role and `finish` in
+        its consumers'; a register family runs both in each consumer. The family owns the loads, the step
+        counter across tiles, the streams' drain, the outputs' staging and the stores' completion. A cluster's
+        programs run the same tiles: where a stream is multicast (`streams`), `schedule` gives each of them
+        the same `active`, `steps` and view of it. `walk`'s `in_flight` and `unrolled` are its consumers'
+        walks'. `accumulators` are the shapes of the fp32 accumulators a tile's walk issues into, which a
+        family holding them outside its consumers' registers allocates (tcgen05's tensor memory, read out by
+        `Issuer.chunks`); a register family's walk carries its own. Its producer lowers to `producer`
+        registers a thread (`roles`' floor, `resources.producer_floor` where None), the floor its launch plans
+        with; a family without a producer role takes none. With `pingpong`, on a family that takes it
+        (`takes_pingpong`), its two consumers take alternate tiles whole, their products in turn
+        (`persistent.consumed`'s `turns`), each consumer's tile its own share
+        (`gemm.tiling.Tiles.pingpong`)."""
 
     @abc.abstractmethod
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
