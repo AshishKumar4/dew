@@ -153,20 +153,24 @@ def test_the_gpu_lane_runs_a_files_gpu_marked_tests_alone(tmp_path, lane):
         assert outcomes["test_cpu"] == "passed" and why not in outcomes["test_gpu"], outcomes
 
 
-@pytest.mark.parametrize(("flags", "once"), [
-    ('--a=1 --xla_dump_to="/logs/two  spaces" --a=2', '--xla_dump_to="/logs/two  spaces" --a=2'),
-    ("--xla_dump_to='/x y' --b --xla_dump_to='/z'", "--b --xla_dump_to='/z'"),
-    ('--p="a \\" b" --q=1 --p=2', "--q=1 --p=2"),
-    ("  --x=1   --x=2  ", "--x=2"),
-    ("--x=1 stray --y=2", "--x=1 stray --y=2"),
-    ("--x=1\x0b--x=2", "--x=1\x0b--x=2")])
-def test_a_flag_is_stated_once_whole_as_xla_reads_it(flags, once):
-    """Each XLA flag stated once, its last value, read whole as XLA reads XLA_FLAGS
-    (xla/parse_flags_from_env.cc): a quoted value holding spaces one flag, its quotes kept, a backslash
-    escaping a double quote within it; what follows a span that is no flag left as XLA leaves it, unread."""
+@pytest.mark.parametrize(("inherited", "owned", "set"), [
+    ('--a=1 --xla_dump_to="/logs/two  spaces" --a=2', "--a=3", '--xla_dump_to="/logs/two  spaces" --a=3'),
+    ("--xla_dump_to='/x y' --b --xla_dump_to='/z'", "--c=1",
+     "--xla_dump_to='/x y' --b --xla_dump_to='/z' --c=1"),
+    ('--p="a \\" b" --q=1 --p=2', "--p=3 --p=4", "--q=1 --p=4"),
+    ("  --x=1   --x=2  ", "", "--x=1 --x=2"),
+    ("--x=1 stray --y=2", "--z=1", "--x=1 --z=1 stray --y=2"),
+    ("--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=1", "--a=2",
+     "--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=2")])
+def test_the_lanes_flags_replace_their_own_names_and_keep_the_rest_as_inherited(inherited, owned, set):
+    """The lane's flags (`owned`) set over the inherited ones as XLA reads XLA_FLAGS
+    (xla/parse_flags_from_env.cc, `_xla_flags.overridden`): each of its names replaces every inherited
+    occurrence of that name, its own last value once; every other inherited flag kept in its order, repeats
+    and all, a list flag's occurrences amending one another as stated (18:00Z audit C10); a quoted value
+    holding spaces one flag; the lane's set before a span that is no flag, past which XLA reads nothing."""
     import lane_environment
 
-    assert lane_environment.xla_flags.each_once(flags) == once
+    assert lane_environment.xla_flags.overridden(inherited, owned) == set
 
 
 @pytest.mark.parametrize(("flags", "kept"), [
