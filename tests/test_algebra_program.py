@@ -1248,8 +1248,8 @@ def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
     tile copies, each at the part's measured latency (M-FS-19's receipt, `GH200_LATENCIES`, independent of
     the part's own record): a recurrence chunk step waiting on four products of 128 columns and two round
     trips costs their sum, where its span alone priced one reduction (row 4123: a states launch's chunk step
-    measured 13 times one), and one waiting on a 32 KiB tile copied cold through a ring of one stage the
-    copy's fixed seconds and its slope's (the review of pricing-5 146aadb571f, row 12371)."""
+    measured 13 times one), and one waiting on a 32 KiB tile copied cold, waited whole, the copy's fixed
+    seconds and its slope's (the review of pricing-5 146aadb571f, row 12371)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     (fixed, per_column), barrier = GH200_LATENCIES["product"], GH200_LATENCIES["barrier"]
     chain = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2)
@@ -1278,26 +1278,32 @@ def test_a_priced_path_waits_beside_a_staged_copy_none_of_it_hidden():
     assert waited == (1 * copied + 32768 * per_byte + 0.0) / 3 + 2e-6
 
 
-def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_copies():
+@pytest.mark.parametrize("products", [2, 0], ids=["events-bound", "ring-bound"])
+def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_copies(products):
     """A path waiting on one tile copied with no ring ahead (a program's queries copied before its walk,
     `Chain.whole_copies`) then on a walk's 256 copies through a ring of three stages waits the first copy
-    whole and the ring's copies past what its stages hide, the order of the two alike; a ring's copies at
-    one stage, which read such a path's ring as one stage, are refused (row 14308: a GH200 forward's 64-key
-    tiles priced 5.64 ms where they ran 1.66)."""
+    whole and the ring's copies past what its stages hide, the order of the two alike, whether its events or
+    its ring's copies bound it; a ring's copies at one stage, which read such a path's ring as one stage, are
+    refused (row 14308: a GH200 forward's 64-key tiles priced 5.64 ms where they ran 1.66); and copies waited
+    whole fewer than none (a walk's end trips' correction) wait none, as a ring's do."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     copied, per_byte = target.copy_latency
     (fixed, per_column), barrier = target.product_latency, target.barrier_seconds
     once = kernel_cost.Chain(whole_copies=1, whole_copy_bytes=8192)
-    step = kernel_cost.Chain(products=2, columns=256, barriers=1, copies=1, copy_bytes=8192, stages=3)
+    step = kernel_cost.Chain(products=products, columns=128 * products, barriers=1, copies=1, copy_bytes=8192,
+                             stages=3)
     whole = copied + 8192 * per_byte
-    events = 256 * (2 * fixed + 256 * per_column + barrier)
-    expected = max(whole + events, (256 * whole + whole + events) / 3)
+    events = 256 * (products * fixed + 128 * products * per_column + barrier)
+    bounds = (whole + events, (256 * whole + whole + events) / 3)
+    assert (bounds[0] > bounds[1]) == (products > 0)
     for path in (once.then(step.times(256)), step.times(256).then(once)):
         assert (path.stages, path.whole_copies, path.copies) == (3, 1, 256)
         assert_computes_the_oracle(np.float64(kernel_cost.chained(kernel_cost.Work(chains=(path,)), target)),
-                                   np.float64(expected), "the path's seconds", roundings=8)
+                                   np.float64(max(bounds)), "the path's seconds", roundings=8)
     with pytest.raises(ValueError):
         kernel_cost.Chain(copies=1, copy_bytes=8192)
+    corrected = kernel_cost.Chain(barriers=1, whole_copies=-1, whole_copy_bytes=-8192)
+    assert kernel_cost.chained(kernel_cost.Work(chains=(corrected,)), target) == barrier
 
 
 def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():

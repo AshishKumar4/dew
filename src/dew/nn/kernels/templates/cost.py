@@ -132,14 +132,16 @@ class Chain:
         return dataclasses.replace(self, **{name: getattr(self, name) * count for name in _COUNTED})
 
     def outlasts(self, other: "Chain") -> bool:
-        """Whether this path takes at least `other`'s time at every part's latencies: at least as many of each
-        event, and its copies through no more stages, unless `other` waits on none."""
+        """Whether this path surely takes at least `other`'s time at every part's latencies (a sufficient
+        test, `_kept`'s): at least as many of each event, and, where `other` waits on a ring's copies, its own
+        through no more stages."""
         counted = all(getattr(self, name) >= getattr(other, name) for name in _COUNTED)
         return counted and (self.stages <= other.stages or not other.copied)
 
 
-_COUNTED = ("span", "products", "columns", "barriers", "copies", "copy_bytes", "whole_copies",
-            "whole_copy_bytes", "seconds")
+_COUNTED = tuple(field.name for field in dataclasses.fields(Chain) if field.name != "stages")
+"""A path's counts, every field of `Chain` but its ring's `stages`: what `then` sums, `times` multiplies and
+`outlasts` compares."""
 
 
 def _kept(chains: tuple[Chain, ...]) -> tuple[Chain, ...]:
@@ -521,10 +523,11 @@ def path(work: Work, target: generation.GpuTarget) -> float:
 
 def chained(work: Work, target: generation.GpuTarget) -> float:
     """The longest of `work`'s paths (`Work.chains`) at `target`'s part's latencies: a path's events waited
-    one after another, C, its copies waited whole among them, and its ring's copies, L, waited past what its
-    ring hides, max(C, (L + C) / stages), and its seconds already priced after them; an event the part
-    measured no latency of priced by none (`GpuTarget.product_latency`, `barrier_seconds`, `copy_latency`,
-    `kernel_step_seconds`)."""
+    one after another, C, its copies waited whole among them (none fewer than none: a walk's end trips
+    counted in place of steady ones subtract a steady trip's, `_Counting`'s corrections, as a ring's copies'
+    max does), and its ring's copies, L, waited past what its ring hides, max(C, (L + C) / stages), and its
+    seconds already priced after them; an event the part measured no latency of priced by none
+    (`GpuTarget.product_latency`, `barrier_seconds`, `copy_latency`, `kernel_step_seconds`)."""
     step = target.kernel_step_seconds or 0.0
     fixed, per_column = target.product_latency or (0.0, 0.0)
     barrier = target.barrier_seconds or 0.0
@@ -532,8 +535,8 @@ def chained(work: Work, target: generation.GpuTarget) -> float:
 
     def seconds(chain: Chain) -> float:
         waited = (chain.span * step + chain.products * fixed + chain.columns * per_column
-                  + chain.barriers * barrier + chain.whole_copies * copied
-                  + chain.whole_copy_bytes * per_byte)
+                  + chain.barriers * barrier
+                  + max(0.0, chain.whole_copies * copied + chain.whole_copy_bytes * per_byte))
         # Seconds already priced (`Chain.seconds`: launches one after another, each at its own rings) wait
         # beside the ring's overlap, none of them hidden by it.
         return (max(waited, (chain.copies * copied + chain.copy_bytes * per_byte + waited) / chain.stages)
