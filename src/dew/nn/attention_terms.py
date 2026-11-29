@@ -101,13 +101,15 @@ def _exact_share(eps: jax.Array, factor: jax.Array, denominator: jax.Array) -> j
     # The plain quotient where its scaled epsilon and the quotient are both normal; a subnormal `eps s`,
     # rounded before its division, the balanced one's (row 13260's review).
     plain = _plain_share(eps, factor, denominator)
-    return jnp.where(normal(eps * factor) & normal(plain), plain, balanced(eps, (factor,), (denominator,)))
+    return jnp.where(normal(eps * factor) & normal(plain), plain,
+                     balanced(eps, (factor,), (denominator,), held=True))
 
 
 _epsilon_share = contracted("test_a_giant_heads_clip_holds_every_order")(
     surrogate(_exact_share, as_plain(_plain_share), symbolic_zeros=True))
-"""A giant head's epsilon share `eps s / (|y| + eps s)` (`_giant_jvp`): valued range-safe, differentiated
-as its plain quotient (`binades.as_plain`)."""
+"""A giant head's epsilon share `eps s / (|y| + eps s)` (`_giant_jvp`): valued range-safe, every operand of
+its balanced quotient held (no derivative is taken of a surrogate's value), differentiated as its plain
+quotient (`binades.as_plain`)."""
 
 
 def _giant_jvp(threshold: float, eps: float, primals, tangents):
