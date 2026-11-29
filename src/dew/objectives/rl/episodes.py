@@ -902,12 +902,14 @@ class _ServedTurns:
                     (slots, sampling, str(jax.config.jax_default_prng_impl), structure,
                      tuple((np.shape(leaf), jnp.result_type(leaf), getattr(leaf, "sharding", None))
                            for leaf in leaves)))
-        server = collector.served.taken(made_for)
+        held = collector.served.taken(made_for)
         # Every process reloads the server it holds or every one makes one, whose programs the pool runs
-        # together; where they differ, none holds one after (`episodes`).
-        if agreed_same("episode cohort server", lambda: server is not None):
+        # together; where they differ, every process is refused and none holds one after (`episodes`).
+        agreed_same("episode cohort server", lambda: held is not None)
+        if held is not None:
             # The cohort's snapshot into the server the last cohort released (`Server.release`).
-            agreed("episode cohort server reload", lambda: server.reload(task.variables, task.progress))
+            agreed("episode cohort server reload", lambda: held.reload(task.variables, task.progress))
+            server = held
         else:
             server = agreed("episode cohort server", lambda: Server.from_task(
                 task, slots=slots, capacity=collector.max_prompt_tokens + collector.max_new_tokens,
