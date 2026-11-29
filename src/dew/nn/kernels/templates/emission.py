@@ -1270,10 +1270,13 @@ class _Counting:
         def units(trial: "_Counting") -> float:
             return 1 if unit is None else getattr(trial.loops[-1], unit)
 
-        trials = [each for each in (steady, odd, *(each for taken in ends.values() for each in taken))
-                  if units(each) > 0]
-        stepwise = [tuple(read / units(each) for read in each.loops[-1].work.device_reads) for each in trials]
-        reads = tuple(units(steady) * read for read in by_buffer(min, *stepwise)) if runs else ()
+        reads = ()
+        if runs:
+            trials = [each for each in (steady, odd, *(each for taken in ends.values() for each in taken))
+                      if units(each) > 0]
+            least = by_buffer(min, *(tuple(read / units(each) for read in each.loops[-1].work.device_reads)
+                                     for each in trials))
+            reads = tuple(units(steady) * read for read in least)
         self.fixed = self.fixed + steady.fixed
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         work = dataclasses.replace(_mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
@@ -1490,15 +1493,16 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
 
 
 def _ranged(params, values: list) -> tuple[int, _Bound, _Bound, int] | None:
-    """A while loop over a range (`fori_loop`'s: its condition `counter < stop` of two carried values, the
+    """A while loop over a range (`fori_loop`'s: its condition `counter < stop` of two carried integers, the
     stop carried through unchanged): its counter's place in its carry, its range's start and stop as the count
-    holds them (`_Bound`), and its stop's place; None for any other loop."""
+    holds them (`_Bound`), and its stop's place; None for any other loop (one over booleans among them, which
+    no range is: the review of K01-91)."""
     condition = params["cond_jaxpr"]
     if len(condition.eqns) != 1 or condition.eqns[0].primitive is not lax.lt_p:
         return None
     carry = condition.invars[params["cond_nconsts"]:]
     counter, stop = condition.eqns[0].invars
-    if counter not in carry or stop not in carry:
+    if counter not in carry or stop not in carry or not jnp.issubdtype(counter.aval.dtype, jnp.integer):
         return None
     carried = values[params["cond_nconsts"] + params["body_nconsts"]:]
     return carry.index(counter), carried[carry.index(counter)], carried[carry.index(stop)], carry.index(stop)

@@ -244,8 +244,8 @@ the reads by buffer (`Work.device_reads`), each of which it takes as its own."""
 
 
 def by_buffer(combined: Callable[[float, float], float], *reads: tuple[float, ...]) -> tuple[float, ...]:
-    """`reads` (`Work.device_reads`), each buffer's `combined` (a sum's, a most's), a buffer one reads none
-    of its 0."""
+    """`reads` (`Work.device_reads`), each buffer's `combined` (a sum's, a most's, a least's), a buffer one
+    reads none of its 0."""
     return tuple(functools.reduce(combined, each) for each in itertools.zip_longest(*reads, fillvalue=0.0))
 
 
