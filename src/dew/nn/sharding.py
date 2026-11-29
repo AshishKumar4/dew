@@ -874,6 +874,47 @@ def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
                                                              jax.sharding.PartitionSpec(*entries)))
 
 
+def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = ()) -> list[jax.Array]:
+    """`operands`, of one shape but along the dimensions `whole` names, each placed at one Explicit placement
+    where Explicit axes place them apart, as JAX places an elementwise operation's result from its operands'
+    (`lax.broadcasting_sharding_rule`): each dimension split as every operand splitting it splits it, so a
+    replicated operand beside a split one is cut to each device's share of it without a collective, and
+    whole where they split it apart, or, a dimension of `whole`, where any places it otherwise; a mesh axis
+    on the first such dimension alone. Each reshard's transpose places its cotangent back as its operand
+    was. Operands no Explicit axis places, placed alike already, or among them one that holds a sum still to
+    take (`holds_sum`, which JAX's own rules place), as they are. The one alignment of operands an operation
+    takes at one placement alone (`concatenated`)."""
+    placed = [explicit_placement(jax.typeof(x)) for x in operands]
+    if all(each is None for each in placed) or any(holds_sum(x) for x in operands):
+        return list(operands)
+    mesh = next(each.mesh for each in placed if each is not None)
+    ndim = operands[0].ndim
+    entries = [((),) * ndim if each is None
+               else tuple(mesh_axes(entry) for entry in (*each.spec, *(None,) * (ndim - len(each.spec))))
+               for each in placed]
+    if len(set(entries)) == 1:
+        return list(operands)
+    common: list[tuple[str, ...]] = []
+    used: set[str] = set()
+    for dimension, held in enumerate(zip(*entries, strict=True)):
+        splits = {axes for axes in held if axes}
+        alike = len(set(held)) == 1 or (dimension not in whole and len(splits) == 1)
+        axes = next(iter(splits)) if alike and splits else ()
+        common.append(() if used & set(axes) else axes)
+        used |= set(common[-1])
+    target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(
+        *(None if not axes else axes[0] if len(axes) == 1 else axes for axes in common)))
+    return [x if entry == tuple(common) else jax.sharding.reshard(x, target)
+            for x, entry in zip(operands, entries, strict=True)]
+
+
+def concatenated(operands: Sequence[jax.Array], axis: int) -> jax.Array:
+    """`operands` joined along `axis` (`jnp.concatenate`), placed alike first (`placed_alike`, `axis` whole
+    where they place it apart), which JAX's join of operands placed apart refuses (row 14237: a Banded call's
+    batch-split queries beside replicated ones)."""
+    return jnp.concatenate(placed_alike(operands, whole=(axis % operands[0].ndim,)), axis=axis)
+
+
 def holds_sum(x: jax.Array) -> bool:
     """Whether `x`'s Explicit placement carries a sum still to take over a mesh axis (`PartitionSpec`'s
     `reduced` or `unreduced` axes): a value whose spec is no tuple of entries to read (`explicit_spec`),
@@ -1059,7 +1100,7 @@ def summed_like(cotangent, like):
     which JAX's accumulator refuses unsummed); and placed as `like` is where an Explicit axis places it, as
     `templates.gemm.factored` places its rows' (a replicated value's cotangent left split as a split
     exponent's was; train 1398's review). One transpose's reduction for every declared rule that broadcasts
-    an operand (`dew.algebra.scan`'s, `dew.nn.kernels.titans`'; train 1430's review)."""
+    an operand (`dew.algebra.scan`'s, `dew.nn.kernels.recurrence_inner`'s; train 1430's review)."""
     summing = jnp.promote_types(jnp.promote_types(cotangent.dtype, like.dtype), jnp.float32)
     total = summed_to(unbroadcast(cotangent.astype(summing), like.shape), like)
     placed = explicit_placement(jax.typeof(like))

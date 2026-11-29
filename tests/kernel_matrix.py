@@ -168,6 +168,10 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "top_k": ("2", "8"),
         "weights": ("normalized", "scored"),
     },
+    "memory": {
+        "memory": ("ttt_linear", "titans_linear"),
+        "rows": ("whole", "padded"),
+    },
 }
 """Each family's axes and their values. Attention's: the GPU; the head width; 8 query heads over 8 key heads,
 2, or 4; a causal, a full or a causal call over three documents and padding; no hook, two key or two tile
@@ -213,7 +217,9 @@ refuses the last). The narrow copies' (the choice `narrow_copies`): the GPU; the
 in; its layers plain or scanned; one microbatch an update, two accumulated, or one batch read in two parts.
 The MoE router's (the choice `router`): the GPU; its experts (Qwen1.5-MoE's 60, padded to a warpgroup's 128,
 Qwen3-MoE's 128, Qwen3-Next's 512); the experts a token chooses; their weights renormalized over the chosen or
-as scored."""
+as scored.
+The in-context memories' (the choice `memory_form`): TTT-Linear's or Titans' linear memory; whole rows of one
+document or rows padded left and right of it (no GPU: its form is XLA's arithmetic, its cells the CPU's)."""
 
 SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
     "attention": (
@@ -282,6 +288,7 @@ CELLS: dict[str, tuple[str, str]] = {
     "norm_swiglu": ("norm_swiglu_matrix", "a_fused_entrys_training_step_is_on_par"),
     "narrow_copies": ("narrow_copies_matrix", "a_narrow_copy_training_run_is_on_par"),
     "router": ("router_matrix", "a_routers_choice_is_on_par"),
+    "memory": ("memory_matrix", "a_memorys_training_step_is_on_par"),
 }
 """Each family's matrix cell function, by its module and name (`gpu_flow.cell`)."""
 

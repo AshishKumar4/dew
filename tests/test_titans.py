@@ -1,9 +1,8 @@
-"""Titans' linear memory (`dew.nn.kernels.titans`) and TTT-Linear (the recurrence's chunked op's form,
-`recurrence.TTT`, `dew.nn.kernels.recurrence_inner`) a mini-batch at a time, as Dew's in-context
-memory computes them (each token stepping by its own rate, the residual around its
-query): each one's output, final states and every operand's gradient on par with a token recurrence from
-float64 (check 1), the recurrence this file's own (its inner gradient the inner loss's by autodiff, no part
-of either module's)."""
+"""Titans' linear memory and TTT-Linear a mini-batch at a time (`dew.nn.kernels.recurrence_inner`'s forms,
+`Titans` and `TTT`), as Dew's in-context memory computes them (each token stepping by its own rate, the
+residual around its query): each one's output, final states and every operand's gradient on par with a token
+recurrence from float64 (check 1), the recurrence this file's own (its inner gradient the inner loss's by
+autodiff, no part of either module's)."""
 
 import functools
 
@@ -15,8 +14,7 @@ from jax.sharding import Mesh, PartitionSpec as P
 from reference_error import as_given, assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, sigmoid, unit
 
-from dew.nn.kernels import recurrence, recurrence_chunk
-from dew.nn.kernels.titans import titans
+from dew.nn.kernels import recurrence_inner
 
 ROWS, LENGTH, HEADS, WIDTH, CHUNK = 2, 40, 2, 16, 16
 """Two whole mini-batches of 16 tokens and a part one."""
@@ -26,32 +24,28 @@ SEEDS = 16
 
 def ttt_linear(query, key, value, weight, bias, eta, state=None, *, chunk: int = 16, scale=None,
                eps: float = 1e-6, valid=None):
-    """TTT-Linear on the recurrence's chunked op (`recurrence.TTT`), as the in-context memory calls it
+    """TTT-Linear's form (`recurrence_inner.TTT`), as the in-context memory calls it
     (`dew.nn.memory.InContextMemory._mini_batch`): `query`, `key` and `value` `[B, T, H, D]`, the inner loss's
     affine `weight` and `bias` `[H, D]`, the learning rate `eta` `[B, T, H]` and `state` the entering `(W,
     b)` `[B, H, D, D]` and `[B, H, 1, D]` (zeros where None), the queries scaled by `scale` (the keys' width's
-    inverse root where None); `(output, (W, b))`, the op's final state split alike."""
-    packed = None if state is None else jnp.concatenate(state, axis=2)
-    out, final = ttt_packed(query, key, value, weight, bias, eta, packed, chunk=chunk, scale=scale, eps=eps,
-                            valid=valid)
-    return out, unpacked(final, key.shape[-1])
+    inverse root where None); `(output, (W, b))`."""
+    scale = key.shape[-1] ** -0.5 if scale is None else scale
+    form = recurrence_inner.TTT(mini_batch=chunk, epsilon=eps)
+    return recurrence_inner.chunk(form, recurrence_inner.MiniBatch(
+        query, key, value, weight, bias, eta, state=state, valid=valid, scale=scale))
 
 
-def ttt_packed(query, key, value, weight, bias, eta, state=None, *, chunk: int = 16, scale=None,
-               eps: float = 1e-6, valid=None):
-    """`ttt_linear` from its entering state as the op takes it, `[B, H, D + 1, D]` (the memory's rows then
-    the bias's): `(output, final state)` as the op returns them."""
-    width = key.shape[-1]
-    hooks = recurrence.Hooks(decay='none', delta=False, write_gate=True,
-                             scale=width ** -0.5 if scale is None else scale,
-                             inner=recurrence.TTT(mini_batch=chunk, epsilon=eps))
-    return recurrence_chunk.chunk(hooks, recurrence_chunk.Chunk(
-        query, key, value, beta=eta, inner_scale=weight, inner_bias=bias, state=state, valid=valid))
-
-
-def unpacked(state, width: int):
-    """A TTT state as the op holds it `[..., D + 1, D]` as its memory and bias `(W, b)`."""
-    return state[..., :width, :], state[..., width:, :]
+def titans(query, key, value, weight, bias, theta, alpha, eta, state=None, *, chunk: int = 16,
+           eps: float = 1e-6, valid=None, coefficient: float = 2.0):
+    """Titans' form (`recurrence_inner.Titans`) as fla's reference takes its operands: `query`, `key` and
+    `value` `[B, T, H, D]`, the inner loss's affine `weight` and `bias` `[H, D]`, the learning rate `theta`,
+    forgetting `alpha` and momentum `eta` `[B, T, H]` (its kept share `1 - alpha` in at least fp32, as the
+    token recurrence keeps it), and `state` the entering `(M, S)` `[B, H, D, D]` each (zeros where None);
+    `(output, (M, S))`."""
+    kept = 1.0 - jnp.asarray(alpha, jnp.promote_types(jnp.result_type(alpha), jnp.float32))
+    form = recurrence_inner.Titans(mini_batch=chunk, epsilon=eps, coefficient=coefficient)
+    return recurrence_inner.chunk(form, recurrence_inner.MiniBatch(
+        query, key, value, weight, bias, theta, momentum=eta, kept=kept, state=state, valid=valid))
 
 
 def _layer_normed(x, eps: float):
@@ -139,20 +133,20 @@ def ttt_by_token(query, key, value, weight, bias, eta, state=None, *, chunk: int
                      eps).astype(dtype), (memory, offset)
 
 
-def operands(form: str, dtype, width: int = WIDTH):
+def operands(form: str, dtype):
     """A seed's operands of `form`, queries, keys and values in `dtype` (`hosted`): unit queries and keys,
     the inner loss's affine near the identity, a learning rate below a tenth (Titans': its rate, forgetting a
     sigmoid's below one half and momentum one's above; TTT's: a rate a token), entering states (Titans'
     memory and momentum, TTT's memory and bias; zero at an even seed, so its first mini-batch's readouts are
-    constant rows), and the cotangents of the output and both final states, each head `width` wide."""
+    constant rows), and the cotangents of the output and both final states."""
     def at(seed):
         normal = np.random.default_rng([1449 if form == 'titans' else 1448, seed]).standard_normal
         gates = (ROWS, LENGTH, HEADS)
-        q, k = (unit(normal((ROWS, LENGTH, HEADS, width))) for _ in range(2))
-        v = normal((ROWS, LENGTH, HEADS, width))
-        weight, bias = 1.0 + 0.1 * normal((HEADS, width)), 0.1 * normal((HEADS, width))
+        q, k = (unit(normal((ROWS, LENGTH, HEADS, WIDTH))) for _ in range(2))
+        v = normal((ROWS, LENGTH, HEADS, WIDTH))
+        weight, bias = 1.0 + 0.1 * normal((HEADS, WIDTH)), 0.1 * normal((HEADS, WIDTH))
         rates = (0.1 * sigmoid(normal(gates)),)
-        shapes = ((ROWS, HEADS, width, width), (ROWS, HEADS, width if form == 'titans' else 1, width))
+        shapes = ((ROWS, HEADS, WIDTH, WIDTH), (ROWS, HEADS, WIDTH if form == 'titans' else 1, WIDTH))
         if form == 'titans':
             rates += (sigmoid(normal(gates) - 3.0), sigmoid(normal(gates) + 2.0))
         states = tuple(hosted((0.1 if seed % 2 else 0.0) * normal(shape)) for shape in shapes)
@@ -401,12 +395,10 @@ def test_a_later_tokens_overflowing_update_leaves_an_earlier_read_as_it_is():
     np.testing.assert_array_equal(np.asarray(out)[0, 0], np.zeros((1, 2), np.float32))
 
 
-@pytest.mark.parametrize('memory', ['titans', 'ttt'])
-def test_a_calls_absent_tail_leaves_it_the_call_on_its_real_tokens(memory):
+def absent_tail(memory: str):
     """Titans' or TTT-Linear's fp32 call over five tokens of two heads in mini-batches of two, its last two
-    absent (`valid`) and holding `2^120` in every operand: its outputs at its real tokens and its final state
-    bit for bit the call over its three real tokens alone, an absent token's operands zeroed before any
-    product (an in-context memory's compacted rows' tails, rows 1448/1449's consumer)."""
+    absent (`valid`) and holding `2^120` in every operand, the inner loss's affine bias nonzero: `(run, the
+    call's operands with the absent tokens', its real tokens' operands alone, valid)`."""
     rng = np.random.default_rng(1448)
 
     def normal(*shape):
@@ -416,17 +408,76 @@ def test_a_calls_absent_tail_leaves_it_the_call_on_its_real_tokens(memory):
     gates = [jnp.asarray(rng.uniform(0.05, 0.3, (1, 5, 2)), jnp.float32)
              for _ in range(3 if memory == 'titans' else 1)]
     affine = (1 + normal(2, 4), normal(2, 4))
-    run = functools.partial(titans if memory == 'titans' else ttt_linear, chunk=2)
 
     def junk(x):
         return x.at[:, 3:].set(2.0 ** 120)
 
-    found, found_state = run(*map(junk, (q, k, v)), *affine, *map(junk, gates),
-                             valid=jnp.asarray([[True, True, True, False, False]]))
-    expected, expected_state = run(q[:, :3], k[:, :3], v[:, :3], *affine, *(gate[:, :3] for gate in gates))
+    whole = (*map(junk, (q, k, v)), *affine, *map(junk, gates))
+    alone = (q[:, :3], k[:, :3], v[:, :3], *affine, *(gate[:, :3] for gate in gates))
+    run = functools.partial(titans if memory == 'titans' else ttt_linear, chunk=2)
+    return run, whole, alone, jnp.asarray([[True, True, True, False, False]])
+
+
+@pytest.mark.parametrize('memory', ['titans', 'ttt'])
+def test_a_calls_absent_tail_leaves_it_the_call_on_its_real_tokens(memory):
+    """A call over five tokens, its last two absent and holding `2^120` (`absent_tail`): its outputs at its
+    real tokens and its final state bit for bit the call over its three real tokens alone, an absent token's
+    operands zeroed before any product (an in-context memory's compacted rows' tails, rows 1448/1449's
+    consumer)."""
+    run, whole, alone, valid = absent_tail(memory)
+    found, found_state = run(*whole, valid=valid)
+    expected, expected_state = run(*alone)
     np.testing.assert_array_equal(np.asarray(found)[:, :3], np.asarray(expected))
-    for state, alone in zip(found_state, expected_state, strict=True):
-        np.testing.assert_array_equal(np.asarray(state), np.asarray(alone))
+    for state, kept in zip(found_state, expected_state, strict=True):
+        np.testing.assert_array_equal(np.asarray(state), np.asarray(kept))
+
+
+def absent_outputs_pull_back_nothing(memory: str, valid, **options) -> None:
+    """`absent_tail`'s call under the token mask `valid` `[1, 5]` and `options`: its outputs at its absent
+    tokens zero, and a cotangent on them alone pulls nothing back to any operand."""
+    run, whole, _, _ = absent_tail(memory)
+    (out, state), pullback = jax.vjp(lambda *operands: run(*operands, valid=valid, **options), *whole)
+    absent = ~np.asarray(valid)[..., None, None]
+    np.testing.assert_array_equal(np.where(absent, np.asarray(out), 0.0), 0.0)
+    cotangent = jnp.where(absent, jnp.ones_like(out), jnp.zeros_like(out))
+    for gradient in jax.tree.leaves(pullback((cotangent, jax.tree.map(jnp.zeros_like, state)))):
+        np.testing.assert_array_equal(np.asarray(gradient), 0.0)
+
+
+@pytest.mark.parametrize('memory', ['titans', 'ttt'])
+def test_an_absent_tokens_output_is_zero_and_pulls_back_nothing(memory):
+    """A call over five tokens, its last two absent (`absent_tail`), the inner loss's affine bias nonzero:
+    its outputs there zero, and a cotangent on them alone pulls nothing back to any operand, where each output
+    the affine's bias (its zero readout's LayerNorm) and pulled its cotangent back to the bias (the 2026-11-28
+    audit's C5, row 14239)."""
+    absent_outputs_pull_back_nothing(memory, absent_tail(memory)[3])
+
+
+@pytest.mark.parametrize('eps', [0.0, -0.75], ids=['no epsilon', 'a negative epsilon'])
+@pytest.mark.parametrize('memory', ['titans', 'ttt'])
+def test_an_absent_call_at_any_epsilon_outputs_zero_and_pulls_back_nothing(memory, eps):
+    """A call over five tokens every one absent, the inner loss's affine bias nonzero, its LayerNorm's epsilon
+    zero or below (a layer's own, taken as given): its outputs zero, and a cotangent on each pulls nothing
+    back to any operand, its absent rows' roots one (`recurrence_inner.layer_normed`'s `live`), where a zero
+    row's `0 / 0` or a negative epsilon's root met its zero cotangent as NaN (the head review of row 14239's
+    fix)."""
+    absent_outputs_pull_back_nothing(memory, jnp.zeros((1, 5), bool), eps=eps)
+
+
+def test_titans_steps_below_its_memorys_last_place_are_kept_as_its_general_path_keeps_them():
+    """Titans' form over four tokens of one mini-batch that write nothing (a rate of zero), under a momentum
+    of one and nothing forgotten, its entering memory `2^25` at an entry and its momentum `-0.98` there: each
+    token steps the memory by the momentum, and the four steps walked apart from the entering memory
+    (`recurrence_inner.momentum_walk`, the in-context memory's general path's walk) leave `2^25 - 4`, the
+    recurrence's `2^25 - 3.92` rounded once, where a step a token rounded each into the memory and left it
+    `2^25` (row 14199, 79g's review)."""
+    memory = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0, 0].set(2.0 ** 25)
+    momentum = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0, 0].set(-0.98)
+    zero, gate = jnp.zeros((1, 4, 1, 2), jnp.float32), jnp.zeros((1, 4, 1), jnp.float32)
+    _, (final, moved) = titans(zero, zero, zero, jnp.ones((1, 2)), jnp.zeros((1, 2)), gate, gate, gate + 1.0,
+                               state=(memory, momentum), chunk=4)
+    assert float(final[0, 0, 0, 0]) == 2.0 ** 25 - 4, final[0, 0]
+    assert float(moved[0, 0, 0, 0]) == float(np.float32(-0.98)), moved[0, 0]
 
 
 def test_titans_write_coefficient_is_one_factor_of_its_product():
@@ -555,7 +606,7 @@ def test_titans_partial_mini_batch_leaves_the_state_its_last_token_does():
     """Titans over one token in a mini-batch of two, its key, value and affine bias zero (no write), its
     momentum entering zero, under `alpha` 1/2: its memory leaving half the entering one and its momentum
     zero, mini-batched and a token at a time alike, its padded token changing nothing (fla's reference,
-    giving that slot the real token's gates, keeps a quarter; `titans.titans`)."""
+    giving that slot the real token's gates, keeps a quarter; `recurrence_inner.Titans`)."""
     entering = jnp.asarray([[1.0, 2.0], [3.0, 4.0]]).reshape(1, 1, 2, 2)
     zero = jnp.zeros((1, 1, 1, 2), jnp.float32)
     gates = (jnp.full((1, 1, 1), 0.3), jnp.full((1, 1, 1), 0.5), jnp.full((1, 1, 1), 0.5))
@@ -571,11 +622,11 @@ def test_titans_partial_mini_batch_leaves_the_state_its_last_token_does():
 @pytest.mark.parametrize('form', sorted(FORMS))
 def test_the_mini_batches_run_on_an_explicit_mesh_split_by_rows(form, replicated):
     """Each form under `jit` over two devices of an Explicit mesh, its rows split across them (every token's,
-    or the keys', values' and rates' with the query replicated), its entering states implicit (zeros;
-    `[B, T, H, D]` `[2, 2, 1, 2]`, chunk 2): its outputs split by rows, and they, its final states and every
-    operand's gradient finite, its operands and scans' seeds placed alike, the keys' rows and heads first
-    (`titans.placed_alike`), where a replicated zero seed, or a replicated query, beside batch-split keys was
-    refused (train 1409's review and a head review)."""
+    or the keys', values' and rates' with the query replicated), its entering states implicit (zeros; `[B, T,
+    H, D]` `[2, 2, 1, 2]`, chunk 2): its outputs split by rows, and they, its final states and every operand's
+    gradient finite, its operands and scans' seeds placed alike, the keys' rows and heads first
+    (`recurrence_inner.placed_alike`), where a replicated zero seed, or a replicated query, beside batch-split
+    keys was refused (train 1409's review and a head review)."""
     from jax.sharding import AxisType, NamedSharding
 
     rng = np.random.default_rng([1409, 1])
@@ -634,9 +685,9 @@ def test_the_mini_batches_run_on_an_explicit_mesh_with_the_affine_alone_split_by
     """Each form under `jit` over two devices of an Explicit mesh, two heads, the inner loss's affine alone
     split by heads across them (the tokens, rates and entering states replicated): its outputs and final
     states the unsplit call's shapes and dtypes and finite, its output placed by heads, every operand placed
-    with the affine's heads (`titans.placed_alike`), where replicated states beside the head-split writes
-    the affine placed were refused (train 1430's review). Its values are the oracle test's (a head-split
-    program's fusions round apart from the unsplit one's, a unit in the last place)."""
+    with the affine's heads (`recurrence_inner.placed_alike`), where replicated states beside the head-split
+    writes the affine placed were refused (train 1430's review). Its values are the oracle test's (a
+    head-split program's fusions round apart from the unsplit one's, a unit in the last place)."""
     from jax.sharding import AxisType, NamedSharding
 
     *given, _ = operands(form, jnp.float32)(1)
@@ -689,31 +740,31 @@ def test_the_mini_batches_are_as_exact_on_an_explicit_mesh_split_by_heads(form):
 
 
 @pytest.mark.mesh(devices=2)
-def test_ttts_state_split_over_its_rows_is_as_exact_on_an_explicit_mesh():
-    """TTT-Linear on the chunked op under `jit` over two devices of an Explicit mesh, its entering state as
-    the op takes it, `[B, H, D + 1, D]`, alone split over its rows (a 7-wide memory's eight rows, four each,
-    the bias's the second part's last): its output, final state and every operand's gradient on par with
-    the token recurrence from float64 (check 1), where the op parted the memory's rows from the bias's on the
-    split axis and the partial slice was refused (the TTT re-queue's review)."""
+@pytest.mark.parametrize('form', sorted(FORMS))
+def test_a_memory_split_over_its_rows_is_as_exact_on_an_explicit_mesh(form):
+    """Each form under `jit` over two devices of an Explicit mesh, its entering memory `[B, H, D, D]` alone
+    split over its rows (a 16-wide memory's, eight each): its output, final states and every operand's
+    gradient on par with the token recurrence from float64 (check 1), the memory's rows placed with the other
+    leaf's (`placed_alike`), where TTT's form parted a packed state's rows and the partial slice was refused
+    (the TTT re-queue's review)."""
     from jax.sharding import AxisType, NamedSharding
 
-    width = 7
     mesh = jax.make_mesh((2,), ('rows',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    run = jax.jit(with_gradients(functools.partial(ttt_packed, chunk=CHUNK)))
+    run = jax.jit(with_gradients(functools.partial(FORMS[form][0], chunk=CHUNK)))
 
     @as_given
-    def rows_split(query, key, value, weight, bias, eta, states, cotangent):
-        d_out, d_states = cotangent
+    def rows_split(*given):
+        *inputs, (memory, other), cotangent = given
         whole = NamedSharding(mesh, P())
         with jax.set_mesh(mesh):
-            placed = [jax.device_put(x, whole) for x in (query, key, value, weight, bias, eta)]
-            state = jax.device_put(np.concatenate(states, axis=2), NamedSharding(mesh, P(None, None, 'rows')))
-            packed = (jax.device_put(d_out, whole), jax.device_put(np.concatenate(d_states, axis=2), whole))
-            (out, final), *grads, d_state = jax.device_get(run(*placed, state, packed))
-        return (out, unpacked(final, width)), *grads, unpacked(d_state, width)
+            placed = [jax.device_put(x, whole) for x in inputs]
+            state = (jax.device_put(memory, NamedSharding(mesh, P(None, None, 'rows'))),
+                     jax.device_put(other, whole))
+            return jax.device_get(run(*placed, state, jax.tree.map(lambda x: jax.device_put(x, whole),
+                                                                     cotangent)))
 
-    stepped = jax.jit(with_gradients(functools.partial(ttt_by_token, chunk=CHUNK)))
-    assert_as_exact(rows_split, stepped, operands('ttt', jnp.float32, width), 'ttt, its state split by rows',
+    stepped = jax.jit(with_gradients(functools.partial(FORMS[form][1], chunk=CHUNK)))
+    assert_as_exact(rows_split, stepped, operands(form, jnp.float32), f'{form}, its memory split by rows',
                     seeds=SEEDS)
 
 

@@ -208,8 +208,10 @@ class PhasePasses[L, E]:
         counts: list[JSON] = (list(self.counts) if trained is None else
                               [count if index in trained else None
                                for index, count in enumerate(self.counts[:max(trained, default=-1) + 1])])
-        # A record of no phase read binds no count: a run that states none resumes it (review of P-F3).
-        fixed: dict[str, JSON] = {"phase_passes": counts} if counts and self.sampled is None else {}
+        # A run that fixes its phases' counts always records them, an empty list where its checkpoint trained
+        # no phase, which binds none (`training_differs`; review of P-F3), told from a record a checkpoint
+        # wrote before it recorded them (train 1519's P-F2: such a checkpoint is held to its run's counts).
+        fixed: dict[str, JSON] = {"phase_passes": counts} if self.counts and self.sampled is None else {}
         return {**sampled, **fixed}
 
     def drawn_cap(self) -> int | None:

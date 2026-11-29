@@ -1698,7 +1698,7 @@ class RunConfig:
 
         resume = self.trainer.resume
 
-        def check_resumed() -> tuple[int | None, Mapping[str, object] | None, bool]:
+        def check_resumed() -> tuple[int | None, Mapping[str, object] | None, JSON]:
             from dew.training.distributed import under_numerics
             from dew.training.startup import refuse_other_computation, resumed_step
 
@@ -1707,10 +1707,12 @@ class RunConfig:
             with self.traced(), under_numerics(built.numerics):
                 step = resumed_step(built, resume)
             if step is None:
-                return None, None, False
+                return None, None, None
             training = checkpoints.training(step)
             record = self._saved_record(checkpoints.directory, checkpoints)
             if record is not None:
+                # The record the run's admission and its fit's restore read (`_trained_record`).
+                training = self._trained_record(record, training)
                 self.check_resume(record, numerics_stated=isinstance(training, dict)
                                   and isinstance(training.get("numerics"), dict))
             # The trainer's admission of its numerics, under the numerics its steps trace under (the run's,
@@ -1719,10 +1721,10 @@ class RunConfig:
             if training is not None:
                 with self.traced():
                     refuse_other_computation(built, checkpoints, step, training=training)
-            return step, record, training is not None
+            return step, record, training
 
         # The record of the run this one resumes, as each rank read it once the pool agreed it.
-        step, record, numerics = agreed("run resume", check_resumed)
+        step, record, training = agreed("run resume", check_resumed)
 
         def check_data() -> tuple[bytes | None, tuple[str, ...]] | None:
             from dew.training.startup import resume_admitted
@@ -1735,8 +1737,15 @@ class RunConfig:
         # Its saved position read here once, which the fit's stream restores as read (`Trainer._fit`).
         position = agreed("run data", check_data)
         if position is None:
-            return Resumed(step, numerics_admitted=numerics, read=False)
-        return Resumed(step, *position, numerics_admitted=numerics)
+            return Resumed(step, numerics_admitted=training is not None, read=False, training=training)
+        return Resumed(step, *position, numerics_admitted=training is not None, training=training)
+
+    def _trained_record(self, saved: Mapping[str, object], training: JSON | None) -> JSON | None:
+        """The training record of the step the run resumes as its admission and its fit's restore read it
+        (`refuse_other_computation`, `PhasePasses.resumed`), the run whose record is `saved` its writer: the
+        checkpoint's own (`Checkpoints.training`) here."""
+        del saved
+        return training
 
     def built[LossT, EffectsT](self, objective: Objective[LossT, EffectsT],
                                mesh: MeshSpec | jax.sharding.Mesh, rollout: Rollout | None,
@@ -1900,10 +1909,24 @@ class DecoderRunConfig(RunConfig):
                   {"sampled_passes": self.passes} if isinstance(self.passes, SampledPasses) else {})
         return super().built(objective, mesh, rollout, **phased, **resources)
 
+    def _trained_record(self, saved: Mapping[str, object], training: JSON | None) -> JSON | None:
+        """The checkpoint's training record, where it records no passes of its phases (one written before
+        checkpoints recorded them, 205e5d27d0) with its saved run's count of every phase that run named, as
+        though it trained each: the run's admission holds a resume to them, a phase appended after them free,
+        and its fit's restore takes those phases as trained, which its later checkpoints record (train
+        1519's P-F2: such a checkpoint bound no count, a resume changed a trained phase's and replaced its
+        run's record)."""
+        recorded = self._saved_as(saved)
+        if (recorded is None or not isinstance(recorded.passes, tuple)
+                or (isinstance(training, dict) and "phase_passes" in training)):
+            return training
+        return {**(training if isinstance(training, dict) else {}), "phase_passes": list(recorded.passes)}
+
     def _resumed_apart(self, name: str, before: JSON, now: JSON) -> bool:
         """A count a phase on either side: the checkpoint's record holds the run to the counts of the phases
         it trained alone (`PhasePasses.trained`), so a phase appended or one not yet reached may change
-        (train 1504's F3: the whole tuple compared, an append refused)."""
+        (train 1504's F3: the whole tuple compared, an append refused); one that records none is read with
+        its run's (`_trained_record`)."""
         match name, before, now:
             case "passes", list(), list():
                 return True
