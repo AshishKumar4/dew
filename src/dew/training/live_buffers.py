@@ -479,12 +479,13 @@ class _Position(Protocol):
     shape_index: Sequence[int]
 
 
-def _alias_sets(proto) -> dict[int, list[_Position]]:
+def _alias_sets(proto) -> dict[int, tuple[_Position, ...]]:
     """Each logical buffer of a `BufferAssignmentProto`'s positions its must-alias set holds, by its id: the
     positions XLA states with a buffer (`buffer_aliases`) and the buffer's own, read by every buffer of the
-    set, each defined at one of them. XLA states a set under one of its buffers alone (JAX 0.12.1.post3's: a
-    scan's stack listed under its step's write, none under the zeros before the loop or the loop's state,
-    which then read no loop and no stack; row 14091's sm80 and sm90 twins)."""
+    set, each defined at one of them, one tuple the set's every member shares (XLA states a set's positions
+    once, under one source, rather than each pair of its members). XLA states a set under one of its buffers
+    alone (JAX 0.12.1.post3's: a scan's stack listed under its step's write, none under the zeros before the
+    loop or the loop's state, which then read no loop and no stack; row 14091's sm80 and sm90 twins)."""
     stated: dict[int, list[_Position]] = {}
     for alias in proto.buffer_aliases:
         stated.setdefault(alias.source_buffer_id, []).append(alias.location)
@@ -494,14 +495,19 @@ def _alias_sets(proto) -> dict[int, list[_Position]]:
         return location.instruction_id, tuple(location.shape_index)
 
     defined = {at(buffer.defined_at): buffer.id for buffer in proto.logical_buffers}
-    sets: dict[int, dict[tuple[int, tuple[int, ...]], _Position]] = {}
+    sets: dict[int, tuple[_Position, ...]] = {}
     for source, locations in stated.items():
         held = [buffers[source].defined_at, *locations] if source in buffers else locations
-        for member in {source, *(defined[at(location)] for location in held if at(location) in defined)}:
-            positions = sets.setdefault(member, {})
-            for location in held:
-                positions.setdefault(at(location), location)
-    return {member: list(positions.values()) for member, positions in sets.items()}
+        positions: dict[tuple[int, tuple[int, ...]], _Position] = {}
+        for location in held:
+            positions.setdefault(at(location), location)
+        shared = tuple(positions.values())
+        for member in {source, *(defined[key] for key in positions if key in defined)}:
+            # A member another source's statement named too holds both sets' positions, its earlier first.
+            earlier = sets.get(member, ())
+            sets[member] = shared if not earlier else tuple(
+                {at(location): location for location in (*earlier, *shared)}.values())
+    return sets
 
 
 def _charged(events, assigned: dict[int, int], kinds: dict[str, int]) -> set[int]:

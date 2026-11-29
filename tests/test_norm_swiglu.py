@@ -16,6 +16,7 @@ import functools
 import math
 
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -100,9 +101,10 @@ def traced(fn, *args):
 
 
 def resharded(graph) -> list:
-    """The equations of `graph` (`traced`'s) that move an array between placements: JAX 0.12.1 reshards a
-    scalar literal to the mesh (an unplaced 0.0), which moves nothing."""
-    return [eq for eq in graph if eq.primitive.name == "reshard" and eq.outvars[0].aval.shape]
+    """The equations of `graph` (`traced`'s) that move an array between placements: every reshard but a
+    literal's, which JAX 0.12.1 places on the mesh (an unplaced 0.0) moving nothing."""
+    return [eq for eq in graph if eq.primitive is jax.extend.core.primitives.reshard_p
+            and not isinstance(eq.invars[0], jax.extend.core.Literal)]
 
 
 SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24576, 17): 8,
