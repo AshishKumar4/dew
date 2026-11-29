@@ -7,7 +7,7 @@ them."""
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -247,14 +247,13 @@ def staged_runs(sites: Sequence, variables: Variables) -> Variables:
     return stored
 
 
-def restaged(sites: Sequence, variables: Variables, served: Variables,
-             collections: Collection[str]) -> Variables:
+def restaged(sites: Sequence, variables: Variables, served: Variables) -> Variables:
     """`variables`, a store held a layer at a time (`stored_layers`'), laid out as `served` holds them
-    (`Server.reload`): in each of `collections`, each run `sites` declare stacked by stage
-    (`StackView.stage_form`, over the stages `served` stacks it over), but the leaves `served` keeps on a
-    run's layers apart from it, which stay there (a frozen base beside a one-stage state's trained leaves);
-    `stored_layers`' inverse over `served`'s form. A store `served` holds otherwise is returned as it is,
-    which the caller's check against `served` refuses."""
+    (`Server.reload`): in each collection `served` holds a run of `sites` stacked by stage in, below the
+    site's root and namespace, each run stacked so (`StackView.stage_form`, over the stages `served` stacks
+    it over), but the leaves `served` keeps on a run's layers apart from it, which stay there (a frozen base
+    beside a one-stage state's trained leaves); `stored_layers`' inverse over `served`'s form. A store
+    `served` holds otherwise is returned as it is, which the caller's check against `served` refuses."""
     stored = dict(variables)
     for site in sites:
         held = _below(served, site.root)
@@ -262,7 +261,7 @@ def restaged(sites: Sequence, variables: Variables, served: Variables,
         def collections_at(tree, view=site.view, namespace=site.namespace, held=held):
             return {name: _at(collection, namespace, functools.partial(
                 _restaged, view, name, _below(held.get(name, {}), namespace)))
-                    if name in collections else collection for name, collection in tree.items()}
+                    for name, collection in tree.items()}
         stored = _at(stored, site.root, collections_at)
     return stored
 

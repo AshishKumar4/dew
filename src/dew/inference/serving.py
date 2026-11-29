@@ -1161,10 +1161,14 @@ class Server:
         # stage-local state's, over its stages) has the leaves laid out as it holds them (`restaged`: its
         # runs stacked over its stages, the leaves it keeps on their layers left there), then checked
         # against it whole, so a layout the rebuild misses is refused, never placed over another's.
+        # Read under the kernel choices the server was made under (`_context`), which plan a stage-local
+        # store's runs as the served layout's were planned (a pipeline's banks a layer each under
+        # `layer_scan="plain"`), whatever thread reloads it.
         sites, staged, served = self._scanned
-        incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
-        if staged:
-            incoming = normalized(restaged(sites, incoming, served, staged), self._source_shapes)
+        with self._context():
+            incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
+            if staged:
+                incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).

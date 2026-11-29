@@ -282,23 +282,36 @@ def pipelined_store(model: CausalTransformer, variables) -> dict:
     return {**variables, "params": site.view.stage_form("params", dict(variables["params"]), stacked_rows)}
 
 
-@pytest.mark.parametrize("held", [mixed_store, pipelined_store], ids=["beside-frozen", "two-stages"])
-def test_a_server_over_a_stacked_store_reloads_weights_held_a_layer_at_a_time(held):
-    """A server over a store holding its runs stacked by stage as a fit holds them, its blocks alone beside
-    its frozen leaves on their layers or its whole stack over two pipeline stages, reloads weights held a
-    layer at a time into its own layout (`layer_names.restaged`) and draws what a task over those weights
-    draws (a confirm review of train 1527's fixes: the reload stacked every layer whole on one stage, which
-    the first store refused and the second placed over its own banks)."""
-    from dew.inference.serving import Server
+RELOADED = {"beside-frozen": (mixed_store, "scanned", False),
+            "two-stages": (pipelined_store, "scanned", False),
+            "two-stages-plain": (pipelined_store, "plain", True)}
+"""A served store's layout, the stack choice its server is made under, and whether the weights it reloads
+arrive held as the served ones are (a pipelined fit's snapshot) rather than a layer at a time."""
 
+
+@pytest.mark.parametrize("case", RELOADED)
+def test_a_server_over_a_stacked_store_reloads_weights_into_its_own_layout(case):
+    """A server over a store holding its runs stacked by stage as a fit holds them, its blocks alone beside
+    its frozen leaves on their layers or its whole stack over two pipeline stages (planned a bank a layer
+    under `layer_scan="plain"`), reloads weights held a layer at a time, or a pipelined snapshot planned
+    alike, into its own layout (`layer_names.restaged`) from a thread making no such choice, and draws what
+    a task over those weights draws (a confirm review of train 1527's fixes: the reload stacked every layer
+    whole on one stage, which the first store refused and the second placed over its own banks, and read a
+    snapshot by the reloading thread's choice)."""
+    from dew.inference.serving import Server
+    from dew.nn.kernels import generation
+
+    held, scan, staged = RELOADED[case]
     model = attention_stack()
-    variables = jax.device_get(nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))))
+    tokens = jnp.ones((1, 2), jnp.int32)
+    variables, other = (jax.device_get(nn.unbox(model.init(jax.random.key(seed), tokens))) for seed in (0, 1))
     sampling = Sampling(temperature=0, eos_token_ids=EOS)
-    server = Server.from_task(TextGeneration(model, held(model, variables), RunProcessor(Digits()),
-                                             sampling=sampling), slots=2, capacity=64)
+    with generation.chosen(layer_scan=scan):
+        server = Server.from_task(TextGeneration(model, held(model, variables), RunProcessor(Digits()),
+                                                 sampling=sampling), slots=2, capacity=64)
+        incoming = held(model, other) if staged else other
     assert "stages" in server.variables["params"], list(server.variables["params"])
-    other = jax.device_get(nn.unbox(model.init(jax.random.key(1), jnp.ones((1, 2), jnp.int32))))
-    server.reload(other)
+    server.reload(incoming)
     alone = TextGeneration(model, other, RunProcessor(Digits()), sampling=sampling)
     for index, (prompt, budget) in enumerate(zip(PROMPTS[:2], BUDGETS[:2], strict=True)):
         assert_same_draws(server([prompt], budget, key=index)[0], alone(prompt, budget, key=index))
