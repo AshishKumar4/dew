@@ -78,6 +78,8 @@ from dew.nn.kernels.templates.gemm import (
     as_given,
     as_groups,
     epilogue_vjp,
+    grouped_shape,
+    grouped_spec,
     launched_whole,
     rows_gathered_wide,
     rows_permuted,
@@ -1139,9 +1141,8 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     def spec(array):
         return None if array is None else jax.ShapeDtypeStruct(jnp.shape(array), jnp.result_type(array))
 
-    # The launch's matrix is the bank as it lies (`NvFp4`, each matrix's factor deferred to the epilogue):
-    # its words and block scales, grouped, its shape and dtype the bfloat16 matrices it decodes to.
-    banked = jax.eval_shape(lambda *fields: _undeferred(*map(as_groups, fields)), words, scales)
+    # The launch's matrix: the bank grouped as it lies (`NvFp4`, each factor deferred to the epilogue).
+    banked = jax.tree.map(grouped_spec, NvFp4(words, scales, jnp.ones(grouped_shape(words.shape)[:1])))
     bound = launch.bind(spec(rows), banked, spec(sizes), (), (), None,
                         spec(first), spec(gather), out_dtype='float32', trans_rhs=False,
                         interpret=interpret_on_cpu, dense=group_sizes is None, exact_sums=True)
