@@ -96,9 +96,6 @@ class Emitted:
     """The share of a walk's steps each segment of a walking warpgroup's walk takes, in the order it walks
     them, each an equal run of its loops (`cost.Stated.segments`), None where its loops step alike
     (`stepped`)."""
-    step_control: tuple[float, float] | None = None
-    """The instructions a consumer's warp and a producer's warp issue a step of the walk beside its body's
-    arithmetic and products (`cost.Stated.step_control`), None where unmeasured (`stepped`)."""
 
     @functools.cached_property
     def fixed(self) -> Work:
@@ -114,14 +111,8 @@ class Emitted:
         steps' work as they mark (a pipelined walk's opening, steady and closing loops: the opening issuing a
         step ahead, the closing none); with `fixed` and `tiled` summed once a count, which every reading of
         the launch's work takes (`issued`, `paths`: `launch_work` reads it a unit at a time; Train 1520's
-        review, F5). A loop's guards on its steps' place are read at their trips (`_Place`). Each step its
-        walk's control beside (`step_control`): its warps' own, and its program's other warpgroup's (its
-        producer's, walking its tiles once for all of them) shared by its walking ones."""
-        walking = sum(bool(role.walks) for role in self.roles)
-        control = (Work() if self.step_control is None or not walking else Work(control=resources.THREADS * (
-            self.step_control[0] + self.step_control[1] / walking)))
-        return tuple(_mean(role.walks, self.segments) + control if role.walks else None
-                     for role in self.roles)
+        review, F5). A loop's guards on its steps' place are read at their trips (`_Place`)."""
+        return tuple(_mean(role.walks, self.segments) if role.walks else None for role in self.roles)
 
     @functools.cached_property
     def tiled(self) -> Work:
@@ -238,8 +229,7 @@ class Role:
 def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: Sequence[int] = (),
             forms: Mapping | None = None, issued: float = 1.0,
             cluster: Mapping[str, int] = MappingProxyType({}),
-            segments: tuple[float, ...] | None = None,
-            step_control: tuple[float, float] | None = None) -> Emitted:
+            segments: tuple[float, ...] | None = None) -> Emitted:
     """`body`, a kernel's jaxpr (its `mpmd_map`'s or its `pallas_call`'s), as each of a program's
     `warpgroups` warpgroups along `axis` runs it (`Emitted`; a program of one, no axis, a TPU's or an
     mma.sync family's). Its operands at the indices `device` are refs in device memory, each read and write
@@ -255,7 +245,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     leader's products) counted once, what each issues (its rows' finish) each's (row 14275). A walking
     warpgroup's loops step at the `segments` of its walk's steps it states (`Stated.segments`, an equal run of
     its loops a segment), their mean where None; segments its loops do not divide into are refused
-    (`ValueError`); each step beside its body its walk's `step_control` (`Stated.step_control`)."""
+    (`ValueError`)."""
     values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
               for at, var in enumerate(body.invars)]
     shared = _Shared(forms, _Arrivals(), layouts(body) if forms in _KERNEL_FORMS.values() else {}, issued,
@@ -279,7 +269,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
         raise ValueError(f"a launch states {len(segments)} segments of its walk where its warpgroups walk "
                          f"{sorted({len(role.walks) for role in roles if role.walks})} loops")
     return Emitted(tuple(counted() if shared.arrivals.collected() else roles), frozenset(shared.touched),
-                   math.prod(cluster.values()), segments, step_control)
+                   math.prod(cluster.values()), segments)
 
 
 _DEVICE = object()
@@ -2066,9 +2056,9 @@ def launch_work(kernel, stated: Stated) -> Work:
     times and the rest each program's (`Emitted.issued`), the work under a consumer's share's issue at the
     share of the steps that issue (`Stated.issued`), its compulsory bytes its device's (those it states,
     else each buffer it touches once) and the bytes its copies read past each buffer's whole its L2's
-    (`Work.l2_bytes`), its span the steps its longest program walks (`Stated.longest`, else their mean), and
-    one kernel. Its cost estimate's (`_estimate`) and a step's price (`work_of`,
-    `attention_decode.priced_step`) alike."""
+    (`Work.l2_bytes`), its span the steps its longest program walks (`Stated.longest`, else their mean), its
+    walks' control where it states it (`Stated.control`), and one kernel. Its cost estimate's (`_estimate`)
+    and a step's price (`work_of`, `attention_decode.priced_step`) alike."""
     return _launched(kernel, stated)[0]
 
 
@@ -2081,11 +2071,9 @@ def _launched(kernel, stated: Stated) -> "Launched":
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
-                          cluster=_cluster(kernel), segments=stated.segments,
-                          step_control=stated.step_control)
+                          cluster=_cluster(kernel), segments=stated.segments)
     else:
-        counted = emitted(body, 1, None, forms=forms, issued=share, segments=stated.segments,
-                          step_control=stated.step_control)
+        counted = emitted(body, 1, None, forms=forms, issued=share, segments=stated.segments)
     # Its programs as its count's: a cluster's CTAs one program of the count (`Emitted.ctas`), each CTA a
     # multiprocessor's program (`launch_programs`).
     programs = math.prod(_grid(kernel))
@@ -2123,7 +2111,10 @@ def _launched(kernel, stated: Stated) -> "Launched":
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); another backend's unknown.
     mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in _KERNEL_FORMS.values()
-    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
+    # Its walks' own control as it states it (`Stated.control`), every walking warp's and its producer's,
+    # beside what its body issues.
+    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing),
+                                        control=work.control + (stated.control or 0.0)),
                     _warps(counted) if mosaic else 0.0)
 
 

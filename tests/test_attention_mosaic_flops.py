@@ -148,3 +148,38 @@ def test_a_segmented_causal_walk_states_the_share_of_its_steps_it_sees_whole(que
     assert stated(spec, 2, 4, tile_walk=walk, segmented=True).segments == (whole, 1 - whole)
     assert stated(spec, 2, 4, tile_walk=walk).segments is None
 
+
+@pytest.mark.parametrize(("consumers", "splits", "streamed"), [(1, 1, 10), (2, 1, 6), (2, 2, 8)],
+                         ids=["one-consumer", "paired", "paired-split"])
+def test_a_walks_control_is_its_consumers_steps_and_its_producers_streamed_tiles(consumers, splits, streamed):
+    """A launch's walks' control at its family's measured rate (`Stated.control`, row 14308: a consumer's
+    warp's instructions a step and a producer's a tile it streams, every warp of each warpgroup): a causal
+    call of 256 queries over 256 keys at 64 by 64 tiles walks 1, 2, 3 and 4 tiles a query block, 10 consumer
+    steps a head however its programs hold them, and its producer streams each program's slices' unions
+    (`_streamed`): a block's own alone (10), a pair's 2 and 4 (6), and a pair's walk split in two its halves'
+    1 and 2, then 2 and 3 (8), where charged a consumer's share of its steps it was 5 a pair's."""
+    spec = attention_algebra.Forward("causal", 256, ids=False, scale=0.125)
+    walk = TileWalk((256, 256), (64, 64), consumers, splits=splits)
+    counted = stated(spec, 2, 4, tile_walk=walk, control=(79.0, 73.5))
+    assert (counted.steps, counted.control) == (2 * 4 * 10, 128 * 2 * 4 * (79.0 * 10 + 73.5 * streamed))
+
+
+def test_an_fp32_forwards_launch_states_its_logical_calls_walk_and_model():
+    """An fp32 forward's launch walks its operands' bf16 parts stacked along the batch
+    (`MosaicForward.parts`), its grid the logical batch's and each step issuing every part's products: it
+    states its logical call's steps and the model's FLOPs of its logical call, the bf16 call's, where counted
+    at the stacked batch both were its parts' count times as many."""
+    rows, heads, kv_heads, width, tokens = 1, 4, 2, 64, 256
+    spans = template.spans(tokens, tokens, rows, causal=True)
+
+    def forward(query, key, value):
+        return attention_mosaic.forward(query, key, value, spans)
+
+    def counted(dtype):
+        query = jax.ShapeDtypeStruct((rows, tokens, heads, width), dtype)
+        key = jax.ShapeDtypeStruct((rows, tokens, kv_heads, width), dtype)
+        return _counted(forward, query, key, key)
+
+    model = 2 * rows * heads * (tokens * (tokens + 1) // 2) * 2 * width
+    assert counted(jnp.float32)[0] == counted(jnp.bfloat16)[0] == model
+

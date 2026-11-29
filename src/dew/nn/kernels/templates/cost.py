@@ -65,9 +65,9 @@ class Stated:
     warpgroup's walk takes (`segments`, in the order its body walks them, each an equal run of its loops: a
     causal walk's tiles it sees whole, then its masked ones, `emission.Emitted.stepped`), None where its
     loops step alike, their mean (row 14308: a causal forward's masked loop, a step in 32 of its walk, was
-    counted as half of it); and the instructions a consumer's warp and a producer's warp issue a step of its
-    walk beside its body's arithmetic and products (`step_control`, its family's measured,
-    `mosaic.Family.step_control`; `Work.control`), None where unmeasured."""
+    counted as half of it); and the issue slots its walks' own control takes beside its body's arithmetic
+    and products (`control`, `Work.control`: its family's measured instructions a step,
+    `mosaic.Family.step_control`, every walking warp's and its producer's), None where unmeasured."""
 
     steps: float
     bytes_accessed: int | None = None
@@ -75,7 +75,7 @@ class Stated:
     tiles: float | None = None
     issued: float | None = None
     segments: tuple[float, ...] | None = None
-    step_control: tuple[float, float] | None = None
+    control: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -232,9 +232,10 @@ class Work:
     control: float = 0.0
     """The instructions a body's warps issue that compute on no unit `units` prices, a lane's slot each (32 a
     warp's instruction), issue slots alone (`issued`): a warpgroup product's tensor-core instructions, each of
-    its warps issuing each (`emission._product`), and its walk's own control a step, its loop's, its ring's
-    waits and arrivals and its products' fences, descriptors and waits (`Stated.step_control`; row 14308: a
-    GH200 forward's consumer warp issued 79 of them a step beside its 16 HGMMAs, M-NA-41's executed SASS)."""
+    its warps issuing each (`emission._product`), and its walks' own control, their loops', their rings'
+    waits and arrivals and their products' fences, descriptors and waits, as a launch states it
+    (`Stated.control`; row 14308: a GH200 forward's consumer warp issued 79 of them a step beside its 16
+    HGMMAs, M-NA-41's executed SASS)."""
     chains: tuple[Chain, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
 
     def __add__(self, other: "Work") -> "Work":
