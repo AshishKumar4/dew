@@ -636,12 +636,6 @@ class BuildTarget:
     device of another kind is refused (`differences`). None for a generation's canonical GPUs, which stand
     for any of its parts, and for any other platform's (row 13252)."""
 
-    def __post_init__(self):
-        # Its flags those that decide what a program computes (`computation_flags`): text XLA reads past
-        # them (a flags file's comment, whose span begins with no flag's `-`, `_xla_flags.spans`) decides
-        # nothing, and a build an earlier Dew recorded with it names the flags one recorded without does.
-        object.__setattr__(self, "flags", tuple(span for span in self.flags if span.startswith("-")))
-
     @staticmethod
     def built(target: GpuTarget, devices: int, memory: int | None = None, *,
               topology: bytes | None = None, chips: str | None = None,
@@ -680,14 +674,22 @@ class BuildTarget:
         return dataclasses.replace(built, cpu=host_cpu()) if devices[0].platform == "cpu" else built
 
     def differences(self, other: BuildTarget) -> list[str]:
-        """Each field `other` holds otherwise, said as this one's and other's: memory where other's is
-        known and below this one's (a device holding more than a build planned for runs it), a library
-        where this build loaded it and other's version is another (a build that loaded none wrote none of
-        its state), and never the topology, which names the compile and binds no loader."""
+        """Each field `other` holds otherwise, said as this one's and other's: its flags XLA reads (`flags`,
+        named alone); memory where other's is known and below this one's (a device holding more than a
+        build planned for runs it), a library where this build loaded it and other's version is another (a
+        build that loaded none wrote none of its state), and never the topology, which names the compile
+        and binds no loader."""
         named = [field.name for field in dataclasses.fields(self)
-                 if field.name not in ("memory", "topology", "libraries", "chips", "device_kind")]
+                 if field.name not in ("memory", "topology", "libraries", "chips", "device_kind", "flags")]
         found = [f"{name} {getattr(self, name)!r}, not {getattr(other, name)!r}" for name in named
                  if getattr(self, name) != getattr(other, name)]
+        # The flags that decide what a program computes (`computation_flags`), in their order: text XLA reads
+        # past them (a flags file's comment, its span beginning with no flag's `-`, `_xla_flags.spans`), which
+        # a build an earlier Dew saved holds, decides nothing (row 14299).
+        mine, given = (tuple(span for span in target.flags if span.startswith("-"))
+                       for target in (self, other))
+        if mine != given:
+            found.append(f"flags {mine!r}, not {given!r}")
         theirs = dict(other.libraries)
         found += [f"libraries {name} {version}, not {theirs.get(name)}" for name, version in self.libraries
                   if version is not None and theirs.get(name) != version]

@@ -297,8 +297,10 @@ def test_a_device_worker_runs_no_command_buffers_unless_its_arm_names_them(monke
     inherited = "--xla_gpu_enable_command_buffer=FUSION"
     monkeypatch.setenv("XLA_FLAGS", inherited)
     named = {"XLA_FLAGS": "--xla_gpu_enable_command_buffer=CUBLAS"}
-    # An arm's flags file, named from the tree its worker runs in, read there once and handed on whole.
-    (tmp_path / "arm.flags").write_text("--xla_gpu_enable_command_buffer=CUBLAS\n# the arm's graphs\n")
+    # An arm's flags file, named from the tree its worker runs in, read there once and handed on as the flags
+    # XLA reads: its comment, past an exec's 128 KiB bound on one variable, none of the worker's env.
+    comment = "# the arm's graphs " + "x" * 200_000 + "\n"
+    (tmp_path / "arm.flags").write_text(f"--xla_gpu_enable_command_buffer=CUBLAS\n{comment}")
     with run_from("timing", "tools") as timing:
         workers = {(False, "device"): timing.worker_env({}, "device", tmp_path),
                    (True, "arm"): timing.worker_env(named, "device", tmp_path),
@@ -307,3 +309,8 @@ def test_a_device_worker_runs_no_command_buffers_unless_its_arm_names_them(monke
     for (graphed, worker), env in workers.items():
         monkeypatch.setenv("XLA_FLAGS", env.get("XLA_FLAGS", inherited))
         assert graphs() is graphed, (worker, env)
+    # The worker the arm's file sets up starts, its flags those XLA reads.
+    started = subprocess.run([sys.executable, "-c", "import os; print(os.environ['XLA_FLAGS'])"],
+                             env={**os.environ, **workers[True, "arm's file"]}, capture_output=True,
+                             text=True, check=True)
+    assert started.stdout.split() == ["--xla_gpu_enable_command_buffer=CUBLAS"]
