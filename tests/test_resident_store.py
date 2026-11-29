@@ -326,6 +326,22 @@ def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_lay
         assert_same_generation(loaded(prompt, budget, key=index), host(prompt, budget, key=index))
 
 
+def test_a_loaded_tasks_store_holds_its_runs_as_its_scan_reads_them():
+    """A task `dew.pipeline` loads from a source holds each run its scan reads stacked by stage, its load's
+    (row 14219: every decode step stacked a loaded store's runs into their banks), so no decode step over
+    its weights and the cache its holders open stacks a run of them."""
+    from pathlib import Path
+
+    import dew
+    from dew.nn.backbones.layer_names import stacked_by_stage, stored_layers
+
+    source = Path(__file__).resolve().parent / "fixtures" / "hf" / "llama-tiny"
+    task = dew.pipeline(str(source), dtype="float32")
+    assert stacked_by_stage(task.variables["params"])
+    layered = stored_layers(task.model, task.variables)
+    assert not (stacked := stacked_runs(task.model, layered, 2, held=task.placed)), stacked
+
+
 def test_a_quantized_stacked_store_shares_the_runs_no_rule_quantizes():
     """A task over a store whose runs are stacked (a load's) quantized by a rule naming its MLPs alone: its
     runs stack again as the scan reads them, each bank no rule quantizes the source's own array (no second
