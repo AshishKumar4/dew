@@ -235,33 +235,6 @@ def test_a_server_holds_its_weights_at_decoding_storage_and_reloads_into_it():
         assert_same_generation(actual, expected)
 
 
-def test_a_released_server_reloads_weights_it_borrows_where_they_lie():
-    """A released server reloaded with weights it borrows (`reload(..., borrowed=True)`, an episode
-    collector's cohort's snapshot of its trainer's tree, held unchanged while the cohort is served) serves
-    each leaf already on its placement and in its dtype as it is, where a reload of its own places a copy
-    of every leaf (train 1531's review: each later cohort copied its trainer's tree); both draw alike."""
-    model = decoder().clone(max_seq_len=128)
-    init = jax.jit(lambda *args: nn.unbox(model.init(*args)))
-    params = init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
-    task = TextGeneration(model, params, RunProcessor(Digits()),
-                          sampling=Sampling(temperature=0, eos_token_ids=None))
-    trained = jax.tree.map(lambda leaf: leaf * 1.5, params)
-
-    def buffers(tree) -> set[int]:
-        return {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(tree)}
-
-    shared, drawn = {}, {}
-    for borrowed in (True, False):
-        server = Server.from_task(task, slots=2, capacity=128)
-        server.release()
-        server.reload(trained, borrowed=borrowed)
-        shared[borrowed] = buffers(server.variables) & buffers(trained)
-        drawn[borrowed] = server([[3, 4, 5]], 5, key=3)
-    assert shared[True] and not shared[False], shared
-    for actual, expected in zip(drawn[True], drawn[False], strict=True):
-        assert_same_generation(actual, expected)
-
-
 def test_a_dropped_server_frees_its_weights_without_a_collection():
     """A server and its task, once their last references go, free their weights, the packed copy
     the server serves included, with the cyclic collector off: reading which projections the

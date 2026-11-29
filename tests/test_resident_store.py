@@ -2,7 +2,7 @@
 layers a scanned stack reads stacked there as its one-stage scan reads it, stacked by stage, before it is
 placed, and the cache its holders open so, which each step reads and writes where they lie (row 14219),
 drawing what the stack run unrolled draws over the same store; a store already on the devices is read where
-it lies, no second copy of it made."""
+it lies, no second copy of it made, as are the weights a released server's reload borrows."""
 
 import jax
 import jax.numpy as jnp
@@ -10,10 +10,11 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from model_support import Digits, decoder
-from serving_support import assert_same_draws, stacked_runs
+from serving_support import assert_same_draws, assert_same_generation, stacked_runs
 from test_serving import BUDGETS, DELTA_NET, EOS, PROMPTS, VOCAB, hybrid_model, hybrid_task
 
 from dew.inference import RunProcessor, TextGeneration
+from dew.inference.serving import Server
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.sampling import Sampling
 
@@ -192,6 +193,33 @@ def test_a_one_stage_fits_store_with_its_biases_on_their_layers_keeps_its_banks_
     greedy = Sampling(temperature=0)
     assert_same_draws(generate(model, store, [[1, 2, 3, 4]], 6, key=0, sampling=greedy),
                       generate(model, variables, [[1, 2, 3, 4]], 6, key=0, sampling=greedy))
+
+
+def test_a_released_server_reloads_weights_it_borrows_where_they_lie():
+    """A released server reloaded with weights it borrows (`reload(..., borrowed=True)`, an episode
+    collector's cohort's snapshot of its trainer's tree, held unchanged while the cohort is served) serves
+    each leaf already on its placement and in its dtype as it is, where a reload of its own places a copy
+    of every leaf (train 1531's review: each later cohort copied its trainer's tree); both draw alike."""
+    model = decoder().clone(max_seq_len=128)
+    init = jax.jit(lambda *args: nn.unbox(model.init(*args)))
+    params = init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    task = TextGeneration(model, params, RunProcessor(Digits()),
+                          sampling=Sampling(temperature=0, eos_token_ids=None))
+    trained = jax.tree.map(lambda leaf: leaf * 1.5, params)
+
+    def buffers(tree) -> set[int]:
+        return {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(tree)}
+
+    shared, drawn = {}, {}
+    for borrowed in (True, False):
+        server = Server.from_task(task, slots=2, capacity=128)
+        server.release()
+        server.reload(trained, borrowed=borrowed)
+        shared[borrowed] = buffers(server.variables) & buffers(trained)
+        drawn[borrowed] = server([[3, 4, 5]], 5, key=3)
+    assert shared[True] and not shared[False], shared
+    for actual, expected in zip(drawn[True], drawn[False], strict=True):
+        assert_same_generation(actual, expected)
 
 
 def test_a_rule_quantizing_one_layers_queries_packs_no_qkv_of_its_runs_bank():
