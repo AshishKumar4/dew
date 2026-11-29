@@ -168,9 +168,12 @@ def karras_process():
 LAW_SEEDS = 4
 """The seeds a Gaussian walk's samples are drawn at against its own law (`assert_walks_its_law`)."""
 
-LAW_DRAWS = 16
+LAW_DRAWS = 8
 """How many times a walk's draws its float64 twin takes to state its law: the law's spread then errs by
-about 1/sqrt(2 x 16 x 49152), 0.08%, a twentieth of the narrowing the gate resolves at one seed's draws."""
+about 1/sqrt(2 x 8 x 49152), 0.11%, a fourteenth of the narrowing the gate resolves at one seed's draws;
+its cutoffs, shared by every seed the gate pools, add about 0.36 to the gate's expected Pearson statistic.
+The twin is most of a walk's check, a hundred float64 steps over its rows (row 14231: sixteen times the
+draws took a registered solver's cases 174 s)."""
 
 REACH = 0.05
 """How far a walk's law may spread from its data's (`DATA_STD`): a walk over a finite grid takes the
