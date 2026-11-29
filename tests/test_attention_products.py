@@ -756,10 +756,11 @@ def test_an_auto_meshs_operand_joins_an_explicit_meshs_on_the_explicit_mesh():
 @pytest.mark.mesh(devices=4)
 def test_a_template_call_on_a_mesh_of_auto_and_explicit_axes_holds_check_1():
     """A causal template attention call on a 2 x 2 mesh whose batch axis is Auto and whose tensor axis is
-    Explicit, its query heads split on the tensor axis: through the shard boundary (`on_attention_shards`,
-    `sharding.manual_map`) its output and gradients on par with the call on one device (check 1). JAX's map
-    leaves its operands' placement to the partitioner where any axis it takes manual is Auto, so the map
-    places none (batch 29's review: a reshard naming the Auto axis, which JAX refuses)."""
+    Explicit, its two query heads split on the tensor axis beside one key head: through the shard boundary
+    (`on_attention_shards`, `sharding.manual_map`) its output and gradients on par with the reference path on
+    one device (check 1). JAX's map leaves its operands' placement to the partitioner where any axis it takes
+    manual is Auto, so the map places none (batch 29's review: a reshard naming the Auto axis, which JAX
+    refuses)."""
     from jax.sharding import AxisType, PartitionSpec as P
 
     from dew.nn.attention import scaled_dot_product_attention
@@ -773,7 +774,7 @@ def test_a_template_call_on_a_mesh_of_auto_and_explicit_axes_holds_check_1():
 
     @jax.jit
     def ours(query, key, value, cotangent):
-        operands = [jax.sharding.reshard(x, heads) for x in (query, key, value)]
+        operands = [jax.sharding.reshard(x, spec) for x, spec in ((query, heads), (key, P()), (value, P()))]
         out, pull = jax.vjp(attended, *operands)
         return out, *pull(jax.sharding.reshard(cotangent, jax.typeof(out).sharding.spec))
 
@@ -781,9 +782,8 @@ def test_a_template_call_on_a_mesh_of_auto_and_explicit_axes_holds_check_1():
         with jax.set_mesh(mesh):
             return ours(*inputs)
 
-    def draw(seed):
-        streams = jax.random.split(jax.random.key(seed), 4)
-        return tuple(jax.random.normal(stream, (2, 16, 4, 8), jnp.float32) for stream in streams)
+    def reference(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="reference")
 
-    assert_as_exact(as_given(placed), jax.jit(with_gradients(attended)), draw,
+    assert_as_exact(as_given(placed), jax.jit(with_gradients(reference)), _draw(1, jnp.float32),
                     "template attention on a mesh of an Auto and an Explicit axis", seeds=SEEDS)
