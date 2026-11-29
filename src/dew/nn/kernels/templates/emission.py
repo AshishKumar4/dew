@@ -129,16 +129,21 @@ class Emitted:
                 + unit(self.tiled) * (programs if tiles is None else tiles)
                 + self.ended(unit, steps, programs))
 
+    @functools.cached_property
+    def walking(self) -> int:
+        """Its warpgroups that walk a step (`stepped`'s)."""
+        return sum(step is not None for step in self.stepped)
+
     def ended(self, unit: Callable[[Work], float], steps: float, programs: int) -> float:
-        """Its `programs`' walks' end trips in `unit` (`Role.ends`, `Role.only`), each program walking a
-        walking warpgroup's equal share of `steps` (`read`'s): a program of two steps or more its first and
-        last trips' (`ends`), of one its one trip's (`only`), of none none; at a share between, the programs
-        of the counts about it in proportion (row 14298: both ends' corrections taken from a program's one
-        step, a walk of one trip a program priced below its one trip's work, below none)."""
-        walking = sum(step is not None for step in self.stepped)
-        if not (walking and programs):
+        """Its `programs`' walks' end trips in `unit` (`Role.ends`, `Role.only`: walks of a step a trip), each
+        program walking a walking warpgroup's equal share of `steps` (`read`'s): a program of two steps or
+        more its first and last trips' (`ends`), of one its one trip's (`only`), of none none; at a share
+        between, the programs of the counts about it in proportion (row 14298: both ends' corrections taken
+        from a program's one step, a walk of one trip a program priced below its one trip's work, below
+        none)."""
+        if not (self.walking and programs):
             return 0.0
-        each = steps / (programs * walking)
+        each = steps / (programs * self.walking)
         both = min(max(each - 1.0, 0.0), 1.0)
         one = min(max(each, 0.0), 1.0) - both
         return programs * (unit(self.ends) * both + unit(self.only) * one)
@@ -185,7 +190,9 @@ class Role:
     their steps' (`walks`)."""
     ends: Work = dataclasses.field(default_factory=Work)
     """Its walks' first and last trips' work past two steady trips' (`_Counting.loop`, where a guard reads
-    which trip it is), a program's that walks two steps or more (`Emitted.ended`)."""
+    which trip it is, each trip of the walk a step), a program's that walks two steps or more
+    (`Emitted.ended`). A walk whose trips mark other counts of steps (a drain trip marking none) takes its
+    ends in its work outside its walks (`fixed`), every program's."""
     only: Work = dataclasses.field(default_factory=Work)
     """Its walks' one trip's work past a steady trip's (a range of one, `_ENDS`), a program's that walks one
     step (`Emitted.ended`)."""
@@ -1121,6 +1128,11 @@ class _Counting:
         into shared memory where every path its data may take reads them, as its source's
         (`Work.device_reads`): a copy its own predicate guards reads where the predicate holds, surely where
         it is known true."""
+        skipped = programs.integral_scalar(values[-1]) and not values[-1]
+        if equation.params.get("has_user_predicate") and skipped:
+            # A copy its predicate is known to skip moves nothing (the review of K01-90: a disabled TMA
+            # reduction priced).
+            return Work()
         copied = _copied(equation)
         # A load a cluster's CTAs multicast its share of to each other (`_multicast`) moves its share alone.
         moved = copied / _multicast(equation, self.shared.cluster)
@@ -1254,14 +1266,21 @@ class _Counting:
             # walk of two steps or more takes its first and last trips' (`ends`), one of one its one trip's
             # (`only`), as many as its program walks (`Emitted.ended`); their paths its work's (`fixed`), as
             # they always were. An end's reads none past every trip's bound: each trip's counted at the least.
+            # Only where every trip is a step are a program's trips its steps; else (a drain trip marking
+            # none, a trip marking two) every program's, as before (the review of K01-90).
+            stepwise = all(each.loops[-1].marks == 1
+                           for each in (steady, *(each for taken in ends.values() for each in taken)))
             for at in (*_PLACES[1:], "only"):
                 taken = _mean([each.loops[-1].work for each in ends[at]]) if ends.get(at) else found.work
                 past = _unread(taken) + repeated(_unread(found.work), -1)
-                if at == "only":
+                if not stepwise:
+                    if at != "only":
+                        self.fixed = self.fixed + past
+                elif at == "only":
                     self.only = self.only + dataclasses.replace(past, chains=())
-                    continue
-                self.fixed = self.fixed + Work(chains=past.chains)
-                self.ends = self.ends + dataclasses.replace(past, chains=())
+                else:
+                    self.fixed = self.fixed + Work(chains=past.chains)
+                    self.ends = self.ends + dataclasses.replace(past, chains=())
 
     def warps(self, equation, values: list, given: list[bool]) -> None:
         """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`: tcgen05's load and
@@ -1393,12 +1412,14 @@ class _Counting:
                 self.shared.arrivals.left(trial.landing)
             trials.append(trial)
         taken = most if index is not _ISSUED else functools.partial(_shared, issued=self.shared.issued)
-        self.fixed = self.fixed + taken([trial.fixed if self.loops else trial.held() for trial in trials])
+        # Outside every loop an arm's walk ends ride with its own work (every program's, as before), so the
+        # arms' envelope takes each arm's whole (the review of K01-90: enveloped apart, one arm's work beside
+        # another's ends).
+        self.fixed = self.fixed + taken([trial.fixed if self.loops else trial.held() + trial.ends
+                                         for trial in trials])
         if any(trial.walks for trial in trials):
             self.walks.append(taken([_mean(trial.walks) if trial.walks else Work() for trial in trials]))
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
-        self.ends = self.ends + taken([trial.ends for trial in trials])
-        self.only = self.only + taken([trial.only for trial in trials])
         if self.loops:
             self.loops[-1].work = self.loops[-1].work + taken([trial.loops[-1].work for trial in trials])
             self.loops[-1].marks += max(trial.loops[-1].marks for trial in trials)
