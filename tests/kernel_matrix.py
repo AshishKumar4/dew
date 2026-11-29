@@ -163,7 +163,6 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "window": ("one", "accumulated", "split"),
     },
     "memory": {
-        "generation": ("sm90", "sm80"),
         "memory": ("ttt_linear", "titans_linear"),
         "rows": ("whole", "padded"),
     },
@@ -210,8 +209,8 @@ an up projection apart or of one packed projection; the operands' dtype; the fea
 warp, ragged, a whole row of a program, or past the norm's register tile (4096 and 16384 features: the norm
 refuses the last). The narrow copies' (the choice `narrow_copies`): the GPU; the dtype the decoder computes
 in; its layers plain or scanned; one microbatch an update, two accumulated, or one batch read in two parts.
-The in-context memories' (the choice `memory_form`): the GPU; TTT-Linear's or Titans' linear memory; whole
-rows of one document or rows padded left and right of it."""
+The in-context memories' (the choice `memory_form`): TTT-Linear's or Titans' linear memory; whole rows of one
+document or rows padded left and right of it (no GPU: its form is XLA's arithmetic, its cells the CPU's)."""
 
 SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
     "attention": (

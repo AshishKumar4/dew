@@ -11,13 +11,13 @@ holds the form.
 
 The kernel under test is the memory's form, named `form` where the cells run it; the general path is its
 reference. What the route serves is read from the memory's own dispatch: the case's step traced with the form
-named, which takes the call (the route its choice reports, `generation.route`'s "form") or refuses it
-(`KernelRefused`).
+named, which takes the call (the route its choice reports, `generation.route`'s "form", forced) or refuses it
+(`KernelRefused`). The form is XLA's arithmetic, one program on every host, so the family has no GPU axis and
+its cells run on the CPU (tests/test_memory.py).
 """
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -76,47 +76,52 @@ def _drawn(memory: str, rows: str):
     return drawing
 
 
+def routed(memory: str, rows: str, kernel: str) -> set[tuple[str, str, str | None]]:
+    """The routes the case's step on `kernel`'s path reports, each its choice, kernel and forcing, traced
+    abstractly (`jax.eval_shape`) over a draw made before the routes are read, so the draw's initialization,
+    which runs the derived path, reports none of them (head review of 4dccae693a)."""
+    operands = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), np.asarray(leaf).dtype),
+                            _drawn(memory, rows)(0))
+    with generation.routes() as found:
+        jax.eval_shape(_step(memory, rows, kernel), *operands)
+    return {(route.choice, route.kernel, route.forced) for route in found}
+
+
 @functools.cache
 def _taken(memory: str, rows: str) -> bool:
-    """Whether the memory's dispatch takes the case's call onto its form, traced (`jax.eval_shape`): the route
-    its choice reports names the form, where a call it does not take is refused."""
-    with generation.routes() as found:
-        try:
-            jax.eval_shape(_step(memory, rows, "form"), *_drawn(memory, rows)(0))
-        except KernelRefused:
-            return False
-    return any(route.choice == CHOICE and route.kernel == "form" for route in found)
+    """Whether the memory's dispatch takes the case's call onto its form, named (`routed`): its choice's route
+    the form's, forced, where a call it does not take is refused."""
+    try:
+        return (CHOICE, "form", "form") in routed(memory, rows, "form")
+    except KernelRefused:
+        return False
 
 
 def supported(case: dict[str, str]) -> bool:
-    """Whether the memory's form serves `case` (tests/kernel_matrix.py, `_taken`). Its form is XLA's
-    arithmetic, the same program on every generation, so every generation's answer is this host's."""
+    """Whether the memory's form serves `case` (tests/kernel_matrix.py, `_taken`)."""
     return _taken(case["memory"], case["rows"])
 
 
 CASES = (
-    ('sm90', 'ttt_linear', 'whole'),
-    ('sm90', 'titans_linear', 'padded'),
-    ('sm80', 'ttt_linear', 'padded'),
-    ('sm80', 'titans_linear', 'whole'),
+    ('ttt_linear', 'whole'),
+    ('ttt_linear', 'padded'),
+    ('titans_linear', 'whole'),
+    ('titans_linear', 'padded'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the form serves
 (`kernel_matrix.covering("memory")`, regenerated where the axes or the form's support change)."""
 
 
 @cell("memory", covers=lambda case: dict(zip(AXES["memory"], case, strict=True)))
-@pytest.mark.parametrize("case", [pytest.param(case, marks=generation_support.pinned(case[0]))
-    for case in CASES], ids="-".join)
+@pytest.mark.parametrize("case", CASES, ids="-".join)
 def a_memorys_training_step_is_on_par(case: tuple[str, ...]) -> None:
-    """The case's memory layer's training step on its form on par with its general path (check 1): the
-    readouts at its real tokens and the gradients of its stream and every parameter, from the general path in
-    float64, over its gradients' declared draws (`memory_support.GRADIENT_SEEDS`).
-    The routes it records run the memory's form."""
+    """The case's memory layer's training step on its form, its route the form's (`_taken`), on par with its
+    general path (check 1): the readouts at its real tokens and the gradients of its stream and every
+    parameter, from the general path in float64, over its gradients' declared draws
+    (`memory_support.GRADIENT_SEEDS`)."""
     named = dict(zip(AXES["memory"], case, strict=True))
     memory, rows = named["memory"], named["rows"]
-    with generation.routes() as found:
-        assert_as_exact(_step(memory, rows, "form"), _step(memory, rows, "general"), _drawn(memory, rows),
-                        "-".join(case), seeds=GRADIENT_SEEDS[memory],
-                        truth_fn=_step(memory, rows, "general", dtype=jnp.float64))
-    assert (CHOICE, "form") in {(route.choice, route.kernel) for route in found}, sorted(
-        {(route.choice, route.kernel) for route in found})
+    assert _taken(memory, rows), routed(memory, rows, "form")
+    assert_as_exact(_step(memory, rows, "form"), _step(memory, rows, "general"), _drawn(memory, rows),
+                    "-".join(case), seeds=GRADIENT_SEEDS[memory],
+                    truth_fn=_step(memory, rows, "general", dtype=jnp.float64))

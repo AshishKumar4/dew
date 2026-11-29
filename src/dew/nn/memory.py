@@ -439,11 +439,16 @@ class InContextMemory(LinearProducts):
         places = places.astype(jnp.int32)
         steps = _Steps(query.astype(wide), key.astype(wide), value.astype(wide), theta, mu, a, real, places,
                        self._keys(x))
-        # A call chosen onto the general path (`generation.Choice.MEMORY_FORM`'s "general") takes it, a
-        # linear memory's off the shared recurrence too (train 1531's review R-F3: its call of one document
-        # ran the recurrence chosen so).
+        # A call of rows of one document chosen onto the general path (`generation.Choice.MEMORY_FORM`'s
+        # "general", which decides such a call alone) takes it, a linear memory's off the shared recurrence
+        # too (train 1531's review R-F3: it ran the recurrence chosen so). A cached call keeps the
+        # recurrence's state and a call over forks or packed documents the recurrence's walk of them, as the
+        # shared-prefix planner reads a linear memory (`recurrent`): off it, a cached call rounded its update
+        # into the baseline weights (`_stepped_from_recurrence`) and a forked one walked a whole row a branch.
         choice = generation.chosen_kernel(generation.Choice.MEMORY_FORM, "derived")
-        hooks, segments = None if choice == "general" else self._route(), tokens.max_segments
+        segments = tokens.max_segments
+        general = choice == "general" and not call.decode and tokens.forks is None and segments <= 1
+        hooks = None if general else self._route()
         # A call chosen onto the mini-batched form that its route never takes there (a linear memory's on the
         # shared recurrence, a cached call, one over forks or packed documents) is refused before any of it
         # runs, its cache untouched, not run elsewhere unasked (the forms theme's review).
@@ -907,8 +912,11 @@ class InContextMemory(LinearProducts):
                                 "memory with its layer norm, its heads computed plainly, views of widths "
                                 "the form reads")
         # The path the call takes reported as a dispatch's (`generation.route`), so a run's routes name it
-        # beside its kernels' (train 1531's review R-F4).
-        generation.route(generation.Choice.MEMORY_FORM, kernel="general" if form is None else "form",
+        # beside its kernels' (train 1531's review R-F4): derived, the path it resolves to its own preference
+        # (no fallback where `derived` is named), chosen, the choice forced.
+        ran = "general" if form is None else "form"
+        generation.route(generation.Choice.MEMORY_FORM, kernel=ran,
+                         preferred=ran if choice == "derived" else choice,
                          forced=None if choice == "derived" else choice)
         reads = self._chunked(heads, compacted) if form is None else self._mini_batch(heads, compacted, form)
         inverse = jnp.argsort(order, axis=1)

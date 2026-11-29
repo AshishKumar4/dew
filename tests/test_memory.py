@@ -169,10 +169,10 @@ def test_a_memory_chosen_onto_its_mini_batched_form_runs_it_or_refuses_the_call(
         with nn.intercept_methods(lambda next_fun, args, kwargs, context: next_fun(*args, **kwargs)):
             return module.apply(params, x)
 
-    def taken(run) -> set[tuple[str, str]]:
+    def taken(run) -> set[tuple[str, str, str | None]]:
         with generation.routes() as found:
             jax.eval_shape(run, params, x)
-        return {(route.choice, route.kernel) for route in found}
+        return {(route.choice, route.kernel, route.forced) for route in found}
 
     def chosen(params, x):
         with generation.chosen(memory_form="general"):
@@ -180,13 +180,29 @@ def test_a_memory_chosen_onto_its_mini_batched_form_runs_it_or_refuses_the_call(
 
     general = taken(chosen)
     if call != "packed":
-        assert ("memory_form", "general") in general and not any(
-            choice == "gated_delta_rule" for choice, _ in general), sorted(general)
+        assert ("memory_form", "general", "general") in general and not any(
+            choice == "gated_delta_rule" for choice, _, _ in general), sorted(general)
     if runs:
-        assert ("memory_form", "form") in taken(formed(run))
+        assert ("memory_form", "form", "form") in taken(formed(run))
         return
     with pytest.raises(KernelRefused):
         jax.eval_shape(formed(run), params, x)
+
+
+@pytest.mark.parametrize("name", ["linear_attention", "delta_rule"])
+def test_a_cached_linear_memory_chosen_onto_the_general_path_decodes_as_derived(name):
+    """A linear memory on the shared recurrence decoding through its cache (`decoded`: a prefill, then a
+    token a call) chosen onto the general path decodes as derived, bit for bit: the choice decides a call of
+    rows of one document alone, and a cached call keeps the recurrence's state, which the general token path
+    would round into the baseline weights each call (head review of 4dccae693a, P0)."""
+    from dew.nn.kernels import generation
+
+    module = layer(name)
+    x, params = drawn(module)(0)
+    derived = decoded(module)(x, params)
+    with generation.chosen(memory_form="general"):
+        general = decoded(module)(x, params)
+    np.testing.assert_array_equal(np.asarray(general), np.asarray(derived))
 
 
 def test_a_decode_chosen_onto_the_mini_batched_form_is_refused_before_its_cache():
@@ -296,13 +312,40 @@ def test_a_mini_batched_memory_reads_padded_rows_as_the_token_path_does(name):
                     truth_fn=real(applied(layer(name, dtype=jnp.float64), by_tokens)))
 
 
+@pytest.mark.parametrize("name", ["ttt_linear", "titans_linear"])
+def test_a_mini_batched_memorys_gradients_are_the_token_paths(name):
+    """The gradients of a linear memory's stream and of every parameter under a cotangent at its real tokens,
+    over rows padded left and right (`PADDED`) of one document, its mini-batched form chosen (`formed`), are
+    the token path's over the same rows packed, on par against that path in float64 (check 1): the form
+    differentiates as the general path does (Titans' linear memory's, row 14199)."""
+    module = layer(name)
+    valid = jnp.asarray(PADDED)
+    by_mask = MixerCall(metadata=AttentionMetadata(coordinates=coordinates(valid=valid)))
+    by_tokens = packed(np.where(PADDED, 1, 0).astype(np.int32))
+    draw = drawn(module)
+
+    def draw_with_cotangent(seed: int):
+        cotangent = np.random.default_rng([1448, seed]).standard_normal((ROWS, LENGTH, WIDTH))
+        return *draw(seed), np.where(PADDED[..., None], cotangent, 0).astype(np.float32)
+
+    def run(memory, call):
+        def real(x, params):
+            # Each real token's readout; a padding token's is neither path's to state.
+            return jnp.where(valid[..., None], memory.apply(params, x, call), 0)
+
+        return jax.jit(with_gradients(real))
+
+    assert_as_exact(formed(run(module, by_mask)), run(module, by_tokens), draw_with_cotangent,
+                    f"{name} gradients", seeds=SEEDS[f"{name} gradients"],
+                    truth_fn=run(layer(name, dtype=jnp.float64), by_tokens))
+
+
 @pytest.mark.parametrize("case", memory_matrix.CASES, ids="-".join)
-def test_a_mini_batched_memorys_gradients_are_its_general_paths(case):
+def test_a_mini_batched_memorys_training_step_is_its_general_paths(case):
     """The in-context memories' matrix (tests/memory_matrix.py), its cells on this host: a linear memory's
     readouts and the gradients of its stream and every parameter under a cotangent at its real tokens, over
-    whole rows or rows padded left and right (`PADDED`) of one document, on its mini-batched form on par with
-    its general path from that path in float64 (check 1), the route its choice reports the form's: the form
-    differentiates as the general path does (Titans' linear memory's, row 14199)."""
+    whole rows or rows padded left and right (`PADDED`) of one document, on its mini-batched form, its route
+    the form's, on par with its general path from that path in float64 (check 1)."""
     memory_matrix.a_memorys_training_step_is_on_par(case)
 
 
