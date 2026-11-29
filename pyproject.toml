@@ -151,7 +151,7 @@ profile = ["xprof>=2.23.1,!=2.23.2,<3"]
 # qwix.is_quantized(model), conv_general_qt's backward over grouped
 # convolutions, and conv_general's scales over an integer product in at least
 # float32, CUDA convolving int8 codes exactly in float32 chunks (post4).
-quantization = ["qwix==0.1.8.post4"]
+quantization = ["qwix==0.1.8.post5"]
 test = [
     "pytest",
     # tools/armada/ci.py's coverage report: branch coverage of src/dew over the suite on armada.

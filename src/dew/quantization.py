@@ -1813,17 +1813,20 @@ def _complex_in_float() -> type:
             return rule is not None and rule.weight_qtype is not None
 
         def dot_general(self, lhs, rhs, dimension_numbers, precision=None,
-                        preferred_element_type=None, *, out_sharding=None):
+                        preferred_element_type=None, *, out_sharding=None, **options):
+            # `options`: what JAX's dot_general takes beyond these (JAX 0.12.1's reduction_order, which
+            # jnp.matmul passes), JAX's own where the product is not quantized, Qwix's to refuse where it
+            # quantizes (Qwix 0.1.8.post5).
             if not _real(lhs.dtype, rhs.dtype):
                 return jax.lax.dot_general(lhs, rhs, dimension_numbers, precision=precision,
                                            preferred_element_type=preferred_element_type,
-                                           out_sharding=out_sharding)
+                                           out_sharding=out_sharding, **options)
             if not self._matched("dot_general"):
                 return super().dot_general(lhs, rhs, dimension_numbers, precision,
-                                           preferred_element_type, out_sharding=out_sharding)
+                                           preferred_element_type, out_sharding=out_sharding, **options)
             kept = out_sharding if self.keeps_out_sharding else None
             out = super().dot_general(*_widened((lhs, rhs), preferred_element_type), dimension_numbers,
-                                      out_sharding=kept)
+                                      out_sharding=kept, **options)
             return _honoured(out, preferred_element_type, None if kept is not None else out_sharding)
 
         def einsum(self, einsum_str, *operands, **kwargs):
@@ -1886,13 +1889,16 @@ def _serving_provider() -> type:
             return True
 
         def dot_general(self, lhs, rhs, dimension_numbers, precision=None,
-                        preferred_element_type=None, *, out_sharding=None):
+                        preferred_element_type=None, *, out_sharding=None, **options):
             if (moving := self._moved("dot_general", rhs)) is not None:
                 return moving.dot_general(lhs, rhs, dimension_numbers, precision, preferred_element_type,
-                                          out_sharding=out_sharding)
+                                          out_sharding=out_sharding, **options)
             if not self._recorded("dot_general", rhs):
                 return super().dot_general(lhs, rhs, dimension_numbers, precision, preferred_element_type,
-                                           out_sharding=out_sharding)
+                                           out_sharding=out_sharding, **options)
+            # A recorded weight's product quantizes: an order of its sum is no Qwix product's to keep.
+            if options.get("reduction_order") is not None:
+                raise NotImplementedError("a quantized dot_general takes no reduction_order")
             out = self._dot_general_fn(*_widened((lhs, rhs.array), preferred_element_type),
                                        dimension_numbers, out_sharding=out_sharding)
             return _honoured(out, preferred_element_type, None)
