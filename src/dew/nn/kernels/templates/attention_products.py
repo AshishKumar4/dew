@@ -37,6 +37,7 @@ from dew.nn.kernels.templates.attention import (
     widened_places,
 )
 from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.sharding import concatenated
 
 SUM = "sum"
 """The combine summing a step's products (`summed`)."""
@@ -62,9 +63,10 @@ class Banded:
 
 
 def summed(queries: Sequence[jax.Array], keys: Sequence[jax.Array]) -> tuple[jax.Array, jax.Array]:
-    """The query and key of the products `queries[p]·keys[p]ᵀ` summed: each side by side along its width."""
+    """The query and key of the products `queries[p]·keys[p]ᵀ` summed: each side by side along its width, at
+    their common placement where an Explicit mesh places them apart (`sharding.concatenated`)."""
     _paired(queries, keys)
-    return jnp.concatenate(queries, axis=-1), jnp.concatenate(keys, axis=-1)
+    return concatenated(queries, -1), concatenated(keys, -1)
 
 
 def selected(queries: Sequence[jax.Array], keys: Sequence[jax.Array], value: jax.Array, spans: KeySpans,
@@ -91,9 +93,9 @@ def selected(queries: Sequence[jax.Array], keys: Sequence[jax.Array], value: jax
     if any(key.shape[1] != count for key in keys) or value.shape[1] != count:
         raise ValueError(f"each product's keys and the value are the spans' {count} keys")
     widths = [query.shape[-1] for query in queries]
-    query = jnp.concatenate(queries, axis=-1)
-    key = jnp.concatenate([jnp.pad(key, ((0, 0), (0, 0), (0, 0), (sum(widths[:p]), sum(widths[p + 1:]))))
-                           for p, key in enumerate(keys)], axis=1)
+    query = concatenated(queries, -1)
+    key = concatenated([jnp.pad(key, ((0, 0), (0, 0), (0, 0), (sum(widths[:p]), sum(widths[p + 1:]))))
+                        for p, key in enumerate(keys)], 1)
     value = jnp.concatenate([value] * products, axis=1)
     wide = _wide(*queries, *keys, value, hooks=hooks)
     return query, key, value, _banded_spans(spans, combine, places), _copied_hooks(hooks, products, count,
