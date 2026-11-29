@@ -683,7 +683,7 @@ def test_products_placed_apart_on_an_explicit_mesh_attend_through_the_shard_boun
     (check 1), each gradient placed as its operand is (Train 1529's review K-F3, row 14288). A width split
     leaves the summed query replicated, which the boundary's map, splitting its rows, took only once placed
     as its spec (`sharding.manual_map`)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+    from jax.sharding import AxisType, PartitionSpec as P
 
     from dew.nn.attention import scaled_dot_product_attention
 
@@ -706,11 +706,9 @@ def test_products_placed_apart_on_an_explicit_mesh_attend_through_the_shard_boun
     placements = []
 
     def placed(*inputs):
-        with jax.set_mesh(mesh):
-            operands = [jax.device_put(x, NamedSharding(mesh, spec))
-                        for x, spec in zip(inputs[:-1], specs, strict=True)]
-            out, pull = jax.vjp(attended, *operands)
-            grads = pull(jax.device_put(inputs[-1], out.sharding))
+        operands = [jax.sharding.reshard(x, spec) for x, spec in zip(inputs[:-1], specs, strict=True)]
+        out, pull = jax.vjp(attended, *operands)
+        grads = pull(jax.sharding.reshard(inputs[-1], jax.typeof(out).sharding.spec))
         placements.append([(jax.typeof(grad).sharding.spec, jax.typeof(operand).sharding.spec)
                            for grad, operand in zip(grads, operands, strict=True)])
         return out, *grads
@@ -721,8 +719,9 @@ def test_products_placed_apart_on_an_explicit_mesh_attend_through_the_shard_boun
         logits = template.scores(q1, k1, spans, scale=scale) + template.scores(q2, k2, spans, scale=scale)
         return _softmax_reference(logits, value, q1.dtype)
 
-    assert_as_exact(placed, jax.jit(with_gradients(reference)), draw,
-                    f"summed products through the shard boundary, {split} split", seeds=SEEDS)
+    with jax.set_mesh(mesh):
+        assert_as_exact(jax.jit(placed), jax.jit(with_gradients(reference)), draw,
+                        f"summed products through the shard boundary, {split} split", seeds=SEEDS)
     assert all(grad == operand for each in placements for grad, operand in each), placements
 
 
