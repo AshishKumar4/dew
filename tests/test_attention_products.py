@@ -673,16 +673,19 @@ def test_a_wide_summed_calls_prologue_sees_its_queries_own_dtype():
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize(("combine", "split"), [("sum", "batch"), ("banded", "batch"), ("banded", "width")])
-def test_products_placed_apart_on_an_explicit_mesh_attend_as_on_one_device(combine, split):
-    """The products of `test_products_placed_apart_on_an_explicit_mesh_join_as_one_call` attended
-    (`attention_products.attend`, `summed`'s or `Banded((3,))`'s): the call through the mesh's shard
-    boundary (`dew.nn.attention`'s `on_attention_shards`) gives the output and every operand's gradient of
-    the call on one device, each gradient placed as its operand is (Train 1529's review K-F3, row 14288)."""
+@pytest.mark.parametrize("split", ["batch", "width"])
+def test_products_placed_apart_on_an_explicit_mesh_attend_through_the_shard_boundary(split):
+    """Two products' queries and keys on a 2-device Explicit mesh, the first's split along the batch (or along
+    a width of 2 beside the second's 1) and the second's replicated, summed into one call's query and key
+    (`attention_products.summed`, as a model's content and rope products are) and attended through the
+    mesh's shard boundary (`scaled_dot_product_attention`'s template route, `on_attention_shards`): the
+    output and every operand's gradient those of the call on one device, each gradient placed as its operand
+    is (Train 1529's review K-F3, row 14288)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
+    from dew.nn.attention import scaled_dot_product_attention
+
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    spans = template.spans(16, 16, 2, causal=True)
     streams = jax.random.split(jax.random.key(14288), 5)
     widths = (8, 8) if split == "batch" else (2, 1)
     queries = [jax.random.normal(stream, (2, 16, 2, width), jnp.float32)
@@ -690,10 +693,10 @@ def test_products_placed_apart_on_an_explicit_mesh_attend_as_on_one_device(combi
     keys = [jax.random.normal(stream, (2, 16, 1, width), jnp.float32)
             for stream, width in zip(streams[2:4], widths, strict=True)]
     value = jax.random.normal(streams[4], (2, 16, 1, 8), jnp.float32)
-    chosen = attention_products.SUM if combine == "sum" else attention_products.Banded((3,))
 
     def attended(q1, q2, k1, k2, value):
-        return attention_products.attend((q1, q2), (k1, k2), value, spans, chosen, scale=0.5)
+        query, key = attention_products.summed((q1, q2), (k1, k2))
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
 
     operands = (*queries, *keys, value)
     out, pull = jax.vjp(attended, *operands)
@@ -706,9 +709,9 @@ def test_products_placed_apart_on_an_explicit_mesh_attend_as_on_one_device(combi
                   for x, spec in zip(operands, specs, strict=True)]
         placed_out, placed_pull = jax.vjp(attended, *placed)
         placed_grads = placed_pull(jax.device_put(cotangent, placed_out.sharding))
-    np.testing.assert_allclose(np.asarray(placed_out), np.asarray(out), rtol=2e-6, atol=2e-6)
+    np.testing.assert_array_equal(np.asarray(placed_out), np.asarray(out))
     for grad, placed_grad, operand in zip(grads, placed_grads, placed, strict=True):
-        np.testing.assert_allclose(np.asarray(placed_grad), np.asarray(grad), rtol=2e-5, atol=2e-5)
+        np.testing.assert_array_equal(np.asarray(placed_grad), np.asarray(grad))
         assert jax.typeof(placed_grad).sharding.spec == jax.typeof(operand).sharding.spec
 
 
