@@ -819,43 +819,38 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The call `ba` writing fp32 partials, as a depth split's runs do (`mosaic_gpu.gmm`)."""
         return self.bind(*ba.args, **{**ba.kwargs, 'out_dtype': 'float32'})
 
-    def _aligned(self, ba, target, *, whole_tiles: bool = False):
-        """The call as the launch runs it (`_fwd`'s `_padded`): its depth and width each padded with zeros to
+    def _aligned(self, ba, target, *, whole_tiles: bool = False, config: tiling.Tiles | None = None):
+        """The call as the launch runs it: its depth and width each padded with zeros to
         whole units of its family's tiles where they are not (its depth to the least step,
         `Family.depths`, or a tile's rows where the depth is a tile's; its width to whole column units,
         `Family.column_unit`), the output sliced back; the call itself where they are. A width of 100
         columns, which no tile divides, so runs on 128, the template's where Triton's masked tiles ran it.
-        An axis the launch runs with its last step or column tile partial (`_partial_axes`: TMA's bounded
-        loads, row 5299) is not padded, so no copy is made of its operands; `whole_tiles`, every axis padded,
-        the call the tile is derived on (`_derived`)."""
+        An axis `config` runs with its last step or column tile partial (`_partial_axes`: TMA's bounded
+        loads, row 5299) is not padded. `whole_tiles` pads every axis for derivation (`_derived`)."""
         layouts = self._families(ba, target)
         if not layouts:
             return ba
-        extents, grown = self._aligned_extents(ba, layouts[0], target, whole_tiles=whole_tiles)
+        extents, grown = self._aligned_extents(ba, layouts[0], target, whole_tiles=whole_tiles, config=config)
         if grown == extents:
             return ba
         padded = {name: _grown(value, dims, grown) for name, value, dims in self._padded_dims(ba)}
         return type(ba)(ba.op, {**ba.arguments, **padded})
 
-    def _aligned_extents(self, ba, family: mosaic.Family, target, *,
-                         whole_tiles: bool = False) -> tuple[dict[str, int], dict[str, int]]:
-        """The call's depth and width (`_padded_extents`) and each as its launch runs it on `family`
-        (`_aligned`, the one decision `_aligned` pads by and a split's partials are sized by,
-        `MosaicGmm._slice_bytes`): in whole units of its tiles (`_whole_extents`), or as it is where the
-        launch runs its last step or column tile partial (`_partial_axes`, judged on the call's shapes, no
-        operand padded); `whole_tiles`, every axis whole. Chained products' depths run as bound."""
+    def _aligned_extents(self, ba, family: mosaic.Family, target, *, whole_tiles: bool = False,
+                         config: tiling.Tiles | None = None) -> tuple[dict[str, int], dict[str, int]]:
+        """The call's depth and width (`_padded_extents`) and the extents `_aligned` pads to (also used
+        to size split partials in `MosaicGmm._slice_bytes`): in whole units of `family`'s tiles unless
+        the actual `config` can run the last step or column tile partial (`_partial_axes`).
+        Chained products' depths run as bound."""
         extents, whole = self._whole_extents(ba, family)
         if ba.arguments.get('chained'):
             # Chained products meet at whole steps (`chained_refusal`): their depths run as bound, neither
             # padded nor partial, so selection and the launch judge the same operands (c3b97e20f F3: a first
             # depth of 80 padded to 128 was derived on, and refused as bound).
             whole = {**whole, 'depth': extents['depth']}
-        if whole == extents or whole_tiles:
+        if whole == extents or whole_tiles or config is None:
             return extents, whole
-        from . import tuning
-
-        shapes = type(ba)(ba.op, tuning.shapes(ba.arguments))
-        depth_partial, width_partial = self._partial_axes(shapes, family, target)
+        depth_partial, width_partial = self._partial_axes(ba, family, target, config)
         partial = {'depth': depth_partial, 'width': width_partial}
         return extents, {axis: extent if partial.get(axis) else whole[axis]
                          for axis, extent in extents.items()}
@@ -871,10 +866,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         extents = self._padded_extents(ba)
         return extents, {axis: axes.whole(extent, units[axis]) for axis, extent in extents.items()}
 
-    def _partial_axes(self, ba, family: mosaic.Family, target) -> tuple[bool, bool]:
-        """Whether the call's depth, and its width, run their last step and column tile partial on `family`
-        rather than padded (`_aligned`): a product's alone (`MosaicGmm._partial_axes`)."""
-        del ba, family, target
+    def _partial_axes(self, ba, family: mosaic.Family, target, config: tiling.Tiles) -> tuple[bool, bool]:
+        """Whether `config` runs the call's last step and column tile partial rather than padded
+        (`_aligned`): a product's alone (`MosaicGmm._partial_axes`)."""
+        del ba, family, target, config
         return False, False
 
     @abc.abstractmethod
@@ -1016,30 +1011,22 @@ class MosaicGmm(_Mosaic):
     def _divides(self, ba, config: tiling.Tiles, target) -> bool:
         # A depth or width the tile does not divide where its last step or column tile runs partial
         # (`_partial_axes`, at the tile `mosaic_gpu.partial_runs`), no deeper or wider than the call.
-        from .templates.gemm import mosaic_gpu, pricing
+        from .templates.gemm import pricing
 
         dtype = ba.arguments['tokens'].dtype
         depth, width = _matrix_extents(ba)
         family = pricing.family_of(config, dtype, target)
         columns = pricing.tile_columns(config, family)
-        runs = mosaic_gpu.partial_runs(config, dtype, ba.arguments['interpret'],
-                                       transpose_rhs=ba.arguments['trans_rhs'],
-                                       gathered=ba.arguments.get('gather') is not None,
-                                       scattered=ba.arguments.get('scatter') is not None)
-        depth_partial, width_partial = (each and run for each, run in
-                                        zip(self._partial_axes(ba, family, target), runs, strict=True))
-        return ((depth % config.block_k == 0 or (depth_partial and config.block_k <= depth))
-                and (width % columns == 0 or (width_partial and columns <= width)))
+        depth_whole, width_whole = depth % config.block_k == 0, width % columns == 0
+        if depth_whole and width_whole:
+            return True
+        depth_partial, width_partial = self._partial_axes(ba, family, target, config)
+        return (depth_whole or depth_partial) and (width_whole or width_partial)
 
-    def _partial_axes(self, ba, family: mosaic.Family, target) -> tuple[bool, bool]:
-        """`_Mosaic._partial_axes`: each axis the call does not fill with whole tiles that the launch may run
-        partial (`_partial_admitted`) where the tile it derives on the padded call (`_derived`, read once
-        through `derived`) runs it partial as it is (`mosaic_gpu.partial_runs`): the padded plan's tile, its
-        operands and output uncopied, which on the three GH200 cells M-EM-22c timed ran at or below padded
-        time (grouped 4096 x 200 x 136: 0.818x forward, 0.988x input gradient). A partial axis that would take
-        a narrower tile is padded instead: M-EM-22b timed narrower tiles apart, a GH200's grouped 4096 x 200
-        x 136 product's partial tiles one swizzled tile deep and wide 1.07x and its input gradient 1.20x
-        their padded time, where 8192 x 1000 x 1400's ran 0.86x and 0.93x."""
+    def _partial_axes(self, ba, family: mosaic.Family, target, config: tiling.Tiles) -> tuple[bool, bool]:
+        """The unaligned axes the actual `config` can take partial (`mosaic_gpu.partial_runs`),
+        without padding its operands. A derivation on the padded binding can still pick a
+        narrower tile refused for this binding; that tile does not decide this launch's padding."""
         from .templates.gemm import mosaic_gpu, pricing
 
         extents, whole = self._whole_extents(ba, family)
@@ -1048,18 +1035,15 @@ class MosaicGmm(_Mosaic):
                                                                short, strict=True))
         if not any(admitted):
             return False, False
-        tile = self.derived(self._aligned(ba, target, whole_tiles=True), target)
-        if tile is None:
-            return False, False
         dtype = ba.arguments['tokens'].dtype
-        runs = mosaic_gpu.partial_runs(tile, dtype, ba.arguments['interpret'],
+        runs = mosaic_gpu.partial_runs(config, dtype, ba.arguments['interpret'],
                                        transpose_rhs=ba.arguments['trans_rhs'],
                                        gathered=ba.arguments.get('gather') is not None,
                                        scattered=ba.arguments.get('scatter') is not None)
         # The tile no deeper and no wider than the call (`mosaic_gpu.gmm`'s refusal): a last tile partial,
         # never a first; a width never padded (matrices side by side', `_padded_extents`) never partial.
-        columns = pricing.tile_columns(tile, pricing.family_of(tile, dtype, target))
-        within = (tile.block_k <= extents['depth'], columns <= extents.get('width', columns))
+        columns = pricing.tile_columns(config, pricing.family_of(config, dtype, target))
+        within = (config.block_k <= extents['depth'], columns <= extents.get('width', columns))
         depth_partial, width_partial = (each and run and fits for each, run, fits
                                         in zip(admitted, runs, within, strict=True))
         return depth_partial, width_partial
@@ -1076,8 +1060,9 @@ class MosaicGmm(_Mosaic):
         no side tile runs along it (a side's copy spans its own dtype's tiles, which the fork's untiled view
         of a partial extent takes one of: a float32 side's 64 columns are two); the depth's where the rows are
         not gathered and the width's where they are not scattered (a gather's and a scatter's piecewise copies
-        are unbounded)."""
-        from .templates.gemm import mosaic_gpu
+        are unbounded) and each output a form stores holds whole blocks of it (`quantized.declared`: a
+        transposed reduction of 64 columns a value over 96 is padded to whole tiles)."""
+        from .templates.gemm import mosaic_gpu, quantized
 
         if (self._scaled or not family.bounded_loads
                 or family.operands_in_registers or ba.arguments['interpret']
@@ -1105,7 +1090,9 @@ class MosaicGmm(_Mosaic):
         width_partial = (rows_of(width, *outputs, *(() if trans_rhs else (kernel.dtype,)))
                          and not tiled(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
                                        'columns')
-                         and ba.arguments.get('scatter') is None)
+                         and ba.arguments.get('scatter') is None
+                         and all(form is None or width % form.unit == 0
+                                 for form in quantized.forms_of(hooks.out_forms, outputs)))
         return depth_partial, width_partial
 
     def _depth_unit(self, ba, family: mosaic.Family, dtype) -> int:
@@ -1114,13 +1101,13 @@ class MosaicGmm(_Mosaic):
             return step
         return math.lcm(step, family.vector_unit(jnp.float32), self._vector_units(ba, family)[2])
 
-    def _aligned(self, ba, target, *, whole_tiles: bool = False):
+    def _aligned(self, ba, target, *, whole_tiles: bool = False, config: tiling.Tiles | None = None):
         # A prologue never sees the depth's padding: its result zeroed past the call's depth by a side vector
         # over the depth (`mosaic_gpu.depth_masked`), bound with the padded call so its planner, its register
         # model and its kernel stage the vector alike.
         from .templates.gemm import mosaic_gpu
 
-        aligned = super()._aligned(ba, target, whole_tiles=whole_tiles)
+        aligned = super()._aligned(ba, target, whole_tiles=whole_tiles, config=config)
         hooks = aligned.arguments['hooks']
         depth = self._padded_extents(ba).get('depth')
         padded = self._padded_extents(aligned).get('depth')
@@ -1258,7 +1245,7 @@ class MosaicGmm(_Mosaic):
         rows = ba.arguments['tokens'].shape[0] if gather is None else gather.shape[0]
         width = _matrix_extents(ba)[1]
         if layouts := self._families(ba, target):
-            launched = self._aligned_extents(ba, layouts[0], target)[1]
+            launched = self._aligned_extents(ba, layouts[0], target, config=config)[1]
             if 'width' in launched:
                 width = launched['width']
         if ba.arguments.get('scatter') is not None and not config.swapped:
@@ -1380,7 +1367,7 @@ class MosaicGmm(_Mosaic):
     def _ran(self, ba, config: tiling.Tiles, target) -> tuple:
         """`_Mosaic._ran`: a swapped tile runs the call swapped (`_swapped`), the tile unswapped, on
         `target`; a grouped split's runs write fp32 partials, each at the tile unsplit (`_decode_split`)."""
-        ba = self._aligned(ba, target)
+        ba = self._aligned(ba, target, config=config)
         if not config.swapped:
             if config.splits == 1:
                 return ba, config
@@ -1510,7 +1497,8 @@ class MosaicGmm(_Mosaic):
         call = (bound := self._aligned(self.bind(
             tokens, kernel, sizes, prologue_operands, epilogue_operands, paired, first, gather, scatter,
             joined, tuple(beside or ()), tuple(chained), out_dtype=out_dtype, trans_rhs=trans_rhs,
-            interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense), target)).arguments
+            interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense), target,
+            config=config)).arguments
         tokens, kernel, paired, hooks = call['tokens'], call['kernel'], call.get('paired'), call['hooks']
         joined = call.get('joined')
         prologue_operands, epilogue_operands = call['prologue_operands'], call.get('epilogue_operands', ())
