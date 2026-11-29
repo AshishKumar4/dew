@@ -145,6 +145,6 @@ def test_a_segmented_causal_walk_states_the_share_of_its_steps_it_sees_whole(que
     spec = attention_algebra.Forward("causal", 256, ids=False, scale=0.125,
                                      queries=None if queries == 256 else queries)
     walk = TileWalk((256, 256), (64, 64), consumers)
-    assert stated(spec, 2, 4, tile_walk=walk, segmented=True).segments == pytest.approx((whole, 1 - whole))
+    assert stated(spec, 2, 4, tile_walk=walk, segmented=True).segments == (whole, 1 - whole)
     assert stated(spec, 2, 4, tile_walk=walk).segments is None
 
