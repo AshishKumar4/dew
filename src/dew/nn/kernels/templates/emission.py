@@ -110,6 +110,20 @@ class Emitted:
         return (max(stepping, default=0) * steps + unit(self.fixed) * programs
                 + unit(self.tiled) * (programs if tiles is None else tiles))
 
+    def read(self, at: int, steps: float, programs: int, tiles: float) -> float:
+        """The bytes a launch's copies read of the buffer at `at` (`Work.device_reads`): its walk's reads, the
+        most a walking warpgroup's reads a step its `steps` times (`issued`'s count of them all), shared among
+        its buffers as its walking warpgroups' reads a step together are (a role copying a buffer another
+        does not adds none of its reads to it: the review of k01-86); its reads outside its walks each of its
+        `programs`', and a tile's its `tiles` times."""
+        def of(work: Work) -> float:
+            return work.device_reads[at] if at < len(work.device_reads) else 0.0
+
+        stepped = [step for step in self.stepped if step is not None]
+        each = [sum(step.device_reads) for step in stepped]
+        walked = max(each, default=0.0) * steps * sum(map(of, stepped)) / sum(each) if sum(each) else 0.0
+        return walked + of(self.fixed) * programs + of(self.tiled) * tiles
+
     def paths(self, steps: float, tiles: float = 1) -> tuple[Chain, ...]:
         """A program's dependent paths: each warpgroup's work outside its walks followed by a tile's work
         `tiles` times and a step of its walk `steps` times (`cost.followed`), the warpgroups side by side
@@ -693,8 +707,12 @@ class _Counting:
 
     def __init__(self, axis: str | None, index: int, shared: _Shared, *, loops: int = 0,
                  warp: tuple | None = None, lanes: int | None = None,
-                 hoisted: dict[tuple, Work] | None = None, sites: Sequence = (), guaranteed: bool = True):
+                 hoisted: dict[tuple, Work] | None = None, sites: Sequence = (), guaranteed: bool = True,
+                 issuing: bool | None = None):
         self.axis, self.index, self.warp, self.shared = axis, index, warp, shared
+        # Whether its consumer's share issues its products, where an arm of a conditional on it holds it
+        # (`cond`, `_ISSUED`): a predicate of the same share within the arm its known value (`marked`).
+        self.issuing = issuing
         # Whether every path its data may take runs it: none within an arm of a conditional its data decides,
         # whose copies' reads count none (`Work.device_reads`, a bound on a launch's rereads).
         self.guaranteed = guaranteed
@@ -1009,9 +1027,13 @@ class _Counting:
         if isinstance(params["kind"], derivatives.Rare):
             return [np.False_]
         if isinstance(params["kind"], derivatives.Issued):
-            self.run(params["call_jaxpr"], values, static=given)
+            # Its value where the count holds it (a share its warpgroup's index decides), or the arm it lies
+            # in states it; else the predicate its launch states the share of.
+            (known,) = self.run(params["call_jaxpr"], values, static=given)
+            if programs.integral_scalar(known):
+                return [known]
             self.returned = None
-            return [_ISSUED]
+            return [_ISSUED if self.issuing is None else np.bool_(self.issuing)]
         if isinstance(params["kind"], derivatives.TileVisit):
             if self.loops:
                 self.loops[-1].tiles += 1
@@ -1051,8 +1073,9 @@ class _Counting:
         ranged = _ranged(params, held)
         consulted: set[str] = set()
 
-        def trip(at: str, parity: int) -> "_Counting":
-            # A carried value is unknown past the first trip, but a range's counter and stop (`_ranged`).
+        def trip(at: str, parity: int, *, landing: bool = True) -> "_Counting":
+            # A carried value is unknown past the first trip, but a range's counter and stop (`_ranged`); what
+            # it lands on its barriers left for the next count's waits where its work counts (`landing`).
             inputs = [*consts, *([None] * carry)]
             if ranged is not None:
                 counter, start, stop, bound = ranged
@@ -1060,11 +1083,17 @@ class _Counting:
                 inputs[len(consts) + bound] = stop
             trial = _Counting(self.axis, self.index, self.shared, loops=len(self.loops) + 1, warp=self.warp,
                               lanes=self.lanes, hoisted=self.hoisted, sites=self.sites,
-                              guaranteed=self.guaranteed)
+                              guaranteed=self.guaranteed, issuing=self.issuing)
             trial.run(body, inputs, static=static)
-            self.shared.arrivals.left(trial.landing)
+            if landing:
+                self.shared.arrivals.left(trial.landing)
             return trial
 
+        # Its condition's accesses (a condition reading a buffer, `Emitted.touched`), its work none of a
+        # trip's counted.
+        _Counting(self.axis, self.index, self.shared, warp=self.warp, lanes=self.lanes, sites=self.sites,
+                  issuing=self.issuing).run(params["cond_jaxpr"],
+                                            [*held[:params["cond_nconsts"]], *([None] * carry)])
         # A trip whose count read nothing of its place (`_Place.consulted`) is every trip: its count holds the
         # same values and shared state (layouts fixed before the count, a landing kept once), so one at
         # another place or parity retraces it to the bit; where it read its parity alone, so does one at the
@@ -1087,6 +1116,11 @@ class _Counting:
                 taken = (_mean([trip(at, parity).loops[-1].work for parity in (0, 1)]) if "at" in consulted
                          else found.work)
                 self.fixed = self.fixed + (_unread(taken) if unread else taken) + repeated(found.work, -1)
+        elif "at" in consulted:
+            # Its first and last trips' accesses, which no count of its work takes (a buffer its first trip
+            # alone reads: the review of k01-86).
+            for at in _PLACES[1:]:
+                trip(at, 0, landing=False)
 
     def warps(self, equation, values: list, given: list[bool]) -> None:
         """A warpgroup's warps each running its role (`plgpu.warp_map`'s `mpmd_map`: tcgen05's load and
@@ -1108,7 +1142,7 @@ class _Counting:
             counted = _Counting(self.axis, self.index, self.shared, loops=len(self.loops), warp=(name, warp),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
-                                guaranteed=self.guaranteed)
+                                guaranteed=self.guaranteed, issuing=self.issuing)
             counted.run(inner, barriers)
             if self.loops:
                 self.shared.arrivals.left(counted.landing)
@@ -1205,12 +1239,13 @@ class _Counting:
                 self.returned = None
             return taken
         trials = []
-        for branch in branches:
+        for arm, branch in enumerate(branches):
             # Inside a loop its arms' hoisted work leaves the loop with every trip's (shared); outside every
             # loop an arm's stays in the arm (its own), under the arms' envelope with the arm's other work.
+            # An arm of a share's issue holds whether it issues (the idle arm first).
             trial = _Counting(self.axis, self.index, self.shared, loops=len(self.loops), warp=self.warp,
                               lanes=self.lanes, hoisted=self.hoisted if self.loops else {}, sites=self.sites,
-                              guaranteed=False)
+                              guaranteed=False, issuing=bool(arm) if index is _ISSUED else self.issuing)
             trial.run(branch, operands, static=given[1:])
             if self.loops:
                 self.shared.arrivals.left(trial.landing)
@@ -1715,14 +1750,23 @@ def launch_programs(kernel) -> int:
     return math.prod(kernel.params["grid_mapping"].grid)
 
 
-def _operands(kernel) -> int:
-    """How many of a kernel equation's body's leading inputs are the launch's operands and outputs: a core
-    map's every one (`plgpu.kernel` allocates its scratch in its body), a pallas_call's but its scratch
-    (`GridMapping.num_scratch_operands`)."""
-    held = len(_body(kernel).invars)
+def _buffers(kernel) -> dict[int, tuple[int, jax_core.AbstractValue]]:
+    """Each input of a kernel equation's body that is a buffer of the launch's, by its place: the buffer it
+    is (its place, an output's aliased to an input its input's, `input_output_aliases`) and its whole aval. A
+    core map's every input whole (`plgpu.kernel` allocates its scratch in its body); a pallas_call's index
+    operands, then its blocks' arrays whole (`BlockMapping.array_aval`: a program's block is a view of its
+    array), its scratch none (the review of k01-86: a blocked call's views priced its blocks)."""
+    body = _body(kernel)
     if kernel.primitive is mpmd.mpmd_map_p:
-        return held
-    return held - kernel.params["grid_mapping"].num_scratch_operands
+        return {at: (at, var.aval) for at, var in enumerate(body.invars)}
+    mapping = kernel.params["grid_mapping"]
+    index = mapping.num_index_operands
+    aliased = {index + mapping.num_inputs + output: given
+               for given, output in kernel.params["input_output_aliases"]}
+    held = {at: (at, body.invars[at].aval) for at in range(index)}
+    for at, block in enumerate(mapping.block_mappings, start=index):
+        held[at] = (aliased.get(at, at), block.array_aval)
+    return held
 
 
 def launch_work(kernel, stated: Stated) -> Work:
@@ -1754,23 +1798,22 @@ def _launched(kernel, stated: Stated) -> "Launched":
 
     # The steps on its critical path: its longest program's walk where it states one, else their mean.
     walked = stated.steps / programs if stated.longest is None else stated.longest
+    # Its buffers its body touches, each once, an output aliased to an input the input's.
+    buffers = _buffers(kernel)
+    touched = {buffers[at][0]: buffers[at][1] for at in counted.touched if at in buffers}
     # Its compulsory bytes: those it states (a buffer it reads a part of, a laid recurrence's), else each
-    # buffer its body takes or makes and touches, once (audit C3, row 14238: a backward stating its arrays
-    # left the row statistics its body reads unpriced; a pallas_call's scratch is no buffer of the launch's).
-    buffers = [body.invars[at].aval for at in sorted(counted.touched) if at < _operands(kernel)]
-    compulsory = stored(*buffers) if stated.bytes_accessed is None else stated.bytes_accessed
-
-    def read(at: int) -> float:
-        # Its copies' reads of the buffer at `at`, its tiles' where it states the tiles its programs visit,
-        # none where not: a program may visit none.
-        return counted.issued(lambda work: work.device_reads[at] if at < len(work.device_reads) else 0.0,
-                              stated.steps, programs, stated.tiles or 0)
-
+    # buffer its body touches whole, once (audit C3, row 14238: a backward stating its arrays left the row
+    # statistics its body reads unpriced).
+    compulsory = stored(*touched.values()) if stated.bytes_accessed is None else stated.bytes_accessed
     # Its copies' reads of each buffer past the buffer's whole, read again from the L2 (row 14180: a tile's
     # repeated reads of an operand other programs read): at most its rereads, a first read no reread (an
     # operand's, an output's read back) nor a store or a reduction, and one buffer's rereads hiding no other's
-    # reads (row 14209; Train 1520's review, F3: a buffer read in part, or in tiles no statement counts).
-    rereads = sum(max(0.0, read(at) - stored(body.invars[at].aval)) for at in counted.touched)
+    # reads (row 14209; Train 1520's review, F3: a buffer read in part, or in tiles no statement counts). Its
+    # tiles' reads where it states the tiles its programs visit, none where not: a program may visit none.
+    reads = collections.Counter()
+    for at in counted.touched & buffers.keys():
+        reads[buffers[at][0]] += counted.read(at, stated.steps, programs, stated.tiles or 0)
+    rereads = sum(max(0.0, read - stored(touched[buffer])) for buffer, read in reads.items())
     # The tiles on its critical path: its programs' mean share, one where it states none.
     visited = 1 if stated.tiles is None else stated.tiles / programs
     # Its reads by buffer spent on its L2 bytes, none carried past the launch.

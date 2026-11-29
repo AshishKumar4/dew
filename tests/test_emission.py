@@ -2138,3 +2138,107 @@ def test_a_walks_work_an_idle_share_skips_counts_at_the_steps_whose_share_issues
     counts = [(work.exponentials, work.fused_multiply_adds) for work in (
         emission.launch_work(kernel, Stated(steps=8, issued=issued)) for issued in (6, None))]
     assert counts == [(6 * 128, 8 * 128), (8 * 128, 8 * 128)]
+
+
+def test_a_share_whose_issue_the_count_knows_counts_as_it_runs():
+    """A share's predicate the count holds (a warpgroup's index decides it idle) issues nothing, whatever its
+    launch states; and a share's predicate within its own issuing arm is known to issue there: a step whose
+    issuing arm issues a second product under the same share's predicate counts both at the six of eight
+    steps whose share issues, not the inner at their square (the review of k01-86)."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16))
+
+    def walked(issue):
+        def body(row, out, staged, barrier):
+            _read(row, staged, barrier)
+
+            def step(index, value):
+                mosaic.step_index(index)
+                return issue(value, staged[1] > 0)
+
+            staged[...] = lax.fori_loop(0, staged[0].astype(jnp.int32), step, staged[...])
+            _stored(staged, out)
+
+        return body
+
+    def known(value, idle):
+        del idle
+        return family.issued_unless(lax.axis_index("wg") == 0, value, lambda: jnp.exp(value))
+
+    def nested(value, idle):
+        def outer():
+            once = jnp.exp(value)
+            return family.issued_unless(idle, once, lambda: jnp.exp(once))
+
+        return family.issued_unless(idle, value, outer)
+
+    exponentials = [emission.launch_work(_row_kernel(walked(issue)), Stated(steps=8, issued=6)).exponentials
+                    for issue in (known, nested)]
+    assert exponentials == [0, 6 * 2 * 128]
+
+
+def test_a_buffer_one_role_reads_takes_none_of_anothers_reads():
+    """Two warpgroups each copying a 512-byte row of their own once a step, one step each, reread neither:
+    each buffer's reads are the reads the roles copying it make, none of the other role's (the review of
+    k01-86: each buffer at the busiest role's count read each twice, 1,024 bytes past them)."""
+    first = jax.ShapeDtypeStruct((128,), jnp.float32)
+
+    def body(row, other, out, staged, barrier):
+        def step(index, carry):
+            mosaic.step_index(index)
+            lax.cond(lax.axis_index("wg") == 0, lambda: _read(row, staged, barrier),
+                     lambda: _read(other, staged, barrier))
+            return carry
+
+        lax.fori_loop(0, staged[0].astype(jnp.int32), step, 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=first, num_threads=2, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, first).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=2)).l2_bytes == 0
+
+
+def test_a_launch_stating_no_bytes_moves_its_blocked_buffers_whole_and_an_aliased_one_once():
+    """A call of two programs, each a 4 KiB block of a 8 KiB input and output (`BlockSpec`), stating no
+    bytes, moves both whole, 16 KiB, not a program's blocks (the review of k01-86); its output aliased to its
+    input (`input_output_aliases`) one buffer, 8 KiB."""
+    whole = jax.ShapeDtypeStruct((16, 128), jnp.float32)
+
+    def body(x_ref, o_ref):
+        o_ref[...] = x_ref[...] * 2.0
+
+    def moved(aliases) -> float:
+        launch = pl.pallas_call(body, out_shape=whole, grid=(2,),
+                                in_specs=[pl.BlockSpec((8, 128), lambda i: (i, 0))],
+                                out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+                                input_output_aliases=aliases)
+        (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(whole).jaxpr)
+                     if equation.primitive.name == "pallas_call"]
+        return emission.launch_work(kernel, Stated(steps=0)).device_bytes
+
+    assert [moved({}), moved({0: 0})] == [16384, 8192]
+
+
+def test_a_buffer_a_loops_first_trip_alone_reads_is_moved():
+    """A buffer a loop of no walk reads on its first trip alone (its place decides it), stating no bytes, is
+    moved once beside its row and output, 1,024 bytes of a 256-wide row (the review of k01-86: no count of
+    the loop's work visits that trip)."""
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def body(row, other, out, staged, wide, barrier):
+        _read(row, staged, barrier)
+
+        def trip(index, carry):
+            lax.cond(index == 0, lambda: _read(other, wide, barrier), lambda: None)
+            return carry
+
+        lax.fori_loop(0, staged[0].astype(jnp.int32), trip, 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 1024 + 512

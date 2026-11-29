@@ -3,7 +3,7 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
@@ -141,36 +141,29 @@ def _unsqueezed(hook, positions: tuple, tiles: int, *arguments):
 NO_HOOKS = Hooks()
 
 
-def _family(dtype, target):
-    """The family of `target`'s primary GPU bundle for `dtype` (`bundles.groups`), None on a TPU or where it
-    states none."""
-    if generation.tpu(target):
-        return None
-    from dew.nn.kernels.templates import bundles
+def hook_forms(family) -> Mapping | None:
+    """The special functions' forms a GEMM launch on `family` compiles its hooks in: those of the compiler
+    parameters it compiles with (`mosaic.Transport.compiled_with` at `mosaic_gpu.APPROX_MATH`), read as a
+    kernel equation's are (`emission.forms_of`): its count's and its admission's (`_lowers`,
+    `grouped_matmul.special_forms`)."""
+    from dew.nn.kernels.templates import emission
+    from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH
 
-    groups = bundles.groups(target.generation, dtype, stated=True, tpu=False)
-    return groups[0][0] if groups and groups[0] else None
-
-
-def _epilogue_layout(dtype, target):
-    """Accumulator register layout of `target`'s primary GPU bundle for `dtype`, or None on TPU/unbudgeted."""
-    family = _family(dtype, target)
-    return family.layout if family is not None and family.budgets_registers else None
+    return emission.forms_of(family.compiled_with(approx_math=APPROX_MATH))
 
 
 def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool:
     """`hooks.lowers` of `hook` on its `tiles` and its side tiles for a launch on `target` of operands of
-    `dtype`: an `epilogue`'s accumulator in its register layout (`quantized.epilogue_layout`), a prologue's in
-    none; its special functions in the forms the launch's family compiles them in (`emission.forms_of` at
-    `mosaic_gpu.APPROX_MATH`, as `grouped_matmul.special_forms` reads them; a TPU core's none)."""
-    from dew.nn.kernels.templates import emission
+    `dtype`, on its most capable bundle (`bundles.of`; a TPU core's none): an `epilogue`'s accumulator in
+    the bundle's register layout where it budgets registers (`quantized.epilogue_layout`), a prologue's in
+    none, its special functions in the forms the launch compiles them in (`hook_forms`)."""
+    from dew.nn.kernels.templates import bundles
     from dew.nn.kernels.templates.gemm import quantized
-    from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH
 
-    family = _family(dtype, target)
-    forms = None if family is None else emission.forms_of(family.compiled_with(approx_math=APPROX_MATH))
-    with quantized.epilogue_layout(_epilogue_layout(dtype, target) if epilogue else None):
-        return lowers(hook, (*tiles, *sides), target, forms)
+    family = None if generation.tpu(target) else bundles.of(target.generation, dtype, stated=True)
+    layout = family.layout if epilogue and family is not None and family.budgets_registers else None
+    with quantized.epilogue_layout(layout):
+        return lowers(hook, (*tiles, *sides), target, None if family is None else hook_forms(family))
 
 
 @dataclasses.dataclass(frozen=True)
