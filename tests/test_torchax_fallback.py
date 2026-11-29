@@ -43,6 +43,7 @@ from reference_error import (
     dew_path,
     equations,
     torch_with_gradients,
+    widened,
     with_gradients,
 )
 
@@ -2099,11 +2100,18 @@ def test_a_looped_source_on_dews_attention_decodes_each_prefix_as_its_repeated_l
     np.testing.assert_array_equal(generated[:, 6:], full[:, 5:-1].argmax(-1))
 
 
+RECOMPUTED_DROPOUT_SEEDS = 8
+"""A recomputed step's dropout gradients against the unrecomputed step's under each seed's key: one
+function in two programs, whose errors from float64 pair draw by draw, resolved at the fewest seeds
+(`FEWEST_SEEDS`)."""
+
+
 def test_a_recomputed_layer_that_drops_draws_its_forwards_draws(tmp_path):
     """A source whose layers draw (attention dropout, ATen's, which no public torch function names) trains
     recomputed under a dropout key: each recomputed layer draws from the key its forward handed it, so its
-    step's gradients are, bit for bit, the unrecomputed step's under the same key (row 13147), and another
-    key draws otherwise. Unseeded, training is refused, leaving torchax's key as it was."""
+    step's gradients are the unrecomputed step's under the same key, on par from that step in float64,
+    whose masks are the same (check 1: two programs, row 13147), and another key draws otherwise.
+    Unseeded, training is refused, leaving torchax's key as it was."""
     from dew.interop.torchax_fallback import _environment
 
     dropping = transformers.LlamaConfig(**{**LLAMA, "attention_dropout": 0.5})
@@ -2118,15 +2126,31 @@ def test_a_recomputed_layer_that_drops_draws_its_forwards_draws(tmp_path):
         jax.make_jaxpr(lambda v: loaded.model.apply(v, tokens, train=True))(loaded.variables)
     assert env.prng_key is before
 
-    def gradient(model, seed):
-        return jax.jit(jax.grad(lambda variables: jnp.sum(model.apply(
-            variables, tokens, train=True, rngs={"dropout": jax.random.key(seed)}))))(loaded.variables)
+    @functools.partial(jax.jit, static_argnums=0)
+    def gradient(model, variables, seed):
+        """The step's gradient in each parameter (its buffers, a rotary table among them, are no
+        parameters, and keep their float32 in a float64 model)."""
+        def loss(params):
+            return jnp.sum(model.apply({**variables, "params": params}, tokens, train=True,
+                                       rngs={"dropout": jax.random.key(seed)}))
+        return jax.grad(loss)(variables["params"])
 
-    unrecomputed = jax.tree.leaves(gradient(loaded.model, 1))
-    for got, wanted in zip(jax.tree.leaves(gradient(recomputed, 1)), unrecomputed, strict=True):
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
+    # The recomputed step and the unrecomputed one are two programs of one function where their masks are
+    # one: check 1 from the unrecomputed step in float64, whose masks are the float32 run's (`dew.nn.dropout
+    # .kept`). A recomputed layer drawing another key's masks would sit a dropout's difference away.
+    held = widened(loaded.variables)
+
+    def truth(seed):
+        with jax.enable_x64(new_val=True):
+            return jax.device_get(gradient(loaded.model, held, seed))
+
+    assert_as_exact(as_given(lambda seed: jax.device_get(gradient(recomputed, loaded.variables, seed))),
+                    as_given(lambda seed: jax.device_get(gradient(loaded.model, loaded.variables, seed))),
+                    lambda seed: (np.asarray(seed, np.uint32),), "a recomputed step's dropout gradients",
+                    seeds=RECOMPUTED_DROPOUT_SEEDS, truth_fn=as_given(truth))
     assert any(not np.array_equal(np.asarray(one), np.asarray(two)) for one, two in zip(
-        jax.tree.leaves(gradient(recomputed, 1)), jax.tree.leaves(gradient(recomputed, 2)), strict=True))
+        jax.tree.leaves(gradient(recomputed, loaded.variables, 1)),
+        jax.tree.leaves(gradient(recomputed, loaded.variables, 2)), strict=True))
 
 
 def test_a_trace_held_inside_a_layer_keeps_another_threads_trace_out_until_it_leaves(tmp_path):
