@@ -591,7 +591,7 @@ def _program_of[R](fn: Callable[..., R], args: tuple) -> tuple[jax.stages.Compil
     """The one executable a TPU call of `fn(*args)` is timed as, and the call that runs it, so the program its
     module names is the one that runs: `fn` itself, compiled (`jax.stages.Compiled`, the kernel tuner's),
     called with its dynamic operands; or the executable Dew's `OuterProgram` `fn` runs for `args`
-    (`OuterProgram.executable`), called on their dynamic part as its own call is (`OuterProgram.invoked`;
+    (`OuterProgram.resolved`), called on their dynamic part as its own call is (`OuterProgram.invoked`;
     row 14249: tools/benchmark_recurrence.py's jax arms on a TPU). Any other callable is refused
     (`AmbiguousCapture`): a jitted function's call may run no program (under `jax.disable_jit`), and its
     compile takes other operands than its call (static arguments)."""
@@ -603,9 +603,9 @@ def _program_of[R](fn: Callable[..., R], args: tuple) -> tuple[jax.stages.Compil
         if jax.config.jax_disable_jit:
             # Its call runs its Python body, no program a capture names.
             raise AmbiguousCapture(f"{fn} runs no program with JIT disabled, so no TPU run of it is timed")
-        executable = fn.executable(*args)
-        # The operands its executable takes, its static arguments dropped as its own call drops them.
-        _, dynamic, named = fn.key_of(args, {})
+        # The executable its call runs and the operands it takes, its static arguments dropped as its own
+        # call drops them (`OuterProgram.resolved`; row 14273).
+        executable, dynamic, named = fn.resolved(*args)
         return executable, lambda: fn.invoked(executable, args, {}, *dynamic, **named)
     raise AmbiguousCapture(f"{fn} is no compiled program: a TPU call is timed as one (`jax.stages.Compiled`, "
                            "or the executable an `OuterProgram` runs), called with its dynamic operands")
