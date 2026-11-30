@@ -164,7 +164,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 else self._launched(config, bool(ba.arguments['interpret']), target))
 
     def _tail_plan(self, ran, config: tiling.Tiles, target):
-        from .templates.gemm import mosaic_gpu, pricing, quantized
+        from .templates.gemm import pricing, quantized, row_tiles
 
         call = ran.arguments
         dense = (bool(call.get('dense')) and call.get('paired') is None
@@ -178,7 +178,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         k = tokens.shape[0] if self.STAGED_ROWS else depth
         assert k is not None
         itemsizes = (jnp.dtype(tokens.dtype).itemsize, jnp.dtype(rhs.dtype).itemsize)
-        unit = mosaic_gpu.row_unit(pricing.family_of(config, dtype, target), dtype)  # its declared rows'
+        unit = row_tiles.row_unit(pricing.family_of(config, dtype, target), dtype)  # its declared rows'
         stored = quantized.output_bytes(_stored_dtypes(ran), ran.arguments['hooks'].out_forms)
         return pricing.dense_tail(config, dtype, (-(-m // unit) * unit, n, k), itemsizes, target,
                                   self._tail_programs(ran, config, target), dense=dense, stored=stored)
@@ -978,8 +978,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         def scope(stages: int) -> resources.Scope:
             staged = dataclasses.replace(config, stages=stages)
-            return self._allocations(ba, staged, family).scope(family, staged, steps,
-                                                               rewritten=self.rewritten(ba, family))
+            # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
+            allocations = dataclasses.replace(self._allocations(ba, staged, family),
+                                              carried=bool(ba.arguments.get('exact_sums')))
+            return allocations.scope(family, staged, steps, rewritten=self.rewritten(ba, family))
         return scope
 
     def _steps(self, ba, config: tiling.Tiles) -> int | None:
@@ -1045,9 +1047,9 @@ class MosaicGmm(_Mosaic):
         return _product_sides(ba)
 
     def _output_rows(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int:
-        from .templates.gemm import mosaic_gpu
+        from .templates.gemm import row_tiles
 
-        return mosaic_gpu.output_rows(_rows_of(_GMMS, ba.args), config, family, self._operand_dtype(ba))
+        return row_tiles.output_rows(_rows_of(_GMMS, ba.args), config, family, self._operand_dtype(ba))
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> mosaic_gpu.Allocations:
         from .templates.gemm import mosaic_gpu, quantized
@@ -1309,7 +1311,7 @@ class MosaicGmm(_Mosaic):
         walked rows (a gathered call's table's, else its rows'; `mosaic_gpu._walked_rows`) by its width as
         `_aligned` launches it, or swapped, its width walked as the rows by its rows padded to whole column
         tiles."""
-        from .templates.gemm import mosaic_gpu, pricing
+        from .templates.gemm import pricing, row_tiles
 
         dtype = ba.arguments['tokens'].dtype
         gather = ba.arguments.get('gather')
@@ -1326,9 +1328,9 @@ class MosaicGmm(_Mosaic):
         unswapped = dataclasses.replace(config, swapped=False)
         family = pricing.family_of(unswapped, dtype, target)
         if config.swapped:
-            return (mosaic_gpu.output_rows(width, unswapped, family, dtype) * axes.whole(rows, config.block_n)
+            return (row_tiles.output_rows(width, unswapped, family, dtype) * axes.whole(rows, config.block_n)
                     * 4)
-        return mosaic_gpu.output_rows(rows, unswapped, family, dtype) * width * 4
+        return row_tiles.output_rows(rows, unswapped, family, dtype) * width * 4
 
     def _priced_operands(self, ba) -> Callable | None:
         return functools.partial(self._operand_bytes, ba)
