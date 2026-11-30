@@ -6,6 +6,7 @@ computes what it does as written, its gradients too, whatever the pass fuses."""
 import contextlib
 import contextvars
 import functools
+import json
 import subprocess
 import sys
 
@@ -805,21 +806,46 @@ def _price_process(directory):
             unknown.reset(token)
         with _facts.recording() as reads:
             selected = fusion.decided(index, region)
-        assert selected.taken and reads
+        with generation.chosen(grouped_matmul="xla"):
+            declined = fusion.decided(index, region)
+        assert selected.taken and reads and not declined.taken
         facts = sorted((key, answer) for key, (_, answer) in reads.items())
-        print("PRICE PROCESS", repr((stated, selected, facts)))
+        print("PRICE PROCESS", repr((stated, selected, declined, facts)))
 
 
-def test_two_processes_read_the_same_sealed_price_context(tmp_path):
+def _fresh_prices(directory):
     script = ("import os, runpy, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); "
               "runpy.run_path(sys.argv[1])['_price_process'](sys.argv[2])")
-    command = (sys.executable, "-c", script, __file__, str(tmp_path))
-    cold, warm = (subprocess.check_output(command, text=True) for _ in range(2))
-    read = "dew.algebra.fusion_prices read a sealed fusion price"
-    assert read not in cold and read in warm, (cold, warm)
-    first, second = (next(line for line in out.splitlines() if line.startswith("PRICE PROCESS "))
-                     for out in (cold, warm))
-    assert first == second
+    out = subprocess.check_output((sys.executable, "-c", script, __file__, str(directory)), text=True)
+    hits = out.count("dew.algebra.fusion_prices read a sealed fusion price")
+    return hits, next(line for line in out.splitlines() if line.startswith("PRICE PROCESS "))
+
+
+def test_fresh_processes_read_sealed_prices_and_repair_missing_or_rekeyed_entries(tmp_path):
+    hits, cold = _fresh_prices(tmp_path)
+    assert hits == 0
+    assert _fresh_prices(tmp_path) == (2, cold)
+
+    path = tmp_path / "certified sm90.json"
+    stored = json.loads(path.read_text())
+    normal, forced = (entry for entry in stored["data"] if "priced" in entry)
+    valid = normal.pop("choice")
+    path.write_text(json.dumps(stored))
+    assert _fresh_prices(tmp_path) == (1, cold)
+
+    # Both choices are well typed, but the XLA route's envelope belongs to another lookup key.
+    normal["choice"] = forced["choice"]
+    path.write_text(json.dumps(stored))
+    assert _fresh_prices(tmp_path) == (1, cold)
+    restored = json.loads(path.read_text())
+    assert next(entry for entry in restored["data"] if entry.get("priced") == normal["priced"])["choice"] == valid
+
+
+def test_a_fresh_process_still_selects_when_the_choice_store_cannot_be_written(tmp_path):
+    # Use a genuine lock open failure, even under a user that can bypass file mode bits.
+    (tmp_path / "certified sm90.json.lock").mkdir()
+    hits, _ = _fresh_prices(tmp_path)
+    assert hits == 0 and not (tmp_path / "certified sm90.json").exists()
 
 
 def _template_routes(trace) -> list:
