@@ -22,7 +22,7 @@ import types
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack, cast
 
 import jax
 import numpy as np
@@ -1453,7 +1453,7 @@ def _given_tuple(given) -> tuple:
     return () if given is None else (given,) if isinstance(given, int | str) else tuple(given)
 
 
-type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, Hashable, tuple, bool]
+type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
 
 
 def trace_context() -> TraceContext:
@@ -1494,7 +1494,7 @@ def trace_context() -> TraceContext:
                        key=lambda pair: (pair[0].name, id(pair[0])))
     entry = sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr))
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
-            stated(nn.get_logical_axis_rules()),
+            cast(tuple, stated(nn.get_logical_axis_rules())),
             tuple(sorted((name, value) for name, value in os.environ.items() if name.startswith("DEW_"))),
             deterministic_ops_requested())
 
@@ -1553,7 +1553,7 @@ def _price_context_from(trace: TraceContext) -> PriceContext | None:
                        for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
-                            _price_state(axes), assumed, selector, environ, deterministic)
+                            tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
         return None

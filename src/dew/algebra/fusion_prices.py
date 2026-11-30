@@ -136,8 +136,9 @@ def _plain_parameter(value) -> bool:
         return all(map(_plain_parameter, value))
     if isinstance(value, Mapping):
         return all(_plain_parameter(part) for entry in value.items() for part in entry)
-    return (isinstance(value, _PLAIN) and not callable(value)
-            or isinstance(value, type) and value.__module__ in ("builtins", "jax.numpy", "ml_dtypes", "numpy"))
+    if isinstance(value, type):
+        return value.__module__ in ("builtins", "jax.numpy", "ml_dtypes", "numpy")
+    return isinstance(value, _PLAIN) and not callable(value)
 
 
 @functools.lru_cache(maxsize=32)
