@@ -198,7 +198,7 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
         thread = lax.axis_index("wg")
         for share in range(threads):
             @pl.when(thread == share)
-            def _(share=share, source=source, destination=destination, part=part):
+            def _(share=share, source=source, destination=destination, part=part, by_columns=by_columns):
                 taken = pl.ds(share * part, part)
                 at = (slice(None), taken) if by_columns else (taken,)
                 plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None,
