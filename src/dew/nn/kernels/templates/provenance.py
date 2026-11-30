@@ -71,7 +71,8 @@ def _indexed(jaxpr, held: set, elementwise: frozenset) -> None:
         for body in () if bodies else jax_core.jaxprs_in_params(equation.params):
             _indexed(body, held, elementwise)
         for body, given in bodies:
-            held.update(var for var, atom in zip(body.invars, given, strict=False) if atom in held)
+            held.update(var for var, atom in zip(body.invars, given, strict=False)
+                        if isinstance(atom, jax_core.Var) and atom in held)
             _indexed(body, held, elementwise)
 
 
