@@ -71,7 +71,7 @@ def _decoder_gradient(**overrides):
     layers four times over, `overrides` its fields), traced for a compile-only H100, and the routes its
     products took."""
     from dew.interop.hf_decoders import decoder_config, translate_config
-    from dew.nn.backbones.decoder_stack import stacked_rows
+    from dew.nn.backbones.layer_names import stacked_rows
     from dew.registry import models
 
     config = json.loads((Path(__file__).parent / "fixtures/hf/qwen35-tiny/config.json").read_text())
