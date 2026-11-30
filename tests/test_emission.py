@@ -1968,18 +1968,25 @@ def test_a_serial_launch_adds_its_tensor_and_issue_seconds_under_a_longer_unit()
 def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     """A loaded tile ordered by an optimization barrier before its atomic add into global memory keeps the
     load's layout through the barrier (`provenance`: a barrier holds its operands as they are), so its add
-    makes the requests the unbarriered tile's does, 1,024 a 64 x 64 fp32 tile (Train 1536's review, F5:
-    unlaid past the barrier, an sm80 accumulator's sum raised `Unpriced`)."""
+    makes the requests the unbarriered tile's does, at whatever width its layout's reductions take (Train
+    1536's review, F5: unlaid past the barrier, an sm80 accumulator's sum raised `Unpriced`)."""
     tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
 
-    def body(x_ref, o_ref):
-        plgpu.atomic_add(o_ref, lax.optimization_barrier(x_ref[...]))
+    def work(barriered: bool):
+        def body(x_ref, o_ref):
+            value = x_ref[...]
+            plgpu.atomic_add(o_ref, lax.optimization_barrier(value) if barriered else value)
 
-    launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
-    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
-    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                 if "cost_estimate" in equation.params]
-    assert emission.work_of(kernel).global_reductions == 1024
+        launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
+        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
+        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel)
+
+    barriered, plain = work(barriered=True), work(barriered=False)
+    reductions = ("global_reductions", "pair_reductions", "quad_reductions")
+    assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
+    assert any(getattr(plain, name) for name in reductions)
 
 
 @pytest.mark.parametrize("memory", ["global", "shared"])
