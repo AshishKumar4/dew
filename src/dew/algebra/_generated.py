@@ -59,3 +59,39 @@ def call(forms: Forms, operands: tuple, policy: str, target: str):
     returns."""
     outputs = forms.cases[policy, target, case_of(operands)](*operands)
     return outputs[0] if forms.single else outputs
+
+
+@jax.custom_jvp
+def added_words(left, right):
+    """A rounded sum and its separate residual, whether its operands already hold low words or not."""
+    from dew.nn import precision
+
+    if isinstance(left, tuple):
+        return precision.compensated_add(left, right)
+    return precision.two_sum(left, right)
+
+
+@added_words.defjvp
+def _added_words_jvp(primals, tangents):
+    words = added_words(*primals)
+    left, right = tangents
+    if isinstance(left, tuple):
+        left, right = left[0], right[0]
+    # The residual restores a primal rounding. Its low word is not another path for a cotangent.
+    return words, (left + right, jnp.zeros_like(words[1]))
+
+
+@jax.custom_jvp
+def multiplied_words(left, right):
+    """A product's rounded value and its separate residual; its split is private to the forward."""
+    from dew.nn import precision
+
+    return precision.two_product(left, right, bit_split=True)
+
+
+@multiplied_words.defjvp
+def _multiplied_words_jvp(primals, tangents):
+    left, right = primals
+    dleft, dright = tangents
+    words = multiplied_words(left, right)
+    return words, (dleft * right + left * dright, jnp.zeros_like(words[1]))
