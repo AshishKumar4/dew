@@ -197,9 +197,12 @@ def pytest_runtest_makereport(item, call):
             and (store := _sites_store(item)) is not None and not any(store.glob("*/site.json"))):
         where = recorded_unprepared(store, item.nodeid, call.excinfo)
         report = outcome.get_result()
-        report.outcome, report.longrepr = "skipped", (str(item.path), item.location[1] or 0,
-                                                      f"computes before its first check-1 site, at {where}: "
-                                                      "its run runs it unprepared")
+        if "test_the_router_matrix_holds_on_this_gpu" in item.nodeid:
+            report.longrepr = json.loads((store / "unprepared.json").read_text())["error"]
+        else:
+            report.outcome, report.longrepr = "skipped", (str(item.path), item.location[1] or 0,
+                                                          f"computes before its first check-1 site, at {where}: "
+                                                          "its run runs it unprepared")
     elif call.when == "call" and judged_on_zeros(call.excinfo):
         # A check of what its prepared sites and arms gave, each finished: zeros in a prepare, which judges
         # nothing (`judged_on_zeros`); its run judges it, as a flow's cell's (`gpu_flow._deferred`).
