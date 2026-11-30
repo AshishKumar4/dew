@@ -48,7 +48,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 PARAMS = "params.pickle"
 """The file of a flow's store holding the parameters its prepare drew (`Flow.params`)."""
 
-PORTABLE = "portable.json"
+CLAIMS = "claims.json"
 """A flow's store's record that no kernel off the reference path claims a choice it is for on the node's
 GPU (`claimed`), at the stamp and GPU of the prepare that found it: its prepare stores nothing else, and its
 run at that stamp on that GPU skips it."""
@@ -748,29 +748,24 @@ def prepare(flow: ModelFlow, kind: str) -> bool:
     kind's, each of a flow's prepare's halves within the task's deadline where the whole flow was not
     (train 1540's red block: a user's sinks flow's sm90 prepare at 428 to over 490 s of 490): its arms
     compiled for the node's GPU into the kind's store, Dew's arm's routes held to the ones it is for
-    (`held_routes`), the reference arm's to its reference path; then every draw's truth (`judge`). Whether
-    it prepared: none where no kernel off the reference path claims a choice the flow is for on the node's
-    GPU (`claimed`), its other kinds' read from the routes their compiles take, which its store records
-    (`PORTABLE`) for its run to skip: the flow's skip, whole, as before its kinds were prepared apart; a
-    flow naming a route it is for onto the reference path is refused before that (`held_pins`)."""
+    (`held_routes`), the reference arm's to its reference path; then every draw's truth (`judge`). The
+    choices its Dew arm's compile claims on the node's GPU (`claimed`) are published in its store (`CLAIMS`),
+    once, for every kind's admission (`unclaimed`). Whether it prepared: none where no kind's published
+    claims hold a choice the flow is for and every kind's are published, the flow's skip, whole, which its
+    run reads again; a kind whose others have yet to publish prepares, its run deciding. A flow naming a
+    route it is for onto the reference path is refused before that (`held_pins`)."""
     held_pins(flow)
     held_process(flow)
     target = node_target()
     directory = store_of(flow, kind)
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / PORTABLE).unlink(missing_ok=True)
     named = programs_of(flow)
     dew, found, on_device = _compiled(flow, named, "dew", target, kind)
-    claims = claimed(flow, found)
-    if any(flow.native.values()) and not claims[kind]:
-        # The flow's skip, whole: its other kinds' claims read from the routes their own prepares' compiles
-        # take, certifications and step-downs among them (train 1543's review, F3: a bare trace took neither),
-        # compiled here where this kind claims nothing, no more than the flow's prepare compiled whole.
-        claims = claimed(flow, {**{other: _compiled(flow, named, "dew", target, other)[1][other]
-                                   for other in flow.kinds if other != kind}, **found})
-    if any(flow.native.values()) and not any(claims.values()):
-        # No kernel off the reference path claims a choice the flow is for on this GPU: its run's to skip.
-        (directory / PORTABLE).write_text(json.dumps({"stamp": stamp(), "target": target.generation}))
+    published = directory / f"{CLAIMS}.written"
+    published.write_text(json.dumps({"stamp": stamp(), "target": target.generation,
+                                     "claimed": sorted(claimed(flow, found).get(kind, set()))}))
+    published.replace(directory / CLAIMS)
+    if unclaimed(flow, target.generation):
         return False
     held_routes(flow, found, target.generation)
     with generation.chosen(**reference_kernels()):
@@ -902,14 +897,28 @@ def measured(flow: ModelFlow, kind: str, began: float) -> dict:
             "peak_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024}
 
 
-def portable_here(flow: ModelFlow, kind: str) -> bool:
-    """Whether the prepare of the flow's program `kind` found nothing it is for claimed on this GPU
-    (`PORTABLE`), at this stamp: a record another stamp or GPU wrote is refused, never read as this run's."""
-    record = store_of(flow, kind) / PORTABLE
-    if not record.is_file():
+def unclaimed(flow: ModelFlow, target: str) -> bool:
+    """Whether the flow is for native choices, every kind's prepare published what its compile claims on
+    `target`'s GPU at this stamp (`CLAIMS`), and none claims one: the flow's whole skip on that GPU, read
+    from the compiles its prepares ran, once each (train 1549's review, F3: a kind claiming nothing compiled
+    its others' arms again to read theirs). A record another stamp or GPU wrote is refused, never read as
+    this one's."""
+    if not any(flow.native.values()):
         return False
-    found = json.loads(record.read_text())
-    here = {"stamp": stamp(), "target": generation.device_generation()}
-    if found != here:
-        raise ValueError(f"{flow.name}: its store's portable record is {found}'s, not this run's {here}")
-    return True
+    records = [store_of(flow, kind) / CLAIMS for kind in flow.kinds]
+    if not all(record.is_file() for record in records):
+        return False
+    here = {"stamp": stamp(), "target": target}
+    claims = []
+    for record in records:
+        found = json.loads(record.read_text())
+        if {key: found[key] for key in here} != here:
+            raise ValueError(f"{flow.name}: its store's claims are {found}'s, not this run's {here}")
+        claims.extend(found["claimed"])
+    return not claims
+
+
+def portable_here(flow: ModelFlow) -> bool:
+    """Whether the flow's run skips on this GPU: no kind's prepare found a choice the flow is for claimed on
+    it (`unclaimed`)."""
+    return unclaimed(flow, generation.device_generation())
