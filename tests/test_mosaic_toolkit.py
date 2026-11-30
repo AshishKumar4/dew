@@ -706,6 +706,7 @@ def test_a_tile_whose_columns_are_no_whole_widest_swizzles_stages_and_compiles()
     widest its columns take (64 bytes, `ring_family._staged_swizzle`) and legal at that narrower width
     (`Family.staged_column_unit`): its kernel compiles for an H100, spilling nothing and serializing none of
     its warpgroup MMAs, where its width was refused before."""
+    import kernel_compile
     from fla_gdn_support import KernelCase
 
     from dew.nn.kernels import gemm, grouped_matmul, tuning
