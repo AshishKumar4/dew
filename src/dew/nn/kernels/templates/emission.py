@@ -2051,16 +2051,14 @@ def _count_key(kernel, stated: Stated) -> Hashable | None:
         name, threads = getattr(named, "name", named), None
     if not isinstance(name, str) or assembled.kernel_of(name)[1] is None:
         return None
-    forms = forms_of(kernel.params["compiler_params"])
-    key = (name, kernel.primitive.name, tuple(var.aval for var in _body(kernel).invars), _grid(kernel),
-           tuple(_cluster(kernel).items()), threads,
-           next((kind for kind, table in _FORMS_BY_KIND.items() if forms is table), None),
-           generation.lowering_capability(), stated)
-    try:
-        hash(key)
-    except TypeError:
+    if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
+        # A statement a trace holds (a ragged walk's steps) is its trace's own.
         return None
-    return key
+    forms = forms_of(kernel.params["compiler_params"])
+    return (name, kernel.primitive.name, tuple(var.aval for var in _body(kernel).invars), _grid(kernel),
+            tuple(_cluster(kernel).items()), threads,
+            next((kind for kind, table in _FORMS_BY_KIND.items() if forms is table), None),
+            generation.lowering_capability(), stated)
 
 
 def launch_programs(kernel) -> int:
