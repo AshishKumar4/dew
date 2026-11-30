@@ -537,7 +537,6 @@ class Mosaic(base.Template[mainloop.Tiles]):
                         reads=None if reads is None else jax.ShapeDtypeStruct(reads.shape, reads.dtype),
                         normed=normed, **sides)
 
-    GENERATES: ClassVar[bool] = True
 
     def registers(self, ba: tokamax.BoundArguments, config: mainloop.Tiles) -> int | None:
         """The most registers a consumer thread of any of the forwards' launches holds (`Launch.registers`,

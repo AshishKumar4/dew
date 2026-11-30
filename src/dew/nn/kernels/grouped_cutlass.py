@@ -101,20 +101,17 @@ class _Cutlass(_GroupedLaunch[tiling.Tiles]):
                 and not ba.arguments.get('exact_sums')
                 and not ba.arguments['interpret'])
 
-    def space(self, ba) -> tuple[tiling.Tiles, ...]:
-        tile = self.tile(ba)
-        return () if tile is None else (tile,)
-
-    def offering(self, ba, target) -> tuple[tiling.Tiles, ...]:
-        # Its build's kernel is the one it runs (`cutlass_tile`), sized to every part of its architecture.
-        return self.space(ba)
+    def derived(self, ba, target) -> tiling.Tiles | None:
+        # Its build's kernel for the GPU being selected for (`tile`), sized to every part of its architecture.
+        del target
+        return self.tile(ba)
 
     def legal(self, ba, config: tiling.Tiles, target) -> bool:
-        """Whether `config` runs the call: its build's one kernel (`space`), which CUTLASS sized to every part
+        """Whether `config` runs the call: its build's one kernel (`tile`), which CUTLASS sized to every part
         of its architecture, its shared memory and registers its own; a pin or a tuned pick names it, of a
         call its kernels take (`in_contract`)."""
         del target
-        return config in self.space(ba) and self.in_contract(ba)
+        return config == self.tile(ba) and self.in_contract(ba)
 
 
 def _formed(tokens: jax.Array, prologue_operands: tuple, hooks: Hooks) -> jax.Array:

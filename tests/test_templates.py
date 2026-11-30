@@ -1,7 +1,6 @@
-"""dew.nn.kernels.templates.base: a template's configs are the ones a block of the device holds, its
-heuristic its cost model's fastest of them (a fixed space's, as the Triton launches keep), and a call's
-implementation, as a selector over them takes it (`dew.nn.kernels.selection`), the first in its order
-that runs the call."""
+"""dew.nn.kernels.templates.base: a template's config is the one it derives that a block of the device
+holds, and a call's implementation, as a selector over them takes it (`dew.nn.kernels.selection`), the
+first in its order that runs the call."""
 
 import dataclasses
 from typing import ClassVar
@@ -97,8 +96,11 @@ class Doubling(Template):
     def _fwd(self, x, *, config, return_residuals=False):
         return x * 2, None
 
-    def space(self, ba):
-        return [Block(rows) for rows in (8, 16, 32, 64)]
+    def derived(self, ba, target):
+        # The most rows of (8, 16, 32, 64) a block of `target` holds, else the fewest.
+        held = [Block(rows) for rows in (8, 16, 32, 64)
+                if self.staged_bytes(ba, Block(rows), target) <= generation.shared_budget(target)]
+        return held[-1] if held else Block(8)
 
     def staged_bytes(self, ba, config, target):
         return config.rows * ba.arguments["x"].shape[1] * 4
@@ -108,19 +110,21 @@ def bound(op, width=512):
     return op.bind(jax.ShapeDtypeStruct((4096, width), jnp.float32))
 
 
-def test_a_templates_configs_are_the_ones_a_block_of_the_device_holds():
-    """At 512 fp32 columns 64 rows stage 128 KiB: past an A10's 99 KiB block, within an A100's 163."""
+def test_a_templates_config_is_the_one_it_derives_that_a_block_of_the_device_holds():
+    """At 512 fp32 columns 64 rows stage 128 KiB: past an A10's 99 KiB block, within an A100's 163; and a
+    config it derives that its block does not hold is offered none."""
     op = Doubling()
     with generation.assumed("sm86"):
-        assert op.fitting(bound(op), generation.gpu_target()) == (Block(8), Block(16), Block(32))
+        assert op.fitting(bound(op), generation.gpu_target()) == (Block(32),)
     with generation.assumed("sm80"):
-        assert op.fitting(bound(op), generation.gpu_target()) == (Block(8), Block(16), Block(32), Block(64))
+        assert op.fitting(bound(op), generation.gpu_target()) == (Block(64),)
+        assert Unfitting().offering(bound(Unfitting()), generation.gpu_target()) == ()
 
 
 def test_a_call_no_config_holds_is_refused_naming_its_bytes_and_the_budget():
-    """A call no config of the launch fits, made or derived, is refused naming the least any config stages
-    and the block's budget (`Unfitted`), where the call itself raised a bare `report.Exhausted` (train 929
-    F3)."""
+    """A call no config of the launch fits, made or derived, is refused naming what its derived config
+    stages and the block's budget (`Unfitted`), where the call itself raised a bare `report.Exhausted`
+    (train 929 F3)."""
     op = Doubling()
     x = jax.ShapeDtypeStruct((4096, 8192), jnp.float32)
     with generation.assumed("sm86"):

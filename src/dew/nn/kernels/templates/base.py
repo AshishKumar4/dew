@@ -1,7 +1,6 @@
 """What every algorithm template shares: a launch whose config fits the device, derived from its facts
-(`Template.derived`) or a fixed space's first that fits, nothing ranked (bible §6), and one call of a
-template's implementations (`Call`), whose eligibility a selector over them reads
-(`dew.nn.kernels.selection`).
+(`Template.derived`), nothing ranked (bible §6), and one call of a template's implementations (`Call`),
+whose eligibility a selector over them reads (`dew.nn.kernels.selection`).
 
 A template's launch declares the config it derives (`derived`) or the fixed set it names (`space`), and
 the shared memory a program stages at each (`staged_bytes`). The launch takes its heuristic, the same on
@@ -48,10 +47,9 @@ def _derived_once(derive: Callable) -> Callable:
 
 
 class Template[Config: Hashable](tuning.KernelOp):
-    """A template's launch, its configs all of one `Config` type. A template that generates its kernel
-    (`derived`, docs/design/kernel-templates.md §0) derives its one config from the device's and its
-    family's facts and the call's extents; one that does not yet names a fixed set (`space`), whose first
-    that fits is its heuristic. `staged_bytes` and
+    """A template's launch, its configs all of one `Config` type. It derives its one config (`derived`,
+    docs/design/kernel-templates.md §0) from the device's and its family's facts and the call's extents (a
+    vendored kernel's, the one its build holds). `staged_bytes` and
     `registers` say whether a config fits a block of the device (`legal`, `fitting`), which a pin of any
     legal config is checked by. An implementation that does not run a call on a target says so in
     `eligible`. A hook is a plain JAX callable the kernel's body traces (`templates.hooks.Hook`), and the ops
@@ -69,19 +67,8 @@ class Template[Config: Hashable](tuning.KernelOp):
     def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> Config | None:
         """The one config the launch generates for `ba` on `target`, from the device's and its family's
         facts and the call's extents (docs/design/kernel-templates.md §7), None where it generates none
-        for the call; a launch that does not generate (`GENERATES`) names a fixed `space` instead."""
+        for the call."""
         raise NotImplementedError(f"{type(self).__name__} generates no config")
-
-    GENERATES: ClassVar[bool] = False
-    """Whether the launch generates its config (`derived`); else it names a fixed `space`."""
-
-    def space(self, ba: tokamax.BoundArguments) -> Sequence[Config]:
-        """Every config the launch takes for `ba`: its generated one on this device (`derived`), or the
-        fixed set it names, in a fixed order."""
-        if self.GENERATES:
-            config = self.derived(ba, self.launch_target())
-            return () if config is None else (config,)
-        raise NotImplementedError(f"{type(self).__name__} declares no space")
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: Config, target: generation.GpuTarget) -> int:
         """The shared memory, in bytes, a program of the launch of `ba` stages at `config` on `target`, whose
@@ -148,23 +135,14 @@ class Template[Config: Hashable](tuning.KernelOp):
         return generation.shared_budget(target)
 
     def fits(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> tuple[Config, ...]:
-        """The configs the launch takes on `target` that are legal there (`legal`): its generated one
-        (`derived`), or those of its `space`, in `space`'s order; none where none is, which an
-        implementation's eligibility reads."""
-        if self.GENERATES:
-            config = self.derived(ba, target)
-            return () if config is None or not self.legal(ba, config, target) else (config,)
-        return tuple(config for config in self.space(ba) if self.takes(ba, config, target))
+        """The config the launch takes on `target` where it is legal there (`legal`): its generated one
+        (`derived`); none where it is not, which an implementation's eligibility reads."""
+        config = self.derived(ba, target)
+        return () if config is None or not self.legal(ba, config, target) else (config,)
 
     def pinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
-        # A generating launch's pin may name any legal config of its type; a fixed space's, one of the
-        # configs it keeps (`fitting`), whose space and fitting state what its legality alone does not.
-        target = self.launch_target()
-        if not self._typed(config):
-            return False
-        if self.GENERATES:
-            return self.legal(ba, config, target)
-        return config in self.space(ba) and self.legal(ba, config, target)
+        # A pin may name any legal config of the launch's type.
+        return self._typed(config) and self.legal(ba, config, self.launch_target())
 
     def _typed(self, config: Hashable) -> TypeGuard[Config]:
         """Whether `config` is of the launch's config type (`config_cls`)."""
@@ -194,12 +172,11 @@ class Template[Config: Hashable](tuning.KernelOp):
         return fits
 
     def unfitted(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> "Unfitted":
-        """Why the launch offers the call `ba` no config on `target`: the least any config whose threads hold
-        their registers stages, against the budget; None where none does (a generating launch that
-        generates none)."""
-        named = () if self.GENERATES else self.space(ba)
+        """Why the launch offers the call `ba` no config on `target`: what its derived config stages where its
+        threads hold their registers, against the budget; None where it derives none or they do not."""
+        derived = self.derived(ba, target)
         with generation.as_target(target):
-            held = [config for config in named if self.held(ba, config)]
+            held = [] if derived is None or not self.held(ba, derived) else [derived]
         least = min((self.staged_bytes(ba, config, target) for config in held), default=None)
         return Unfitted(type(self).__name__, least, generation.shared_budget(target), target.generation)
 
@@ -212,7 +189,7 @@ class Template[Config: Hashable](tuning.KernelOp):
         """Why `config` is no pin for `ba` (`pinnable`): no config of the launch's type, staging more shared
         memory than a block of the GPU holds, refused where a compile of this process assembled it
         (`report.refused`: spilling, or its warpgroup MMAs serialized), or outside what the launch's kernel
-        takes (its legality's other rules, or a fixed space)."""
+        takes (its legality's other rules)."""
         if not self._typed(config):
             return f"it is no {self.config_cls.__name__}"
         target = self.launch_target()
@@ -235,8 +212,8 @@ class Template[Config: Hashable](tuning.KernelOp):
         return config
 
     def remaining(self, ba: tokamax.BoundArguments) -> Config | None:
-        # The derived config, or a fixed space's first that fits: nothing ranks configs (bible §6). The first
-        # config the launch offers (`offering`, its refusals read), none where it offers none.
+        # The derived config: nothing ranks configs (bible §6). The first config the launch offers
+        # (`offering`, its refusals read), none where it offers none.
         offered = self.offering(ba, self.launch_target())
         return offered[0] if offered else None
 
@@ -261,11 +238,8 @@ class Template[Config: Hashable](tuning.KernelOp):
         return ()
 
     def variants(self, ba: tokamax.BoundArguments) -> tuple[Config, ...]:
-        # A generating launch's derived config, then its legal neighbours; a fixed space's (the frozen
-        # Triton launches') heuristic alone, which no tuning extends.
+        # The launch's derived config, then its legal neighbours.
         first = ba.heuristics_config
-        if not self.GENERATES:
-            return (first,)
         target = self.launch_target()
         return tuple(dict.fromkeys((first, *(config for config in self.neighbours(ba, first)
                                              if self.takes(ba, config, target)))))
