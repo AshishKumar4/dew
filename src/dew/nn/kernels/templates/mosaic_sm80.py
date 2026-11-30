@@ -19,8 +19,8 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax._src import core as jax_core
-from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.lib.mlir.dialects import nvvm
+from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
