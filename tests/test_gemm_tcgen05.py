@@ -347,7 +347,7 @@ def test_a_pairs_tile_is_twice_a_ctas_and_takes_only_what_its_views_read():
 
 def test_a_pairs_tile_is_legal_for_a_dense_product_on_a_b200():
     """A pair's tile is a dense product's legal tile on a B200, its streams planned as its kernel loads them
-    (`mosaic_gpu.multicast`: each CTA its half of the pair's block, no multicast ring), at Qwen3.5-4B's up
+    (`allocations.multicast`: each CTA its half of the pair's block, no multicast ring), at Qwen3.5-4B's up
     projection over a step's 24,576 tokens; a pair's tile was never legal while the planner multicast its
     matrix, which the pair's streams refuse."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)

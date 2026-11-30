@@ -29,14 +29,12 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
+from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
 from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     APPROX_MATH,
     MOVES,
-    Allocations,
     _oriented,
-    _typed,
     _walked_products,
-    multicast,
     pair_takes,
     walk_cost,
     walked_shares,
@@ -71,13 +69,13 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     columns = tile_columns(tiles, family)
     rhs_block = (block_n, block_k) if transpose_rhs else (block_k, block_n)
     blocks = {"rows": ((block_m, block_k), dtype), "matrix": (rhs_block, dtype)}
-    side_specs = [((tiles.share,), _typed(jnp.int32))]
+    side_specs = [((tiles.share,), typed(jnp.int32))]
     if has_bias:
-        side_specs.append(((columns,), _typed(jnp.float32)))
+        side_specs.append(((columns,), typed(jnp.float32)))
     sides = family.staging("side", side_specs)
     row_stage = tuple(family.vector_stage((tiles.warpgroups, tiles.share), jnp.float32))
-    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"], row_stage), (), ("matrix",), (),
-                       copied=('rows',), accumulators=(((tiles.share, columns), jnp.float32),))
+    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"], row_stage), (),
+                       (((tiles.share, columns), jnp.float32),), ("matrix",), (), copied=('rows',))
 
 
 def linear_ce_registers(tiles: Tiles, dtype, *, has_bias: bool, target) -> int | None:
@@ -247,7 +245,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
     m, v_pad, k, vocab = shape
     family = family_of(tiles, x.dtype)
     block_m, block_n, block_k = tiles.block_m, tile_columns(tiles, family), tiles.block_k
-    consumers, pair, part = tiles.warpgroups, tiles.cluster, (tiles.share, block_n)
+    consumers, pair = tiles.warpgroups, tiles.cluster
     steps = k // block_k
     grid = (m // (block_m * pair), v_pad // block_n)
     total_tiles = grid[0] * grid[1]
@@ -293,7 +291,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                     oriented = _oriented({"matrix": slots["matrix"]}, {"matrix": "rows"}, transpose_rhs)
                     lhs_ref = slots["rows"].at[mine_rows]
                     return carry, (family.products(accs[0], lhs_ref, oriented["matrix"]),)
-                return _walked_products(family, walk, step, part, 1, exact_sums=False, prefetch=None)
+                return _walked_products(family, walk, step, allocations.held, exact_sums=False, prefetch=None)
             def finish(wg, tile, accs, store, *, active):
                 del store, active
                 _linear_ce_finish_tile(
@@ -303,7 +301,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                     columns=block_n, family=family, tiles=tiles, round_logits=round_logits)
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
-                           in_flight=family.in_flight, unrolled=True, accumulators=(part,),
+                           in_flight=family.in_flight, unrolled=True, accumulators=allocations.held,
                            producer=tiles.producers.of(LINEAR_CE))
 
         side_specs = [((tiles.share,), targets_gmem)]

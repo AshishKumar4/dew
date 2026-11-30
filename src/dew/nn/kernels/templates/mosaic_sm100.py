@@ -751,7 +751,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 unrolled: bool = False, accumulators: tuple = (), summed: int = 0,
                 prepared: Callable | None = None, producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None) -> None:
+                once: dict | None = None, whole: bool = False) -> None:
         """`mosaic.Family.persist`, its tiles' accumulators turning in tensor memory, no ping-pong
         (`takes_pingpong`). With `prepared`, `prepared(tile, index, slots)` rewrites each step's slots before
         its products read them (a kernel gradient's neighbouring groups' rows zeroed), run by a role of its
@@ -771,6 +771,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         if once is not None:
             raise NotImplementedError(f"{self.name}'s tiles hold no once streams: a tile's products and its "
                                       f"read are two roles'")
+        del whole  # its stores read no window back
         if not accumulators:
             raise ValueError(f"{self._HOME}: a persistent launch states their shapes (`accumulators`)")
         if self.topology.paired and (summed or prepared is not None):

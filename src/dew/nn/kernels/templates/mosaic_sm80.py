@@ -1197,8 +1197,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Pipeline | None = None) -> None:
-        del producer  # no producer role of its own
+                once: Pipeline | None = None, whole: bool = False) -> None:
+        del producer, whole  # no producer role of its own; its stores read no window back
         self.pingponged(pingpong)
         if once is not None:
             # As its plain walk: a once block folded into its pipeline's stages exceeds its plan's one-deep
@@ -1436,7 +1436,9 @@ class Mma(MmaIssuer, CpAsync):
     # forward derived them. A launch asks for two by name (`shared_consumers`).
     consumers = 1
 
-    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None) -> list:
+    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
+                       whole: bool = False) -> list:
+        del whole  # its stores read no window back
         plain = mosaic.refuse_staging(self, chunks, outputs)
         # Each output tile staged at the swizzle its accumulator's stores pass the banks fewest times at
         # (`stored_swizzle`), copied out a 16-byte piece a thread over whole tiles (`persist`'s store,

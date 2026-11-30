@@ -408,7 +408,7 @@ def converted(rows, matrix) -> bool:
     """Dew: whether a matrix of `matrix` dtype beside rows of `rows` dtype is a matrix of codes each stage of
     which converts exactly into the rows' dtype (`CODES`): 8-bit codes a device converts in registers
     (`mosaic.converts`) beside 16-bit rows, the one decision of its stages' buffers and their decode
-    (`mosaic_gpu.gmm_allocations`, `_gmm_mainloop`)."""
+    (`allocations.gmm_allocations`, `mosaic_gpu._gmm_mainloop`)."""
     from dew.nn.kernels.templates import mosaic
 
     return mosaic.converts(matrix) and jnp.dtype(matrix).itemsize == 1 and jnp.dtype(rows).itemsize == 2
