@@ -228,7 +228,7 @@ def summed(values: jax.Array, exchanged, *, interpret: bool = False) -> jax.Arra
     warps' aggregates through `exchanged` (`scratch()`'s)."""
     positions = values.shape[0]
     if interpret:
-        return values.sum()
+        return _tree_summed(values)
     total: Callable[..., jax.Array] = plgpu.inline_mgpu(
         arg_types=(blocked(positions), plgpu.RefType()),
         return_type=plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=plgpu.Layout.WG_SPLAT(())),
@@ -274,6 +274,21 @@ def inverse_norm(values: jax.Array, eps: float, exchanged, *, group: int | None 
     if group is not None:
         return 1.0 / jnp.sqrt(grouped_summed(values * values, group, interpret=interpret) + eps)
     return 1.0 / jnp.sqrt(summed(values * values, exchanged, interpret=interpret) + eps)
+
+
+def _tree_summed(values: jax.Array) -> jax.Array:
+    """`summed` interpreted in the kernel's order (`_summed`): each thread's positions, a warp's lanes by
+    halves (its shuffles' butterfly), then the warps' aggregates. XLA's own reduction of a block summed its
+    positions in order, a thousand roundings where the kernel takes a few dozen: the selective scan's skip
+    gradient, its every token's product exact, 1.501 times the portable scan's distance from float64 once
+    the portable math summed its skip blocked (`precision.broadcast_summed`, JAX 0.12.1.post6 pin's
+    5d53963ac7)."""
+    lanes = values.reshape(THREADS, -1).sum(axis=1).reshape(THREADS // WARP, WARP)
+    width = WARP
+    while width > 1:
+        width //= 2
+        lanes = lanes[:, :width] + lanes[:, width:2 * width]
+    return lanes.sum()
 
 
 def _summed(x: fa.FragmentedArray, exchanged):
