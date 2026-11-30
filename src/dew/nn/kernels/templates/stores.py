@@ -135,8 +135,8 @@ def output_staging(columns: int, dtypes, staging: tuple[int, int] | None = None,
 
 
 def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None, *,
-                    piece: int | None = None, packed: tuple[Output, ...] = (), first: int | None = 0
-                    ) -> str | None:
+                    piece: int | None = None, packed: tuple[Output, ...] = (), first: int | None = 0,
+                    extent: int | None = None) -> str | None:
     """Why a `columns`-wide output tile of `dtypes` stages in no chunks of `staging`'s (chunk columns,
     buffers), its derived ones where none is stated (`output_staging`), None where it does: what a launch's
     candidate asks of a pin before it takes it (a GEMM's tile's). A chunk divides the tile and the `piece`
@@ -148,7 +148,9 @@ def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None
     derived, stores no whole rows of them (`_packed_refusal`): a 128-column tile's NVFP4 scales. Stored from
     a first row known only as it runs (`first` None: a grouped tile's group), a chunk whose rows of any
     output are no whole 128-byte units is refused (`row_starts_aligned`): its copies would start its shared
-    rows off a tensor copy's address (row 14182: an RTX PRO 6000 faults, M-FS-115)."""
+    rows off a tensor copy's address (row 14182: an RTX PRO 6000 faults, M-FS-115). Over an output of
+    `extent` rows (None: unknown), a transposed output's chunk of one stored column is refused where its
+    last share passes the rows' end (`into_next_column`), as its stores would be (row 14312)."""
     chunk, buffers = ((staged_columns(columns, dtypes, packed=packed, piece=piece), OUTPUT_BUFFERS)
                       if staging is None else staging)
     if chunk < 1 or columns % chunk or (piece or columns) % chunk or buffers < 1:
@@ -168,7 +170,23 @@ def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None
         if unaligned:
             return (f"a chunk of {chunk} columns stored from a group's first row stores rows of "
                     f"{', '.join(unaligned)} no whole {copies.SHARED_ALIGNMENT}-byte units")
-    return _packed_refusal(chunk, packed)
+    if (refusal := _packed_refusal(chunk, packed)) is not None:
+        return refusal
+    return next((f"a transposed output's chunk of {chunk} columns, one stored column of "
+                 f"{output.shape[0]}-row shares over {extent} rows, runs its last share into its next column"
+                 for output in packed
+                 if output.transposed and into_next_column(chunk // output.divisor, output.shape[0], extent)),
+                None)
+
+
+def into_next_column(columns: int, rows: int, extent: int | None) -> bool:
+    """Whether a transposed output's chunk of `columns` stored columns, in shares of `rows` rows over an
+    output of `extent` rows (None: unknown, taken as whole shares), runs its last share into its next
+    column: one column a chunk is one contiguous run, which Mosaic GPU copies by a linear bulk copy clamped
+    at the whole tensor's end, not its row's (`launch_context.async_copy`), so a share passing the rows' end
+    writes the next column's first rows. The one rule its stores (`_whole_shares`) and a tile's staging
+    (`staging_refusal`) refuse by (row 14312: a 136-row output's one-column chunk at 128-row shares)."""
+    return columns == 1 and extent is not None and extent % rows != 0
 
 
 def written(smem, value: jax.Array) -> None:
@@ -288,13 +306,13 @@ def _whole_shares(rows: int, columns: int, extent: int, first, stored) -> None:
     its first row and rows not the static 0 and the share's (a grouped tile's, one ending mid-tensor; a dense
     call states its last share whole, the tensor's bound clipping); or one column a chunk whose last share
     passes the rows' end, one contiguous run, which Mosaic GPU copies by a linear bulk copy clamped at the
-    whole tensor's end, not its row's (`launch_context.async_copy`), into the next column."""
+    whole tensor's end, not its row's (`into_next_column`)."""
     if not (_static(first, 0) and _static(stored, rows)):
         raise ValueError(f"a transposed output stores its share's {rows} rows whole, from its first: a "
                          f"share of rows {first} to {first} + {stored} (a grouped tile's, or one ending "
                          "mid-tensor) takes none; a dense call's last share states them all, the tensor's "
                          "bound clipping")
-    if columns == 1 and extent % rows:
+    if into_next_column(columns, rows, extent):
         raise ValueError(f"a transposed output's one-column chunk of {rows}-row shares over {extent} rows "
                          "runs its last share into its next column")
 

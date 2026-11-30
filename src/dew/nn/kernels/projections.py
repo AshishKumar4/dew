@@ -354,9 +354,11 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
         rows, up, sizes, rows_scales.T, up_scales,
         epilogue=Hook(quantized.blockwise_fp8_epilogue(activation, out_dtype),
                       tuple(Side(gate, ('rows', 'columns')) for gate in gated)),
-        out_dtypes=(out_dtype, jnp.float8_e4m3fn, jnp.float32),
+        out_dtypes=(out_dtype, jnp.uint8, jnp.float32),
         out_forms=(None, None, (SCALE_DEPTH, True)), dense=True, interpret_on_cpu=interpret)
     products = (*gated, product)
+    # The codes cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
+    codes = jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn)
     return _quantized_rows_product(codes, scales, w_down, sizes, out_dtype, interpret), tuple(products)
 
 
@@ -642,11 +644,12 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
         rows, up, group_blocks,
         epilogue=Hook(quantized.nvfp4_epilogue(activation, out_dtype),
                       tuple(Side(gate, ('rows', 'columns')) for gate in gated)),
-        out_dtypes=(out_dtype, jnp.uint8, jnp.float8_e4m3fn),
+        out_dtypes=(out_dtype, jnp.uint8, jnp.uint8),
         epilogue_scalars=(hidden_scale,),
         out_forms=(None, quantized.Form(2, packed=True), quantized.Form(NVFP4_BLOCKS.depth, transposed=True)),
         dense=True, interpret_on_cpu=interpret)
-    hidden = NvFp4Block.packed(codes, scales.T, hidden_scale)
+    # The scales cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
+    hidden = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn), hidden_scale)
     down = NvFp4Block.quantized(jnp.swapaxes(as_groups(w_down), 1, 2))
     out = nvfp4_block_product(hidden, down, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
     return out, (*gated, product)

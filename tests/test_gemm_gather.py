@@ -18,7 +18,7 @@ from reference_error import assert_as_exact, equations
 
 from dew.nn.kernels import formats, gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates import product, rings
-from dew.nn.kernels.templates.gemm import mosaic_gpu, row_tiles, tiling
+from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, row_tiles, tiling
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 SEEDS = 8
@@ -493,8 +493,10 @@ def test_a_gathered_products_table_covers_every_tile_its_schedule_walks():
     tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')
     table = jnp.zeros((256,), jnp.int32)
     tokens = jnp.zeros((200, 128), jnp.bfloat16)
+    family = pricing.family_of(tiles, tokens.dtype, generation.gpu_target("sm90"))
     _, gathered, _, m, extent, _ = mosaic_gpu._walked_rows(tokens, table, None, tiles, transpose_lhs=False,
-                                                        dense=False, bounded=True)
+                                                        dense=False, bounded=True, family=family,
+                                                        dtype=tokens.dtype)
     assert gathered.shape[0] == extent == row_tiles.row_extent(m, tiles.block_m) > m
 
 
@@ -521,8 +523,6 @@ def test_a_hoppers_moe_decode_splits_its_experts_depth():
     """A MoE decode step on an H100 (Qwen3-30B-A3B's down projection: 768 deep, 2048 wide, row 3622):
     unpinned `derived` returns legal tiles across decode and prefill row counts, and `pricing.split_count`
     splits underfilled expert walks while keeping a full-wave prefill unsplit."""
-    from dew.nn.kernels.templates.gemm import pricing
-
     launch = grouped_matmul.MosaicGmm()
 
     def derived(rows):
