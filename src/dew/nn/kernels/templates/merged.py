@@ -47,6 +47,7 @@ from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     cost,
     emission,
+    emitted,
     merged_mosaic,
     mosaic,
     report,
@@ -388,7 +389,7 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
                    if family is not None
                    else emission.emitted(body, 1, None, device=range(len(body.invars)), forms=forms).roles)
 
-    def _role_work(role: emission.Role) -> cost.Work:
+    def _role_work(role: emitted.Role) -> cost.Work:
         if len(role.walks) == 3:
             joining_walk, mean_walk, _ = role.walks
         elif role.walks:
