@@ -907,8 +907,10 @@ class _Counting:
         # (`peak`); and how many of the next body's last inputs it allocates (`allocated`, a scope's refs),
         # the only inputs a body counts as its own.
         self.around, self.peak, self.allocated = around, around, 0
-        # The inputs its next run is handed to free (`run`'s `handed`): a call's operands it reads last.
+        # The inputs its next run is handed to free (`run`'s `handed`): a call's operands it reads last;
+        # a scope's where they are its body's constants (`scoped`).
         self.handing: frozenset[int] = frozenset()
+        self.handed_constants: frozenset[int] = frozenset()
         # Whether its consumer's share issues its products, where an arm of a conditional on it holds it
         # (`cond`, `_ISSUED`): a predicate of the same share within the arm its known value (`marked`).
         self.issuing = issuing
@@ -1099,7 +1101,7 @@ class _Counting:
                 outputs = self.moved(equation, values, live) or self.equation(equation, values, given)
             finally:
                 self.sites.pop()
-                self.around, self.handing = around, frozenset()
+                self.around, self.handing, self.handed_constants = around, frozenset(), frozenset()
             # Its outputs but aliases' and a store's old value no equation reads, whose load the lowering
             # drops (a ref's `swap`: row 14187, every store read as a tile beside the one it stores).
             made = sum(words(variable) for variable in equation.outvars
@@ -1419,6 +1421,8 @@ class _Counting:
         body = equation.params["jaxpr"]
         if values and len(body.constvars) == len(values):
             self.allocated = len(body.invars)
+            # Its operands its constants: those its caller hands it (`handed`) are its constants to free.
+            self.handed_constants, self.handing = self.handing, frozenset()
             return self.run(body, list(map(_barrier, body.invars)), values, (), given)
         allocated = body.invars[len(values):]
         self.allocated = len(allocated)
@@ -1648,8 +1652,9 @@ class _Counting:
         """A body's inputs it holds itself (`run`'s): the refs its scope allocates (its last `allocated`
         inputs) and those its caller hands it to free (`handing`, taken here, `handed`)."""
         handed, self.handing = self.handing, frozenset()
+        constants, self.handed_constants = self.handed_constants, frozenset()
         return [*(jaxpr.invars[len(jaxpr.invars) - allocated:] if allocated else []),
-                *(jaxpr.invars[at] for at in handed)]
+                *(jaxpr.invars[at] for at in handed), *(jaxpr.constvars[at] for at in constants)]
 
     def handed(self, equation, dying: set, owner: Callable, words: Callable) -> tuple[frozenset[int], int]:
         """The operands an equation whose body runs in its caller's registers reads for the last time
@@ -1657,8 +1662,7 @@ class _Counting:
         its caller holds around it (row 14187): a call's (`expanded`), a scope's leading inputs
         (`run_scoped`), a loop's initial carry (`while`, `scan`), whose registers its carry takes; their
         positions (`handing`) and their registers a thread. None for another equation."""
-        scope = (equation.primitive is pallas.run_scoped_p
-                 and len(equation.params["jaxpr"].constvars) != len(equation.invars))
+        scope = equation.primitive is pallas.run_scoped_p
         carries = _carried(equation)
         if self.expanded(equation) is None and not scope and carries is None:
             return frozenset(), 0
