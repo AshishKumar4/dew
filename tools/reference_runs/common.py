@@ -38,9 +38,11 @@ EVIDENCE = Path(os.environ.get(
 
 
 # Dew's host-only records and target table, read without its backend import policy: the table's own fact
-# types (`dew.nn.kernels.multiprocessor`, which it imports) loaded first under their module's name, so its
-# import reads them and imports no package of Dew's.
-loaded("dew.nn.kernels.multiprocessor", SOURCE / "nn/kernels/multiprocessor.py")
+# types (`dew.nn.kernels.multiprocessor`, which it imports) the canonical module where a process imported it
+# already (so a loaded `generation`'s and this table's facts are one class, `_facts`' identities one), else
+# loaded under its name, so the table's import reads it and imports no package of Dew's.
+if "dew.nn.kernels.multiprocessor" not in sys.modules:
+    loaded("dew.nn.kernels.multiprocessor", SOURCE / "nn/kernels/multiprocessor.py")
 gpu_target = loaded("dew_gpu_targets", SOURCE / "nn/kernels/generation.py").gpu_target
 if TYPE_CHECKING:
     from dew.telemetry.workload import WorkloadWork
