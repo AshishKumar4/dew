@@ -1802,7 +1802,8 @@ class _Congruences(_Facts):
     def leaf(self, equation, given: list, hint) -> list:
         del hint
         primitive, outs = equation.primitive, equation.outvars
-        if outs[0].aval.shape or not jnp.issubdtype(outs[0].aval.dtype, jnp.integer) or None in given:
+        if (len(outs) != 1 or getattr(outs[0].aval, "shape", None) != () or None in given
+                or not jnp.issubdtype(outs[0].aval.dtype, jnp.integer)):
             return [None] * len(outs)
         if primitive is lax.add_p or primitive is lax.sub_p:
             (a, s), (b, t) = given
