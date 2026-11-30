@@ -112,8 +112,8 @@ def memory_chunks(body, carry, xs):
     seams (`MEMORY_RESIDUALS`): each chunk's entering carry named its carry (`Residual.MEMORY_CARRY`), the
     carry it leaves with its outputs its chunk's own values (`Residual.MEMORY_CHUNK`), and where the run's
     rung recomputes the chunks (`RECOMPUTED`, read at the call) each chunk recomputed from the carry it
-    entered with. One driver for every memory's chunks (`dew.nn.memory`'s, the mini-batched kernels',
-    `dew.nn.kernels.titans`)."""
+    entered with. One driver for every memory's chunks (`dew.nn.memory`'s, the mini-batched forms',
+    `dew.nn.kernels.recurrence_inner`)."""
     import jax
     from jax.ad_checkpoint import checkpoint_name
 
