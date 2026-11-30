@@ -602,7 +602,7 @@ def test_products_issue_in_place_into_a_carried_accumulator():
 def _merged(partials, combine, *, exchanged: bool = False):
     """Each of `partials`' leading slices a program's partial of one tile, merged across the programs by
     `combine` (`Family.fixed_up`), interpreted: the tile's first program, walked last, combines them; where
-    `exchanged`, moved in bulk through shared buffers by TMA (`stores.Exchange`)."""
+    `exchanged`, moved in bulk through shared buffers by TMA (`stores.PartialBuffers`)."""
     from dew.nn.kernels.templates import mosaic_sm90, stores, swizzling
 
     family = mosaic_sm90.FED  # one warpgroup, no producer
@@ -623,8 +623,10 @@ def _merged(partials, combine, *, exchanged: bool = False):
             fixed_up()
             return
         union = stores.exchanged_staging(plgpu.SMEM((1, 2, block[0], 64), jnp.bfloat16), 1, block[0])
-        swizzling.run_scoped(lambda chunks, held: fixed_up(stores.Exchange(chunks[1].at[0], held, 0)), union,
-                             stores.exchange_barriers(1), collective_axes="wg")
+        def scoped(chunks, held):
+            fixed_up(stores.PartialBuffers(chunks[1].at[0], held, 0))
+
+        swizzling.run_scoped(scoped, union, stores.exchange_barriers(1), collective_axes="wg")
 
     out = (jax.ShapeDtypeStruct(block, jnp.float32), jax.ShapeDtypeStruct(partials.shape, jnp.float32))
     return family.kernel(body, out_type=out, grid=(slices,), grid_names=("programs",), consumers=1,
