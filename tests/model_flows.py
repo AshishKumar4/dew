@@ -579,12 +579,15 @@ def held_process(flow: ModelFlow) -> None:
                            f"{flow.precision!r}")
 
 
-def store_of(flow: ModelFlow) -> Path:
-    """The flow's directory in the tier's store (`TRUTHS`), refused where the tier names none."""
+def store_of(flow: ModelFlow, kind: str | None = None) -> Path:
+    """The flow's directory in the tier's store (`TRUTHS`), which holds its parameters (`PARAMS`), or its
+    program `kind`'s within it, which holds that program's arms, truths and needs; refused where the tier
+    names none."""
     if TRUTHS not in os.environ:
         raise RuntimeError(f"a model flow reads its truths and programs from {TRUTHS}, which its part's "
                            "prepare writes: none is set")
-    return Path(os.environ[TRUTHS]) / hashlib.sha256(flow.name.encode()).hexdigest()[:24]
+    directory = Path(os.environ[TRUTHS]) / hashlib.sha256(flow.name.encode()).hexdigest()[:24]
+    return directory if kind is None else directory / kind
 
 
 def stamp() -> str:
@@ -650,7 +653,7 @@ def claimed(flow: ModelFlow, found: Mapping[str, list]) -> dict[str, set[str]]:
 
     return {kind: {str(route.choice) for route in found[kind]
                    if str(route.choice) in choices and claims(route)}
-            for kind, choices in flow.native.items()}
+            for kind, choices in flow.native.items() if kind in found}
 
 
 def held_routes(flow: ModelFlow, found: Mapping[str, list], target: str) -> None:
@@ -662,6 +665,8 @@ def held_routes(flow: ModelFlow, found: Mapping[str, list], target: str) -> None
     generic = generic_kernels()
     native = claimed(flow, found)
     for kind, choices in flow.native.items():
+        if kind not in found:
+            continue
         if forced := sorted(choice for choice in choices
                             if flow.chosen.get(kind, {}).get(choice) in generic.get(choice, ())):
             # A route the flow is for that its own Dew arm names onto the reference path: no GPU's kernel
@@ -691,31 +696,25 @@ def held_reference(flow: ModelFlow, found: list) -> None:
         raise AssertionError(f"{flow.name}: its reference arm ran {native}, not its reference path")
 
 
-def _compiled(flow: ModelFlow, named: Mapping[str, tuple[Callable, list]], arm: str, target):
-    """The arm's programs of `named` (`programs_of`) compiled for `target` (`compile_programs`), one a call so
-    each program's routes are its own, each program's routes by its kind (`ModelFlow.kinds`), and the names
-    of those its compile refuses to prepare, each with the refusal's reason (`report.CompiledOnDevice`: a
-    convolution, whose algorithm only its GPU picks), which its run compiles on its GPU (`loaded`): their
-    routes traced all the same. None of the programs where every one is refused."""
+def _compiled(flow: ModelFlow, named: Mapping[str, tuple[Callable, list]], arm: str, target, kind: str):
+    """The arm's program `kind` of `named` (`programs_of`) compiled for `target` (`compile_programs`), its
+    routes by its kind (`ModelFlow.kinds`), and its name where its compile refuses to prepare it, with the
+    refusal's reason (`report.CompiledOnDevice`: a convolution, whose algorithm only its GPU picks), which its
+    run compiles on its GPU (`loaded`): its routes traced all the same, and None for its programs."""
     from dew.nn.kernels.templates.report import CompiledOnDevice
-    from dew.training.ahead import AheadPrograms, compile_programs
+    from dew.training.ahead import compile_programs
 
-    compiled, found, on_device = {}, {}, {}
-    for kind in flow.kinds:
-        name = f"{kind} {arm}"
-        with generation.routes() as found[kind]:
-            # Over the node's own topology, tuned as its run's compile would be (row 8422).
-            try:
-                compiled[kind] = compile_programs({name: named[name]}, target.generation,
-                                                  target.multiprocessors, topology=os.environ[TOPOLOGY])
-            except CompiledOnDevice as refused:
-                on_device.update(dict.fromkeys(refused.programs or (name,), str(refused)))
-    if not compiled:
-        return None, found, on_device
-    return AheadPrograms(next(iter(compiled.values())).target, {
-        name: program for each in compiled.values() for name, program in each.programs.items()},
-        tuned=all(each.tuned for each in compiled.values()),
-        at_run=tuple(name for each in compiled.values() for name in each.at_run)), found, on_device
+    found, on_device = {}, {}
+    name = f"{kind} {arm}"
+    with generation.routes() as found[kind]:
+        # Over the node's own topology, tuned as its run's compile would be (row 8422).
+        try:
+            compiled = compile_programs({name: named[name]}, target.generation, target.multiprocessors,
+                                        topology=os.environ[TOPOLOGY])
+        except CompiledOnDevice as refused:
+            on_device.update(dict.fromkeys(refused.programs or (name,), str(refused)))
+            compiled = None
+    return compiled, found, on_device
 
 
 ON_DEVICE = "on_device.json"
@@ -723,38 +722,58 @@ ON_DEVICE = "on_device.json"
 each arm's, by the refusal's reason, which its run compiles on its GPU and names (`loaded`)."""
 
 
-def prepare(flow: ModelFlow) -> bool:
-    """The flow's prepare: its programs compiled for the node's GPU into its store, Dew's arm's routes held
-    to the ones it is for (`held_routes`), the reference arm's to its reference path; then every draw's truth
-    (`judge`). Whether it prepared: none where no kernel off the reference path claims a choice the flow is
-    for on the node's GPU (`claimed`), which its store records (`PORTABLE`) for its run to skip."""
+def prepare(flow: ModelFlow, kind: str) -> bool:
+    """The flow's prepare of its program `kind` (`ModelFlow.kinds`), a task of its own beside its other
+    kind's, each of a flow's prepare's halves within the task's deadline where the whole flow was not
+    (train 1540's red block: a user's sinks flow's sm90 prepare at 428 to over 490 s of 490): its arms
+    compiled for the node's GPU into the kind's store, Dew's arm's routes held to the ones it is for
+    (`held_routes`), the reference arm's to its reference path; then every draw's truth (`judge`). Whether
+    it prepared: none where no kernel off the reference path claims a choice the flow is for on the node's
+    GPU (`claimed`), its other kinds' read from their traces (`traced_routes`), which its store records
+    (`PORTABLE`) for its run to skip: the flow's skip, whole, as before its kinds were prepared apart."""
     held_process(flow)
     target = node_target()
-    directory = store_of(flow)
+    directory = store_of(flow, kind)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / PORTABLE).unlink(missing_ok=True)
     named = programs_of(flow)
-    dew, found, on_device = _compiled(flow, named, "dew", target)
+    dew, found, on_device = _compiled(flow, named, "dew", target, kind)
+    if any(flow.native.values()) and not claimed(flow, found)[kind]:
+        found = {**{other: traced_routes(named, other, target) for other in flow.kinds if other != kind},
+                 **found}
     if any(flow.native.values()) and not any(claimed(flow, found).values()):
         # No kernel off the reference path claims a choice the flow is for on this GPU: its run's to skip.
         (directory / PORTABLE).write_text(json.dumps({"stamp": stamp(), "target": target.generation}))
         return False
-    (directory / PARAMS).write_bytes(pickle.dumps(flow.params))
+    # The flow's parameters, each kind's prepare writing the same draw, replaced whole so a reader never
+    # meets a part of it.
+    written = directory.parent / f"{PARAMS}.{kind}"
+    written.write_bytes(pickle.dumps(flow.params))
+    written.replace(directory.parent / PARAMS)
     held_routes(flow, found, target.generation)
     with generation.chosen(**reference_kernels()):
-        reference, found, refused = _compiled(flow, named, "reference", target)
-    held_reference(flow, [route for kind in flow.kinds for route in found[kind]])
+        reference, found, refused = _compiled(flow, named, "reference", target, kind)
+    held_reference(flow, found[kind])
     for arm, programs in (("dew", dew), ("reference", reference)):
         (directory / f"{arm}.programs").unlink(missing_ok=True)
         if programs is not None:
             programs.save(directory / f"{arm}.programs")
     (directory / ON_DEVICE).write_text(json.dumps({"programs": {**on_device, **refused}, "stamp": stamp()}))
-    for kind in flow.kinds:
-        judge(flow, {}, kind, target)
+    judge(flow, {}, kind, target)
     programs = need(flow, dew, reference, directory / "truths")
     (directory / NEED).write_text(json.dumps(programs))
     unit_needs(programs["programs"])
     return True
+
+
+def traced_routes(named: Mapping[str, tuple[Callable, list]], kind: str, target) -> list:
+    """The routes the Dew arm's program `kind` of `named` (`programs_of`) takes traced as `target`'s GPU
+    chooses (`generation.assumed`), compiling nothing: what its own prepare's compile takes, read where a
+    prepare of the flow's other kind needs its claims (`prepare`)."""
+    flat, shapes = named[f"{kind} dew"]
+    with generation.assumed(target), generation.routes() as found:
+        jax.jit(flat).trace(*shapes)
+    return found
 
 
 NEED = "need.json"
@@ -778,41 +797,43 @@ def need(flow: ModelFlow, dew, reference, truths: Path) -> dict[str, list[dict[s
 PREPARED_APART = """import sys
 import dew  # before jaxlib loads, so XLA_FLAGS' flags are proven held (`dew._devices.flags_hold`)
 import model_flows
-model_flows.prepared_here(sys.argv[1])
+model_flows.prepared_here(sys.argv[1], sys.argv[2])
 """
 """A flow's prepare process's program (`prepared_apart`)."""
 
 
-def prepared_apart(flow: ModelFlow) -> dict | None:
-    """The flow's prepare (`prepare`) in a process of its own (`PREPARED_APART`), started under its XLA
+def prepared_apart(flow: ModelFlow, kind: str) -> dict | None:
+    """The flow's prepare of its program `kind` (`prepare`) in a process of its own (`PREPARED_APART`),
+    started under its XLA
     flags (`flow_flags`) and this process's arithmetic, its variant's (`users_process`): XLA parses its flags
     once a process, as it starts, and the programs it compiles state them (`BuildTarget`). What it took where
     it prepared (`measured`), None where the node's GPU does not run the flow."""
     from process_support import fresh
 
-    return fresh(PREPARED_APART, flow.name, flags=flow_flags(flow))
+    return fresh(PREPARED_APART, flow.name, kind, flags=flow_flags(flow))
 
 
-def prepared_here(name: str) -> None:
-    """The flow `name` prepared in this process, what it took printed (`measured`), null where the node's GPU
-    does not run it: `PREPARED_APART`'s program."""
+def prepared_here(name: str, kind: str) -> None:
+    """The flow `name`'s program `kind` prepared in this process, what it took printed (`measured`), null
+    where the node's GPU does not run it: `PREPARED_APART`'s program."""
     import time
 
     began = time.perf_counter()
     flow = flow_named(name)
-    print(json.dumps(measured(flow, began) if prepare(flow) else None))
+    print(json.dumps(measured(flow, kind, began) if prepare(flow, kind) else None))
 
 
-def loaded(flow: ModelFlow) -> dict[str, Callable]:
-    """The flow's programs its prepare compiled, loaded onto this GPU, each a function of the parameters and
-    the draw's inputs whose results are fetched to the host, as check 1 holds an arm's (`reference_error`):
+def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
+    """The flow's program `kind`'s arms its prepare compiled, loaded onto this GPU, each a function of the
+    parameters and the draw's inputs whose results are fetched to the host, as check 1 holds an arm's
+    (`reference_error`):
     no arm's outputs stay on the GPU while the next program runs, which the flow's needs count none of
     (`need`)."""
     from truths_ahead import AT_RUN
 
     from dew.training.ahead import AheadPrograms
 
-    directory = store_of(flow)
+    directory = store_of(flow, kind)
     on_device = json.loads((directory / ON_DEVICE).read_text())["programs"]
     held: dict[str, Callable] = {
         name: program for arm in ("dew", "reference") if (directory / f"{arm}.programs").exists()
@@ -843,36 +864,36 @@ def judge(flow: ModelFlow, programs: Mapping[str, Callable], kind: str, target=N
     where this process prepares (`programs` none), for `target` (the node's GPU, `node_target`; this
     process's devices where none)."""
     truth = flow.truth(kind, float64_twin(flow.model))
-    with compiled_truths(store_of(flow) / "truths", prepare=preparing(), stamp=stamp(), target=target):
+    with compiled_truths(store_of(flow, kind) / "truths", prepare=preparing(), stamp=stamp(), target=target):
         assert_as_exact(programs.get(f"{kind} dew"), programs.get(f"{kind} reference"), flow.draw,
                         f"{flow.name}: {kind}", seeds=flow.seeds[kind], truth_fn=truth)
 
 
-def run(flow: ModelFlow) -> int:
-    """The flow on this GPU from its prepared programs and truths: check 1 of each program its run judges
-    (`ModelFlow.kinds`), each a cell (`gpu_flow.run_cells`, which reports the cells that ran); its device's
-    peak bytes after them, which the test reports."""
-    programs = loaded(flow)
-    run_cells([Cell(f"{flow.name}: {kind}", functools.partial(judge, flow, programs, kind))
-               for kind in flow.kinds])
+def run(flow: ModelFlow, kind: str) -> int:
+    """The flow's program `kind` (`ModelFlow.kinds`) on this GPU from its prepared arms and truths: its check
+    1, a cell (`gpu_flow.run_cells`, which reports the cells that ran); its device's peak bytes after it,
+    which the test reports."""
+    programs = loaded(flow, kind)
+    run_cells([Cell(f"{flow.name}: {kind}", functools.partial(judge, flow, programs, kind))])
     return int((jax.devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0))
 
 
-def measured(flow: ModelFlow, began: float) -> dict:
-    """What a prepare since `began` took (`prepared_apart`): its seconds, its process's peak resident bytes
-    and the bytes it wrote to the flow's store, which size a tier part's prepare on its node."""
+def measured(flow: ModelFlow, kind: str, began: float) -> dict:
+    """What a prepare of the flow's program `kind` since `began` took (`prepared_apart`): its seconds, its
+    process's peak resident bytes and the bytes it wrote to the kind's store, which size a tier part's
+    prepare on its node."""
     import resource
     import time
 
-    written = sum(path.stat().st_size for path in store_of(flow).rglob("*") if path.is_file())
+    written = sum(path.stat().st_size for path in store_of(flow, kind).rglob("*") if path.is_file())
     return {"seconds": time.perf_counter() - began, "written_bytes": written,
             "peak_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024}
 
 
-def portable_here(flow: ModelFlow) -> bool:
-    """Whether the flow's prepare found nothing it is for claimed on this GPU (`PORTABLE`), at this stamp:
-    a record another stamp or GPU wrote is refused, never read as this run's."""
-    record = store_of(flow) / PORTABLE
+def portable_here(flow: ModelFlow, kind: str) -> bool:
+    """Whether the prepare of the flow's program `kind` found nothing it is for claimed on this GPU
+    (`PORTABLE`), at this stamp: a record another stamp or GPU wrote is refused, never read as this run's."""
+    record = store_of(flow, kind) / PORTABLE
     if not record.is_file():
         return False
     found = json.loads(record.read_text())

@@ -248,17 +248,19 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
     flow = model_flows.flow_named("dense fp32")
     # A prepare's flag set for the prepare alone: left set, the suite reads this test's failed assertions
     # below as a prepare's and reports them skipped (tests/conftest.py's report hook; a review of 353a09053).
+    # The flow's training step, each of its programs a prepare of its own (`model_flows.prepare`).
     with monkeypatch.context() as preparing:
         preparing.setenv(tier_wire.PREPARE, "1")
-        took = model_flows.prepared_apart(flow)
+        took = model_flows.prepared_apart(flow, "train")
     assert not tier_wire.preparing()
-    store = model_flows.store_of(flow)
+    store = model_flows.store_of(flow, "train")
     assert took is not None and took["written_bytes"] > 0 and took["seconds"] > 0
     assert (store / "dew.programs").is_file() and (store / "reference.programs").is_file()
-    assert len(list((store / "truths").iterdir())) == 2
+    assert (store.parent / model_flows.PARAMS).is_file()
+    assert len(list((store / "truths").iterdir())) == 1
     # Its programs' needs in the allocator's admission terms (`dew.training.memory.admitted`), filed under
     # the unit the tier sizes a worker for.
-    [needs] = (store.parent / "needs").iterdir()
+    [needs] = (store.parent.parent / "needs").iterdir()
     filed = json.loads(needs.read_text())
     stated = json.loads((store / model_flows.NEED).read_text())["programs"]
     assert (filed["unit"], filed["programs"]) == ("a dense decoder's unit", stated)
@@ -290,14 +292,15 @@ def test_a_flows_prepare_leaves_a_convolution_to_its_run_and_says_so(store, monk
     monkeypatch.setenv(tier_wire.PREPARE, "1")
     monkeypatch.setenv(tier_wire.UNIT, "a UNet's unit")
     flow = model_flows.flow_named("UNet denoiser fp32")
-    assert model_flows.prepared_apart(flow) is not None
-    held = model_flows.store_of(flow)
+    # Its training step, each of its programs a prepare of its own (`model_flows.prepare`).
+    assert model_flows.prepared_apart(flow, "train") is not None
+    held = model_flows.store_of(flow, "train")
     on_device = json.loads((held / model_flows.ON_DEVICE).read_text())["programs"]
-    assert sorted(on_device) == sorted(f"{kind} {arm}" for kind in flow.kinds for arm in ("dew", "reference"))
+    assert sorted(on_device) == ["train dew", "train reference"]
     assert all("convolution compiled without its GPU" in why for why in on_device.values())
     assert not (held / "dew.programs").exists() and not (held / "reference.programs").exists()
-    assert len(list((held / "truths").iterdir())) == len(flow.kinds)
-    assert sorted(model_flows.loaded(flow)) == sorted(on_device)
+    assert len(list((held / "truths").iterdir())) == 1
+    assert sorted(model_flows.loaded(flow, "train")) == sorted(on_device)
     named = json.loads((held / "truths" / AT_RUN).read_text())["reasons"]
     assert sorted(reason["error"] for reason in named) == sorted(
         f"{flow.name} {name}: {why}" for name, why in on_device.items())
