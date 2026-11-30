@@ -1889,13 +1889,13 @@ def test_a_serial_launch_adds_its_tensor_and_issue_seconds_under_a_longer_unit()
 
 
 @pytest.mark.parametrize("memory", ["global", "shared"])
-def test_an_atomic_add_counts_its_bytes_reduced_where_global_and_an_a100_prices_them(memory):
+def test_an_atomic_add_counts_the_l2_requests_its_lanes_make_where_global_and_a_gpu_prices_them(memory):
     """A launch of `SMs + 1` programs, each adding a 64 x 64 fp32 tile into memory an element at a time
-    (`plgpu.atomic_add`): into global memory (`red.global`) the launch counts every program's 16 KiB among its
-    global reductions (`Work.global_reductions`), which an A100 prices at its fitted 3 bytes a multiprocessor
-    a clock (M-NA-9), two programs' worth on its busiest multiprocessor whatever their residency, and an H100
-    at its fitted 4.5 (M-NA-66r-gh200), where it left them unpriced; into shared memory (`red.shared::cta`)
-    none, its bytes shared ones."""
+    (`plgpu.atomic_add` of a loaded tile, which Mosaic GPU lays out strided, two adjacent words a thread):
+    into global memory (`red.global`) each program's 128 warp instructions make 8 requests each, a sector a
+    row of its lanes' words half filled, so its 16 KiB are 1,024 requests (`Work.global_reductions`), which
+    an A100 prices at its fitted rate on its busiest multiprocessor, two programs' worth whatever their
+    residency, and an H100 at its own; into shared memory (`red.shared::cta`) none, its bytes shared ones."""
     ampere, hopper = generation.gpu_target("sm80"), generation.gpu_target("sm90")
     assert ampere.multiprocessors is not None
     launched = ampere.multiprocessors + 1
@@ -1919,15 +1919,48 @@ def test_an_atomic_add_counts_its_bytes_reduced_where_global_and_an_a100_prices_
     if memory == "shared":
         assert work.global_reductions == 0 and work.shared_bytes == launched * 64 * 64 * 4
         return
-    assert work.global_reductions == launched * 64 * 64 * 4
-    reductions = cost.rates(ampere, device=False).reductions
-    assert reductions == 3.0 * ampere.loaded_clock_hz
-    busiest = 2 * ((work.global_reductions / launched) / reductions) + (ampere.launch_seconds or 0.0)
+    assert work.global_reductions == launched * 1024 and work.vector_reductions == 0
+    for gpu in (ampere, hopper):
+        reductions = cost.rates(gpu, device=False).reductions
+        assert reductions is not None
+        assert not any(cost.units(work, cost.rates(gpu, device=False))[1])
+    busiest = (2 * ((work.global_reductions / launched) / cost.rates(ampere, device=False).reductions)
+               + (ampere.launch_seconds or 0.0))
     for resident in (1, 2):
         priced = cost.launch_seconds(work, launched, ampere, resident=resident)
         assert priced == busiest, (resident, priced, busiest)
-    assert cost.rates(hopper, device=False).reductions == 4.5 * hopper.loaded_clock_hz
-    assert not any(cost.units(work, cost.rates(hopper, device=False))[1])
+
+
+def test_a_loop_carry_from_zeros_holds_the_layout_its_trips_yield():
+    """A walk's accumulator carried from zeros through an unrolled loop of products (an mma.sync walk's dQ
+    tile, the scan its steps unroll into) holds the layout its trips add in, which Mosaic GPU lays the zeros
+    out as (`emission.layouts`), where it held none and its atomic adds were priced on no layout (row 14289);
+    a carry its trips yield in two layouts holds none."""
+    tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+
+    def walked(x, y):
+        def step(_, carry):
+            acc, other = carry
+            return (acc + plgpu.layout_cast(x, plgpu.Layout.WGMMA),
+                    plgpu.layout_cast(other + y, plgpu.Layout.WGMMA_TRANSPOSED))
+        return lax.fori_loop(0, 2, step, (jnp.zeros(tile.shape, tile.dtype), plgpu.layout_cast(
+            y, plgpu.Layout.WGMMA)), unroll=True)
+
+    traced = jax.make_jaxpr(walked)(tile, tile).jaxpr
+    laid = emission.layouts(traced)
+    acc, other = traced.outvars
+    assert laid[acc] == plgpu.Layout.WGMMA.to_mgpu() and laid.get(other) is None
+
+
+def test_an_inlined_bodys_results_hold_the_layouts_its_return_types_state():
+    """An inlined Mosaic GPU body's results (`plgpu.inline_mgpu`, a recurrence's striped exchange) hold the
+    layouts its return types state, so an atomic add of one is priced on its lanes (row 14289)."""
+    striped = plgpu.Layout.WG_STRIDED((256,), vec_size=1)
+    moved = plgpu.inline_mgpu(arg_types=(plgpu.Layout.WG_STRIDED((256,), vec_size=2),),
+                              return_type=plgpu.ShapeDtypeStruct((256,), jnp.float32, layout=striped))(
+        lambda ctx, x: x)
+    traced = jax.make_jaxpr(moved)(jax.ShapeDtypeStruct((256,), jnp.float32)).jaxpr
+    assert emission.layouts(traced)[traced.outvars[0]] == striped.to_mgpu()
 
 
 def test_a_tma_reduction_counts_its_bytes_at_l2s_reduction_input():

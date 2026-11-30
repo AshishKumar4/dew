@@ -31,7 +31,7 @@ from jax._src.pallas import mpmd, pallas_call, primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.pallas.triton import core as triton_core
-from jax._src.state import primitives as state, types as state_types
+from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition
@@ -617,6 +617,27 @@ def _bytes(aval) -> int:
     return _elements(aval) * jnp.dtype(aval.dtype).itemsize
 
 
+def _strided_view(ref, transforms) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """The shape and element strides of the view `transforms` take of a device buffer `ref` (its own shape
+    row-major, a kernel's operand): each index a slice keeps its axis (its size, its stride the buffer's
+    times its step) and a scalar drops it; None for any other transform (a gather's array index, a reshape,
+    a bitcast), whose lanes' places no rule here reads."""
+    inner = getattr(ref, "inner_aval", ref)
+    shape = tuple(inner.shape)
+    strides = tuple(math.prod(shape[axis + 1:]) for axis in range(len(shape)))
+    for transform in transforms or ():
+        if not isinstance(transform, indexing.NDIndexer) or transform.int_indexer_shape:
+            return None
+        kept = []
+        for index, stride in zip(transform.indices, strides, strict=True):
+            if isinstance(index, indexing.Slice):
+                kept.append((index.size, stride * index.stride))
+            elif getattr(index, "shape", ()) != ():
+                return None
+        shape, strides = tuple(size for size, _ in kept), tuple(step for _, step in kept)
+    return shape, strides
+
+
 def _tensor(dtype, flops: float) -> Work:
     """A product's `flops` in the tensor cores' mode its operands' `dtype` takes."""
     dtype = jnp.dtype(dtype)
@@ -1131,15 +1152,7 @@ class _Counting:
             copied = _bytes(params["tree"].unflatten([variable.aval for variable in equation.invars])[1])
             self.add(Work(device_bytes=copied, shared_bytes=copied))
         elif primitive is gpu.atomic_store_p:
-            # An atomic update (an add into a sum other programs or roles add to): its value's bytes, in
-            # device memory each lane's reduced at L2 an element at a time (`red.global`); in shared memory
-            # (`red.shared::cta`), shared bytes alone.
-            ref, _, value = params["args_tree"].unflatten([variable.aval for variable in equation.invars])
-            moved = _bytes(value)
-            if isinstance(ref, state_types.AbstractRef) and ref.memory_space == gpu_core.SMEM:
-                self.add(Work(shared_bytes=moved))
-            else:
-                self.add(Work(device_bytes=moved, global_reductions=moved))
+            self.add(self.atomic(equation))
         elif primitive is lax.dot_general_p:
             # A TPU core's product on its MXU: `2 m n k`, its output's elements over its contracted ones,
             # one pass in its operands' mode. Not `product_mode`'s passes: Mosaic TPU lowers a body's product
@@ -1167,6 +1180,32 @@ class _Counting:
         # copy's either way, a load's, a store's, a ref's read or swap, an atomic update's, a TPU copy's.
         self.shared.touched.update(value.at for value in values if isinstance(value, _Buffer))
         return unknown
+
+    def atomic(self, equation) -> Work:
+        """An atomic update (an add into a sum other programs or roles add to): into shared memory
+        (`red.shared::cta`) its value's bytes, shared ones; into device memory what Mosaic GPU's store of
+        it emits there (`inline_work.atomic_store_work`: its reductions' L2 requests by their width, its
+        bytes, its instructions), its value in the layout its provenance names (`layouts`) or, where none
+        does, the one Mosaic GPU gives an array nothing constrains (`inline_work.unconstrained_layout`),
+        stored into its destination's view (`_strided_view`). Unpriced where the view is no strided slice of
+        its buffer (a gather's) or the store emits what no rule counts."""
+        params = equation.params
+        ref, transforms, value = params["args_tree"].unflatten([atom.aval for atom in equation.invars])
+        if isinstance(ref, state_types.AbstractRef) and ref.memory_space == gpu_core.SMEM:
+            return Work(shared_bytes=_bytes(value))
+        layout = (self.shared.laid.get(equation.invars[-1])
+                  or inline_work.unconstrained_layout(tuple(value.shape), jnp.dtype(value.dtype)))
+        view = _strided_view(ref, transforms)
+        if layout is None or view is None:
+            raise Unpriced(f"an atomic update of a {value.str_short()} into a view {transforms} of a "
+                           f"{ref.str_short()} the count lays no lane of")
+        try:
+            return inline_work.atomic_store_work(layout, value.shape, value.dtype, view,
+                                                 params["atomic_type"].value, optimized=params["optimized"],
+                                                 warp=self.lanes)
+        except inline_work.Uncounted as error:
+            raise Unpriced(f"an atomic update of a {value.str_short()} emits what no rule counts: {error}") \
+                from error
 
     def copy(self, equation, values: list) -> Work:
         """A copy between device and shared memory: its bytes each memory's (`_copied`), and those it reads
@@ -1607,10 +1646,11 @@ def layouts(jaxpr) -> dict:
     """Each array value of a Mosaic GPU kernel's body (`jaxpr`, its nested bodies' too) whose register layout
     its provenance names, as Mosaic GPU's layout inference assigns it (row 12889): a warpgroup product's
     accumulator (WGMMA's, `wgmma_accumulator_deref`; mma.sync's, `mma`'s by its split), a stated layout
-    (`layout_cast`), an elementwise op's operands' one layout, a reduction's its operand's reduced
-    (`TiledLayout.reduce`), through scoped bodies, calls, a conditional's agreeing arms, a loop's carries
-    its trips keep and any call's program (`programs.called`). A value of any other provenance
-    is not among them: its layout is inference's choice from its uses, which no rule here reads."""
+    (`layout_cast`, an inlined body's return types), an elementwise op's operands' one layout, a
+    reduction's its operand's reduced (`TiledLayout.reduce`), through scoped bodies, calls, a conditional's
+    agreeing arms, a loop's carries its trips keep or, entering with none, yield (`_carried`) and any call's
+    program (`programs.called`). A value of any other provenance is not among them: its layout is
+    inference's choice from its uses, which no rule here reads."""
     found: dict = {}
     _laid_out(jaxpr, [None] * len(jaxpr.invars), found)
     return found
@@ -1651,6 +1691,9 @@ def _equation_layouts(equation, given: list, found: dict) -> list:
         return [params["new_layout"].to_mgpu()]
     if primitive is gpu.wgmma_accumulator_deref_p:
         return [fragments.WGMMA_LAYOUT]
+    if primitive is gpu.inline_mgpu_p:
+        # An inlined body's results in the layouts its return types state (`plgpu.ShapeDtypeStruct`'s).
+        return [returned.layout.to_mgpu() for returned in params["flat_ret_ty"]]
     if primitive is gpu.mma_p:
         m, n = outs[0].aval.shape
         held = params.get("m_warps")
@@ -1688,29 +1731,44 @@ def _equation_layouts(equation, given: list, found: dict) -> list:
                 for index, first in enumerate(arms[0])]
     if primitive is lax.while_p:
         consts = params["cond_nconsts"] + params["body_nconsts"]
-        carried = list(given[consts:])
         body_consts = given[params["cond_nconsts"]:consts]
-        # Each pass keeps a carry's layout its trip keeps (a carry only loses one), so passes stop by the
-        # carries' count; each pass's facts join the others' (`_laid_out`), so the fixed point's stand.
-        while True:
-            out = _laid_out(params["body_jaxpr"].jaxpr, [*body_consts, *carried], found)
-            kept = [before if before == after else None for before, after in zip(carried, out, strict=True)]
-            if kept == carried:
-                return carried
-            carried = kept
+        body = params["body_jaxpr"].jaxpr
+        return _carried(lambda carried: _laid_out(body, [*body_consts, *carried], found),
+                        list(given[consts:]))
     if primitive is lax.scan_p:
         consts, carried, xs = map(list, params["ft_in"].update(given).unpack())
-        while True:
-            out = _laid_out(params["jaxpr"].jaxpr, [*consts, *carried, *([None] * len(xs))], found)
-            kept = [before if before == after else None
-                    for before, after in zip(carried, out[:len(carried)], strict=True)]
-            if kept == carried:
-                return carried + [None] * (len(outs) - len(carried))
-            carried = kept
+        body = params["jaxpr"].jaxpr
+        kept = _carried(lambda carried: _laid_out(body, [*consts, *carried, *([None] * len(xs))],
+                                                  found)[:len(carried)], carried)
+        return kept + [None] * (len(outs) - len(kept))
     if (inner := programs.called(equation)) is not None:
         # A call (a jit's, a custom rule's, a custom batching's): its program on its operands one for one.
         return _laid_out(inner, given, found)
     return unknown
+
+
+def _carried(trip: Callable[[list], list], entering: list) -> list:
+    """The layouts a loop's carries hold (`while_p`'s, `scan_p`'s), `trip` a trip's yields of its carries'
+    layouts and `entering` theirs as the loop starts: a carry entering with none its provenance names (a
+    splat's, a zero `broadcast_in_dim`'s, which Mosaic GPU lays out as its trips yield it: an accumulator a
+    walk's products fill) takes the layout its trip yields, once; a carry its trip yields in another layout
+    than it holds holds none. Each pass adopts or drops a carry's layout, never both twice, so passes stop
+    by twice the carries' count; each pass's facts join the others' (`_laid_out`), so the fixed point's
+    stand (row 14289: an mma.sync walk's dQ tile, an unrolled scan's carry from zeros, held no layout)."""
+    carried, adopted = list(entering), [layout is not None for layout in entering]
+    while True:
+        out = trip(carried)
+        held = []
+        for at, (before, after) in enumerate(zip(carried, out, strict=True)):
+            if before is None and not adopted[at] and after is not None:
+                adopted[at] = True
+                held.append(after)
+            else:
+                held.append(before if before == after else None)
+                adopted[at] = adopted[at] or before is not None
+        if held == carried:
+            return carried
+        carried = held
 
 
 _REDUCTION_PARAMS = ("axes", "accumulator_ilp", "out_sharding")
