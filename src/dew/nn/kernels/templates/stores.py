@@ -238,10 +238,12 @@ swizzle's, whose box a row of it fills."""
 class Exchange(NamedTuple):
     """A consumer's shared buffers a tile's fp32 partial moves through in bulk (`Family.fixed_up`'s exchange,
     a balanced tail's): two chunks of `EXCHANGED_COLUMNS` of its rows (`smem`, swizzled as TMA copies them)
-    and a barrier each, which a chunk's load from the workspace arrives on (`barriers`)."""
+    and a barrier each, which a chunk's load from the workspace arrives on: the consumers' barriers
+    (`barriers`) from its own first (`base`), a barrier array taking one index."""
 
     smem: Any
     barriers: Any
+    base: Any
 
 
 @dataclasses.dataclass(frozen=True)

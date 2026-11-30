@@ -75,6 +75,11 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     the step reads them and releases them once its products are done (`Slots`). Its products read their
     operands from the rings, a block's rows staged at the widest swizzle, 128 bytes. Composed with an issuer
     (`Issuer`) its walks read the home of (`accumulated`, `settled`)."""
+
+    bulk_exchange: bool = False
+    """Whether a balanced tail's fp32 partials move through shared memory by TMA (`fixed_up`'s exchange):
+    its accumulator's layout written to and read back from a swizzled chunk (WGMMA's); mma.sync's layouts
+    infer none for it (an sm120 tile's lowering refused it), tensor memory's leave by its threads' stores."""
     bounded_loads = True
     fixes_up = True
     gathers_rows = True
@@ -224,7 +229,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # A balanced tail's partials moved in bulk through its first output's staging bytes (`exchanged`,
         # `stores.exchange_staging`), with their barriers.
         exchange = (exchange_staging(staging[0], consumers, Output.of(outputs[0]).shape[0])
-                    if exchanged else ())
+                    if exchanged and self.bulk_exchange else ())
         if exchange:
             staging = [exchange[0], *staging[1:]]
         # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`).
@@ -316,7 +321,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         if exchanges is None:
             return Stores(store)
         exchanged, barriers = exchanges
-        return Stores(store, Exchange(exchanged.at[index], barriers.at[pl.ds(2 * index, 2)]))
+        return Stores(store, Exchange(exchanged.at[index], barriers, 2 * index))
 
     def _tile_walk(self, rings: dict[str, Ring], counter, steps, views: dict, wg, *, interpret: bool,
                    in_flight: int, unrolled: bool,
@@ -460,7 +465,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         if exchange is None:
             return super().fixed_up(summed, partials, ready, program, first, gathered, store, combine=combine,
                                     firsts=firsts, slot=slot)
-        smem, barriers = exchange
+        smem, barriers, base = exchange
         interpret = ready is None
         opening = partials if firsts is None else firsts
         opened = first if slot is None else slot
@@ -488,16 +493,16 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                     @pl.when(source == 0)
                     def _():
                         plgpu.copy_gmem_to_smem(opening.at[opened, :, pl.ds(column, EXCHANGED_COLUMNS)],
-                                                smem.at[buffer], barriers.at[buffer])
+                                                smem.at[buffer], barriers.at[base + buffer])
 
                     @pl.when(source > 0)
                     def _():
                         plgpu.copy_gmem_to_smem(
                             partials.at[first + source, :, pl.ds(column, EXCHANGED_COLUMNS)],
-                            smem.at[buffer], barriers.at[buffer])
+                            smem.at[buffer], barriers.at[base + buffer])
 
                 def read(buffer):
-                    plgpu.barrier_wait(barriers.at[buffer])
+                    plgpu.barrier_wait(barriers.at[base + buffer])
                     value = plgpu.load(smem.at[buffer], layout=self.layout)
                     # Every thread's read of the buffer done before a later load overwrites it.
                     plgpu.commit_smem()
