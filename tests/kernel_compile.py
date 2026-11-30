@@ -447,6 +447,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         with estimating, report.certifying(compile_only_gpus(generation)[0]):
             lowered = lowered_for(fn, args, generation, expected)
     except Exception as error:  # A case that does not lower is its own failure.
+        if "Expected slice start" in str(error):
+            raise
         # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a Triton kernel does.
         refused = MOSAIC_REFUSED.search(str(error))
         if refused is None:
