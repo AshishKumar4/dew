@@ -138,12 +138,15 @@ def xla_flag(name: str) -> str | None:
 
 def run_flag(name: str) -> str | None:
     """The value the run itself names for `--<name>` in XLA_FLAGS (`xla_flag`), None where it names none or
-    holds Dew's own policy setting there (`_POLICY`, `keep_roundings`'s, inherited by a process `import dew`
+    holds the setting `keep_roundings` appended there (`APPLIED`, inherited by a process `import dew`
     started): an option a program's compiler options may take over
-    (`dew.nn.kernels.options.compiler_options`), where a flag the run named wins."""
+    (`dew.nn.kernels.options.compiler_options`), where a flag the run named wins, though it is Dew's own
+    value."""
     value = xla_flag(name)
     policy = _POLICY.get(name)
-    return None if value is None or (policy is not None and _flag(policy, name) == value) else value
+    applied = (name in os.environ.get(APPLIED, "").split() and policy is not None
+               and _flag(policy, name) == value)
+    return None if value is None or applied else value
 
 
 def _flag(flags: str, name: str) -> str | None:
@@ -171,6 +174,7 @@ def keep_roundings() -> None:
     for name, setting in _POLICY.items():
         if xla_flag(name) is None:
             apply_xla_flags(setting)
+            os.environ[APPLIED] = " ".join(sorted({*os.environ.get(APPLIED, "").split(), name}))
 
 
 # Dew's two departures from XLA's defaults on every platform, each applied by `keep_roundings` only where
@@ -183,6 +187,10 @@ _POLICY = {
     "xla_allow_excess_precision": "--xla_allow_excess_precision=false",
     "xla_cpu_experimental_ynn_fusion_type": "--xla_cpu_experimental_ynn_fusion_type=-individual_dot",
 }
+APPLIED = "DEW_XLA_POLICY_APPLIED"
+"""The names of the `_POLICY` flags `keep_roundings` appended to XLA_FLAGS itself, in the environment its
+process's children inherit with them: which of XLA_FLAGS' settings are Dew's defaults (`run_flag`), and which
+the run named, a caller's though it names Dew's value."""
 
 
 def backend_open() -> bool:
