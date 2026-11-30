@@ -350,16 +350,18 @@ class Architecture:
     exponentials_per_clock: float | None = None
     integer_per_clock: float | None = None
     integer_multiply_adds_per_clock: float | None = None
-    global_reduction_bytes_per_clock: float | None = None
-    """The bytes a multiprocessor reduces into global memory a clock an element at a time (`red.global`,
-    `Work.global_reductions`), an effective rate fitted to whole kernels: on an A100 (M-NA-9,
+    global_reduction_requests_per_clock: float | None = None
+    """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock, each
+    lane's a 32-bit word or less (`red.global`, `Work.global_reductions`: a warp instruction's distinct
+    32-byte sectors), an effective rate fitted to whole kernels whose adds bound them: on an A100 (M-NA-9,
     A100-SXM4-40GB at 1.095 GHz) the fused attention backward's predicated-on RED.E.ADD.F32 lanes' bytes
-    (its dQ, dK and dV adds, four bytes a lane) over its whole kernel's elapsed clocks were 2.97, 3.00 and
-    3.69 bytes a clock a multiprocessor at head widths 64, 128 and 256, stated at the two narrower's 3.0. Its
-    counters beside them, observations rather than a measured ceiling: lg_throttle 38-51% of the kernel's
-    not-issued samples, 90-95% of those at the adds, L2's atomic input 26-33% busy. None where unmeasured,
-    where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of them is
-    never cheaper)."""
+    (its dQ, dK and dV adds, four bytes a lane, an mma.sync accumulator's layout: eight half-filled sectors a
+    warp's instruction, 16 bytes a request) over its whole kernel's elapsed clocks were 2.97, 3.00 and 3.69
+    bytes a clock a multiprocessor at head widths 64, 128 and 256, stated at the two narrower's 3.0, 0.1875
+    requests. Its counters beside them, observations rather than a measured ceiling: lg_throttle 38-51% of
+    the kernel's not-issued samples, 90-95% of those at the adds, L2's atomic input 26-33% busy. None where
+    unmeasured, where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of
+    them is never cheaper); a vector lane's requests (`Work.vector_reductions`) no part states (row 14289)."""
     l2_reduction_bytes_per_clock: float | None = None
     """The bytes a multiprocessor's TMA reductions reduce into global memory a clock (`Work.bulk_reductions`):
     whole sectors at L2's reduction input, its peak. None where unmeasured (a part with no TMA, or one no
@@ -446,7 +448,7 @@ _AMPERE = Architecture(('mma.sync',), {'16bit': 2048, 'tf32': 1024},
                                       issue_interval=8.7, programs_hide_issue=False),
                        vector_per_clock=128, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
-                       global_reduction_bytes_per_clock=3.0)
+                       global_reduction_requests_per_clock=3.0 / 16)
 _AMPERE_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512},
                                 Multiprocessor(register_raises=None),
                                 vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
@@ -471,11 +473,12 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
                        # Element-wise reductions: scalar `red.global.add.f32` of a wgmma accumulator's layout
-                       # (two lanes' adjacent columns half a sector each), 35.7 GB of payload in 33.2 ms on a
-                       # GH200's 132 multiprocessors at 1.83 GHz, 4.5 bytes a clock, a whole kernel's fit as
+                       # (two lanes' adjacent columns half a sector each, eight sectors a warp's instruction),
+                       # 2.23G sectors at L2's reduction input for 35.7 GB of payload in 33.2 ms on a GH200's
+                       # 132 multiprocessors at 1.83 GHz, 0.278 requests a clock, a whole kernel's fit as
                        # Ampere's is (M-NA-66r-gh200: attention_dkv_shared at width 256, bound by its
-                       # load-store unit's throttle, 3.35G single-sector requests, not by L2).
-                       global_reduction_bytes_per_clock=4.5,
+                       # load-store unit's throttle, not by L2).
+                       global_reduction_requests_per_clock=2.23e9 / (33.2e-3 * 132 * 1.83e9),
                        # TMA reductions: L2's reduction input at its peak, whole 32-byte sectors, 163.6 a
                        # nanosecond at 1.824 GHz over 132 multiprocessors (M-NA-67-gh200, ncu
                        # lts__t_sectors_srcunit_tex_op_red); a whole kernel's TMA reduce ran 44% of it.
@@ -1029,8 +1032,11 @@ TARGETS = {target.generation: target for target in (
               # (its two rounds 225.32 and 225.25).
               clocked={'NVIDIA A100-SXM4': Clocked(step=5.96e-6, kernel_step=225.3e-9)},
               # tools/device_facts.py on an A100-SXM4-40GB: its stream FS-DEVICEFACTS2-a100's (1.555 TB/s by
-              # its clocks), its launch FS-DEVICEFACTS4-a100's.
-              measured={'NVIDIA A100-SXM4-40GB': Measured(6.04e-6, 1.486e12, launch=2.11e-6)},
+              # its clocks), its launch FS-DEVICEFACTS4-a100's; its L2's warm read 2.827 TB/s over 256 KiB to
+              # 16 MiB, 5.23 us fixed, 1.9 times its cold stream's 1.492 (M-FS-116-a100, two rounds within
+              # 0.05%).
+              measured={'NVIDIA A100-SXM4-40GB': Measured(6.04e-6, 1.486e12, launch=2.11e-6,
+                                                          l2_bytes_per_second=2.827e12)},
               # PCIe Gen4 x16, the A100 datasheet's 64 GB/s both ways (SXM4 and PCIe parts alike).
               host_links={'NVIDIA A100': 32e9}),
     GpuTarget('sm86', 'NVIDIA A10', 99 * 1024,

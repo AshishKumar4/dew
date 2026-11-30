@@ -6,12 +6,14 @@ import jax.numpy as jnp
 import pytest
 from jax import lax
 from jax.experimental import pallas as pl
-from jax.experimental.mosaic.gpu import utils as mgpu_utils
+from jax.experimental.mosaic.gpu import fragmented_array, utils as mgpu_utils
+from jax.experimental.mosaic.gpu.mma import MMALayouts
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, math, memref, scf
 
-from dew.nn.kernels.templates import cost, emission
+from dew.nn.kernels import generation
+from dew.nn.kernels.templates import cost, emission, inline_work
 from dew.nn.kernels.templates.cost import Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -305,7 +307,73 @@ def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
             selp.u32 $0, 1, 0, last;
             }""", thread, count, count, result_types=i32, has_side_effects=True)
 
-    assert _counted(ticket) == Work(device_bytes=8 + 4, integer_operations=3 * 128)
+    # Its atomic one lane's request into one sector, its word sent and returned, an issue of one warp.
+    assert _counted(ticket) == Work(device_bytes=8 + 4, integer_operations=3 * 128, global_reductions=1,
+                                    control=32)
+
+
+def _reducing(ptx: str, step: int, words: int = 1):
+    """A body each lane of which reduces `words` fp32 words by `ptx` into global memory at its thread's
+    index times `step` bytes."""
+    def body(ctx, ref):
+        del ctx, ref
+        i32, f32 = ir.IntegerType.get_signless(32), ir.F32Type.get()
+        place = arith.muli(mgpu_utils.thread_idx(), arith.constant(i32, step))
+        mgpu_utils.inline_ptx(ptx, place, *(arith.constant(f32, 1.0),) * words, has_side_effects=True)
+
+    return body
+
+
+@pytest.mark.parametrize(("step", "requests"), [(4, 4 * 4), (8, 8 * 4), (32, 32 * 4)])
+def test_a_reductions_requests_are_the_sectors_each_warps_lanes_reach(step, requests):
+    """A reduction into global memory (`red.global`) makes an L2 request a 32-byte sector each warp's
+    lanes reach (`Work.global_reductions`), not one a lane: its lanes' words 4 bytes apart four a warp, 8
+    apart (a wgmma accumulator's row of two lanes' pairs, half a sector each) eight, 32 apart one a lane;
+    their bytes reach L2 once and its issue slots are its warps' control (row 14289)."""
+    assert _counted(_reducing("red.global.add.f32 [$0], $1;", step)) == Work(
+        global_reductions=requests, device_bytes=4 * 128, control=128)
+
+
+def test_a_vector_reductions_requests_are_counted_apart_and_priced_on_no_gpu():
+    """A reduction of a vector a lane (`red.global.add.v2.f32`, PTX's sm_90 `.vec_32_bit`) counts its
+    requests as a scalar one does, apart (`Work.vector_reductions`), at a rate no GPU states, so its work is
+    unpriced on every part where a scalar one's is priced (row 14289: M-NA-66's vector arm reads it)."""
+    vector = _counted(_reducing("red.global.add.v2.f32 [$0], {$1, $2};", 8, words=2))
+    assert vector == Work(vector_reductions=8 * 4, device_bytes=8 * 128, control=128)
+    scalar = _counted(_reducing("red.global.add.f32 [$0], $1;", 8))
+    for name in ("sm80", "sm90"):
+        at = cost.rates(generation.gpu_target(name), device=False)
+        assert any(cost.units(vector, at)[1]) and not any(cost.units(scalar, at)[1])
+
+
+def test_a_reduction_whose_lanes_places_no_rule_reads_is_unpriced():
+    """A reduction into global memory at an address the block's own register holds, whose lanes' places the
+    count does not read, is refused: its requests are its lanes' places' alone (row 14289)."""
+    def body(ctx, ref):
+        del ctx, ref
+        mgpu_utils.inline_ptx("{ .reg .u64 a; mov.u64 a, 0; red.global.add.f32 [a], $0; }",
+                              arith.constant(ir.F32Type.get(), 1.0), has_side_effects=True)
+
+    with pytest.raises(emission.Unpriced, match="places"):
+        _counted(body)
+
+
+@pytest.mark.parametrize(("name", "dtype", "requests"), [
+    ("sm90", jnp.float32, 2048), ("sm80", jnp.float32, 2048), ("sm90", jnp.bfloat16, 1024)])
+def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instruction(name, dtype, requests):
+    """Mosaic GPU's atomic add of a 64 x 128 accumulator (a wgmma's on sm90, an mma.sync's on sm80) into a
+    strided view of its buffer, read from the code the fork emits (`inline_work.atomic_store_work`): each
+    warp instruction reaches eight sectors, a row's four lanes' words half of one (M-NA-66r-gh200's eight a
+    instruction, its 35.7 GB's 2.23G requests), an fp32 element a lane, a bf16 pair a lane (one `.v2.bf16`
+    of 32 bits); its bytes once, an issue slot a lane an instruction (row 14289)."""
+    with generation.assumed(name):
+        layout = (fragmented_array.WGMMA_LAYOUT if name == "sm90"
+                  else MMALayouts.for_shape(jnp.dtype(jnp.float32), 64, 128).acc)
+        work = inline_work.atomic_store_work(layout, (64, 128), dtype, ((64, 128), (1024, 1)), "add",
+                                             optimized=False)
+    pairs = 2 if dtype == jnp.bfloat16 else 1
+    assert work == Work(global_reductions=requests, device_bytes=64 * 128 * jnp.dtype(dtype).itemsize,
+                        control=64 * 128 / pairs)
 
 
 def test_a_launch_contexts_copy_counts_under_its_branch_and_loop():

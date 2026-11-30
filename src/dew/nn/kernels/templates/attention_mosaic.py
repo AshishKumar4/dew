@@ -2005,8 +2005,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """The one launch or the two `candidates` hold whose launches the cost model prices least
         (`price_config`), a candidate it cannot price whole never the cheaper beside one it can, as
         `dew.algebra.cost.cheaper` reads it: one whose work the target prices no rate of (`cost.units`'
-        unpriced: a GPU stating no `global_reduction_bytes_per_clock` beside the fused launch's dQ adds), or
-        one of whose launches' registers its model holds past their cap (`_launch_models`), whose spills no
+        unpriced: a GPU stating no `global_reduction_requests_per_clock` beside the fused launch's dQ adds),
+        or one of whose launches' registers its model holds past their cap (`_launch_models`), whose spills no
         rate prices (an H100's two launches at 128 x 64 one consumer, model 331 at a budget of 248: its dQ
         took 248 registers and 696 bytes of stack, refused, where the fused one certified). Stored beside the
         verdicts so a warm start traces nothing to price (`_choice_key`, `tuning.stored_choice`); one whose
