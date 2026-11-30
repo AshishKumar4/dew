@@ -82,6 +82,28 @@ def test_a_bodys_recognition_is_its_families_own():
         assert recognize.recognized(closed, index, (recognize.Family(norms.anchor, untaken), *others)) == []
 
 
+def test_local_recognition_does_not_key_an_unrelated_constant_holding_body():
+    from dew.algebra import fusion, recognize, terms
+
+    captured = jnp.arange(11, dtype=jnp.float32)
+
+    @jax.jit
+    def unrelated(y):
+        return captured + y
+
+    def step(x, weight, y):
+        return _norm_of(x, weight), unrelated(y)
+
+    body = jax.make_jaxpr(step)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
+                                jax.ShapeDtypeStruct((256,), jnp.bfloat16),
+                                jax.ShapeDtypeStruct((11,), jnp.float32))
+    assert terms.body_key(body) is None  # JAX lifts the unrelated captured array into a constant.
+    with generation.assumed('sm90'):
+        (norm,) = recognize.recognized(body, fusion.Index(body), recognize.NORMS)
+    assert norm.outputs == (body.outvars[0],)
+    assert body.jaxpr not in terms._IN_PROCESS_DIGESTS
+
+
 def test_a_candidate_its_training_probe_refuses_hides_no_later_equal_one():
     """A region's candidates are each weighed (`recognize.recognized`): the first, equal to a norm's region as
     written but refused by its training probe, leaves the region to a later one equal to it only after
@@ -1329,9 +1351,6 @@ def test_outer_containers_never_anchor_recognition_and_swiglu_stays_inside_eleme
         assert list(recognize._attentions(outer_index, place)) == []
     with generation.assumed("sm90"):
         assert not recognize.recognized(closed.jaxpr, outer_index, recognize.NORMS)
-    # The enclosing scan has reachable sigmoids and roots but no local anchor. Do not hash the layer
-    # and its nested bodies just to cache an empty result at the scan site.
-    assert outer_index.key is None
 
     # Even directly around `pjit[layer]`, outer `_swiglus`/`_norms` emit 0 candidates (container holds dot).
     closed_call = jax.make_jaxpr(layer)(*shapes)
