@@ -855,16 +855,13 @@ def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
     return hi - lo == 1 if at == "only" else hi - lo >= 2
 
 
-def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None],
-              works: Callable[[Work], Work] | None = None) -> Ending | Choice:
+def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> Ending | Choice:
     """`ending` (a conditional's arms' `Choice`, each of theirs) at the walk `walk` names for its own index
-    among its count's walks (`Ending.walk`), one of every step of the walk where it names none, its works
-    each mapped by `works` (an arm's past the arms' envelope, `_past_arm`) where given."""
+    among its count's walks (`Ending.walk`), one of every step of the walk where it names none."""
     if isinstance(ending, Choice):
-        arms = tuple(tuple(_rewalked(each, walk, works) for each in arm) for arm in ending.arms)
-        return Choice(arms, ending.weights)
-    moved = ending._replace(walk=None if ending.walk is None else walk(ending.walk))
-    return moved if works is None else moved._replace(ends=works(moved.ends), only=works(moved.only))
+        arms = tuple(tuple(_rewalked(each, walk) for each in arm) for arm in ending.arms)
+        return ending._replace(arms=arms)
+    return ending._replace(walk=None if ending.walk is None else walk(ending.walk))
 
 
 def _walked_at(walk: int | None, at: int) -> int | None:
@@ -877,13 +874,6 @@ def _unwalked(at: int) -> None:
     """No walk's index: a conditional's arms whose loops align with none of the others', their ends every
     step's."""
     del at
-
-
-def _past_arm(work: Work, *, arm: int, held: Sequence[Work], none: Work, taken: Callable) -> Work:
-    """`work`, an arm's walk's end trips', past the conditional's envelope of its arms' work outside their
-    walks (`none`, `taken` of `held`): that envelope with the arm's own work grown by it, less the envelope,
-    so an arm's ends ride with its own work, not another arm's (the review of K01-90)."""
-    return _past(taken([each + work if at == arm else each for at, each in enumerate(held)]), none)
 
 
 def _past(work: Work, base: Work) -> Work:
@@ -1684,20 +1674,17 @@ class _Counting:
             self.fixed = self.fixed + taken([trial.fixed for trial in trials])
         else:
             # Outside every loop the arms' work outside their walks enveloped (`taken`), and their walks' ends
-            # each arm's apart (`Choice`), past that envelope with its own arm's work alone (`_past_arm`),
-            # priced at its own loops' shares and trips and combined as the arms are: the most any arm takes
-            # where its data decides, weighed where a share's issue picks it (the reviews of K01-90 and
-            # K01-95: one arm's work with another's ends, two arms' ends added).
+            # each arm's apart beside its own work (`Choice`), priced at its own loops' shares and trips and
+            # combined as the arms are (the reviews of K01-90 and K01-95: one arm's work with another's ends,
+            # two arms' ends added).
             held = [trial.held() for trial in trials]
-            none = taken(held)
-            self.fixed = self.fixed + none
+            self.fixed = self.fixed + taken(held)
             if any(trial.endings for trial in trials):
                 walk = functools.partial(operator.add, len(self.walks)) if aligned else _unwalked
-                arms = tuple(tuple(_rewalked(ending, walk, functools.partial(_past_arm, arm=arm, held=held,
-                                                                            none=none, taken=taken))
-                                   for ending in trial.endings) for arm, trial in enumerate(trials))
+                arms = tuple(tuple(_rewalked(ending, walk) for ending in trial.endings) for trial in trials)
                 issued = self.shared.issued
-                self.endings.append(Choice(arms, None if index is not _ISSUED else (1 - issued, issued)))
+                self.endings.append(Choice(arms, tuple(held),
+                                           None if index is not _ISSUED else (1 - issued, issued)))
         # Arms walking as many loops each their walk loop by loop, a segment each where their launch states
         # its walk's segments (Train 1536's review, F4: two arms of two marked loops each folded to one walk,
         # which their two segments then refused); else their loops' mean, one walk.

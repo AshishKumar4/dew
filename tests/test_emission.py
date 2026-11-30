@@ -774,10 +774,10 @@ def test_a_rolled_scans_back_edges_issue_and_a_whole_unrolled_ones_none(unroll, 
 
 def test_a_barriered_value_holds_its_operands_registers_and_dies_at_its_last_reader():
     """A value an optimization barrier hands on is its operand's registers (`emission._ALIASES`), released at
-    the barrier's output's last reader: a 64 x 128 fp32 tile loaded, barriered and stored, then another loaded
-    and stored, holds one tile at most, 64 registers a thread, as the same walk unbarriered does (the review of
-    K01-95: the operand, read last by the barrier, held to the end beside the next tile); a store's old value,
-    which no equation reads, none (row 14187: each store read as a second tile)."""
+    the barrier's output's last reader: a 64 x 128 fp32 tile loaded, barriered and stored, then another
+    loaded and stored, holds one tile at most, 64 registers a thread, as the same walk unbarriered does (the
+    review of K01-95: the operand, read last by the barrier, held to the end beside the next tile); a store's
+    old value, which no equation reads, none (row 14187: each store read as a second tile)."""
     def live(barriered: bool) -> int:
         def body(out_gmem, first, second):
             del out_gmem

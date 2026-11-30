@@ -111,7 +111,10 @@ class Emitted:
 
         def corrected(role: Role, ending: "Ending | Choice") -> float:
             if isinstance(ending, Choice):
-                return ending.combined([sum(corrected(role, each) for each in arm) for arm in ending.arms])
+                held = [unit(work) for work in ending.held]
+                return (ending.combined([own + sum(corrected(role, each) for each in arm)
+                                         for own, arm in zip(held, ending.arms, strict=True)])
+                        - ending.combined(held))
             # A loop's steps a program: its segment's share of its walk's (a causal walk's masked tiles, one
             # trip a program where its whole ones walk many: Train 1536's review, F3), else the walk's.
             walked, segments = each, self.segments
@@ -173,12 +176,15 @@ class Ending(NamedTuple):
 
 class Choice(NamedTuple):
     """A conditional's arms' walk ends (`_Counting.cond`): each arm's endings (`Ending`, or a nested
-    conditional's) priced apart at its own loops' shares and trips (`Emitted.ended`), then combined as the
-    conditional's arms are (`combined`): the most any arm takes where its data decides which runs, so two
-    arms' ends never add (the review of K01-95); weighed by `weights` where a share's issue picks the arm
+    conditional's) priced apart at its own loops' shares and trips (`Emitted.ended`), beside the arm's own
+    work outside its walks (`held`), then combined as the conditional's arms are (`combined`), less their
+    work so combined (the launch's work outside its walks holds it): the most any arm takes where its data
+    decides which runs, so an arm's ends ride with its own work (the review of K01-90) and two arms' ends
+    never add (the review of K01-95); weighed by `weights` where a share's issue picks the arm
     (`Stated.issued`)."""
 
     arms: tuple[tuple["Ending | Choice", ...], ...]
+    held: tuple[Work, ...]
     weights: tuple[float, ...] | None = None
 
     def combined(self, prices: Sequence[float]) -> float:

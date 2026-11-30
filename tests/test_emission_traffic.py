@@ -708,7 +708,7 @@ def test_data_decided_arms_take_their_own_ends_never_two_arms_together():
             walk(trips, ends=first)
             walk(trips, ends=not first)
 
-        lax.cond(staged[1] > 0, functools.partial(arm, True), functools.partial(arm, False))
+        lax.cond(staged[1] > 0, functools.partial(arm, first=True), functools.partial(arm, first=False))
         _stored(staged, out)
 
     kernel = _row_kernel(body)
