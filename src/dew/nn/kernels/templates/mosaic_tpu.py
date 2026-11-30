@@ -237,6 +237,12 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # jax's Pallas TPU lowering): 256 elements of a 16-bit vector.
         return 128 * 4 // jnp.dtype(dtype).itemsize
 
+    def tiled_rows(self, dtype) -> int:
+        """The rows of `dtype` one tile of its memory layout holds, where a DMA's HBM rows start
+        (`copies_tiled_rows`): 8 sublanes of 32-bit words, packed, so 16 rows of a 16-bit dtype and 32 of an
+        8-bit one (Mosaic TPU's native tiling)."""
+        return 8 * 4 // jnp.dtype(dtype).itemsize
+
     def depths(self, dtype) -> tuple[int, ...]:
         # A step's depth in doublings of the MXU's side, widest first, as the launch this one replaced took
         # any dividing the contraction (a grid step's fixed cost spread over the deepest its VMEM holds): to
@@ -405,7 +411,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 # `gemm.mosaic_gpu._walked_rows`).
                 row_start, first, stored, column, *_ = place
                 staged = staging[output]
-                rows, unit = staged.shape[0] // 2, 8 * 4 // staged.dtype.itemsize
+                rows, unit = staged.shape[0] // 2, self.tiled_rows(staged.dtype)
                 start = pl.multiple_of(jnp.minimum(row_start, ref.shape[0] - rows), unit)
                 shift = pl.multiple_of(row_start - start, unit)
                 window, held = ref.at[pl.ds(start, rows), pl.ds(column, staged.shape[1])], staged.at[:rows]
