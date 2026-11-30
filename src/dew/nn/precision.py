@@ -1971,7 +1971,9 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
     can already hold a low word of the same shape and type (`residual`). It enters the same reduction;
     the tangent is the plain sum of both words' tangents (only the high word when there is no residual)."""
     floating = jnp.issubdtype(values.dtype, jnp.floating)
-    if residual is not None and (not floating or residual.shape != values.shape or residual.dtype != values.dtype):
+    if residual is not None and (
+        not floating or residual.shape != values.shape or residual.dtype != values.dtype
+    ):
         raise ValueError("a compensated sum's residual must share the shape and floating dtype of its values")
     if not floating:
         return jnp.sum(values, axes)
@@ -1979,7 +1981,8 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
 
 
 def _compensated(values: jax.Array, axes: tuple[int, ...], residual: jax.Array | None) -> jax.Array:
-    """The pair's rounded sum as one protected span, so the algebra pass cannot cancel its residual."""
+    """The pair's rounded sum, protected by `dew.nn.derivatives.declared_tangent` so the algebra pass
+    cannot cancel its residual."""
     wide = values.astype(at_least_fp32(values.dtype))
     low = jnp.zeros_like(wide) if residual is None else residual.astype(wide.dtype)
     return summed_total((wide, low), axes).astype(values.dtype)
