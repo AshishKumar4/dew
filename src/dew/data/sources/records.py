@@ -6,9 +6,10 @@ import itertools
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 from typing import BinaryIO, Protocol
 
 import grain.python as grain
@@ -197,6 +198,19 @@ class ShardReaders[K, P, V]:
                     ShardReaders._idled(-1)
             self._opened.clear()
             self._lock.notify_all()
+
+
+def write_array_record(path: Path, payloads: Iterable[bytes]) -> None:
+    """`payloads` written to a local ArrayRecord file at `path`, one record each in their order, the
+    file closed whether or not they all were: the shard an export and a cache fill each upload."""
+    from array_record.python.array_record_module import ArrayRecordWriter
+
+    writer = ArrayRecordWriter(str(path), "group_size:1")
+    try:
+        for payload in payloads:
+            writer.write(payload)
+    finally:
+        writer.close()
 
 
 class ArrayRecords:

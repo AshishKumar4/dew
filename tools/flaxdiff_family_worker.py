@@ -24,8 +24,10 @@ One thread and no XNNPACK: a reduction split over threads can sum in another ord
 
 import os
 
-os.environ["XLA_FLAGS"] = (os.environ.get("XLA_FLAGS", "") + " --xla_cpu_use_xnnpack=false"
-                           " --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1")
+from xla_flags import appended
+
+os.environ["XLA_FLAGS"] = appended(os.environ.get("XLA_FLAGS", ""), "--xla_cpu_use_xnnpack=false"
+                                   " --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1")
 
 import contextlib
 import functools

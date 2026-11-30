@@ -1,0 +1,10 @@
+{
+ "bytes": 9456501,
+ "license": "Apache-2.0",
+ "origin": "github",
+ "path": "70ea4b75e25bcb28ce4182a482a75315e46a11c2356c56120118073cc10c1792.npz",
+ "reference": "mamba_ssm 2.3.2.post1",
+ "repo": "AshishKumar4/dew-fixtures",
+ "revision": "store-1",
+ "sha256": "70ea4b75e25bcb28ce4182a482a75315e46a11c2356c56120118073cc10c1792"
+}

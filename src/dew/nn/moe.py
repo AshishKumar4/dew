@@ -69,6 +69,8 @@ from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, projection_flops
 from .gated_mlp import fuses_grouped
 from .kernels import formats, gemm, generation, projections
+from .kernels.router import ROUTER, RouterCase, routed
+from .kernels.selection import select
 from .precision import (
     at_least_fp32,
     capped_logits,
@@ -83,7 +85,7 @@ from .precision import (
     softplus,
 )
 from .protocols import ProjectionGroup, Routes, declared_groups
-from .sharding import declared
+from .sharding import automatic_axes, declared
 
 # 'softmax' normalizes a token's affinities over the experts (Mixtral,
 # Qwen3.5); 'sigmoid' scores each expert on its own (DeepSeek V3, GLM, Kimi,
@@ -512,22 +514,24 @@ class Router(nn.Module):
 
     def __call__(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None):
         logits = self.logits(x)
-        scores = self._activated(logits)
-        indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
-                                 (*scores.shape[:-1], self.top_k), routes)
-        # The load each expert took, for the step that balances the bias:
-        # written only when a caller opens the 'router' collection, and never
-        # into the tree init returns, where it is not a variable.
-        if not self.is_initializing():
-            self.sow(ROUTER_COLLECTION, ROUTER_INDICES, indices)
-            self.sow(ROUTER_COLLECTION, ROUTER_RAN, jnp.ones(indices.shape[:1], bool))
-            # The V2 balance loss reads the scores beside the choices.
-            self.sow(ROUTER_COLLECTION, ROUTER_SCORES, scores)
-            # The router z-loss squares each position's log partition.
-            self.sow(ROUTER_COLLECTION, ROUTER_LOG_Z, jax.nn.logsumexp(logits, axis=-1))
         if weighs_one(self.top_k, self.normalize_weights, self.weight_sum_min,
                       single_softmax=self.num_experts == 1 and self.score_function == 'softmax'):
             fixed_router(self.path, self.kernel)
+        case = RouterCase(whole=not automatic_axes(), plain=self._plain(tokens, media, routes, blocks),
+                          experts=self.num_experts, top_k=self.top_k, dtype=jnp.dtype(logits.dtype))
+        if select(ROUTER, case).kernel == 'fused':
+            # The softmax router's choice and weights in one launch (`kernels.router`).
+            weights, indices, scores = routed(logits, top_k=self.top_k, normalized=self.normalize_weights)
+            # What it chose by, stated as the unfused router states it (`selection`, a plain router's scores
+            # themselves): a capture of its choice reads that call (tests/selection_margins.py, train 1536's
+            # review), and a program computes nothing of it.
+            self.selection(scores)
+            self._sown(logits, scores, indices)
+            return weights * self.routed_scaling_factor, indices
+        scores = self._activated(logits)
+        indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
+                                 (*scores.shape[:-1], self.top_k), routes)
+        self._sown(logits, scores, indices)
         if (self.normalize_weights and self.score_function == 'softmax' and not self.bias_in_weights
                 and not self.weight_sum_min):
             weights = renormalized_softmax(logits, indices)
@@ -540,6 +544,28 @@ class Router(nn.Module):
                     total = jnp.maximum(total, self.weight_sum_min)
                 weights = weights / total
         return weights * self.routed_scaling_factor, indices
+
+    def _plain(self, tokens, media, routes: Routes | None, blocks) -> bool:
+        """Whether this call chooses as a softmax's top-k over its own scores and weighs the chosen by their
+        scores or renormalized over them, which the fused router computes (`kernels.router.ROUTER`): no
+        balancing bias (a media token's among them), expert groups, hash table, routing blocks, floor on a
+        renormalization or replayed choice."""
+        return (self.score_function == 'softmax' and not self.expert_bias and self.expert_groups == 1
+                and self.hash_vocab is None and self.routing_block is None
+                and not (self.normalize_weights and self.weight_sum_min) and routes is None
+                and tokens is None and media is None and blocks is None)
+
+    def _sown(self, logits, scores, indices) -> None:
+        """The load each expert took, for the step that balances the bias: written only when a caller opens
+        the 'router' collection, and never into the tree init returns, where it is not a variable; the V2
+        balance loss reads the scores beside the choices, and the router z-loss squares each position's log
+        partition."""
+        if self.is_initializing():
+            return
+        self.sow(ROUTER_COLLECTION, ROUTER_INDICES, indices)
+        self.sow(ROUTER_COLLECTION, ROUTER_RAN, jnp.ones(indices.shape[:1], bool))
+        self.sow(ROUTER_COLLECTION, ROUTER_SCORES, scores)
+        self.sow(ROUTER_COLLECTION, ROUTER_LOG_Z, jax.nn.logsumexp(logits, axis=-1))
 
     def _selected(self, scores, tokens, media, blocks):
         """The experts this router chooses on its own: `[..., top_k]`."""

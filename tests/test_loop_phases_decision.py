@@ -192,6 +192,24 @@ def test_a_configured_run_resumed_with_a_phase_appended_goes_on(tmp_path, predat
                     trainer={"steps": 3, "checkpoint_every": 1})
 
 
+
+def test_a_configured_run_saved_before_its_first_step_resumes_under_other_counts(tmp_path):
+    """A configured run saved before its first step (`steps` 0, its final checkpoint) trained no phase: its
+    checkpoint, one a Dew wrote before checkpoints recorded their phases' passes, binds no count, so a resume
+    under other counts goes on (train 1529's P-F2: its run's counts were read as the phases it trained, and
+    the resume was refused)."""
+    trained(run(tmp_path, STEPS, phased(tmp_path)), tmp_path, "unstepped",
+            trainer={"steps": 0, "checkpoint_final": True})
+    saved = list((tmp_path / "runs" / "unstepped").rglob("_CHECKPOINT_METADATA"))
+    assert saved, "the run saved no checkpoint of its step 0"
+    for written in saved:
+        metadata = json.loads(written.read_text())
+        del metadata["custom_metadata"]["training"]["phase_passes"]
+        written.write_text(json.dumps(metadata))
+    resumed, _ = trained(run(tmp_path, (2, 2), phased(tmp_path)), tmp_path, "unstepped",
+                         trainer={"steps": 1, "checkpoint_every": 1})
+    assert int(resumed.step) == 1
+
 def test_a_phased_run_with_a_theta_per_pass_keeps_its_rows_through_its_phases_and_resumes(tmp_path):
     """The phased run with a θ per later pass (`Loop.theta_passes`, rows for its largest count): its θ
     holds its rows through the phase of one pass, whose steps move none, and moves from the second; stopped

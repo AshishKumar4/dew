@@ -177,10 +177,13 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
     the reordering it costs. An equal term is one e-class and extraction prices a shared
     one once, so a value written twice is read once without a rule. The rules relate a new value to another
     the program holds or hoist a division past a broadcast or square root: a quotient by a value whose
-    reciprocal the program holds, `a / y` as `a (1/y)`, also for a held `integer_pow(y, -1)` and
-    for a clamped divisor. A quotient by a broadcast divisor can be hoisted to a per-row
+    reciprocal the program holds, `a / y` as `a (1/y)`, also for a held `integer_pow(y, -1)`. Admission
+    depends on the divisor's range facts, whether it was clamped, selected, or made another way. A quotient
+    by a broadcast divisor can be hoisted to a per-row
     reciprocal, `a / broadcast(y)` as `a * broadcast(y^-1)`, and a quotient by a root (directly or
     broadcast), `a / sqrt(v)` as `a rsqrt(v)` (merging into any sibling `rsqrt(v)` when present).
+    An explicit reuse arm runs at the compile point after AD, not in a transformable primal: otherwise
+    sharing can sum two large cotangents before the reciprocal's transpose scales either of them.
     Over benchmark_step's and the parallelism matrix's step programs (2026-11-05, bodies included) the
     only pattern of note was a divisor shared by several quotients (42 to 452 of 423 to 794 divisions a
     suite). A shared or hoisted reciprocal unguarded overflows where `a / y` is finite (a subnormal `y`),
@@ -348,7 +351,8 @@ fitted to them, and a rule set ships only with measured receipts.
   product a plain dot (row 8996); so a plain JAX program compiled through Dew runs the templates its products
   match (row 3450). A search that weighs a region's variants itself (row 9038's whole-layer search) reads them,
   over one `fusion.Index` a body, through `fusion.regions` (each product region as the pass finds it, before `fused_program` sets aside those an
-  attention or recurrence region holds; `fusion.eligible`, those it weighs, without them), `fusion.fewer` (every region of fewer of its stages, the region itself
+  attention or recurrence region holds; `fusion.eligible`, those it weighs beside the calls that excluded the
+  others), `fusion.fewer` (every region of fewer of its stages, the region itself
   not among them, in the order the pass weighs them, one walk with it), `fusion.analyzed` (the analysis the pass
   weighs a region by) and `fusion.product_form` (a product's form), and reads the pass's own choice through
   `fusion.decided` (its decision of a region, the analysis it priced it by held with it,
@@ -389,9 +393,10 @@ fitted to them, and a rule set ships only with measured receipts.
   make, its static arguments read from the region's own constants (an epsilon, a softcap, a mask's fill,
   which the kernels take as the program holds it), each choice the call takes tried, within the search's bounds
   (`REACH` equations from an anchor, `SPAN` a region, no barrier crossed, the first region one of whose
-  candidates is proven equal taken). A body without a local unclaimed anchor is answered before hashing.
+  candidates is proven equal taken). A body without a local unclaimed anchor does not search for candidates.
   Control-flow bodies are searched separately. Recognition reuses a body digest already proven safe for
-  whole-body reuse without adopting that cache's output or source locations (rows 5556, 13020). The region's
+  whole-body reuse, without adopting that cache's output or source locations (rows 5556, 13020). Otherwise
+  it reads the candidate regions directly: their decisions do not need a key for unrelated work. The region's
   equations and each candidate's declaration are traced over the same operands as one program and brought to
   a normal form
   (`normal_form.canonical`: nested programs inlined, constants of masks and divisors folded, a square a
@@ -1085,6 +1090,9 @@ class Rewrite:                        # one region's
   and the target it is priced for.
   Every layer of a stack and every compile of one step (the planner's candidates, a resumed run's
   relowering) take the first derivation, spliced into each program apart.
+  In-process body keys assign opaque parameters their slots while normalizing ordered parameter trees,
+  without a second walk of the same tuples. Unordered parameters are sorted before slots are assigned;
+  identities, const-free admission and the stored derivation digest are unchanged.
 - `passes` is the seam's switch. `ALGEBRA` lives in JAX's trace context, so every jit and every executable map
   that keys on `trace_context` (jit's own, `OuterProgram.key_of`) retraces when it changes: a program already held
   never runs a form traced under another switch or priced for another target. The gate opens it per arm: off for
@@ -1402,6 +1410,11 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   scaled readout carries the score's exponent through the chunk weight and corrected value before landing.
   A subnormal static reader scale stays in the scaled sum of its memory, momentum and local reads;
   the token replay likewise carries it into the whole contraction.
+- Scaled sums align broadcast operands through `dew.nn.sharding.placed_alike` on Explicit meshes. Independent
+  splits on different dimensions survive together; without an Explicit split, the decay keeps its own
+  shape until it meets the value. Scaled arithmetic widens operands before taking pending sums: a float32
+  partial sum uses float64 so its collective cannot overflow before the decay or scale reduces it. JAX
+  transposes those reshardings outside the nonlinear derivative, back to the original operands.
 - The rule sets derivation needs beside §6.4's:
   - `decoupled`: dependent reductions split with correction terms; a running maximum chosen by `range`;
     log-sum-exp and moment merges;

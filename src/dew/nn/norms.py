@@ -428,7 +428,8 @@ def row_shift(x: jax.Array, axes, *, mask: jax.Array | None = None) -> jax.Array
     takes from its rows before their statistics (`_Shifted`), which a layer norm does not change, so a row
     whose mean dwarfs its spread rounds as a row near zero does (`[2^24, 2^24 + 2]` is `[-1, 1]` over the
     root of its variance and epsilon; its statistics read unshifted, `[0, 2]` over another). The one shift
-    of Dew's layer norm and of the kernels that compute one (`dew.nn.kernels.titans.layer_normed`)."""
+    of Dew's layer norm and of the kernels that compute one
+    (`dew.nn.kernels.recurrence_inner.layer_normed`)."""
     wide = jnp.promote_types(x.dtype, jnp.float32)
     return jax.lax.stop_gradient(jnp.mean(x, axis=axes, keepdims=True, dtype=wide, where=mask))
 

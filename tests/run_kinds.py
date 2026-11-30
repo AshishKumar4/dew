@@ -197,9 +197,9 @@ def scalars(run: Path) -> dict[int, dict[str, float]]:
 
 def trained(run: RunConfig, root: Path, name: str, lowering: LowerTarget | None = None, **fields):
     """`run` trained one step from Python (`prepare().train`) over a mesh of four data shards by two
-    fsdp shards, its trainer the fields given, over its defaults here: its state, and its step's
-    scalars; lowered for `lowering` in place of training where given (`Prepared.lower`), which ends by
-    raising."""
+    fsdp shards, its trainer the fields given, over its defaults here: its state, and its first step's
+    scalars (None for a run of no step); lowered for `lowering` in place of training where given
+    (`Prepared.lower`), which ends by raising."""
     given = fields.pop("trainer", {})
     # One step, where the fields name no length of their own.
     length = {} if {"steps", "epochs", "tokens", "examples"} & set(given) else {"steps": 1}
@@ -211,7 +211,8 @@ def trained(run: RunConfig, root: Path, name: str, lowering: LowerTarget | None 
     if lowering is not None:
         prepared.lower(name, lowering)
     state = prepared.train(name)
-    return state, scalars(root / "runs" / name)[1]
+    logged = scalars(root / "runs" / name)
+    return state, logged[1] if int(state.step) else None
 
 
 def masked(root: Path, drawn: bool) -> RunConfig:

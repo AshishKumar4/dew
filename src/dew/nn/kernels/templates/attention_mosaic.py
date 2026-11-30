@@ -779,6 +779,7 @@ class MosaicForward(_Mainloop[Tiles]):
                     and self.resident(ba, candidate, target) == base_resident):
                 return candidate
         return config
+
     def price_config(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
                      issued: bool = False) -> float | None:
         """Price `config`'s main launch on `target` (`cost.launch_seconds` over `emission.work_of`), traced
@@ -820,7 +821,6 @@ class MosaicForward(_Mainloop[Tiles]):
         # where one is uncounted or under control flow, its price unknown.
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
-        resident = self.resident(ba, config, target)
         # Its walk's softmax waits on a step's logits' products and its values' product on the softmax
         # (`cost.launch_seconds`' `serial`), where measured so: warpgroup MMA's products from shared memory
         # (a GH200's forward, M-NA-41d; each of the three cells M-FS-99 timed faster at the tiles the sum
@@ -829,9 +829,12 @@ class MosaicForward(_Mainloop[Tiles]):
         query = ba.arguments["query"]
         family = self._named(target.generation, query.dtype, query.shape[1]).get(config.family)
         serial = isinstance(family, mosaic_sm90.WgmmaIssuer)
+        # Each launch at the residency its plan holds (`resident`) where its compile can hold it, else at what
+        # it can (`emission.resident_at`; row 14308, half of M-NA-60's miss).
+        planned = self.resident(ba, config, target)
         return sum(cost.launch_seconds(launched.work, emission.launch_programs(kernel), target,
-                                       resident=resident, warps=launched.warps if issued else 0.0,
-                                       serial=serial)
+                                       resident=emission.resident_at(kernel, planned, target),
+                                       warps=launched.warps if issued else 0.0, serial=serial)
                    for kernel, launched in found)
 
     def _choose_consumers(self, ba: tokamax.BoundArguments, candidates: list[Tiles], *,
@@ -2002,8 +2005,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """The one launch or the two `candidates` hold whose launches the cost model prices least
         (`price_config`), a candidate it cannot price whole never the cheaper beside one it can, as
         `dew.algebra.cost.cheaper` reads it: one whose work the target prices no rate of (`cost.units`'
-        unpriced: a GPU stating no `global_reduction_bytes_per_clock` beside the fused launch's dQ adds), or
-        one of whose launches' registers its model holds past their cap (`_launch_models`), whose spills no
+        unpriced: a GPU stating no `global_reduction_requests_per_clock` beside the fused launch's dQ adds),
+        or one of whose launches' registers its model holds past their cap (`_launch_models`), whose spills no
         rate prices (an H100's two launches at 128 x 64 one consumer, model 331 at a budget of 248: its dQ
         took 248 registers and 696 bytes of stack, refused, where the fused one certified). Stored beside the
         verdicts so a warm start traces nothing to price (`_choice_key`, `tuning.stored_choice`); one whose
@@ -2064,7 +2067,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             launches = self._launch_models(ba, config, target) if budgeted else ()
             unpriced = any(registers > model.cap(1) for _, registers, model in launches)
             # Each kernel at its launch's residency: the dQ launch's kernels `DQ_KERNEL`'s, the rest the
-            # dK/dV launch's, its model the last; the launch's on a family that budgets no registers.
+            # dK/dV launch's, its model the last; the launch's on a family that budgets no registers; each
+            # where its compile can hold it, else at what it can (`emission.resident_at`, row 14308).
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
@@ -2074,7 +2078,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 work = launched.work
                 dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
                 total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
-                                             resident=residency[dq])
+                                             resident=emission.resident_at(kernel, residency[dq], target))
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total

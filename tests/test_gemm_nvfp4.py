@@ -1109,18 +1109,37 @@ def test_a_packed_nvfp4_prefill_finishing_its_scale_lowers_for_cuda(gpu):
 
 
 def test_packed_rows_supported_reads_bundle_fragment_name():
-    """`packed.rows_supported` checks `family.name` prefix in `bits.NVFP4_BFLOAT16.fragments` and
-    `hooks._epilogue_layout` reads the issuing GPU bundle's `family.layout` directly (row 12038)."""
+    """`packed.rows_supported` checks `family.name` prefix in `bits.NVFP4_BFLOAT16.fragments` (row 12038)."""
     from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.gemm import hooks, packed
+    from dew.nn.kernels.templates.gemm import packed
 
     sm90_bundles = bundles.groups("sm90", jnp.bfloat16, stated=True)[0]
-    sm80_bundle = bundles.of("sm80", jnp.bfloat16)
     assert all(packed.rows_supported(family) for family in sm90_bundles)
-    assert not packed.rows_supported(sm80_bundle)
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("sm90")) == sm90_bundles[0].layout
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("sm80")) == sm80_bundle.layout
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("v5e")) is None
+    assert not packed.rows_supported(bundles.of("sm80", jnp.bfloat16))
+
+
+def test_a_hooks_admission_traces_its_epilogue_in_its_issuing_bundles_layout():
+    """A hook asked whether a launch takes it (`hooks.hook_lowers`) is traced in the accumulator register
+    layout its launch's issuing bundle holds it in (`quantized.epilogue_register_layout`, which an encoding
+    epilogue lowers by): an H100's wgmma bundle's, an A100's mma.sync bundle's, and a TPU core's none (row
+    12038; Train 1529's review, K-F2: the bundle resolved once)."""
+    from dew.nn.kernels.templates import bundles
+    from dew.nn.kernels.templates.gemm import hooks, quantized
+
+    seen = {}
+
+    def recording(name):
+        def hook(acc):
+            seen[name] = quantized.epilogue_register_layout()
+            return acc
+
+        return hook
+
+    tile = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    for name in ("sm90", "sm80", "v5e"):
+        assert hooks.hook_lowers(recording(name), (tile,), generation.gpu_target(name))
+    assert seen == {"sm90": bundles.groups("sm90", jnp.bfloat16, stated=True)[0][0].layout,
+                    "sm80": bundles.of("sm80", jnp.bfloat16).layout, "v5e": None}
 
 def test_e8m0_bit_form_is_exact():
     """`E8M0_SCALE_FORM` is exact on every byte under high-byte noise, and `MxFp8.decoded` handles subnormal

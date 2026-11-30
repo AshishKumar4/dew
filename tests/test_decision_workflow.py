@@ -28,6 +28,7 @@ from scenario_contract import (
     assert_samples_from_its_cached_programs,
     assert_steps_finite,
     covering,
+    sampling_process,
 )
 
 import dew
@@ -342,7 +343,10 @@ def test_the_workflows_resumed_run_ends_on_its_uninterrupted_run_from_its_compil
 def test_the_workflows_task_answers_from_its_compiled_programs(backbone, tmp_path):
     """A repeated run reuses its compiled programs, sampling (testing.md's contracts): the `ONCE` cell's task
     answering its request (`answered`) twice in fresh processes over one persistent cache
-    (`assert_samples_from_its_cached_programs`)."""
-    run, _ = recorded(ONCE, backbone, tmp_path).trained()
-    assert_samples_from_its_cached_programs("test_decision_workflow", "answered", dataclasses.asdict(ONCE),
-                                            str(run), root=tmp_path)
+    (`assert_samples_from_its_cached_programs`), the first's process started beside the run it answers from,
+    its imports run while the run trains (`sampling_process`)."""
+    with sampling_process() as first:
+        run, _ = recorded(ONCE, backbone, tmp_path).trained()
+        assert_samples_from_its_cached_programs("test_decision_workflow", "answered",
+                                                dataclasses.asdict(ONCE), str(run), root=tmp_path,
+                                                first=first)
