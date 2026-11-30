@@ -73,7 +73,8 @@ def _staged_swizzle(shape: tuple, dtype) -> int | None:
     """A block's swizzle where its rows are wider than the widest swizzle but no whole number of them (160
     bf16 columns: 320 bytes), the widest its columns take (`swizzling.swizzle_for`: 64 bytes there);
     inference's own (None) for every block it staged before, a row of whole widest swizzles or one narrower
-    than one."""
+    than one. Chosen only where the launch states no block's swizzle (`streams`' `swizzles`): a product's
+    partner a launch stages at its own swizzle may need this one's (the review of K01-97, row 14431)."""
     widest = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES)
     if shape[-1] <= widest or shape[-1] % widest == 0:
         return None
@@ -171,7 +172,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         allocated = {name: gathered_rows.ring(shape, dtype, stages, consumers=consumers) if name in gathered
                      else ring(shape, dtype, stages, consumers=consumers, multicast=name in multicast,
-                               swizzle=(swizzles or {}).get(name, _staged_swizzle(shape, dtype)),
+                               swizzle=(swizzles or {}).get(name, None if swizzles else
+                                                            _staged_swizzle(shape, dtype)),
                                copies=(copies or {}).get(name, 1))
                      for name, (shape, dtype) in blocks.items()}
         # The streams `joined` names, one barrier pair between them (`rings.joined`), in the place of its
