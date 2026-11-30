@@ -22,7 +22,7 @@ import types
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack
 
 import jax
 import numpy as np
@@ -1494,7 +1494,7 @@ def trace_context() -> TraceContext:
                        key=lambda pair: (pair[0].name, id(pair[0])))
     entry = sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr))
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
-            cast(tuple, stated(nn.get_logical_axis_rules())),
+            tuple(map(stated, nn.get_logical_axis_rules())),
             tuple(sorted((name, value) for name, value in os.environ.items() if name.startswith("DEW_"))),
             deterministic_ops_requested())
 

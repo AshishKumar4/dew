@@ -617,7 +617,7 @@ written takes (train 1515's P8-F1). Set, it is a context variable every held dec
 (`options.trace_context`)."""
 
 
-def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> Hashable:
+def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> tuple:
     """`choice_context()` reusing a precomputed `base_context()` while reading live `refusal_snapshot()`."""
     if base is None:
         return choice_context()
@@ -627,7 +627,7 @@ def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> Hashable
     return derive_ctx, (trace_ctx, report.refusal_snapshot())
 
 
-def choice_context() -> Hashable:
+def choice_context() -> tuple:
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
     the derivation's (`derive.context`: the mesh, the target priced for, the numerics and precision) beside
@@ -639,7 +639,7 @@ def choice_context() -> Hashable:
     return derive.context(), held_context()
 
 
-def _identity(jaxpr: jcore.Jaxpr, region: Region) -> Hashable:
+def _identity(jaxpr: jcore.Jaxpr, region: Region) -> tuple:
     """A product region's structure (`program.structure`'s, the algebra's windows' key): all its call reads
     of it (`_replayed` takes its constants as inputs, and its literals by their values)."""
     from dew.algebra import program

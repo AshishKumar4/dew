@@ -165,7 +165,7 @@ def _data(value) -> str:
         if id(part) in visited:
             continue
         visited.add(id(part))
-        if isinstance(part, jax.Array) or callable(part) and not isinstance(part, type):
+        if isinstance(part, jax.Array) or (callable(part) and not isinstance(part, type)):
             raise _Unstated
         if isinstance(part, Mapping):
             pending.extend(x for entry in part.items() for x in entry)
@@ -194,17 +194,20 @@ def _reader(name: str, args: tuple) -> Callable | None:
 def _storable(reads: _facts.Facts) -> tuple | None:
     stored = []
     try:
-        for (name, (args, named)), (_, answer) in reads.items():
-            if named or _reader(name, args) is None:
-                return None
-            stored.append((name, args, _data(answer)))
+        for key, (_, answer) in reads.items():
+            match key:
+                case (str(name), (tuple() as args, ())):
+                    if _reader(name, args) is not None:
+                        stored.append((name, args, _data(answer)))
+                        continue
+            return None
     except _Unstated as rejected:
         _log.debug("fusion price facts not kept: %s", rejected)
         return None
     return tuple(sorted(stored))
 
 
-def _restored(found: object) -> RegionDecision | None:
+def _restored(found: tuning.Rebuilt) -> RegionDecision | None:
     from dew.algebra.fusion import RegionDecision
     from dew.nn.kernels.fused_gemm import Analysis
 
