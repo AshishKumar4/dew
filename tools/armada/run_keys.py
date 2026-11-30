@@ -121,20 +121,36 @@ def cache_key(common: str, name: str, split: str, depends: list[str],
     train re-keyed its split files and reran them cold, row 2000).
     A check-1 site's judge is keyed by its test, its inputs its map tasks' with its own (`site_inputs`): the
     site's key; a map task's, by its seeds besides (`sites`). The inputs as `reading` finds them: the keys of
-    one reading read each input once, however many rows name it."""
+    one reading read each input once, however many rows name it. The parts it hashes are `key_parts`'."""
+    return hashed(common, key_parts(name, split, depends, reading))
+
+
+def hashed(common: str, parts: Sequence[tuple[str, bytes]]) -> str:
+    """The key of a row whose run shares `common` and whose own `parts` are these (`key_parts`)."""
     digest = hashlib.sha256(common.encode())
+    for _, part in parts:
+        digest.update(part)
+    return digest.hexdigest()
+
+
+def key_parts(name: str, split: str, depends: list[str],
+              reading: Reading | None = None) -> list[tuple[str, bytes]]:
+    """What a row's key (`cache_key`) hashes beside what every row's run shares, in its order, each part
+    named: each input by its path (`inputs`, its path and what `reading` finds of it), a test node by `node`,
+    a whole file's run apart by `apart`, a check-1 site by `site`, and a group by `group` (its split, and for
+    a cut group the tests split.py cuts into it and those the record names for the file). The names are what a
+    lookup that misses says changed (`first_changed`)."""
     reading = Reading() if reading is None else reading
     # A test node's (`file::test`) inputs are its file's, the node named beside them.
-    for path in inputs(grading.owning(name), depends):
-        digest.update(path.encode() + reading.part(path))
+    parts = [(path, path.encode() + reading.part(path)) for path in inputs(grading.owning(name), depends)]
     if "::" in name:
-        digest.update(name.encode())
+        parts.append(("node", name.encode()))
     if not split:
         # A whole file's run is its own process's (ci.py's `task`): a green run beside others, which may
         # have passed on what they left in it, is none of its (row 3924's review).
-        digest.update(APART)
+        parts.append(("apart", APART))
     if session.SITE.fullmatch(split):
-        digest.update(split.encode())
+        parts.append(("site", split.encode()))
     elif split and split != COLLECT:
         # A process variant's (`varied`) by its name beside its cut's tests; a whole file's variant, its name.
         # And every test its record names for the file: one it drops joins a group by the collection alone
@@ -142,8 +158,32 @@ def cache_key(common: str, name: str, split: str, depends: list[str],
         cut = cut_of(split)
         evenly = prepares.prepared_group(split, VARIED)
         held = [members(name, cut, reading, evenly=evenly), reading.named(name)] if cut else []
-        digest.update(split.encode() + (json.dumps(held).encode() if cut else b""))
-    return digest.hexdigest()
+        parts.append(("group", split.encode() + (json.dumps(held).encode() if cut else b"")))
+    return parts
+
+
+def part_digests(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
+    """Each named part's digest, in its order, as a record keeps them (`record`) and a miss compares them
+    (`first_changed`)."""
+    return {name: hashlib.sha256(part).hexdigest()[:16] for name, part in parts}
+
+
+def first_changed(kept: Mapping[str, str] | None, now: Mapping[str, str]) -> str:
+    """The name of the first part of `now` (parts' digests in their order, `part_digests`) whose digest is not
+    the one a record `kept`, or else the first part `kept` holds that `now` lacks: what a row's lookup that
+    missed found changed since its last run (ci.py's `green_record`), so the inputs that rerun rows are named
+    from data (Main, 2026-11-30: 1.2M of 2.3M seconds run in nine trains had no change found for them).
+    `unrecorded` where the record kept none."""
+    if kept is None:
+        return "unrecorded"
+    return next((name for name, found in now.items() if kept.get(name) != found),
+                next((name for name in kept if name not in now), "unrecorded"))
+
+
+SHARED_PARTS: dict[str, dict[str, str]] = {}
+"""What every row's run shares (ci.py's `shared`, `lane_inputs`, `prepare_shared`), by its hash: its parts'
+digests (`part_digests`), which a record keeps beside its own (`record`) for a lookup that finds no run on
+these shared inputs to name the part that changed."""
 
 
 def inputs(name: str, depends: list[str]) -> list[str]:
@@ -485,10 +525,14 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
         if row_["exitCode"] == 0 and file not in executed:
             continue
         green = row_["exitCode"] == 0 and ran["depends"] is not None
+        # Its key's parts, kept by their digests, so a later lookup that misses names the part that changed: a
+        # green run's here, a red run's only once its epoch is revoked below, so no input it cannot read stops
+        # the revocation (review: a red's open of an unreadable file raising here left the green standing).
+        split = parsed_row(row_["name"])[2]
+        parts = key_parts(name, split, ran["depends"]) if green else None
         # A group of a file the durations record does not wholly name (`unkeyed`, split.py) keeps no key: the
         # plan, which cuts by the record alone, may cut the file otherwise (`session.cut`).
-        key = (cache_key(common, name, parsed_row(row_["name"])[2], ran["depends"])
-               if green and file not in unkeyed else None)
+        key = hashed(common, parts) if green and file not in unkeyed and parts is not None else None
         # A red run begins the row's next epoch first, so every green run recorded before it stands no
         # more (`epoch`); a green one keeps the epoch it ran in, begun where the row has none, or none where
         # neither was read or written.
@@ -509,9 +553,13 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
             continue
         elif current is None:
             current = begun(python, row_["name"], held, common, token, fresh_only=True, until=until)
+        if parts is None and ran["depends"] is not None:
+            parts = key_parts(name, split, ran["depends"])
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
         body = json.dumps({"key": key, "why": stated,
                            "depends": ran["depends"], "row": row_, "reads": ran["reads"],
+                           "parts": None if parts is None else part_digests(parts),
+                           "shared": SHARED_PARTS.get(common),
                            **({"read": read} if ran["depends"] is None and read is not None else {}),
                            "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
                            "epoch": current}).encode()
@@ -521,8 +569,7 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
             written(record_key(python, row_["name"], held), token, body, until=until)
             # The run of exactly these inputs, kept by their key (`green_key`): a green one, or a red one,
             # which replaces a green row of the same inputs so no later run reuses it (a flaky red).
-            ran_on = key if key is not None else None if ran["depends"] is None or green else cache_key(
-                common, name, parsed_row(row_["name"])[2], ran["depends"])
+            ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
             if ran_on is not None:
                 written(green_key(python, row_["name"], held, ran_on), token, body, until=until)
             if key is not None and row_["name"] not in unnamed:
