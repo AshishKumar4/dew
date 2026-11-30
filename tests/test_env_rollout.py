@@ -248,7 +248,7 @@ def test_ppo_split_step_preserves_whitening_draws_and_mid_window_resume(tmp_path
     one-step sequences of advantages [1, 3] do not collapse to [0, 0] in singleton microbatches), draws
     identical per-example entropy noise, adds no forward-to-backward residuals to a microbatch's loss over
     the same rows unsplit, and resumes mid-window from its stored `batch_statistics`."""
-    from jax._src.ad_checkpoint import saved_residuals
+    from model_support import saved_past_arguments
     from rl_split_support import assert_mid_window_resume, recorded_step_tapes
 
     from dew.distributed.placement import MeshSpec
@@ -297,9 +297,8 @@ def test_ppo_split_step_preserves_whitening_draws_and_mid_window_resume(tmp_path
                         checkpoints=None, tracker=None).initial_state()
         loss, (variables, *rest) = traced_loss(objective, state, split, split)
         rows = jax.tree.map(lambda leaf: leaf[:2], batch_a)
-        saved = saved_residuals(lambda held: loss(held, rows, *rest)[0], variables)
-        return sorted((tuple(aval.shape), str(aval.dtype)) for aval, source in saved
-                      if not source.startswith("from the argument"))
+        saved = saved_past_arguments(lambda held: loss(held, rows, *rest)[0], variables)
+        return sorted((tuple(aval.shape), str(aval.dtype)) for aval in saved)
 
     assert residuals(2) == residuals(1)
 

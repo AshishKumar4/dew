@@ -212,3 +212,37 @@ def test_an_unscanned_decoder_banks_one_layer_at_a_time():
         identical(scores(unscanned, hosted, tokens, indices, media),
                   scores(unscanned, resident, tokens, indices, media))
         assert source.reads == [(site.namespace, (index,)) for index in range(4)]
+
+
+def test_a_runs_packed_weights_bank_field_by_field_as_records():
+    """A run's layers holding packed NVFP4 weights, records whose fields no key of the tree names, bank
+    each field stacked over the layers, the record kept (`banks.banked`), as an array leaf banks."""
+    import numpy as np
+
+    from dew.inference.banks import banked
+    from dew.nn.kernels.formats import NvFp4
+
+    def layer(value: int) -> dict:
+        packed = NvFp4(words=np.full((4, 2), value, np.uint32), scales=np.full((4, 1), value, np.uint8),
+                       scale=np.float32(value))
+        return {"mlp": {"packed": packed, "bias": np.full((4,), value, np.float32)}}
+
+    tree = banked({"layers_0": layer(1), "layers_1": layer(2)}, [DecoderBank((), StackView(((0, 2),)))],
+                  lambda rows, path: np.stack(rows))
+    bank = tree["layers_0_1"]["mlp"]
+    assert set(tree) == {"layers_0_1"} and isinstance(bank["packed"], NvFp4)
+    np.testing.assert_array_equal(bank["packed"].scale, [1, 2])
+    np.testing.assert_array_equal(bank["packed"].words[:, 0, 0], [1, 2])
+    np.testing.assert_array_equal(bank["bias"][:, 0], [1, 2])
+
+
+def test_a_collection_banked_for_some_runs_holds_nothing_of_the_others():
+    """A store banked by run whose input quantization scales the layers of one run alone holds that
+    collection banked, its other runs holding nothing of it (`banked_collections`), as
+    `InputQuantization.declared` declares scales for the sites it quantizes."""
+    from dew.nn.backbones.decoder_stack import banked_collections
+
+    bank = {"attn": {"kernel": jnp.zeros((2, 4, 4))}}
+    variables = {"params": {"layers_0_1": bank, "layers_2_3": bank},
+                 "quantization": {"layers_0_1": {"attn": {"input_scale": jnp.ones((2,))}}}}
+    assert banked_collections(((0, 2), (2, 2)), variables) == ("params", "quantization")
