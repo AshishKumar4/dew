@@ -250,12 +250,11 @@ class _FitAnalysis:
         # The pinned JAX may rebox one trace with the same equations but different attached values.
         # Identity IDs remain valid only while the recorded owner is alive; binders and graph must match.
         key = id(body.eqns), id(body.outvars), tuple(body.constvars), tuple(body.invars)
-        if (previous := self.wrapped.get(key)) is None:
-            found = _BodyAnalysis()
-            self.wrapped[key] = body
-        else:
-            found = self.bodies[previous]
+        previous = self.wrapped.get(key)
+        found = _BodyAnalysis() if previous is None else self.bodies[previous]
         self.bodies[body] = found
+        if previous is None:
+            self.wrapped[key] = body
         return found
 
 
