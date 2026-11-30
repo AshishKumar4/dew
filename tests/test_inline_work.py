@@ -400,22 +400,26 @@ def test_a_reduction_no_lane_takes_makes_no_request_whatever_its_address():
     assert _counted(body).global_reductions == 0
 
 
-@pytest.mark.parametrize(("name", "dtype", "requests"), [
-    ("sm90", jnp.float32, 2048), ("sm80", jnp.float32, 2048), ("sm90", jnp.bfloat16, 1024)])
-def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instruction(name, dtype, requests):
+@pytest.mark.parametrize(("name", "dtype", "lane_bytes"), [
+    ("sm90", jnp.float32, 8), ("sm80", jnp.float32, 4), ("sm90", jnp.bfloat16, 4)])
+def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instruction(name, dtype, lane_bytes):
     """Mosaic GPU's atomic add of a 64 x 128 accumulator (a wgmma's on sm90, an mma.sync's on sm80) into a
     strided view of its buffer, read from the code the fork emits (`inline_work.atomic_store_work`): each
     warp instruction reaches eight sectors, a row's four lanes' words half of one (M-NA-66r-gh200's eight a
-    instruction, its 35.7 GB's 2.23G requests), an fp32 element a lane, a bf16 pair a lane (one `.v2.bf16`
-    of 32 bits); its bytes once, an issue slot a lane an instruction (row 14289)."""
+    instruction, its 35.7 GB's 2.23G requests). An sm90 fp32 add moves two words per lane in `.v2.f32`; an
+    sm80 fp32 add moves a scalar and a bf16 add moves a pair in 32 bits. Each byte moves once, with one issue
+    slot per lane per instruction (row 14289).
+    """
     with generation.assumed(name):
         layout = (fragmented_array.WGMMA_LAYOUT if name == "sm90"
                   else MMALayouts.for_shape(jnp.dtype(jnp.float32), 64, 128).acc)
         work = inline_work.atomic_store_work(layout, (64, 128), dtype, (64, 128), (1024, 1), 0, ADD,
                                              optimized=False)
-    pairs = 2 if dtype == jnp.bfloat16 else 1
-    assert work == Work(global_reductions=requests, device_bytes=64 * 128 * jnp.dtype(dtype).itemsize,
-                        control=64 * 128 / pairs)
+    moved = 64 * 128 * jnp.dtype(dtype).itemsize
+    lane_issues = moved // lane_bytes
+    requests = lane_issues // 32 * 8
+    reductions = {"pair_reductions" if lane_bytes == 8 else "global_reductions": requests}
+    assert work == Work(device_bytes=moved, control=lane_issues, **reductions)
 
 
 def test_a_launch_contexts_copy_counts_under_its_branch_and_loop():
