@@ -936,7 +936,8 @@ def test_provisional_fact_reads_reach_enclosing_records_only_when_replayed():
         with _facts.recording(alone=True) as provisional:
             with _facts.recording() as inner:
                 answer = report.refusals_of("a launch in a provisional price")
-        assert not outer and inner == provisional
+        assert not outer and inner.keys() == provisional.keys()
+        assert [read[1] for read in provisional.values()] == [answer]
         _facts.replay(provisional)
     assert outer.keys() == inner.keys()
     assert [read[1] for read in outer.values()] == [answer]
@@ -956,7 +957,7 @@ def _price_process(directory):
     tensors = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
     index = fusion.Index(jax.make_jaxpr(projection)(*tensors))
     (region,) = fusion.regions(index)
-    with (generation.assumed("NVIDIA GH200"), tuning.verdicts_kept_in(directory),
+    with (generation.assumed(generation.gpu_target("NVIDIA GH200")), tuning.verdicts_kept_in(directory),
           patch.object(report, "_sealed_key", lambda key: repr(key())),
           patch.object(fusion, "analyzed", wraps=fusion.analyzed) as analyzed):
         stated = options.price_context()

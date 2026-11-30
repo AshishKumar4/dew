@@ -36,7 +36,7 @@ from dew import _cache, _facts, _stated, algebra, communicators
 from dew._devices import xla_flag
 from dew._facts import Facts, stated, traced_fact
 from dew._stated import Unestablished
-from dew.nn.kernels.generation import route_marks, withdrawn
+from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
 from dew.telemetry.compiles import Span, spanning
@@ -1498,7 +1498,12 @@ def trace_context() -> Hashable:
 
 @dataclasses.dataclass(frozen=True)
 class PriceContext:
-    """Place and selector state a shape-only price can name across processes. Not an executable key."""
+    """An across-process price context, not an executable key.
+
+    JAX states are named typed values, including manual axis sizes; mesh gives axis types and devices.
+    Placement holds logical links and parameter layouts. Assumption holds generation and lowering mode.
+    Selector holds named compiler and certification options; environment holds Dew's variable values.
+    """
 
     jax_states: tuple
     mesh: tuple
@@ -1510,7 +1515,6 @@ class PriceContext:
     deterministic: bool
 
 
-_NO_CONTEXT = contextvars.Context()
 _UNSET_CONTEXT = object()
 
 
@@ -1520,18 +1524,24 @@ def price_context(*, _trace: Hashable | None = None) -> PriceContext | None:
     The optional trace snapshot is the process price's already captured one. No refusal registry keys
     this state: a saved price re-asks the launch facts that its own trace read.
     """
+    return _price_context_from(trace_context() if _trace is None else _trace)
+
+
+@functools.lru_cache(maxsize=64)
+def _price_context_from(trace: Hashable) -> PriceContext | None:
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import report
 
-    traced, mesh, placement, scoped, axes, environ, deterministic = trace_context() if _trace is None else _trace
+    traced, mesh, placement, scoped, axes, environ, deterministic = trace
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
-    settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, report._CERTIFYING, report._TARGETED,
-                report._PULLED, report._FORM, report._FOR_DEVICES, report._KERNELS_READ)
-    if any(variable not in settings and _NO_CONTEXT.run(variable.get, _UNSET_CONTEXT) is not value
-           for variable, value in scoped):
-        return None
+    settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
+    unknown = [(variable, value) for variable, value in scoped if variable not in settings]
+    if unknown:
+        empty = contextvars.Context()
+        if any(empty.run(variable.get, _UNSET_CONTEXT) is not value for variable, value in unknown):
+            return None
     active = dict(scoped)
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
@@ -1553,6 +1563,9 @@ def _price_state(value):
         return value
     if isinstance(value, enum.Enum):
         return type(value).__module__, type(value).__qualname__, value.name
+    if isinstance(value, Assumption):
+        # Target capacities and rates have their own key; this slot states only the lowering mode.
+        return ("assumption", value.generation, value.interpreted, value.portable)
     if isinstance(value, jax_core.AxisEnv):
         return ("axis environment", _price_state(value.axis_sizes), _price_state(value.spmd_axis_names),
                 _price_state(value.explicit_mesh_axis_names))
