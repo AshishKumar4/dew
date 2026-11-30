@@ -848,13 +848,13 @@ def test_a_fresh_process_still_selects_when_the_choice_store_cannot_be_written(t
     hits, _ = _fresh_prices(tmp_path)
     assert hits == 0 and not (tmp_path / "certified sm90.json").exists()
 
+
 def test_a_failed_store_read_does_not_let_a_new_price_replace_the_file(tmp_path):
-    # A self-link produces ELOOP even for a user who can bypass file mode bits and replace the directory entry.
+    # A self-link gives ELOOP even to a user who can replace the directory entry.
     path = tmp_path / "certified sm90.json"
     path.symlink_to(path.name)
     hits, _ = _fresh_prices(tmp_path)
     assert hits == 0 and path.is_symlink()
-
 
 
 def _template_routes(trace) -> list:
