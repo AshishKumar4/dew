@@ -130,7 +130,7 @@ def syrk_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, out_dtype, t
     # Report normal output staging in `outputs` when persist allocates it or for resource planning on CpAsync.
     persist_outputs = () if _uses_custom_staging(family, interpret) else ((part, out_dtype),)
     return Allocations(blocks=blocks, staged=staged, outputs=persist_outputs, shared=('matrix',),
-                       copied=('rows',) if transpose else ())
+                       copied=('rows',))
 
 
 def _swizzled_columns_out(smem, dest, row_start, col_start, *, swizzle: int) -> None:

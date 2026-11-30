@@ -180,8 +180,8 @@ class Allocations:
     a core holding its values in scratch memory holds each once more (`Issuer.value_scratch`'s `summed`)."""
     copied: tuple = ()
     """The streams whose blocks its products hold once more, which a core holding its values in scratch
-    memory counts (`Issuer.value_scratch`'s `blocks`): a left operand read transposed (`tgmm`'s `ring_0`
-    unless k-major, a transposed Gram's rows), and `gmm`'s rows, a v5e's matmul lowering's (gemm-40-v4)."""
+    memory counts (`Issuer.value_scratch`'s `blocks`): its products' left operand, read transposed (the MXU
+    contracts it over its columns alone) or as it lies (a v5e's matmul lowering's, gemm-40-v4)."""
     accumulators: tuple | None = None
     """The fp32 tiles its products sum into, `(shape, dtype)` each, which a core holding its values in scratch
     memory holds (`Issuer.value_scratch`'s `held`, or its `outputs` where `carried`): its outputs' where
@@ -338,7 +338,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
                        (((tiles.share, tile_columns(tiles, family)), jnp.dtype(out_dtype)),),
                        () if gathered[1] else ('ring_1',), () if interpret else _tgmm_rings(gathered),
-                       summed=True, copied=() if k_major else ('ring_0',))
+                       summed=True, copied=('ring_0',))
 
 
 def _stepped(family: mosaic.Family, axes_of: tuple, stepping: str) -> tuple[tuple, tuple, tuple]:

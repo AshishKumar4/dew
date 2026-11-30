@@ -77,7 +77,7 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     sides = family.staging("side", side_specs)
     row_stage = tuple(family.vector_stage((tiles.warpgroups, tiles.share), jnp.float32))
     return Allocations(blocks, (sides["side_smems"], sides["side_barriers"], row_stage), (), ("matrix",), (),
-                       accumulators=(((tiles.share, columns), jnp.float32),))
+                       copied=('rows',), accumulators=(((tiles.share, columns), jnp.float32),))
 
 
 def linear_ce_registers(tiles: Tiles, dtype, *, has_bias: bool, target) -> int | None:
