@@ -15,7 +15,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels.templates import copies, swizzling
-from dew.nn.kernels.templates.rings import Ref
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,7 +230,7 @@ def column_spans(columns: int, width: int) -> list[tuple[int, int]]:
     return [(first, min(width, columns - first)) for first in range(0, columns, width)]
 
 
-def chunked(value: jax.Array, view, smem) -> list[tuple[jax.Array, Ref]]:
+def chunked(value: jax.Array, view, smem) -> list[tuple[jax.Array, Any]]:
     """`value` and its `view` a chunk of `smem`'s columns at a time (`column_chunks`)."""
     width = smem.shape[-1]
     if width >= value.shape[-1]:
@@ -243,7 +242,7 @@ class StagedWriter:
     """A staged epilogue writer passed to `stored` / `Family.stored` in place of a register array:
     `write(smem)` populates the shared staging buffer `smem` (or writes directly when `smem is None`)."""
 
-    write: Callable[[Ref | None], None]
+    write: Callable[[Any], None]
 
 
 def stored(parts, views, *, smem, wait: bool = True) -> None:
