@@ -1275,15 +1275,10 @@ class MosaicGmm(_Mosaic):
             return rows * width * 4
         unswapped = dataclasses.replace(config, swapped=False)
         family = pricing.family_of(unswapped, dtype, target)
-        unit = mosaic_gpu.row_unit(family, dtype)
-        least = config.block_m * config.cluster if family.copies_tiled_rows else 0
-
-        def walked(count: int) -> int:
-            return max(axes.whole(count, unit), least)
-
         if config.swapped:
-            return walked(width) * axes.whole(rows, config.block_n) * 4
-        return walked(rows) * width * 4
+            return (mosaic_gpu.output_rows(width, unswapped, family, dtype) * axes.whole(rows, config.block_n)
+                    * 4)
+        return mosaic_gpu.output_rows(rows, unswapped, family, dtype) * width * 4
 
     def _priced_operands(self, ba) -> Callable | None:
         return functools.partial(self._operand_bytes, ba)
