@@ -473,7 +473,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         programs' order as `Family.fixed_up` combines them, the same sum. A thread's registers' loads and
         stores of a 128 x 256 partial (`ST.E.64`, `LD.E.64`) queued on its load-store unit: a GH200's tail
         fixup stalled on it 270 of 370 samples, about 30,000 clocks after its walk (M-NG-87-88-90b)."""
-        if exchange is None:
+        if exchange is None or summed.shape[-1] % EXCHANGED_COLUMNS:
+            # No buffers, or a partial no whole chunks cover: its threads' loads and stores move it.
             return super().fixed_up(summed, partials, ready, program, first, gathered, store, combine=combine,
                                     firsts=firsts, slot=slot)
         smem, barriers, base = exchange
@@ -483,6 +484,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         chunks = column_chunks(summed, EXCHANGED_COLUMNS)
 
         def left(refs, at) -> None:
+            # The buffers are its output staging's bytes: its last tile's stores from them read first.
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
             for index, (column, chunk) in enumerate(chunks):
                 if index >= 2:
                     # The buffer's copy before last has read it.
