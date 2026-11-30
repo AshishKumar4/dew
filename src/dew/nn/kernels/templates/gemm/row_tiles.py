@@ -60,11 +60,15 @@ class GroupInfo:
     def create(cls, table, tile, tid, unit: int = 8, rows: int | None = None):
         """Dew: the group info of row tile `tid`, read from its call's tile table (`TileGroup`) rather than
         walked over every group's length in each tile. With `rows` (an operand its loads may not read past,
-        `rows` long: cp.async's, a TPU core's), the tile's window of rows (`block_start`) ends within them,
-        its group's rows where they were (`actual_start`, `actual_end`), so the operand is read where it lies
-        rather than copied a tile longer (row 14309: an A100's 8-group 4096 x 2048 x 768 forward copied its
-        16 MiB of rows)."""
-        last = None if rows is None or rows < tile else rows - tile
+        `rows` long: cp.async's, a TPU core's; a tile's at least and whole `unit`s, `mosaic_gpu._walked_rows`
+        extending a shorter one), the tile's window of rows (`block_start`) ends within them, its group's rows
+        where they were (`actual_start`, `actual_end`), so the operand is read where it lies rather than
+        copied a tile longer (row 14309: an A100's 8-group 4096 x 2048 x 768 forward copied its 16 MiB of
+        rows)."""
+        if rows is not None and (rows < tile or rows % unit):
+            raise ValueError(f"a {tile}-row tile's window within {rows} rows takes a tile's at least, in "
+                             f"whole {unit}-row units")
+        last = None if rows is None else rows - tile
         tile = jnp.int32(tile)
         entry = tables.unpacked(TileGroup, lambda column: table[tid, column])
         # Mosaic's copies and stores read a slice's start as a multiple of the rows its tiling takes
@@ -216,7 +220,7 @@ def group_blocks(group_sizes: jax.Array, block_k: int, origin: int) -> tuple:
     groups' one prefix sum (`prefix_sums`, as `grouped_table` reads them): a group's steps from its first row
     rounded down to `origin` (a multiple of it dividing `block_k`), whole steps on to its end, so a step
     holds fewer than `origin` of a neighbouring group's rows before its own and its last step alone runs
-    past it (`mosaic_gpu.step_origin`: a TMA copy's 8 rows, or a whole step, the block grid)."""
+    past it (`boundaries.step_origin`: a TMA copy's 8 rows, or a whole step, the block grid)."""
     group_sizes = group_sizes.astype(jnp.int32)
     group_ends = prefix_sums(group_sizes)
     group_starts = group_ends - group_sizes

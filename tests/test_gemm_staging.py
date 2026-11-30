@@ -235,14 +235,15 @@ def _pinned_product(arm: tiling.Tiles, x, w):
         return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
 
 
-@pytest.mark.parametrize(("rows", "taken"), [(136, False), (128, True)])
+@pytest.mark.parametrize(("rows", "taken"), [(136, False), (128, True), (127, True)])
 def test_a_pinned_one_column_chunk_of_a_transposed_output_is_refused_where_a_share_runs_past_the_rows(
         rows, taken):
     """A dense product storing its fp32 block maxima transposed beside its bf16 tile (`Form(32, transposed)`:
     one stored column a 32-column block), pinned at 32-column chunks on an H100 (one stored column each, a
     contiguous run a 64-row share), is refused at its candidate over 136 rows, whose last share would run its
     rows into the next column, before its route is chosen; over 128 rows every share ends at the rows' end
-    and the pin is taken (row 14312: refused only at its lowering before)."""
+    and the pin is taken, as over 127, which the launch allocates as 128 (`mosaic_gpu.output_rows`; row
+    14312: refused only at its lowering before)."""
     launch = grouped_matmul.MosaicGmm()
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     hooks = Hooks(epilogue=lambda acc: (acc.astype(jnp.bfloat16), acc),

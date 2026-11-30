@@ -763,7 +763,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                   quantized.forms_of(staged.arguments['hooks'].out_forms, stored)),
                 family.specialized(config.share, columns),
                 first=None if self._stores_group_rows(staged, family) else 0,
-                extent=self._output_rows(staged)) is not None:
+                extent=self._output_rows(staged, config, family)) is not None:
             return False
         if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(
                 hooks.out_forms, config, dense=bool(ba.arguments.get('dense')))):
@@ -779,11 +779,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                    and self.extents(config)[axis] % family.vector_unit(dtype) == 0
                    for axis, dtype in vectors)
 
-    def _output_rows(self, ba) -> int | None:
+    def _output_rows(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
         """The rows of the call's outputs a tile's transposed output stores its shares over
-        (`Tiles.staging_refusal`'s `extent`): a product's (`MosaicGmm`); None where its outputs take no
-        transposed form."""
-        del ba
+        (`Tiles.staging_refusal`'s `extent`) as a launch at `config` allocates them: a product's
+        (`MosaicGmm`); None where its outputs take no transposed form."""
+        del ba, config, family
         return None
 
     @property
@@ -994,8 +994,10 @@ class MosaicGmm(_Mosaic):
     def output_sides(self, ba) -> tuple[int, int]:
         return _product_sides(ba)
 
-    def _output_rows(self, ba) -> int:
-        return _rows_of(_GMMS, ba.args)
+    def _output_rows(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int:
+        from .templates.gemm import mosaic_gpu
+
+        return mosaic_gpu.output_rows(_rows_of(_GMMS, ba.args), config, family, self._operand_dtype(ba))
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> mosaic_gpu.Allocations:
         from .templates.gemm import mosaic_gpu, quantized
