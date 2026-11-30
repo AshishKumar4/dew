@@ -408,36 +408,27 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
 
 
 @pytest.mark.parametrize("named", [True, False], ids=["launch-named", "unnamed"])
-def test_a_kernel_its_launch_names_is_counted_once_however_often_it_traces(named, monkeypatch):
+def test_a_kernel_its_launch_names_is_counted_once_however_often_it_traces(named):
     """A kernel a launch names (`report.named`: its launch's digest in its name, the name one module goes by)
-    traced again (a planner's next candidate, a step retraced) reads the count its first trace made, its
-    estimate and its work the same (row 5556: a delta-scanned plan counted the same launches 176 times, 60 s
-    of its 868 s); one no launch names (a test's, a tool's) counted at each trace, as no name tells its
-    kernel's module apart."""
-    calls = []
-    counting = emission._launched
-
-    def launched(kernel, stated):
-        calls.append(kernel)
-        return counting(kernel, stated)
-
-    monkeypatch.setattr(emission, "_launched", launched)
-
+    traced again, its launch built afresh as a program traced again builds it (a planner's next candidate, a
+    step retraced), reads the count its first trace made: its work the one count's (row 5556: a
+    delta-scanned plan counted the same launches 176 times, 60 s of its 868 s); one no launch names (a
+    test's, a tool's) is counted at each trace, its works equal and apart, as no name tells its kernel's
+    module apart."""
     def body(x_ref, o_ref):
         o_ref[...] = jnp.exp(x_ref[...])
 
     def traced():
-        # Each trace a launch built afresh, as a program traced again builds its launches.
         launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
                               kernel_name="counted_once__l0000005556" if named else None)
         return jax.make_jaxpr(emission.costed(launch, Stated(steps=1, bytes_accessed=0)))(_ROW).jaxpr
 
-    traces = [traced() for _ in range(3)]
-    kernels = [next(equation for equation in programs.equations(traced) if "cost_estimate" in equation.params)
-               for traced in traces]
-    assert len(calls) == (1 if named else 3), calls
+    kernels = [next(equation for equation in programs.equations(traced()) if "cost_estimate" in equation.params)
+               for _ in range(3)]
+    works = [emission.work_of(kernel) for kernel in kernels]
     assert len({id(emission._body(kernel)) for kernel in kernels}) == 3
-    assert all(emission.work_of(kernel) == emission.work_of(kernels[0]) for kernel in kernels)
+    assert all(work == works[0] for work in works)
+    assert len({id(work) for work in works}) == (1 if named else 3)
     assert all(kernel.params["cost_estimate"] == kernels[0].params["cost_estimate"] for kernel in kernels)
 
 
