@@ -6,6 +6,7 @@ context or a fact the codec cannot re-ask is still weighed and shared in-process
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
@@ -118,10 +119,7 @@ def _plain_parameter(value) -> bool:
             or isinstance(value, type) and value.__module__ in ("builtins", "jax.numpy", "ml_dtypes", "numpy"))
 
 
-_DEFAULT = contextvars.Context()
-_MISSING = object()
-
-
+@functools.lru_cache(maxsize=32)
 def _target(target: generation.GpuTarget) -> str:
     from dew.nn.kernels.templates.cost import rates
 
