@@ -705,8 +705,8 @@ def test_data_decided_arms_take_their_own_ends_never_two_arms_together():
             def step(index, carry):
                 index = mosaic.step_index(index)
                 if ends:
-                    pl.when((index == 0) | (index + 1 == trips))(
-                        lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+                    pl.when(index == 0)(lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+                    pl.when(index + 1 == trips)(lambda: staged.__setitem__(..., jnp.exp(staged[...])))
                 return carry
 
             lax.fori_loop(0, trips, step, 0)

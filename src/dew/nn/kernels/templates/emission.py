@@ -16,6 +16,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import operator
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import MappingProxyType
@@ -518,8 +519,9 @@ def _words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset
     layout = laid.get(variable)
     # A layout its shape does not take (a 16-row decode tile read as WGMMA's 64-row one) is not the one its
     # lowering infers: its elements spread over the threads, below.
-    if _lays(layout, tuple(aval.shape)):
-        vectors = math.prod(layout.registers_shape(tuple(aval.shape)))
+    shape = tuple(aval.shape)
+    if isinstance(layout, fragments.TiledLayout | fragments.WGStridedFragLayout) and _lays(layout, shape):
+        vectors = math.prod(layout.registers_shape(shape))
         length = layout.vector_length if isinstance(layout, fragments.TiledLayout) else layout.vec_size
         return vectors * math.ceil(length * itemsize / 4)
     if isinstance(layout, fragments.WGSplatFragLayout):
@@ -527,13 +529,11 @@ def _words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset
     return math.ceil(math.prod(aval.shape) * itemsize / (4 * threads))
 
 
-def _lays(layout, shape: tuple[int, ...]) -> bool:
+def _lays(layout: fragments.TiledLayout | fragments.WGStridedFragLayout, shape: tuple[int, ...]) -> bool:
     """Whether `layout` lays out an array of `shape` in registers: a tiled layout whose first tile divides its
     trailing dimensions (`Tiling.tile_shape`'s rule), a strided one of that shape."""
     if isinstance(layout, fragments.WGStridedFragLayout):
         return tuple(layout.shape) == shape
-    if not isinstance(layout, fragments.TiledLayout):
-        return False
     first = layout.tiling.tiles[0]
     return len(shape) >= len(first) and all(dim % tile == 0 for dim, tile in zip(shape[-len(first):], first,
                                                                                   strict=True))
@@ -855,13 +855,35 @@ def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
     return hi - lo == 1 if at == "only" else hi - lo >= 2
 
 
-def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> Ending | Choice:
+def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None],
+              works: Callable[[Work], Work] | None = None) -> Ending | Choice:
     """`ending` (a conditional's arms' `Choice`, each of theirs) at the walk `walk` names for its own index
-    among its count's walks (`Ending.walk`), one of every step of the walk where it names none."""
+    among its count's walks (`Ending.walk`), one of every step of the walk where it names none, its works
+    each mapped by `works` (an arm's past the arms' envelope, `_past_arm`) where given."""
     if isinstance(ending, Choice):
-        arms = tuple(tuple(_rewalked(each, walk) for each in arm) for arm in ending.arms)
+        arms = tuple(tuple(_rewalked(each, walk, works) for each in arm) for arm in ending.arms)
         return Choice(arms, ending.weights)
-    return ending._replace(walk=None if ending.walk is None else walk(ending.walk))
+    moved = ending._replace(walk=None if ending.walk is None else walk(ending.walk))
+    return moved if works is None else moved._replace(ends=works(moved.ends), only=works(moved.only))
+
+
+def _walked_at(walk: int | None, at: int) -> int | None:
+    """A warp's walk's index among its warpgroup's, whichever of its own (`at`) an ending names."""
+    del at
+    return walk
+
+
+def _unwalked(at: int) -> None:
+    """No walk's index: a conditional's arms whose loops align with none of the others', their ends every
+    step's."""
+    del at
+
+
+def _past_arm(work: Work, *, arm: int, held: Sequence[Work], none: Work, taken: Callable) -> Work:
+    """`work`, an arm's walk's end trips', past the conditional's envelope of its arms' work outside their
+    walks (`none`, `taken` of `held`): that envelope with the arm's own work grown by it, less the envelope,
+    so an arm's ends ride with its own work, not another arm's (the review of K01-90)."""
+    return _past(taken([each + work if at == arm else each for at, each in enumerate(held)]), none)
 
 
 def _past(work: Work, base: Work) -> Work:
@@ -1536,8 +1558,8 @@ class _Counting:
             self.tiled = self.tiled + counted.tiled
             self.streamed = self.streamed + counted.streamed
             # Its warps' loops' ends its walk's, every warp's (summed as its step is).
-            walk = len(self.walks) if counted.walks else None
-            self.endings.extend(_rewalked(ending, lambda _: walk) for ending in counted.endings)
+            walk = functools.partial(_walked_at, len(self.walks) if counted.walks else None)
+            self.endings.extend(_rewalked(ending, walk) for ending in counted.endings)
             if counted.walks:
                 steps.append(mean(counted.walks))
             if self.loops:
@@ -1661,14 +1683,18 @@ class _Counting:
             self.fixed = self.fixed + taken([trial.fixed for trial in trials])
         else:
             # Outside every loop the arms' work outside their walks enveloped (`taken`), and their walks' ends
-            # each arm's apart (`Choice`), priced at its own loops' shares and trips and combined as the arms
-            # are: the most any arm takes where its data decides, weighed where a share's issue picks it (the
-            # reviews of K01-90 and K01-95: one arm's work with another's ends, two arms' ends added).
-            self.fixed = self.fixed + taken([trial.held() for trial in trials])
+            # each arm's apart (`Choice`), past that envelope with its own arm's work alone (`_past_arm`),
+            # priced at its own loops' shares and trips and combined as the arms are: the most any arm takes
+            # where its data decides, weighed where a share's issue picks it (the reviews of K01-90 and
+            # K01-95: one arm's work with another's ends, two arms' ends added).
+            held = [trial.held() for trial in trials]
+            none = taken(held)
+            self.fixed = self.fixed + none
             if any(trial.endings for trial in trials):
-                base = len(self.walks)
-                arms = tuple(tuple(_rewalked(ending, (lambda at: base + at) if aligned else (lambda at: None))
-                                   for ending in trial.endings) for trial in trials)
+                walk = functools.partial(operator.add, len(self.walks)) if aligned else _unwalked
+                arms = tuple(tuple(_rewalked(ending, walk, functools.partial(_past_arm, arm=arm, held=held,
+                                                                            none=none, taken=taken))
+                                   for ending in trial.endings) for arm, trial in enumerate(trials))
                 issued = self.shared.issued
                 self.endings.append(Choice(arms, None if index is not _ISSUED else (1 - issued, issued)))
         # Arms walking as many loops each their walk loop by loop, a segment each where their launch states
