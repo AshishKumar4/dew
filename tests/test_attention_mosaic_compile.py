@@ -2300,6 +2300,8 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
                                        "sm90")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
-    assert any(kernel.get("kernel") == "attention_dkv_shared" for result in found
-               for kernel in result.get("kernels", ()))
+    # On each build the gate judges (`runs`): its one shared-keys launch, not a split backward.
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_shared" in carried, (run["build"], carried)
 
