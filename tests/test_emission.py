@@ -910,6 +910,28 @@ def test_a_layout_cast_to_its_operands_own_layout_takes_its_registers():
     assert role.live == 64 * 128 // 128, role.live
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+def test_an_accumulator_a_scope_returns_as_it_was_given_is_held_once(scoped):
+    """A 64 x 128 fp32 accumulator a scope returns as it was given, then read: the scope's output is the
+    accumulator's own registers (`emission._passed`), 64 a thread, as the same read without the scope
+    (row 14187: a fused backward's dV accumulator returned through its scores' scope read as a second one, an
+    sm90 d128 dK/dV 278 registers a thread against ptxas's 240)."""
+    def body(out_gmem, staged):
+        del out_gmem
+
+        def scope(acc):
+            held = pl.run_scoped(lambda _: acc, plgpu.SMEM((64, 128), jnp.bfloat16)) if scoped else acc
+            staged[...] = held[...]
+
+        pl.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
     """Two works side by side (`Work.__add__`, built past its `__init__`), every field of each drawn
     nonzero: each unit the two's sum, field by field as `dataclasses.fields(Work)` lists them, its span the
