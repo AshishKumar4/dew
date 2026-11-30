@@ -28,7 +28,7 @@ from reference_error import Followed, Rounded, as_given, assert_as_exact, widene
 from dew.nn import precision
 from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
-from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
+from dew.nn.kernels import formats, gemm, generation, head_product, low_rank, projections, router
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.quantization import packed_values
 
@@ -184,6 +184,42 @@ def test_an_adapted_product_holds_every_reverse_order(edge):
 
     assert_contract(adapted, primals, direction, cotangent, f"an adapted product {edge}", truth_fn=plain,
                     plain_fn=plain, without=FORWARD_ORDERS)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_vocabulary_heads_launch_holds_every_reverse_order(edge):
+    """`head_product.product` (a vocabulary head's IEEE fp32 product over its bf16 table read as stored, its
+    custom VJP declared through `derivatives.declared_derivative`, its derivative its reference expression's),
+    its vjp and reverse over reverse in the states and the table, finite wherever float64 is a normal float32
+    and wherever the plain widened product (`states · bf16(table)ᵀ`, its float64 run the truth) is and no
+    order of its sums overflows, at values whose products near float32's ends. At normal values its logits
+    are read through a nonlinear consumer (`tanh`), so a reverse over reverse reaches their own curvature;
+    near float32's ends they are read as they are, where the contract reads which of their sums overflow
+    (behind a `tanh` it reads none). It takes no forward order: a custom VJP has none."""
+    primals = normal_draw(14390, (8, 64), (128, 64), scale=EDGES[edge])
+    direction = normal_draw(14391, (8, 64), (128, 64), scale=EDGES[edge])
+    (cotangent,) = normal_draw(14392, (8, 128))
+    subscripts = "...d,vd->...v"
+
+    def logits(states, table):
+        # Its products summed over the depth as a reduction, whose signed sums the contract reads where an
+        # order overflows (`float64_signed_sums`), as a dot's are not.
+        widened = table.astype(jnp.bfloat16).astype(states.dtype)
+        return jnp.sum(states[:, None, :] * widened[None, :, :], axis=-1)
+
+    consumer = jnp.tanh if edge == "normal" else (lambda values: values)
+
+    def plain(states, table):
+        return consumer(logits(states, table))
+
+    def head(states, table):
+        return consumer(head_product.product(states, table.astype(jnp.bfloat16), subscripts=subscripts,
+                                             reference=logits, interpret=True))
+
+    # Unpartitioned alone: the launch never runs under training's automatic axes, its selector handing such
+    # a call to XLA's product (`head_product.HEAD`, tests/test_head_product.py's per-shard witness).
+    assert_contract(head, primals, direction, cotangent, f"a vocabulary head {edge}", truth_fn=plain,
+                    plain_fn=plain, without=FORWARD_ORDERS, placement="local")
 
 
 @pytest.mark.parametrize("edge", EDGES)
