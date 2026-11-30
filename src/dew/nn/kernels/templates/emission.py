@@ -1049,20 +1049,8 @@ class _Counting:
         # those its caller hands it (`owned`), one value where the caller hands one value at several names.
         allocated, self.allocated = self.allocated, 0
         own, root = self.owned(jaxpr, allocated)
-        first_computed: dict = {}
         # The repeated reductions the lowering merges, which read nothing of their own.
-        merged: set = set()
-        for at, equation in enumerate(equations):
-            if equation.primitive in _ALIASES:
-                for variable, operand in zip(equation.outvars, equation.invars, strict=False):
-                    if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
-                        root[variable] = root.get(operand, operand)
-            computes = _computes(equation)
-            first = None if computes is None else first_computed.setdefault(computes, equation.outvars)
-            if first is not None and first is not equation.outvars:
-                merged.add(at)
-                root.update((variable, root.get(original, original))
-                            for variable, original in zip(equation.outvars, first, strict=True))
+        merged = _rooted(equations, root)
 
         def owner(atom):
             return root.get(atom, atom)
@@ -1852,6 +1840,27 @@ _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, 
             mpmd.mpmd_map_p: _Counting.warps}
 """The regions a kernel's body counts within it, each by its method: its outputs' concrete values, or none
 where it leaves them unknown."""
+
+
+def _rooted(equations: Sequence, root: dict) -> set[int]:
+    """`root` (each value by the value whose registers it is, `_Counting.run`'s) taking `equations`' aliases'
+    outputs (`_ALIASES`: each its operand's) and the outputs of a reduction repeating an earlier one's (the
+    earlier's, as the lowering's CSE merges them, `_computes`); the positions of those repeats, which read
+    nothing of their own."""
+    first_computed: dict = {}
+    merged: set[int] = set()
+    for at, equation in enumerate(equations):
+        if equation.primitive in _ALIASES:
+            for variable, operand in zip(equation.outvars, equation.invars, strict=False):
+                if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
+                    root[variable] = root.get(operand, operand)
+        computes = _computes(equation)
+        first = None if computes is None else first_computed.setdefault(computes, equation.outvars)
+        if first is not None and first is not equation.outvars:
+            merged.add(at)
+            root.update((variable, root.get(original, original))
+                        for variable, original in zip(equation.outvars, first, strict=True))
+    return merged
 
 
 def _carried(equation) -> range | None:
