@@ -33,13 +33,13 @@ def test_a_model_trains_and_decodes_on_its_gpu_routes(name, kind, monkeypatch, r
     flow = model_flows.flow_named(name)
     if tier_wire.preparing():
         if (took := model_flows.prepared_apart(flow, kind)) is None:
-            pytest.skip(f"{flow.name}: no native kernel claims a route its {kind} is for on the node's GPU")
+            pytest.skip(f"{flow.name}: no native kernel claims a route it is for on the node's GPU")
         for name, value in took.items():
             record_property(f"prepare_{name}", value)
         return
-    if model_flows.portable_here(flow, kind):
-        pytest.skip(f"{flow.name}: no native kernel claims a route its {kind} is for on this GPU (its "
-                    "prepare's record)")
+    if model_flows.portable_here(flow):
+        pytest.skip(f"{flow.name}: no native kernel claims a route it is for on this GPU (its prepares' "
+                    "records)")
     model_flows.held_process(flow)
     # The flags its programs were compiled under, which a load holds them to (`BuildTarget.held`): the
     # process's own but the host backend's, which compute nothing of the GPU's programs.
