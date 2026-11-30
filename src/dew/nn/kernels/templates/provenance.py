@@ -8,7 +8,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 
 import jax.numpy as jnp
 import numpy as np
@@ -36,8 +36,26 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> dict:
     among them: its layout is inference's choice from its uses, which no rule here reads. Its `elementwise`
     operations and its `reductions` the counting's (`emission`'s)."""
     found: dict = {}
-    _propagated(jaxpr, [None] * len(jaxpr.invars), found, _Layouts(elementwise, reductions))
+    _propagated(jaxpr, [None] * len(jaxpr.invars), found, _Layouts(elementwise, reductions, _stated(jaxpr)))
     return {var: layout.layout if isinstance(layout, _Default) else layout for var, layout in found.items()}
+
+
+def _stated(jaxpr) -> dict:
+    """Each value an inlined Mosaic GPU body (`inline_mgpu`) takes as an operand of a layout its arguments
+    state, that layout (its own, a load's that feeds it directly), through every nested body."""
+    stated: dict = {}
+    for equation in jaxpr.eqns:
+        if equation.primitive is gpu.inline_mgpu_p:
+            for atom, kind in zip(equation.invars, equation.params["flat_arg_types"], strict=False):
+                if isinstance(atom, jax_core.Var) and isinstance(kind, gpu_core.Layout
+                                                                 | gpu_core.ParameterizedLayout):
+                    stated[atom] = kind.to_mgpu()
+        for value in equation.params.values():
+            for each in value if isinstance(value, list | tuple) else (value,):
+                inner = each.jaxpr if isinstance(each, jax_core.ClosedJaxpr) else each
+                if isinstance(inner, jax_core.Jaxpr):
+                    stated.update(_stated(inner))
+    return stated
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,8 +102,8 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
     """A value's register layout (`layouts`), its `elementwise` operations' and `reductions`' as a count
     reads them."""
 
-    def __init__(self, elementwise: frozenset, reductions: frozenset):
-        self.elementwise, self.reductions = elementwise, reductions
+    def __init__(self, elementwise: frozenset, reductions: frozenset, stated: Mapping):
+        self.elementwise, self.reductions, self.stated = elementwise, reductions, stated
 
     def leaf(self, equation, given: list, hint) -> list:
         primitive, params, outs = equation.primitive, equation.params, equation.outvars
@@ -105,6 +123,9 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
             transforms = params["tree"].unflatten(equation.invars[1:])
             if hint is not None:
                 return [hint]
+            if outs[0] in self.stated:
+                # An inlined body's operand as its arguments state it: Mosaic GPU loads it so.
+                return [self.stated[outs[0]]]
             if any(isinstance(each, gpu_core.UntilingTransform) for each in transforms):
                 return [fragments.WGMMA_LAYOUT]
             if all(isinstance(each, indexing.NDIndexer) for each in transforms):

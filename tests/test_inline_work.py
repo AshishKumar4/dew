@@ -327,12 +327,14 @@ def _reducing(ptx: str, step: int, words: int = 1):
     return body
 
 
-@pytest.mark.parametrize(("step", "requests"), [(4, 4 * 4), (8, 8 * 4), (32, 32 * 4)])
+@pytest.mark.parametrize(("step", "requests"), [(4, 5 * 4), (8, 9 * 4), (32, 32 * 4)])
 def test_a_reductions_requests_are_the_sectors_each_warps_lanes_reach(step, requests):
     """A reduction into global memory (`red.global`) makes an L2 request a 32-byte sector each warp's
-    lanes reach (`Work.global_reductions`), not one a lane: its lanes' words 4 bytes apart four a warp, 8
-    apart (a wgmma accumulator's row of two lanes' pairs, half a sector each) eight, 32 apart one a lane;
-    their bytes reach L2 once and its issue slots are its warps' control (row 14289)."""
+    lanes reach (`Work.global_reductions`), not one a lane, at the most any displacement of an inline body's
+    addresses by whole words makes (its scalars and views may displace them): its lanes' words 4 bytes apart
+    five a warp (four from a sector's start), 8 apart (a wgmma accumulator's row of two lanes' pairs, half a
+    sector each) nine, 32 apart one a lane; their bytes reach L2 once and its issue slots are its warps'
+    control (row 14289)."""
     assert _counted(_reducing("red.global.add.f32 [$0], $1;", step)) == Work(
         global_reductions=requests, device_bytes=4 * 128, control=128)
 
@@ -343,9 +345,9 @@ def test_a_vector_reductions_requests_are_counted_by_its_lanes_words_and_priced_
     (M-NA-68p-gh200) and an A100 does not, four (`.v4.f32`) at none any part states, its work unpriced
     (row 14289)."""
     pair = _counted(_reducing("red.global.add.v2.f32 [$0], {$1, $2};", 8, words=2))
-    assert pair == Work(pair_reductions=8 * 4, device_bytes=8 * 128, control=128)
+    assert pair == Work(pair_reductions=9 * 4, device_bytes=8 * 128, control=128)
     quad = _counted(_reducing("red.global.add.v4.f32 [$0], {$1, $2, $3, $4};", 16, words=4))
-    assert quad == Work(quad_reductions=16 * 4, device_bytes=16 * 128, control=128)
+    assert quad == Work(quad_reductions=17 * 4, device_bytes=16 * 128, control=128)
     hopper, ampere = (cost.rates(generation.gpu_target(name), device=False) for name in ("sm90", "sm80"))
     assert not any(cost.units(pair, hopper)[1]) and any(cost.units(pair, ampere)[1])
     assert all(any(cost.units(quad, at)[1]) for at in (hopper, ampere))
