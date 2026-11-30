@@ -205,7 +205,7 @@ def encoded(value: object) -> JSON:
     (a template's hook) by its module and name, a dataclass, a tuple and a mapping. Anything else, a lambda, a
     closure or a local function among them, has no JSON form here, and raises: a measured pick for a launch
     with a hook needs a module-level hook."""
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or (isinstance(value, (bool, int, float, str)) and not isinstance(value, enum.Enum)):
         return value
     if isinstance(value, list):
         return [encoded(element) for element in value]

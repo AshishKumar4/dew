@@ -924,7 +924,7 @@ def test_a_sealed_product_price_reloads_from_the_store_and_replays_its_reads(tmp
         launch = next(args[0] for name, args, _ in held if name.endswith(".refusals_of"))
         with (_facts.recording() as discarded,
               report.reading(((launch, "old config", frozenset({("old kernel", None)})),))):
-            assert fusion_prices._restored(fusion_prices._record(cold, held)) is None
+            assert fusion_prices._restored((tuple(cold), held)) is None
         assert not discarded
         with generation.chosen(grouped_matmul="xla"):
             forced, _ = lowered()
@@ -946,6 +946,7 @@ def test_provisional_fact_reads_reach_enclosing_records_only_when_replayed():
 def _price_process(directory):
     """A fresh process exercises the same projection and slot geometry against the same disk store."""
     from unittest.mock import patch
+    from kernel_compile import _device
 
     from dew.algebra import fusion
     from dew.nn.kernels import options, tuning
@@ -957,7 +958,9 @@ def _price_process(directory):
     tensors = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
     index = fusion.Index(jax.make_jaxpr(projection)(*tensors))
     (region,) = fusion.regions(index)
-    with (generation.assumed(generation.gpu_target("NVIDIA GH200")), tuning.verdicts_kept_in(directory),
+    device = _device("sm90").devices.flat[0]
+    with (generation.assumed(generation.gpu_target("NVIDIA GH200")), report.certifying(device),
+          tuning.verdicts_kept_in(directory),
           patch.object(report, "_sealed_key", lambda key: repr(key())),
           patch.object(fusion, "analyzed", wraps=fusion.analyzed) as analyzed):
         stated = options.price_context()

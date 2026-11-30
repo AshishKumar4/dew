@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import importlib.metadata
+import hashlib
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import jax
@@ -42,7 +43,7 @@ def kept(index: Index, region: Region, identity: tuple, context: tuple,
     with _cache.recording() as reads:
         choice = choose()
     if (facts := _storable(reads)) is not None and choice.analysis is not None:
-        tuning.store_choice(target.generation, key, _record(choice, facts))
+        tuning.store_choice(target.generation, key, (tuple(choice), facts))
     return choice
 
 
@@ -57,10 +58,10 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
         abstract, priced_for, *numerics = derived
         run = _data((abstract, _target(priced_for), numerics, placed))
         # The whole code seal covers the selector, the algebra and the target's measured tables.
-        return (_code.provenance_code(__name__, None), "fusion-region-price", _tokamax_version(),
+        return (_code.provenance_code(__name__, None), "fusion-region-price", _tokamax_code(),
                 _structure(index, region, identity), run, _target(target))
 
-    if _cache.ALGEBRA.value.checked or _cache.ALGEBRA.value.dev:
+    if _cache.ALGEBRA.value.checked:
         return None
     try:
         # This is evaluated lazily by the store only when the installation is sealed.
@@ -70,9 +71,19 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
 
 
 @functools.cache
-def _tokamax_version() -> str:
-    """The external selector package runs while a shape-only price traces."""
-    return importlib.metadata.version("tokamax")
+def _tokamax_code() -> str:
+    """The installed selector code, including editable sources at the same distribution version."""
+    import tokamax
+
+    root = Path(tokamax.__file__).parent
+    digest = hashlib.sha256()
+    try:
+        for source in sorted(path for path in root.rglob("*") if path.suffix in (".py", ".so")):
+            digest.update(source.relative_to(root).as_posix().encode())
+            digest.update(hashlib.sha256(source.read_bytes()).digest())
+    except OSError as error:
+        raise _Unstated from error
+    return digest.hexdigest()
 
 
 def _structure(index: Index, region: Region, identity: tuple) -> str:
@@ -186,34 +197,16 @@ def _storable(reads: _facts.Facts) -> tuple | None:
     return tuple(sorted(stored))
 
 
-def _record(decision: RegionDecision, reads: tuple) -> tuple:
-    analysis = decision.analysis
-    routes = tuple(None if route is None else (route.choice.value, route.kernel, route.preferred, route.refusal,
-                                               route.target, route.site, route.forced)
-                   for route in (analysis.epilogue, analysis.prologue, analysis.launch))
-    return (tuple(decision[:3]), dataclasses.replace(analysis, epilogue=None, prologue=None, launch=None),
-            routes, reads)
-
-
 def _restored(found) -> RegionDecision | None:
     from dew.algebra.fusion import RegionDecision
     from dew.nn.kernels.fused_gemm import Analysis
 
     match found:
-        case ((bool(taken), bool(launchable), bool(launched)), Analysis() as analysis,
-              (epilogue, prologue, launch), tuple(reads)):
+        case ((bool(taken), bool(launchable), bool(launched), Analysis() as analysis), tuple(reads)):
             pass
         case _:
             return None
 
-    def route(data):
-        return None if data is None else generation.Route(generation.Choice(data[0]), *data[1:])
-
-    try:
-        analysis = dataclasses.replace(analysis, epilogue=route(epilogue), prologue=route(prologue),
-                                       launch=route(launch))
-    except (IndexError, TypeError, ValueError):
-        return None
     with _cache.recording(alone=True) as checked:
         try:
             for name, args, expected in reads:

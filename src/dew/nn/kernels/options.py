@@ -33,7 +33,7 @@ from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
-from dew._devices import xla_flag
+from dew._devices import deviceless, xla_flag
 from dew._facts import Facts, stated, traced_fact
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
@@ -1574,9 +1574,10 @@ def _price_state(value):
     if isinstance(value, jax_core.AxisEnv):
         return ("axis environment", _price_state(value.axis_sizes), _price_state(value.spmd_axis_names),
                 _price_state(value.explicit_mesh_axis_names))
+    if isinstance(value, jax.Device):
+        return _price_device(value)
     if isinstance(value, jax.sharding.Mesh):
-        devices = (() if value.empty else tuple((d.platform, d.device_kind, d.process_index, d.id)
-                                                for d in value.devices.flat))
+        devices = () if value.empty else tuple(map(_price_device, value.devices.flat))
         return ("concrete mesh", _price_state(value.shape), _price_state(value.axis_types), devices)
     if isinstance(value, AbstractMesh):
         dev = value.abstract_device
@@ -1595,6 +1596,10 @@ def _price_state(value):
         return (type(value).__module__, type(value).__qualname__, tuple(
             (field.name, _price_state(getattr(value, field.name))) for field in dataclasses.fields(value)))
     raise Unestablished(f"cannot state {type(value).__qualname__} in a fusion price")
+
+
+def _price_device(device: jax.Device) -> tuple:
+    return ("device", device.platform, device.device_kind, device.process_index, device.id, deviceless(device))
 
 
 def held_context() -> Hashable:
