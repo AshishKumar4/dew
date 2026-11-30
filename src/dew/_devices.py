@@ -144,18 +144,11 @@ def _flag(flags: str, name: str) -> str | None:
 
 def keep_roundings() -> None:
     """Keep declared narrow-dtype roundings, and XLA:CPU's own dot products, unless the caller names
-    XLA's policy for either.
+    XLA's policy for either (`_POLICY`, each setting's reason beside it).
 
-    Fusion must not normalize an unrounded FP32 value where the program
-    produces a BF16 sum. XLA:CPU's YNNPACK route for a single dot
-    (`xla_cpu_experimental_ynn_fusion_type`'s `individual_dot`, which XLA's
-    0.12.1 widened to matrix-vector products) sums 1.79 times further from
-    float64 than an fp32 reference does (MDLM's head gradient, train 1533),
-    where XLA's own dot holds Dew's accuracy: the route is taken out, every
-    other YNNPACK fusion kept. `import dew` applies both before anything it
-    imports loads jaxlib, before which XLA parses no flag (`flags_hold`). In
-    an already-used notebook, restart with
-    `XLA_FLAGS=--xla_allow_excess_precision=false` set before importing JAX.
+    `import dew` applies both before anything it imports loads jaxlib, before
+    which XLA parses no flag (`flags_hold`). In an already-used notebook,
+    restart with `XLA_FLAGS` naming both set before importing JAX.
     """
     global _late_policy_warned
     if backend_open():
@@ -163,12 +156,23 @@ def keep_roundings() -> None:
             _late_policy_warned = True
             _log.warning(
                 "Dew was imported after the JAX backend opened; its numerical policy cannot take effect. "
-                "Restart with XLA_FLAGS=--xla_allow_excess_precision=false set before importing JAX.")
+                "Restart with XLA_FLAGS='%s' set before importing JAX.", " ".join(_POLICY.values()))
         return
-    if xla_flag("xla_allow_excess_precision") is None:
-        apply_xla_flags("--xla_allow_excess_precision=false")
-    if xla_flag("xla_cpu_experimental_ynn_fusion_type") is None:
-        apply_xla_flags("--xla_cpu_experimental_ynn_fusion_type=-individual_dot")
+    for name, setting in _POLICY.items():
+        if xla_flag(name) is None:
+            apply_xla_flags(setting)
+
+
+# Dew's two departures from XLA's defaults on every platform, each applied by `keep_roundings` only where
+# the run names no value of its own. Fusion must not normalize an unrounded fp32 value where the program
+# produces a bf16 sum. XLA:CPU's YNNPACK route for a single dot (`individual_dot`, which JAX 0.12.1's XLA
+# widened to matrix-vector products) sums 1.79x further from float64 than an fp32 reference does (MDLM's
+# head gradient, train 1533) where XLA's own dot holds Dew's accuracy: that route is out, every other
+# YNNPACK fusion kept.
+_POLICY = {
+    "xla_allow_excess_precision": "--xla_allow_excess_precision=false",
+    "xla_cpu_experimental_ynn_fusion_type": "--xla_cpu_experimental_ynn_fusion_type=-individual_dot",
+}
 
 
 def backend_open() -> bool:
