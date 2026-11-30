@@ -75,7 +75,9 @@ def _staged_swizzle(shape: tuple, dtype, consumers: int) -> int | None:
     where it divides them (`swizzling.swizzle_for`: 32 bytes for 160 among two; a 96-column block two walkers
     slice 48 each at 32 bytes, where 64 bytes' 32-column tiles took no 48-column slice: train 1544's
     recurrence mainloop red); inference's own (None) for every block it staged before, a row of whole widest
-    swizzles or one narrower than one."""
+    swizzles or one narrower than one. Chosen only where the launch states no block's swizzle (`streams`'
+    `swizzles`): a product's partner a launch stages at its own swizzle may need this one's (the review of
+    K01-97, row 14431)."""
     widest = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES)
     columns = shape[-1]
     if columns <= widest or columns % widest == 0:
@@ -175,7 +177,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         allocated = {name: gathered_rows.ring(shape, dtype, stages, consumers=consumers) if name in gathered
                      else ring(shape, dtype, stages, consumers=consumers, multicast=name in multicast,
-                               swizzle=(swizzles or {}).get(name, _staged_swizzle(shape, dtype, consumers)),
+                               swizzle=(swizzles or {}).get(name, None if swizzles else
+                                                            _staged_swizzle(shape, dtype, consumers)),
                                copies=(copies or {}).get(name, 1))
                      for name, (shape, dtype) in blocks.items()}
         # The streams `joined` names, one barrier pair between them (`rings.joined`), in the place of its
