@@ -23,7 +23,8 @@ from dew.nn.precision import at_least_fp32, broadcast_summed, l2norm
 
 from . import recurrence
 from .diagonal import diagonal_scan
-from .recurrence_chunk import CHUNK_SIZE, Chunk, chunk
+from .recurrence import CHUNK_SIZE
+from .recurrence_chunk import Chunk, chunk
 
 
 def _squash_value(r):

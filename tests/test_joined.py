@@ -416,7 +416,7 @@ def _training_step(layer):
 
 def _chained_step(layer, params, x, *contexts) -> list:
     """The launches a training step of `layer` over `x` (abstract: traced, run nowhere) binds under
-    `contexts` that take their input gradient's products as one chained call (`gemm._one_launch`)."""
+    `contexts` that take their input gradient's products as one chained call (`gemm_route._one_launch`)."""
     from dew.nn.kernels import tuning
 
     with contextlib.ExitStack() as stack:

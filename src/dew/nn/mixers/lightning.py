@@ -36,7 +36,8 @@ from dew.nn.dense import Dense
 from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
 from dew.nn.kernels import recurrence
-from dew.nn.kernels.recurrence_chunk import CHUNK_SIZE, Chunk, chunk
+from dew.nn.kernels.recurrence import CHUNK_SIZE
+from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept, stated
 from dew.nn.linear import Heads, fork_start, forked_scan, over_sequence, sequence_entered, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
