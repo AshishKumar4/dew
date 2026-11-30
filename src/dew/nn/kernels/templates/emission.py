@@ -684,15 +684,15 @@ def _in_place(equation, dying: set, words: Callable) -> int:
     registers a thread each at 64 x 256, read as both held); a warpgroup accumulator's read its ref's own
     registers (`wgmma_accumulator_deref`: the fragments its products wrote, handed back)."""
     primitive = equation.primitive
+    last = [atom for atom in equation.invars if isinstance(atom, jax_core.Var) and atom in dying]
     if primitive is gpu.wgmma_accumulator_deref_p:
-        return sum(words(atom) for atom in equation.invars if atom in dying)
+        return sum(map(words, last))
     if primitive not in _ELEMENTWISE or len(equation.outvars) != 1:
         return 0
     shape = getattr(equation.outvars[0].aval, "shape", ())
     if not shape:
         return 0
-    reused = max((words(atom) for atom in equation.invars
-                  if atom in dying and getattr(atom.aval, "shape", ()) == shape), default=0)
+    reused = max((words(atom) for atom in last if getattr(atom.aval, "shape", ()) == shape), default=0)
     return min(reused, words(equation.outvars[0]))
 
 
