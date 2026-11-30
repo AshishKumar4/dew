@@ -19,12 +19,10 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax._src import core as jax_core
-from jax._src.lib.mlir.dialects import nvvm
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 
@@ -133,13 +131,14 @@ def _depth(pipeline: "Pipeline", steps: int | None) -> int:
     return pipeline.stages if steps is None else min(pipeline.stages, steps)
 
 
-def _ring(pipeline: "Pipeline", steps: int | None) -> tuple:
+def _ring(pipeline: "Pipeline", steps: int | None, *, interpret: bool = False) -> tuple:
     """The shared memory a walk of `steps` steps over `pipeline`'s streams scopes (`_streamed`, which runs it,
     and `CpAsync.lifetimes`, which prices it): `_depth`'s slots of each stream's block, its tile staged for
     the copies that fill it (a gathered walk's at the swizzle its rows' copy tiles, `gathered.swizzled`;
     another's swizzled for ldmatrix, `_staging`); and, where several consumers run the walk together, the
-    two barriers they meet at in turn, so none arrives at a barrier's next phase before every one has seen
-    its last."""
+    barrier they meet at (`_Walk.meet`): a named hardware barrier of the block (`plgpu.CtaBarrier`, one
+    BAR.SYNC a meet, no shared memory), interpreted the two shared barriers they meet at in turn, so none
+    arrives at a barrier's next phase before every one has seen its last."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
     depth = _depth(pipeline, steps)
@@ -150,9 +149,11 @@ def _ring(pipeline: "Pipeline", steps: int | None) -> tuple:
         slots = tuple(plgpu.SMEM((depth, *shape), dtype,
                                  transforms=_staging((shape, dtype), pipeline.swizzles.get(name)))
                       for name, (shape, dtype) in pipeline.blocks.items())
-    meets = () if pipeline.consumers == 1 else (plgpu.Barrier(num_arrivals=pipeline.consumers,
-                                                             num_barriers=2),)
-    return slots + meets
+    if pipeline.consumers == 1:
+        return slots
+    if interpret:
+        return (*slots, plgpu.Barrier(num_arrivals=pipeline.consumers, num_barriers=2))
+    return (*slots, plgpu.CtaBarrier(num_arrivals=pipeline.consumers))
 
 
 def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool) -> None:
@@ -206,20 +207,6 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
                                 oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
 
 
-MEETING_BARRIER = 15
-"""The named hardware barrier a collective walk's consumers meet at (`_Walk.meet`): the last of a CTA's 16,
-past Mosaic GPU's own (0, `gpu.barrier`'s; 1 on, each warpgroup's, `warpgroup_barrier_idx`)."""
-
-
-def _met(ctx, *, threads: int) -> None:
-    """An inline body (`plgpu.inline_mgpu`) syncing `threads` threads, every consumer's, on
-    `MEETING_BARRIER` (PTX's `bar.sync 15, threads`): it orders their shared memory, each thread's
-    cp.async copies awaited before it, and returns nothing."""
-    del ctx
-    i32 = ir.IntegerType.get_signless(32)
-    nvvm.barrier(barrier_id=mgpu_utils.c(MEETING_BARRIER, i32), number_of_threads=mgpu_utils.c(threads, i32))
-
-
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
               interpret: bool, prefetch: Callable | None = None):
     """A walk of `trips` steps over `pipeline`'s streams, its stages' slots (`_ring`) a ring each
@@ -261,7 +248,7 @@ def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, bo
         return lax.cond(trips > 0, functools.partial(walk.run, body), lambda carried: jax.tree.map(
             lambda value, aval: lax.convert_element_type(value, aval.dtype), carried, typed), carry)
 
-    return swizzling.run_scoped(scoped, *_ring(pipeline, trips if known else None),
+    return swizzling.run_scoped(scoped, *_ring(pipeline, trips if known else None, interpret=interpret),
                                 collective_axes="wg" if pipeline.consumers > 1 else ())
 
 
@@ -300,15 +287,14 @@ class _Walk:
         return self.copier.groups(self.pipeline)
 
     def meet(self) -> None:
-        """The consumers' rendezvous: on a GPU a named hardware barrier of all their threads (`_met`, one
+        """The consumers' rendezvous: on a GPU their named hardware barrier (`plgpu.CtaBarrier`, one
         BAR.SYNC); interpreted, the two shared barriers in turn. As shared-memory barriers an A100 lowered
         each to a phase load, a fence, an atomic arrival and a polling loop, four a step taking 23% of a
         two-consumer GEMM's samples where cuBLAS meets once on BAR.SYNC (M-NG-97, row 14427)."""
         if self.meets is None:
             return
         if not self.interpret:
-            met = functools.partial(_met, threads=self.pipeline.consumers * resources.THREADS)
-            plgpu.inline_mgpu()(met)()
+            plgpu.barrier_arrive_and_wait(self.meets)
             return
         for barrier in (self.meets.at[0], self.meets.at[1]):
             plgpu.barrier_arrive(barrier)
