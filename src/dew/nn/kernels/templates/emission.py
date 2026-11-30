@@ -1197,7 +1197,10 @@ class _Counting:
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates.
         allocated, self.allocated = self.allocated, 0
         own = jaxpr.invars[len(jaxpr.invars) - allocated:] if allocated else []
-        holding = sum(words(variable) for variable in own if variable in last)
+        # The values it holds itself (its own refs, its equations' outputs): its inputs are its caller's, held
+        # there, which no reading of them here frees.
+        kept = {variable for variable in own if variable in last}
+        holding = sum(map(words, kept))
         self.peak = max(self.peak, around + holding)
         products: set = set()
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
@@ -1242,11 +1245,13 @@ class _Counting:
             # Its outputs in the registers of operands it reads for the last time where its lowering writes
             # them in place (`_in_place`), and the operand fragments its issuer loads ahead of a product
             # (`_ahead`), held beside it.
-            self.peak = max(self.peak, around + holding + made - _in_place(equation, dying, words)
+            self.peak = max(self.peak, around + holding + made - _in_place(equation, dying & kept, words)
                             + _ahead(equation, words))
-            holding += sum(words(variable) for variable in equation.outvars
-                           if last.get(variable, -1) > at and variable not in rooted)
-            holding -= sum(words(atom) for atom in dying)
+            made_here = {variable for variable in equation.outvars
+                         if last.get(variable, -1) > at and variable not in rooted}
+            holding += sum(map(words, made_here))
+            kept |= made_here
+            holding -= sum(words(atom) for atom in dying & kept)
             held.update(zip(equation.outvars, outputs, strict=True))
             # A body it ran here states its outputs' provenance (a call's, a scope's, a branch's); else the
             # operation's own (`_static`).
