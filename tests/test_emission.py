@@ -1970,7 +1970,8 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
 
     launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
     traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
-    (kernel,) = [equation for equation in programs.equations(traced.jaxpr) if "cost_estimate" in equation.params]
+    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                 if "cost_estimate" in equation.params]
     assert emission.work_of(kernel).global_reductions == 1024
 
 

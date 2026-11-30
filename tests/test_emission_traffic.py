@@ -655,11 +655,14 @@ def test_a_walks_end_trips_count_as_many_as_each_program_walks():
     assert [emission.launch_work(kernel, Stated(steps=steps)).exponentials for steps in (4, 1)] == [256, 0]
 
 
-def test_a_segments_ends_count_at_the_trips_its_own_share_walks():
+@pytest.mark.parametrize("armed", [False, True], ids=["walked", "in-data-decided-arms"])
+def test_a_segments_ends_count_at_the_trips_its_own_share_walks(armed):
     """A walk of two segments, a loop each, whose every step but its first and its last takes a row's
     exponentials: stated two steps a program, a step each segment (`Stated.segments`), each loop's one trip
     takes none, where both loops' first and last trips' corrections at the walk's two steps priced -256
-    (Train 1536's review, F3); at eight steps, four a segment, each loop's middle two, 512."""
+    (Train 1536's review, F3); at eight steps, four a segment, each loop's middle two, 512. The same under a
+    conditional its data decides, both arms walking both loops (the review of K01-95: the arms' ends merged
+    at the whole walk's steps)."""
     def body(row, out, staged, barrier):
         _read(row, staged, barrier)
         trips = staged[0].astype(jnp.int32)
@@ -673,8 +676,15 @@ def test_a_segments_ends_count_at_the_trips_its_own_share_walks():
 
             lax.fori_loop(0, trips, step, 0)
 
-        walk(trips)
-        walk(trips)
+        def both(scale):
+            walk(trips)
+            walk(trips)
+            staged[0] = staged[0] * scale
+
+        if armed:
+            lax.cond(staged[1] > 0, functools.partial(both, 2.0), functools.partial(both, 3.0))
+        else:
+            both(1.0)
         _stored(staged, out)
 
     kernel = _row_kernel(body)
