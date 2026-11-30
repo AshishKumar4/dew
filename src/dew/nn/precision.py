@@ -1957,10 +1957,10 @@ def compensated_difference(later, earlier):
     return (later[0] - earlier[0]) + (later[1] - earlier[1])
 
 
-def compensated_sum(values: jax.Array, axes: tuple[int, ...], *, residual: jax.Array | None = None) -> jax.Array:
-    """Sum over `axes` with a double-float pair and an infinity fallback in one reduction (`summed_total`).
-    Narrow floats add in float32; integers use `jnp.sum`. An existing floating low word (`residual`) of the
-    same shape and dtype enters the pair directly. The tangent is the plain sum of both words' tangents."""
+def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
+                    residual: jax.Array | None = None) -> jax.Array:
+    """One compensated reduction (`summed_total`), with an optional low word of the same shape and type.
+    The tangent sums both words. Narrow floats add in float32; integers use `jnp.sum`."""
     floating = jnp.issubdtype(values.dtype, jnp.floating)
     if residual is not None and (
         not floating or residual.shape != values.shape or residual.dtype != values.dtype
