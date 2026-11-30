@@ -2042,11 +2042,13 @@ def _count_key(kernel, stated: Stated) -> Hashable | None:
     operands, grid, cluster and threads, its special functions' forms, the architecture it lowers for
     (`generation.lowering_capability`) and its launch's statement; None where no launch names it or a
     statement's value is traced."""
-    info = kernel.params.get("name_and_src_info")
-    name = kernel.params.get("name") if info is None else info.name
+    if kernel.primitive is mpmd.mpmd_map_p:
+        (mesh,) = kernel.params["meshes"]
+        name, threads = getattr(mesh, "kernel_name", None), mesh.num_threads
+    else:
+        name, threads = kernel.params["name_and_src_info"].name, None
     if not isinstance(name, str) or assembled.kernel_of(name)[1] is None:
         return None
-    threads = kernel.params["meshes"][0].num_threads if kernel.primitive is mpmd.mpmd_map_p else None
     forms = forms_of(kernel.params["compiler_params"])
     key = (name, kernel.primitive.name, tuple(var.aval for var in _body(kernel).invars), _grid(kernel),
            tuple(_cluster(kernel).items()), threads,
