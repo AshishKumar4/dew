@@ -16,8 +16,9 @@ from kernel_compile import lowered_for
 
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates import copies
-from dew.nn.kernels.templates.gemm import row_tiles, sides_extended
-from dew.nn.kernels.templates.gemm.mosaic_gpu import walked_tiles
+from dew.nn.kernels.templates.gemm import pricing, row_tiles, sides_extended, tiling
+from dew.nn.kernels.templates.gemm.boundaries import step_origin
+from dew.nn.kernels.templates.gemm.mosaic_gpu import row_unit, walked_tiles
 
 TABLE_CASES = [([120, 8], 64, None), ([3, 200, 1, 0, 57], 128, None), ([0, 0, 13], 256, None),
                ([64, 64], 64, None), ([7] * 9, 128, None), ([0, 1, 0, 0, 1, 1, 0, 5], 64, None),
@@ -126,7 +127,7 @@ def test_an_a100s_grouped_forward_reads_its_rows_where_they_lie():
 def test_a_groups_steps_from_its_own_first_row_walk_fewer_neighbouring_rows():
     """DeepSeek-V3's up-projection kernel gradient's groups (256 of 131072 rows, a gamma routing of CV 0.6) at
     64-row steps: each group's steps from its first row rounded down to a TMA copy's 8 rows
-    (`row_tiles.group_blocks` at `mosaic_gpu.step_origin`'s 8) cover its rows, fewer than 8 of the group
+    (`row_tiles.group_blocks` at `boundaries.step_origin`'s 8) cover its rows, fewer than 8 of the group
     before it in its first step and fewer than a step past its end in its last, and walk about half the
     neighbouring rows the block grid's steps did (M-FS-22: 12.3% more tensor work than uniform, row 3614),
     within the count the launch states (`mosaic_gpu.walked_tiles`, the block grid's most)."""
@@ -145,6 +146,27 @@ def test_a_groups_steps_from_its_own_first_row_walk_fewer_neighbouring_rows():
         walked[origin] = int(steps.sum()) * step - rows
     assert 5 * walked[8] < 3 * walked[step], walked
     assert walked[8] // step + rows // step <= walked_tiles(rows, step, groups, rows)
+
+
+@pytest.mark.parametrize("dtype", [jnp.uint8, jnp.bfloat16, jnp.float32])
+def test_a_kernel_gradients_steps_start_each_row_sides_copy_at_whole_16_bytes(dtype):
+    """An H100 kernel gradient's steps from each group's own first row (`boundaries.step_origin`, 64-row
+    steps), its prologue's side vector on its rows in `dtype`: every step starts the vector's copy at a whole
+    16 bytes (`copies.ROW_BYTES`), where an 8-row origin put a uint8 vector's at byte 8 (head review of theme
+    39's first cut), and still from the group's first rows rather than the block grid's."""
+    tiles = tiling.Tiles(128, 128, 64, 4, 1, warpgroups=2, family="wgmma")
+    with generation.assumed("sm90"):
+        family = pricing.family_of(tiles, jnp.bfloat16)
+    side = jax.ShapeDtypeStruct((4096,), dtype)
+    origin = step_origin(family, row_unit(family, jnp.bfloat16), 64, whole=False, sides=(side,),
+                         sides_axes=(("rows",),))
+    sizes = [8, 56, 64, 3, 125, 0, 200, 9]
+    _, _, steps, firsts = row_tiles.group_blocks(jnp.asarray(sizes, jnp.int32), 64, origin)
+    starts = [int(first) + j * 64
+              for first, count in zip(firsts, steps, strict=True) for j in range(int(count))]
+    itemsize = jnp.dtype(dtype).itemsize
+    assert all(start * itemsize % copies.ROW_BYTES == 0 for start in starts), (origin, starts)
+    assert origin < 64
 
 
 SIDE_STRIDES = {"uint8 columns first": (jnp.uint8, ("columns", "rows"), (128, 8), 16),
