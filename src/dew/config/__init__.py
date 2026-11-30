@@ -941,11 +941,7 @@ class RunConfig:
         `trainer.precision` is held to this one's where the step it resumes states no numerics of its
         own (`numerics_stated`), which the trainer holds to what they computed instead
         (`dew.training.startup.numerics_differs`, row 13708)."""
-        self._resumes(self._saved_as(saved), numerics_stated=numerics_stated)
-
-    def _resumes(self, recorded: Self | None, *, numerics_stated: bool) -> None:
-        """`check_resume` of the saved run read as this class reads it (`_saved_as`), None where it records
-        another class: read once where a resume's admission reads it too (`_trained_record`)."""
+        recorded = self._saved_as(saved)
         if recorded is None:
             raise ValueError(f"the run to resume is no {type(self).__name__}; resume it as the run it "
                              "records, or train under another name")
@@ -1715,12 +1711,13 @@ class RunConfig:
             training = checkpoints.training(step)
             record = self._saved_record(checkpoints.directory, checkpoints)
             if record is not None:
-                # The saved run read once (`_saved_as`): the record the run's admission and its fit's restore
-                # read (`_trained_record`) and the resume's check of its fields (`check_resume`).
-                recorded = self._saved_as(record)
-                training = self._trained_record(recorded, training, step)
-                self._resumes(recorded, numerics_stated=isinstance(training, dict)
-                              and isinstance(training.get("numerics"), dict))
+                # The record the run's admission and its fit's restore read (`_trained_record`), and the
+                # resume's check of the saved run's fields, the run's own `check_resume`, a subclass's
+                # override among them (train 1534's F5: its private form called, an external run's check
+                # never ran).
+                training = self._trained_record(record, training, step)
+                self.check_resume(record, numerics_stated=isinstance(training, dict)
+                                  and isinstance(training.get("numerics"), dict))
             # The trainer's admission of its numerics, under the numerics its steps trace under (the run's,
             # then its trainer's own), before the record is replaced: a refusal leaves the run's record as it
             # was (row 13708).
@@ -1746,11 +1743,11 @@ class RunConfig:
             return Resumed(step, numerics_admitted=training is not None, read=False, training=training)
         return Resumed(step, *position, numerics_admitted=training is not None, training=training)
 
-    def _trained_record(self, recorded: "RunConfig | None", training: JSON | None, step: int) -> JSON | None:
+    def _trained_record(self, record: Mapping[str, object], training: JSON | None, step: int) -> JSON | None:
         """The training record of the checkpoint at `step` the run resumes as its admission and its fit's
-        restore read it (`refuse_other_computation`, `PhasePasses.resumed`), the saved run `recorded`
-        (`_saved_as`) its writer: the checkpoint's own (`Checkpoints.training`) here."""
-        del recorded, step
+        restore read it (`refuse_other_computation`, `PhasePasses.resumed`), `record` its writer's saved run:
+        the checkpoint's own (`Checkpoints.training`) here."""
+        del record, step
         return training
 
     def built[LossT, EffectsT](self, objective: Objective[LossT, EffectsT],
@@ -1915,17 +1912,20 @@ class DecoderRunConfig(RunConfig):
                   {"sampled_passes": self.passes} if isinstance(self.passes, SampledPasses) else {})
         return super().built(objective, mesh, rollout, **phased, **resources)
 
-    def _trained_record(self, recorded: "RunConfig | None", training: JSON | None, step: int) -> JSON | None:
+    def _trained_record(self, record: Mapping[str, object], training: JSON | None, step: int) -> JSON | None:
         """The checkpoint's training record, where it records no passes of its phases (one written before
-        checkpoints recorded them, 205e5d27d0) with its saved run's count of every phase that run named, as
-        though it trained each: the run's admission holds a resume to them, a phase appended after them free,
-        and its fit's restore takes those phases as trained, which its later checkpoints record (train
-        1519's P-F2: such a checkpoint bound no count, a resume changed a trained phase's and replaced its
-        run's record). A checkpoint of no step (`step` 0) trained none, as one written since records (an
-        empty list, which binds none): a run saved before its first step resumes under any counts (train
-        1529's P-F2: held to its run's, a resume changing them was refused)."""
-        if (not isinstance(recorded, DecoderRunConfig) or not isinstance(recorded.passes, tuple)
-                or (isinstance(training, dict) and "phase_passes" in training)):
+        checkpoints recorded them, 205e5d27d0) with its saved run's (`record`, read as this class reads it
+        there alone, `_saved_as`) count of every phase that run named, as though it trained each: the run's
+        admission holds a resume to them, a phase appended after them free, and its fit's restore takes those
+        phases as trained, which its later checkpoints record (train 1519's P-F2: such a checkpoint bound no
+        count, a resume changed a trained phase's and replaced its run's record). A checkpoint of no step
+        (`step` 0) trained none, as one written since records (an empty list, which binds none): a run saved
+        before its first step resumes under any counts (train 1529's P-F2: held to its run's, a resume
+        changing them was refused)."""
+        if isinstance(training, dict) and "phase_passes" in training:
+            return training
+        recorded = self._saved_as(record)
+        if not isinstance(recorded, DecoderRunConfig) or not isinstance(recorded.passes, tuple):
             return training
         return {**(training if isinstance(training, dict) else {}),
                 "phase_passes": [] if step == 0 else list(recorded.passes)}

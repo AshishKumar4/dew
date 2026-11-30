@@ -95,6 +95,25 @@ def test_process_digest_keeps_repeated_descriptors_in_equation_order():
     assert terms.body_key(direct) != terms.body_key(reversed_)
 
 
+def test_ordered_parameters_keep_callback_identity_across_equal_mappings():
+    def twice(x):
+        return x * 2
+
+    def thrice(x):
+        return x * 3
+
+    traced = jax.make_jaxpr(jax.lax.neg)(jax.ShapeDtypeStruct((), jnp.float32))
+    (equation,) = traced.eqns
+
+    def body_key(mapping):
+        keyed = equation.replace(params={'callback_plan': (twice, mapping, thrice)})
+        return terms.body_key(traced.replace(jaxpr=traced.jaxpr.replace(eqns=[keyed])))
+
+    first = body_key({'first': twice, 'second': thrice})
+    assert first is not None and first == body_key({'second': thrice, 'first': twice})
+    assert first != body_key({'second': twice, 'first': thrice})
+
+
 def test_equal_string_parameters_with_distinct_encodings_stay_distinct():
     class Mode(str):
         direction: int

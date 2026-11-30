@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple, Protocol, runtime_checkable
 
@@ -16,10 +17,11 @@ from typing_extensions import TypeVar
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import GeneralizedNoiseScheduler
 from dew.nn.derivatives import Protected, contracted, declared_tangent, straight_through
+from dew.nn.float_bits import float_bits
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32, ordered_two_sum, power2, summed_once, two_product
 from dew.nn.programs import on_host
-from dew.nn.sharding import summed_like, unbroadcast
+from dew.nn.sharding import broadcast_axes, excess_axes, placed_like, summed_like, unbroadcast
 
 # tests/test_samplers.py checks the Diffusers-named solvers' trajectories and
 # trajectory gradients against fixtures recorded by tools/diffusers_reference.py;
@@ -554,20 +556,45 @@ def _pulled_by(weights: jax.Array, cotangent: jax.Array,
 
 
 def _weighed_down(weight: jax.Array, cotangent: jax.Array, like: jax.ShapeDtypeStruct) -> jax.Array:
-    """`weight` times `cotangent`, summed to `like`'s shape (`summed_like`), in range wherever the result and
-    the cotangent's partial sums are: weighed first where the weight is at most one in magnitude, so no
-    product passes its term's range and no partial sum its unweighed one's, summed first otherwise, the one
-    product the result's (review of train 1529's fix-forwards: weighed first, a clean prediction's two pixels
-    of 2^127 and -2^127 under a tangent of -2 read inf - inf; round 2, summed first, two of 2^127 under -1/2
-    read 2^128 before their weight halved it)."""
-    if cotangent.shape == like.shape:
-        return weight * cotangent
-    # Each device's own entries summed and weighed, then the devices pooled once: a weight that varies over a
-    # checked map's axes weighs its own device's partial (review of row 14281: pooled before weighing, local
-    # weights 2 and 3 over partials 2 and 6 read 40, not 22), and the branch each takes is its own.
+    """`weight` times `cotangent`, summed to `like`'s shape, over a checked map's devices too where the
+    products vary over its axes and `like` does not, whatever its local shape (train 1534's F3: a shape-only
+    shortcut left each device's partial unpooled, -1 and -2 where -3), and placed as `like` is: each device's
+    products of an entry one aligned sum (`_aligned`), then the devices' partials another (`_pooled`), so no
+    product or partial sum leaves the range where the result does not and a device's products that cancel
+    leave no binade above another's partial. A replicated weight's partials cancel across devices before
+    any overflows (train 1536's F2: weighed first, 2 (2^127) and 2 (-2^127) read inf - inf); a weight that
+    varies over the map weighs its own device's partial (review of row 14281: pooled before weighing, local
+    weights 2 and 3 over partials 2 and 6 read 40, not 22), and a device's least normal outlives another's
+    cancelling top-binade products (its head's review: weights 2^127 and 1 over [2^127, -2^127] and
+    [2^-126, 0] read 2^-126); products below the least normal sum first (train 1534's F2: two of 2^-127
+    flushed before they summed to -2^-126). Each stage keeps what lies within its window below its largest
+    (`_aligned`, about 250 binades in a float32): a device's partial further below another's is lost though
+    the larger ones cancel, as a plain float sum loses it."""
     wide = cotangent.astype(jnp.promote_types(jnp.promote_types(cotangent.dtype, like.dtype), jnp.float32))
-    return summed_like(jnp.where(jnp.abs(weight) <= 1, unbroadcast(weight * wide, like.shape),
-                                 weight * unbroadcast(wide, like.shape)), like)
+    products, binades = _significands(weight, wide)
+    axes = broadcast_axes(like.shape, products.shape)
+    top = _highest(products, binades)
+    top = jnp.max(top, axis=axes, keepdims=True, initial=_NO_BINADE) if axes else top
+    scaled, shift = _aligned(products, binades, top, math.prod(products.shape[axis] for axis in axes))
+    partial, shift = unbroadcast(scaled, like.shape), shift.reshape(like.shape)
+    if pooled := excess_axes(partial, jax.typeof(like)):
+        partial, shift = _pooled(partial, shift, pooled)
+    # Placed as `like` once scaled back: the shift keeps the products' placement (an Explicit axis's split
+    # of a dimension `like` holds whole; its head's review), which `like`'s replaces.
+    return placed_like(power2(partial, shift), like)
+
+
+def _pooled(partial: jax.Array, shift: jax.Array, axes: tuple[str, ...]) -> tuple[jax.Array, jax.Array]:
+    """Each device's `partial`, an aligned sum under `shift` (`_aligned`), summed over the manual `axes` as
+    one aligned sum of the devices' partials, each its significand under its own binade: a device's partial
+    that cancelled to nothing lifts no binade above another's; and the shift of that sum. Every device holds
+    both, typed as the axes' pool is."""
+    significand, exponent = _frexp(partial)
+    binade = exponent + shift
+    top = jax.lax.pmax(_highest(significand, binade), axes)
+    devices = math.prod(jax.lax.axis_size(axis) for axis in axes)
+    scaled, pooled = _aligned(significand, binade, top, devices)
+    return jax.lax.psum(scaled, axes), pooled
 
 
 def _flat(weights: jax.Array, operands: Sequence[Sequence]) -> tuple[jax.Array, list]:
@@ -599,23 +626,60 @@ def _moved_by(weights: jax.Array, terms: Sequence[jax.Array]) -> jax.Array:
 
 
 def _weighed_value(weights: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
-    """sum_i w_i t_i, each product its factors' significands' product under the binade their exponents sum to
-    (`_significands`), summed at each entry under the largest of those there: no product or partial sum leaves
-    the range where the sum does not, whichever factor is the large one (a weight of 1.5 2^127 over terms of
-    1.5 2^-60 is 1.125 2^68 a term, where scaled by the terms' binade alone the products passed the float's
-    range before their scale came back; review of row 14281), products that cancel cancel in range (2 2^127
-    less 2 2^127), and every other product rounds as its plain form does."""
+    """sum_i w_i t_i at each entry, one aligned sum of its products (`_aligned`): no product or partial sum
+    leaves the range where the sum does not, whichever factor is the large one (a weight of 1.5 2^127 over
+    terms of 1.5 2^-60 is 1.125 2^68 a term, where scaled by the terms' binade alone the products passed the
+    float's range before their scale came back; review of row 14281), products that cancel cancel in range
+    (2 2^127 less 2 2^127), and a small one left once they do is kept (train 1536's F1: weights 2^100,
+    -2^100 and 2^-100 over unit terms read 2^-100, where aligned to the largest binade the last read 2^-202,
+    zero)."""
     products = [_significands(weights[index], term) for index, term in enumerate(terms)]
+    # One format for every product, the widest of theirs, so one shift aligns them all (its head's review: a
+    # float64 and a float32 term each lifted to its own format's top read 1 for 1 + 1).
+    wide = jnp.result_type(*(product for product, _ in products))
+    products = [(product.astype(wide), binade) for product, binade in products]
     top = functools.reduce(jnp.maximum, [_highest(product, binade) for product, binade in products])
-    return power2(sum(power2(product, binade - top) for product, binade in products), top)
+    aligned = [_aligned(product, binade, top, len(products)) for product, binade in products]
+    return power2(sum(scaled for scaled, _ in aligned), aligned[0][1])
+
+
+def _aligned(product: jax.Array, binade: jax.Array, top: jax.Array, count: int
+             ) -> tuple[jax.Array, jax.Array]:
+    """`product`, a significand under `binade` (`_significands`), as one of `count` summed whose largest
+    binade is `top`, scaled by the power of two that puts that largest `_headroom` binades up (its scaled
+    sum, then scaled back by that power, `shift`, is the sum): each sum of them is in range, and its smaller
+    products are kept as far below it as the format's normal range reaches, about 250 binades in a float32,
+    not the 125 below one aligned at the unit. An entry of no nonzero product is zero whatever its scale."""
+    shift = top - _headroom(count, product.dtype)
+    return power2(product, binade - shift), shift
+
+
+def _headroom(count: int, dtype) -> int:
+    """The binade an aligned sum of `count` products lifts or lowers its largest to (`_aligned`): below the
+    format's top by its count's bits and one more, so no partial sum of them, each under one, passes it."""
+    return int(jnp.finfo(dtype).maxexp) - 2 - max(count - 1, 0).bit_length()
 
 
 def _significands(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`a b` as its factors' significands' product, in [1/4, 1) by magnitude, and the binade their exponents
-    sum to (`jnp.frexp`), each factor at least float32 (`at_least_fp32`)."""
-    (high, raised), (low, lowered) = (jnp.frexp(jnp.asarray(x, at_least_fp32(jnp.result_type(x))))
+    sum to (`_frexp`), each factor at least float32 (`at_least_fp32`)."""
+    (high, raised), (low, lowered) = (_frexp(jnp.asarray(x, at_least_fp32(jnp.result_type(x))))
                                       for x in (a, b))
     return high * low, raised + lowered
+
+
+def _frexp(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`jnp.frexp(x)`, `x` as a significand in [1/2, 1) by magnitude and the power of two it scales by, read
+    from `x`'s bits (`float_bits`): a subnormal's significand normalized as a normal's is, where JAX's frexp
+    flushes a subnormal to zero (its head's review: two devices' partials of 2^-130 and 0 under one scale
+    read zero, not 2^-130); zero and a value past the finite ones as frexp gives them (exponent 0)."""
+    limits = jnp.finfo(x.dtype)
+    sign, biased, fraction, normalized, exponent = float_bits(x)
+    # The biased exponent of [1/2, 1): one below the bias.
+    halved = sign | ((limits.maxexp - 2) << limits.nmant) | normalized
+    significand = jax.lax.bitcast_convert_type(halved, x.dtype)
+    kept = ((biased == 0) & (fraction == 0)) | (biased == (1 << limits.nexp) - 1)
+    return jnp.where(kept, x, significand), jnp.where(kept, 0, exponent + 1).astype(jnp.int32)
 
 
 _NO_BINADE = jnp.iinfo(jnp.int32).min // 2
@@ -640,14 +704,14 @@ def _weighed_of(weights: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
 
 
 def _against_value(terms: tuple[jax.Array, ...], cotangent: jax.Array) -> jax.Array:
-    """Each term's sum against `cotangent`, <t_i, c>, as the weights' cotangents `[terms]`: each product its
-    factors' significands' product under the binade their exponents sum to (`jnp.frexp`), summed under the
-    largest of those, so no product or partial sum leaves the range where the sum does not, and every other
-    product rounds as its plain form does (scaled by a power of two)."""
+    """Each term's sum against `cotangent`, <t_i, c>, as the weights' cotangents `[terms]`: one aligned sum of
+    its products (`_aligned`), so no product or partial sum leaves the range where the sum does not, and a
+    small product left once the large ones cancel is kept."""
     def against(term: jax.Array) -> jax.Array:
         products, binades = _significands(term, cotangent)
         top = jnp.max(_highest(products, binades), initial=_NO_BINADE)
-        return power2(jnp.sum(power2(products, binades - top)), top)
+        scaled, shift = _aligned(products, binades, top, products.size)
+        return power2(jnp.sum(scaled), shift)
 
     return jnp.stack([against(term) for term in terms])
 
