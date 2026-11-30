@@ -333,6 +333,30 @@ def test_the_compensated_derivation_retains_both_products_rounding_residuals():
     np.testing.assert_array_equal(gradient, (b, a, -d, -c))
 
 
+def test_a_compensated_product_reduction_keeps_its_rounding_residual_and_both_gradients():
+    from dew.algebra.error import Candidate, compensated
+
+    def dot_as_sum(x, y):
+        return jnp.sum(x * y)
+
+    def draw(seed):
+        bit = 2.0 ** -(13 + seed % 4)
+        return np.asarray([1 + bit, -1], np.float32), np.asarray([1 - bit, 1], np.float32)
+
+    operands = (jax.ShapeDtypeStruct((2,), jnp.float32),) * 2
+    scalar = jax.ShapeDtypeStruct((), jnp.float32)
+    derived = compensated(Candidate("written", 0.0, dot_as_sum), operands, jax.tree.structure(scalar))
+    assert derived is not None
+    x, y = draw(0)
+    exact = np.sum(x.astype(np.float64) * y.astype(np.float64))
+    value, gradient = jax.jit(jax.value_and_grad(derived.function, argnums=(0, 1)))(x, y)
+    np.testing.assert_equal(np.asarray(value), exact)
+    np.testing.assert_array_equal(gradient, (y, x))
+    admits = gate(dot_as_sum, draw)
+    assert admits(derived.function, dot_as_sum)
+    assert not admits(dot_as_sum, derived.function)
+
+
 def test_a_compensated_float64_product_preserves_the_low_bits_of_a_literal():
     from dew.algebra.error import Candidate, compensated
 
