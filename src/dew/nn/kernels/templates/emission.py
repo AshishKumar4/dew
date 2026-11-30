@@ -690,9 +690,15 @@ def _words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset
         return math.ceil(math.prod(aval.shape) / (32 * threads))
     layout = laid.get(variable)
     if isinstance(layout, fragments.TiledLayout | fragments.WGStridedFragLayout):
-        vectors = math.prod(layout.registers_shape(tuple(aval.shape)))
-        length = layout.vector_length if isinstance(layout, fragments.TiledLayout) else layout.vec_size
-        return vectors * math.ceil(length * itemsize / 4)
+        try:
+            vectors = math.prod(layout.registers_shape(tuple(aval.shape)))
+        except ValueError:
+            # A layout whose tiling its shape does not take (a 16-row decode tile read as WGMMA's 64-row
+            # one) is not the one its lowering infers: its elements spread over the threads, below.
+            vectors = None
+        if vectors is not None:
+            length = layout.vector_length if isinstance(layout, fragments.TiledLayout) else layout.vec_size
+            return vectors * math.ceil(length * itemsize / 4)
     if isinstance(layout, fragments.WGSplatFragLayout):
         return max(1, itemsize // 4)
     return math.ceil(math.prod(aval.shape) * itemsize / (4 * threads))
