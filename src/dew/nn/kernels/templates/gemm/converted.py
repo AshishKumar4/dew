@@ -73,12 +73,13 @@ class MosaicConvertedGmm(grouped_matmul.MosaicGmm):
         return config.splits == 1 and super()._legal(ba, config, target)
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family):
-        from dew.nn.kernels.templates.gemm import mosaic_gpu
+        from dew.nn.kernels.templates.gemm import allocations
 
         rows, matrix = (_stored_dtype(ba.arguments[name]) for name in ('tokens', 'kernel'))
-        return mosaic_gpu.gmm_allocations(
+        return allocations.gmm_allocations(
             config, family, dtype=rows, rhs_dtype=matrix, transpose_rhs=True, prologue_axes=(),
-            prologue_dtypes=(), epilogue_axes=(), epilogue_dtypes=(), dtypes=(ba.arguments['out_dtype'],))
+            prologue_dtypes=(), epilogue_axes=(), epilogue_dtypes=(), dtypes=(ba.arguments['out_dtype'],),
+            whole=self._whole(ba, config, family))
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         # A matrix's stage converts whole 64-column fragments (`Family.converted`'s layout, the products'

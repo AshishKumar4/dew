@@ -175,9 +175,12 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         if again is not None:
             pl.when(again.taken())(lambda: streamed(rings, tiles, lo, hi, counted=hi - lo))
 
-    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None) -> list:
+    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
+                       whole: bool = False) -> list:
         # Each consumer's share of each output in its chunk buffers, not the whole tile (`output_staging`):
-        # a packed one's its chunk's stored columns (`stores.Output`), a transposed one's `[columns, rows]`.
+        # a packed one's its chunk's stored columns (`stores.Output`), a transposed one's `[columns, rows]`;
+        # no window read back, so whole stores or not alike.
+        del whole
         buffers = []
         for output in map(Output.of, outputs):
             (rows, columns) = output.shape
@@ -193,8 +196,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None) -> None:
-        del accumulators  # its consumers' walks carry their own
+                once: dict | None = None, whole: bool = False) -> None:
+        del accumulators, whole  # its consumers' walks carry their own; its stores read no window back
         self.pingponged(pingpong)
         if once is not None and pingpong:
             # A tile's once slot is released by each consumer that walks it, its owner's alone under

@@ -217,11 +217,66 @@ def balanced_tail(tiles: "Tiles", grid: tuple[int, int], steps: int, itemsizes: 
                             partial_bytes=tile_rows(tiles, family) * tile_columns(tiles, family) * 4)
 
 
+class TimedTail(NamedTuple):
+    """A dense launch a receipt timed with its last wave balanced split alike (each tail tile's depth in
+    `partitions // tiles` parts, `tail._partitions`) against the same tile walked, which takes that tail
+    where `dense_tail` refuses one (kernel-templates.md §7: a default follows the shapes its receipt
+    measured): the generation and cluster pairs it ran on (`generation`, `pairs`: a measurement's
+    provenance), whether it is a kernel gradient, its `(m, n, k)` extents as called (before a launch pads
+    its depth), operands' dtype and output's bytes an element, its tile (`block_m`, `block_n`, `block_k`,
+    `stages`, `grid_block_n`, `cluster`), the partitions it ran and its receipt; plain, as it ran: its rows
+    read as loaded (no prologue) and its sums the tensor cores' (no exact sums)."""
+    generation: str
+    pairs: int
+    gradient: bool
+    extents: tuple[int, int, int]
+    dtype: str
+    stored: int
+    tile: tuple[int, int, int, int, int, int]
+    partitions: int
+    evidence: str
+
+
+M_NG_87 = ("M-NG-87 (a GH200, theme/gemm-41 313c23da65, receipt M-NG-87-88-90b-gh200/20261130T145553Z, CUPTI "
+           "medians of 5 rounds)")
+TIMED_TAILS = (
+    TimedTail("sm90", 66, gradient=True, extents=(2560, 9216, 8192), dtype="bfloat16", stored=4,
+              tile=(128, 256, 64, 4, 8, 2), partitions=60,
+              evidence=f"{M_NG_87}: Qwen3.5-4B's up projection's kernel gradient at 8192 tokens into fp32, "
+              "5 waves and 30 tiles over 66 pairs, its tail's tiles split in two 474.0 us against 501.3 "
+              "walked, XLA's 490.9"),
+    TimedTail("sm90", 66, gradient=True, extents=(5120, 10240, 8192), dtype="bfloat16", stored=4,
+              tile=(128, 256, 64, 4, 8, 2), partitions=64,
+              evidence=f"{M_NG_87}: Qwen3-32B's query-key-value projection's kernel gradient at 8192 tokens "
+              "into fp32, 12 waves and 8 tiles, its tail's tiles split in eight 1218.1 us against 1271.8 "
+              "walked, XLA's 1167.8"),
+)
+"""The dense launches whose split-alike tails a receipt timed against their last waves walked, each
+past `dense_tail`'s cluster rule (`TimedTail`); until a balanced tail's price meets its absolute time
+(M-NG-87: its saving within 3-17%, its time 1.4-2.3x short of the measured, the partials' exchange on each
+tile's critical path, `mosaic.Family.fixed_up`; Main, 2026-11-30) no other launch takes one by its price."""
+
+
+def _timed_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], target, pairs: int, *, stored: float,
+                gradient: bool, plain: bool) -> TimedTail | None:
+    """The receipt that timed this launch's split-alike tail (`TIMED_TAILS`), if one did: its device, the
+    product it makes, its extents and arithmetic, its tile, and a plain launch as it ran."""
+    tile = (tiles.block_m, tiles.block_n, tiles.block_k, tiles.stages, tiles.grid_block_n, tiles.cluster)
+    launch = (pairs, gradient, tuple(extents), jnp.dtype(dtype).name, stored, tile)
+    return None if not plain else next(
+        (timed for timed in TIMED_TAILS if timed.generation == target.generation
+         and (timed.pairs, timed.gradient, timed.extents, timed.dtype, timed.stored, timed.tile) == launch),
+        None)
+
+
 def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: tuple[int, int],
-               target, programs: int, *, stored: float, dense: bool = True) -> tail_of.Tail | None:
-    """The one balanced-tail decision for a dense GEMM over `(m, n, k)` `extents` at `tiles` on `target`:
-    shared by planner (`grouped_matmul._Mosaic`) and kernel (`mosaic_gpu._dense_tail`, row 11945); `stored`,
-    the bytes its outputs store an element of its `(m, n)` output, as its launch declares them (padded)."""
+               target, programs: int, *, stored: float, dense: bool = True, gradient: bool = False,
+               plain: bool = False) -> tail_of.Tail | None:
+    """The one balanced-tail decision for a dense GEMM over `(m, n, k)` `extents` (as called, its depth
+    unpadded) at `tiles` on `target`: shared by planner (`grouped_matmul._Mosaic`) and kernel
+    (`mosaic_gpu._dense_tail`, row 11945); `stored`, the bytes its outputs store an element of its `(m, n)`
+    output, as its launch declares them (padded); `gradient` and `plain`, whether it is a kernel gradient
+    and one whose rows are read as loaded and summed by the tensor cores (`TIMED_TAILS`' launches)."""
     if not merges(tiles, dtype, dense=dense, target=target):
         return None
     family = family_of(tiles, dtype, target)
@@ -230,16 +285,25 @@ def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: 
     pairs = programs // tiles.cluster
     if pairs <= 0:
         return None
-    # On Hopper cluster=2, `fixed_up` adds ~7-10% whole-wave overhead across multi-wave persistent launches
-    # (M-NG-45b-gh200 20261123T021244Z: F/dX/dW +3.5/+5.1/+3.8% geomean, up to +10.3% on waves >= 3). Restrict
-    # cluster > 1 balanced tail to single-wave outliers with >=50% idle tail (e.g. 2048x8192x2560, 14/66).
+    # A cluster's multi-wave launch, or one whose last wave is more than half full, takes no balanced tail
+    # but one a receipt timed (`TIMED_TAILS`). The rule's basis, M-NG-45b (a GH200, b71af0d11b, 2026-11-23:
+    # F/dX/dW +3.5/+5.1/+3.8% geomean, up to +10.3% on waves >= 3), timed stream-K tails, every program a
+    # range, before a tail's tiles could be split alike (d577e34eb2, 2026-11-26); M-NG-87's split-alike tails
+    # ran 4.1-5.4% faster on two multi-wave kernel gradients. It stands until the tail's price meets its
+    # absolute time.
     waves, rem = divmod(grid[0] * grid[1], pairs)
+    steps = -(-k // tiles.block_k)
+    timed = None
     if tiles.cluster > 1 and (waves > 1 or rem > pairs // 2):
-        return None
+        timed = _timed_tail(tiles, dtype, extents, target, pairs, stored=stored, gradient=gradient,
+                            plain=plain)
+        if timed is None or not rem:
+            return None
     # Its partials' workspace is the launch's beside its operands and output, within its budget
     # (`within_budget`): the output it writes, as stored, the bound past the reference's 32 MiB that a
     # GH200's 128 x 256 tiles' 33 MiB tail reaches (M-NG-29: 14.4% and 11.7% slower held to cuBLAS's).
-    tail = balanced_tail(tiles, grid, -(-k // tiles.block_k), itemsizes, target, programs, dtype=dtype)
+    tail = (tail_of.Tail(waves, rem * steps, timed.partitions, steps) if timed is not None
+            else balanced_tail(tiles, grid, steps, itemsizes, target, programs, dtype=dtype))
     held = None if tail is None else math.prod(tail_workspace(tiles, family, programs, tail)) * 4
     if held is None or not within_budget(target, held, m * n * stored):
         return None
