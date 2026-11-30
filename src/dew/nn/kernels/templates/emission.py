@@ -1213,9 +1213,9 @@ class _Counting:
         (`red.shared::cta`) its value's bytes, shared ones; into device memory what Mosaic GPU's store of
         it emits there (`inline_work.atomic_store_work`: its reductions' L2 requests by their width, its
         bytes, its instructions), its value in the layout its provenance names (`layouts`), stored into its
-        destination's view (`_view`) at each byte offset within a sector its origin may take, where each
-        counts alike. Unpriced where no provenance names the value's layout, the view is no strided slice of
-        its buffer (a gather's), its origins count apart, or the store emits what no rule counts."""
+        destination's view (`_view`) at each byte offset within a sector its origin may take, their mean
+        where they count apart. Unpriced where no provenance names the value's layout, the view is no strided
+        slice of its buffer (a gather's), or the store emits what no rule counts."""
         params = equation.params
         ref, transforms, value = params["args_tree"].unflatten([atom.aval for atom in equation.invars])
         if not isinstance(ref, state_types.AbstractRef):
@@ -1229,17 +1229,17 @@ class _Counting:
             raise Unpriced(f"an atomic update of a {value.str_short()} into a view {transforms} of a "
                            f"{ref.str_short()} the count lays no lane of")
         try:
-            counts = {inline_work.atomic_store_work(layout, value.shape, value.dtype, view.shape,
-                                                    view.strides, origin, params["atomic_type"],
-                                                    optimized=params["optimized"], warp=self.lanes)
-                      for origin in view.origins}
+            each = [inline_work.atomic_store_work(layout, value.shape, value.dtype, view.shape,
+                                                  view.strides, origin, params["atomic_type"],
+                                                  optimized=params["optimized"], warp=self.lanes)
+                    for origin in sorted(view.origins)]
+            counts = set(each)
         except inline_work.Uncounted as error:
             raise Unpriced(f"an atomic update of a {value.str_short()} emits what no rule counts: {error}") \
                 from error
-        if len(counts) != 1:
-            raise Unpriced(f"an atomic update of a {value.str_short()} makes as many L2 requests as its "
-                           f"origin's place in a sector, which its starts leave open: {sorted(view.origins)}")
-        return counts.pop()
+        # Its origins' counts alike, or their mean: the programs' starts sweep the residues they leave open
+        # (a start a program's index sets), each origin's count the stores at it make.
+        return counts.pop() if len(counts) == 1 else repeated(sum(each, Work()), 1 / len(each))
 
     def residue(self, held) -> tuple[int, int] | None:
         """An index's residues (`congruences`), `held` its atom and the value the count holds of it: the

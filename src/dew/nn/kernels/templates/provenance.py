@@ -151,9 +151,12 @@ class _Congruences(_Facts[tuple[int, int]]):
     def leaf(self, equation, given: list, hint) -> list:
         del hint
         primitive, outs = equation.primitive, equation.outvars
-        if (len(outs) != 1 or getattr(outs[0].aval, "shape", None) != () or None in given
+        if (len(outs) != 1 or getattr(outs[0].aval, "shape", None) != ()
                 or not jnp.issubdtype(outs[0].aval.dtype, jnp.integer)):
             return [None] * len(outs)
+        # An integer of no residue its provenance names is any: 0 plus a multiple of 1 (a program's index, a
+        # quotient), whose product by a constant still steps by it.
+        given = [(0, 1) if fact is None else fact for fact in given]
         if primitive is lax.add_p or primitive is lax.sub_p:
             (a, s), (b, t) = given
             return [(a + b if primitive is lax.add_p else a - b, math.gcd(s, t))]
