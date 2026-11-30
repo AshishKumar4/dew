@@ -69,13 +69,14 @@ class PersistentWalk:
         return walked
 
 
-def segmented(step, steps) -> tuple:
+def segmented(step, steps, walked=None) -> tuple:
     """A tile walk's `step` as segments counted from its first step (`PersistentWalk`'s): its own where they
-    are segments, else its one step function over `steps`. Its segments take the tile's steps in order, each
-    once, as its streams load them (`rings.loads`: a step no segment takes leaves its load unreleased, and the
-    next one's waits for it forever, the review of K01-87): checked where their bounds are known."""
+    are segments, else its one step function over `walked` (the steps its walk runs, `steps` where None).
+    Its segments take the tile's `steps` in order, each once, as its streams load them (`rings.loads`: a step
+    no segment takes leaves its load unreleased, and the next one's waits for it forever, the review of
+    K01-87): checked where their bounds are known."""
     if not isinstance(step, tuple):
-        return ((step, 0, steps),)
+        return ((step, 0, steps if walked is None else walked),)
     bounds = [bound for _, lo, hi in step for bound in (lo, hi)]
     known = all(isinstance(bound, int) for bound in [*bounds, steps])
     if known and (bounds[0] != 0 or bounds[-1] != steps

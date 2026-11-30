@@ -5,9 +5,11 @@ class walks (tools/diffusers_source_reference.py), and a grid's own limits, a
 row walked alone and a seeded Brownian path, to what the source does there.
 """
 
+import functools
 import json
 from pathlib import Path
 
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -18,6 +20,7 @@ from reference_error import (
     as_given,
     assert_as_exact,
     assert_as_exact_over_orders,
+    assert_computes_the_oracle,
     declared_seeds,
     distance,
     indexed_recording,
@@ -25,6 +28,7 @@ from reference_error import (
     without_ynn,
 )
 
+from dew.diffusion import DirectPredictionTransform, KarrasVENoiseScheduler, Process
 from dew.sampling import DPMSolverSDE, sample
 
 DIFFUSERS_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "diffusers"
@@ -32,9 +36,15 @@ SOURCE = json.loads((DIFFUSERS_FIXTURES / "source_schedulers.json").read_text())
 SOURCE_ARRAYS = np.load(DIFFUSERS_FIXTURES / "source_schedulers.npz")
 SOURCE_ROUNDING = np.load(DIFFUSERS_FIXTURES / "source_rounding.npz")
 SOURCE_SEEDS = DIFFUSERS_FIXTURES / "source_seeds.npz"
-SOURCE_SEEDED = recording(SOURCE_SEEDS)
-"""The seeded pointwise cases' trajectory gradients over check 1's seeds (`tools/diffusers_source_reference.py
-seeds`), each name's arrays under its own prefix."""
+
+
+@functools.cache
+def source_seeded():
+    """The seeded pointwise cases' trajectory gradients over check 1's seeds
+    (`tools/diffusers_source_reference.py seeds`), each name's arrays under its own prefix: a fetched fixture
+    (`recording`), read where a test reads it, so a collection that fetched none collects the file
+    (verdict.sh's main-tip collection)."""
+    return recording(SOURCE_SEEDS)
 
 
 def source_case(name: str):
@@ -111,7 +121,7 @@ def test_source_config_rebuilds_its_scheduler_trajectory_and_gradient(name):
     prior = float(process.sampler_schedule.prior_scale())
     assert abs(prior - float(SOURCE_ARRAYS[f"{name}.prior"])) < 1e-5 * max(prior, 1.0)
     seeds = declared_seeds(SOURCE_SEEDS)[name]
-    seeded_steps = int(SOURCE_SEEDED[f"{name}.steps"])
+    seeded_steps = int(source_seeded()[f"{name}.steps"])
     if seeded_steps != len(times) - 1:
         # A case whose seeds walk a shorter grid (`SEEDED_STEPS`: DDIM's thresholding conditioned over its
         # first two steps) walks its whole grid as well, from the recorded start (train 1419).
@@ -121,7 +131,7 @@ def test_source_config_rebuilds_its_scheduler_trajectory_and_gradient(name):
     walked, grid = schedule.sampling(seeded_steps)
     arm = source_walked(schedule, walked, grid, rescale, SOURCE["label"], SOURCE["guidance_scale"],
                         gradient=name != "cfg.epsilon")
-    draw, recorded, truth = indexed_recording(SOURCE_SEEDED, name, seeds)
+    draw, recorded, truth = indexed_recording(source_seeded(), name, seeds)
     seeded = jax.jit(arm)
     assert_as_exact(lambda index, inputs: seeded(inputs), recorded, draw, name, seeds=seeds, truth_fn=truth)
     if name == "cfg.epsilon":
@@ -339,6 +349,63 @@ def test_a_brownian_walk_over_a_repeated_level_stays_put_there():
                       final_denoise=False)
 
     np.testing.assert_array_equal(run(jnp.concatenate([times[:1], times])), run(times))
+
+
+
+def test_a_brownian_walks_derivative_in_its_first_time_reads_its_paths_slope():
+    """A `DPMSolverSDE` walk over a traced grid, its state made over the grid's values (`initial=`), moves
+    with its first time as its path does there: one step from x_T = 0 under a clean prediction of zero is the
+    path's increment over the step, normalized and scaled by its ancestral noise, (W(e) - W(s)) /
+    sqrt(s - e) up(s, e) (the step's middle reads a zero prediction), whose derivative in s reads W's slope,
+    the finest cell's of a bridge two levels deep, s inside one (the review of train 1529's fix-forwards:
+    the start's value, made from the grid's values, moved with no time)."""
+    from dew.diffusion.schedules.common import ancestral_step
+    from dew.sampling.solvers.brownian import _Brownian, _brownian_walk
+
+    with jax.enable_x64(new_val=True):
+        schedule = KarrasVENoiseScheduler(sigma_min=0.5, sigma_max=4.5, rho=1.0)
+        process = Process(schedule, DirectPredictionTransform())
+        solver = DPMSolverSDE(depth=2, seed=3)
+        x = jnp.zeros((1, 2), jnp.float64)
+        first, last = (jnp.asarray(share * schedule.T, jnp.float64) for share in (0.7, 0.4))
+        initial = solver.init(x, np.asarray([first, last]), process, key=jax.random.key(0))
+
+        def walked(start):
+            return sample(process.denoiser(Still(), {}, {}), x, solver=solver, key=jax.random.key(0),
+                          times=jnp.stack([start, last]), initial=initial, final_denoise=False)
+
+        def stepped(start):
+            s, e = (jnp.min(process.rates(jnp.full((1,), time), like=x)[1]) for time in (start, last))
+            bridge = _Brownian(jax.random.PRNGKey(3), jnp.float32(0.5), jnp.float32(4.5))
+            increment = _brownian_walk(bridge, e, x.shape, 2) - _brownian_walk(bridge, s, x.shape, 2)
+            return increment / jnp.sqrt(s - e) * ancestral_step(s, e)[1]
+
+        moved, truth = (jax.jvp(walk, (first,), (jnp.ones_like(first),))[1] for walk in (walked, stepped))
+    assert np.all(np.asarray(truth) != 0), truth
+    assert_computes_the_oracle(np.asarray(moved), np.asarray(truth), "a walk's derivative in its first time",
+                               roundings=64)
+
+
+def test_a_brownian_walk_over_a_narrow_interval_draws_finite_samples():
+    """A float32 `DPMSolverSDE` walk between sigmas of 2^-110 and 2^-109, its bridge 24 levels deep, draws
+    finite samples: the path's slope where the walk stands is its finest cell's, of a Brownian difference's
+    size over the cell's width, in range (round 2 of the review of train 1529's fix-forwards: the descent's
+    own derivative, the position's tangent of 2^110 doubled at each level, passed float32's range, and its
+    product with the walk's distance from where it stands, zero, read NaN)."""
+    schedule = KarrasVENoiseScheduler(sigma_min=2.0 ** -110, sigma_max=2.0 ** -109, rho=1.0)
+    process = Process(schedule, DirectPredictionTransform())
+    times = jnp.asarray([0.7 * schedule.T, 0.4 * schedule.T], jnp.float32)
+    walked = sample(process.denoiser(Still(), {}, {}), jnp.zeros((1, 2), jnp.float32),
+                    solver=DPMSolverSDE(seed=3), key=jax.random.key(0), times=times, final_denoise=False)
+    assert np.all(np.isfinite(np.asarray(walked))), walked
+
+
+class Still(nn.Module):
+    """A model predicting zero, whatever it is handed: a walk's steps are its noise's alone."""
+
+    @nn.compact
+    def __call__(self, x, temb):
+        return jnp.zeros_like(x)
 
 
 BROWNIAN_SEEDS = 8

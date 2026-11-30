@@ -51,7 +51,7 @@ from test_recurrence_chunk import (
 
 from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
-from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding
+from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
 from dew.nn.kernels.templates import assembled, bundles, mosaic, product, report, resources, sass
 from dew.nn.kernels.templates.base import Unfitted
@@ -270,8 +270,8 @@ def template_call(given: Chunk, hooks: recurrence.Hooks):
     """The template's call over `given`'s operands under `hooks`, as the chunked op hands them over
     (`recurrence_chunk.chunk`): no decay a zero log decay a head, no write gate ones, the rule's form its
     hooks', its numbers the run's fast forms' where they are its forms (`rounded`, as its route resolves
-    it: a rated scan's mamba_ssm's, `recurrence_chunk.fast_rounding`, else the delta rule's alone,
-    `recurrence_chunk.chunk_rounding`)."""
+    it: a rated scan's mamba_ssm's, `recurrence_chunk.fast_rounding`, else the delta rule's or fla's simple
+    GLA's, `recurrence_chunk.chunk_rounding`, the latter values gated)."""
     heads = given.value.shape[:3]
     # NumPy's: no program on the default device, which a GPU tier's prepare runs none on (row 12005).
     g = np.zeros(heads, np.float32) if given.log_decay is None else given.log_decay
@@ -280,13 +280,17 @@ def template_call(given: Chunk, hooks: recurrence.Hooks):
     # (`recurrence_chunk.chunk`, row 184).
     query, key = given.query, given.key
     dtype = jnp.result_type(query, key, given.value)
-    rounded = fast_rounding(dtype) if hooks.rated else chunk_rounding(hooks.delta, dtype)
+    # fla's simple GLA its release's rounding, values gated, as the chunked op binds it (`_on_kernels`).
+    values_gated = simple_gla(hooks)
+    rounded = (fast_rounding(dtype) if hooks.rated
+               else chunk_rounding(hooks.delta, dtype, released=values_gated))
     # Without the delta rule the template takes the skip, its output wide where an epilogue reads it; the
     # delta rule's skip is added after it, to its wide output.
     wide = hooks.output is not None or (hooks.skip and hooks.delta)
     return template.MOSAIC.bind(query, key, given.value, g, beta, given.state, given.starts,
                                 delta=hooks.delta, wide=wide, bound=hooks.inverse_bound, rounded=rounded,
-                                skip=None if hooks.delta else given.skip, apart=hooks.apart)
+                                values_gated=values_gated, skip=None if hooks.delta else given.skip,
+                                apart=hooks.apart)
 
 
 def refuses_its_gradient(fn, *drawn) -> None:

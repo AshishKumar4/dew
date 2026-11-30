@@ -45,8 +45,7 @@ def apply_xla_flags(flags: str | None) -> None:
     """
     if not flags:
         return
-    existing = os.environ.get('XLA_FLAGS', '')
-    os.environ['XLA_FLAGS'] = f"{existing} {flags}".strip()
+    os.environ['XLA_FLAGS'] = _xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags)
     _seen()
 
 
@@ -62,12 +61,21 @@ Dew was imported: flags a backend that opened since may have read."""
 
 def _seen() -> None:
     """Record XLA_FLAGS where no XLA runtime can have parsed them yet (`_UNPARSED`) and where no backend
-    has opened (`_UNOPENED`)."""
+    has opened (`_UNOPENED`), as the flags XLA reads (`_xla_flags.inline`): XLA_FLAGS naming a file of flags
+    is set to the file's flags here, read once, so a runtime loaded later reads the flags recorded, whatever
+    the file says by then. Where a backend has opened and jaxlib loaded, neither record can change: nothing
+    is read."""
     global _UNPARSED, _UNOPENED
-    flags = os.environ.get('XLA_FLAGS', '')
-    if "jaxlib" not in sys.modules:
+    unparsed, unopened = "jaxlib" not in sys.modules, not backend_open()
+    if not (unparsed or unopened):
+        return
+    given = os.environ.get('XLA_FLAGS', '')
+    flags = _xla_flags.inline(given)
+    if _xla_flags.names_file(given):
+        os.environ['XLA_FLAGS'] = flags
+    if unparsed:
         _UNPARSED = flags
-    if not backend_open():
+    if unopened:
         _UNOPENED = flags
 
 
@@ -99,16 +107,17 @@ def hold_xla_flags(flags: str | None) -> None:
     goes on as it is."""
     if not flags or flags_hold(flags) or _UNPARSED is None:
         return
-    existing = os.environ.get('XLA_FLAGS', '')
+    held = _xla_flags.appended(os.environ.get('XLA_FLAGS', ''), flags)
     sys.stdout.flush()
     sys.stderr.flush()
-    os.execve(sys.executable, sys.orig_argv, {**os.environ, 'XLA_FLAGS': f"{existing} {flags}".strip()})
+    os.execve(sys.executable, sys.orig_argv, {**os.environ, 'XLA_FLAGS': held})
 
 
 def _carries(loaded: str, flags: str) -> bool:
     """Whether the XLA_FLAGS `loaded` carry every flag of `flags`, both read as XLA reads them
     (`dew._xla_flags`)."""
-    asked = {name.removeprefix("--"): _xla_flags.value(name, span) for name, span in _xla_flags.spans(flags)}
+    asked = {name.removeprefix("--"): _xla_flags.value(name, span) for name, span in _xla_flags.spans(flags)
+             if name}
     return all(_flag(loaded, name) == value for name, value in asked.items())
 
 

@@ -55,6 +55,15 @@ def tile_rows(tiles: "Tiles", family: mosaic.Family) -> int:
     return cluster_rows(tiles.block_m, tiles.cluster)
 
 
+def row_grid(tiles: "Tiles", family: mosaic.Family, rows: int, groups: int = 0) -> int:
+    """The cluster tiles (`tile_rows` each) a launch grids over `rows` output rows, one more for each of
+    `groups` whose rows a grouped product's tile may start inside (`gmm`'s grid: its groups' boundaries and
+    its unrouted rows). The one statement of a launch's rows grid, which `gmm` and `tgmm` lower and their
+    pricing reads (`split_walk`, `dense_tail`): their CTAs `tiles.cluster` times as many (row 14316, after
+    row 14304's disagreement between them)."""
+    return -(-rows // tile_rows(tiles, family)) + groups
+
+
 def cluster_rows(block_m: int, cluster: int) -> int:
     """The output rows a cluster of `cluster` CTAs' tile spans: each CTA's `block_m` its own, side by side,
     whether a pair's products span them (`cluster_columns`) or its CTAs multicast the blocks they read
@@ -217,7 +226,7 @@ def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: 
         return None
     family = family_of(tiles, dtype, target)
     m, n, k = extents
-    grid = (-(-m // tile_rows(tiles, family)), -(-n // tile_columns(tiles, family)))
+    grid = (row_grid(tiles, family, m), -(-n // tile_columns(tiles, family)))
     pairs = programs // tiles.cluster
     if pairs <= 0:
         return None
@@ -523,6 +532,12 @@ class SplitWalk:
         rate."""
         return max(self._walked(splits))
 
+    def busiest(self, splits: int) -> int:
+        """The steps the busiest multiprocessor's programs walk at `splits` slices a tile, each at its share
+        of the multiprocessor's rate (`walk`'s products, at any step's own price)."""
+        running = unit_cost.busiest_programs(self.output * splits, self.wave, self.multiprocessors)
+        return running * -(-self.steps // splits)
+
     def _walked(self, splits: int) -> tuple[float, float]:
         """The busiest program's walk at `splits` slices a tile (`walk`): its steps' products, and its
         multiprocessor's share of the operands' stream, in steps."""
@@ -531,7 +546,7 @@ class SplitWalk:
         # The busiest multiprocessor's programs' shares of the operands, at its share of the memory's rate.
         stream = unit_cost.streamed(self.operand_bytes / programs, running, self.bandwidth,
                                     self.multiprocessors) / self.step_seconds
-        return running * -(-self.steps // splits), stream
+        return self.busiest(splits), stream
 
     def seconds(self, splits: int) -> float:
         """The call's time at `splits` slices a tile: its busiest program's walk, its epilogue's store of the
@@ -554,6 +569,13 @@ class SplitWalk:
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
         return max(products + drained, stream + self.stored) * self.step_seconds
 
+    def idles(self, splits: int) -> bool:
+        """Whether a multiprocessor idles while the busiest runs the walk at `splits` slices a tile: its
+        programs no even share of every multiprocessor's (a short wave, or a last one)."""
+        programs = self.output * splits
+        busiest = unit_cost.busiest_programs(programs, self.wave, self.multiprocessors)
+        return busiest * self.multiprocessors > programs
+
     def underfills(self, splits: int) -> bool:
         """Whether the call's programs at `splits` slices a tile fill less than one wave, so its time is its
         busiest program's walk, not its tiles' reads a FLOP, which `derived` balances for a full one."""
@@ -567,12 +589,14 @@ def split_walk(tiles: "Tiles", *, groups: int, rows: int, depth: int, width: int
                partial_bytes: float | None = None) -> SplitWalk | None:
     """Dew: the walk `split_count` prices at `tiles` (its arguments'), None where the device states no rate
     or the call has no whole tile: its wave every program a multiprocessor runs at once, its output tiles
-    each program's (a pair's CTA's its rows by the pair's columns, `tile_columns`), `step_seconds` a step at
-    the multiprocessor's whole rate (`SplitWalk.walk` shares it among the programs running), its output
-    stored at `stored` bytes an element (`SplitWalk.seconds`, rows 10151, 12006)."""
+    each program's (a pair's CTA's its rows by the pair's columns, `tile_columns`; a cluster's CTAs each a
+    row tile of the cluster's, `row_grid`'s, as `mosaic_gpu.gmm` and `tgmm` grid them: a pair of 128-row
+    CTAs over 257 rows walks four, its last a padded partner's, row 14304), `step_seconds` a step at the
+    multiprocessor's whole rate (`SplitWalk.walk` shares it among the programs running), its output stored
+    at `stored` bytes an element (`SplitWalk.seconds`, rows 10151, 12006)."""
     family = family_of(tiles, jnp.bfloat16, target)
     columns = tile_columns(tiles, family)
-    grid_m, grid_n = -(-depth // tiles.block_m), width // columns
+    grid_m, grid_n = tiles.cluster * row_grid(tiles, family, depth), width // columns
     output = groups * grid_m * grid_n
     steps = -(-rows // max(groups, 1) // tiles.block_k)
     if step_seconds is None or bandwidth is None or output == 0:

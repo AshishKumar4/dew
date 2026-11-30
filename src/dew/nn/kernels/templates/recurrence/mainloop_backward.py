@@ -1193,11 +1193,10 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
 
     summed = _query_key_summed(call, splits, holds)
     tiles, once = _walked_once(call, _query_key_streams(call, vq))
-    # Persistent under the delta rule, whose tile walks one step function (without it, the first step's
-    # scores products are a segment of their own, which a persistent tile walks none of): a program a tile
-    # paid each tile's setup, its chunk's table entries' dependent loads and its ring's and done barriers,
-    # most of a modelled B200's CTA (44.3k cycles for three tiles against a persistent one's 11.6k a tile).
-    # Two deep at most, nor past its steps (row 11831), as its plan hides latency: 30B's A100 560 -> 516 us.
+    # Persistent, but without the delta rule where products read registers (a forked 4B SSD's sm80 training
+    # spilled at every rung, scratch jsf-fgspill): a program a tile paid each tile's setup, most of a modelled
+    # B200's CTA (44.3k cycles for three tiles against a persistent one's 11.6k a tile).
+    # Two deep (30B's A100 560 -> 516 us), a tile's walk past no steps, a persistent ring's the next tile's.
     dq, dk, *weights, after, leaving, memory = launch_kernel(
         program, call, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
         grid=(splits, width // call.block, call.chunks, call.heads // group), live=chunk_liveness(10),
@@ -1205,7 +1204,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
         steps=call.group, model=_query_key_model(call) / splits,
         held=_query_key_held(call, vq, vb, holds=holds), swizzles=_query_key_swizzles(call, vq, vb),
         landing=_query_key_landing(call, splits, summed), staging=_query_key_staging(call) if holds else (),
-        persistent=call.delta, together=(call.block,) * (2 + call.delta + 2 * (splits == 1)))(
+        persistent=call.delta or not call.family.operands_in_registers, together=(call.block,) * (
+            2 + call.delta + 2 * (splits == 1)))(
         q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta)
     # The splits' own sums added (one split's, as they are, where a program takes every value column).
     if splits > 1:
@@ -1217,12 +1217,12 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
 
 def _walked_once(call: Call, streams: dict) -> tuple[dict, dict]:
     """`_query_key`'s `streams` (its views or its blocks, by part name) as those its steps stream and those
-    its walk loads once (`mosaic.Walk.once`): without the delta rule the key head's queries, keys and scores'
-    gradient, which every value head's step reads alike (a plain walk's, on a family whose walks load them,
-    `Family.walks_once`; under the delta rule its tiles persist, whose once streams the recurrence's bundles
-    do not load, each step its value head's scores' gradient): streamed, a step each of a group's value heads
-    loaded them again, the 4B SSD's twelve where one serves."""
-    once = () if call.delta or not call.family.walks_once else ("queries", "keys", "ds")
+    its walk loads once (`mosaic.Walk.once`, on a family whose walks load them, `Family.walks_once`, a
+    persistent tile's at its turn): the key head's queries and keys, which every value head's step reads
+    alike, and without the delta rule its scores' gradient too (under it each step's value head's own):
+    streamed, a step each of a group's value heads loaded them again, the 4B SSD's twelve where one serves."""
+    shared = ("queries", "keys") if call.delta else ("queries", "keys", "ds")
+    once = shared if call.family.walks_once else ()
     held = {name: value for name, value in streams.items() if name.rstrip("0123456789") in once}
     return {name: value for name, value in streams.items() if name not in held}, held
 

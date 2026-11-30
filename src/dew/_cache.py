@@ -24,7 +24,7 @@ from pathlib import Path
 import jax
 
 from dew._builds import dew_cache_dir
-from dew._devices import cuda_builds, deterministic_ops_requested, xla_flag
+from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, recording, replay, still
 from dew._files import is_uri, write_atomically
 from dew._records import JSON
@@ -227,12 +227,11 @@ def enable_compilation_cache(path: str):
         jax.config.update('jax_persistent_cache_min_entry_size_bytes', -1)
     if 'JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS' not in os.environ:
         jax.config.update('jax_persistent_cache_min_compile_time_secs', 0.0)
-    flags = os.environ.get('XLA_FLAGS', '')
-    if '--xla_gpu_per_fusion_autotune_cache_dir' not in flags:
+    if xla_flag('xla_gpu_per_fusion_autotune_cache_dir') is None:
         picks = autotune_dir(path) if keeps_picks() else ''
         if picks:
             os.makedirs(picks, exist_ok=True)
-        os.environ['XLA_FLAGS'] = f"{flags} --xla_gpu_per_fusion_autotune_cache_dir={picks}".strip()
+        apply_xla_flags(f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
 
 
 def keep_lowerings(path: str) -> None:

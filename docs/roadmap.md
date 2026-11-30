@@ -10,8 +10,8 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13592, 13734, 13740, 13743, 13751, 14208]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14187, 14189, 14190, 14210]
-- The kernel challenge's lessons in the templates. [5271, 14289, 14290]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14187, 14189, 14190, 14210, 14311, 14318, 14326]
+- The kernel challenge's lessons in the templates. [5271]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11941, 11942]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 4519]
@@ -19,11 +19,9 @@ This page is generated from the maintainers' findings ledger as each change land
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [1299, 13288, 13509, 5284, 5285, 5293]
 - Inference through the templates. [3424, 3602]
-- Carried JAX fixes upstream. [4689, 4690, 4693, 4698, 5403, 5808, 5809, 5810, 5811, 5813, 5814, 5815, 5816, 5817, 5820, 5822, 5823, 5825, 5827, 5829, 5831, 5832, 5833, 5834, 5835, 5836, 5837, 5839, 5841, 5842, 5843, 5845, 5846, 5847, 5848, 10742]
+- Carried JAX fixes upstream. [5403, 10742]
 - Convolution repairs above their owner. [5665]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
-- The recurrence suite's wall: every case within CI's group target. [12429]
-- Attention tests to the bible's §6 and §7 test rules. [12432, 12778, 12873, 13489]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
 - Every consumer runs the template's program. [13741]
 - Log-linear bf16 training backward regression. [13750]
@@ -41,7 +39,8 @@ This page is generated from the maintainers' findings ledger as each change land
 - A paged decode step whose pages are smaller than its key tile (page 16, the reads a key a run) at width 128 never finishes under the Mosaic interpreter on sm90. [13656]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093, 14095]
 - Spec-alignment pass (kernel-templates.md §4:208-211). [14191]
-- The fork takes no static register cap for a Mosaic GPU kernel. [12686]
+- The register model does not hold an H100's one-consumer gated kernel gradient. [14297]
+- The JAX fork, releases and installs. [3569]
 - Sm120's scaled GEMM forwards are derived at a tile their compile spills. [12687]
 - Mosaic GPU async_copy's 1D bulk shortcut (jax fork, launch_context.py is_simple_contiguous_copy) clips a contiguous slice at the whole buffer's end, linearly. [12692]
 - The Mosaic GPU decode merge's device bytes (merged._launch_for_block's geometry) charge each block's columns of every slice three times, once a pass, where its…. [12699]
@@ -52,6 +51,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - A 4B decision start's cold fit spends 152.8 s (template) and 162.2 s (vendor) in 12 traces of templates/report.py's certification program pulled_back…. [6593]
 - Pallas's interpreter compiles a thread map's body once per leased CPU client. [7087]
 - Log-linear attention 6.6x fla's forward on a GH200. [10525]
+- TPU GEMM VMEM follow-ups from theme 40's review. [14327]
 
 ## Models and interop
 
@@ -85,8 +85,8 @@ This page is generated from the maintainers' findings ledger as each change land
 
 ## RL and serving
 
-- RL: lossless records, composed methods and real publication. [579, 886, 729, 605]
 - DeepCrossAttention (DCA, arXiv:2502.06785v2) composable depth-residual capability. [12440]
+- RL: lossless records, composed methods and real publication. [579, 729, 605]
 - Dory: the release qualified and its tests' oracles. [596]
 - Serving and RL measured where users run them. [5315, 5321]
 - H-Net general composable recursive dynamic-chunking architecture. [12389]
@@ -109,8 +109,6 @@ This page is generated from the maintainers' findings ledger as each change land
 
 ## CI and tooling
 
-- The JAX fork, releases and installs. [3569, 3376, 3378, 3379, 3380, 3382, 3384, 3385, 3388, 3390, 3391, 3397, 3403, 3404]
 - Tests/test_gpu_mesh.py and tests/test_gpu_systems.py each span three lanes' code. [6421]
 - Tools that import their siblings by putting tools/ on sys.path at import time. [11756]
-- Dew pins egglog 14.0.0.post2 on Linux. [14069]
 - Jaxlib/XLA fork (abort a GPU's NCCL cliques when an execution fails on one rank, so its peers end instead of hanging in a running collective). [12352]

@@ -7,6 +7,15 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A memory learned at test time a mini-batch at a time is its own chunked form,
+  `recurrence_inner.chunk(form, recurrence_inner.MiniBatch(...))`, its form TTT-Linear's (`recurrence_inner.TTT`)
+  or Titans' linear memory's (`recurrence_inner.Titans`), each state's two leaves apart; `recurrence.Hooks.inner`,
+  `recurrence.TTT` and `dew.nn.kernels.titans` are gone. Under the default route an in-context Titans linear
+  memory's call of one document runs on its form where the form computes it (its views' widths, dtype and
+  heads as the form reads them, no wrapper around its heads), its steps walked as the memory's general path
+  walks them, and a TTT-Linear memory whose values are unprojected takes its form too.
+  `Kernels(memory_form=...)` (`chosen(memory_form=...)`) names the route: "derived" (the default), "form"
+  (a call the form does not take raises `KernelRefused`) or "general".
 - A correctly rounded fp32 division compiles on a CPU through float64, in a fraction of its software form's
   operations and its correctly rounded results unchanged, and runs eagerly as one program rather than one
   an operation.

@@ -46,10 +46,9 @@ from dew.data.generation import (
 from dew.data.once import LOCK, locked_cached_property
 from dew.data.pipeline import Record, Rejected, Volatile
 from dew.data.retention import LocalRetention
-from dew.data.sinks import write_array_record
 from dew.data.sources.base import Shard, ShardOpener, Source
 from dew.data.sources.codec import Unencodable, encode
-from dew.data.sources.records import ArrayRecords, ShardReaders
+from dew.data.sources.records import ArrayRecords, ShardReaders, write_array_record
 from dew.data.storage import PreconditionFailed, Store, _byte_size
 
 _log = logging.getLogger(__name__)

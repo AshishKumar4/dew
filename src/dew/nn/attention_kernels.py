@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew import _facts
+from dew import _cache, _facts
 from dew._devices import deterministic_ops_requested
 
 from .kernels import decode_attention, generation
@@ -1015,19 +1015,10 @@ def unlowered(kernel: str) -> str | None:
         return (f"a cuDNN plan compiled with no device holds to its GPU's model alone, and this program is "
                 f"compiled for any {found.generation}: compile it for the run host's own GPUs "
                 "(`dew.training.ahead.host_gpus`)")
-    return None if _cudnn_loads() else "this host loads no cuDNN library"
-
-
-def _cudnn_loads() -> bool:
-    """Whether this process loads cuDNN: the CUDA plugin found its library (read once a GPU's devices,
-    compile-only or attached, are made: before, the plugin has loaded none). Its refusal a RuntimeError, or
-    under JAX 0.12.1 the SystemError nanobind raises for the plugin's exception it cannot translate."""
-    from jax._src.lib import cuda_versions
-
-    try:
-        return cuda_versions is not None and cuda_versions.cudnn_get_version() > 0
-    except (RuntimeError, SystemError):
-        return False
+    # The CUDA plugin's cuDNN as the one probe reads it, which keys a compile's state too
+    # (`_cache.cuda_libraries`: None where the library does not load, read once a GPU's devices are made).
+    loaded = dict(_cache.cuda_libraries()).get("cudnn") is not None
+    return None if loaded else "this host loads no cuDNN library"
 
 
 ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
