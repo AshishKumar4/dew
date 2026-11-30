@@ -891,7 +891,9 @@ class _ServedTurns:
         if held is not None:
             # The cohort's snapshot into the server the last cohort released (`Server.release`), borrowed: the
             # cohort runs whole before its trainer's next update and releases the server after, so the
-            # trainer's tree is served where it lies, checked as any reload's, no copy of it placed.
+            # trainer's tree is served where it lies, checked as any reload's, where laid out as the server
+            # holds it (a one-stage trainer's runs stacked by stage); a tree a layer at a time has its runs
+            # stacked into the server's banks (`Server.reload`), its other leaves borrowed.
             agreed("episode cohort server reload",
                    lambda: held.reload(task.variables, task.progress, borrowed=True))
             server = held

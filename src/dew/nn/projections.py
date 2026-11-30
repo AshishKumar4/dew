@@ -451,8 +451,9 @@ def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables 
 def training_split(variables: Variables) -> bool:
     """Whether `variables` are a tree split for training (`dew.batch.freeze`, `PACKED_FROZEN`'s flags): its
     frozen members and their flags held by a layer's paths, which a run's bank would not keep, so it stays
-    on its layers (`staged_owned`, `dew.inference.tasks.resident`)."""
-    return bool(_frozen_leaves(variables) or _flagged(variables))
+    on its layers (`staged_owned`, `dew.inference.tasks.resident`). Read off its collections, as `thaw` reads
+    it, no flag's value fetched."""
+    return bool(variables.get(FROZEN)) or bool(variables.get(PACKED_FROZEN))
 
 
 def _held_packed(model: nn.Module, variables: Variables) -> tuple[ProjectionGroup, ...]:

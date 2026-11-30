@@ -1205,8 +1205,7 @@ class Server:
         `dew.objectives.rl.EpisodeCollector`): a tree held a layer at a time
         over a served store holding its runs stacked (`tasks.resident`) has its
         runs stacked into banks of the server's, its other leaves served as
-        they are, so a task's store (`placed`) is the one to hand over to share
-        its banks. Running rows keep
+        they are. Running rows keep
         their cache and draw their next token from the new weights, and
         prefix pages the old weights wrote are no longer shared. `reload` is
         not thread-safe against `step`, so the caller must serialize the two.
