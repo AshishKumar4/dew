@@ -147,8 +147,9 @@ def _target(target: generation.GpuTarget) -> str:
     capacity = (target.generation, target.device_kind, target.multiprocessors, target.shared_limit,
                 target.memory, target.l2_bytes, target.clock_hz, target.loaded_clock_hz,
                 target.triton_gemm_fusions, target.reference_workspace, target.compile_topology)
-    timing = (target.launch_seconds, target.handoff_seconds, target.kernel_step_seconds, target.product_latency,
-              target.barrier_seconds, target.copy_latency, target.fixed_seconds, target.step_seconds)
+    timing = (target.launch_seconds, target.handoff_seconds, target.kernel_step_seconds,
+              target.product_latency, target.barrier_seconds, target.copy_latency,
+              target.fixed_seconds, target.step_seconds)
     throughput = tuple(rates(target, device=on_device)._asdict() for on_device in (False, True))
     return _data((capacity, timing, throughput))
 
@@ -202,21 +203,24 @@ def _storable(reads: _facts.Facts) -> tuple | None:
     return tuple(sorted(stored))
 
 
-def _restored(found) -> RegionDecision | None:
+def _restored(found: object) -> RegionDecision | None:
     from dew.algebra.fusion import RegionDecision
     from dew.nn.kernels.fused_gemm import Analysis
 
     match found:
-        case ((bool(taken), bool(launchable), bool(launched), Analysis() as analysis), tuple(reads)):
+        case ((bool(taken), bool(launchable), bool(launched), Analysis() as analysis), tuple() as reads):
             pass
         case _:
             return None
 
     with _cache.recording(alone=True) as checked:
         try:
-            for name, args, expected in reads:
-                reader = _reader(name, args) if type(args) is tuple else None
-                if reader is None or _data(_facts.stated(reader(*args))) != expected:
+            for fact in reads:
+                match fact:
+                    case (str(name), tuple() as args, str(expected)):
+                        reader = _reader(name, args)
+                        if reader is not None and _data(_facts.stated(reader(*args))) == expected:
+                            continue
                     return None
         except (_Unstated, TypeError, ValueError) as rejected:
             _log.debug("stored fusion facts unreadable: %s", rejected)
