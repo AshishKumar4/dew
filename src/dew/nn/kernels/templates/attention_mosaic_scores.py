@@ -174,8 +174,8 @@ def _splits_scores(walk: _Backward) -> bool:
 def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                  coords: algebra.Coords | functools.partial[algebra.Coords], whole,
                  shape: tuple[int, int], *, masked: bool | None, whole_operands: bool = False,
-                 on_weights: Callable | None = None, after_weights: Callable | None = None,
-                 lean: bool = False) -> tuple[jax.Array, jax.Array]:
+                 on_weights: Callable | None = None, after_weights: Callable | None = None
+                 ) -> tuple[jax.Array, jax.Array]:
     """A queries-first step's tile of a fast-form call whose score hook, if any, takes no parameters
     (`_fused_step`'s, `_coop_step`'s): its `S` and `dP` products (issued together, `summed_together`,
     overlapping `_score_weights` with `dP` where `_splits_scores` and `masked is not None`), masked where
@@ -184,10 +184,10 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
     issues `dV` before computing `dS`. Returns its weights narrowed for dV (`algebra.value_weights`), a
     dropping call's dropped (`algebra.drawn`), and its score cotangents through the hook (`gradient.pulled`),
     one part in the operands' dtype (dK's and dQ's); with `whole_operands` (fp16's, `algebra.running_parts`),
-    both fp32: the normalized weights, dropped, and the scaled cotangents. `lean` (the fused launch's): its
-    bf16 cotangents narrowed saturating by its family (`Family.formed`, a pair an instruction natively);
-    a launch at its registers' edge takes none (the shared-keys dK/dV at width 256 spilled 24 bytes at 255
-    with it)."""
+    both fp32: the normalized weights, dropped, and the scaled cotangents. Its bf16 cotangents are narrowed
+    saturating by its family (`Family.formed`, a pair an instruction natively, the same bits as two clamps
+    an entry to bf16's largest before the narrowing, which the shared-keys launch at width 256 took, 32
+    FMNMX a thread a tile, M-NA-67)."""
     family = walk.program.family
     (q_slot, do_slot), (keys, values) = slots, resident
     held, values_t = keys.transpose((1, 0)), values.transpose((1, 0))
@@ -258,7 +258,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             exponentials, weights, cotangents = scores(is_masked=masked)
     if whole_operands:
         return weights, cotangents * walk.grad_scale
-    if lean and q_slot.dtype == jnp.bfloat16:
+    if q_slot.dtype == jnp.bfloat16:
         # The fast form's one saturating part (`cotangent_parts`'), formed by the family (`Family.formed`:
         # natively a pair a `cvt.rn.satfinite`, the same bits).
         (part,) = family.formed(cotangents * walk.grad_scale, 1, walk.interpret)
