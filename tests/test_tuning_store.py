@@ -818,6 +818,13 @@ def test_a_stored_config_reads_a_field_its_checkout_added_with_a_default_as_that
         tuning.decoded({"dataclass": name, "fields": {"block": 64, "gone": 1}})
 
 
+def test_a_stored_route_choice_keeps_its_string_enum_type():
+    from dew.nn.kernels.generation import Choice
+
+    choice = Choice.GROUPED_MATMUL
+    assert tuning.decoded(json.loads(json.dumps(tuning.encoded(choice)))) is choice
+
+
 def test_a_module_level_hook_round_trips_and_any_other_callable_is_refused():
     """A template launch's hook enters its stored key by its module and name and comes back as that very
     function; a lambda, a closure and a local function have no name to store; a stored name that a
