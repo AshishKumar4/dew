@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 from jax import lax
+from jax._src.pallas.mosaic_gpu import primitives as gpu_primitives
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array, utils as mgpu_utils
 from jax.experimental.mosaic.gpu.mma import MMALayouts
@@ -15,6 +16,8 @@ from jax.extend.mlir.dialects import arith, math, memref, scf
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import cost, emission, inline_work
 from dew.nn.kernels.templates.cost import Work
+
+ADD = gpu_primitives.AtomicOpType.ADD
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
 
@@ -367,8 +370,32 @@ def test_an_atomic_store_of_a_striped_array_reads_its_lanes_places_through_its_s
     instruction reaches four sectors, its 32 words (row 14289)."""
     with generation.assumed("sm90"):
         work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=1), (256,),
-                                             jnp.float32, ((256,), (1,)), "add", optimized=False)
+                                             jnp.float32, (256,), (1,), 0, ADD, optimized=False)
     assert work == Work(global_reductions=2 * 4 * 4, device_bytes=256 * 4, control=256)
+
+
+@pytest.mark.parametrize(("origin", "sectors"), [(0, 8), (8, 9)])
+def test_an_atomic_stores_requests_read_its_views_origin_in_a_sector(origin, sectors):
+    """Two adjacent fp32 words a lane (the strided layout a load of 256 takes), added a word a scalar
+    instruction: each warp instruction's lanes' words 8 bytes apart reach eight sectors from a sector's
+    start, nine from 8 bytes into one (a view's origin, `emission._view`; row 14289's review)."""
+    with generation.assumed("sm90"):
+        work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=2), (256,),
+                                             jnp.float32, (256,), (1,), origin, ADD, optimized=False)
+    assert work.global_reductions == 2 * 4 * sectors
+
+
+def test_a_reduction_no_lane_takes_makes_no_request_whatever_its_address():
+    """A reduction into global memory its guard keeps every lane from (a predicate the block sets false on
+    each) issues no request, at an address no lane's place reads (row 14289's review)."""
+    def body(ctx, ref):
+        del ctx, ref
+        mgpu_utils.inline_ptx("{ .reg .u64 a; .reg .pred p; mov.u64 a, 0; setp.ne.u32 p, $1, $1; "
+                              "@p red.global.add.f32 [a], $0; }",
+                              arith.constant(ir.F32Type.get(), 1.0),
+                              arith.constant(ir.IntegerType.get_signless(32), 3), has_side_effects=True)
+
+    assert _counted(body).global_reductions == 0
 
 
 @pytest.mark.parametrize(("name", "dtype", "requests"), [
@@ -382,7 +409,7 @@ def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instructi
     with generation.assumed(name):
         layout = (fragmented_array.WGMMA_LAYOUT if name == "sm90"
                   else MMALayouts.for_shape(jnp.dtype(jnp.float32), 64, 128).acc)
-        work = inline_work.atomic_store_work(layout, (64, 128), dtype, ((64, 128), (1024, 1)), "add",
+        work = inline_work.atomic_store_work(layout, (64, 128), dtype, (64, 128), (1024, 1), 0, ADD,
                                              optimized=False)
     pairs = 2 if dtype == jnp.bfloat16 else 1
     assert work == Work(global_reductions=requests, device_bytes=64 * 128 * jnp.dtype(dtype).itemsize,
