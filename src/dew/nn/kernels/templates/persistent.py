@@ -81,8 +81,8 @@ def segmented(step, steps) -> tuple:
     bounds = [bound for _, lo, hi in step for bound in (lo, hi)]
     known = all(isinstance(bound, int) for bound in [*bounds, steps])
     backwards = any(isinstance(lo, int) and isinstance(hi, int) and hi < lo for _, lo, hi in step)
-    if backwards or (known and (bounds[0] != 0 or bounds[-1] != steps
-                                or any(hi != lo for hi, lo in zip(bounds[1::2], bounds[2::2], strict=False)))):
+    joined = all(hi == lo for hi, lo in zip(bounds[1::2], bounds[2::2], strict=False))
+    if backwards or (known and (bounds[0] != 0 or bounds[-1] != steps or not joined)):
         raise ValueError(f"a tile's segments take its {steps} steps in order, each once, not {bounds}")
     return step
 

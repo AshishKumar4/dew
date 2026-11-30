@@ -6,7 +6,7 @@ its matrix instructions), evaluates special-function exponentials and does fp32 
 longest unit's at its rate (`walked`, ties broken by the units in series, `dew.algebra.cost.Walk`). The tensor
 cores' rate is the generation's (`GpuTarget.tensor_rate`), the vector and special-function rates its
 architecture's (`generation.Architecture.vector_per_clock`, `exponentials_per_clock`), shared memory's its
-multiprocessor's (`generation.Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
+multiprocessor's (`Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
 (bible §6: configs are derived); the derivation prices a form a template's algebra takes by it
 (`dew.algebra.derive`, `dew.algebra.carry`)."""
 
@@ -263,7 +263,7 @@ class Work:
     warp's instruction), issue slots alone (`issued`): a warpgroup product's tensor-core instructions, each of
     its warps issuing each (`emission._product`), and its walks' own control, their loops' trips, their
     rings' waits and arrivals, their copies and their products' calls, descriptors and waits, each primitive's
-    instructions as its architecture lowers it (`generation.Control`, `emission._Counting.controlled`; row
+    instructions as its architecture lowers it (`multiprocessor.Control`, `emission._Counting.controlled`; row
     14322: a GH200 forward's consumer warp issued 66 to 83 of them a step beside its arithmetic and HGMMAs,
     M-FS-121b's executed SASS), and its reductions into global memory, whose L2 requests are their own unit's
     (`global_reductions`)."""
