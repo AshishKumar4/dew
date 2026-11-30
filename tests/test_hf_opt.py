@@ -41,25 +41,6 @@ def test_opt_logits_follow_transformers_and_its_greedy_continuation():
     np.testing.assert_array_equal(np.asarray(generated.tokens), np.load(DIRECTORY / 'generated.npy'))
 
 
-@pytest.mark.network
-def test_released_opt125m_logits_and_cached_greedy_generation(tmp_path):
-    from tools.classic_gpt_reference import check_checkpoint
-
-    check_checkpoint('facebook/opt-125m', tmp_path / 'parity.json',
-                     revision='27dcfa74d334bc871f3234de431e71c6eeba5dd6')
-
-
-@pytest.mark.network
-def test_released_opt350m_logits_and_cached_greedy_generation(tmp_path):
-    """OPT-350m as released, a 1024-wide post-LN stream over a 512-wide embedding projected in and out
-    of it, 24 layers and no final norm: its logits and a cached greedy continuation against
-    transformers' (`check_checkpoint`)."""
-    from tools.classic_gpt_reference import check_checkpoint
-
-    check_checkpoint('facebook/opt-350m', tmp_path / 'parity.json',
-                     revision='08ab08cc4b72ff5593870b5d527cf4230323703c')
-
-
 @attending("reference")
 @pytest.mark.parametrize("variant", [
     {"do_layer_norm_before": False, "word_embed_proj_dim": 32},

@@ -783,8 +783,7 @@ class Pretrained:
         each layer's differential folded into its output projection (`dew.nn.dex.folded`).
         """
         from dew.batch import thaw
-        from dew.nn.backbones.layer_names import stored_layers
-        from dew.nn.projections import unpacked
+        from dew.nn.projections import model_tree
         from dew.nn.protocols import Differential
 
         family = decoders.families().get(str(self.config.get("model_type")))
@@ -798,7 +797,7 @@ class Pretrained:
         # A packed load's banks are written as the dense matrices they hold, each decoded as it is written
         # (`deferred_packed`), which the source's format encodes back.
         held = unboxed(deferred_packed(self.variables if variables is None else variables))
-        values = unpacked(self.model, stored_layers(self.model, held, banks=True))
+        values = model_tree(self.model, held, banks=True)
         if self.adapter is not None:
             values = self.adapter.merge(values)
         if isinstance(self.model, Differential) and self.model.dex is not None:
@@ -2210,23 +2209,27 @@ def _translated(config: Mapping[str, object],
     the decoder, media wrapper or DiffusionGemma translated and checked against its tree, and any stored
     input scales bound. No processor, generation config or bundle is built."""
     banks: dict[str, NvFp4] = {}
+    packed: tuple[dict[str, QuantizedWeight], str | None] | None = None
     placing, given = streaming, tensors
+    # The source's quantization, resolved once for every reader of it below.
+    codec = source_quantization(config)
     if packed_weights:
-        tensors, banks = quantized_loads.packed_banks(tensors, config)
+        if codec is None:
+            raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
+                             "source states no quantization")
+        tensors, banks = quantized_loads.packed_banks(tensors, codec)
         # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
         # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
         # load places none.
         streaming = streaming or bool(banks)
-    tensors, quantized, scale_dtype, checked = decoded_weights(
-        tensors, config, declared_dtype(config, tensors) if param_dtype == AUTO else param_dtype,
-        media=isinstance(route, WrapperRoute))
-    if banks:
         # The banks are the source's quantized weights, written back as stored, on their codec's grid,
         # served packed, undecoded.
-        codec = source_quantization(config)
-        assert codec is not None, "packed banks are a quantized source's"
-        quantized = {**quantized, **weight_records(codec, given, banks, None)}
-        scale_dtype = codec.scale_dtype(given)
+        packed = (weight_records(codec, given, banks, None), codec.scale_dtype(given)) if banks else None
+    tensors, quantized, scale_dtype, checked = decoded_weights(
+        tensors, config, codec, declared_dtype(config, tensors) if param_dtype == AUTO else param_dtype,
+        media=isinstance(route, WrapperRoute))
+    if packed is not None:
+        quantized, scale_dtype = {**quantized, **packed[0]}, packed[1]
     grid = stored_grid(quantized)
     match route:
         case DiffusionGemmaRoute():
@@ -2251,8 +2254,8 @@ def _translated(config: Mapping[str, object],
             built = _decoder_source(
                 config, tensors, directory, route, dtype=dtype,
                 max_seq_len=max_seq_len, param_dtype=param_dtype, lazy=streaming,
-                quantized=source_quantization(config) is not None, checked=checked)
-    model, variables = quantized_loads.input_quantization(built.model, built.variables, built.layouts, config,
+                quantized=codec is not None, checked=checked)
+    model, variables = quantized_loads.input_quantization(built.model, built.variables, built.layouts, codec,
                                                           grid)
     variables = quantized_loads.with_banks(variables, built.layouts, banks)
     if banks and not placing:

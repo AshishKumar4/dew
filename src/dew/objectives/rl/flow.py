@@ -341,9 +341,10 @@ class GroupedRollout:
                          if field.name not in ("objective", "reward"))
         return f"{type(self).__name__}({held})"
 
-    def _training_rows(self, generated, context: Batch, spatial: Mapping[str, np.ndarray],
-                       rewards: np.ndarray, owned: slice | np.ndarray) -> Batch:
-        """This process's training rows of a generation and its float64 rewards."""
+    def _training_rows(self, generated, context: Batch, rewards: np.ndarray,
+                       owned: slice | np.ndarray) -> Batch:
+        """This process's training rows of a generation and its float64 rewards, beside the rows of its
+        conditions and spatial fields `__call__` cuts for every method alike."""
         raise NotImplementedError
 
 
@@ -455,8 +456,17 @@ class GroupedRollout:
         rewards = agreed("flow rollout reward", score)
         rewards = np.asarray(broadcast_from_process_zero(
             None if rewards is None else rewards.tolist()), np.float64)
-        return agreed("flow rollout batching",
-                      lambda: self._training_rows(generation, context, spatial, rewards, owned))
+        def training_batch() -> Batch:
+            # This process's rows (`owned`) of each condition the objective reads and of the walk's spatial
+            # fields, every method's alike, beside the rows it trains on (`_training_rows`).
+            held = {condition.field: jax.tree.map(lambda leaf: np.asarray(leaf)[owned],
+                                                  context[condition.field])
+                    for condition in self.objective.inputs.conditions.values()}
+            if spatial:
+                held["spatial"] = {name: np.asarray(value)[owned] for name, value in spatial.items()}
+            return {**held, **self._training_rows(generation, context, rewards, owned)}
+
+        return agreed("flow rollout batching", training_batch)
 
 
 @dataclass(frozen=True)
@@ -533,8 +543,8 @@ class FlowRollout(GroupedRollout):
         """How many of the walk's transitions train: its first `train_steps`, every one where None."""
         return self.steps - 1 if self.train_steps is None else self.train_steps
 
-    def _training_rows(self, generated: FlowTrajectory, context: Batch, spatial: Mapping[str, np.ndarray],
-                       rewards: np.ndarray, owned: slice | np.ndarray) -> Batch:
+    def _training_rows(self, generated: FlowTrajectory, context: Batch, rewards: np.ndarray,
+                       owned: slice | np.ndarray) -> Batch:
         """Cut the trajectory into this rank's training rows.
 
         Rewards are centred within their prompt's group, only the first
@@ -552,20 +562,14 @@ class FlowRollout(GroupedRollout):
         # A sample of a source row a partly read share repeated trains nothing (`real_samples`).
         held = real_samples(context)
         real = np.ones(local_advantages.shape[0], bool) if held is None else held[owned]
-        prepared = {condition.field: jax.tree.map(lambda leaf: np.asarray(leaf)[owned],
-                                                 context[condition.field])
-                    for condition in self.objective.inputs.conditions.values()}
         # This rank's rows of the walk's trained prefix (`_generate_impl`), laid out as every flow batch is
         # (`transition_rows`).
         stochastic = np.asarray(generated.stochastic)[owned]
         trains = stochastic & (local_advantages[:, None] != 0) & real[:, None]
-        prepared.update({**transition_rows(np.asarray(generated.states)[owned], np.asarray(generated.times),
-                                           np.asarray(generated.log_probs)[owned], stochastic,
-                                           local_advantages, selected=selected, trains=trains),
-                         REWARDS_KEY: rewards[owned]})
-        if spatial:
-            prepared["spatial"] = {name: np.asarray(value)[owned] for name, value in spatial.items()}
-        return prepared
+        return {**transition_rows(np.asarray(generated.states)[owned], np.asarray(generated.times),
+                                  np.asarray(generated.log_probs)[owned], stochastic, local_advantages,
+                                  selected=selected, trains=trains),
+                REWARDS_KEY: rewards[owned]}
 
 def transition_rows(states: ArrayLike, times: ArrayLike, log_probs: ArrayLike, stochastic: ArrayLike,
                     advantages: ArrayLike, *, selected: int | None = None, trains: ArrayLike | None = None
