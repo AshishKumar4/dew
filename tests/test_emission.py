@@ -1919,7 +1919,7 @@ def test_an_atomic_add_counts_the_l2_requests_its_lanes_make_where_global_and_a_
     if memory == "shared":
         assert work.global_reductions == 0 and work.shared_bytes == launched * 64 * 64 * 4
         return
-    assert work.global_reductions == launched * 1024 and work.vector_reductions == 0
+    assert work.global_reductions == launched * 1024 and work.pair_reductions == work.quad_reductions == 0
     for gpu in (ampere, hopper):
         reductions = cost.rates(gpu, device=False).reductions
         assert reductions is not None

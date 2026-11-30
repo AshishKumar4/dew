@@ -248,11 +248,14 @@ class Work:
     (`Architecture.global_reduction_requests_per_clock`); their instructions' issue slots are `control`'s,
     a TMA reduction's bytes `bulk_reductions` (row 14289: a rate in bytes priced a scalar add and a vector
     one alike)."""
-    vector_reductions: float = 0.0
-    """The L2 requests of element-wise reductions into global memory whose lanes each reduce a vector (`.v2`,
-    `.v4`: PTX's `.vec_32_bit` adds of fp32 from sm_90), counted as `global_reductions` are, at a rate no
-    part states (row 14289: M-NA-66's vector arm and M-NA-68's request counts read it), so a form making
-    more of them is never cheaper (`dew.algebra.cost.cheaper`)."""
+    pair_reductions: float = 0.0
+    """The L2 requests of element-wise reductions into global memory whose lanes each reduce two 32-bit
+    words (`.v2.f32`, PTX's `.vec_32_bit` adds of fp32 from sm_90; `.v2.bf16x2`), counted as
+    `global_reductions` are, at their own rate (`Architecture.pair_reduction_requests_per_clock`)."""
+    quad_reductions: float = 0.0
+    """The L2 requests of element-wise reductions into global memory whose lanes each reduce four 32-bit
+    words or more (`.v4.f32`), counted as `global_reductions` are, at a rate no part states (row 14289: no
+    receipt has read one), so a form making more of them is never cheaper (`dew.algebra.cost.cheaper`)."""
     bulk_reductions: float = 0.0
     """The bytes a body reduces into global memory a tile at a time (a TMA reduction, `copy_smem_to_gmem`'s
     `reduction_op`: attention's dQ adds from a staged chunk), whole sectors at L2's reduction input
@@ -317,10 +320,10 @@ class Rates(NamedTuple):
     """A target's rate of each unit `units` prices, per second (`rates`), read by name: the tensor cores'
     16-bit, TF32 and FP8 modes, the CUDA cores, the special-function units, shared memory, the on-chip memory
     XLA's fusion keeps its kernels' operands and results in, the integer units (a CUDA multiprocessor's
-    ALU), its FMA pipe's integer multiply-adds, device memory, the element-wise reductions' requests and the
-    TMA reductions' bytes into global memory and a multiprocessor's schedulers' issue slots, and the adds
-    fused into multiplies (none of
-    a CUDA multiprocessor's time, infinite; a TPU's at its vector units'); None where the target states none.
+    ALU), its FMA pipe's integer multiply-adds, device memory, the element-wise reductions' requests (a
+    word a lane's, a pair's) and the TMA reductions' bytes into global memory and a multiprocessor's
+    schedulers' issue slots, and the adds fused into multiplies (none of a CUDA multiprocessor's time,
+    infinite; a TPU's at its vector units'); None where the target states none.
     Named, so a unit added among them misreads no consumer (the review of train 1074, F5)."""
 
     tensor: float | None
@@ -335,6 +338,7 @@ class Rates(NamedTuple):
     device: float | None
     l2: float | None
     reductions: float | None
+    pair_reductions: float | None
     bulk_reductions: float | None
     issue: float | None
     fused: float | None
@@ -348,7 +352,8 @@ def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
     XLA's fusion keeps its kernels' operands and results in (`Work.kept_bytes`), the integer units (a CUDA
     multiprocessor's ALU, `Architecture.integer_per_clock`), its FMA pipe's integer multiply-adds
     (`Architecture.integer_multiply_adds_per_clock`), device memory, the element-wise reductions' requests
-    into global memory (`Architecture.global_reduction_requests_per_clock`), the TMA ones' bytes
+    into global memory (`Architecture.global_reduction_requests_per_clock`, a pair's
+    `pair_reduction_requests_per_clock`), the TMA ones' bytes
     (`Architecture.l2_reduction_bytes_per_clock`) and the instructions its schedulers
     issue (`Multiprocessor.issue_per_clock`). A CUDA multiprocessor's vector units are its fp32 lanes, an
     instruction a lane a clock (`Architecture.vector_per_clock` their FLOPs, two a lane). Each is a
@@ -399,6 +404,7 @@ def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
                  # 14180, rather than leave every candidate with rereads priced in part (`units`' second).
                  l2=(target.l2_rate or math.inf) if device else math.inf,
                  reductions=rate(architecture.global_reduction_requests_per_clock),
+                 pair_reductions=rate(architecture.pair_reduction_requests_per_clock),
                  bulk_reductions=rate(architecture.l2_reduction_bytes_per_clock), issue=issue,
                  fused=rate(vector) if held is None else math.inf)
 
@@ -427,8 +433,8 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
     compulsory bytes at its stream, `Work.device_bytes`, then the bytes a launch's copies read again at the
     L2's plateau, `Work.l2_bytes`: one memory's two levels, none where the part measured no L2), the integer
     units, the element-wise and TMA reductions into global memory (one unit, L2's reduction input: the
-    element-wise ones' requests at a scalar lane's rate, a vector lane's at none a part states, the TMA
-    ones' bytes at theirs), the issue slots every instruction of those units
+    element-wise ones' requests at a scalar lane's rate or a pair's, four words a lane's at none a part
+    states, the TMA ones' bytes at theirs), the issue slots every instruction of those units
     takes (`issued`) and the operations no rule prices (`Work.unpriced_operations`, at no rate); and, level
     by level, the work at a rate the target states none of, which no time prices (0 where one does)."""
     grouped = {"tensor": ((work.flops, at.tensor), (work.tf32_flops, at.tf32), (work.fp8_flops, at.eight)),
@@ -438,9 +444,10 @@ def units(work: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]:
                "on_chip": ((work.shared_bytes, at.shared), (work.kept_bytes, at.kept)),
                "device": ((work.device_bytes, at.device), (work.l2_bytes, at.l2)),
                "integer": ((work.integer_operations, at.integer),),
-               # Element-wise and TMA reductions both reach L2's reduction input, each at its own rate; a
-               # vector lane's requests at none, unmeasured (row 14289).
-               "reductions": ((work.global_reductions, at.reductions), (work.vector_reductions, None),
+               # Element-wise and TMA reductions both reach L2's reduction input, each at its own rate; four
+               # words a lane's requests at none, unmeasured (row 14289).
+               "reductions": ((work.global_reductions, at.reductions),
+                              (work.pair_reductions, at.pair_reductions), (work.quad_reductions, None),
                               (work.bulk_reductions, at.bulk_reductions)),
                "issue": ((issued(work), at.issue),),
                "unpriced": ((work.unpriced_operations, None),)}
