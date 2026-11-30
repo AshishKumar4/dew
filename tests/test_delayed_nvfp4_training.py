@@ -4,25 +4,29 @@ largest across a step's calls and microbatches and rolls it into the history onc
 
 import numpy as np
 from arm_forms import switched_off
-from delayed_nvfp4 import DELAYED, data, delayed_lm, histories
+from delayed_nvfp4 import DELAYED, TEXT, data, delayed_lm, histories
 
 from dew.checkpoints import Checkpoints
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import compiled_with
+from dew.training.distributed import microbatch
 
 
 def test_a_split_step_rolls_the_largest_its_microbatches_recorded_into_each_history_once_an_update():
     """A step read in two microbatches rolls into each history the largest magnitude its microbatches recorded
     (the window's largest is the largest of its microbatches', so the history does not depend on the split),
     newest first, once an update: after one step each history holds that value and zeros, the larger of the
-    same rows' steps read whole half the batch at a time, each a row a data shard as each microbatch is (from
-    JAX 0.12.1 XLA:CPU's dot blocks a step of two rows a shard otherwise, its largest an ulp apart, train
-    1533), every step compiled without XLA:CPU's fusions (`arm_forms.switched_off`), its choices and not
-    Dew's; and after the next, the first step's value moved one place on, behind the second's."""
+    steps read whole over each microbatch's rows as the split step reads them (`microbatch`: every second
+    row), each a row a data shard as each microbatch is (from JAX 0.12.1 XLA:CPU's dot blocks a step of two
+    rows a shard otherwise, its largest an ulp apart, train 1533), every step compiled without XLA:CPU's
+    fusions (`arm_forms.switched_off`), its choices and not Dew's; and after the next, the first step's value
+    moved one place on, behind the second's."""
     with generation.run_precision(DELAYED), compiled_with(switched_off()):
         halves = delayed_lm(split=2)
         started = histories(halves.place()[0])
-        apart = [histories(delayed_lm(split=1).fit(data(8, start), steps=1)) for start in (0, 8)]
+        # The split step's first batch, its first sixteen rows, cut as its step cuts it.
+        parts = [np.asarray(microbatch({"text": TEXT[:16]}, part, 2)["text"]) for part in range(2)]
+        apart = [histories(delayed_lm(split=1).fit(data(8, rows), steps=1)) for rows in parts]
         first = halves.fit(data(), steps=1)
         # Read before the next fit takes the split run's state over (`Trainer.fit`'s `state`).
         recorded = histories(first)
