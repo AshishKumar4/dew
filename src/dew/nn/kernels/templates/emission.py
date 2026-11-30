@@ -37,7 +37,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 
 from dew.nn import derivatives, division, programs
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, multiprocessor
 from dew.nn.kernels.templates import inline_work, provenance, resources
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
@@ -220,7 +220,7 @@ class _Shared:
     indexed: frozenset = frozenset()
     """Its arrays its threads' places and constants alone decide (`provenance.indexed`): no registers'
     array (`_words`)."""
-    control: generation.Control | None = None
+    control: multiprocessor.Control | None = None
     """Its control primitives' instructions a warp as its kernel's architecture lowers them
     (`Architecture.control`, `_Counting.controlled`); None where unmeasured, or for no Mosaic GPU kernel."""
     expansions: dict[int, tuple] = dataclasses.field(default_factory=dict)
@@ -400,13 +400,14 @@ _PRODUCTS = frozenset({gpu.wgmma_ref_p, gpu.tcgen05_mma_p})
 _COPIES = frozenset({gpu.copy_gmem_to_smem_p, gpu.copy_smem_to_gmem_p})
 """Copies between device and shared memory (`_copied`)."""
 
-_ALIASES = frozenset({pjit.reshard_p, jax_core.pvary_p, jax_core.reduced_vary_cast_p, lax.optimization_barrier_p})
-"""What hands back its operands' own registers, each output its operand's (a type cast along manual mesh axes, a
-reshard of a manual value, a barrier that orders and keeps its values): a live set holds one array for both
-(`_Counting.run`; row 14187: a forward's scores and their reshard read as two 64-register arrays)."""
+_ALIASES = frozenset({pjit.reshard_p, jax_core.pvary_p, jax_core.reduced_vary_cast_p,
+                      lax.optimization_barrier_p})
+"""What hands back its operands' own registers, each output its operand's (a type cast along manual mesh axes,
+a reshard of a manual value, a barrier that orders and keeps its values): a live set holds one array for
+both (`_Counting.run`; row 14187: a forward's scores and their reshard read as two 64-register arrays)."""
 
-_CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p,
-                       gpu.wgmma_accumulator_store_p, gpu.commit_smem_p})
+_CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.wgmma_wait_p,
+                       gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p, gpu.commit_smem_p})
 """Synchronization that moves and computes nothing whose lowering issues instructions its architecture states
 (`Control`, `_Counting.controlled`): its waits, arrivals, product waits and accumulator reads and stores, and
 fences of shared memory."""
@@ -684,7 +685,7 @@ def _transforms(equation) -> tuple[dict, dict]:
     return trees, split
 
 
-def _called(equation, control: generation.Control, picked: Callable[[Sequence], bool]) -> float:
+def _called(equation, control: multiprocessor.Control, picked: Callable[[Sequence], bool]) -> float:
     """A warpgroup product's call's instructions a warp past its own (`Control.product`) and its tensor
     instructions (`_product`): each operand it reads from shared memory (a ref; a register operand none) its
     step to each of the call's further instructions (`Control.advance`) and, where a ring's slot a walk's
@@ -696,7 +697,8 @@ def _called(equation, control: generation.Control, picked: Callable[[Sequence], 
     dtype = equation.invars[1].aval.dtype
     instructions = -(-n // 256) * -(-k * jnp.dtype(dtype).itemsize // 32)
     issued = control.wide * -(-n // 256) if n >= 256 else 0.0
-    for operand, name in ((equation.invars[1], "a_transforms_tree"), (equation.invars[2], "b_transforms_tree")):
+    operands = ((equation.invars[1], "a_transforms_tree"), (equation.invars[2], "b_transforms_tree"))
+    for operand, name in operands:
         if isinstance(operand.aval, state_types.AbstractRef):
             issued += (instructions - 1) * control.advance
             issued += control.descriptor if picked(split.get(name, ())) else 0.0
@@ -1024,7 +1026,8 @@ class _Counting:
         last = {owner(atom): at for at, equation in enumerate(equations) for atom in equation.invars
                 if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
-        words = functools.partial(_words, laid=self.shared.laid, threads=self.threads, indexed=self.shared.indexed)
+        words = functools.partial(_words, laid=self.shared.laid, threads=self.threads,
+                                  indexed=self.shared.indexed)
         around = self.around
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates.
         allocated, self.allocated = self.allocated, 0
@@ -1466,9 +1469,9 @@ class _Counting:
             # Each end's trip in place of a steady one's, apart from the work outside its walks: a program's
             # walk of two trips or more takes its first and last trips' (`ends`), one of one its one trip's
             # (`only`), as many as its program walks (`Emitted.ended`), its trips following from its steps by
-            # the steps each trip marks (`Ending.trips`: a drain trip marking none; the review of K01-90); their
-            # paths its work's (`fixed`), as they always were. An end's reads none past every trip's bound:
-            # each trip's counted at the least.
+            # the steps each trip marks (`Ending.trips`: a drain trip marking none; the review of K01-90);
+            # their paths its work's (`fixed`), as they always were. An end's reads none past every trip's
+            # bound: each trip's counted at the least.
             def marks_at(at: str) -> float:
                 taken = ends.get(at)
                 return (sum(each.loops[-1].marks for each in taken) / len(taken) if taken
@@ -1519,7 +1522,8 @@ class _Counting:
             self.tiled = self.tiled + counted.tiled
             # Its warps' loops' ends its walk's, every warp's (summed as its step is).
             for ending in counted.endings:
-                self.joined(ending.ends, ending.only, ending.trips, len(self.walks) if counted.walks else None)
+                self.joined(ending.ends, ending.only, ending.trips,
+                            len(self.walks) if counted.walks else None)
             if counted.walks:
                 steps.append(mean(counted.walks))
             if self.loops:
