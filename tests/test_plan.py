@@ -1483,6 +1483,40 @@ def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that
     assert first["remat"] == climbed.plan["remat"] and first["fits"], (first, climbed.plan)
 
 
+def test_a_resumed_run_climbs_past_its_checkpoints_rung_where_its_step_needs_more(tmp_path, monkeypatch):
+    """A run whose planner settled a recomputation of its own (no remat stated) checkpoints at that rung; a
+    run resuming that checkpoint on devices that hold its step only past that rung climbs on, as a first start
+    does, and trains: the checkpoint's rung is Dew's own choice, not the run's pin (row 14435: a resume from a
+    checkpoint at `minimal_with_scan_and_conv` asked no rung above it and was refused, where its first start
+    had climbed three)."""
+    corpus = token_files(tmp_path)
+    shape = {"seq_len": 32, "num_layers": 4}
+
+    def run():
+        return windowed(tmp_path / "climbed", 1, **shape)
+
+    def fitted(trainer, steps):
+        trainer.fit(windows(corpus, seq_len=32), steps=steps, log_every=100, checkpoint_every=1)
+        return trainer
+
+    free(monkeypatch, LIMIT)
+    own = LIMIT - fitted(windowed(tmp_path / "own", 1, **shape), 1).plan["probes"][0]["headroom"]
+    free(monkeypatch, LIMIT)
+    full = LIMIT - fitted(windowed(tmp_path / "full", 1, remat="full", **shape),
+                          1).plan["probes"][0]["headroom"]
+    # Just short of its own rung: the first start climbs to the first rung that fits, below the top.
+    free(monkeypatch, own - 1)
+    climbed = fitted(run(), 1)
+    settled = next(probe for probe in climbed.plan["probes"] if probe["fits"])
+    rung_need = own - 1 - settled["headroom"]
+    assert climbed.plan["remat"] is not None and full < rung_need, (climbed.plan, full, rung_need)
+    # The resume's devices hold the step only past the checkpoint's rung.
+    free(monkeypatch, (full + rung_need) // 2)
+    resumed = fitted(run(), 2)
+    assert resumed.plan["remat"] != climbed.plan["remat"], (resumed.plan, climbed.plan)
+    assert any(probe["fits"] for probe in resumed.plan["probes"]), resumed.plan
+
+
 def test_a_split_plan_does_not_compile_or_time_an_optional_faster_sibling(monkeypatch):
     """A batch that needs two microbatches keeps the first fitting plan, without compiling a
     different remat to ask whether it is faster. Even explicitly supplied timing trials are not run:
