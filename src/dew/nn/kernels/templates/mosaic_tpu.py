@@ -447,10 +447,18 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 active, steps, views, tile, once_views = persistent.Scheduled(*schedule(index))
                 opened, _, _ = self.walked_once(streams, views, once, once_views)
 
+                held_walks = []
+
                 def walked(step, start, shapes, *, initial=None):
-                    # A walk over the accumulators the launch states sums into the ones the program holds;
-                    # one over others (an exact sum's running sum, its carry) carries its values.
-                    stated = tuple(shapes) == tuple(accumulators)
+                    # A walk over the accumulators the launch states sums into the ones the program holds,
+                    # once a tile: a second would start over them before the tile's finish reads them. One
+                    # over others (an exact sum's running sums, its launch stating none:
+                    # `gemm.mosaic_gpu._summed`) carries its values.
+                    stated = bool(accumulators) and tuple(shapes) == tuple(accumulators)
+                    if stated:
+                        if held_walks:
+                            raise ValueError("a tile walks the accumulators its launch holds once, not twice")
+                        held_walks.append(step)
                     return self.walk(opened, persistent.segmented(step, steps), start, shapes, interpret,
                                      initial=initial, held=homes if stated else None)
 
