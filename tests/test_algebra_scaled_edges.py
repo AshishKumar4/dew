@@ -73,10 +73,6 @@ CONSTRUCT = {
 }
 """Each binary operation of the construct, floats in and out, and its truth in float64."""
 
-CONSTRUCT_CELLS = [(name, a, b) for name in CONSTRUCT for a, b in itertools.product(POINTS, repeat=2)
-                   if name != "div" or POINTS[b] != 0]
-
-
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_a_base2_exponent_in_the_top_binade_keeps_its_finite_product_and_differentials(dtype):
     factor = math.log2(math.e)
@@ -110,14 +106,14 @@ def test_nonfinite_base2_exponents_have_no_rounding_residual():
     np.testing.assert_array_equal(np.asarray(low), np.zeros_like(x))
 
 
-@pytest.mark.parametrize(("name", "x", "y"), CONSTRUCT_CELLS,
-                         ids=[f"{n}-{a}-{b}" for n, a, b in CONSTRUCT_CELLS])
-def test_a_scaled_operation_at_degenerate_inputs_lands_its_float64_truth(name, x, y):
-    """The construct's operation `name` at operands `x` and `y`, jitted: its float64 truth landed once, a zero
-    +0 (`scaled`'s account)."""
+@pytest.mark.parametrize("name", list(CONSTRUCT))
+def test_a_scaled_operation_at_degenerate_inputs_lands_its_float64_truth(name):
     fn, truth = CONSTRUCT[name]
-    got = float(jax.jit(fn)(np.float32(POINTS[x]), np.float32(POINTS[y])))
-    assert_bits(got, _unsigned_land(truth(POINTS[x], POINTS[y])), "value")
+    cells = [(a, b) for a, b in itertools.product(POINTS, repeat=2) if name != "div" or POINTS[b] != 0]
+    x, y = zip(*((POINTS[a], POINTS[b]) for a, b in cells), strict=True)
+    got = np.asarray(jax.jit(fn)(np.asarray(x, np.float32), np.asarray(y, np.float32)))
+    for made, (a, b) in zip(got, cells, strict=True):
+        assert_bits(made, _unsigned_land(truth(POINTS[a], POINTS[b])), f"{name}({a}, {b})")
 
 
 def _orders(fn, direction):
@@ -131,30 +127,23 @@ def _orders(fn, direction):
     return orders
 
 
-def _derivatives(fn, operand, direction):
-    """`fn`'s value at `operand` and its first two derivatives along `direction` (`_orders`), jitted."""
-    return [float(v) for v in jax.jit(_orders(fn, direction))(operand)]
-
-
 LAW = {
     "finished": lambda x, y: means.finished(jnp.reshape(x, (1,)), y)[0],
     "resumed": lambda x, y: means.resumed(jnp.reshape(x, (1,)), y)[0],
 }
 """Each binary operation of the law, a ratio of one state."""
 
-LAW_CELLS = [(name, a, b, t)
-             for name in LAW for a, b in itertools.product(POINTS, repeat=2) for t in TANGENTS]
+@pytest.mark.parametrize("name", list(LAW))
+def test_a_finished_and_a_resumed_state_at_degenerate_inputs_hold_their_contract(name):
+    """All pairs and directions, each element and derivative certified by the same arithmetic walk."""
+    cells = [(a, b, t) for a, b in itertools.product(POINTS, repeat=2) for t in TANGENTS]
+    pairs = np.asarray([(POINTS[a], POINTS[b]) for a, b, _ in cells], np.float32)
+    directions = np.asarray([(TANGENTS[t],) * 2 for _, _, t in cells], np.float32)
 
+    def orders(pair, direction):
+        return _orders(lambda x: LAW[name](x[0], x[1]), direction)(pair)
 
-@pytest.mark.parametrize(("name", "x", "y", "tangent"), LAW_CELLS,
-                         ids=[f"{n}-{a}-{b}-d{t}" for n, a, b, t in LAW_CELLS])
-def test_a_finished_and_a_resumed_state_at_degenerate_inputs_hold_their_contract(name, x, y, tangent):
-    """A finished or a resumed state at operands `x` and `y`, both moving by `tangent`: its value and its
-    first and second derivatives, each ratio held to its contract (check 2)."""
-    direction = np.full(2, TANGENTS[tangent], np.float32)
-    orders = _orders(lambda pair: LAW[name](pair[0], pair[1]), direction)
-    pair = np.asarray([POINTS[x], POINTS[y]], np.float32)
-    assert_certified(orders, lambda seed: (pair,), f"{name} at {x}, {y}, d{tangent}", seeds=1)
+    assert_certified(jax.vmap(orders), lambda _: (pairs, directions), name, seeds=1)
 
 
 MERGES = {
@@ -182,23 +171,36 @@ ALONG = ("outputs", "totals", "anchors")
 """The operand a merge moves along."""
 
 
-MERGE_CELLS = [(case, along, tangent) for case in MERGES for along in ALONG for tangent in TANGENTS]
+MERGE_GEOMETRIES = sorted({(len(outputs), scale) for outputs, _, _, scale in MERGES.values()})
 
 
-@pytest.mark.parametrize(("case", "along", "tangent"), MERGE_CELLS,
-                         ids=[f"{case}-{along}-d{tangent}" for case, along, tangent in MERGE_CELLS])
-def test_a_merge_at_degenerate_states_holds_its_contract(case, along, tangent):
-    """The law (`means.merged_output`) at degenerate states, its outputs, totals or anchors moving by
-    `tangent`: its value and its first and second derivatives, each ratio held to its contract (check 2)."""
-    outputs, totals, anchors = (np.asarray(v, np.float32) for v in MERGES[case][:3])
-    units = windows.Units(scale=MERGES[case][3])
-    operands = {"outputs": outputs, "totals": totals, "anchors": anchors}
+def merge_cells(geometry):
+    return [(case, tuple(np.asarray(v, np.float32) for v in MERGES[case][:3]), tangent)
+            for case, (outputs, _, _, scale) in MERGES.items() if (len(outputs), scale) == geometry
+            for tangent in TANGENTS]
 
-    def fn(moved):
-        return means.merged_output(**{**operands, along: moved}, units=units, axis=0)[0]
 
-    orders = _orders(fn, np.full_like(operands[along], TANGENTS[tangent]))
-    assert_certified(orders, lambda seed: (operands[along],), f"{case} along {along}, d{tangent}", seeds=1)
+@pytest.mark.parametrize("geometry", MERGE_GEOMETRIES)
+@pytest.mark.parametrize("along", ALONG)
+def test_a_merge_at_degenerate_states_holds_its_contract(geometry, along):
+    """Certify each element and its two tangents, keeping different directional programs separate."""
+    units = windows.Units(scale=geometry[1])
+    cells = merge_cells(geometry)
+    i = ALONG.index(along)
+
+    def orders(output, weight, anchor, direction):
+        operands = (output, weight, anchor)
+
+        def selected(moved):
+            inputs = (*operands[:i], moved, *operands[i + 1:])
+            return means.merged_output(*inputs, units=units, axis=0)[0]
+
+        return _orders(selected, direction)(operands[i])
+
+    operands = tuple(np.stack(parts) for parts in zip(*(args for _, args, _ in cells), strict=True))
+    directions = np.stack([np.full_like(args[i], TANGENTS[t]) for _, args, t in cells])
+    assert_certified(jax.vmap(orders), lambda _: (*operands, directions),
+                     f"{geometry} along {along}", seeds=1)
 
 
 def test_a_merge_past_its_anchors_resolution_lands_an_infinite_total():
@@ -810,25 +812,29 @@ def test_states_cancelling_beside_a_least_normal_merge_to_their_truth(case, orde
     assert [float(np.asarray(merged)[0]), float(np.asarray(state)[0])] == [LEAST, LEAST]
 
 
-@pytest.mark.parametrize("case", list(MERGES))
-@pytest.mark.parametrize("tangent", list(TANGENTS))
-def test_a_merged_total_at_degenerate_states_holds_its_contract(case, tangent):
-    """The merged total (`means.merged_total`) at degenerate states, its totals moving by `tangent`: its
-    value the sum of its masses at the anchor it lands at, its factors to it as formed, landed once, and
-    finite, the anchor moved where the sum at the joined one passes the format (the largest total beside
-    three of 2^102 landed past it where its landing read a rounded sum that lost them, the law's review);
-    and its derivatives (linear in the totals) the factors' sum along them, then none."""
-    _, totals, anchors = (np.asarray(v, np.float32) for v in MERGES[case][:3])
-    units = windows.Units(scale=MERGES[case][3])
-    along = np.full_like(totals, TANGENTS[tangent])
-    got = _derivatives(lambda w: means.merged_total(w, anchors, units, 0)[0], totals, along)
-    landing = float(means.merged_total(jnp.asarray(totals), jnp.asarray(anchors), units, 0)[1])
-    significand, exponent = windows._factors_value(jnp.asarray(anchors), jnp.full((1,), landing, jnp.float32),
-                                                  units=units)
-    factors = np.ldexp(np.asarray(significand, np.float64), np.asarray(exponent))
-    value = _unsigned_land(np.sum(totals.astype(np.float64) * factors))
-    assert_bits(got, [value, _unsigned_land(np.sum(factors * along)), 0.0], "value, first, second")
-    assert np.isfinite(got[0]), f"{case}: a total landed past the format"
+@pytest.mark.parametrize("geometry", MERGE_GEOMETRIES)
+def test_a_merged_total_at_degenerate_states_holds_its_contract(geometry):
+    """Each total lands once at its own anchor; the tangent sums its factors, with no second derivative."""
+    units = windows.Units(scale=geometry[1])
+    cells = merge_cells(geometry)
+
+    def orders(totals, anchors, direction):
+        def merged(weights):
+            return means.merged_total(weights, anchors, units, 0)[0]
+
+        return _orders(merged, direction)(totals), means.merged_total(totals, anchors, units, 0)[1]
+
+    totals, anchors = (np.stack(parts) for parts in zip(*(args[1:] for _, args, _ in cells), strict=True))
+    directions = np.stack([np.full_like(args[1], TANGENTS[t]) for _, args, t in cells])
+    got, landed = jax.jit(jax.vmap(orders))(totals, anchors, directions)
+    for i, (case, _, tangent) in enumerate(cells):
+        significand, power = windows._factors_value(anchors[i], landed[i:i + 1], units=units)
+        factors = np.ldexp(np.asarray(significand, np.float64), np.asarray(power))
+        value = _unsigned_land(np.sum(totals[i].astype(np.float64) * factors))
+        expected = [value, _unsigned_land(np.sum(factors * directions[i])), 0.0]
+        actual = [part[i] for part in got]
+        assert_bits(actual, expected, f"{case}, d{tangent}: value, first, second")
+        assert np.isfinite(actual[0]), f"{case}: a total landed past the format"
 
 
 def test_applied_preserves_single_rounding_under_gradual_underflow():

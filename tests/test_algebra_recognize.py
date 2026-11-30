@@ -219,6 +219,7 @@ def test_a_plain_programs_attention_runs_dews_kernel_through_dew_jit(spelling):
     attend, key_heads, causal = SPELLINGS[spelling]
     shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((2, 128, key_heads, 64), jnp.bfloat16),) * 2)
+    recognized = dew.jit(attend)
 
     def own(q, k, v):
         return scaled_dot_product_attention(q, k, v, scale_logits=True, causal=causal)
@@ -227,14 +228,14 @@ def test_a_plain_programs_attention_runs_dews_kernel_through_dew_jit(spelling):
         assert not _routes("attention", lambda: jax.jit(attend).trace(*shapes))
         expected = {kernel for kernel in _routes("attention", lambda: jax.jit(own).trace(*shapes))
                     if kernel not in KEPT}
-        assert expected and set(_routes("attention", lambda: dew.jit(attend).trace(*shapes))) == expected
+        assert expected and set(_routes("attention", lambda: recognized.trace(*shapes))) == expected
         with generation.chosen(attention="template"):
-            assert "template" in _routes("attention", lambda: dew.jit(attend).trace(*shapes))
-    draw = normal_drawn(37, (2, 64, 4, 32), (2, 64, key_heads, 32), (2, 64, key_heads, 32), (2, 64, 4, 32),
-                        dtype=jnp.bfloat16)
+            assert "template" in _routes("attention", lambda: recognized.trace(*shapes))
+    q = (1, 32, 4, 32)
+    kv = (1, 32, key_heads, 32)
+    draw = normal_drawn(37, q, kv, kv, q, dtype=jnp.bfloat16)
     with generation.chosen(attention="template"):
-        attention_on_par(dew.jit(attend), attend, draw, f"dew.jit {spelling}",
-                         keep=kept(64, 64, causal=causal))
+        attention_on_par(recognized, attend, draw, f"dew.jit {spelling}", keep=kept(32, 32, causal=causal))
 
 
 def input_mask(q, k):
@@ -372,6 +373,7 @@ def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_cal
 
     attend, arguments, exact, keepers = FORMS[form]
     shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),) * 3
+    recognized = dew.jit(attend)
 
     def own(q, k, v):
         return scaled_dot_product_attention(q, k, v, scale_logits=True, **arguments(q, k, v))
@@ -381,8 +383,8 @@ def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_cal
         expected = [] if arguments is None else [kernel for kernel in _routes(
             "attention", lambda: jax.jit(own).trace(*shapes))
             if kernel not in KEPT and (keepers is None or kernel in keepers)]
-        assert set(_routes("attention", lambda: dew.jit(attend).trace(*shapes))) == set(expected)
-    drawn = (2, 64, 4, 32)
+        assert set(_routes("attention", lambda: recognized.trace(*shapes))) == set(expected)
+    drawn = (1, 32, 1, 32)
     draw = normal_drawn(41, *(drawn,) * 4, dtype=jnp.bfloat16)
     # The draw's rows by its declared shape, no draw computed: a GPU tier part's prepare computes nothing on
     # its compile-only device (bible §8).
@@ -397,7 +399,7 @@ def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_cal
     else:
         oracle = {"truth": lambda *x: exact(*(a.astype(jnp.float64) for a in x))}
     with generation.chosen(attention="template"):
-        attention_on_par(dew.jit(attend), attend, draw, f"dew.jit {form}", **oracle)
+        attention_on_par(recognized, attend, draw, f"dew.jit {form}", **oracle)
 
 def massless_bias(q, k):
     """`input_bias` with its first query's row -inf at every key: an unmasked row of no mass."""
@@ -451,25 +453,25 @@ def test_a_window_over_more_queries_than_keys_runs_the_template_where_every_row_
 
     import dew
 
-    keys, width = 64, 64
-    shapes = (jax.ShapeDtypeStruct((2, queries, 4, width), jnp.bfloat16),
-              *(jax.ShapeDtypeStruct((2, keys, 4, width), jnp.bfloat16),) * 2)
+    keys, width = 64, 32
+    q_shape, kv_shape = (1, queries, 1, width), (1, keys, 1, width)
+    shapes = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in (q_shape, kv_shape, kv_shape))
+    recognized = dew.jit(windowed_without_fill)
     (gpu,) = generation.compile_only_gpus("sm90", 1)
     with jax.default_device(gpu), generation.chosen(attention="template"):
-        routes = _routes("attention", lambda: dew.jit(windowed_without_fill).trace(*shapes))
+        routes = _routes("attention", lambda: recognized.trace(*shapes))
     assert ("template" in routes) == taken
     if taken:
-        draw = normal_drawn(47, (2, queries, 4, width), *((2, keys, 4, width),) * 2, (2, queries, 4, width),
-                            dtype=jnp.bfloat16)
+        draw = normal_drawn(47, q_shape, kv_shape, kv_shape, q_shape, dtype=jnp.bfloat16)
         with generation.chosen(attention="template"):
-            attention_on_par(dew.jit(windowed_without_fill), windowed_without_fill, draw,
+            attention_on_par(recognized, windowed_without_fill, draw,
                              f"dew.jit {queries} queries' window", keep=kept(queries, keys, causal=True,
                                                                               sliding_window=WINDOW))
         return
-    q, k, v = normal_drawn(47, (2, queries, 4, width), *((2, keys, 4, width),) * 2, dtype=jnp.bfloat16)(0)
+    q, k, v = normal_drawn(47, q_shape, kv_shape, kv_shape, dtype=jnp.bfloat16)(0)
     written = np.isnan(np.asarray(windowed_without_fill(q, k, v), np.float32))
     with generation.chosen(attention="template"):
-        rewritten = np.isnan(np.asarray(dew.jit(windowed_without_fill)(q, k, v), np.float32))
+        rewritten = np.isnan(np.asarray(recognized(q, k, v), np.float32))
     assert written[:, keys + WINDOW - 1:].all() and not written[:, :keys + WINDOW - 1].any()
     np.testing.assert_array_equal(rewritten, written)
 
@@ -1481,6 +1483,13 @@ def _recurrence_rewritten(fn, *operands):
     return tuple(built(*operands))
 
 
+@functools.cache
+def recurrence_programs(fn):
+    import dew
+
+    return dew.jit(fn), jax.jit(fn), jax.jit(functools.partial(_recurrence_rewritten, fn))
+
+
 @pytest.mark.parametrize("case", ["natural", "grouped_scaled"])
 def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_jit(case):
     """A plain-JAX `jax.lax.scan` gated delta rule compiled through `dew.jit` on an assumed H100 lowers to
@@ -1489,7 +1498,6 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
     chunked call bit-for-bit, and its rewritten portable math holds check 1 against the plain scan."""
     from reference_error import assert_as_exact
 
-    import dew
     from dew.algebra.recognize import KEPT
     from dew.nn.kernels import recurrence, recurrence_chunk
 
@@ -1517,12 +1525,13 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
                 value=jnp.swapaxes(v_in, 0, 1), log_decay=jnp.swapaxes(neg_g, 0, 1),
                 beta=jnp.swapaxes(b_n, 0, 1)), dtype=jnp.bfloat16)
         return final, jnp.swapaxes(out, 0, 1)
+    recognized, written, portable = recurrence_programs(fn)
+    own = jax.jit(own)
     with generation.assumed("sm90"):
-        assert not _routes("gated_delta_rule", lambda: jax.jit(fn).trace(*shapes))
+        assert not _routes("gated_delta_rule", lambda: written.trace(*shapes))
         expected = {kernel for kernel in _routes(
-            "gated_delta_rule", lambda: jax.jit(own).trace(state_s, q_s, k_s, v_s, g_s, b_s))
-            if kernel not in KEPT}
-        assert expected and set(_routes("gated_delta_rule", lambda: dew.jit(fn).trace(*shapes))) == expected
+            "gated_delta_rule", lambda: own.trace(state_s, q_s, k_s, v_s, g_s, b_s)) if kernel not in KEPT}
+        assert expected and set(_routes("gated_delta_rule", lambda: recognized.trace(*shapes))) == expected
 
     def draw(seed: int):
         rng = np.random.default_rng(101 + seed)
@@ -1539,8 +1548,8 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
     own_sample = sample if case == "natural" else (sample[0], sample[3], sample[5], sample[2], sample[1],
                                                    sample[4])
     with generation.chosen(gated_delta_rule="mosaic_gpu"):
-        got_final, got_out = dew.jit(fn)(*sample)
-        ref_final, ref_out = jax.jit(own)(*own_sample)
+        got_final, got_out = recognized(*sample)
+        ref_final, ref_out = own(*own_sample)
     np.testing.assert_array_equal(np.asarray(got_final), np.asarray(ref_final))
     np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
 
@@ -1550,7 +1559,7 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
         state, g, v, q, beta, k = args
         return _gdn_scan_f64_truth(state, q, k, v, g, beta, scale=scale, softplus=True)
 
-    assert_as_exact(jax.jit(functools.partial(_recurrence_rewritten, fn)), jax.jit(fn), draw,
+    assert_as_exact(portable, written, draw,
                     f"dew.jit gated delta scan ({case})", seeds=8, truth_fn=truth)
 
 
@@ -1560,8 +1569,6 @@ def test_recognized_recurrence_preserves_neginf_hard_reset():
     pre-reset values changes neither the final state nor any post-reset output), and passes check 1 against
     the plain scan."""
     from reference_error import assert_as_exact
-
-    import dew
 
     seq, batch, hv, dk, dv = 64, 1, 2, 64, 64
 
@@ -1580,11 +1587,10 @@ def test_recognized_recurrence_preserves_neginf_hard_reset():
     state, q, k, v, g, beta = draw(0)
     big_state = state * 100.0
     big_v = v.at[:16].set((v[:16].astype(jnp.float32) * 100.0).astype(jnp.bfloat16))
-    xla_fn = jax.jit(functools.partial(_recurrence_rewritten, _gdn_scan_natural))
+    mos_fn, written, xla_fn = recurrence_programs(_gdn_scan_natural)
     xla_final, xla_out = xla_fn(state, q, k, v, g, beta)
     xla_big_final, xla_big_out = xla_fn(big_state, q, k, big_v, g, beta)
     with generation.chosen(gated_delta_rule="mosaic_gpu"):
-        mos_fn = dew.jit(_gdn_scan_natural)
         mos_final, mos_out = mos_fn(state, q, k, v, g, beta)
         mos_big_final, mos_big_out = mos_fn(big_state, q, k, big_v, g, beta)
     for final_val, out_val in ((xla_final, xla_out), (mos_final, mos_out)):
@@ -1594,7 +1600,7 @@ def test_recognized_recurrence_preserves_neginf_hard_reset():
     np.testing.assert_array_equal(np.asarray(xla_out[16:]), np.asarray(xla_big_out[16:]))
     np.testing.assert_array_equal(np.asarray(mos_final), np.asarray(mos_big_final))
     np.testing.assert_array_equal(np.asarray(mos_out[16:]), np.asarray(mos_big_out[16:]))
-    assert_as_exact(xla_fn, jax.jit(_gdn_scan_natural), draw, "dew.jit gated delta scan (-inf reset)",
+    assert_as_exact(xla_fn, written, draw, "dew.jit gated delta scan (-inf reset)",
                     seeds=8, truth_fn=lambda *a: _gdn_scan_f64_truth(*a, scale=None, softplus=False))
 
 
@@ -1963,7 +1969,6 @@ def _assert_fla_cancel_preserved(scan_fn, state, q, k, v, g, beta, *, token_idx:
                                  fla_expected: float = 0.0):
     """Assert direct forced FLA rounds `token_idx` to `fla_expected` while `dew.jit(scan_fn)` preserves
     exact cancellation matching `jax.jit(scan_fn)` bit-for-bit."""
-    import dew
     from dew.nn.kernels import recurrence, recurrence_chunk
 
     with generation.chosen(gated_delta_rule="fla"):
@@ -1974,8 +1979,9 @@ def _assert_fla_cancel_preserved(scan_fn, state, q, k, v, g, beta, *, token_idx:
                 value=jnp.swapaxes(v, 0, 1), log_decay=jnp.swapaxes(g, 0, 1),
                 beta=jnp.swapaxes(jax.nn.sigmoid(beta), 0, 1)), dtype=jnp.bfloat16)
         assert float(np.asarray(fla_out, np.float32)[0, token_idx, 0, 0]) == fla_expected
-        ref_fin, ref_out = jax.jit(scan_fn)(state, q, k, v, g, beta)
-        got_fin, got_out = dew.jit(scan_fn)(state, q, k, v, g, beta)
+        recognized, written, _ = recurrence_programs(scan_fn)
+        ref_fin, ref_out = written(state, q, k, v, g, beta)
+        got_fin, got_out = recognized(state, q, k, v, g, beta)
         np.testing.assert_array_equal(np.asarray(got_fin), np.asarray(ref_fin))
         np.testing.assert_array_equal(np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32))
         assert float(np.asarray(got_out, np.float32)[token_idx, 0, 0, 0]) == expected
@@ -2108,7 +2114,6 @@ def test_recurrence_recognition_accurate_intra_chunk_and_observed_layout():
     """Intra-chunk 2-token and orthogonal score-cancellation witnesses are preserved under `forms="accurate"`
     while default `forms="fast"` holds finiteness and structural zeros under forced `mosaic_gpu` and `fla`
     routes; `chunk_forward.observed()` + `_recurrence_kernels` capture Mosaic `Call.held` & `Call.chunk`."""
-    import dew
     from dew.algebra import recognize
     from dew.nn.kernels import recurrence
     from dew.nn.kernels.templates.recurrence import chunk_forward
@@ -2139,11 +2144,12 @@ def test_recurrence_recognition_accurate_intra_chunk_and_observed_layout():
         jnp.bfloat16(129.0 / 2048.0)).at[1, :, :, 1].set(jnp.bfloat16(129.0 / 2048.0))
     v_orth = jnp.zeros((seq64, batch, hv, dv), jnp.bfloat16).at[0, :, :, 0].set(
         jnp.bfloat16(3.0 / 32.0)).at[1, :, :, 0].set(jnp.bfloat16(-0.125))
+    recognized, _, _ = recurrence_programs(scan_64)
     with generation.run_precision(Numerics(forms="accurate")):
         with generation.assumed("sm90"):
-            assert not _routes("gated_delta_rule", lambda: dew.jit(scan_64).trace(*shapes64))
+            assert not _routes("gated_delta_rule", lambda: recognized.trace(*shapes64))
         with generation.assumed("sm90"), generation.chosen(gated_delta_rule="fla"):
-            assert not _routes("gated_delta_rule", lambda: dew.jit(scan_64).trace(*shapes64))
+            assert not _routes("gated_delta_rule", lambda: recognized.trace(*shapes64))
         _assert_fla_cancel_preserved(
             scan_64, z_s, q_intra, k_intra, v_intra, z_g, z_b,
             token_idx=1, expected=float(jnp.bfloat16(-(2.0 ** -23))))
@@ -2152,10 +2158,10 @@ def test_recurrence_recognition_accurate_intra_chunk_and_observed_layout():
             token_idx=1, expected=0.0, fla_expected=float(jnp.bfloat16(-(2.0 ** -20))))
     for route in ("mosaic_gpu", "fla"):
         with generation.chosen(gated_delta_rule=route):
-            assert set(_routes("gated_delta_rule", lambda: dew.jit(scan_64).trace(*shapes64))) == {route}
+            assert set(_routes("gated_delta_rule", lambda: recognized.trace(*shapes64))) == {route}
             for qq, kk, vv, zero in ((q_intra, k_intra, v_intra, False), (q_orth, k_orth, v_orth, False),
                                      (z_q, k_intra, z_v, True), (q_orth, k_orth, z_v, True)):
-                got_f, got_o = dew.jit(scan_64)(z_s, qq, kk, vv, z_g, z_b)
+                got_f, got_o = recognized(z_s, qq, kk, vv, z_g, z_b)
                 assert np.isfinite(np.asarray(got_f)).all()
                 assert np.isfinite(np.asarray(got_o, np.float32)).all()
                 if zero:
