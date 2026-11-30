@@ -290,11 +290,12 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
     and probes (check 1): every element of the output, where the loss alone is
     one value a draw, which the gate's draws leave undecided once the two
     programs' sums round apart (JAX 0.12.1's pin: pooled 1.150, its interval
-    [0.757, 1.834] over 40 draws). The loss each program reduces is held apart,
-    within two fp32 reductions' bound of its own output's products summed
-    exactly (`assert_fp32_reduction_bound`): a reduction across the split that
-    dropped or repeated a shard's part is caught where no count of draws would
-    resolve the ratio.
+    [0.757, 1.834] over 40 draws). The loss each program reduces is held, at
+    every draw the check runs and from the same call, within two fp32
+    reductions' bound of its own output's products summed exactly
+    (`assert_fp32_reduction_bound`): a reduction across the split that dropped
+    or repeated a shard's part is caught where no count of draws would resolve
+    the ratio.
     """
     from dew.training import Layout, MeshSpec
 
@@ -335,9 +336,20 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
 
         return run
 
+    def checked(run):
+        """`run`'s output and gradient, its loss held within two fp32 reductions' bound of the output's
+        products summed exactly, from the same call (`assert_fp32_reduction_bound`)."""
+        def outputs(context, probe):
+            value, output, gradient = run(context, probe)
+            products = np.asarray(output, np.float64) * np.asarray(probe, np.float64)
+            assert_fp32_reduction_bound(value, products.sum(), np.abs(products).sum(), products.size + 1)
+            return output, gradient
+
+        return outputs
+
     # Two programs of Dew's, the sequence split against it whole: held so, and not bit for bit.
-    runs = [placed(spec) for spec in (MeshSpec(fsdp=2, sequence=2), MeshSpec(fsdp=4))]
-    split, whole = (as_given(lambda context, probe, run=run: run(context, probe)[1:]) for run in runs)
+    split, whole = (as_given(checked(placed(spec)))
+                    for spec in (MeshSpec(fsdp=2, sequence=2), MeshSpec(fsdp=4)))
     wide = model.clone(dtype=jnp.float64)
     held = float64_held({"params": params, "buffers": buffers,
                          "inputs": (latent, times, pooled)})
@@ -354,12 +366,6 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
 
     assert_as_exact(split, dew_path(whole), draw, "SD3 on a sequence-sharded mesh", seeds=FEWEST_SEEDS,
                     truth_fn=truth)
-    for seed in range(4):
-        context, probe = draw(seed)
-        for run in runs:
-            value, output, _ = run(context, probe)
-            products = np.asarray(output, np.float64) * np.asarray(probe, np.float64)
-            assert_fp32_reduction_bound(value, products.sum(), np.abs(products).sum(), products.size + 1)
 
 
 # The tiny pipeline the reference tool saves and walks: two CLIP towers, a T5
