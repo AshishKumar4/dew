@@ -20,9 +20,11 @@ import jax.numpy as jnp
 from jax import lax
 from jax._src import core as jax_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
+from jax._src.lib.mlir.dialects import nvvm
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
+from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 
@@ -195,14 +197,27 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
                                       f"{granule}-row chunks, nor its {shape[-1]} columns into tiled "
                                       f"shares at its {swizzle}-byte swizzle")
         part = (shape[-1] if by_columns else rows) // threads
-        thread = lax.axis_index("wg")
-        for share in range(threads):
-            @pl.when(thread == share)
-            def _(share=share, source=source, destination=destination, part=part, by_columns=by_columns):
-                taken = pl.ds(share * part, part)
-                at = (slice(None), taken) if by_columns else (taken,)
-                plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None,
-                                        oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+        # Each consumer's share at its own offset, one copy every consumer issues: a branch a share issued
+        # each share's copy apart, which ptxas outlined into a call of 116 instructions a step on an A100
+        # (M-NG-97, row 14427).
+        taken = pl.ds(pl.multiple_of(lax.axis_index("wg") * part, part), part)
+        at = (slice(None), taken) if by_columns else (taken,)
+        plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None,
+                                oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+
+
+MEETING_BARRIER = 15
+"""The named hardware barrier a collective walk's consumers meet at (`_Walk.meet`): the last of a CTA's 16,
+past Mosaic GPU's own (0, `gpu.barrier`'s; 1 on, each warpgroup's, `warpgroup_barrier_idx`)."""
+
+
+def _met(ctx, *, threads: int) -> None:
+    """An inline body (`plgpu.inline_mgpu`) syncing `threads` threads, every consumer's, on
+    `MEETING_BARRIER` (PTX's `bar.sync 15, threads`): it orders their shared memory, each thread's
+    cp.async copies awaited before it, and returns nothing."""
+    del ctx
+    i32 = ir.IntegerType.get_signless(32)
+    nvvm.barrier(barrier_id=mgpu_utils.c(MEETING_BARRIER, i32), number_of_threads=mgpu_utils.c(threads, i32))
 
 
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
@@ -285,10 +300,19 @@ class _Walk:
         return self.copier.groups(self.pipeline)
 
     def meet(self) -> None:
-        if self.meets is not None:
-            for barrier in (self.meets.at[0], self.meets.at[1]):
-                plgpu.barrier_arrive(barrier)
-                plgpu.barrier_wait(barrier)
+        """The consumers' rendezvous: on a GPU a named hardware barrier of all their threads (`_met`, one
+        BAR.SYNC); interpreted, the two shared barriers in turn. As shared-memory barriers an A100 lowered
+        each to a phase load, a fence, an atomic arrival and a polling loop, four a step taking 23% of a
+        two-consumer GEMM's samples where cuBLAS meets once on BAR.SYNC (M-NG-97, row 14427)."""
+        if self.meets is None:
+            return
+        if not self.interpret:
+            met = functools.partial(_met, threads=self.pipeline.consumers * resources.THREADS)
+            plgpu.inline_mgpu()(met)()
+            return
+        for barrier in (self.meets.at[0], self.meets.at[1]):
+            plgpu.barrier_arrive(barrier)
+            plgpu.barrier_wait(barrier)
 
     def landed(self, count: int) -> None:
         """This step's copies landed, each consumer's share of them, the later steps' `count` in flight."""
