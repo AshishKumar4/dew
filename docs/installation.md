@@ -127,7 +127,7 @@ The build is jax-v0.12.1 and eight commits over it, one a topic, with each post 
 
 0.12.1.post5, over post4's native code, adds three: the lowering cache answers a primitive it found without its lock, admits a kernel body that is a frozen dataclass of a declared package's (keyed by its fields), and Mosaic GPU's global fp32 atomic adds take vectors of two and four.
 
-0.12.1.post6, over post4's native code too, adds one: Mosaic GPU's Blackwell matrix multiply (`tcgen05.mma`) and the commit that tracks it are predicated on their issuing lane rather than branched around, so their operands stay in uniform registers and a kernel issues them without a loop over the warp's lanes.
+0.12.1.post6, over post4's native code too, adds one: Mosaic GPU's Blackwell matrix multiply (`tcgen05.mma`), and the single-CTA commit that tracks it, are predicated on their issuing lane rather than branched around, so their operands stay in uniform registers and a kernel issues them without a loop over the warp's lanes; a two-CTA (collective) commit keeps its branch.
 
 Each fix the build carries, the commits it was made of, what became of it in the fork's audit of 2026-11-26 and when it goes are in the fork's `dew` branch (`dew/stack_manifest.json`; `python dew/patch_stack.py fixes [--topic T] [--status S]` lists them). A fix goes from the build once a JAX release has it, and Dew then returns to that release.
 
