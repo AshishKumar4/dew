@@ -70,7 +70,8 @@ def _sizes(specs: list[jax.ShapeDtypeStruct], seed: int, rows: int) -> jax.Array
 
 
 class _GroupedLaunch[Config: Hashable](base.Template[Config]):
-    """A grouped launch: its space is a declared tuple, its group sizes drawn as a step routes them."""
+    """A grouped launch: its config the one it derives (`base.Template.derived`), its group sizes drawn as a
+    step routes them."""
     # Annotations stay evaluated (no postponed annotations in this module):
     # tokamax serializes a launch's arguments into the program by their types.
     HOOKS: ClassVar[tuple[str, ...]] = ('hooks',)
