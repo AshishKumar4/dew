@@ -1005,25 +1005,26 @@ register(Rules.declared("joined", "reorders", _joined(),
                         "passes)"))
 
 
-def head_primitives() -> frozenset[str]:
+def head_primitives(*, post_ad: bool = False) -> frozenset[str]:
     """Operation symbols where any active registered rule's left side heads (`_HEAD_PATTERNS`, enabled dev
     sets)."""
-    enabled = ALGEBRA.value.dev
+    enabled = ALGEBRA.value.dev if post_ad else ()
     if not enabled:
         return frozenset(_HEAD_PATTERNS)
     return frozenset(_HEAD_PATTERNS).union(*(_DEV_PATTERNS.get(name, ()) for name in enabled))
 
 
 def _matches_head(patterns: set[tuple[tuple[str, int], ...]],
-                  operands: Sequence[str | None]) -> bool:
+                  operands: Sequence[str | None], *, bare: bool = True) -> bool:
     """Whether `operands` satisfies any pre-counted required producer multiset in `patterns`."""
     for needed in patterns:
-        if not needed or all(operands.count(symbol) >= count for symbol, count in needed):
+        if (needed or bare) and all(operands.count(symbol) >= count for symbol, count in needed):
             return True
     return False
 
 
-def heads(primitive: str, operands: Sequence[str | None]) -> bool:
+def heads(primitive: str, operands: Sequence[str | None], *, post_ad: bool = False,
+          held_reciprocal: bool = False) -> bool:
     """Whether an equation binding `primitive` over operands made by `operands` (each producer's primitive, or
     None for a value from outside) is a head a registered rule may lower the price at: some rule's left side
     heads at that operation over operands of those makers (`_HEADS`, each rule's own as it is registered),
@@ -1031,10 +1032,11 @@ def heads(primitive: str, operands: Sequence[str | None]) -> bool:
     may have swapped them)."""
     if (patterns := _HEAD_PATTERNS.get(primitive)) and _matches_head(patterns, operands):
         return True
-    enabled = ALGEBRA.value.dev
+    enabled = ALGEBRA.value.dev if post_ad else ()
     if not enabled:
         return False
-    return any(_matches_head(dev_patterns, operands)
+    return any(_matches_head(dev_patterns, operands,
+                             bare=name != "reuse" or primitive != "div" or held_reciprocal)
                for name in enabled
                if (dev_patterns := _DEV_PATTERNS.get(name, {}).get(primitive)))
 
@@ -1049,9 +1051,10 @@ def reorderable(region: terms.Region) -> bool:
 
 @contextlib.contextmanager
 def enabling_dev(*names: str) -> Iterator[None]:
-    """Enable registered cost-qualified dev-time rule sets `names` (both their rules and their window heads)
-    in JAX's trace context (`ALGEBRA.value.dev`) without mutating global registries; `bounded` sets such as
-    `stable`, which require measured candidate selection (`dew.algebra.error.choose`), are refused."""
+    """Enable named dev-time sets on the compile point's already differentiated program, in JAX's trace
+    context. A shared primal intermediate can make its pullback sum before scaling; an enabled arm does
+    not replace the primal of a function JAX can still differentiate. Accuracy-measured sets such as
+    `stable` stay with `error.choose`."""
     invalid = [name for name in names
                if name not in RULES or not RULES[name].dev or RULES[name].rounding == "bounded"]
     if invalid:
@@ -1060,12 +1063,10 @@ def enabling_dev(*names: str) -> Iterator[None]:
         yield
 
 
-def admitted(accurate: bool, *, dev: bool = False) -> tuple[Rules, ...]:
-    """The rule sets a program's numerics admit: every set under default numerics, the `exact` ones alone
-    under the accurate numerics (`precision="accurate"`); the dev-time sets (`Rules.dev`) only where `dev`
-    or named in `enabling_dev` (`ALGEBRA.value.dev`); none the pass leaves out (`dew._cache.Passes`'
-    `without`, a receipt's arm)."""
-    enabled = ALGEBRA.value.dev
+def admitted(accurate: bool, *, dev: bool = False, post_ad: bool = False) -> tuple[Rules, ...]:
+    """The numerics' rule sets, minus the sets a receipt leaves out. Dev sets run in the measured
+    generator (`dev`), or in a post-AD compile point that explicitly enables their arm."""
+    enabled = ALGEBRA.value.dev if post_ad else ()
     return tuple(rules for rules in RULES.values()
                  if (dev or not rules.dev or rules.name in enabled)
                  and (dev or not accurate or rules.rounding == "exact")
@@ -1100,10 +1101,10 @@ def admits(sets: Rules) -> bool:
     return sets.name not in ALGEBRA.value.without
 
 
-def admitted_names(accurate: bool) -> tuple[str, ...]:
+def admitted_names(accurate: bool, *, post_ad: bool = False) -> tuple[str, ...]:
     """The admitted sets by name, in their order: what a derivation kept keys on beside its program, so a set
     registered later derives afresh (the program pass's windows, a reduction's forms)."""
-    return tuple(sets.name for sets in admitted(accurate))
+    return tuple(sets.name for sets in admitted(accurate, post_ad=post_ad))
 
 
 def firing(sets: tuple[Rules, ...], region: terms.Region) -> tuple[Rules, ...]:

@@ -182,6 +182,8 @@ glue is (ยง6.2), reorderings over its values held by the dominance rule alone (ย
     by a broadcast divisor can be hoisted to a per-row
     reciprocal, `a / broadcast(y)` as `a * broadcast(y^-1)`, and a quotient by a root (directly or
     broadcast), `a / sqrt(v)` as `a rsqrt(v)` (merging into any sibling `rsqrt(v)` when present).
+    An explicit reuse arm runs at the compile point after AD, not in a transformable primal: otherwise
+    sharing can sum two large cotangents before the reciprocal's transpose scales either of them.
     Over benchmark_step's and the parallelism matrix's step programs (2026-11-05, bodies included) the
     only pattern of note was a divisor shared by several quotients (42 to 452 of 423 to 794 divisions a
     suite). A shared or hoisted reciprocal unguarded overflows where `a / y` is finite (a subnormal `y`),

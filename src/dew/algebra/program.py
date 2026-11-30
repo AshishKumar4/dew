@@ -275,7 +275,7 @@ def replaying(closed: jcore.Jaxpr, structure, numbers: Iterable[int],
 def _saturating(accurate: bool) -> bool:
     """Whether the pass saturates a program's math: the run's numerics admitting a set past saturation aids
     (`Rules.aid`: the accurate forms' commutativity), where saturation would leave its math as it is."""
-    return not all(sets.aid for sets in rules.admitted(accurate))
+    return not all(sets.aid for sets in rules.admitted(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
 def _statics(args: tuple, numbers: Iterable[int]) -> set[int]:
@@ -298,8 +298,13 @@ def rewrite(closed: jcore.Jaxpr, arguments: list, *, accurate: bool, saturation:
     """The outputs of `closed` (a jaxpr and its constants) over `arguments` (flattened), its bodies rewritten
     in place first (`_within`), then its own math (`_windowed`), then, with `kernels`, its regions written as
     Dew's kernels (`fusion.fused_program`)."""
-    rewritten = _passed(closed, accurate, saturation, kernels)
-    return eval_jaxpr(rewritten, rewritten.consts, *arguments)
+    # Even inside a final program rewrite, a hook traced here can still be differentiated by its kernel.
+    token = fusion.LOWERED_AS_REWRITTEN.set(False)
+    try:
+        rewritten = _passed(closed, accurate, saturation, kernels)
+        return eval_jaxpr(rewritten, rewritten.consts, *arguments)
+    finally:
+        fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
 WINDOW = 3
@@ -325,7 +330,7 @@ def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: Saturation,
     kept in `spliced`, by the id of the equation each replaces, where given (`_reclosed` reads them)."""
     made_by = {var: equation for equation in jaxpr.eqns for var in equation.outvars}
     spliced = {} if spliced is None else spliced
-    windows = _window_clusters(jaxpr)
+    windows = _window_clusters(jaxpr, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
     deriving = ((_deriving(accurate, saturation) if _deriving_key is None else _deriving_key)
                 if windows else None)
     held = _held(jaxpr) if windows else None
@@ -403,7 +408,8 @@ def _deriving(accurate: bool, saturation: Saturation) -> Hashable:
     numerics (`rules.admitted`, by name), so a target assumed, a precision set or a set registered later
     derives afresh."""
     return (accurate, saturation, cost.pricing_key(cost.target()),
-            str(jax.config.jax_default_matmul_precision), rules.admitted_names(accurate))
+            str(jax.config.jax_default_matmul_precision),
+            rules.admitted_names(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
 def _held(jaxpr: jcore.Jaxpr) -> tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]:
@@ -551,24 +557,26 @@ def _placed(window: jcore.Jaxpr, traced: jcore.Jaxpr, kept: list) -> dict[int, l
     return {**spliced, **aliases}
 
 
-def _windows(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.Jaxpr, list[jcore.Var]]]:
+def _windows(jaxpr: jcore.Jaxpr, *, post_ad: bool = False) -> list[tuple[jcore.Jaxpr, list[jcore.Var]]]:
     """`jaxpr`'s windows, each cluster a jaxpr of its own and its yielded variables (`_window_clusters`)."""
-    return [(window, yielded) for window, yielded, _ in _window_clusters(jaxpr)]
+    return [(window, yielded) for window, yielded, _ in _window_clusters(jaxpr, post_ad=post_ad)]
 
 
-def _window_clusters(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.Jaxpr, list[jcore.Var], list[jcore.Var]]]:
+def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool
+                     ) -> list[tuple[jcore.Jaxpr, list[jcore.Var], list[jcore.Var]]]:
     """`jaxpr`'s windows, each cluster a jaxpr of its own: each head a rule may lower the price at
     (`rules.heads`) with the equations of the language that make its operands, `WINDOW` deep, windows that
     share an equation joined up to `CLUSTER` equations; its inputs each value it reads from outside it, its
     outputs each value it makes that the program reads outside it (the values the rewrite may compute anew),
     in program order; those values as `jaxpr` names them; and each internal equation's original output var."""
-    active = rules.head_primitives()
+    active = rules.head_primitives(post_ad=post_ad)
     candidates = [(equation, name) for equation in jaxpr.eqns
                   if (name := terms.spoken_as(equation)) is not None
                   and (name in active or equation.primitive is jax.lax.convert_element_type_p)]
     if not candidates:
         return []
     made = {var: equation for equation in jaxpr.eqns for var in equation.outvars}
+    rsqrts, reciprocals, fma_readers = _reuse_siblings(jaxpr, [eqn for eqn, name in candidates if name == "div"])
 
     def maker(atom) -> jcore.JaxprEqn | None:
         equation = None if isinstance(atom, jcore.Literal) else made.get(atom)
@@ -581,7 +589,10 @@ def _window_clusters(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.Jaxpr, list[jcore.V
 
     def starts(equation, name):
         if equation.primitive is not jax.lax.convert_element_type_p:
-            return rules.heads(name, [made_as(atom) for atom in equation.invars])
+            held = (equation.primitive is jax.lax.div_p and bool(reciprocals)
+                    and any(var in reciprocals for var, _ in _laid_sources(equation.invars[1], maker)))
+            return rules.heads(name, [made_as(atom) for atom in equation.invars], post_ad=post_ad,
+                               held_reciprocal=held)
         wide = maker(equation.invars[0])
         return (wide is not None and terms.cast_roundtrip_source(equation, wide) is not None
                 and terms.unplaced_equation(wide) and terms.unplaced_equation(equation))
@@ -589,7 +600,6 @@ def _window_clusters(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.Jaxpr, list[jcore.V
     heads = [equation for equation, name in candidates if starts(equation, name)]
     if not heads:
         return []
-    rsqrts, reciprocals, fma_readers = _reuse_siblings(jaxpr, heads)
     order = {id(equation): index for index, equation in enumerate(jaxpr.eqns)}
     live_clusters: list[dict[int, jcore.JaxprEqn] | None] = []
     owners: dict[int, set[int]] = {}
@@ -748,6 +758,17 @@ def _reuse_siblings(
     return rsqrts, reciprocals, fma_readers
 
 
+def _laid_sources(atom, maker: Callable) -> Iterator[tuple[jcore.Var, tuple[jcore.JaxprEqn, ...]]]:
+    """The value and its sources through broadcasts, with the equations connecting each source to it."""
+    chain = ()
+    while isinstance(atom, jcore.Var):
+        yield atom, chain
+        made = maker(atom)
+        if made is None or made.primitive is not jax.lax.broadcast_in_dim_p:
+            break
+        atom, chain = made.invars[0], (*chain, made)
+
+
 def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
                          rsqrts: Mapping[jcore.Var, Sequence[jcore.JaxprEqn]],
                          reciprocals: Mapping[jcore.Var, Sequence[jcore.JaxprEqn]],
@@ -756,28 +777,11 @@ def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
     """Pull sibling `rsqrt(v)` and `1 / y` equations sharing a division head's radicand or divisor (directly
     or through chained `broadcast_in_dim`s), connecting chain equations beyond `WINDOW`, and any immediate
     FMA-eligible `add`/`sub` consumer of a matched division head into `window` up to `CLUSTER`."""
-    divisor = head.invars[1]
-    if not isinstance(divisor, jcore.Var):
+    div_chain = list(_laid_sources(head.invars[1], maker))
+    if not div_chain:
         return
-    chain: list[jcore.JaxprEqn] = []
-    div_chain: list[tuple[jcore.Var, list[jcore.JaxprEqn]]] = [(divisor, [])]
-    rad_chain: list[tuple[jcore.Var, list[jcore.JaxprEqn]]] = []
-    eq_d = maker(divisor)
-    while (eq_d is not None and eq_d.primitive is jax.lax.broadcast_in_dim_p
-           and isinstance(eq_d.invars[0], jcore.Var)):
-        chain.append(eq_d)
-        div_chain.append((eq_d.invars[0], list(chain)))
-        eq_d = maker(eq_d.invars[0])
-    if eq_d is not None and eq_d.primitive is jax.lax.sqrt_p and isinstance(eq_d.invars[0], jcore.Var):
-        sqrt_chain = [*chain, eq_d]
-        rad = eq_d.invars[0]
-        rad_chain.append((rad, list(sqrt_chain)))
-        eq_r = maker(rad)
-        while (eq_r is not None and eq_r.primitive is jax.lax.broadcast_in_dim_p
-               and isinstance(eq_r.invars[0], jcore.Var)):
-            sqrt_chain.append(eq_r)
-            rad_chain.append((eq_r.invars[0], list(sqrt_chain)))
-            eq_r = maker(eq_r.invars[0])
+    divisor, chain = div_chain[-1]
+    root = maker(divisor)
 
     def _add(eqs: Iterable[jcore.JaxprEqn]) -> None:
         for eq_item in eqs:
@@ -785,11 +789,11 @@ def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
                 window[id(eq_item)] = eq_item
 
     matched = False
-    for rad, needed in rad_chain:
-        siblings = rsqrts.get(rad, ())
-        if siblings:
-            matched = True
-            _add((*needed, *siblings))
+    if root is not None and root.primitive is jax.lax.sqrt_p:
+        for rad, needed in _laid_sources(root.invars[0], maker):
+            if siblings := rsqrts.get(rad):
+                matched = True
+                _add((*chain, root, *needed, *siblings))
     for div_var, needed in div_chain:
         siblings = reciprocals.get(div_var, ())
         if siblings:
@@ -809,7 +813,7 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: Saturation,
     extracted too, from the graph as it stood (egglog's `push`, `pop`): a region whose forms are its roots'
     (commutativity's alone) takes one extraction."""
     began = time.perf_counter()
-    admitted = rules.admitted(accurate)
+    admitted = rules.admitted(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
     # A window's structure decides first, its egglog terms built only where a rule may fire.
     skeleton = terms.region(closed, ranges, forms=terms.Skeleton)
     firing = rules.firing(admitted, skeleton)
