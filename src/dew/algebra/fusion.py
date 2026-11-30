@@ -246,18 +246,27 @@ class _FitAnalysis:
     def __init__(self):
         self.bodies: weakref.WeakKeyDictionary[jcore.Jaxpr, _BodyAnalysis] = weakref.WeakKeyDictionary()
         self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
+        self.aliases: weakref.WeakKeyDictionary[jcore.Jaxpr, weakref.ReferenceType[jcore.Jaxpr]] = (
+            weakref.WeakKeyDictionary())
+        self.aval_encodings: dict[int, tuple[Hashable, bytes]] = {}
+
+    def owner(self, body: jcore.Jaxpr) -> jcore.Jaxpr:
+        if (alias := self.aliases.get(body)) is not None and (owner := alias()) is not None:
+            return owner
+        # Attached constants are not in a body's structural digest. Its binders and effects are.
+        key = id(body.eqns), id(body.outvars), id(body.effects), tuple(body.constvars), tuple(body.invars)
+        if (owner := self.wrapped.get(key)) is None:
+            owner = self.wrapped[key] = body
+        self.aliases[body] = weakref.ref(owner)
+        return owner
 
     def of(self, body: jcore.Jaxpr) -> _BodyAnalysis:
         if (found := self.bodies.get(body)) is not None:
             return found
-        # The pinned JAX may rebox one trace with the same equations but different attached values.
-        # Identity IDs remain valid only while the recorded owner is alive; binders and graph must match.
-        key = id(body.eqns), id(body.outvars), tuple(body.constvars), tuple(body.invars)
-        previous = self.wrapped.get(key)
-        found = _BodyAnalysis() if previous is None else self.bodies[previous]
+        owner = self.owner(body)
+        if (found := self.bodies.get(owner)) is None:
+            found = self.bodies[owner] = _BodyAnalysis()
         self.bodies[body] = found
-        if previous is None:
-            self.wrapped[key] = body
         return found
 
 
@@ -272,6 +281,18 @@ def fit_analysis() -> Iterator[None]:
         yield
     finally:
         _FIT.reset(token)
+
+
+def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """Live owner of a reboxed typed body's structural digest; never used to run the body."""
+    scope = _FIT.get()
+    return jaxpr if scope is None else scope.owner(jaxpr)
+
+
+def fit_aval_encodings() -> dict[int, tuple[Hashable, bytes]] | None:
+    """The current fit's already encoded plain abstract value descriptors, by exact normalized key."""
+    scope = _FIT.get()
+    return None if scope is None else scope.aval_encodings
 
 
 def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:
