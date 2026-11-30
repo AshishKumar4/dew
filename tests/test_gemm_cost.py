@@ -1,5 +1,5 @@
 """A GEMM launch's work as its custom call states it to Dew's FLOP count (`lowered.kernel_launches`): the
-hardware's read from what its kernel emits over the walk the launch states (`mosaic_gpu.walk_cost`,
+hardware's read from what its kernel emits over the walk the launch states (`pricing.Walk.stated`,
 kernel-templates.md section 6: a kernel's work never declared, row 14181), the model's declared apart
 (`model_flops`)."""
 
@@ -69,7 +69,7 @@ def test_a_dense_products_stated_work_is_its_issuing_shares_products():
     """A dense product of 136 rows, its two tiles' four shares scheduled and three issuing products (the
     last tile's second share starts past the rows, its products skipped by a predicate, `mosaic_gpu._idle`):
     the model's work its rows' alone, and the work its launch states the three shares' products, each of
-    its four steps (`mosaic_gpu._gmm_cost`, row 14227), where a statement of every scheduled share
+    its four steps (`pricing.gmm_walk`, row 14227), where a statement of every scheduled share
     counted the idle one's; a declared estimate stated the model's work as the hardware's."""
     model, hardware = _gmm(136, None)
     assert model == 2 * 136 * DEPTH * WIDTH
@@ -95,7 +95,7 @@ def test_a_grouped_products_stated_work_is_the_most_its_groups_issue():
     """A grouped product of 200 rows in groups of 70, 60 and 70: the model's work its rows' alone, and the
     work its launch states the six shares its groups issue on (the first group's two of the first tile, the
     second's one of each tile, the last's two of the second), the most three groups' 200 rows issue on
-    (`mosaic_gpu._gmm_cost`: four shares' rows, and a share more a group past the first, row 14227),
+    (`pricing.gmm_walk`: four shares' rows, and a share more a group past the first, row 14227),
     of its walk's four tiles' eight (`walked_tiles`), where a declared estimate stated the model's work as
     the hardware's and so priced the tiles' padding at nothing."""
     model, hardware = _gmm(200, (70, 60, 70))
@@ -142,7 +142,7 @@ def test_a_ragged_products_model_work_is_its_rows():
 
 def test_a_grouped_launch_declares_its_stated_work_the_most_its_data_takes():
     """A grouped product's and kernel gradient's launches state the tiles and steps their groups take at most
-    (`mosaic_gpu.walked_tiles`: which rows the groups route and where each starts are the data's) and declare
+    (`pricing.walked_tiles`: which rows the groups route and where each starts are the data's) and declare
     that statement a bound's, so Dew's FLOP count names their step's utilizations upper bounds (row 14274):
     a grouped call of several groups, and of one group whose sizes need not route every row; a dense call
     states its count exactly and declares none."""

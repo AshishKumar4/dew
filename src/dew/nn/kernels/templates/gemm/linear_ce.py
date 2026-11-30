@@ -29,20 +29,14 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
-from dew.nn.kernels.templates.gemm.mosaic_gpu import (
-    APPROX_MATH,
-    MOVES,
-    _oriented,
-    _walked_products,
-    walk_cost,
-    walked_shares,
-)
+from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, _oriented, _walked_products
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
     family_of,
     tile_columns,
     tile_rows,
+    tiled_walk,
 )
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
 from dew.nn.precision import exact_products
@@ -320,8 +314,8 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                            reduces=True, reducing_warpgroups=consumers,
                            producer=tiles.producers.of(LINEAR_CE), shared=shared, moves=MOVES,
                            model_flops=flops,
-                           cost=walk_cost(walked_shares(tiles, total_tiles), steps, *operands, *summary_type,
-                                          tiles=total_tiles))
+                           cost=tiled_walk(tiles, family, total_tiles, steps).stated(*operands,
+                                                                                     *summary_type))
     return kernel(*operands)
 
 

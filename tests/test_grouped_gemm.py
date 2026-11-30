@@ -887,7 +887,7 @@ def test_a_row_scales_gradient_reads_the_accumulator_summed_at_its_own_width(ker
 
 def test_a_kernel_gradient_of_no_rows_on_a_hopper_is_its_groups_zeros():
     """A kernel gradient contracting no rows on an H100 (a step whose experts received no tokens): its
-    selection derives no split of an empty contraction (`pricing.split_count`, which took the least of
+    selection derives no split of an empty contraction (`pricing.best_splits`, which took the least of
     no counts) and the gradient is its group's zero block."""
     lhs, rhs = jnp.ones((0, 128), jnp.bfloat16), jnp.ones((0, 128), jnp.bfloat16)
     with generation.assumed("sm90"):
@@ -1320,8 +1320,8 @@ def test_mosaic_completed_starts_unstarted_gathered_b200_producer():
 
 
 def test_mosaic_tgmm_split_pricing_preserves_final_output_dtype():
-    """`MosaicTgmm._contraction` and `_walk` price split walks using each bound call's final `out_dtype`
-    rather than fp32 partials' width (rows 8296, 11888, 11947)."""
+    """`MosaicTgmm._priced` prices split walks using each bound call's final `out_dtype` rather than fp32
+    partials' width (rows 8296, 11888, 11947)."""
     launch = grouped_matmul.MosaicTgmm()
     target = generation.gpu_target("sm90")
     ba_bf16 = launch.bind(jax.ShapeDtypeStruct((8192, 128), jnp.bfloat16),
@@ -1335,12 +1335,12 @@ def test_mosaic_tgmm_split_pricing_preserves_final_output_dtype():
     split_tile = tiling.Tiles(64, 128, 64, 3, 1, warpgroups=1, family="wgmma", splits=2)
     with generation.assumed("sm90"):
         assert launch.legal(ba_bf16, split_tile, target) and launch.legal(ba_fp32, split_tile, target)
-        assert launch._contraction(ba_bf16, split_tile, target)["stored"] == 2
-        assert launch._contraction(ba_fp32, split_tile, target)["stored"] == 4
-        w_bf16 = launch._walk(ba_bf16, split_tile, target)
-        w_fp32 = launch._walk(ba_fp32, split_tile, target)
-        w_partials = launch._walk(launch._partials(ba_bf16), split_tile, target)
+        w_bf16 = launch._priced(ba_bf16, split_tile, target)
+        w_fp32 = launch._priced(ba_fp32, split_tile, target)
+        w_partials = launch._priced(launch._partials(ba_bf16), split_tile, target)
         assert w_bf16 is not None and w_fp32 is not None and w_partials is not None
+        # Its output's store at its own dtype's bytes, 2 and 4 an element: its partials' 4 (`passes`).
+        assert [round(4 * walk.stored / walk.passes, 9) for walk in (w_bf16, w_fp32)] == [2, 4]
         assert w_bf16.stored < w_fp32.stored and w_bf16.stored < w_partials.stored
         assert w_bf16.seconds(split_tile.splits) < w_fp32.seconds(split_tile.splits)
 

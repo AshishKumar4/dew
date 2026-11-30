@@ -1,7 +1,7 @@
 """Dew: a GEMM tile's facts and its walk's prices on a device (`mosaic_gpu`'s launches): the bundle a tile
 runs on and the rows and columns it spans (`family_of`, `tile_rows`, `tile_columns`), one step's time on a
 multiprocessor (`step_seconds`, its shared memory's bytes `step_shared_bytes`), and the walks the derivation
-prices from them: a contraction's split (`split_count`, `split_walk`) and a dense product's balanced last
+prices from them: a launch's walk (`Walk`, its split `best_splits`) and a dense product's balanced last
 wave (`balanced_tail`, `handoff_steps`, `fixes_up`)."""
 
 import contextlib
@@ -56,7 +56,7 @@ def row_grid(tiles: "Tiles", family: mosaic.Family, rows: int, groups: int = 0) 
     """The cluster tiles (`tile_rows` each) a launch grids over `rows` output rows, one more for each of
     `groups` whose rows a grouped product's tile may start inside (`gmm`'s grid: its groups' boundaries and
     its unrouted rows). The one statement of a launch's rows grid, which `gmm` and `tgmm` lower and their
-    pricing reads (`split_walk`, `dense_tail`): their CTAs `tiles.cluster` times as many (row 14316, after
+    pricing reads (`Walk`, `dense_tail`): their CTAs `tiles.cluster` times as many (row 14316, after
     row 14304's disagreement between them)."""
     return -(-rows // tile_rows(tiles, family)) + groups
 
@@ -66,6 +66,134 @@ def cluster_rows(block_m: int, cluster: int) -> int:
     whether a pair's products span them (`cluster_columns`) or its CTAs multicast the blocks they read
     alike."""
     return block_m * cluster
+
+
+def walked_tiles(extent: int, tile: int, groups: int | None, rows: int | None = None) -> int:
+    """The tiles a walk over `extent` rows takes, `tile` a tile: every row's, or each of `groups`' rows its
+    own tiles, each group past the first starting at most one tile more and no more groups starting than
+    the call's `rows` (`extent` where None; their sizes the data's, so a statement of the most: a grouped
+    launch's, `Walk.bounded`)."""
+    whole = -(-extent // tile)
+    return whole if groups is None else whole + max(min(groups, extent if rows is None else rows) - 1, 0)
+
+
+def walked_shares(tiles: "Tiles", walked: int) -> int:
+    """The consumer shares of `walked` tiles, each on every multiprocessor of its cluster and shared by
+    `Tiles.sharing` consumers (a ping-pong's tile one consumer's), each walking the tile's steps: every share
+    the walk schedules, one past its rows among them, whose loads and prologue run and whose products a
+    predicate skips (`_idle`), which the emission counts as emitted."""
+    return walked * tiles.cluster * tiles.sharing
+
+
+@dataclasses.dataclass(frozen=True)
+class Walk:
+    """Dew: a GEMM launch's walk at its tile, the one description its kernel states (`stated`, its
+    `cost.Stated`: kernel-templates.md §6, a kernel's work read from what it emits) and its planner prices
+    (`priced`, a `SplitWalk`), both from the same grid (row 14274): `grid`, the cluster tiles its rows take
+    (`row_grid`) by the column tiles (`tile_columns`) of one of its outputs (a kernel gradient's groups,
+    each its own); the cluster tiles it walks, `walked`, each `steps` deep (a kernel gradient's
+    every set's steps together), a grouped walk's the most its groups take (`walked_tiles`: which rows they
+    route and where each starts are the data's, so `bounded`); the tiles an even routing walks (`routed`,
+    every set's together, a grouped walk's groups each its rows' own tiles), each `routed_steps` deep, which
+    its planner prices (a grouped launch's typical walk, where its statement is its most); the tiles its
+    programs finish (`slots`); the shares that issue (`issued`, where a predicate skips a shared tile's idle
+    consumer) and its family's accumulator turns (`turns`, `SplitWalk.turns`)."""
+
+    tiles: "Tiles"
+    grid: tuple[int, int]
+    walked: int
+    steps: int
+    routed: int
+    routed_steps: int
+    slots: int
+    issued: int | None = None
+    bounded: bool = False
+    turns: int = 1
+
+    def stated(self, *arrays) -> unit_cost.Stated:
+        """The launch's statement of its cost (`cost.Stated`): the steps its walk takes, every share of its
+        walked tiles (`walked_shares`) each `steps` deep, its loads and prologue every share's; the steps its
+        issuing shares take (`issued`, every share's where None); the tiles its programs finish (`slots`,
+        each its finish's work once, row 14189); the bytes each of `arrays`, the operands it is called with
+        and its outputs, takes in memory once (`cost.stored`); and whether its counts are the most its data
+        takes (`bounded`). The model's share of its work its launch declares apart (`Family.kernel`'s
+        `model_flops`)."""
+        issued = None if self.issued is None else self.issued * self.steps
+        steps = walked_shares(self.tiles, self.walked) * self.steps
+        return unit_cost.Stated(steps, unit_cost.stored(*arrays), tiles=self.slots, issued=issued,
+                                bounded=self.bounded)
+
+    def priced(self, *, operand_bytes: float, held: int, width: int, stored: float,
+               itemsizes: tuple[float, float], multiprocessors: int, step_seconds: float | None,
+               bandwidth: float | None, launch_seconds: float | None,
+               target: generation.GpuTarget | None = None,
+               partial_bytes: float | None = None) -> "SplitWalk | None":
+        """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
+        walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
+        each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
+        streamed once at `bandwidth`, its `held` output rows by `width` stored at `stored` bytes an element
+        and, split, their fp32 partials' passes (`partial_bytes` a slice's, `held` rows' by `width` where
+        None) and their sum's launch (`launch_seconds`)."""
+        output = self.tiles.cluster * self.routed
+        if step_seconds is None or bandwidth is None or output == 0:
+            return None
+        return SplitWalk(output, unit_cost.wave(multiprocessors, self.tiles.programs), self.routed_steps,
+                         multiprocessors, operand_bytes, bandwidth, step_seconds,
+                         held * width * 4 / bandwidth / step_seconds,
+                         0.0 if launch_seconds is None else launch_seconds / step_seconds,
+                         held * width * stored / bandwidth / step_seconds,
+                         held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
+                         itemsizes)
+
+
+def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
+             depth: int, groups: int | None) -> Walk:
+    """`gmm`'s walk (`Walk`) over `rows` (its walked rows, padded to whole units; `called`, the call's,
+    where fewer): its grid's cluster tiles over its rows, one more for each of `groups` (a grouped walk's
+    boundaries and unrouted rows; None, a dense walk's) by its column tiles over `width`, each slice of a
+    split tile its own slot; its pairs' row tiles walked (`walked_tiles`: a grouped walk's the most its
+    groups take, no more of them nonempty than the call's rows), a column of tiles each, `depth` its steps'
+    rows; routed, each nonempty group's rows (the call's split evenly among at most as many groups as rows)
+    its own row tiles; its shares that issue where a tile is shared (`Tiles.sharing`): the call's rows
+    walked a share's rows at a time, a grouped walk's one share more where a group past the first starts
+    inside one (row 14227)."""
+    columns = -(-width // tile_columns(tiles, family))
+    grid = (row_grid(tiles, family, rows, 0 if groups is None else groups), columns)
+    walked = walked_tiles(rows, tile_rows(tiles, family), groups, called) * columns
+    routed_rows = rows if called is None else called
+    # Routed: its planner's price of the whole column tiles its width fills (a partial one's columns priced
+    # as none, as its pricing always took them) and of no group where none is routed.
+    active = 1 if groups is None else min(groups, routed_rows)
+    routed = (active * row_grid(tiles, family, -(-routed_rows // max(active, 1)))
+              * (width // tile_columns(tiles, family)))
+    issued = (None if tiles.sharing == 1
+              else walked_tiles(routed_rows, tiles.share, groups, routed_rows) * columns)
+    steps = -(-depth // tiles.block_k)
+    return Walk(tiles, grid, walked, steps, routed, steps, grid[0] * grid[1] * tiles.splits, issued=issued,
+                bounded=groups is not None, turns=family.turns)
+
+
+def tiled_walk(tiles: "Tiles", family: mosaic.Family, walked: int, steps: int) -> Walk:
+    """A launch's walk (`Walk`) of `walked` tiles each `steps` deep, each its own slot, its tiles counted by
+    the launch (a SYRK's triangle, a fused linear cross-entropy's vocabulary blocks), none of them priced by
+    the GEMM planner."""
+    return Walk(tiles, (walked, 1), walked, steps, walked, steps, walked, turns=family.turns)
+
+
+def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, depth: int,
+              called: int, groups: int, per: int | None, bounded: bool) -> Walk:
+    """`tgmm`'s walk (`Walk`) of `groups` output sets each `rows` by `width`, its grid a set's cluster row
+    tiles by its column tiles, every grid tile walked over the steps all its sets take together: `depth`
+    rows (`called`, the call's) in steps, whole ones where no group starts within a step, else at most one
+    more for each group past the first of `per` (`walked_tiles`; None, a run's whole steps or a
+    rows-contiguous layout's), its statement `bounded` where those starts are the data's; routed, each set's
+    tiles over an even share of the call's rows, each set its own slot."""
+    grid = (row_grid(tiles, family, rows), width // tile_columns(tiles, family))
+    steps = walked_tiles(depth, tiles.block_k, per, called)
+    sets = grid[0] * grid[1] * groups
+    routed_steps = -(-called // max(groups, 1) // tiles.block_k)
+    return Walk(tiles, grid, grid[0] * grid[1], steps, sets, routed_steps, sets, bounded=bounded,
+                turns=family.turns)
 
 
 class Decoded(NamedTuple):
@@ -82,8 +210,8 @@ class Decoded(NamedTuple):
 
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
                  decoded: tuple = (None, None), *, issued) -> float | None:
-    """One step of `tiles` on one multiprocessor, in seconds, the unit the kernel gradient's split
-    (`split_count`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
+    """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
+    (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
     FLOPs at the multiprocessor's tensor rate for the dtype its MMA issues (`issued`, its caller's: an FP8
     operand's `Rates.eight` (`product.eight`), fp32's TF32, every other the 16-bit rate, which packed operands
     decoded before their products take) and its operands' bytes through its shared memory at
@@ -347,20 +475,6 @@ def handoff_steps(tiles: "Tiles", target, itemsizes: tuple[int, int], *, issued)
     return 0.0 if step is None or handoff is None else handoff / step
 
 
-def split_count(tiles: "Tiles", *, groups: int, rows: int, depth: int, width: int, itemsizes: tuple[int, int],
-                stored: float, multiprocessors: int, step_seconds: float | None, bandwidth: float | None,
-                launch_seconds: float | None, partial_rows: int | None = None,
-                target: generation.GpuTarget | None = None, partial_bytes: float | None = None) -> int:
-    """Dew: the slices a contraction of `rows` splits into at `tiles` (`Tiles.splits`: a kernel gradient's,
-    `tgmm`, a decode product's or an underfilled dense product's, `gmm`), derived from the call's extents and
-    the device's facts in MMA steps (`step_seconds`, rows 10151, 3613, 483)."""
-    walk = split_walk(tiles, groups=groups, rows=rows, depth=depth, width=width, itemsizes=itemsizes,
-                      stored=stored, multiprocessors=multiprocessors, step_seconds=step_seconds,
-                      bandwidth=bandwidth, launch_seconds=launch_seconds, partial_rows=partial_rows,
-                      target=target, partial_bytes=partial_bytes)
-    return best_splits(walk, tiles.stages)
-
-
 def best_splits(walk: "SplitWalk | None", stages: int) -> int:
     """The split count `walk` prices least among whole-step shares keeping at least `stages + 1` steps whose
     partials the launch holds within the reference's workspace (`SplitWalk.holds`: an A100's 2048 x 2048
@@ -509,7 +623,7 @@ def bounded_registers(family: mosaic.Family, config: "Tiles", dtype, *, dense: b
 
 @dataclasses.dataclass(frozen=True)
 class SplitWalk:
-    """Dew: a contraction's walk at a tile as `split_count` prices it (`split_walk`): its `output` tiles
+    """Dew: a contraction's walk at a tile as its planner prices it (`Walk.priced`): its `output` tiles
     over a wave of `wave` programs (`multiprocessors` x the tile's programs), `steps` MMA steps a tile, each
     `step_seconds` long at a multiprocessor's whole tensor rate, its operands' `operand_bytes` streamed once
     at `bandwidth`, its epilogue's store of the output (`stored` steps), and, split, its fp32 partials'
@@ -534,6 +648,9 @@ class SplitWalk:
     turns: int = 1
     """The accumulator turns its family's tiles take (`Family.turns`): at two, a tile's epilogue stores it
     while the next tile's products fill the other turn (`Tcgen05Rings`)."""
+    itemsizes: tuple[float, float] = (2, 2)
+    """The bytes an element of its left and right operands moves (`step_shared_bytes`'s: a decoded form's a
+    fraction of a byte)."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -603,64 +720,3 @@ class SplitWalk:
         """Whether the call's programs at `splits` slices a tile fill less than one wave, so its time is its
         busiest program's walk, not its tiles' reads a FLOP, which `derived` balances for a full one."""
         return self.output * splits < self.wave
-
-
-def split_walk(tiles: "Tiles", *, groups: int, rows: int, depth: int, width: int, itemsizes: tuple[int, int],
-               stored: float, multiprocessors: int, step_seconds: float | None, bandwidth: float | None,
-               launch_seconds: float | None, partial_rows: int | None = None,
-               target: generation.GpuTarget | None = None,
-               partial_bytes: float | None = None) -> SplitWalk | None:
-    """Dew: the walk `split_count` prices at `tiles` (its arguments'), None where the device states no rate
-    or the call has no whole tile: its wave every program a multiprocessor runs at once, its output tiles
-    each program's (a pair's CTA's its rows by the pair's columns, `tile_columns`; a cluster's CTAs each a
-    row tile of the cluster's, `row_grid`'s, as `mosaic_gpu.gmm` and `tgmm` grid them: a pair of 128-row
-    CTAs over 257 rows walks four, its last a padded partner's, row 14304), `step_seconds` a step at the
-    multiprocessor's whole rate (`SplitWalk.walk` shares it among the programs running), its output stored
-    at `stored` bytes an element (`SplitWalk.seconds`, rows 10151, 12006)."""
-    family = family_of(tiles, jnp.bfloat16, target)
-    columns = tile_columns(tiles, family)
-    grid_m, grid_n = tiles.cluster * row_grid(tiles, family, depth), width // columns
-    output = groups * grid_m * grid_n
-    steps = -(-rows // max(groups, 1) // tiles.block_k)
-    if step_seconds is None or bandwidth is None or output == 0:
-        return None
-    wave = unit_cost.wave(multiprocessors, tiles.programs)
-    held = groups * depth if partial_rows is None else partial_rows
-    return SplitWalk(output, wave, steps, multiprocessors,
-                     rows * (depth * itemsizes[0] + width * itemsizes[1]), bandwidth, step_seconds,
-                     held * width * 4 / bandwidth / step_seconds,
-                     0.0 if launch_seconds is None else launch_seconds / step_seconds,
-                     held * width * stored / bandwidth / step_seconds,
-                     held * width * 4.0 if partial_bytes is None else partial_bytes, target, family.turns)
-
-
-def decode_contraction(tiles: "Tiles", target, *, rows: int, groups: int, depth: int, width: int,
-                       columns: int | None, held: int, operands: tuple, stored: float,
-                       multiprocessors: int, issued, partial_bytes: float | None = None) -> dict:
-    """A product's walk at `tiles` as `split_walk` and `split_count` price it (their keywords): swapped
-    (`Tiles.swapped`), its matrix the rows (`width`) over its `depth`, the call's `rows` its padded `columns`;
-    multi-row-tile calls (`rows > groups * block_m`), all `rows` over `depth` (row 10151); else each
-    active group's (at most `rows` of `groups`) one row tile over `depth`, its partials `held` rows."""
-    itemsizes, decoded = operands
-    if tiles.swapped:
-        assert columns is not None, "a swapped walk's columns are the call's rows, padded"
-        shape = {'groups': 1, 'rows': depth, 'depth': width, 'width': columns}
-    elif groups > 0 and rows > groups * tiles.block_m:
-        shape = {'groups': groups, 'rows': depth * groups, 'depth': -(-rows // groups), 'width': width,
-                 'partial_rows': rows}
-    else:
-        active = min(groups, rows)
-        shape = {'groups': active, 'rows': depth * active, 'depth': tiles.block_m, 'width': width,
-                 'partial_rows': held}
-    unswapped = dataclasses.replace(tiles, swapped=False)
-    return {**shape, 'itemsizes': itemsizes, 'stored': stored, 'multiprocessors': multiprocessors,
-            'step_seconds': step_seconds(unswapped, target, itemsizes, decoded, issued=issued),
-            'bandwidth': target.memory_rate, 'launch_seconds': target.launch_seconds, 'target': target,
-            'partial_bytes': partial_bytes}
-
-
-def walk_seconds(tiles: "Tiles", contraction: dict) -> float:
-    """The seconds `tiles`' walk of a `contraction` (`decode_contraction`) takes at its split, past every
-    other walk's where the device states no rate (`split_walk`)."""
-    walk = split_walk(dataclasses.replace(tiles, swapped=False), **contraction)
-    return math.inf if walk is None else walk.seconds(tiles.splits)
