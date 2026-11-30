@@ -553,6 +553,26 @@ def test_a_clamped_divider_reuses_its_held_negative_power_only_in_range(broadcas
                             "clamped dividend with a held reciprocal", seeds=8)
 
 
+@pytest.mark.parametrize("floored", [False, True])
+def test_a_selected_divisor_reuses_a_live_reciprocal_only_with_a_strict_floor(floored):
+    def layer(a, pick):
+        # Including zero in the domain proves only a nonzero floor, not the rule's strict one.
+        divisor = jax.lax.select(pick, jnp.full_like(a, 4), jnp.full_like(a, int(floored)))
+        return a / divisor, jax.lax.integer_pow(divisor, -1)
+
+    def draw(seed):
+        a, z = rows(seed, (16, 32), (16, 32))
+        return a, z > 0
+
+    with algebra.rules.enabling_dev("reuse"):
+        rewritten = algebra.rewritten(layer)
+        probe = jax.make_jaxpr(rewritten)(*draw(0))
+        assert any(eqn.primitive is jax.lax.div_p for eqn in equations(probe.jaxpr)) is not floored
+        if floored:
+            assert_as_exact(jax.jit(rewritten), jax.jit(layer), draw,
+                            "a divisor selected from nonzero values", seeds=8)
+
+
 def test_a_scaled_matrix_contraction_starts_its_rewrite_window():
     def contraction(x, y, s):
         return jnp.dot(jnp.tanh(x) * jnp.tanh(s)[:, None], jnp.tanh(y))
