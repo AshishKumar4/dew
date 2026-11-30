@@ -2,9 +2,8 @@
 (`Template.derived`), nothing ranked (bible §6), and one call of a template's implementations (`Call`),
 whose eligibility a selector over them reads (`dew.nn.kernels.selection`).
 
-A template's launch declares the config it derives (`derived`) or the fixed set it names (`space`), and
-the shared memory a program stages at each (`staged_bytes`). The launch takes its heuristic, the same on
-every run.
+A template's launch declares the config it derives (`derived`) and the shared memory a program stages at
+it (`staged_bytes`). The launch takes that config, the same on every run.
 """
 
 import collections
@@ -176,9 +175,9 @@ class Template[Config: Hashable](tuning.KernelOp):
         threads hold their registers, against the budget; None where it derives none or they do not."""
         derived = self.derived(ba, target)
         with generation.as_target(target):
-            held = [] if derived is None or not self.held(ba, derived) else [derived]
-        least = min((self.staged_bytes(ba, config, target) for config in held), default=None)
-        return Unfitted(type(self).__name__, least, generation.shared_budget(target), target.generation)
+            staged = (None if derived is None or not self.held(ba, derived)
+                      else self.staged_bytes(ba, derived, target))
+        return Unfitted(type(self).__name__, staged, generation.shared_budget(target), target.generation)
 
     def launch_target(self) -> generation.GpuTarget:
         """The target the launch derives its configs for: the GPU in effect, unless the launch states its

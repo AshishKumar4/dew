@@ -814,14 +814,54 @@ def test_a_call_handed_an_operand_and_its_alias_holds_one_value(barriered):
     assert role.live == 64 * 128 // 128, role.live
 
 
-def test_a_layout_cast_of_a_value_read_last_takes_its_registers():
-    """A loaded tile cast to the layout a product reads (`plgpu.layout_cast`), read no more, is held once:
-    the cast writes its operand's registers (`_in_place`), 64 a thread for a 64 x 128 fp32 tile, as an
-    mma.sync fragment's load and cast are one array (row 14187: an sm80 d128 forward's key slices read
-    twice)."""
+def test_a_call_reading_its_operands_alias_later_holds_it_until_then():
+    """A tile passed to a call as two names, the second read after a product of the first is formed: one
+    value live to its last reading under either name (`_Counting.owned`'s alias), so the product and the
+    tile are held together, 128 registers a thread at 64 x 128 fp32 (the review of K01-99: the value freed at
+    the first name's last read, the second name's reading priced at nothing)."""
     def body(out_gmem, staged):
         del out_gmem
-        staged[...] = plgpu.layout_cast(staged[...], plgpu.Layout.WGMMA) * 2.0
+        tile = staged[...]
+
+        def called(left, right):
+            doubled = left * 2.0
+            return doubled + right
+
+        staged[...] = jax.jit(called)(tile, tile)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 2 * 64 * 128 // 128, role.live
+
+
+def test_a_loops_constant_that_is_also_its_initial_carry_stays_its_callers():
+    """A tile both a loop's constant and its initial carry, read last at the loop: the loop's every trip reads
+    the constant, so its caller holds it through the loop beside the carry's own registers, 128 a thread at
+    64 x 128 fp32 (the review of K01-99: handed as the carry, the constant priced at nothing past the
+    first trip)."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = staged[...]
+        staged[...] = lax.fori_loop(0, 4, lambda index, carry: carry + tile, tile)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 2 * 64 * 128 // 128, role.live
+
+
+def test_a_layout_cast_to_its_operands_own_layout_takes_its_registers():
+    """A tile cast to the layout it already holds (`plgpu.layout_cast` of a WGMMA-laid tile to WGMMA), read
+    no more, is held once: the cast is its operand (`_in_place`), 64 registers a thread for a 64 x 128 fp32
+    tile (row 14187: an sm80 d128 forward's fragments read twice); a relayout holds both, which the review
+    of K01-99 kept from the credit."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = plgpu.layout_cast(staged[...], plgpu.Layout.WGMMA)
+        staged[...] = plgpu.layout_cast(tile, plgpu.Layout.WGMMA) * 2.0
 
     kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
                           scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
