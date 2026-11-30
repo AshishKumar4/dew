@@ -1198,8 +1198,10 @@ class Server:
         is cast to the served precision, so the compiled step keeps running
         without a recompile. The leaves are copied onto the served placement,
         so the caller may donate its buffers right after; `borrowed`, a leaf
-        already on that placement and in the served dtype, laid out as the
-        served tree holds it, is served as it is, for a caller that holds the
+        already on that placement and in the served dtype, in the tree's own
+        layout of its projections (each group's members apart) and its runs
+        laid out as the served tree holds them (stacked by stage where it does),
+        is served as it is, for a caller that holds the
         tree unchanged until the server is released (an episode collector's
         cohort, run whole between its trainer's updates,
         `dew.objectives.rl.EpisodeCollector`): a tree held a layer at a time
