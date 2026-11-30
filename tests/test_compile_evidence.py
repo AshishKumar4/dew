@@ -32,7 +32,8 @@ def test_a_kernels_evidence_is_made_once_kept_and_made_again_for_any_change_of_w
     def assembled(ptx: str) -> compile_evidence.Evidence:
         made.append(ptx)
         return (compile_evidence.Evidence(f"ptxas info: Used 128 registers ({ptx})",
-                                          b"\x7fELF" + ptx.encode(), f"listing of {ptx}") if "refused" not in ptx
+                                          b"\x7fELF" + ptx.encode(), f"listing of {ptx}")
+                if "refused" not in ptx
                 else compile_evidence.Evidence("ptxas error: out of resources", None, None))
 
     def read(ptx: str, arch: str = "sm_90a", relocatable: bool = True,
