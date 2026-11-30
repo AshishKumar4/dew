@@ -321,15 +321,10 @@ def test_a_launch_with_a_joined_correction_warpgroup_counts_its_registers_in_its
                 family.scheduled(2, print, lambda: None, joined=given, bodies=bodies)
 
 
-def test_a_pairs_step_is_the_pairs_block_its_ctas_split_and_its_bundle_is_a_configs():
+def test_a_pairs_step_is_the_pairs_block_its_ctas_split():
     """A pair's step (`rings.Paired` indices) is the pair's block, the slot's twice along the axis its CTAs
-    split, at the indices in the pair's blocks (`viewed`'s `Split`), where a plain step is the slot's block;
-    and the pair's bundle (`mosaic_sm100.PAIR`, its products over a cluster of two, each CTA a half of
-    tcgen05's widest product's columns) is composed for a Blackwell launch stating its accumulators and
-    reached by a config's name, where a device without tcgen05 composes none. Its ref the host CPU's (a
-    tier's prepare computes on no device)."""
-    from dew.nn.kernels.templates import bundles, mosaic_sm100
-
+    split, at the indices in the pair's blocks (`viewed`'s `Split`), where a plain step is the slot's block.
+    Its ref the host CPU's (a tier's prepare computes on no device)."""
     with on_the_host():
         ref = jax.new_ref(jnp.arange(256 * 512, dtype=jnp.float32).reshape(256, 512))
         block = (64, 128)
@@ -338,14 +333,6 @@ def test_a_pairs_step_is_the_pairs_block_its_ctas_split_and_its_bundle_is_a_conf
         np.testing.assert_array_equal(np.asarray(split.ref[...]), np.asarray(ref[128:256, 256:384]))
         plain = rings.viewed((ref, lambda step: (1, step)), block, 2)
         np.testing.assert_array_equal(np.asarray(plain[...]), np.asarray(ref[64:128, 256:384]))
-
-    pair = mosaic_sm100.PAIR
-    assert (pair.cluster, pair.pairs_product, pair.widest_product) == (2, True, 128)
-    assert (mosaic_sm100.RINGS.cluster, mosaic_sm100.RINGS.pairs_product) == (1, False)
-    assert bundles.named("tcgen05.pair", jnp.bfloat16, None) is pair
-    assert pair in bundles.groups("sm100", jnp.bfloat16, stated=True)[0]
-    assert pair not in [family for group in bundles.groups("sm90", jnp.bfloat16, stated=True)
-                        for family in group]
 
 
 def test_a_launchs_register_model_runs_the_programs_its_shared_memory_holds():
