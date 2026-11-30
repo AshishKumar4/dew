@@ -225,7 +225,12 @@ def _alike(value: Callable) -> Callable:
     manual axes to match"); outside one, every operand varies along none, and nothing changes. The union is
     `dew.nn.sharding`'s, as every value's that varies alike (`varied_alike`, row 10571)."""
     def computed(*operands, **params):
-        return value(*varied_alike(operands), **params)
+        held = varied_alike(operands)
+        # Lowering is deferred past a caller's local x64 context; the staged operand types still hold it.
+        if not jax.config.x64_enabled and any(x.dtype == jnp.float64 for x in held):
+            with jax.enable_x64():
+                return value(*held, **params)
+        return value(*held, **params)
     return computed
 
 
