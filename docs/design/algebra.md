@@ -177,8 +177,9 @@ glue is (ยง6.2), reorderings over its values held by the dominance rule alone (ย
     the reordering it costs. An equal term is one e-class and extraction prices a shared
     one once, so a value written twice is read once without a rule. The rules relate a new value to another
     the program holds or hoist a division past a broadcast or square root: a quotient by a value whose
-    reciprocal the program holds, `a / y` as `a (1/y)`, also for a held `integer_pow(y, -1)` and
-    for a clamped divisor. A quotient by a broadcast divisor can be hoisted to a per-row
+    reciprocal the program holds, `a / y` as `a (1/y)`, also for a held `integer_pow(y, -1)`. Admission
+    depends on the divisor's range facts, whether it was clamped, selected, or made another way. A quotient
+    by a broadcast divisor can be hoisted to a per-row
     reciprocal, `a / broadcast(y)` as `a * broadcast(y^-1)`, and a quotient by a root (directly or
     broadcast), `a / sqrt(v)` as `a rsqrt(v)` (merging into any sibling `rsqrt(v)` when present).
     Over benchmark_step's and the parallelism matrix's step programs (2026-11-05, bodies included) the

@@ -748,9 +748,6 @@ def _reuse_siblings(
     return rsqrts, reciprocals, fma_readers
 
 
-_REUSE_MAKERS = (jax.lax.max_p, jax.lax.add_p, jax.lax.reduce_sum_p, jax.lax.clamp_p)
-
-
 def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
                          rsqrts: Mapping[jcore.Var, Sequence[jcore.JaxprEqn]],
                          reciprocals: Mapping[jcore.Var, Sequence[jcore.JaxprEqn]],
@@ -797,9 +794,7 @@ def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
         siblings = reciprocals.get(div_var, ())
         if siblings:
             matched = True
-            div_maker = maker(div_var)
-            extra = (div_maker,) if div_maker is not None and div_maker.primitive in _REUSE_MAKERS else ()
-            _add((*needed, *extra, *siblings))
+            _add((*needed, *siblings))
     if matched:
         _add(fma_readers.get(head.outvars[0], ()))
 
