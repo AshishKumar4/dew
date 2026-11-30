@@ -45,7 +45,7 @@ from dew.algebra.shared_derived import (
     shared_component_13,
     shared_component_14,
     shared_component_18,
-    shared_component_21,
+    shared_component_23,
     shared_component_24,
     shared_component_28,
     shared_component_29,
@@ -107,7 +107,7 @@ def _e8m0_decode_0(x1):
     v13 = lax.not_p.bind(v4)
     v14 = lax.not_p.bind(v10)
     v15 = lax.and_p.bind(v13, v14)
-    v33, = shared_component_24(v15, v11, v12, v10, v4)
+    v33, = shared_component_23(v15, v11, v12, v10, v4)
     v34 = lax.bitcast_convert_type_p.bind(v33, new_dtype=jnp.dtype('float32'))
     v35 = lax.bitcast_convert_type_p.bind(v34, new_dtype=jnp.dtype('uint32'))
     return (v35,)
@@ -412,16 +412,16 @@ def mxfp8_block_decode_bf16(*operands, policy: str = 'default', target: str = 's
 _mxfp8_epilogue_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (((32, 128), 'float32'),)):
         functools.partial(
-        shared_component_21, p1=(32, 4, 32), p2=jnp.dtype('uint32'), p3=2147483648, p5=(2,),
+        shared_component_24, p1=(32, 4, 32), p2=jnp.dtype('uint32'), p3=2147483648, p5=(2,),
         p6=jnp.dtype('float32'), p7=(32, 4, 32), p8=(0, 1), p9=(32, 128), p11=lax.shift_right_logical_p,
         p14=jnp.dtype('int32'), p19=(32, 128), p20=(), p21=127, p24=lax.shift_left_p, p25=23,
-        p47=jnp.dtype('uint8'), p48=jnp.dtype('float8_e4m3fn'), p50=jnp.dtype('float8_e8m0fnu')),
+        p47=jnp.dtype('uint8')),
     ('default', 'sm90', (((64, 128), 'float32'),)):
         functools.partial(
-        shared_component_21, p1=(64, 4, 32), p2=jnp.dtype('uint32'), p3=2147483648, p5=(2,),
+        shared_component_24, p1=(64, 4, 32), p2=jnp.dtype('uint32'), p3=2147483648, p5=(2,),
         p6=jnp.dtype('float32'), p7=(64, 4, 32), p8=(0, 1), p9=(64, 128), p11=lax.shift_right_logical_p,
         p14=jnp.dtype('int32'), p19=(64, 128), p20=(), p21=127, p24=lax.shift_left_p, p25=23,
-        p47=jnp.dtype('uint8'), p48=jnp.dtype('float8_e4m3fn'), p50=jnp.dtype('float8_e8m0fnu')),
+        p47=jnp.dtype('uint8')),
 })
 
 

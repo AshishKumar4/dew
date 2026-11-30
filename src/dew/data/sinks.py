@@ -17,7 +17,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.fs as pafs
-from array_record.python.array_record_module import ArrayRecordWriter
 
 from dew._records import JSON
 from dew.batch import Batch
@@ -26,6 +25,7 @@ from dew.data.sources.base import Source
 from dew.data.sources.codec import Value, encode
 from dew.data.sources.files import Format, _arrow_filesystem, declared_format
 from dew.data.sources.index import length_index
+from dew.data.sources.records import write_array_record
 from dew.data.steps.text import count_rules, stated_rules
 from dew.data.storage import EXPORT_MANIFEST, Store, commit_export, hub_head, hub_repository
 
@@ -99,17 +99,6 @@ def _length_index(root: Store, writer: str, number: int, batch,
     np.save(encoded, length_index(lengths), allow_pickle=False)
     path = f"_dew_indexes/{writer}/part-{number:06d}.lengths.npy"
     return {"path": path, **root.child(path).verified(encoded.getvalue())}
-
-
-def write_array_record(path: Path, payloads: Iterable[bytes]) -> None:
-    """`payloads` written to a local ArrayRecord file at `path`, one record each in their order, the
-    file closed whether or not they all were: the shard an export and a cache fill each upload."""
-    writer = ArrayRecordWriter(str(path), "group_size:1")
-    try:
-        for payload in payloads:
-            writer.write(payload)
-    finally:
-        writer.close()
 
 
 def _array_shard(root: Store, writer: str, number: int, batch, index: dict[str, JSON] | None):

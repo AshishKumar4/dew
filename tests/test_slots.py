@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import slots_sites
 from reference_error import FEWEST_SEEDS, assert_as_exact
 
 from dew.nn.kernels import slots
@@ -308,12 +309,17 @@ def test_the_slot_forms_are_their_writes_shifted_by_a_common_large_offset_split_
 
 
 
+@pytest.mark.parametrize('site', sorted(slots_sites.sites()))
+def test_the_slots_are_as_exact_as_fla(site):
+    """LightNet's, GSA's and ABC's forms (`slots`) on par from float64 with fla-core 0.6.0's `chunk_lightnet`
+    and `chunk_gsa` recorded at each site (tests/fixtures/fla/slots_seeded.npz, M-JS-294; row 6127)."""
+    slots_sites.the_slots_are_as_exact_as_fla(site)
+
+
 def test_each_slot_site_runs_its_form_and_its_token_recurrence():
     """Every recorded site (tests/slots_sites.py) draws its arrays and runs its form and its recurrences a
     token at a time to every leaf it records, finite (the recorder's Dew side,
     tools/fla_slots_reference.py)."""
-    import slots_sites
-
     for name, site in slots_sites.sites().items():
         arrays = site.arrays(0)
         for rule in (slots.lightnet if site.form == "lightnet" else slots.slot_attention,

@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from generation_support import INTERPRETS, lowers
+from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import Mesh
 from low_precision_support import nvfp4
 
@@ -947,6 +947,23 @@ def test_gemm_quantize_epilogue_lowers_inline_ptx(gpu):
             lowering_platforms=("cuda",))
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("minifloat", [bits.E4M3, bits.E5M2, formats.MxFp8], ids=["e4m3", "e5m2", "mxfp8"])
+def test_a_quantize_epilogue_compiles_for_an_a100(minifloat):
+    """`quantized.gemm_quantized` compiles for a compile-only A100 (Mosaic GPU through the plugin's LLVM
+    NVPTX code generation and ptxas, on this CPU) with its FP8 and MXFP8 epilogues: its codes and scales cross
+    the launch as their bytes and are viewed as their float8 dtypes past it, where a kernel storing them as
+    float8 died compiling (SIGSEGV in the plugin's `GpuModuleToAssemblyPass`, main's A100 tier and
+    M-NG-82b-a100, row 14235); the bytes are what the GPU cells (tests/test_gpu_gemm.py's encode cells)
+    read."""
+    from kernel_compile import lowered_for
+
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    with generation.chosen(grouped_matmul="mosaic"):
+        product = functools.partial(quantized.gemm_quantized, minifloat=minifloat)
+        lowered_for(product, (x, x), "sm80").compile()
+
+
 def _columned_case(rows: int, *, grouped: bool):
     """Rows of a call and an NVFP4 matrix (or a bank of two experts with its group sizes) whose tensor scale
     is one a column (`NvFp4.columned`)."""
@@ -1226,7 +1243,8 @@ def test_every_route_codes_a_blocks_scale_alike_at_its_edges():
 
     def epilogue(acc, scale):
         codes, scales = quantized._nvfp4_quantize_epilogue(acc, jnp.broadcast_to(scale, (acc.shape[0],)))
-        return formats.NvFp4Block.encoded(codes, scales[..., ::16], scale)
+        return formats.NvFp4Block.encoded(
+            codes, jax.lax.bitcast_convert_type(scales[..., ::16], jnp.float8_e4m3fn), scale)
 
     def coded(acc, scale):
         return formats.NvFp4Block.quantized(acc, scale)
