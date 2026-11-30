@@ -40,12 +40,11 @@ from dew.algebra import _generated
 from dew.algebra.shared_derived import (
     shared_component_9,
     shared_component_10,
-    shared_component_11,
+    shared_component_14,
     shared_component_19,
     shared_component_27,
     shared_component_34,
     shared_component_41,
-    shared_component_42,
 )
 
 
@@ -246,19 +245,15 @@ def _selective_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
 
 def _selective_decay_0(x1, x2):
     v3 = lax.mul_p.bind(x1, x2, out_dtype=None)
-    v4 = lax.mul_p.bind(
-        v3, np.array(float.fromhex('0x1.7154760000000p+0'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v5 = lax.exp2_p.bind(v4, accuracy=None)
-    return (v5,)
+    v4 = lax.exp_p.bind(v3, accuracy=None)
+    return (v4,)
 
 
 def _selective_decay_1(x1, x2, x3):
     v4 = lax.mul_p.bind(x1, x2, out_dtype=None)
-    v5 = lax.mul_p.bind(
-        v4, np.array(float.fromhex('0x1.7154760000000p+0'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v6 = lax.exp2_p.bind(v5, accuracy=None)
-    v7 = lax.mul_p.bind(v6, x3, out_dtype=None)
-    return (v7,)
+    v5 = lax.exp_p.bind(v4, accuracy=None)
+    v6 = lax.mul_p.bind(v5, x3, out_dtype=None)
+    return (v6,)
 
 
 def _selective_dx_scale_0(x1, x2, x3):
@@ -273,10 +268,10 @@ def _selective_dx_scale_0(x1, x2, x3):
     v12 = lax.broadcast_in_dim_p.bind(v10, shape=(x2.shape[0],), broadcast_dimensions=(), sharding=None)
     v13 = lax.broadcast_in_dim_p.bind(v11, shape=(x2.shape[0],), broadcast_dimensions=(), sharding=None)
     v14 = lax.select_n_p.bind(v9, v13, v12)
-    v67, = shared_component_11(
+    v67, = shared_component_10(
         v4, v14, jnp.dtype('uint32'), 2147483648, lax.shift_right_logical_p, 23, 255, 8388607,
         jnp.dtype('int32'), 31, 0, lax.shift_left_p, 127, -126, 1, 254, jnp.dtype('float32'))
-    v120, = shared_component_11(
+    v120, = shared_component_10(
         x3, v14, jnp.dtype('uint32'), 2147483648, lax.shift_right_logical_p, 23, 255, 8388607,
         jnp.dtype('int32'), 31, 0, lax.shift_left_p, 127, -126, 1, 254, jnp.dtype('float32'))
     v121 = np.array(float.fromhex('0x1.0000000000000p-64'), dtype=jnp.dtype('float32'))
@@ -328,36 +323,42 @@ def _selective_state_tangent_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12
 
 
 def _selective_token_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14):
-    v17, v20 = shared_component_42(x13, x5, x6)
-    v23, v26 = shared_component_42(x13, x7, x8)
-    v27 = lax.mul_p.bind(x13, x14, out_dtype=None)
-    v30, v33 = shared_component_10(v17, x1, v27, x9, v20, x2, x10)
-    v36, v39 = shared_component_10(v23, x3, v27, x11, v26, x4, x12)
-    return (v30, v33, v36, v39)
+    v15 = lax.mul_p.bind(x13, x5, out_dtype=None)
+    v16 = lax.exp_p.bind(v15, accuracy=None)
+    v17 = lax.mul_p.bind(x13, x6, out_dtype=None)
+    v18 = lax.exp_p.bind(v17, accuracy=None)
+    v19 = lax.mul_p.bind(x13, x7, out_dtype=None)
+    v20 = lax.exp_p.bind(v19, accuracy=None)
+    v21 = lax.mul_p.bind(x13, x8, out_dtype=None)
+    v22 = lax.exp_p.bind(v21, accuracy=None)
+    v23 = lax.mul_p.bind(x13, x14, out_dtype=None)
+    v26, v29 = shared_component_9(v16, x1, v23, x9, v18, x2, x10)
+    v32, v35 = shared_component_9(v20, x3, v23, x11, v22, x4, x12)
+    return (v26, v29, v32, v35)
 
 
 def _selective_token_1(
         x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22,
         x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42,
         x43, x44, x45, x46, x47, x48, x49, x50, x51):
-    v55, v59 = shared_component_9(x49, x17, x51, x18)
-    v63, v67 = shared_component_9(x49, x19, x51, x20)
-    v71, v75 = shared_component_9(x49, x21, x51, x22)
-    v79, v83 = shared_component_9(x49, x23, x51, x24)
-    v87, v91 = shared_component_9(x49, x25, x51, x26)
-    v95, v99 = shared_component_9(x49, x27, x51, x28)
-    v103, v107 = shared_component_9(x49, x29, x51, x30)
-    v111, v115 = shared_component_9(x49, x31, x51, x32)
-    v116 = lax.mul_p.bind(x49, x50, out_dtype=None)
-    v119, v122 = shared_component_10(v55, x1, v116, x33, v59, x2, x34)
-    v125, v128 = shared_component_10(v63, x3, v116, x35, v67, x4, x36)
-    v131, v134 = shared_component_10(v71, x5, v116, x37, v75, x6, x38)
-    v137, v140 = shared_component_10(v79, x7, v116, x39, v83, x8, x40)
-    v143, v146 = shared_component_10(v87, x9, v116, x41, v91, x10, x42)
-    v149, v152 = shared_component_10(v95, x11, v116, x43, v99, x12, x44)
-    v155, v158 = shared_component_10(v103, x13, v116, x45, v107, x14, x46)
-    v161, v164 = shared_component_10(v111, x15, v116, x47, v115, x16, x48)
-    return (v119, v122, v125, v128, v131, v134, v137, v140, v143, v146, v149, v152, v155, v158, v161, v164)
+    v54, v57 = shared_component_14(x49, x17, x51, x18)
+    v60, v63 = shared_component_14(x49, x19, x51, x20)
+    v66, v69 = shared_component_14(x49, x21, x51, x22)
+    v72, v75 = shared_component_14(x49, x23, x51, x24)
+    v78, v81 = shared_component_14(x49, x25, x51, x26)
+    v84, v87 = shared_component_14(x49, x27, x51, x28)
+    v90, v93 = shared_component_14(x49, x29, x51, x30)
+    v96, v99 = shared_component_14(x49, x31, x51, x32)
+    v100 = lax.mul_p.bind(x49, x50, out_dtype=None)
+    v103, v106 = shared_component_9(v54, x1, v100, x33, v57, x2, x34)
+    v109, v112 = shared_component_9(v60, x3, v100, x35, v63, x4, x36)
+    v115, v118 = shared_component_9(v66, x5, v100, x37, v69, x6, x38)
+    v121, v124 = shared_component_9(v72, x7, v100, x39, v75, x8, x40)
+    v127, v130 = shared_component_9(v78, x9, v100, x41, v81, x10, x42)
+    v133, v136 = shared_component_9(v84, x11, v100, x43, v87, x12, x44)
+    v139, v142 = shared_component_9(v90, x13, v100, x45, v93, x14, x46)
+    v145, v148 = shared_component_9(v96, x15, v100, x47, v99, x16, x48)
+    return (v103, v106, v109, v112, v115, v118, v121, v124, v127, v130, v133, v136, v139, v142, v145, v148)
 
 
 def _skipped_back_0(x1, x2, x3):
