@@ -910,26 +910,35 @@ def test_a_layout_cast_to_its_operands_own_layout_takes_its_registers():
     assert role.live == 64 * 128 // 128, role.live
 
 
-@pytest.mark.parametrize("scoped", [False, True])
-def test_an_accumulator_a_scope_returns_as_it_was_given_is_held_once(scoped):
-    """A 64 x 128 fp32 accumulator a scope returns as it was given, then read: the scope's output is the
-    accumulator's own registers (`emission._passed`), 64 a thread, as the same read without the scope
-    (row 14187: a fused backward's dV accumulator returned through its scores' scope read as a second one, an
-    sm90 d128 dK/dV 278 registers a thread against ptxas's 240)."""
-    def body(out_gmem, staged):
-        del out_gmem
+def test_an_accumulator_a_scope_returns_as_it_was_given_is_held_once():
+    """A 64 x 128 fp32 accumulator a loop's step issues a product into, through a scope that returns it as it
+    was given: the scope's output is the accumulator's own registers (`emission._passed`), so the step holds
+    what the same step without the scope holds (row 14187: a fused backward's dV accumulator returned through
+    its scores' scope read as a second one, an sm90 d128 dK/dV 280 registers a thread against ptxas's 240)."""
+    def live(scoped: bool) -> int:
+        def body(out_gmem, a, b):
+            del out_gmem
 
-        def scope(acc):
-            held = pl.run_scoped(lambda _: acc, plgpu.SMEM((64, 128), jnp.bfloat16)) if scoped else acc
-            staged[...] = held[...]
+            def scope(acc):
+                def step(index, carry):
+                    held = pl.run_scoped(lambda _: acc, plgpu.SMEM((8,), jnp.float32)) if scoped else acc
+                    plgpu.wgmma(held, a, b)
+                    plgpu.wgmma_wait(0)
+                    return carry
 
-        pl.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
+                lax.fori_loop(0, lax.axis_index("wg") + 2, step, 0)
 
-    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
-    with generation.assumed("sm90"):
-        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
-    assert role.live == 64 * 128 // 128, role.live
+            pl.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
+
+        kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+            plgpu.SMEM((64, 64), jnp.bfloat16, transforms=_SWIZZLED),
+            plgpu.SMEM((64, 128), jnp.bfloat16, transforms=_SWIZZLED)])
+        with generation.assumed("sm90"):
+            (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg",
+                                       forms=emission.APPROXIMATE_FORMS).roles
+        return role.live
+
+    assert live(scoped=True) == live(scoped=False), (live(scoped=True), live(scoped=False))
 
 
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
