@@ -1582,9 +1582,6 @@
 "tests/test_delayed_nvfp4_training.py": [
 "tests/test_delayed_nvfp4_training.py::test_a_split_step_rolls_the_largest_its_microbatches_recorded_into_each_history_once_an_update"
 ],
-"tests/test_derived_catalogue.py": [
-"tests/test_derived_catalogue.py::test_a_step_compiled_ahead_asks_for_no_derivation_its_catalogue_lacks"
-],
 "tests/test_derived_plan.py": [
 "tests/test_derived_plan.py::test_a_run_over_two_devices_that_sets_its_remat_derives_its_share_and_compiles_once",
 "tests/test_derived_plan.py::test_a_split_the_derivation_leaves_no_byte_to_spare_is_one_it_fits",
@@ -2614,7 +2611,7 @@
 "tests/test_loop_early_exit.py::test_a_stopping_loop_runs_under_a_capture_of_every_method"
 ],
 "tests/test_loop_phases_decision.py": [
-"tests/test_loop_phases_decision.py::test_a_decision_run_whose_passes_grow_by_phase_resumes_as_one",
+"tests/test_loop_phases_decision.py::test_a_configured_run_saved_before_its_first_step_resumes_under_other_counts",
 "tests/test_loop_phases_decision.py::test_a_decision_runs_first_phase_is_a_one_pass_runs_over_its_first_source",
 "tests/test_loop_phases_decision.py::test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed",
 "tests/test_loop_phases_decision.py::test_a_phased_run_with_a_theta_per_pass_keeps_its_rows_through_its_phases_and_resumes",
