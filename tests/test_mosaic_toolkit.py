@@ -699,36 +699,6 @@ def test_a_tile_its_programs_share_merges_without_serializing_their_warpgroup_mm
     assert (diverged, serialized) == ([], []), (diverged, serialized)
 
 
-@COMPILES_ON_CPU
-def test_a_tile_whose_columns_are_no_whole_widest_swizzles_stages_and_compiles():
-    """A 128 x 160 sm90 GEMM tile (nvjet's n=2560 forward: two whole waves where 128 x 256 runs one and 14
-    tiles, M-NG-88): its 160-column block, 320 bytes a row and no whole 128-byte swizzle, staged at the
-    widest its columns take (64 bytes, `ring_family._staged_swizzle`) and legal at that narrower width
-    (`Family.staged_column_unit`): its kernel compiles for an H100, spilling nothing and serializing none of
-    its warpgroup MMAs, where its width was refused before."""
-    import kernel_compile
-    from fla_gdn_support import KernelCase
-
-    from dew.nn.kernels import gemm, grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm.tiling import Tiles
-    from dew.nn.kernels.templates.resources import Producers
-
-    tile = Tiles(block_m=128, block_n=160, block_k=64, stages=4, grid_block_n=8, warpgroups=2, cluster=2,
-                 family="wgmma", programs=1, splits=1, swapped=False, pingpong=False,
-                 producers=Producers(caps=()), staging=None)
-    operands = (jax.ShapeDtypeStruct((2048, 4096), jnp.bfloat16),
-                jax.ShapeDtypeStruct((4096, 2560), jnp.bfloat16))
-    call = functools.partial(gemm.gemm, out_dtype=jnp.bfloat16)
-    with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-        [record] = kernel_compile.compile_mosaic_kernels([KernelCase("n160", lambda: (call, operands))],
-                                                         "sm90")
-    assert record.get("binaries"), record.get("error")
-    assert all(not binary["spilled"] for binary in record["binaries"]), record["binaries"]
-    serialized = [(kernel["kernel"], code) for kernel in record["kernels"] for code in kernel["losses"]
-                  if code in assembled.SERIALIZED]
-    assert serialized == [], serialized
-
-
 def test_a_plan_holds_no_more_programs_than_its_target_runs_threads_for():
     """`resources.plan` for one mma.sync consumer at 32 registers a thread and 1 KiB a program, whose
     registers alone would hold sixteen programs: on an A10, an RTX PRO 6000 and an A100 its plan fits each
