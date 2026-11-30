@@ -9,10 +9,13 @@ form x(sigma) = x(sigma_max) sqrt(s^2 + sigma^2) / sqrt(s^2 + sigma_max^2).
 Each solver's order of accuracy is measured against that closed form.
 """
 
+import concurrent.futures
 import dataclasses
 import functools
 import json
+import os
 import statistics
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -169,11 +172,12 @@ LAW_SEEDS = 4
 """The seeds a Gaussian walk's samples are drawn at against its own law (`assert_walks_its_law`)."""
 
 LAW_DRAWS = 8
-"""How many times a walk's draws its float64 twin takes to state its law: the law's spread then errs by
-about 1/sqrt(2 x 8 x 49152), 0.11%, a fourteenth of the narrowing the gate resolves at one seed's draws;
-its cutoffs, shared by every seed the gate pools, add about 0.36 to the gate's expected Pearson statistic.
-The twin is most of a walk's check, a hundred float64 steps over its rows (row 14231: sixteen times the
-draws took a registered solver's cases 174 s)."""
+"""How many times a walk's draws its float64 twin takes to state a stochastic walk's law: the law's spread
+then errs by about 1/sqrt(2 x 8 x 49152), 0.11%, a fourteenth of the narrowing the gate resolves at one
+seed's draws; its cutoffs, shared by every seed the gate pools, add about 0.36 to the gate's expected
+Pearson statistic. The twin is most of a stochastic walk's check, a hundred float64 steps over its rows
+(row 14231: sixteen times the draws took a registered solver's cases 174 s); a deterministic walk's law
+takes one walk's draws (`law_spread`)."""
 
 REACH = 0.05
 """How far a walk's law may spread from its data's (`DATA_STD`): a walk over a finite grid takes the
@@ -191,36 +195,83 @@ class Walk(NamedTuple):
     shape: tuple[int, ...]
 
     def __call__(self, count: int, seed: int, dtype=None) -> jax.Array:
-        """`count` samples walked from the prior's draws at `seed`, in `dtype` where given: a float64 walk
-        from the float32 walk's draws widened, each step's innovations too (`_unit_noise`)."""
-        params = self.model.init(jax.random.PRNGKey(1), jnp.ones((1, *self.shape)), jnp.ones((1,)))
-        denoise = self.process.denoiser(self.model, params, {})
+        """`count` samples walked from the prior's draws at `seed` (`drawn`, `walking`)."""
+        return self.walking()(*self.drawn(count, seed, dtype))
+
+    def drawn(self, count: int, seed: int, dtype=None) -> tuple[jax.Array, jax.Array]:
+        """The prior's `count` draws at `seed`, in `dtype` where given (a float64 walk from the float32 walk's
+        draws widened, each step's innovations too, `_unit_noise`), and the key the walk's innovations
+        draw from."""
         key = jax.random.PRNGKey(seed)
         x_T = self.process.noise(jax.random.fold_in(key, 0), (count, *self.shape))
-        x_T = x_T if dtype is None else x_T.astype(dtype)
-        return sample(denoise, x_T, self.steps, solver=self.solver, key=jax.random.fold_in(key, 1))
+        return (x_T if dtype is None else x_T.astype(dtype)), jax.random.fold_in(key, 1)
+
+    def walking(self) -> Callable[[jax.Array, jax.Array], jax.Array]:
+        """The walk as one program (`jax.jit`) of a prior's draws and a key, compiled once a shape and dtype,
+        so a check walking many seeds compiles it once (row 14231: called eagerly, each walk traced and
+        compiled its scan again)."""
+        params = self.model.init(jax.random.PRNGKey(1), jnp.ones((1, *self.shape)), jnp.ones((1,)))
+        denoise = self.process.denoiser(self.model, params, {})
+        return jax.jit(lambda x_T, key: sample(denoise, x_T, self.steps, solver=self.solver, key=key))
 
 
 def generate(process, model, solver, steps=100, count=256, shape=(8, 8, 3), seed=2):
     return Walk(process, model, solver, steps, shape)(count, seed)
 
 
-def assert_walks_its_law(walk: Walk, count: int = 256):
-    """`walk`'s samples, each entry a draw of the law the walk takes its prior to, drawn at that law's
-    deciles as a fair draw would (the sampling gate, over LAW_SEEDS seeds), and that law near its data's.
-    The oracle is linear in the sample, so a walk takes the prior's Gaussian to a Gaussian of mean zero: a
-    deterministic walk's samples are c x_T at its own c, a stochastic one's add its innovations' spread
-    (row 13668); its spread is its float64 twin's over LAW_DRAWS times the draws, from other seeds."""
+WALKERS = len(os.sched_getaffinity(0))
+"""The walks a law check runs side by side, one a core: a CPU walk runs on one, and a CI task's four ran a
+stochastic walk's four in a third of their time in turn (row 14231: 6.3 s against 19.7 s)."""
+
+
+def law_spread(walk: Walk, walked: Sequence[tuple[np.ndarray, np.ndarray]]) -> float:
+    """The spread of the Gaussian `walk` takes its prior to (row 13668), from its float64 twin's walks
+    (`walked`, each its prior's draws and its samples, `_wide`). The oracle is linear in the sample, so a
+    walk's samples are c x_T at its own c, read off its draws by least squares, plus what its innovations
+    add, independent of x_T: the law's variance is c^2 times the prior's (`prior_scale`) and the residual's
+    mean square."""
+    start, ended = (np.concatenate(parts) for parts in zip(*walked, strict=True))
+    scale = float(np.dot(ended, start) / np.dot(start, start))
+    variance = np.square(scale * float(walk.process.sampler_schedule.prior_scale()))
+    return float(np.sqrt(variance + np.mean(np.square(ended - scale * start))))
+
+
+def _wide(walk: Walk, walking: Callable[[jax.Array, jax.Array], jax.Array], count: int,
+          seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """The float64 twin's walk (`walking`) of `count` of the prior's draws at `seed`: the draws and the
+    samples, flat, its thread's own float64 scope taken (JAX's scopes are a thread's)."""
     with jax.enable_x64(new_val=True):
-        wide = np.asarray(walk(count * LAW_DRAWS, LAW_SEEDS + 1, np.float64))
-    spread = float(np.sqrt(np.mean(wide ** 2)))
+        x_T, key = walk.drawn(count, seed, np.float64)
+        return np.asarray(x_T, np.float64).ravel(), np.asarray(walking(x_T, key), np.float64).ravel()
+
+
+def assert_walks_its_law(walk: Walk, count: int = 256):
+    """`walk`'s samples, each entry a draw of the law the walk takes its prior to (`law_spread`), drawn at
+    that law's deciles as a fair draw would (the sampling gate, over LAW_SEEDS seeds), and that law near its
+    data's. Its law is read off its float64 twin's walks at seeds of its own: one where its walk of no prior
+    draw is zero, exactly, so it draws no innovation, else LAW_DRAWS. Each walk's innovations are its key's,
+    as every registered solver's at its defaults are, so the draws are independent (a path a solver's own
+    seed pins, `DPMSolverSDE.seed`, is the same under every key, whose pinning its own test holds,
+    tests/test_source_schedulers.py). Its walks run side by side (`WALKERS`), each program's first alone, so
+    it compiles once: the float32 walk's and the twin's at once, then the gate's walks and the twin's."""
+    walking = walk.walking()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WALKERS) as pool:
+        still = pool.submit(walking, jnp.zeros((count, *walk.shape), jnp.float32),
+                            walk.drawn(count, LAW_SEEDS + 1)[1])
+        first = pool.submit(_wide, walk, walking, count, LAW_SEEDS + 1)
+        innovated = bool(np.any(np.asarray(still.result())))
+        narrow = [pool.submit(lambda seed: np.asarray(walking(*walk.drawn(count, seed)), np.float64).ravel(),
+                              seed) for seed in range(LAW_SEEDS)]
+        more = range(LAW_SEEDS + 2, LAW_SEEDS + 1 + LAW_DRAWS) if innovated else ()
+        twin = [first.result(), *pool.map(functools.partial(_wide, walk, walking, count), more)]
+        samples = [future.result() for future in narrow]
+    spread = law_spread(walk, twin)
     assert abs(spread - DATA_STD) < REACH, spread
     edges = np.asarray([statistics.NormalDist(0.0, spread).inv_cdf(decile / 10) for decile in range(1, 10)])
 
     def counts(seed: int) -> np.ndarray:
-        samples = np.asarray(walk(count, seed), np.float64).ravel()
-        assert np.all(np.isfinite(samples)), "the walk drew non-finite samples"
-        return np.bincount(np.searchsorted(edges, samples), minlength=10)
+        assert np.all(np.isfinite(samples[seed])), "the walk drew non-finite samples"
+        return np.bincount(np.searchsorted(edges, samples[seed]), minlength=10)
 
     assert_draws_as_declared(counts, np.full(10, 0.1), "the Gaussian walk's samples", seeds=LAW_SEEDS)
 
@@ -303,8 +354,11 @@ TOKEN_SEEDS = 4
 def assert_token_frequencies(walk: Walk):
     """Each of `walk`'s positions, a full reveal holding no mask, drawn at TOKEN_PROBS as a fair sampler
     would (the sampling gate, over TOKEN_SEEDS walks)."""
+    walking = walk.walking()
+
     def counts(seed: int) -> np.ndarray:
-        held = np.bincount(np.asarray(walk(256, seed)).ravel(), minlength=len(TOKEN_PROBS) + 1)
+        drawn = np.asarray(walking(*walk.drawn(256, seed)))
+        held = np.bincount(drawn.ravel(), minlength=len(TOKEN_PROBS) + 1)
         assert held[-1] == 0, "a sample kept the mask"
         return held[:-1]
 
@@ -1406,21 +1460,25 @@ def test_a_cpu_walks_step_marks_its_own_arithmetic_and_not_the_model_it_calls():
 
 def test_a_weight_in_the_floats_top_binade_weighs_a_term_to_the_floats_largest():
     """A weight in float32's top binade, (1 + 2^-24 + 2^-46) 2^127, times 2 - 2^-22 is just under 2^128 and
-    rounds to the float's largest: a step's sum, a history's weighed difference and its pullback each form
-    it so, the pair's products formed under the power they leave and that power restored once they are
-    summed, where the pair's high part times the term was infinite (review of train 1490's P-F1)."""
+    rounds to the float's largest: a step's sum, a history's difference weighed apart (w a - w b) and weighed
+    by its own map (`_weighed_apart`), and their pullbacks, each form it so, each product exact and their sum
+    rounded once, where the pair's high part times the term was infinite (review of train 1490's P-F1)."""
     from dew.sampling.solvers.common import _split, _sum, _weighed_apart
 
     unit = 2.0 ** -23
-    row = jnp.asarray(_split(np.asarray([(1 + unit / 2 + unit * unit) * 2.0 ** 127]), np.float32))
+    weight = (1 + unit / 2 + unit * unit) * 2.0 ** 127
+    row = jnp.asarray(_split(np.asarray([weight]), np.float32))
     term = jnp.full((4,), 2 - 2 * unit, jnp.float32)
     largest = np.full(4, np.finfo(np.float32).max, np.float32)
     np.testing.assert_array_equal(np.asarray(_sum(row, [term])), largest)
-    applied, pullback = jax.vjp(lambda a, b: _weighed_apart(row[0], a, b), term, jnp.zeros_like(term))
-    np.testing.assert_array_equal(np.asarray(applied), largest)
-    pulled_a, pulled_b = pullback(term)
-    np.testing.assert_array_equal(np.asarray(pulled_a), largest)
-    np.testing.assert_array_equal(np.asarray(pulled_b), -largest)
+    apart = jnp.asarray(_split(np.asarray([weight, -weight]), np.float32))
+    for label, weighed in {"apart": lambda a, b: _sum(apart, [a, b]),
+                           "its own map": lambda a, b: _weighed_apart(row[0], a, b)}.items():
+        applied, pullback = jax.vjp(weighed, term, jnp.zeros_like(term))
+        np.testing.assert_array_equal(np.asarray(applied), largest, err_msg=label)
+        pulled_a, pulled_b = pullback(term)
+        np.testing.assert_array_equal(np.asarray(pulled_a), largest, err_msg=label)
+        np.testing.assert_array_equal(np.asarray(pulled_b), -largest, err_msg=label)
 
 
 def test_a_sum_beside_a_weight_in_the_floats_top_binade_keeps_its_other_terms_own_scale():
@@ -1431,7 +1489,9 @@ def test_a_sum_beside_a_weight_in_the_floats_top_binade_keeps_its_other_terms_ow
     those tangents; and a term weighed by one beside one weighed by 2^127 pulls a cotangent of 2^127 back
     as 2^127, not doubled past the range first (reviews of train 1490's P-F1); two products of 2^127 under
     weights of one beside -2^128 times one, which cancel them, sum to zero, each formed under the large
-    weight's power before any is summed, not past the range at their own scale first (train 1505's F5)."""
+    weight's power before any is summed, not past the range at their own scale first (train 1505's F5); and
+    three of 2^127 under weights of 1, 1 and -1 sum to 2^127 (train 1519's P-F6: the first two summed past
+    the range)."""
     from dew.sampling.solvers.common import _split, _sum
 
     def row(*weights: float) -> jax.Array:
@@ -1452,6 +1512,8 @@ def test_a_sum_beside_a_weight_in_the_floats_top_binade_keeps_its_other_terms_ow
     np.testing.assert_array_equal(np.asarray(pulled), full(2.0 ** 127))
     np.testing.assert_array_equal(np.asarray(_sum(row(1.0, 1.0, -(2.0 ** 128)),
                                                   [full(2.0 ** 127), full(2.0 ** 127), ones])), full(0.0))
+    np.testing.assert_array_equal(np.asarray(_sum(row(1.0, 1.0, -1.0), [full(2.0 ** 127)] * 3)),
+                                  full(2.0 ** 127))
 
 
 TABLED_ORDERS = {
@@ -1555,6 +1617,66 @@ def test_a_tabled_steps_weight_tangents_that_cancel_cancel_in_range():
     np.testing.assert_array_equal(np.asarray(moved), np.zeros((1, 2), np.float32))
 
 
+@pytest.mark.parametrize("solver", [DPMSolverMultistep(order=1), DPMSolverSinglestep(order=1), DEIS(order=1)],
+                         ids=["multistep", "singlestep", "deis"])
+def test_a_tabled_steps_derivative_in_its_sample_moves_with_its_target(solver):
+    """A first-order tabled step on a rectified flow from 1/2 to t = 3/8, its clean prediction zero, takes x
+    to 2t x, in float64 as the equation does: its derivative in x, 2t, moves with its target time by 2, and
+    its derivative in the time, 2x, moves with x by 2, each taken forward (train 1519's P-F3: the sample's
+    derivative weighed by the table's fixed weights and the time's with the terms held, each read 0) and as
+    the derivative of a gradient: the sum's gradient in x moves with the time by 2, and its gradient in the
+    time, 2 a sample, moves with x along ones by 2 each, 4 (train 1529's P-F1: the gradient in x pulled back
+    by the table's weights alone, read 0)."""
+    with jax.enable_x64(new_val=True):
+        process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+        denoise = process.denoiser(ZeroEndpoint(), {}, {})
+        x = jnp.ones((1, 2), jnp.float64)
+        initial = solver.init(x, np.asarray([0.5, 0.375]), process, key=jax.random.key(0))
+        target = jnp.asarray(0.375, jnp.float64)
+
+        def walked(start, end):
+            return sample(denoise, start, solver=solver, key=jax.random.key(0),
+                          times=jnp.stack([jnp.asarray(0.5, jnp.float64), end]), initial=initial,
+                          final_denoise=False)
+
+        def in_x(end):
+            return jax.jvp(lambda start: walked(start, end), (x,), (jnp.ones_like(x),))[1]
+
+        def in_time(start):
+            return jax.jvp(lambda end: walked(start, end), (target,), (jnp.ones_like(target),))[1]
+
+        def summed(start, end):
+            return jnp.sum(walked(start, end))
+
+        crossed = {"time of x": jax.jvp(in_x, (target,), (jnp.ones_like(target),))[1],
+                   "x of time": jax.jvp(in_time, (x,), (jnp.ones_like(x),))[1],
+                   "time of x's gradient": jax.jvp(lambda end: jax.grad(summed)(x, end), (target,),
+                                                   (jnp.ones_like(target),))[1],
+                   "x of time's gradient": jax.jvp(lambda start: jax.grad(summed, argnums=1)(start, target),
+                                                   (x,), (jnp.ones_like(x),))[1]}
+    expected = {"x of time's gradient": np.full((), 2.0 * x.size)}
+    for label, moved in crossed.items():
+        assert_computes_the_oracle(np.asarray(moved), expected.get(label, np.full((1, 2), 2.0)), label,
+                                   roundings=64)
+
+
+def test_a_tabled_steps_tangent_reads_no_direction_its_row_weighs_by_nothing():
+    """A float32 first-order DPM-Solver++ step on a rectified flow from 1/2 to 3/8, its clean prediction
+    zero, along a direction of 2^127 in x: its tangent is 0.75 2^127, finite, though its noise prediction's
+    direction, x's over sigma 1/2, is 2^128, past the range, which the step weighs by nothing (train 1519's
+    P-F3 review: a factor of no value beside it read NaN)."""
+    process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
+    denoise = process.denoiser(ZeroEndpoint(), {}, {})
+    x = jnp.ones((1, 2), jnp.float32)
+    solver = DPMSolverMultistep(order=1)
+    times = np.asarray([0.5, 0.375], np.float32)
+    initial = solver.init(x, times, process, key=jax.random.key(0))
+    _, moved = jax.jvp(lambda start: sample(denoise, start, solver=solver, key=jax.random.key(0),
+                                            times=jnp.asarray(times), initial=initial, final_denoise=False),
+                       (x,), (jnp.full((1, 2), 2.0 ** 127, jnp.float32),))
+    np.testing.assert_array_equal(np.asarray(moved), np.full((1, 2), 0.75 * 2.0 ** 127, np.float32))
+
+
 def test_a_noise_sde_steps_noise_weight_moves_in_range_with_its_target():
     """A float32 first-order SDE DPM-Solver (noise prediction) step of a variance-exploding walk from sigma
     2^70 to 1 (rho 1), x 0 and its clean prediction 0: the sample is the drawn noise times sqrt(2^140 - 1),
@@ -1620,21 +1742,38 @@ def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
     sum broadcasts, pulls each cotangent back to its operand's own shape and dtype (`sharding.summed_like`):
     DPM-Solver's first order onto a clean target weighs the prediction by the target's alpha, one, its
     cotangent the two pixels' summed (train 1505's F2: handed a cotangent of the sample's shape, the
-    prediction's pullback was refused)."""
+    prediction's pullback was refused). The cotangent's derivative in the target time pulls back to the
+    prediction summed too, in range wherever it is: the clean weight 1 - t moving by -2 along 2, the two
+    pixels' cotangents of 2^127 and -2^127 cancel to 0 (its review: weighed first, each passed the range,
+    inf - inf), and moving by -1/2 along 1/2, two of 2^127 each move it by -2^127 and 2^127 and -2^127 by 0
+    (round 2: summed first, 2^128 was out of range before its weight halved it)."""
     process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
     solver = DPMSolverMultistep(order=1, algorithm="dpmsolver")
     x = jnp.ones((1, 2), jnp.float32)
     state = solver.init(x, np.asarray([0.75, 0.0], np.float32), process, key=jax.random.key(0))
     t, t_next = jnp.full((1,), 0.75, jnp.float32), jnp.zeros((1,), jnp.float32)
 
-    def step(x, clean):
-        eps = (x - 0.25 * clean) / 0.75
-        return solver.step(x, t, t_next, clean, eps, state, jax.random.key(0), process, None)[0]
+    def step(x, clean, end=t_next, eps=None):
+        eps = (x - 0.25 * clean) / 0.75 if eps is None else eps
+        return solver.step(x, t, end, clean, eps, state, jax.random.key(0), process, None)[0]
 
     _, pullback = jax.vjp(step, x, jnp.full((1, 1), 2.0, jnp.float32))
     pulled_x, pulled_clean = pullback(jnp.ones((1, 2), jnp.float32))
     np.testing.assert_array_equal(np.asarray(pulled_clean), np.full((1, 1), 2.0, np.float32))
     np.testing.assert_array_equal(np.asarray(pulled_x), np.zeros((1, 2), np.float32))
+
+    def pulled(end, pixels):
+        clean = jnp.full((1, 1), 2.0, jnp.float32)
+        _, back = jax.vjp(lambda clean: step(x, clean, end, jnp.zeros_like(x)), clean)
+        return back(jnp.asarray([pixels], jnp.float32))[0]
+
+    top = 2.0 ** 127
+    cases = ((2.0, (top, -top), 0.0), (0.5, (top, top), -top), (0.5, (top, -top), 0.0))
+    for along, pixels, expected in cases:
+        _, moved = jax.jvp(functools.partial(pulled, pixels=pixels), (t_next,),
+                           (jnp.full((1,), along, jnp.float32),))
+        np.testing.assert_array_equal(np.asarray(moved), np.full((1, 1), expected, np.float32),
+                                      err_msg=f"{pixels} along {along}")
 
 
 def test_a_tcd_step_on_a_continuous_schedule_lands_at_its_float64_target():
@@ -1652,6 +1791,22 @@ def test_a_tcd_step_on_a_continuous_schedule_lands_at_its_float64_target():
         alpha, sigma = process.rates(target, like=x)
         np.testing.assert_array_equal(np.asarray(landed), np.asarray(alpha * denoised + sigma * eps))
         assert landed.dtype == jnp.float64
+
+
+def test_a_tcd_step_to_a_signed_integer_grids_end_reads_its_clean_end():
+    """TCD's step at eta 0.3 on a tabulated schedule whose clean end lies past its table (`TabulatedVP`,
+    final_alpha_cumprod 1), over a signed integer grid ending at -1: its middle, -0.7, is past the table's
+    clean end as any negative time is, so the step lands on its clean prediction, its noise weighed by
+    nothing (train 1519's P-F4: cast back to the grid's integers, the middle was 0, the table's first
+    row)."""
+    from dew.diffusion.schedules.source_grids import TabulatedVP
+
+    schedule = TabulatedVP(np.linspace(1e-4, 0.02, 1000), final_alpha_cumprod=1.0, stride=None)
+    process = Process(schedule, EpsilonPredictionTransform())
+    t, target = jnp.full((2,), 10, jnp.int32), jnp.full((2,), -1, jnp.int32)
+    x, denoised, eps = (jnp.full((2, 4), value, jnp.float32) for value in (1.0, 0.25, 0.5))
+    landed, _ = TCD(eta=0.3).step(x, t, target, denoised, eps, (), jax.random.key(0), process, None)
+    np.testing.assert_array_equal(np.asarray(landed), np.asarray(denoised))
 
 
 @pytest.mark.parametrize("algorithm", ["dpmsolver", "dpmsolver++"])

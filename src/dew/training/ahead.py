@@ -1131,11 +1131,10 @@ def dumps(directory: Path, environment: Mapping[str, str]) -> dict[str, str]:
         # it.
         with tempfile.NamedTemporaryFile(dir=root / part, prefix=".written-"):
             pass
-    flags = [span for name, span in _xla_flags.spans(environment.get("XLA_FLAGS", ""))
-             if not name.startswith(DUMP_FLAGS)]
+    dumping = _xla_flags.appended(environment.get("XLA_FLAGS", ""), f"--xla_dump_to={root / 'xla'}",
+                                  dropping=lambda name: name.startswith(DUMP_FLAGS))
     kept = {name: value for name, value in environment.items() if not name.startswith("MOSAIC_GPU_DUMP")}
-    dumping = [*flags, f"--xla_dump_to={root / 'xla'}"]
-    return {**kept, "XLA_FLAGS": " ".join(dumping), "MOSAIC_GPU_DUMP_TO": str(root / "mosaic")}
+    return {**kept, "XLA_FLAGS": dumping, "MOSAIC_GPU_DUMP_TO": str(root / "mosaic")}
 
 
 def compiled_in(directory: Path) -> list[Path]:

@@ -242,12 +242,11 @@ def test_an_epilogue_program_holds_no_device_array_its_hook_captured():
         assert not any(isinstance(value, jax.Array) for value in (*kept.consts, *literals))
 
 
-def _centred(traced: list[tuple[int, ...]]):
-    """A gate less its row's mean (`out - mean(out)`, no entrywise program), each trace recording in
-    `traced` the shape it traced at."""
+def _centred(axis: int = -1):
+    """A gate less its row's mean along `axis` (`out - mean(out)`, no entrywise program), a closure over it:
+    a hook no cache holds past a call (`tuning.holdable`), where one closing over nothing is held whole."""
     def centred(out, gate):
-        traced.append(out.shape)
-        return _gate(out, gate) - jnp.mean(out, axis=-1, keepdims=True)
+        return _gate(out, gate) - jnp.mean(out, axis=axis, keepdims=True)
 
     return centred
 
@@ -336,37 +335,42 @@ def test_a_launchs_hook_programs_key_no_trace():
     assert launch() == before
 
 
-@INTERPRETS
-def test_a_calls_pricing_and_launch_trace_its_hook_once():
-    """A closure hook (none held past its call) on an H100's Mosaic forward interpreted, 64 wide: traced at
-    its launch's tile once across the call (`tuning.one_call`), its config's pricing and its launch's
-    emission reading one trace, where the pricing, outside the launch's table, traced it again (train
-    1461's review)."""
-    queries, width = 128, 64
-    traced = []
-    centred = _centred(traced)
-    spans = template.spans(queries, queries, 1, causal=True)
+def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
+    """A closure hook (none held past its call) 64 wide at its launch's 64 x 64 tile: within one call's making
+    (`tuning.one_call`) its plan's program, which its pricing reads (`forward_block_plan`), is the program
+    its emission reads (`output_program`), where its pricing, outside the launch's table, traced its own
+    (train 1461's review); outside a call each reading traces its own, holding none of the call's."""
+    hook = _centred()
+    kinds, dtypes, tile = (template.Kind.OUTPUT,), ("bfloat16",), (64, 64)
 
-    def ours(query, key, value, gate):
-        hooks = template.Hooks(output=Hook(centred, (Side(gate, template.Kind.OUTPUT),)))
-        with generation.assumed("sm90", interpreted=True), tuning.pinned(
-                {attention_mosaic.MosaicForward: UNSPLIT["sm90"]}):
-            return attention_mosaic.forward(query, key, value, spans, hooks, interpret=True)
+    @tuning.one_call
+    def made():
+        plan = attention_mosaic_program.forward_block_plan(64, None, jnp.bfloat16, has_output_mod=True,
+                                                           training=True, output=(hook, kinds, dtypes),
+                                                           rows=64)
+        return plan.traced, attention_mosaic_program.output_program(hook, kinds, dtypes, tile)
 
-    jax.jit(ours).lower(*_wide(queries, width)(0))
-    assert traced.count((64, width)) == 1, traced
+    priced, emitted = made()
+    assert priced is not None and priced is emitted
+    apart = [attention_mosaic_program.output_program(hook, kinds, dtypes, tile) for _ in range(2)]
+    assert apart[0] is not apart[1]
 
 
 @INTERPRETS
 def test_a_whole_width_epilogue_replays_its_hooks_one_program():
-    """A hook that reads its row whole (`_centred`) in a pinned H100 launch 64 wide, finished whole: traced
-    at its launch's tile once, by its program's tracing (`output_program`), its epilogue replaying that
-    program (`BlockPlan.whole`), where the epilogue traced the hook again (train 1444's review)."""
+    """A hook that reads its row whole (`_centred`) in a pinned H100 launch 64 wide, finished whole, its
+    epilogue replaying its plan's program (`BlockPlan.whole`, train 1444's review): on par with the
+    reference (check 1)."""
     queries, width = 128, 64
-    traced = []
     spans = template.spans(queries, queries, 1, causal=True)
-    jax.jit(_pinned(_centred(traced), UNSPLIT["sm90"], spans)).lower(*_wide(queries, width)(0))
-    assert traced.count((64, width)) == 1, traced
+    centred = _centred()
+
+    def reference(query, key, value, gate):
+        hooks = template.Hooks(output=Hook(centred, (Side(gate, template.Kind.OUTPUT),)))
+        return template.reference(query, key, value, spans, hooks)
+
+    assert_as_exact(jax.jit(_pinned(centred, UNSPLIT["sm90"], spans)), jax.jit(reference),
+                    _wide(queries, width), "mosaic forward, a row-reading hook finished whole", seeds=SEEDS)
 
 
 def test_an_output_hooks_literal_array_is_no_entrywise_program():

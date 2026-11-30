@@ -224,12 +224,14 @@ def test_a_linear_maps_replicated_operand_takes_its_split_residuals_summed_cotan
 
 
 @pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("own_sum", [False, True], ids=["partial pullback", "pullback summing itself"])
 @pytest.mark.parametrize(("rows", "summed", "names"), [
     ([2.0 ** 127, 2.0 ** 127, -(2.0 ** 127), -(2.0 ** 127)], 0.0, (None,)),
     ([1.0, 2.0, 3.0, 4.0], 10.0, ("data",)),
     ([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 36.0, ("data", None))],
     ids=["cancelling", "named as the mesh", "nested in one named as the mesh"])
-def test_a_batched_linear_maps_shared_operand_sums_each_lane_across_devices_first(rows, summed, names):
+def test_a_batched_linear_maps_shared_operand_sums_each_lane_across_devices_first(rows, summed, names,
+                                                                                   own_sum):
     """A linear map `r · x` batched (`jax.vmap`, two lanes a device, a level of `names`, outermost first)
     over residuals a checked `shard_map` splits, `x` shared by the lanes and every device: each lane's
     cotangent of `x` summed across the devices before the lanes add (`generation._batched_pullback`), as the
@@ -237,16 +239,24 @@ def test_a_batched_linear_maps_shared_operand_sums_each_lane_across_devices_firs
     cancel to 0, where the lanes added first read `2^128` and `-2^128`, inf on each device, and their sum NaN
     (train 1511's review); and under a batch named as the mesh's axis, or an anonymous one within it,
     summed over the mesh's devices, not the batch's lanes, as the gradient of `Σ r` (train 1511's second
-    and third reviews)."""
+    and third reviews), whether the pullback returns each device's partial or sums it to `x`'s type itself
+    (`own_sum`, `sharding.summed_to`, as a scan's or a factored GEMM's does): its lanes mapped unnamed under
+    a name the mesh's axis bears, so its own sum reads the mesh's devices, where under the name it read the
+    lanes and the checked map refused it (batch 25's head review)."""
     from jax.sharding import AxisType, PartitionSpec as P
 
     from dew.nn.kernels.generation import linear_map
+    from dew.nn.sharding import summed_to
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
     residuals = jnp.asarray(rows, jnp.float32)[:, None]
 
+    def pullback(held, cotangent):
+        row, x = held
+        return summed_to(row * cotangent, x) if own_sum else row * cotangent
+
     def lane(row, x):
-        return linear_map(lambda row, x: row * x, lambda row, cotangent: row * cotangent, row, x)
+        return linear_map(lambda held, x: held[0] * x, pullback, (row, x), x)
 
     def scaled(rows, x):
         mapped = lane
@@ -258,6 +268,36 @@ def test_a_batched_linear_maps_shared_operand_sums_each_lane_across_devices_firs
     out, pull = jax.vjp(lambda x: local(residuals, x), jnp.ones((1,), jnp.float32))
     (pulled,) = pull(jnp.ones_like(out))
     np.testing.assert_array_equal(np.asarray(pulled), np.full((1,), summed, np.float32))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("split", [(True,), (True, False), (False, True)],
+                         ids=["split over the mesh", "nested in one split over it", "split within another"])
+def test_a_batch_split_over_the_mesh_pulls_back_each_devices_own_cotangent(split):
+    """A linear map (the identity) under batches (`jax.vmap`, two lanes each, outermost first) one of which
+    is split over the mesh's axis (`spmd_axis_name`, where `split` says), within a checked `shard_map` over
+    it, its moving operand split along it and distinct cotangents on each device: each device's gradient
+    its own cotangent, each level's lanes summed to their operand's type as the batch holds it, its lanes
+    together (`generation._batched_pullback`), where summed to one lane's, which a split batch types without
+    the mesh's axis, they summed the two devices' (the head review of batch 23's pullback)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.kernels.generation import linear_map
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+
+    def lane(x):
+        return linear_map(lambda _, x: x, lambda _, cotangent: cotangent, (), x)
+
+    mapped = lane
+    for spmd in reversed(split):
+        mapped = jax.vmap(mapped, spmd_axis_name="data" if spmd else None)
+    local = jax.shard_map(mapped, mesh=mesh, in_specs=P("data"), out_specs=P("data"))
+    shape = (4, *(2,) * (len(split) - 1), 3)
+    _, pull = jax.vjp(local, jnp.ones(shape, jnp.float32))
+    cotangent = jnp.arange(np.prod(shape), dtype=jnp.float32).reshape(shape)
+    (pulled,) = pull(cotangent)
+    np.testing.assert_array_equal(np.asarray(pulled), np.asarray(cotangent))
 
 
 def test_a_named_batchs_pullback_reads_its_lanes_name():
