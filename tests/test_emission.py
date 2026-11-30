@@ -1,6 +1,7 @@
 """A launch's work counted from its kernel's emission (`templates.emission`, row 5895): a step of its walk
 counted from its body, as each warpgroup runs it."""
 
+import collections
 import contextlib
 import dataclasses
 import math
@@ -405,6 +406,38 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
     assert [equation.params["cost_estimate"].transcendentals for equation in programs.equations(traced.jaxpr)
             if "cost_estimate" in equation.params] == [exponentials]
     assert compiles.count == 0, compiles.programs
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["launch-named", "unnamed"])
+def test_a_kernel_its_launch_names_is_counted_once_however_often_it_traces(named, monkeypatch):
+    """A kernel a launch names (`report.named`: its launch's digest in its name, the name one module goes by)
+    traced again (a planner's next candidate, a step retraced) reads the count its first trace made, its
+    estimate and its work the same (row 5556: a delta-scanned plan counted the same launches 176 times, 60 s
+    of its 868 s); one no launch names (a test's, a tool's) counted at each trace, as no name tells its
+    kernel's module apart."""
+    calls = []
+    counting = emission._launched
+
+    def launched(kernel, stated):
+        calls.append(kernel)
+        return counting(kernel, stated)
+
+    monkeypatch.setattr(emission, "_launched", launched)
+    monkeypatch.setattr(emission, "_COUNTED", collections.OrderedDict())
+
+    def body(x_ref, o_ref):
+        o_ref[...] = jnp.exp(x_ref[...])
+
+    launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          name="counted_once__l0000005556" if named else None)
+    counted = emission.costed(launch, Stated(steps=1, bytes_accessed=0))
+    traces = [jax.make_jaxpr(counted)(_ROW).jaxpr for _ in range(3)]
+    kernels = [next(equation for equation in programs.equations(traced) if "cost_estimate" in equation.params)
+               for traced in traces]
+    assert len(calls) == (1 if named else 3), calls
+    assert len({id(emission._body(kernel)) for kernel in kernels}) == 3
+    assert all(emission.work_of(kernel) == emission.work_of(kernels[0]) for kernel in kernels)
+    assert all(kernel.params["cost_estimate"] == kernels[0].params["cost_estimate"] for kernel in kernels)
 
 
 def test_a_launchs_cost_folds_a_bodys_64_bit_arithmetic_at_its_width():

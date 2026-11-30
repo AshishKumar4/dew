@@ -16,6 +16,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import threading
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import MappingProxyType
@@ -39,7 +40,7 @@ from jax.experimental.mosaic.gpu.mma import MMALayouts
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import inline_work, resources
+from dew.nn.kernels.templates import assembled, inline_work, resources
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -501,6 +502,8 @@ TRITON_FORMS: Mapping = {**{function: Work(exponentials=1) for function in APPRO
 """A Pallas Triton kernel's forms (`forms_of`): each special function one exponential an element, as a
 kernel of no measured forms; a correctly rounded fp32 division its native `div.rn.f32`
 (`division.triton_lowerings`, `IEEE_DIVISION`; row 12886)."""
+_FORMS_BY_KIND: Mapping = {**_KERNEL_FORMS, "triton": TRITON_FORMS}
+"""Each kernel forms table by its kind (`forms_of`'s), the name a count's key reads it by (`_count_key`)."""
 
 
 _FREE = frozenset({
@@ -2002,13 +2005,58 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
     rule's, `plgpu.kernel`'s) rewritten around it."""
     def rewritten(equation):
         if equation.primitive in (mpmd.mpmd_map_p, pallas_call.pallas_call_p):
-            launched = _LAUNCHED[_body(equation)] = _launched(equation, stated)
+            launched = _LAUNCHED[_body(equation)] = _counted_once(equation, stated)
             work = launched.work
             return equation.replace(params={**equation.params, "cost_estimate": _estimate(work)})
         return equation.replace(params={name: _filled(value, stated) if isinstance(value, jax_core.Jaxpr)
                                         else value for name, value in equation.params.items()})
 
     return jaxpr.replace(eqns=[rewritten(equation) for equation in jaxpr.eqns])
+
+
+def _counted_once(kernel, stated: Stated) -> "Launched":
+    """A kernel equation's count (`_launched`), once a process for a kernel its launch names
+    (`report.named`: the name its module goes by, one name one kernel, `report.kernel_bodies`) at one
+    statement, on one architecture its body lowers for: every later trace of the kernel (a planner's
+    candidates, a step traced again past a refusal or for its compile) reads it (`_COUNTED`). A kernel no
+    launch names, or a statement holding traced values, counted afresh."""
+    key = _count_key(kernel, stated)
+    if key is None:
+        return _launched(kernel, stated)
+    with _COUNTING:
+        if (found := _COUNTED.get(key)) is not None:
+            _COUNTED.move_to_end(key)
+            return found
+    # Counted outside the lock: a trace on another thread (a replay's, `report.lowered_aside`'s) counts its
+    # own meanwhile, the same count.
+    launched = _launched(kernel, stated)
+    with _COUNTING:
+        _COUNTED[key] = launched
+        while len(_COUNTED) > _COUNTED_MOST:
+            _COUNTED.popitem(last=False)
+    return launched
+
+
+def _count_key(kernel, stated: Stated) -> Hashable | None:
+    """What a kernel equation's count reads (`_launched`): its kernel by its launch's name for it, its body's
+    operands, grid, cluster and threads, its special functions' forms, the architecture it lowers for
+    (`generation.lowering_capability`) and its launch's statement; None where no launch names it or a
+    statement's value is traced."""
+    info = kernel.params.get("name_and_src_info")
+    name = kernel.params.get("name") if info is None else info.name
+    if not isinstance(name, str) or assembled.kernel_of(name)[1] is None:
+        return None
+    threads = kernel.params["meshes"][0].num_threads if kernel.primitive is mpmd.mpmd_map_p else None
+    forms = forms_of(kernel.params["compiler_params"])
+    key = (name, kernel.primitive.name, tuple(var.aval for var in _body(kernel).invars), _grid(kernel),
+           tuple(_cluster(kernel).items()), threads,
+           next((kind for kind, table in _FORMS_BY_KIND.items() if forms is table), None),
+           generation.lowering_capability(), stated)
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
 
 
 def launch_programs(kernel) -> int:
@@ -2157,6 +2205,15 @@ class Launched(NamedTuple):
 _LAUNCHED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, Launched]" = weakref.WeakKeyDictionary()
 """Each costed launch's count (`Launched`) by its kernel's body, as `_filled` counted it: a program a
 launch's lowering cache holds (`tuning.lowered_once`) answers with the body it traced once."""
+
+_COUNTED: "collections.OrderedDict[Hashable, Launched]" = collections.OrderedDict()
+"""Each launch-named kernel's count by what it reads (`_count_key`), shared by every trace of the kernel in a
+process (`_counted_once`), the least recently read past `_COUNTED_MOST` dropped: a planner tracing a step's
+candidates counted their same launches afresh each trace (row 5556: 176 counts took 60 s of a delta-scanned
+plan's 868 s and 109 took 59 s of a step-memory case's 213 s, ub9-prof3 at 29c42f3dc)."""
+_COUNTED_MOST = 4096
+_COUNTING = threading.Lock()
+"""`_COUNTED`'s guard: traces on several threads read and fill it."""
 
 
 def forms_of(compiler_params) -> Mapping | None:
