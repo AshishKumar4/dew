@@ -492,12 +492,21 @@ def analyzed(index: Index, region: Region):
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None
             ) -> RegionDecision:
-    """`region` of `index`'s body as `fused_program` decides it (`_takes`, held for its structure in the
-    context a kernel is chosen in, `_decided`, its trace-stable part `_base` where the caller has it):
-    whether it is fused, and whether the region without its prologue or without its epilogue could be
-    (`RegionDecision`). A caller weighing a region's variants itself (`regions`, `fewer`, `analyzed`)
-    reads the pass's rule by it, never a copy of it."""
-    return _decided(_identity(index.jaxpr, region), lambda: _takes(index, region), _base=_base)
+    """`region` of `index`'s body as `fused_program` decides it (`_takes`), held for the region's type and
+    context, lasting across processes where its key and fact reads are portable (`fusion_prices`).
+    Its variants are weighed by the same rule, without copying the selection policy."""
+    identity = _identity(index.jaxpr, region)
+    context = choice_context_of(_base)
+    prologue = tuple(place in region.prologue for place in region.replayed)
+
+    def weighed() -> RegionDecision:
+        from dew.algebra import fusion_prices
+
+        # Its probes' routes are no program's: a report collects the calls a program runs.
+        with generation.routes(alone=True):
+            return fusion_prices.kept(index, region, identity, context, lambda: _takes(index, region))
+
+    return _cache.holding(_held, (identity, prologue, context), weighed, DECISIONS_HELD)
 
 
 def taken(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None) -> Region | None:
@@ -722,17 +731,6 @@ def _identity(jaxpr: jcore.Jaxpr, region: Region) -> Hashable:
 
     return program.structure_of(region.inputs, [jaxpr.eqns[place] for place in region.replayed],
                                 region.outputs)
-
-
-def _decided(identity: Hashable, decide: Callable[[], RegionDecision], *,
-             _base: tuple[Hashable, Hashable] | None = None) -> RegionDecision:
-    """A region's decision (`decide`), weighed once for its structure (`_identity`) in the context a kernel
-    is chosen in (`choice_context`), held with the facts its probes read (`_cache.holding`)."""
-    def weighed() -> RegionDecision:
-        # Its probes' routes are no program's: the routes a block collects are the kernels it runs.
-        with generation.routes(alone=True):
-            return decide()
-    return _cache.holding(_held, (identity, choice_context_of(_base)), weighed, DECISIONS_HELD)
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:

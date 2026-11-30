@@ -3,6 +3,7 @@ their elementwise producers and consumers fused into the GEMM template's prologu
 compile-time pass, where the template takes the product and its price says fused wins. Every program
 computes what it does as written, its gradients too, whatever the pass fuses."""
 
+import collections
 import contextlib
 import functools
 
@@ -870,6 +871,59 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
         with _facts.recording() as outer, _facts.recording() as warm:
             step.trace(*operands)
     assert cold and set(warm) >= set(cold) and set(outer) >= set(cold), (cold, warm)
+
+
+def test_a_sealed_product_price_reloads_from_the_store_and_replays_its_reads(tmp_path, monkeypatch):
+    from dew.algebra import fusion, fusion_prices
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import report
+
+    # Exercise the production store also in developer installs with no wheel seal. Selection still uses
+    # the real solver, and the callback still builds the complete durable key.
+    monkeypatch.setattr(report, "_sealed_key", lambda key: repr(key()))
+    monkeypatch.setattr(fusion, "_held", collections.OrderedDict())
+    monkeypatch.setattr(tuning, "_CHOICES", {})
+    original = fusion.analyzed
+    weighed = 0
+
+    def counted(*args):
+        nonlocal weighed
+        weighed += 1
+        return original(*args)
+
+    monkeypatch.setattr(fusion, "analyzed", counted)
+
+    def lowered():
+        def projection(x, w):
+            dot = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+            return dot.astype(jnp.bfloat16)
+
+        operands = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
+        body = jax.make_jaxpr(projection)(*operands)
+        index = fusion.Index(body)
+        product = fusion.regions(index)[0]
+        with _facts.recording() as reads:
+            return fusion.decided(index, product), reads
+
+    with generation.assumed("sm90"), tuning.verdicts_kept_in(tmp_path):
+        cold, reads = lowered()
+        assert weighed == 1 and cold.taken and cold.analysis is not None and reads
+        fusion._held.clear()
+        tuning._CHOICES.clear()
+        warm, replayed = lowered()
+        assert warm == cold and weighed == 1
+        assert {key: read[1] for key, read in replayed.items()} == {key: read[1] for key, read in reads.items()}
+        assert warm.analysis.launch is None or isinstance(warm.analysis.launch.choice, generation.Choice)
+
+        # A refusal reader is re-asked independently of its process or the context object's identity.
+        held = fusion_prices._storable(reads)
+        assert held is not None
+        launch = next(args[0] for name, args, _ in held if name.endswith(".refusals_of"))
+        with report.reading(((launch, "old config", frozenset({("old kernel", None)})),)):
+            assert fusion_prices._restored((tuple(cold), held)) is None
+        with generation.chosen(grouped_matmul="xla"):
+            forced, _ = lowered()
+        assert weighed == 2 and not forced.taken
 
 
 def _template_routes(trace) -> list:
