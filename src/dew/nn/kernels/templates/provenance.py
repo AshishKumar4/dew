@@ -283,6 +283,11 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
     if (inner := programs.called(equation)) is not None:
         # A call (a jit's, a custom rule's, a custom batching's): its program on its operands one for one.
         return _propagated(inner, given, found, facts)
+    if primitive is lax.optimization_barrier_p:
+        # Its operands themselves, one for one: the barrier orders, it holds each value as it is (its
+        # lowering's, Mosaic GPU's), so a load's layout reaches the atomic add after it (Train 1536's review,
+        # F5: an sm80 accumulator's sum barriered before its add raised `Unpriced`).
+        return list(given)
     return facts.leaf(equation, given, hint)
 
 

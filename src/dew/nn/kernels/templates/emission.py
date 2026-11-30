@@ -676,6 +676,41 @@ def _words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset
     return math.ceil(math.prod(aval.shape) * itemsize / (4 * threads))
 
 
+def _in_place(equation, dying: set, words: Callable) -> int:
+    """The registers `equation`'s outputs take of operands it reads for the last time (`dying`), which its
+    lowering writes in place: an element-wise operation's output an operand's of its shape, a register at a
+    time as Mosaic GPU's fragmented arrays compute it (each register read before its own is written, so a
+    chain of them holds one array, row 14187: a forward's scaled logits and their centred copy, 128
+    registers a thread each at 64 x 256, read as both held); a warpgroup accumulator's read its ref's own
+    registers (`wgmma_accumulator_deref`: the fragments its products wrote, handed back)."""
+    primitive = equation.primitive
+    if primitive is gpu.wgmma_accumulator_deref_p:
+        return sum(words(atom) for atom in equation.invars if atom in dying)
+    if primitive not in _ELEMENTWISE or len(equation.outvars) != 1:
+        return 0
+    shape = getattr(equation.outvars[0].aval, "shape", ())
+    if not shape:
+        return 0
+    reused = max((words(atom) for atom in equation.invars
+                  if atom in dying and getattr(atom.aval, "shape", ()) == shape), default=0)
+    return min(reused, words(equation.outvars[0]))
+
+
+def _ahead(equation, words: Callable) -> int:
+    """The registers of the operand fragments an mma.sync product's issuer has loaded ahead while the product
+    reads its own (`mosaic_sm80.MmaIssuer.operand_steps_ahead`: the next instruction's slices loaded before the
+    current one's finish, CUTLASS's warp-level k-iterations), held beside them: as many of each register
+    operand as it loads ahead (row 14187: an sm80 dQ walk's fragments read as dying at their products, which
+    ptxas's schedule holds ahead of them); none for another product."""
+    if equation.primitive is not gpu.mma_p:
+        return 0
+    # Its issuer, mma.sync's (deferred: the bundles import this module).
+    from dew.nn.kernels.templates.mosaic_sm80 import MmaIssuer
+
+    return MmaIssuer.operand_steps_ahead * sum(words(atom) for atom in equation.invars[1:3]
+                                         if isinstance(atom, jax_core.Var))
+
+
 class _View(NamedTuple):
     """A view of a device buffer as a store into it lays out its elements: its `shape` and element
     `strides`, and the byte offsets within an L2 sector its origin may take (`origins`)."""
@@ -1156,7 +1191,11 @@ class _Counting:
                 self.around = around
             made = sum(words(variable) for variable in equation.outvars
                        if not isinstance(variable, jax_core.DropVar))
-            self.peak = max(self.peak, around + holding + made)
+            # Its outputs in the registers of operands it reads for the last time where its lowering writes
+            # them in place (`_in_place`), and the operand fragments its issuer loads ahead of a product
+            # (`_ahead`), held beside it.
+            self.peak = max(self.peak, around + holding + made - _in_place(equation, dying, words)
+                            + _ahead(equation, words))
             holding += sum(words(variable) for variable in equation.outvars
                            if last.get(variable, -1) > at)
             holding -= sum(words(atom) for atom in dying)
