@@ -639,35 +639,29 @@ def _reuse() -> tuple[RuleFamily, ...]:
     above the narrowest float's least normal power, so no flushing lane reads it as zero), and either the
     divisor is at least 1 (`floor >= 0`, so `0 < |1/y| <= 1` can never overflow any finite dividend `a`) or
     the dividend's bound with the reciprocal's stays under the reach."""
-    a, u, w, v, one, t, r = vars_("a u w v one t r", Term)
-    axes, extent = vars_("axes extent", Vec[i64])
-    divided, inverted, rooted, reciprocal, multiplied, made, laid, inv = vars_(
-        "divided inverted rooted reciprocal multiplied made laid inv", i64)
+    a, y, v, one, t, r = vars_("a y v one t r", Term)
+    extent = var("extent", Vec[i64])
+    divided, inverted, rooted, reciprocal, multiplied, laid, inv = vars_(
+        "divided inverted rooted reciprocal multiplied laid inv", i64)
     floor, bound, held, reached, lowest = vars_("floor bound held reached lowest", i64)
     common = (eq(reached).to(reach()), eq(lowest).to(least()), eq(multiplied).to(stock("mul")),
               plain(divided), eq(shape(a)).to(shape(t)))
     # A divisor's reciprocal is a normal finite float (above least normal and under reach).
     normal = (i64(0) - floor <= reached, lowest <= i64(0) - bound - 1)
-    reciprocals = []
-    makers = (u.binary("max", w, made), u.binary("add", w, made), u.reduce("sum", axes, made),
-              u.clamp(w, v))
+    # Range facts, not the divisor's producer, admit reciprocal reuse.
+    divisor = (eq(floor).to(log2_floor(y)), eq(bound).to(log2_bound(y)))
+    held_forms = ((eq(r).to(one.binary("div", y, inverted)), unit(one), plain(inverted)),
+                  (eq(inv).to(stock("reciprocal")), eq(r).to(y.unary("integer_pow", inv))))
     r_laid = r.shaped("broadcast_in_dim", laid)
-    for y in makers:
-        held_forms = ((eq(r).to(one.binary("div", y, inverted)), unit(one), plain(inverted)),
-                      (eq(inv).to(stock("reciprocal")), eq(r).to(y.unary("integer_pow", inv))))
-        for observed in held_forms:
-            for dividend_guard in ((eq(held).to(log2_bound(a)), held - floor <= reached), (i64(0) <= floor,)):
-                divisor = (eq(floor).to(log2_floor(y)), eq(bound).to(log2_bound(y)))
-                reciprocals += [
-                    rule(eq(t).to(a.binary("div", y, divided)), *observed, eq(shape(r)).to(shape(t)),
-                         *divisor, *common, *normal, *dividend_guard).then(
-                        union(t).with_(a.binary("mul", r, multiplied))),
-                    rule(eq(t).to(a.binary("div", y.shaped("broadcast_in_dim", laid), divided)),
-                         *observed, eq(shape(r)).to(shape(y)),
-                         eq(extent).to(shape(y.shaped("broadcast_in_dim", laid))),
-                         *divisor, *common, *normal, *dividend_guard).then(
-                        union(t).with_(a.binary("mul", r_laid, multiplied)), set_(shape(r_laid)).to(extent)),
-                ]
+    dividend = ((eq(held).to(log2_bound(a)), held - floor <= reached), (i64(0) <= floor,))
+    reciprocals = tuple(rewritten for observed in held_forms for guarded in dividend for rewritten in (
+        rule(eq(t).to(a.binary("div", y, divided)), *observed, eq(shape(r)).to(shape(t)),
+             *divisor, *common, *normal, *guarded).then(union(t).with_(a.binary("mul", r, multiplied))),
+        rule(eq(t).to(a.binary("div", y.shaped("broadcast_in_dim", laid), divided)),
+             *observed, eq(shape(r)).to(shape(y)), eq(extent).to(shape(y.shaped("broadcast_in_dim", laid))),
+             *divisor, *common, *normal, *guarded).then(
+            union(t).with_(a.binary("mul", r_laid, multiplied)), set_(shape(r_laid)).to(extent)),
+    ))
     inv_v = v.unary("integer_pow", inv)
     inv_laid = inv_v.shaped("broadcast_in_dim", laid)
     hoisted_reciprocals = [
@@ -678,7 +672,7 @@ def _reuse() -> tuple[RuleFamily, ...]:
             *dividend_guard).then(
             union(t).with_(a.binary("mul", inv_laid, multiplied)),
             set_(shape(inv_laid)).to(extent))
-        for dividend_guard in ((eq(held).to(log2_bound(a)), held - floor <= reached), (i64(0) <= floor,))
+        for dividend_guard in dividend
     ]
     rsq = v.unary("rsqrt", reciprocal)
     rsq_laid = rsq.shaped("broadcast_in_dim", laid)
@@ -707,7 +701,7 @@ def _reuse() -> tuple[RuleFamily, ...]:
                 union(t).with_(a.binary("mul", rsq_laid, multiplied)), set_(shape(rsq_laid)).to(extent)),
         ]
     return (
-        RuleFamily("a quotient by a value whose reciprocal the program holds", tuple(reciprocals),
+        RuleFamily("a quotient by a value whose reciprocal the program holds", reciprocals,
                    (lambda a, y: a / jnp.maximum(y, 1e-3), lambda a, y: a * (1 / jnp.maximum(y, 1e-3)),
                     _FLOORED)),
         RuleFamily("a quotient by a broadcast divisor hoisted to a reciprocal product",
