@@ -543,3 +543,28 @@ def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
     with generation.assumed("sm100"):
         program = jax.make_jaxpr(gradient)(shaped((256, 256), jnp.bfloat16), shaped((256, 256), jnp.bfloat16))
     assert _launched(program) == [(1, paired.cluster)]
+
+
+def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
+    """A dense kernel gradient split over its depth (the 4B key projection's, three runs at 128 x 256 on a
+    GH200, M-NG-90) states its runs' group tables as constants of its launch (`row_tiles.static`): every
+    operand its Mosaic GPU launch takes is the call's own or a constant, none computed beside it, where traced
+    its tables took a sort and a fused reduction of 2.4 us beside a 62 us kernel."""
+    import jax.extend.core as jcore
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+
+    split = functools.partial(
+        mosaic_gpu.tgmm, group_sizes=jnp.asarray([8192], jnp.int32), out_dtype=jnp.float32,
+        multiprocessors=132, dense=True,
+        tiles=tiling.Tiles(128, 256, 64, 4, 4, warpgroups=2, cluster=2, family="wgmma", splits=3))
+    with generation.assumed("sm90"):
+        program = jax.make_jaxpr(split)(jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16),
+                                        jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16))
+    flat = programs.flattened(program.jaxpr)[0]
+    given = {*flat.invars, *flat.constvars}
+    (launch,) = (eqn for eqn in flat.eqns if eqn.primitive.name == "mpmd_map")
+    computed = [var for var in launch.invars if not isinstance(var, jcore.Literal) and var not in given]
+    assert not computed, computed
+

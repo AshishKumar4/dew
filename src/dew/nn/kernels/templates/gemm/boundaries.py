@@ -5,8 +5,10 @@ groups' rows its first and last steps hold zeroed (`zero_neighbours_of`), by its
 
 import functools
 import math
+from collections.abc import Callable
 
-from jax import numpy as jnp
+import jax
+from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels.templates import copies, mosaic, swizzling
@@ -79,7 +81,7 @@ def _rewritten_stage(family: mosaic.Family, starts_gmem, ends_gmem, block_k: int
 
 
 def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, steps, block_k: int, *,
-                       aligned_skip: bool = False):
+                       aligned_skip: bool = False, slab: Callable | None = None):
     """In a group's first and last steps, zero each of `refs` (`[block_k, columns]` stages, each one swizzled
     row wide, so one holds a thread's few registers whatever the tile's width; each with whether it is held,
     None where always) on the rows a neighbouring group holds, by selection; whether `step` is either.
@@ -88,7 +90,11 @@ def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, s
     holds no neighbour's rows and is left as loaded: GPT-OSS-120B's 256-row groups at 64-row steps zeroed
     two of their four (3.18 ms against 2.52, DBG2295-BAND1). Two consumers zero as before: their zeroing is
     where they meet, and skipping it at aligned edges ran slower on DeepSeek-V3's and Kimi Linear's kernel
-    gradients (DBG2295-FACTOR1), for a reason not established."""
+    gradients (DBG2295-FACTOR1), for a reason not established. With `slab` (the rows of a ref's dtype its
+    layout's tile holds, `row_tiles.row_unit`: a core holding its values in scratch memory, Mosaic TPU's
+    VMEM), each ref is zeroed a slab of those rows at a time over the slabs the neighbour's rows reach, so its
+    rows' indices, mask and selection are a slab's: selected whole, a TPU's 512 x 512 x 1024 grouped kernel
+    gradient held up to 0.48 MiB of them past its statement (row 14327, probe/gemm-40-v4)."""
     first_row, start, end = bounds
     first, last = step == 0, step == steps - 1
     # The group's first row in its first step, and its last row in its last.
@@ -97,18 +103,32 @@ def zero_neighbours_of(family: mosaic.Issuer, refs: list, step, bounds: tuple, s
         first = first & (lead != 0)
         last = last & (tail != block_k - 1)
 
-    def zero(kept):
+    def selected(ref, kept, at: jax.Array | int = 0) -> None:
+        values = family.tile_of(ref)
+        rows = family.iota((values.shape[0], values.shape[1]), 0) + at
+        ref[...] = jnp.where(kept(rows), values, jnp.zeros_like(values))
+
+    def zero(kept, reached: tuple):
+        # `reached`: the first and past-last rows the neighbour holds, which a slab's walk covers.
         for ref, held in refs:
             def zeroed(ref=ref):
-                values = family.tile_of(ref)
-                rows = family.iota((values.shape[0], values.shape[1]), 0)
-                ref[...] = jnp.where(kept(rows), values, jnp.zeros_like(values))
+                if slab is None:
+                    selected(ref, kept)
+                    return
+                unit = slab(ref.dtype)
+
+                def one(index, carry):
+                    at = pl.multiple_of(index * unit, unit)
+                    selected(ref.at[pl.ds(at, unit)], kept, at)
+                    return carry
+
+                lax.fori_loop(reached[0] // unit, -(-reached[1] // unit), one, 0)
 
             if held is None:
                 zeroed()
             else:
                 pl.when(held)(zeroed)
 
-    pl.when(first)(lambda: zero(lambda rows: rows >= lead))
-    pl.when(last)(lambda: zero(lambda rows: rows <= tail))
+    pl.when(first)(lambda: zero(lambda rows: rows >= lead, (0, lead)))
+    pl.when(last)(lambda: zero(lambda rows: rows <= tail, (tail + 1, block_k)))
     return first | last

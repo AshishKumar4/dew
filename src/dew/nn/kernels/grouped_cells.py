@@ -372,13 +372,24 @@ BEHIND = {
              "projections at 8192 tokens)"),
     'sm89': ("M-FS-34 / LF-P0-sm89-l4 (an L4, main 45131ca01, XLA tuned on the GPU): the template 1.211x, "
              "1.445x and 1.214x XLA's dot (forward, input and kernel gradient, medians of 13 projections at "
-             "8192 tokens)"),
-    'v5e': ("row 10152's TPU GEMM cells (a Colab TPU v5e, main fca8874a26, JAX 0.12.0.1.post142, "
-            "jobs/tpu10152/out4: wall medians of 120 template and 240 XLA calls): the template behind XLA's "
-            "dot at every one of Qwen3.5-4B's up, down and key projections at 8192 tokens, 1.573x/1.253x/"
-            "1.421x forward, 1.252x/1.566x/1.813x input gradient, 1.390x/1.399x/1.226x kernel gradient")}
-"""The generations whose dense products the template runs behind XLA's dot at every kind, by kind alone
-(their receipts' cells too noisy to part, spreads to 28%, or every cell behind), each with its receipt."""
+             "8192 tokens)")}
+"""The generations whose dense products the template runs behind XLA's dot at every kind, by kind alone,
+each with its receipt: each times the scoreboard's 13 projections (`PROJECTIONS`), as a scoreboard's kinds
+are (`Scoreboard.winner`), its cells too noisy to part (spreads to 28%)."""
+
+M_10152_V5E = ("row 10152's TPU GEMM cells (a Colab TPU v5e, main fca8874a26, JAX 0.12.0.1.post142, "
+               "jobs/tpu10152/out4: wall medians of 120 template and 240 XLA calls at 8192 tokens, "
+               "tools/timing_cases.py's dense products: bf16 forward and input gradient, the kernel gradient "
+               "into fp32)")
+V5E_TIMED = {
+    Made.FORWARD: {(2560, 9216): 1.573, (9216, 2560): 1.253, (2560, 1024): 1.421},
+    Made.INPUT_GRADIENT: {(2560, 9216): 1.252, (9216, 2560): 1.566, (2560, 1024): 1.813},
+    Made.KERNEL_GRADIENT: {(2560, 9216): 1.390, (9216, 2560): 1.399, (2560, 1024): 1.226}}
+"""A TPU v5e's dense products its receipt timed (`M_10152_V5E`), the template's time over XLA's dot's by
+what each makes and its matrix `[in, out]`: Qwen3.5-4B's up, down and key projections at 8,192 tokens, each
+a cell of its own XLA's dot holds over the rows timed; a product it did not time (another matrix, those at
+other rows, another arithmetic) takes the template (kernel-templates.md §7: a receipt is evidence for the
+shapes it measured; train 1536's review F3, where these three had declared every v5e dense kind XLA's)."""
 
 M_EM_2 = ("M-EM-2 (A100-SXM4-40GB at 1095 MHz, base/kernels 59b96a9b4c2, 400 role-swapped pairs, A/A within "
           "0.993-1.008): the template 1.07x CUTLASS's time, geomean of 5 grouped MoE rows (Qwen3-30B-A3B up "
@@ -440,11 +451,15 @@ writes their output (`MEASURED`)."""
 
 
 def timings() -> tuple[Timing, ...]:
-    """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), the normed projections'
-    (`NORMED`), the epilogued ones' (`EPILOGUED`) and each scoreboard's (`SCOREBOARDS`), the one source
-    `MEASURED` and `grouped_matmul.DECLARED` both read."""
+    """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), a TPU v5e's (`V5E_TIMED`), the
+    normed projections' (`NORMED`), the epilogued ones' (`EPILOGUED`) and each scoreboard's (`SCOREBOARDS`),
+    the one source `MEASURED` and `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
+            *(Timing('v5e', made, matrix, Timed(frozenset(ratios), 8192, 8192, stored=STORED[made]),
+                     TEMPLATE if ratio <= 1 else REFERENCE,
+                     f"{M_10152_V5E}: the template {ratio:.3f}x XLA's dot")
+              for made, ratios in V5E_TIMED.items() for matrix, ratio in ratios.items()),
             *(Timing(generation, made, matrix, timed, TEMPLATE, evidence, formed=True)
               for timed, evidence, generations in NORMED for generation in generations
               for made in (Made.FORWARD, Made.KERNEL_GRADIENT) for matrix in sorted(timed.matrices)),
