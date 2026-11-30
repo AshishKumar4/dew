@@ -6,7 +6,7 @@ its matrix instructions), evaluates special-function exponentials and does fp32 
 longest unit's at its rate (`walked`, ties broken by the units in series, `dew.algebra.cost.Walk`). The tensor
 cores' rate is the generation's (`GpuTarget.tensor_rate`), the vector and special-function rates its
 architecture's (`generation.Architecture.vector_per_clock`, `exponentials_per_clock`), shared memory's its
-multiprocessor's (`generation.Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
+multiprocessor's (`Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
 (bible §6: configs are derived); the derivation prices a form a template's algebra takes by it
 (`dew.algebra.derive`, `dew.algebra.carry`)."""
 
@@ -54,20 +54,18 @@ class Stated:
     its sequences), the trips its data decides, which the count multiplies a step's work by; the bytes it
     reads and writes where it reads a part of a buffer (`bytes_accessed`: a laid recurrence's operand at the
     extent it reads), None where they are each buffer its body touches once, which its count finds
-    (`emission.Emitted.touched`; audit C3, row 14238: a statement of its arrays left a backward's row
+    (`emitted.Emitted.touched`; audit C3, row 14238: a statement of its arrays left a backward's row
     statistics unpriced); the most steps one of its programs walks (`longest`, its critical path) where its
     programs walk unequal shares (a causal walk's tiles), None where each walks their mean; the output tiles a
     persistent launch's programs visit together (`tiles`, `persistent.tiled`'s), each role's work a tile its
-    visit's (`emission.Role.tiled`), None where each program visits one; and the steps of `steps` whose
+    visit's (`emitted.Role.tiled`), None where each program visits one; and the steps of `steps` whose
     consumer's share issues its products (`issued`: a share past its group's rows issues none,
     `mosaic.Issuer.issued_unless`), the work under that predicate counted that many steps, the rest every
     step, None where every share issues (row 14227); and the share of `steps` each segment of a walking
     warpgroup's walk takes (`segments`, in the order its body walks them, each an equal run of its loops: a
-    causal walk's tiles it sees whole, then its masked ones, `emission.Emitted.stepped`), None where its
+    causal walk's tiles it sees whole, then its masked ones, `emitted.Emitted.stepped`), None where its
     loops step alike, their mean (row 14308: a causal forward's masked loop, a step in 32 of its walk, was
-    counted as half of it); and the issue slots its walks' own control takes beside its body's arithmetic
-    and products (`control`, `Work.control`: its family's measured instructions a step,
-    `mosaic.Family.step_control`, every walking warp's and its producer's), None where unmeasured."""
+    counted as half of it)."""
 
     steps: float
     bytes_accessed: int | None = None
@@ -75,7 +73,6 @@ class Stated:
     tiles: float | None = None
     issued: float | None = None
     segments: tuple[float, ...] | None = None
-    control: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -264,11 +261,12 @@ class Work:
     control: float = 0.0
     """The instructions a body's warps issue that compute on no unit `units` prices, a lane's slot each (32 a
     warp's instruction), issue slots alone (`issued`): a warpgroup product's tensor-core instructions, each of
-    its warps issuing each (`emission._product`), and its walks' own control, their loops', their rings'
-    waits and arrivals and their products' fences, descriptors and waits, as a launch states it
-    (`Stated.control`; row 14308: a GH200 forward's consumer warp issued 79 of them a step beside its 16
-    HGMMAs, M-NA-41's executed SASS), and its reductions into global memory, whose L2 requests are their own
-    unit's (`global_reductions`)."""
+    its warps issuing each (`emission._product`), and its walks' own control, their loops' trips, their
+    rings' waits and arrivals, their copies and their products' calls, descriptors and waits, each primitive's
+    instructions as its architecture lowers it (`multiprocessor.Control`, `emission._Counting.controlled`; row
+    14322: a GH200 forward's consumer warp issued 66 to 83 of them a step beside its arithmetic and HGMMAs,
+    M-FS-121b's executed SASS), and its reductions into global memory, whose L2 requests are their own unit's
+    (`global_reductions`)."""
     chains: tuple[Chain, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
 
     def __add__(self, other: "Work") -> "Work":

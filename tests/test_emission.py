@@ -18,7 +18,7 @@ from reference_error import ahead_arm
 
 from dew.nn import precision, programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm100, persistent, swizzling
+from dew.nn.kernels.templates import cost, emission, emitted, mosaic, mosaic_sm100, persistent, swizzling
 from dew.nn.kernels.templates.cost import Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -45,7 +45,7 @@ def _walked(work):
     return lambda row, trips: lax.fori_loop(0, trips, step, row)
 
 
-def _emitted(fn, *args) -> emission.Emitted:
+def _emitted(fn, *args) -> emitted.Emitted:
     """`fn` counted as each of two warpgroups along `wg` runs it."""
     return emission.emitted(jax.make_jaxpr(fn, axis_env=[("wg", 2)])(*args), 2, "wg")
 
@@ -683,7 +683,7 @@ def test_a_walks_serial_loops_compose_their_paths_before_their_mean():
     round trip each take one a step (80.1 ns on a GH200), not half of one (base review 1e0a501f0 F2)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     segment = cost.Work(chains=(cost.Chain(barriers=1),))
-    role = emission.Role(cost.Work(), (segment, segment))
+    role = emitted.Role(cost.Work(), (segment, segment))
     assert role.step(lambda work: cost.chained(work, target)) == target.barrier_seconds
 
 
@@ -704,22 +704,95 @@ def test_a_launch_stating_its_walks_segments_takes_each_segments_loops_at_its_sh
         emission.emitted(jaxpr, 2, "wg", segments=(0.5, 0.25, 0.25))
 
 
-def test_a_launchs_stated_control_issues_beside_its_bodys_instructions():
-    """A launch's walks' control as it states it (`Stated.control`: its family's measured instructions a step,
-    every walking warp's and its producer's, row 14308) takes issue slots beside what its body issues, none
-    of its units' seconds but the schedulers'."""
-    def body(row, out, staged):
-        staged[...] = jnp.exp(row[...])
-        out[...] = staged[...]
+@pytest.mark.parametrize(("name", "measured"), [("sm90", True), ("sm80", False)])
+def test_a_walks_control_primitives_issue_as_their_architecture_lowers_them(name, measured):
+    """Each control primitive a walk issues takes the instructions a warp its architecture's lowering emits
+    (`Architecture.control`, row 14322: a GH200's executed SASS read primitive by primitive), every warp of
+    its warpgroup each: a step's wait on the ring slot its counter picks with that slot's turn, its product's
+    call with both operands' descriptors formed from their slots and each advanced to its call's three further
+    instructions, the product's wait, its slot's release and the loop's trip; the walk's prologue fence and
+    a wait on a barrier of its own, no slot picked, at the wait's own instructions. A device whose SASS no
+    count has read (an A100's) issues none of them, its products' instructions alone."""
+    def body(out_gmem, a, b, full, empty, once):
+        del out_gmem
+        plgpu.commit_smem()
+        plgpu.barrier_wait(once)
 
-    launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32)])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
-                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
-    plain = emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0))
-    stated = emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0, control=4096.0))
-    assert (stated.control - plain.control, cost.issued(stated) - cost.issued(plain)) == (4096.0, 4096.0)
-    assert dataclasses.replace(stated, control=plain.control, issue_excess=plain.issue_excess) == plain
+        def scope(acc):
+            def step(index, carry):
+                slot = lax.rem(index, 2)
+                plgpu.barrier_wait(full.at[slot])
+                plgpu.wgmma(acc, a.at[slot], b.at[slot])
+                plgpu.wgmma_wait(0)
+                plgpu.barrier_arrive(empty.at[slot])
+                return carry
+
+            # Trips its data decides: a while's, whose trip the count takes once where it stands.
+            lax.fori_loop(0, lax.axis_index("wg") + 8, step, 0)
+
+        swizzling.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+        plgpu.SMEM((2, 64, 64), jnp.bfloat16, transforms=_SWIZZLED),
+        plgpu.SMEM((2, 64, 128), jnp.bfloat16, transforms=_SWIZZLED),
+        plgpu.Barrier(num_barriers=2), plgpu.Barrier(num_arrivals=1, num_barriers=2), plgpu.Barrier()])
+    with generation.assumed(name):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+        control = generation.lowering_architecture().control
+    products = 128 * 4
+    assert (control is not None) == measured
+    if control is None:
+        assert role.fixed.control == products, role
+        return
+    step = (control.wait + control.turn + control.product + 2 * (control.descriptor + 3 * control.advance)
+            + control.retire + control.arrival + control.trip)
+    assert role.fixed.control == products + 128 * (control.commit + control.wait + step), role
+
+
+@pytest.mark.parametrize(("unroll", "edges"), [(1, 8), (2, 4), (True, 0)])
+def test_a_rolled_scans_back_edges_issue_and_a_whole_unrolled_ones_none(unroll, edges):
+    """A scan its lowering keeps a loop branches back once a rolled trip (`Control.trip`, Hopper's): eight
+    trips one a rolled trip eight back edges, two a rolled trip four, unrolled whole none, every warp of its
+    warpgroup each; its body's own work the same however it rolls (the review of K01-95: a scan's back
+    edges went uncounted)."""
+    def body(out_gmem, staged):
+        del out_gmem
+
+        def step(index, carry):
+            staged[...] = staged[...] + 1.0
+            return carry
+
+        lax.fori_loop(0, 8, step, 0, unroll=unroll)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+        control = generation.lowering_architecture().control
+    assert role.fixed.control == edges * control.trip * 128, role
+
+
+def test_a_barriered_value_holds_its_operands_registers_and_dies_at_its_last_reader():
+    """A value an optimization barrier hands on is its operand's registers (`emission._ALIASES`), released at
+    the barrier's output's last reader: a 64 x 128 fp32 tile loaded, barriered and stored, then another
+    loaded and stored, holds one tile at most, 64 registers a thread, as the same walk unbarriered does (the
+    review of K01-95: the operand, read last by the barrier, held to the end beside the next tile); a store's
+    old value, which no equation reads, none (row 14187: each store read as a second tile)."""
+    def live(barriered: bool) -> int:
+        def body(out_gmem, first, second):
+            del out_gmem
+            tile = first[...]
+            second[...] = lax.optimization_barrier(tile) if barriered else tile
+            first[...] = second[...] * 2.0
+
+        kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                              scratch_types=[plgpu.SMEM((64, 128), jnp.float32)] * 2)
+        with generation.assumed("sm90"):
+            (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg",
+                                       forms=emission.APPROXIMATE_FORMS).roles
+        return role.live
+
+    assert live(barriered=True) == live(barriered=False) == 64 * 128 // 128
 
 
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
@@ -767,8 +840,8 @@ def test_a_launch_carries_each_warpgroups_paths_its_steps_times():
     keeps them (base review 1e0a501f0 F3)."""
     waits = cost.Chain(barriers=4)
     stepping = cost.Chain(products=1, columns=128)
-    roles = (emission.Role(cost.Work(chains=(waits,)), (cost.Work(chains=(stepping,)),)),)
-    assert emission.Emitted(roles).paths(8) == (cost.Chain(products=8, columns=1024, barriers=4),)
+    roles = (emitted.Role(cost.Work(chains=(waits,)), (cost.Work(chains=(stepping,)),)),)
+    assert emitted.Emitted(roles).paths(8) == (cost.Chain(products=8, columns=1024, barriers=4),)
 
 
 _SWIZZLED = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))
@@ -1613,9 +1686,9 @@ def test_a_walks_issue_latency_follows_the_warps_its_steps_spread_over():
 
 def test_a_launch_states_the_residency_its_plan_compiled_it_for():
     """A Mosaic GPU launch compiled for two programs a multiprocessor (`mosaic.compiler_params(resident=2)`,
-    its `min_blocks_per_sm`) states it (`emission.resident_of`), and a program's launches price at it by
-    default (`emission.launches_seconds`): a grid of two programs a GH200 multiprocessor, issue-bound, prices
-    as one wave of two, apart from two waves of one; one compiled for none states one (row 4123: the KDA
+    its `min_blocks_per_sm`) states it (`emission.resident_of`), at which its launch prices
+    (`cost.launch_seconds`): a grid of two programs a GH200 multiprocessor, issue-bound, prices as one wave
+    of two, apart from two waves of one; one compiled for none states one (row 4123: the KDA
     recurrence's launches priced at one resident where their plans ran two, M-FS-73b's join median 0.65
     against 0.78 at their plans')."""
     from dew.nn.kernels.templates import mosaic as mosaic_templates
@@ -1631,12 +1704,11 @@ def test_a_launch_states_the_residency_its_plan_compiled_it_for():
         launch = plgpu.kernel(doubled, out_type=row, grid=(2 * target.multiprocessors,), grid_names=("p",),
                               num_threads=1, thread_name="wg", compiler_params=params)
         counted = emission.costed(launch, Stated(steps=0, bytes_accessed=0))
-        traced = jax.make_jaxpr(counted)(row).jaxpr
-        (kernel,) = [equation for equation in programs.equations(traced)
+        (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(counted)(row).jaxpr)
                      if "cost_estimate" in equation.params]
-        return traced, kernel
+        return kernel
 
-    traced, kernel = launched(mosaic_templates.compiler_params(resident=2))
+    kernel = launched(mosaic_templates.compiler_params(resident=2))
     assert emission.resident_of(kernel) == 2
     work = emission.work_of(kernel)
     assert work is not None
@@ -1645,8 +1717,8 @@ def test_a_launch_states_the_residency_its_plan_compiled_it_for():
         return cost.launch_seconds(work, emission.launch_programs(kernel), target, resident=resident,
                                    warps=emission.warps_of(kernel) or 0.0)
 
-    assert emission.launches_seconds(traced, target) == at(2) != at(1), (at(1), at(2))
-    assert emission.resident_of(launched(None)[1]) == 1
+    assert at(emission.resident_of(kernel)) == at(2) != at(1), (at(1), at(2))
+    assert emission.resident_of(launched(None)) == 1
 
 
 def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_allow():
@@ -1678,11 +1750,11 @@ def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_
     assert (emission.held_of(three, h100), emission.resident_at(three, 2, h100)) == (1, 1)
 
 
-def test_a_programs_launches_price_in_sequence_and_an_uncounted_one_leaves_it_unknown():
-    """A program of two costed launches (`emission.launches_seconds`) prices each at its own launch's seconds
-    (`cost.launch_seconds` of its work, programs and warps), their sum, through a call alike; one launch its
+def test_a_programs_launches_are_found_in_sequence_and_an_uncounted_one_leaves_them_unknown():
+    """A program of two costed launches (`emission.launched_kernels`) holds each with its own count, which a
+    price reads (`cost.launch_seconds` of its work, programs and warps), through a call alike; one launch its
     emission does not count, or launches under a scan (the review of lane/toolkit 61dd3c7d2), leave the
-    program's price unknown, never 0."""
+    program's launches unknown, never none."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     row = jax.ShapeDtypeStruct((128,), jnp.float32)
 
@@ -1696,20 +1768,25 @@ def test_a_programs_launches_price_in_sequence_and_an_uncounted_one_leaves_it_un
     each = [cost.launch_seconds(emission.work_of(kernel), emission.launch_programs(kernel), target,
                                 resident=emission.held_of(kernel, target),
                                 warps=emission.warps_of(kernel) or 0.0) for kernel in kernels]
-    assert len(kernels) == 2 and emission.launches_seconds(traced, target) == each[0] + each[1], each
+    found = emission.launched_kernels(traced)
+    assert found is not None and [equation for equation, _ in found] == kernels, found
+    assert [cost.launch_seconds(launched.work, emission.launch_programs(equation), target,
+                                warps=launched.warps) for equation, launched in found] == each
+
     def halved(x_ref, o_ref):
         o_ref[...] = x_ref[...] * 0.5
 
     # A launch of a body no costed launch traced (one that did answers with its count, `work_of`).
     alone = plgpu.kernel(halved, out_type=row, num_threads=1, thread_name="wg")
     uncounted = jax.make_jaxpr(lambda x: alone(counted(x)))(row).jaxpr
-    assert emission.launches_seconds(uncounted, target) is None
-    # Through a call, priced as its launches; under a scan, whose trips no sequence states, unknown.
-    called = jax.make_jaxpr(jax.jit(lambda x: counted(counted(x))))(row).jaxpr
-    assert emission.launches_seconds(called, target) == each[0] + each[1]
+    assert emission.launched_kernels(uncounted) is None
+    # Through a call, its launches; under a scan, whose trips no sequence states, unknown.
+    called = emission.launched_kernels(jax.make_jaxpr(jax.jit(lambda x: counted(counted(x))))(row).jaxpr)
+    assert called is not None and [launched.work for _, launched in called] == [
+        launched.work for _, launched in found]
     scanned = jax.make_jaxpr(lambda x: lax.scan(lambda carry, _: (counted(carry), None), x, None,
                                                 length=4)[0])(row).jaxpr
-    assert emission.launches_seconds(scanned, target) is None
+    assert emission.launched_kernels(scanned) is None
 
 
 @pytest.mark.parametrize(("generation_name", "lanes"), [("sm80", 64), ("sm86", 128), ("sm89", 128),
@@ -1886,6 +1963,23 @@ def test_a_serial_launch_adds_its_tensor_and_issue_seconds_under_a_longer_unit()
     shared = (shared_bytes / programs) / at.shared
     bound = Work(flops=flops, shuffles=shuffles, shared_bytes=shared_bytes, kernels=1.0)
     assert price(bound, serial=True) == price(bound) == shared + launch
+
+
+def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
+    """A loaded tile ordered by an optimization barrier before its atomic add into global memory keeps the
+    load's layout through the barrier (`provenance`: a barrier holds its operands as they are), so its add
+    makes the requests the unbarriered tile's does, 1,024 a 64 x 64 fp32 tile (Train 1536's review, F5:
+    unlaid past the barrier, an sm80 accumulator's sum raised `Unpriced`)."""
+    tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+
+    def body(x_ref, o_ref):
+        plgpu.atomic_add(o_ref, lax.optimization_barrier(x_ref[...]))
+
+    launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
+    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                 if "cost_estimate" in equation.params]
+    assert emission.work_of(kernel).global_reductions == 1024
 
 
 @pytest.mark.parametrize("memory", ["global", "shared"])

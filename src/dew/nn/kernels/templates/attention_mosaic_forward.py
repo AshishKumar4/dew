@@ -2279,16 +2279,11 @@ def _launched(query, key, value, read: _Read, *, hooks: Hooks, spec: algebra.For
                               queries=queries, walk_rows=walk_rows)
     # Its walk's whole tiles a loop apart from its masked ones where its plain inference walk segments them
     # (the consumer's `walked`: `_Program.segmented` of a causal call's `forward_whole_run`; a peak walk's,
-    # a decided one's and a certified one's walk theirs whole), stated so; and its walks' control where it
-    # streams as the measured launch did (`mosaic.Family.step_control`: its keys and values two TMA rings of
-    # one part, no gathered pages, codes or hook's stream), else none, unmeasured (row 14308).
-    measured = (not peaks and value_columns is None and (page is None or page >= tiles.block_k) and parts == 1
-                and _codes_of(key, read.hooked.scales) is None and not params)
+    # a decided one's and a certified one's walk theirs whole), stated so.
     cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
                                 training=training, counted=counted, shared_by=shared_by, splits=splits,
                                 segmented=(segmented and not (training or peaks or decides or certified)
-                                           and not program.ahead and spec.form == "causal"), parts=parts,
-                                control=family.step_control if measured else None)
+                                           and not program.ahead and spec.form == "causal"), parts=parts)
     grid = (heads, batch, queries // pair * splits)
     reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
                        # A decided walk's second, scaled, reads its keys' magnitudes in the kernel too.
@@ -2418,8 +2413,7 @@ def _program_views(program: _Program, refs, read: _Read, *, peaks: bool, kv_head
 
 def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, keys_count: int, value_width: int,
                   tiles: Tiles, *, peaks: bool, training: bool, counted: bool, shared_by: int,
-                  splits: int = 1, segmented: bool = False, parts: int = 1,
-                  control: tuple[float, float] | None = None) -> tuple:
+                  splits: int = 1, segmented: bool = False, parts: int = 1) -> tuple:
     """A launch's cost and the model's FLOPs it owns (`_launched`'s `cost` and `model_flops`): its walk's
     statement, its work and bytes its emission's (`stated`: each buffer its body touches once, a peak walk's
     no values, a launch whose values are its keys' columns the key buffer once, a paged launch's gather table
@@ -2429,18 +2423,17 @@ def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, keys_coun
     launch, the fold's natural walk), whose loop of at most one trip the FLOP count bounds by its trip, and a
     rare call's scaled op (`MosaicForward.scaled`), whose branch it takes where it is the larger, either
     counting work every step that runs at most rarely; its walk's segments' shares of its steps where it
-    walks its whole tiles apart from its masked ones (`segmented`, `stated`), and its walks' `control` where
-    measured (`mosaic.Family.step_control`). An fp32 call's walk and its model's products are
-    its logical batch's, its `parts` stacked along the batch its steps' products (`MosaicForward.parts`):
-    counted at the stacked batch, its every unit and its model's FLOPs were `parts` times its own."""
+    walks its whole tiles apart from its masked ones (`segmented`, `stated`). An fp32 call's walk and its
+    model's products are its logical batch's, its `parts` stacked along the batch its steps' products
+    (`MosaicForward.parts`): counted at the stacked batch, its every unit and its model's FLOPs were `parts`
+    times its own."""
     packed, queries, heads, width = query.shape
     batch = packed // parts
     owned_value = 0 if peaks else value_width
     owned_query = 0 if training and not peaks else width
     cost = (stated(spec, batch, heads,
                    tile_walk=TileWalk((queries, keys_count), (tiles.block_q, tiles.block_k), tiles.consumers,
-                                      common=family.feeds_itself, splits=splits), segmented=segmented,
-                   control=control)
+                                      common=family.feeds_itself, splits=splits), segmented=segmented)
             if counted else estimate(0))
     query_share = modelled(spec, batch, heads, spec.queries or queries, owned_query)
     value_share = modelled(spec, batch, heads, spec.queries or queries, owned_value)

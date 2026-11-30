@@ -158,8 +158,9 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
     """Each stream's block of the walk's `trip` (`sources[name]`: its `[S, D]` operand and its block indices
     at a trip) copied into its `slot`: by cp.async, each copy a group of its own, every consumer its share of
     the block's rows (whole 8-row tiles of each of a warpgroup's four warps; a vector's whole 16-byte
-    chunks) where several run the walk (the calling one's read where it copies, held live no longer);
-    interpreted, loaded and stored by one consumer alone, so no two write one row. Each
+    chunks), or of a block too short for that its columns (whole swizzled rows), where several run the walk
+    (the calling one's read where it copies, held live no longer); interpreted, loaded and stored by one
+    consumer alone, so no two write one row. Each
     read inside its operand: the launch extends every operand its rows read past (`bounded_loads`,
     `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked."""
     for name, (shape, _) in pipeline.blocks.items():
@@ -181,16 +182,27 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
             continue
         rows, threads = shape[0], pipeline.consumers
         granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
-        if rows % (threads * granule):
+        # A block too short to share by rows (a 32-deep step's [32, n] block among two consumers) shared by
+        # whole swizzled rows of its columns instead, each consumer every row of its columns, where its slot
+        # is tiled at a swizzle each share's copy tiles (`swizzling.copy_tiles`): a plain slot's subview is
+        # no tile, its copy's linear offsets overlapping its neighbour's (the review of K01-97).
+        swizzle = swizzling.swizzle_of(destination)
+        unit = swizzling.swizzle_columns(destination.dtype, swizzle) if swizzle else 0
+        by_columns = (len(shape) > 1 and rows % (threads * granule) != 0 and unit
+                      and shape[-1] % (threads * unit) == 0
+                      and swizzling.copy_tiles((rows, shape[-1] // threads), destination.dtype, swizzle))
+        if rows % (threads * granule) and not by_columns:
             raise NotImplementedError(f"a block of {rows} rows splits into no {threads} shares of whole "
-                                      f"{granule}-row chunks")
-        part = rows // threads
+                                      f"{granule}-row chunks, nor its {shape[-1]} columns into tiled "
+                                      f"shares at its {swizzle}-byte swizzle")
+        part = (shape[-1] if by_columns else rows) // threads
         thread = lax.axis_index("wg")
         for share in range(threads):
             @pl.when(thread == share)
-            def _(share=share, source=source, destination=destination, part=part):
-                rows_of = pl.ds(share * part, part)
-                plgpu.copy_gmem_to_smem(source.at[rows_of], destination.at[rows_of], None,
+            def _(share=share, source=source, destination=destination, part=part, by_columns=by_columns):
+                taken = pl.ds(share * part, part)
+                at = (slice(None), taken) if by_columns else (taken,)
+                plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None,
                                         oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
 
 
@@ -1197,8 +1209,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Pipeline | None = None, whole: bool = False) -> None:
-        del producer, whole  # no producer role of its own; its stores read no window back
+                once: Pipeline | None = None, whole: bool = False, exchanged: bool = False) -> None:
+        # No producer role of its own; its stores read no window back; no TMA moves a partial in bulk.
+        del producer, whole, exchanged
         self.pingponged(pingpong)
         if once is not None:
             # As its plain walk: a once block folded into its pipeline's stages exceeds its plan's one-deep
@@ -1278,7 +1291,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
             return persistent.PersistentWalk(walk)
 
-        persistent.consumed(self, tiles, schedule, issue, finished, store, index, walking, axis=axis)
+        persistent.consumed(self, tiles, schedule, issue, finished, stores.Stores(store), index, walking,
+                            axis=axis)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
