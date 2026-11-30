@@ -59,7 +59,7 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
 from dew.nn.kernels.templates.rings import CLUSTER, Ref, Turn, besides, drain, loaded_once, released_once
-from dew.nn.kernels.templates.stores import Output, column_chunks, column_spans, written
+from dew.nn.kernels.templates.stores import Output, column_spans, written
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
 Operand = Ref | jax.Array
@@ -360,42 +360,6 @@ def loaded(copies, issued: jax.Array | bool = True) -> None:
 
     for _, _, barrier in copies:
         plgpu.barrier_wait(barrier)
-
-
-def chunked(value: jax.Array, view, smem) -> list[tuple[jax.Array, Ref]]:
-    """`value` and its `view` a chunk of `smem`'s columns at a time (`column_chunks`)."""
-    width = smem.shape[-1]
-    if width >= value.shape[-1]:
-        return [(value, view)]
-    return [(piece, view.at[..., pl.ds(first, width)]) for first, piece in column_chunks(value, width)]
-
-@dataclasses.dataclass(frozen=True)
-class StagedWriter:
-    """A staged epilogue writer passed to `stored` / `Family.stored` in place of a register array:
-    `write(smem)` populates the shared staging buffer `smem` (or writes directly when `smem is None`)."""
-
-    write: Callable[[Ref | None], None]
-
-
-def stored(parts, views, *, smem, wait: bool = True) -> None:
-    """Each of `parts` (a register array or a `StagedWriter`) written whole to its view of `views` through
-    the shared buffer `smem`, in turn, a chunk of its columns at a time where `smem` is narrower (`chunked`),
-    the buffer reused once its copy has read it; the last copy waited for unless `wait` is false, when it
-    stays in flight, one store group (`Family.store_wait`)."""
-    pieces = [piece for part, view in zip(parts, views, strict=True)
-              for piece in ([(part, view)] if isinstance(part, StagedWriter) else chunked(part, view, smem))]
-    last = len(pieces) - 1
-    for index, (part, view) in enumerate(pieces):
-        if isinstance(part, StagedWriter):
-            part.write(smem)
-        else:
-            smem[...] = part.astype(smem.dtype)
-        plgpu.commit_smem()
-        plgpu.copy_smem_to_gmem(smem, view)
-        if index < last:
-            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
-        elif wait:
-            plgpu.wait_smem_to_gmem(0)
 
 
 _COMMITTED = _cache.untraced(contextvars.ContextVar("committed", default=0))
@@ -2484,10 +2448,10 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
                        interpret: bool, exchange) -> tuple[Callable, Callable] | None:
-        """How `fixed_up` moves a tile's partials in bulk through `exchange` (`stores.Exchange`): its writer
-        of a program's partial into a slot (`left(refs, at)`) and its last arriver's merge and store
-        (`merged()`); None where its threads' loads and stores move them (no exchange, or a family moving
-        none so, `RingFamily.bulk_exchange`'s)."""
+        """How `fixed_up` moves a tile's partials in bulk through `exchange` (`stores.PartialBuffers`): its
+        writer of a program's partial into a slot (`left(refs, at)`) and its last arriver's merge and store
+        (`merged()`); None where its threads' loads and stores move them (no exchange, or a family moving none
+        so, `RingFamily.bulk_exchange`'s)."""
         del summed, partials, opening, opened, first, gathered, store, combine, interpret, exchange
         return None
 
