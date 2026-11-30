@@ -378,7 +378,7 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = CHUNK_S
         out, final = _on_kernels(hooks, given, (query, key, value, g, beta, state, starts, firsts), forked,
                                  erase=(erase_left, correction), max_segments=max_segments, scale=scale,
                                  chunk_size=chunk_size, work=work, dtype=dtype, readout=readout, apart=apart,
-                                 normed=hooks.output is not None and stride == 1)
+                                 normed=hooks.output if stride == 1 else None)
         if hooks.output is not None and stride == 1:
             return out, final
     # A token's output its last laid token's (`_laid`); the epilogue in work, the output rounded once.
@@ -387,7 +387,8 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = CHUNK_S
 
 
 def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, erase: tuple, max_segments,
-                scale, chunk_size: int, work, dtype, readout: bool, apart: int, normed: bool):
+                scale, chunk_size: int, work, dtype, readout: bool, apart: int,
+                normed: norms.OutputNorm | None):
     """`chunk`'s recurrence on the kernel the delta rule's selector gives each product (`GATED_DELTA`), over
     its `laid` operands `(query, key, value, g, beta, state, starts, firsts)`: the forms its kernels do not
     run hand over to the portable math there, reported as the call's route. A kernel's output unrounded, as
@@ -396,7 +397,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     template's numbers are read once, as the selector reads them: a remat's pullback runs the launch later,
     under whatever precision its caller set then (a saved fp32 gradient under 'highest' took the accurate
     forms' three parts, whose solve no sm90 thread holds, past the fast ones the selector gave it). Where
-    `normed`, the output leaves through the epilogue's gated norm (`_normed`) in `dtype`, else in `work`."""
+    `normed` (`hooks.output`), the output leaves through it (`_normed`) in `dtype`, else in `work`."""
     query, key, value, g, beta, state, starts, firsts = laid
     erase_left, correction = erase
     operand = jnp.result_type(query, key, value)
@@ -465,20 +466,20 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                 given['value_decay'].astype(work) if hooks.value_decay else None, erase_left)
     walked = () if forked is None else forked.walked
     kernel_of = GATED_DELTA.bound(product_kernel)
-    if not normed:
+    if normed is None:
         # The skip's `D` (operand 5) is the call's parameter.
         return _per_product(kernel_of, run, *operands, *walked, parameters=(5,))
     # The norm in the launch where no kernel is named for it: a call naming its gated norm's kernel
     # (`dew.kernels.use(rms_norm=...)`) runs that kernel after the launches (train 1473's review).
     fuses = (not hooks.skip and given.get('turn') is None and dtype == operand and narrow
              and forced(Choice.RMS_NORM) is None)
-    return _normed(hooks, kernel_of, run, product_kernel, operands, walked, given['z'], given['weight'],
-                   work=work, dtype=dtype, fuses=fuses)
+    return _normed(hooks, normed, kernel_of, run, product_kernel, operands, walked, given['z'],
+                   given['weight'], work=work, dtype=dtype, fuses=fuses)
 
 
-def _normed(hooks: recurrence.Hooks, kernel_of: Callable[[str], str], run, product_kernel, operands: tuple,
-            walked: tuple, gate, weight, *, work, dtype, fuses: bool):
-    """`_on_kernels`' call whose output leaves through the epilogue's gated norm (`hooks.output`): the
+def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable[[str], str], run,
+            product_kernel, operands: tuple, walked: tuple, gate, weight, *, work, dtype, fuses: bool):
+    """`_on_kernels`' call whose output leaves through the epilogue's gated norm `norm` (`hooks.output`): the
     recurrence on its kernels (`_per_product`), its output named as the recurrence's
     (`residuals.recurrence_output`), through the layers' norm in XLA, outside the kernels' rule, so a remat
     rung keeping that output keeps one array of it and forms the norm again from it. Where no derivative is
@@ -488,18 +489,18 @@ def _normed(hooks: recurrence.Hooks, kernel_of: Callable[[str], str], run, produ
     rung kept the normed output beside the output the norm read, as the norm's gradient takes no other (the
     gate scales the normalized output: at a gate of zero the output is zero and the gate's gradient is not),
     3.42 GiB a GPU of Qwen3.5-4B's two-device step (row 14433)."""
-    def normed(out, gate, weight):
-        read = recurrence_output(out.astype(hooks.output.read_in or work))
+    def through(out, gate, weight):
+        read = recurrence_output(out.astype(norm.read_in or work))
         return recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype, axes=HEADS)
 
     def apart(operands, walked, gate, weight):
         # The skip's `D` (operand 5) is the call's parameter.
         out, final = _per_product(kernel_of, run, *operands, *walked, parameters=(5,))
-        return normed(out, gate, weight), final
+        return through(out, gate, weight), final
 
     def fits() -> bool:
         try:
-            return product_kernel('forward', normed=hooks.output, gate=gate, weight=weight) == 'mosaic_gpu'
+            return product_kernel('forward', normed=norm, gate=gate, weight=weight) == 'mosaic_gpu'
         except KernelRefused:
             return False
 
@@ -510,9 +511,9 @@ def _normed(hooks: recurrence.Hooks, kernel_of: Callable[[str], str], run, produ
     def alone(operands, walked, gate, weight):
         kernel = kernel_of('forward')
         if kernel == 'mosaic_gpu':
-            return run(kernel, *operands, *walked, normed=hooks.output, gate=gate, weight=weight)
+            return run(kernel, *operands, *walked, normed=norm, gate=gate, weight=weight)
         out, final = run(kernel, *operands, *walked)
-        return normed(out, gate, weight), final
+        return through(out, gate, weight), final
 
     def trained(primals, tangents):
         return jax.jvp(apart, primals, tangents)
