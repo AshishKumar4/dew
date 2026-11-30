@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import importlib.metadata
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
@@ -56,8 +57,8 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
         abstract, priced_for, *numerics = derived
         run = _data((abstract, _target(priced_for), numerics, placed))
         # The whole code seal covers the selector, the algebra and the target's measured tables.
-        return (_code.provenance_code(__name__, None), "fusion-region-price", _structure(index, region, identity),
-                run, _target(target))
+        return (_code.provenance_code(__name__, None), "fusion-region-price", _tokamax_version(),
+                _structure(index, region, identity), run, _target(target))
 
     if _cache.ALGEBRA.value.checked or _cache.ALGEBRA.value.dev:
         return None
@@ -66,6 +67,12 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
         return report._sealed_key(stated)
     except _Unstated:
         return None
+
+
+@functools.cache
+def _tokamax_version() -> str:
+    """The external selector package runs while a shape-only price traces."""
+    return importlib.metadata.version("tokamax")
 
 
 def _structure(index: Index, region: Region, identity: tuple) -> str:
