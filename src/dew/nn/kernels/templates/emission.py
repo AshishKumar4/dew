@@ -1053,14 +1053,9 @@ class _Counting:
         around = self.around
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates.
         allocated, self.allocated = self.allocated, 0
-        own = jaxpr.invars[len(jaxpr.invars) - allocated:] if allocated else []
-        # The inputs its caller hands it to free (`handing`: a call's operands it reads for the last time,
-        # which its lowering inlines, each dead at its last reading here, row 14187).
-        handed, self.handing = self.handing, frozenset()
-        own = [*own, *(jaxpr.invars[at] for at in handed)]
-        # The values it holds itself (its own refs, its equations' outputs, what it was handed): its other
-        # inputs are its caller's, held there, which no reading of them here frees.
-        kept = {variable for variable in own if variable in last}
+        # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
+        # `owned`): its other inputs are its caller's, held there, which no reading of them here frees.
+        kept = {variable for variable in self.owned(jaxpr, allocated) if variable in last}
         holding = sum(map(words, kept))
         self.peak = max(self.peak, around + holding)
         products: set = set()
@@ -1083,13 +1078,7 @@ class _Counting:
             # Everything live here, its operands among them, held around a body it runs.
             operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
             dying = {owner(atom) for atom in operands if last.get(owner(atom)) == at} & kept
-            # A call (`expanded`) runs in its caller once lowered: the operands it reads last its body's to
-            # free (`handing`), out of what its caller holds around it.
-            handing = frozenset(position for position, atom in enumerate(equation.invars)
-                                if isinstance(atom, jax_core.Var) and owner(atom) in dying
-                                ) if self.expanded(equation) is not None else frozenset()
-            handed_words = sum(map(words, dying)) if handing else 0
-            self.handing = handing
+            self.handing, handed_words = self.handed(equation, dying, owner, words)
             self.around = around + holding - handed_words
             try:
                 outputs = self.moved(equation, values, live) or self.equation(equation, values, given)
@@ -1631,6 +1620,24 @@ class _Counting:
         if id(equation) not in expansions:
             expansions[id(equation)] = (equation, _expanded(equation))
         return expansions[id(equation)][1]
+
+    def owned(self, jaxpr: jax_core.Jaxpr, allocated: int) -> list:
+        """A body's inputs it holds itself (`run`'s): the refs its scope allocates (its last `allocated`
+        inputs) and those its caller hands it to free (`handing`, taken here, `handed`)."""
+        handed, self.handing = self.handing, frozenset()
+        return [*(jaxpr.invars[len(jaxpr.invars) - allocated:] if allocated else []),
+                *(jaxpr.invars[at] for at in handed)]
+
+    def handed(self, equation, dying: set, owner: Callable, words: Callable) -> tuple[frozenset[int], int]:
+        """A call's operands it reads for the last time (`dying`, by their owners), its body's to free: it
+        runs in its caller once lowered (`expanded`), so each dies at its last reading inside, out of what its
+        caller holds around it (row 14187); their positions (`handing`) and their registers a thread. None
+        for another equation."""
+        if self.expanded(equation) is None:
+            return frozenset(), 0
+        handing = frozenset(position for position, atom in enumerate(equation.invars)
+                            if isinstance(atom, jax_core.Var) and owner(atom) in dying)
+        return handing, sum(map(words, dying)) if handing else 0
 
     def expansion(self, inner: jax_core.Jaxpr, constants: Sequence, taken: Sequence[int] | None, values: list,
                   given: list[bool]) -> list:
