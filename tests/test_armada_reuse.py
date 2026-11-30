@@ -285,6 +285,73 @@ def test_a_row_run_green_on_these_inputs_is_reused_though_another_commits_run_of
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in "abc"] == [1, 1, 2]
 
 
+def test_a_row_that_listed_the_linker_cache_is_reused_until_the_cache_changes(ci, tmp_path, monkeypatch,
+                                                                              cache_worker):
+    """A test that listed the environment's linker cache by its system lister (`/sbin/ldconfig -p`, as Dew's
+    nvJitLink inventory and ctypes do) keeps its row's key by the lister and the cache it reads (followed.py's
+    `LINKER_CACHE`): reused while both stand, run again once the cache changes; the lister run with other
+    arguments keeps no key (2026-11-30, row 12947: 649 of the 1,893 rows main's CI ran were never reused for
+    the listing alone)."""
+    cache = tmp_path / "ld.so.cache"
+    cache.write_bytes(b"one cache")
+    monkeypatch.setattr(ci.digests, "LINKER_CACHE", cache)
+    written(tmp_path, {f"test_{name}.py": "import subprocess\nfrom pathlib import Path\n"
+                       f"def test_{name}():\n"
+                       f"    subprocess.run(['/sbin/ldconfig', {flag!r}], check=True, capture_output=True)\n"
+                       f"    Path({str(tmp_path / f'runs-{name}')!r}).open('a').write('x')\n"
+                       for name, flag in (("listed", "-p"), ("asked", "--version"))})
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+
+    def ran() -> dict[str, int]:
+        rows = armada_task(ci, monkeypatch, out)
+        assert all(row["exitCode"] == 0 for row in rows), rows
+        return {name: len((tmp_path / f"runs-{name}").read_text()) for name in ("listed", "asked")}
+
+    assert ran() == {"listed": 1, "asked": 1}
+    assert ran() == {"listed": 1, "asked": 2}
+    cache.write_bytes(b"another cache")
+    assert ran() == {"listed": 2, "asked": 3}
+    assert ran()["listed"] == 2
+
+
+def test_a_linker_cache_listing_is_keyed_by_what_its_lister_resolves_to_now(ci, tmp_path, monkeypatch):
+    """A listing of the linker cache is its input only where its lister is named as a system one, `-p` alone
+    (followed.py's `linker_cache`), and its digest (`digests.contents`) is the file that name resolves to now,
+    that file's bytes and the cache's: a lister retargeted, its old target left as it was, keys afresh, as a
+    lister changed in place or a changed cache does (review of row 12947)."""
+    started = ci.digests.followed.linker_cache
+    assert started("subprocess.Popen", ("/sbin/ldconfig", ["/sbin/ldconfig", "-p"], None, None)) == \
+        f"{ci.digests.followed.LINKER_CACHE}/sbin/ldconfig"
+    for program, argv, cwd in (("ldconfig", ["ldconfig", "-p"], None),
+                               ("./ldconfig", ["./ldconfig", "-p"], "/"),
+                               ("/opt/ldconfig", ["/opt/ldconfig", "-p"], None),
+                               ("/sbin/ldconfig", ["/sbin/ldconfig", "-v"], None),
+                               ("/sbin/ldconfig", ["/sbin/ldconfig", "-p", "-v"], None)):
+        assert started("subprocess.Popen", (program, argv, cwd, None)) is None, argv
+    assert started("_posixsubprocess.fork_exec", ([b"/sbin/ldconfig"], ["/sbin/ldconfig", "-p"])) is None
+    cache, first, second, lister = (tmp_path / name for name in ("ld.so.cache", "one", "two", "ldconfig"))
+    cache.write_bytes(b"one cache")
+    first.write_bytes(b"one lister")
+    second.write_bytes(b"one lister")
+    lister.symlink_to(first)
+    monkeypatch.setattr(ci.digests, "LINKER_CACHE", cache)
+
+    def digest() -> bytes:
+        return ci.digests.contents(f"{ci.digests.followed.LINKER_CACHE}{lister}")
+
+    seen = [digest()]
+    lister.unlink()
+    lister.symlink_to(second)
+    seen.append(digest())
+    second.write_bytes(b"another lister")
+    seen.append(digest())
+    cache.write_bytes(b"another cache")
+    seen.append(digest())
+    assert len(set(seen)) == 4 and digest() == seen[-1], seen
+    lister.unlink()
+    assert digest() == ci.digests.MISSING
+
+
 def test_a_plan_keeps_each_green_group_of_a_heavy_file_and_a_task_runs_a_group_whose_green_run_is_gone(
         ci, tmp_path, monkeypatch, cache_worker):
     """A file heavier than the target runs as groups, each a row the plan looks up as it does a whole file's:

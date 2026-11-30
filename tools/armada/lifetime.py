@@ -146,12 +146,15 @@ def started(code, offset):
 
 
 def audited(event, args):
-    """A read the audit names, kept as the run's input; a process start, kept as how its owner's child ran."""
+    """A read the audit names, kept as the run's input; a listing of the linker cache, kept as its input
+    (`followed.linker_cache`); any other process start, kept as how its owner's child ran."""
     if event in followed.READS:
         kept(followed.read(event, args, root))
     elif event == followed.TAKEN:
         if (taken := followed.coded(event, args, root)) is not None:
             write(owner(), taken)
+    elif event in followed.SPAWNS and (listed := followed.linker_cache(event, args)) is not None:
+        kept(listed)
     elif event in followed.SPAWNS and (kind := followed.start(event, args, children)) is not None:
         write(owner(), f"{STARTED}{kind}")
         if kind == "unfollowed":

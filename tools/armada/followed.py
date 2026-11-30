@@ -47,6 +47,16 @@ thresh's annotations), each the input of the files that read it alone; any other
 environment, a cache) is none."""
 READS = {"open", "os.listdir", "os.scandir"}
 """Audit events of a read: a file opened, a directory listed."""
+LINKER_CACHE = "linker-cache:"
+"""The input of a run that listed the environment's linker cache (`ldconfig -p`, as Dew's nvJitLink inventory
+and ctypes' `find_library` do), by the path that named its program (`linker_cache`): the file that path
+resolves to, its bytes and the cache it reads (digests.py's `contents`), so its row keeps its key and a
+lister moved, retargeted or changed, or a changed cache, runs it again. Unkeyed, as any start of a program
+not `TOOLS`', its row was never reused: 649 of the 1,893 rows main 66ef73715's CI ran (2026-11-30, row
+12947)."""
+LISTERS = ("/sbin/ldconfig", "/usr/sbin/ldconfig")
+"""The paths a keyed listing of the linker cache names its program by (`linker_cache`), as glibc's ctypes and
+Dew's nvJitLink inventory name it in Debian's environment, where /sbin links to /usr/sbin."""
 LIMITS = {"cpu.max": "limit:cpu", "memory.max": "limit:memory", "memory.limit_in_bytes": "limit:memory"}
 """The cgroup files that set a process's execution limits, by the input a run that read one keys, which
 host.py's `limit` reads the binding value of."""
@@ -354,6 +364,21 @@ def tool(base: str) -> str:
     return "ffmpeg" if bundled else base
 
 
+def linker_cache(event: str, args: tuple) -> str | None:
+    """The input (`LINKER_CACHE`) of a start that lists the linker cache: `ldconfig -p` and nothing else, its
+    program named as one of `LISTERS`. None for any other start, a lister named on PATH or relatively among
+    them, which no lookup could resolve as the start did."""
+    if event != "subprocess.Popen":
+        return None
+    program, argv = args[0], args[1]
+    if not isinstance(program, (str, bytes)) or os.fsdecode(program) not in LISTERS:
+        return None
+    if not isinstance(argv, (list, tuple)) or len(argv) != 2 or not isinstance(argv[1], (str, bytes)) \
+            or os.fsdecode(argv[1]) != "-p":
+        return None
+    return f"{LINKER_CACHE}{os.fsdecode(program)}"
+
+
 def start(event: str, args: tuple, directory: str) -> str | None:
     """How a process start the audit names counts for its test file: None for none of its own (a
     native tool, or `subprocess`'s own start beneath the Popen its audit already named), "followed"
@@ -639,6 +664,9 @@ def follow() -> None:
             if (taken := coded(event, args, root)) is not None:
                 recorded(taken)
         elif event in SPAWNS:
+            if (listed := linker_cache(event, args)) is not None:
+                write("file", listed)
+                return
             kind = start(event, args, where)
             if kind in ("followed", "launched"):
                 log.write(f"start\t{kind}\n")
