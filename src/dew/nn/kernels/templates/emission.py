@@ -1600,7 +1600,8 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
                                       transforms or (), variable.aval))
         # A device buffer of words (a semaphore's are an extended dtype's, no view's).
         aval, device = variable.aval, False
-        if isinstance(aval, state_types.AbstractRef) and aval.memory_space not in (gpu_core.SMEM, gpu_core.TMEM):
+        shared = (gpu_core.SMEM, gpu_core.TMEM)
+        if isinstance(aval, state_types.AbstractRef) and aval.memory_space not in shared:
             inner = aval.inner_aval
             device = isinstance(inner, jax_core.ShapedArray) and not jnp.issubdtype(inner.dtype,
                                                                                     jax.dtypes.extended)
