@@ -266,15 +266,15 @@ def plan(jaxpr: jcore.Jaxpr) -> Plan:
     products, front = fusion.eligible(index)
     search = _weighed_body(index, products, "flattened", flat)
     norms = recognize.recognized(flat.body, index, recognize.NORMS)
-    recognized = (*(("attention or recurrence", written.places) for written in front),
-                  *(("norm", written.places) for written in norms))
+    recognized = (*(("attention or recurrence", tuple(written.places)) for written in front),
+                  *(("norm", tuple(written.places)) for written in norms))
     return Plan(today, search, recognized)
 
 
 def _weighed_body(index: fusion.Index, products: tuple[fusion.Region, ...], path: str,
                   flat: Flat | None = None) -> tuple[Weighed, ...]:
-    """Each eligible product and its variants, priced as the pass weighs them using its index, with the
-    selected variant, boundary crossings in a flattened body and where each region's growth stopped."""
+    """Price the products not claimed by attention or recurrence and their variants in `fusion.fewer`'s
+    order, recording selection, flattened boundary crossings and where each region stopped growing."""
     from dew.algebra import fusion
 
     body = index.jaxpr
