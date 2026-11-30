@@ -1278,9 +1278,7 @@ class _Counting:
             return Work()
         if primitive is gpu.barrier_wait_p:
             issued = control.wait + (control.turn if self.picked(equation.invars[1:]) else 0.0)
-        elif primitive is gpu.barrier_arrive_p:
-            issued = control.arrival
-        elif primitive is gpu.barrier_arrive_and_wait_p:
+        elif primitive in (gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p):
             issued = control.arrival
         elif primitive in (gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p):
             issued = control.retire
