@@ -389,9 +389,10 @@ fitted to them, and a rule set ships only with measured receipts.
   make, its static arguments read from the region's own constants (an epsilon, a softcap, a mask's fill,
   which the kernels take as the program holds it), each choice the call takes tried, within the search's bounds
   (`REACH` equations from an anchor, `SPAN` a region, no barrier crossed, the first region one of whose
-  candidates is proven equal taken). A body without a local unclaimed anchor is answered before hashing.
+  candidates is proven equal taken). A body without a local unclaimed anchor does not search for candidates.
   Control-flow bodies are searched separately. Recognition reuses a body digest already proven safe for
-  whole-body reuse without adopting that cache's output or source locations (rows 5556, 13020). The region's
+  whole-body reuse, without adopting that cache's output or source locations (rows 5556, 13020). Otherwise
+  it reads the candidate regions directly: their decisions do not need a key for unrelated work. The region's
   equations and each candidate's declaration are traced over the same operands as one program and brought to
   a normal form
   (`normal_form.canonical`: nested programs inlined, constants of masks and divisors folded, a square a
