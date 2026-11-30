@@ -1704,12 +1704,11 @@ def test_a_launch_states_the_residency_its_plan_compiled_it_for():
         launch = plgpu.kernel(doubled, out_type=row, grid=(2 * target.multiprocessors,), grid_names=("p",),
                               num_threads=1, thread_name="wg", compiler_params=params)
         counted = emission.costed(launch, Stated(steps=0, bytes_accessed=0))
-        traced = jax.make_jaxpr(counted)(row).jaxpr
-        (kernel,) = [equation for equation in programs.equations(traced)
+        (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(counted)(row).jaxpr)
                      if "cost_estimate" in equation.params]
-        return traced, kernel
+        return kernel
 
-    traced, kernel = launched(mosaic_templates.compiler_params(resident=2))
+    kernel = launched(mosaic_templates.compiler_params(resident=2))
     assert emission.resident_of(kernel) == 2
     work = emission.work_of(kernel)
     assert work is not None
@@ -1719,7 +1718,7 @@ def test_a_launch_states_the_residency_its_plan_compiled_it_for():
                                    warps=emission.warps_of(kernel) or 0.0)
 
     assert at(emission.resident_of(kernel)) == at(2) != at(1), (at(1), at(2))
-    assert emission.resident_of(launched(None)[1]) == 1
+    assert emission.resident_of(launched(None)) == 1
 
 
 def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_allow():
