@@ -26,8 +26,7 @@ def taken(kernel, function, *args) -> list:
 
 def fitting(kernel, function, *args) -> list:
     """Each config of `function(*args)`'s launches of the template `kernel` that fits the device
-    (`Template.fitting`): every one of a fixed space, which its cost model ranks, or the one a
-    generating launch derives; once, in field order."""
+    (`Template.fitting`): the one it derives; once, in field order."""
     found, target = _traced(function, *args), generation.gpu_target()
     return sorted({config for observed in found if type(observed.op) is kernel
                    for config in observed.op.fitting(observed.keyed, target)}, key=dataclasses.astuple)

@@ -19,7 +19,6 @@ class _Triton(_GroupedLaunch[Tile]):
     call interprets them."""
     name: ClassVar[str] = 'triton'
     config_cls: ClassVar[type[Tile]] = Tile
-    GENERATES: ClassVar[bool] = True
 
     def eligible(self, ba, target) -> bool:
         # Every CUDA GPU the template sends the kernels to (`kernels.gemm`), and

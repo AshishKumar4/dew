@@ -152,7 +152,6 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
     has a bundle here (`bundle`) and the call is one it takes (`refused`)."""
 
     name = "mosaic_gpu"
-    GENERATES = True
     score_mod: Callable | None = None
     form: str = "spans"
     keys: int = 0
