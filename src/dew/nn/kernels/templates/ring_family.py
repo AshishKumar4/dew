@@ -23,13 +23,11 @@ from dew.nn.kernels.templates.mosaic import (
     Product,
     ahead_stages,
     ahead_streams,
-    chunked,
     commits,
     kernel,
     loaded,
     stepped,
     stepping,
-    stored,
 )
 from dew.nn.kernels.templates.rings import (
     JOINED,
@@ -44,7 +42,7 @@ from dew.nn.kernels.templates.rings import (
     released_once,
     streamed,
 )
-from dew.nn.kernels.templates.stores import Output, Scattered, output_staging, staged_chunks
+from dew.nn.kernels.templates.stores import Output, Scattered, chunked, output_staging, staged_chunks, stored
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.fed import Feed

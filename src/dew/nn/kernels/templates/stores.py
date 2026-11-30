@@ -15,6 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels.templates import copies, swizzling
+from dew.nn.kernels.templates.rings import Ref
 
 
 @dataclasses.dataclass(frozen=True)
@@ -228,6 +229,42 @@ def column_spans(columns: int, width: int) -> list[tuple[int, int]]:
     if width >= columns:
         return [(0, columns)]
     return [(first, min(width, columns - first)) for first in range(0, columns, width)]
+
+
+def chunked(value: jax.Array, view, smem) -> list[tuple[jax.Array, Ref]]:
+    """`value` and its `view` a chunk of `smem`'s columns at a time (`column_chunks`)."""
+    width = smem.shape[-1]
+    if width >= value.shape[-1]:
+        return [(value, view)]
+    return [(piece, view.at[..., pl.ds(first, width)]) for first, piece in column_chunks(value, width)]
+
+@dataclasses.dataclass(frozen=True)
+class StagedWriter:
+    """A staged epilogue writer passed to `stored` / `Family.stored` in place of a register array:
+    `write(smem)` populates the shared staging buffer `smem` (or writes directly when `smem is None`)."""
+
+    write: Callable[[Ref | None], None]
+
+
+def stored(parts, views, *, smem, wait: bool = True) -> None:
+    """Each of `parts` (a register array or a `StagedWriter`) written whole to its view of `views` through
+    the shared buffer `smem`, in turn, a chunk of its columns at a time where `smem` is narrower (`chunked`),
+    the buffer reused once its copy has read it; the last copy waited for unless `wait` is false, when it
+    stays in flight, one store group (`Family.store_wait`)."""
+    pieces = [piece for part, view in zip(parts, views, strict=True)
+              for piece in ([(part, view)] if isinstance(part, StagedWriter) else chunked(part, view, smem))]
+    last = len(pieces) - 1
+    for index, (part, view) in enumerate(pieces):
+        if isinstance(part, StagedWriter):
+            part.write(smem)
+        else:
+            smem[...] = part.astype(smem.dtype)
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(smem, view)
+        if index < last:
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+        elif wait:
+            plgpu.wait_smem_to_gmem(0)
 
 
 def column_chunks(value: jax.Array, width: int) -> list[tuple[int, jax.Array]]:
