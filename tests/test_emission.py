@@ -1262,7 +1262,7 @@ def test_static_work_outside_loops_runs_on_its_path_once_a_call():
 @pytest.mark.parametrize("held", ["step", "scope", "branch"])
 def test_a_steps_mask_of_a_runtime_value_counts_its_integer_operations_each_step(held):
     """A walk step's mask of its tile's indices offset by its parity (`index % 2`, a value the count holds
-    concretely at each trip it reads, `emission._Place`, none of the program's constants) is computed each
+    concretely at each trip it reads, `ranges.Place`, none of the program's constants) is computed each
     step, its integer operations counted every step: in the step, in a scope's body that captures it
     (`pl.run_scoped`), whose constants are as its operands are, or by the literal offset a branch the parity
     selects returns, whose outputs vary as its selector does."""

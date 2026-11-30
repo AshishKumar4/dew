@@ -42,7 +42,7 @@ from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation, launches, multiprocessor
-from dew.nn.kernels.templates import inline_work, provenance, report, resources
+from dew.nn.kernels.templates import inline_work, provenance, ranges, report, resources
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -427,18 +427,6 @@ def _surely(value) -> bool:
     return programs.integral_scalar(value) and bool(value)
 
 
-def _known(bound) -> int | None:
-    """A range's bound as the count holds it, where it holds it concretely (`programs.integral_scalar`): its
-    integer; None for any other (a `_Same`, a trip's place, an unknown)."""
-    return int(bound) if programs.integral_scalar(bound) else None
-
-
-def _runs(start, stop) -> bool:
-    """Whether a range from `start` to `stop`, as the count holds them, takes a trip: both known, apart."""
-    lo, hi = _known(start), _known(stop)
-    return lo is not None and hi is not None and hi > lo
-
-
 def _unread(work: Work) -> Work:
     """`work` with no copies' reads counted (`Work.device_reads`): a trip's that no bound every trip makes
     holds (`_Counting.loop`)."""
@@ -798,83 +786,6 @@ class _Loop:
     streams: float = 0
 
 
-@dataclasses.dataclass(frozen=True)
-class _Same:
-    """A value the count holds by the atom that gives it where its value is unknown (a loop's range's bound
-    read inside its body), so a guard comparing a step's place with it is read (`_Place`)."""
-
-    atom: object
-
-
-type _Bound = int | np.integer | _Same
-"""A range's bound as the count holds it: its concrete value, else the atom that gives it (`_Same`)."""
-
-
-@dataclasses.dataclass(frozen=True)
-class _Place:
-    """A data-decided loop's trip counter (a `fori_loop`'s) as one of its trips holds it, `plus` past it: its
-    first trip (`at` "first"), its last ("last"), one between ("steady") or the one trip of a range of one
-    ("only": its first and its last), at its `parity`; `start` and `stop` its range's bounds as the count
-    holds them. A step's guard on its place (`index == lo`,
-    `index + 1 < hi`: a walk's first step opening its own slots, every step but the last reading the next's,
-    `rings.Slots`) and on its parity (`index % 2`: the accumulator of two a step issues ahead into) read
-    concretely at each."""
-
-    at: str
-    start: _Bound
-    stop: _Bound
-    parity: int
-    plus: int = 0
-    consulted: set[str] = dataclasses.field(default_factory=set, compare=False, repr=False)
-    """What a trip's count read of it: "at" where a guard read which trip it is, "parity" where its
-    remainder by two; every place of one trip (`plus` past it) records into one."""
-
-    def compared(self, primitive, other) -> bool | int | None:
-        """`self <primitive> other` where the place decides it: equal to its range's start at its first
-        trip alone, one past it short of its range's stop at every trip but its last, its remainder by two
-        its parity; None otherwise."""
-        if primitive is lax.eq_p and self.plus == 0 and other == self.start:
-            self.consulted.add("at")
-            return self.at in ("first", "only")
-        if primitive is lax.lt_p and self.plus == 1 and other == self.stop:
-            self.consulted.add("at")
-            return self.at not in ("last", "only")
-        if primitive is lax.rem_p and other == 2:
-            self.consulted.add("parity")
-            return (self.parity + self.plus) % 2
-        return None
-
-
-_PLACES = ("steady", "first", "last")
-"""The trips a data-decided loop's guards on its place tell apart (`_Place`) whose work a walk counts, its
-steady trip first, each counted at the parities it may take and their mean taken (`_parities`)."""
-
-_ENDS = ("first", "last", "only")
-"""The trips of a data-decided loop past its steady one (`_Place`): its first, its last, and the one trip of a
-range of one, each of whose accesses touch (`Emitted.touched`) and whose reads bound every trip's
-(`by_buffer`'s least)."""
-
-
-def _parities(at: str, start: _Bound, stop: _Bound) -> tuple[int, ...]:
-    """The parities a trip `at` of a range from `start` to `stop` may take (`_Place.parity`, its index's): a
-    first trip's its start's, a last trip's its stop's less one, a range of one's either, where the count
-    holds that bound; either where it holds none (the review of K01-88: an odd first trip of a range from 0
-    read a buffer no run reads)."""
-    lo, hi = {"first": (_known(start), None), "last": (None, _known(stop)),
-              "only": (_known(start), _known(stop))}[at]
-    index = lo if lo is not None else None if hi is None else hi - 1
-    return (index % 2,) if index is not None else (0, 1)
-
-
-def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
-    """Whether a range from `start` to `stop` may take a trip `at` (`_ENDS`): a first and a last one where it
-    may run two trips or more, its one where it may run one; any where the count holds no bound."""
-    lo, hi = _known(start), _known(stop)
-    if lo is None or hi is None:
-        return True
-    return hi - lo == 1 if at == "only" else hi - lo >= 2
-
-
 def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> Ending | Choice:
     """`ending` (a conditional's arms' `Choice`, each of theirs) at the walk `walk` names for its own index
     among its count's walks (`Ending.walk`), one of every step of the walk where it names none."""
@@ -1022,7 +933,7 @@ class _Counting:
         scoped body's, `run_scoped`'s operands, `constant_static` theirs); its outputs' concrete values, and
         which of them are static (`returned`). A value is static where the program's own constants alone
         decide it (`_static`), whatever the count holds of it: a trip's place the count holds concretely is
-        none (`_Place`)."""
+        none (`ranges.Place`)."""
         held = dict(zip(jaxpr.invars, values, strict=True))
         if constants:
             held.update(zip(jaxpr.constvars, constants, strict=True))
@@ -1193,7 +1104,7 @@ class _Counting:
             # as it holds it, so a guard reading a weak counter (`index + 1 < trips`, jnp's promotion against
             # a strong stop) is read at the trip's place (Train 1527's review, K-F3: undecided, both arms).
             operand = values[0]
-            if isinstance(operand, _Place | _Same):
+            if isinstance(operand, ranges.Place | ranges.Same):
                 return [operand]
         if (primitive in programs.SCALAR_FOLDED and values and (operands := programs.admitted(
                 values, [atom.aval.dtype for atom in equation.invars])) is not None):
@@ -1355,7 +1266,8 @@ class _Counting:
         """An index's residues (`congruences`), `held` its atom and the value the count holds of it: the
         value where held, else its provenance's."""
         atom, value = held
-        # A value the count holds concretely: an integer, not a placeholder of its own (a trip's `_Place`).
+        # A value the count holds concretely: an integer, not a placeholder of its own (a trip's
+        # `ranges.Place`).
         if isinstance(value, int | np.integer) or (isinstance(value, np.ndarray) and value.ndim == 0
                                                    and np.issubdtype(value.dtype, np.integer)):
             return int(value), 0
@@ -1433,11 +1345,11 @@ class _Counting:
         (`derivatives.WalkStep` marks along the branches its warpgroup takes) a walk, its steady trip's work
         over its marks one step of it (`walks`), which the launch's statement of its steps multiplies; any
         other its trip counted once where it stands, its marks its enclosing loop's. A walk over a range (a
-        `fori_loop`'s, `_ranged`) whose steps guard on their place (`_Place`) is counted at its steady trip,
-        its first and last trips' difference from it once where it stands."""
+        `fori_loop`'s, `_ranged`) whose steps guard on their place (`ranges.Place`) is counted at its steady
+        trip, its first and last trips' difference from it once where it stands."""
         params = equation.params
-        held = [value if value is not None else _Same(atom) for atom, value in zip(equation.invars, values,
-                                                                                   strict=True)]
+        held = [value if value is not None else ranges.Same(atom)
+                for atom, value in zip(equation.invars, values, strict=True)]
         body, consts = params["body_jaxpr"], held[params["cond_nconsts"]:][:params["body_nconsts"]]
         carry = len(body.invars) - len(consts)
         # Its constants keep their provenance in every trip; a carried value is none past the first.
@@ -1454,7 +1366,7 @@ class _Counting:
             inputs = [*consts, *([None] * carry)]
             if ranged is not None:
                 counter, start, stop, bound = ranged
-                inputs[len(consts) + counter] = _Place(at, start, stop, parity, consulted=consulted)
+                inputs[len(consts) + counter] = ranges.Place(at, start, stop, parity, consulted=consulted)
                 inputs[len(consts) + bound] = stop
             trial = _Counting(self.places, self.shared, loops=len(self.loops) + 1, lanes=self.lanes,
                               hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
@@ -1474,22 +1386,24 @@ class _Counting:
         _Counting(self.places, self.shared, lanes=self.lanes, sites=self.sites,
                   issuing=self.issuing).run(params["cond_jaxpr"],
                                             [*held[:params["cond_nconsts"]], *([None] * carry)])
-        # A trip whose count read nothing of its place (`_Place.consulted`) is every trip: its count holds the
-        # same values and shared state (layouts fixed before the count, a landing kept once), so one at
-        # another place or parity retraces it to the bit; where it read its parity alone, so does one at the
-        # other trips' places.
+        # A trip whose count read nothing of its place (`ranges.Place.consulted`) is every trip: its count
+        # holds the same values and shared state (layouts fixed before the count, a landing kept once), so one
+        # at another place or parity retraces it to the bit; where it read its parity alone, so does one at
+        # the other trips' places.
         steady = trip("steady", 0)
         odd = trip("steady", 1) if "parity" in consulted else steady
         marked = steady.loops[-1].marks > 0 or steady.loops[-1].tiles > 0 or steady.loops[-1].streams > 0
         # The first and last trips of a walk each take their own work in place of a steady one's, where a
         # guard read which trip it is (`corrected`, their landings left for the next count's waits).
         corrected = ranged is not None and steady.loops[-1].marks > 0 and not self.loops
-        # Each end's trips (`_ENDS`: its first, its last and its one, each at the parities it may take), where
-        # a guard read which trip it is: their accesses touch, which no count of its work takes (a buffer its
-        # first trip alone reads: the review of k01-86; its odd last trip alone: Train 1527's review, K-F3).
+        # Each end's trips (`ranges.ENDS`: its first, its last and its one, each at the parities it may
+        # take), where a guard read which trip it is: their accesses touch, which no count of its work takes
+        # (a buffer its first trip alone reads: the review of k01-86; its odd last trip alone: Train 1527's
+        # review, K-F3).
         ends = {at: [trip(at, parity, landing=corrected and at != "only")
-                     for parity in _parities(at, *ranged[1:3])]
-                for at in _ENDS if "at" in consulted and ranged is not None and _takes(at, *ranged[1:3])}
+                     for parity in ranges.parities(at, *ranged[1:3])]
+                for at in ranges.ENDS
+                if "at" in consulted and ranged is not None and ranges.takes(at, *ranged[1:3])}
         # Its reads a bound every run makes (`Work.device_reads`): each buffer's least over every trip it may
         # take, its place's and parity's as they decide (one trip may be every place at once); none where it
         # may never run (a loop no walk marks counts its one trip where it stands, which may run none where
@@ -1498,7 +1412,7 @@ class _Counting:
         # Each trip's reads over the steps it marks (or the tiles it visits), as `ended` divides the steady
         # trip's by its own, so a trip marking more steps bounds a step at its share (the review of K01-88); a
         # trip marking none bounds none.
-        runs = marked or (ranged is not None and _runs(*ranged[1:3]))
+        runs = marked or (ranged is not None and ranges.runs(*ranged[1:3]))
         unit = next((name for name in ("marks", "tiles", "streams") if getattr(steady.loops[-1], name)), None)
 
         def units(trial: "_Counting") -> float:
@@ -1530,7 +1444,7 @@ class _Counting:
 
             per = steady.loops[-1].marks
             corrections = {}
-            for at in (*_PLACES[1:], "only"):
+            for at in (*ranges.PLACES[1:], "only"):
                 taken = mean([each.loops[-1].work for each in ends[at]]) if ends.get(at) else found.work
                 corrections[at] = _unread(taken) + repeated(_unread(found.work), -1)
             both = corrections["first"] + corrections["last"]
@@ -1808,11 +1722,11 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
                        f"{error}") from error
 
 
-def _ranged(params, values: list) -> tuple[int, _Bound, _Bound, int] | None:
+def _ranged(params, values: list) -> tuple[int, ranges.Bound, ranges.Bound, int] | None:
     """A while loop over a range (`fori_loop`'s: its condition `counter < stop` of two carried integers, the
     stop carried through unchanged): its counter's place in its carry, its range's start and stop as the count
-    holds them (`_Bound`), and its stop's place; None for any other loop (one over booleans among them, which
-    no range is: the review of K01-91)."""
+    holds them (`ranges.Bound`), and its stop's place; None for any other loop (one over booleans among them,
+    which no range is: the review of K01-91)."""
     condition = params["cond_jaxpr"]
     if len(condition.eqns) != 1 or condition.eqns[0].primitive is not lax.lt_p:
         return None
@@ -1825,12 +1739,12 @@ def _ranged(params, values: list) -> tuple[int, _Bound, _Bound, int] | None:
 
 
 def _placed(primitive, values: list):
-    """A step's place read where `primitive` reads it (`_Place`): one past it (`counter + 1`), or a guard
-    its place decides; None where it reads none."""
-    if len(values) != 2 or not any(isinstance(value, _Place) for value in values):
+    """A step's place read where `primitive` reads it (`ranges.Place`): one past it (`counter + 1`), or a
+    guard its place decides; None where it reads none."""
+    if len(values) != 2 or not any(isinstance(value, ranges.Place) for value in values):
         return None
-    place, other = values if isinstance(values[0], _Place) else values[::-1]
-    if not (programs.integral_scalar(other) or isinstance(other, _Same)):
+    place, other = values if isinstance(values[0], ranges.Place) else values[::-1]
+    if not (programs.integral_scalar(other) or isinstance(other, ranges.Same)):
         return None
     if primitive is lax.add_p and other == 1:
         return dataclasses.replace(place, plus=place.plus + 1)
