@@ -230,6 +230,43 @@ def column_spans(columns: int, width: int) -> list[tuple[int, int]]:
     return [(first, min(width, columns - first)) for first in range(0, columns, width)]
 
 
+EXCHANGED_COLUMNS = 32
+"""An fp32 partial's columns a chunk of its bulk exchange moves (`Exchange`): 128 bytes a row, the widest TMA
+swizzle's, whose box a row of it fills."""
+
+
+class Exchange(NamedTuple):
+    """A consumer's shared buffers a tile's fp32 partial moves through in bulk (`Family.fixed_up`'s exchange,
+    a balanced tail's): two chunks of `EXCHANGED_COLUMNS` of its rows (`smem`, swizzled as TMA copies them)
+    and a barrier each, which a chunk's load from the workspace arrives on (`barriers`)."""
+
+    smem: Any
+    barriers: Any
+
+
+@dataclasses.dataclass(frozen=True)
+class Stores:
+    """A consumer's `store(output, value, ref, place, within=None)` (what a persistent launch's `finish`
+    takes, `Family.persist`), and the buffers its tile's partial moves through in bulk (`exchange`,
+    `Family.fixed_up`'s), None where its family exchanges partials as registers' loads and stores."""
+
+    write: Callable
+    exchange: Exchange | None = None
+
+    def __call__(self, output, value, ref, place, within=None):
+        return self.write(output, value, ref, place, within=within)
+
+
+def exchange_staging(staging, consumers: int, rows: int) -> tuple:
+    """`staging`, a launch's first output's chunk buffers (`output_staging`'s), allocated beside the fp32
+    partial's exchange buffers its consumers share the bytes of (`plgpu.RefUnion`: an exchange and a store
+    never live at once, the exchange done before its tile's stores), and the exchange's barriers, a pair a
+    consumer (`Exchange`)."""
+    exchanged = plgpu.SMEM((consumers, 2, rows, EXCHANGED_COLUMNS), jnp.float32,
+                           transforms=swizzling.swizzle_transforms(jnp.float32, 128))
+    return plgpu.RefUnion(staging, exchanged), plgpu.Barrier(num_barriers=2 * consumers)
+
+
 def column_chunks(value: jax.Array, width: int) -> list[tuple[int, jax.Array]]:
     """`value` `width` of its columns at a time, each chunk with its first column, the whole where it is no
     wider (`column_spans`): a stage narrower than the tile it moves (CUTLASS's sub-tiled epilogue,

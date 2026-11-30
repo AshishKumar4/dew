@@ -4,18 +4,19 @@ toolkit (its `Family`, walk, loads and stores)."""
 
 import dataclasses
 import functools
+import operator
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
-from jax import numpy as jnp
+from jax import lax, numpy as jnp
 from jax._src.lib.mlir.dialects import nvvm
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import after_walk, handoffs, persistent, resources, stores, swizzling
+from dew.nn.kernels.templates import across, after_walk, handoffs, persistent, resources, stores, swizzling
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.mosaic import (
     Family,
@@ -44,7 +45,17 @@ from dew.nn.kernels.templates.rings import (
     released_once,
     streamed,
 )
-from dew.nn.kernels.templates.stores import Output, Scattered, output_staging, staged_chunks
+from dew.nn.kernels.templates.stores import (
+    EXCHANGED_COLUMNS,
+    Exchange,
+    Output,
+    Scattered,
+    Stores,
+    column_chunks,
+    exchange_staging,
+    output_staging,
+    staged_chunks,
+)
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.fed import Feed
@@ -196,7 +207,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False) -> None:
+                once: dict | None = None, whole: bool = False, exchanged: bool = False) -> None:
         del accumulators, whole  # its consumers' walks carry their own; its stores read no window back
         self.pingponged(pingpong)
         if once is not None and pingpong:
@@ -210,6 +221,12 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         held = {} if once is None else self.opened(once)
         staging = self.output_staging(outputs, consumers, chunks)
         forms = tuple(map(Output.of, outputs))
+        # A balanced tail's partials moved in bulk through its first output's staging bytes (`exchanged`,
+        # `stores.exchange_staging`), with their barriers.
+        exchange = (exchange_staging(staging[0], consumers, Output.of(outputs[0]).shape[0])
+                    if exchanged else ())
+        if exchange:
+            staging = [exchange[0], *staging[1:]]
         # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`).
         turns = [self.meeting(consumers)] if pingpong else []
 
@@ -219,27 +236,32 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             drain(rings.values(), loaded)
             drain(held.values(), turned)
 
-        def consuming(smems, turns):
+        def consuming(smems, turns, exchanges):
             return self._tiled(rings, held, tiles, schedule, issue, finish, smems, axis=axis,
                                interpret=interpret, in_flight=in_flight, unrolled=unrolled, turns=turns,
-                               forms=forms)
+                               forms=forms, exchanges=exchanges)
 
         def scoped(*refs):
-            smems, turn_refs = refs[:len(staging)], refs[len(staging):]
-            consumer = consuming(smems, turn_refs[0] if turn_refs else None)
+            smems, rest = list(refs[:len(staging)]), refs[len(staging):]
+            exchanges = None
+            if exchange:
+                (smems[0], exchanged_smem), barriers, rest = smems[0], rest[0], rest[1:]
+                exchanges = (exchanged_smem, barriers)
+            consumer = consuming(smems, rest[0] if rest else None, exchanges)
             self.scheduled(consumers, consumer, loading, floor=producer)
 
-        swizzling.run_scoped(scoped, *staging, *turns, collective_axes="wg")
+        swizzling.run_scoped(scoped, *staging, *exchange[1:], *turns, collective_axes="wg")
 
     def _tiled(self, rings: dict[str, Ring], held: dict[str, Ring], tiles: tuple[int, ...],
                schedule: Callable, issue: Callable, finish: Callable, smems, *, axis: str, interpret: bool,
-               in_flight: int, unrolled: bool, turns=None, forms: tuple[Output, ...] = ()) -> Callable:
+               in_flight: int, unrolled: bool, turns=None, forms: tuple[Output, ...] = (),
+               exchanges: tuple | None = None) -> Callable:
         """`persist`'s consumers: each walks its tiles' steps at a counter running across the tiles
         (`_tile_walk`), their once streams' slots (`held`) at each tile's turn, and stores its outputs
         (`_stores`), each tile its owner's alone at `turns` (ping-pong, `persistent.consumed`'s); the rings
         are left as `_ended` leaves them."""
         def run(index):
-            store = self._stores(smems, index, forms)
+            store = self._stores(smems, index, forms, exchanges)
 
             def walking(counter, scheduled: persistent.Scheduled, done):
                 # `counter`: the step every ring is at; `done`: the tile's turn, its once slots'.
@@ -271,13 +293,14 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         return acquire, release
 
-    def _stores(self, smems, index, forms: tuple[Output, ...] = ()) -> Callable:
+    def _stores(self, smems, index, forms: tuple[Output, ...] = (), exchanges: tuple | None = None) -> Stores:
         """Consumer `index`'s `store(output, value, ref, place)` (`persist`'s): its share of each output
         staged in chunks (`output_staging`: two buffers of `staged_columns`, `smems`), written from its
         issuer's layout (`Issuer.written`) or by its form's packing (`forms`, `stores.Output.write`, packed
         `divisor` tile columns a stored column, perhaps transposed), and stored by TMA, waiting only for a
         buffer's last store to read it before it writes it again (`stores.staged_chunks`,
-        `stores.buffer_waits`)."""
+        `stores.buffer_waits`); with its share of a balanced tail's exchange buffers where given
+        (`exchanges`: the consumers' fp32 chunks and barriers, `Stores.exchange`)."""
         def store(output, value, ref, place, within=None):
             form = forms[output] if forms else None
             if form is None:
@@ -290,7 +313,10 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                           divisor=form.divisor, transposed=form.transposed, narrowed=form.narrowed,
                           within=within)
 
-        return store
+        if exchanges is None:
+            return Stores(store)
+        exchanged, barriers = exchanges
+        return Stores(store, Exchange(exchanged.at[index], barriers.at[pl.ds(2 * index, 2)]))
 
     def _tile_walk(self, rings: dict[str, Ring], counter, steps, views: dict, wg, *, interpret: bool,
                    in_flight: int, unrolled: bool,
@@ -420,6 +446,93 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         if interpret:
             return
         plgpu.inline_mgpu()(_fenced)()
+
+    def fixed_up(self, summed, partials, ready, program, first, gathered, store,
+                 combine=operator.add, firsts=None, slot=None, exchange: Exchange | None = None) -> None:
+        """`Family.fixed_up`, a tile's fp32 partial moved in bulk where its consumer holds `exchange` buffers
+        (a balanced tail's, `stores.Exchange`): each program's partial written to its slot a chunk of
+        `EXCHANGED_COLUMNS` at a time through shared memory by TMA, every write landed and its proxy fenced
+        before it arrives (`across.arrived`), and the last arriver reading each partial's chunk back by TMA,
+        the next one's load in flight while it combines the one before, the partials combined in the
+        programs' order as `Family.fixed_up` combines them, the same sum. A thread's registers' loads and
+        stores of a 128 x 256 partial (`ST.E.64`, `LD.E.64`) queued on its load-store unit: a GH200's tail
+        fixup stalled on it 270 of 370 samples, about 30,000 clocks after its walk (M-NG-87-88-90b)."""
+        if exchange is None:
+            return super().fixed_up(summed, partials, ready, program, first, gathered, store, combine=combine,
+                                    firsts=firsts, slot=slot)
+        smem, barriers = exchange
+        interpret = ready is None
+        opening = partials if firsts is None else firsts
+        opened = first if slot is None else slot
+        chunks = column_chunks(summed, EXCHANGED_COLUMNS)
+
+        def left(refs, at) -> None:
+            for index, (column, chunk) in enumerate(chunks):
+                if index >= 2:
+                    # The buffer's copy before last has read it.
+                    plgpu.wait_smem_to_gmem(1, wait_read_only=True)
+                self.written(smem.at[index % 2], chunk)
+                plgpu.commit_smem()
+                plgpu.copy_smem_to_gmem(smem.at[index % 2], refs.at[at, :, pl.ds(column, EXCHANGED_COLUMNS)])
+            # Every write landed, in the async proxy, before the counter's release in the generic one.
+            plgpu.wait_smem_to_gmem(0)
+            self.visible(interpret)
+
+        def combined() -> None:
+            # The partials' chunk `source` (0 the first program's, from its slot; then each later program's)
+            # loaded into buffer `buffer`, a chunk's sources the programs' order.
+            count = gathered - first
+            parts = []
+            for column, _ in chunks:
+                def issue(source, buffer, column=column) -> None:
+                    @pl.when(source == 0)
+                    def _():
+                        plgpu.copy_gmem_to_smem(opening.at[opened, :, pl.ds(column, EXCHANGED_COLUMNS)],
+                                                smem.at[buffer], barriers.at[buffer])
+
+                    @pl.when(source > 0)
+                    def _():
+                        plgpu.copy_gmem_to_smem(
+                            partials.at[first + source, :, pl.ds(column, EXCHANGED_COLUMNS)],
+                            smem.at[buffer], barriers.at[buffer])
+
+                def read(buffer):
+                    plgpu.barrier_wait(barriers.at[buffer])
+                    value = plgpu.load(smem.at[buffer], layout=self.layout)
+                    # Every thread's read of the buffer done before a later load overwrites it.
+                    plgpu.commit_smem()
+                    return value
+
+                def step(source, running, issue=issue, read=read):
+                    buffer = lax.rem(source, 2)
+                    pl.when(source + 1 < count)(lambda: issue(source + 1, 1 - buffer))
+                    return combine(running, read(buffer))
+
+                issue(0, 0)
+                pl.when(count > 1)(lambda issue=issue: issue(1, 1))
+                running = read(0)
+                parts.append(lax.fori_loop(1, count, step, running))
+            store(parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
+
+        if interpret:
+            pl.when(program != first)(lambda: left(partials, program))
+            pl.when(program == first)(lambda: left(opening, opened))
+            pl.when(program == first)(combined)
+            return None
+        pl.when(gathered - first == 1)(lambda: store(summed))
+
+        @pl.when(gathered - first > 1)
+        def _():
+            pl.when(program != first)(lambda: left(partials, program))
+            pl.when(program == first)(lambda: left(opening, opened))
+            last = across.arrived(ready.at[gathered - 1], gathered - first)
+
+            @pl.when(last == 1)
+            def _():
+                # The other programs' writes, landed before their release, seen by this one's TMA reads.
+                self.visible(interpret)
+                combined()
+        return None
 
     def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
         if interpret:

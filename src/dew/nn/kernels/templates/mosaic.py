@@ -2028,7 +2028,7 @@ class Transport[Allocated, Opened](abc.ABC):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Allocated | None = None, whole: bool = False) -> None:
+                once: Allocated | None = None, whole: bool = False, exchanged: bool = False) -> None:
         """A persistent kernel's tiles, the grid `tiles` spread over the launch's programs along `axis`, its
         streams (`streams`, as `scoped` hands them) running on across them: `schedule(index)` gives a tile's
         `persistent.Scheduled`, whether it streams anything, its step count, each stream's view (`viewed`: a
@@ -2371,7 +2371,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         return resources.register_programs(self, consumers, registers, producer, joined)
 
     def fixed_up(self, summed, partials, ready, program, first, gathered, store,
-                 combine=operator.add, firsts=None, slot=None) -> None:
+                 combine=operator.add, firsts=None, slot=None, exchange=None) -> None:
         """A consumer's share of a tile that programs `first` to `gathered` (exclusive) each walk a part of
         (a balanced tail's, `tail.Tail`; a split walk's), `summed` from this program's steps: left in
         `partials` (each program's, this consumer's; the tile's first program's in `firsts` where given, a
@@ -2393,6 +2393,9 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         partly unwritten (NSNAN-2). `slot`, where given, is the tile's own slot of `firsts` (a balanced
         tail's, `tail.Tail.segment`: a slot a tail tile, not a program), which its first program writes and
         its combiner reads; the first program's index elsewhere."""
+        # Its partials moved as its threads' loads and stores: a family moving them in bulk takes its
+        # `exchange` (`RingFamily.fixed_up`), none here.
+        del exchange
         opening = partials if firsts is None else firsts
         opened = first if slot is None else slot
 

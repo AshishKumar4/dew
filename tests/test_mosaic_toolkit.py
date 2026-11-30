@@ -611,10 +611,11 @@ def test_products_issue_in_place_into_a_carried_accumulator():
     np.testing.assert_array_equal(np.asarray(_carried_sums(a, b, c, d)), f32[0] @ f32[1] + f32[2] @ f32[3])
 
 
-def _merged(partials, combine):
+def _merged(partials, combine, *, exchanged: bool = False):
     """Each of `partials`' leading slices a program's partial of one tile, merged across the programs by
-    `combine` (`Family.fixed_up`), interpreted: the tile's first program, walked last, combines them."""
-    from dew.nn.kernels.templates import mosaic_sm90
+    `combine` (`Family.fixed_up`), interpreted: the tile's first program, walked last, combines them; where
+    `exchanged`, moved in bulk through shared buffers by TMA (`stores.Exchange`)."""
+    from dew.nn.kernels.templates import mosaic_sm90, stores, swizzling
 
     family = mosaic_sm90.FED  # one warpgroup, no producer
     slices, block = partials.shape[0], partials.shape[1:]
@@ -626,8 +627,16 @@ def _merged(partials, combine):
         def store(merged):
             out_gmem[...] = merged
 
-        family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
-                        0, slices, store, combine=combine)
+        def fixed_up(exchange=None):
+            family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
+                            0, slices, store, combine=combine, exchange=exchange)
+
+        if not exchanged:
+            fixed_up()
+            return
+        smem, barriers = stores.exchange_staging(plgpu.SMEM((1, 2, block[0], 64), jnp.bfloat16), 1, block[0])
+        swizzling.run_scoped(lambda union, held: fixed_up(stores.Exchange(union[1].at[0], held)), smem,
+                             barriers)
 
     out = (jax.ShapeDtypeStruct(block, jnp.float32), jax.ShapeDtypeStruct(partials.shape, jnp.float32))
     return family.kernel(body, out_type=out, grid=(slices,), grid_names=("programs",), consumers=1,
@@ -647,6 +656,23 @@ def test_a_tiles_partials_merge_in_the_programs_order_whatever_their_count(block
 
     partials = jax.random.randint(jax.random.key(4), (slices, *block), -4, 4).astype(jnp.float32)
     np.testing.assert_array_equal(np.asarray(_merged(partials, combine)),
+                                  functools.reduce(combine, np.asarray(partials)))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("slices", [2, 3, 5])
+@pytest.mark.parametrize("block", [(64, 32), (64, 256)])
+def test_a_tiles_partials_moved_in_bulk_merge_in_the_programs_order(block, slices):
+    """Interpreted: the programs' fp32 partials of one tile moved through shared buffers by TMA a 32-column
+    chunk at a time (`RingFamily.fixed_up`'s exchange, a balanced tail's: M-NG-87-88-90b's GH200 tails
+    stalled on their threads' 8-byte stores and loads) and merged by `3 * running + partial`, which neither
+    commutes nor associates: exactly its fold over the programs in order, as the registers' exchange
+    folds it, at one chunk a partial and at eight."""
+    def combine(running, partial):
+        return 3 * running + partial
+
+    partials = jax.random.randint(jax.random.key(5), (slices, *block), -4, 4).astype(jnp.float32)
+    np.testing.assert_array_equal(np.asarray(_merged(partials, combine, exchanged=True)),
                                   functools.reduce(combine, np.asarray(partials)))
 
 

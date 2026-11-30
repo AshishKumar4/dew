@@ -1195,8 +1195,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Pipeline | None = None, whole: bool = False) -> None:
-        del producer, whole  # no producer role of its own; its stores read no window back
+                once: Pipeline | None = None, whole: bool = False, exchanged: bool = False) -> None:
+        # No producer role of its own; its stores read no window back; no TMA moves a partial in bulk.
+        del producer, whole, exchanged
         self.pingponged(pingpong)
         if once is not None:
             # As its plain walk: a once block folded into its pipeline's stages exceeds its plan's one-deep
@@ -1263,7 +1264,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
             return persistent.PersistentWalk(walk)
 
-        persistent.consumed(self, tiles, schedule, issue, finished, store, index, walking, axis=axis)
+        persistent.consumed(self, tiles, schedule, issue, finished, stores.Stores(store), index, walking,
+                            axis=axis)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
