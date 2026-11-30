@@ -260,15 +260,18 @@ class Stores:
 
 
 def exchanged_staging(staging, consumers: int, rows: int):
-    """`staging`, a launch's first output's chunk buffers (`output_staging`'s), allocated with the fp32
-    partial's exchange chunks its consumers share the bytes of (`plgpu.RefUnion`: an exchange and a store
-    never live at once, the exchange done before its tile's stores), where its bytes hold them, so its
-    shared memory is as its planner sized it; None where they do not (the partials then moved by the
+    """`staging`, a launch's first output's chunk buffers (`output_staging`'s, `[consumers, ...]`), allocated
+    with the fp32 partial's exchange chunks (`plgpu.RefUnion`: an exchange and its consumer's stores never
+    live at once, the exchange done before its tile's stores and after its last tile's), where a consumer's
+    staging is exactly a consumer's chunks' bytes, so each consumer's exchange lies in its own staging, not a
+    neighbour's (the review of K01-96: a pinned wider staging put consumer 1's chunks in consumer 0's), and
+    its shared memory is as its planner sized it; None where it is not (the partials then moved by the
     threads' loads and stores)."""
     chunks = plgpu.SMEM((consumers, 2, rows, EXCHANGED_COLUMNS), jnp.float32,
                         transforms=swizzling.swizzle_transforms(jnp.float32, 128))
-    held = math.prod(staging.shape) * jnp.dtype(staging.dtype).itemsize
-    if held < consumers * 2 * rows * EXCHANGED_COLUMNS * 4:
+    # A packed dtype's bytes as its allocator counts them (two 4-bit elements a byte, the review of K01-96).
+    held = math.prod(staging.shape[1:]) * jax.dtypes.itemsize_bits(staging.dtype) // 8
+    if staging.shape[0] != consumers or held != 2 * rows * EXCHANGED_COLUMNS * 4:
         return None
     return plgpu.RefUnion(staging, chunks)
 
