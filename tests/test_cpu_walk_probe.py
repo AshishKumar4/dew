@@ -66,7 +66,7 @@ def compile_walk(variant, *args):
             instructions = comp.instructions()
             if comp.name not in nonfusion:
                 body_sizes.append(len(instructions))
-            counts.extend(len(inst.operands) for inst in instructions if inst.opcode == xla_client.hlo.HloOpcode.kFusion)
+            counts.extend(len(inst.operands()) for inst in instructions if inst.opcode == xla_client.hlo.HloOpcode.kFusion)
     print(f"CPU_WALK {variant} fusions={len(counts)} capped_at_96={counts.count(96)} "
           f"max_operands={max(counts, default=0)} total_fused_ops={sum(body_sizes)} "
           f"max_fused_ops={max(body_sizes, default=0)}", flush=True)
