@@ -818,6 +818,27 @@ def test_a_stored_config_reads_a_field_its_checkout_added_with_a_default_as_that
         tuning.decoded({"dataclass": name, "fields": {"block": 64, "gone": 1}})
 
 
+def test_a_stored_route_choice_keeps_its_string_enum_type():
+    from dew.nn.kernels.generation import Choice
+
+    choice = Choice.GROUPED_MATMUL
+    assert tuning.decoded(json.loads(json.dumps(tuning.encoded(choice)))) is choice
+
+
+def test_nested_choice_writes_share_one_store_batch(tmp_path):
+    path = tmp_path / "certified sm90.json"
+    with tuning.verdicts_kept_in(tmp_path):
+        with tuning.storing_choices():
+            tuning.store_choice("sm90", "first", (32, 64))
+            with tuning.storing_choices():
+                tuning.store_choice("sm90", "second", (64, 64))
+            assert tuning.stored_choice("sm90", "first") == (32, 64)
+            assert not path.exists()
+        assert tuning.stored_choice("sm90", "second") == (64, 64)
+    entries = json.loads(path.read_text())["data"]
+    assert {entry["priced"] for entry in entries} == {"first", "second"}
+
+
 def test_a_module_level_hook_round_trips_and_any_other_callable_is_refused():
     """A template launch's hook enters its stored key by its module and name and comes back as that very
     function; a lambda, a closure and a local function have no name to store; a stored name that a

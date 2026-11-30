@@ -452,15 +452,21 @@ def widened_exactly(x: jax.typing.ArrayLike, dtype: DTypeLike) -> jax.Array:
     resolved = np.dtype(jax.eval_shape(lambda: jnp.zeros((), dtype)).dtype)
     if not _widens(jnp.dtype(x.dtype), resolved):
         return jnp.asarray(x, resolved)
+    # Put the linear rule *inside* the device map: a pending sum's cotangent has the dual placement,
+    # which JAX's linear transpose of a global custom map would compare to its primal placement.
+    return _bitwise(lambda part: _widened_array(part, resolved), jnp.asarray(x),
+                    wide=resolved == np.dtype(np.float64))
+
+
+def _widened_array(x: jax.Array, resolved: np.dtype) -> jax.Array:
     from dew.nn.kernels.generation import linear_map
 
-    x = jnp.asarray(x)
     source = jax.typeof(x)
 
     def apply(_, moving):
         # Traced where JAX evaluates the map, which may lie outside its caller's x64 scope (`float64_sum`'s).
-        return _bitwise(lambda part: _widened_bits(part, resolved), moving,
-                        wide=resolved == np.dtype(np.float64))
+        with jax.enable_x64() if resolved == np.dtype(np.float64) else contextlib.nullcontext():
+            return _widened_bits(moving, resolved)
     exact = source.dtype == np.dtype(np.float32) and resolved == np.dtype(np.float64)
 
     def pullback(_, cotangent):

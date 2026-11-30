@@ -42,14 +42,16 @@ routes and launches where each program is written as it did when it traced.
 from __future__ import annotations
 
 import collections
+import contextlib
 import contextvars
 import dataclasses
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
-from jax._src import config as jax_config, core as jax_core
+from jax._src import core as jax_core
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
@@ -61,6 +63,7 @@ from dew.nn.nested import nested
 from dew.nn.programs import RaggedLayout, entrywise, ragged_layout, with_equations
 
 if TYPE_CHECKING:
+    from dew.algebra import terms
     from dew.nn.kernels import fused_gemm, tuning
 
 CAPTURED = (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p)
@@ -107,7 +110,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     for found in _outside(index, held):
         selected = taken(index, found, _base=base)
         if selected is not None:
-            identities[selected] = _identity(jaxpr, selected)
+            identities[selected] = index.structure(selected.inputs, selected.replayed, selected.outputs)
     products = list(identities)
     # A norm a product's prologue replays is the product's (`_prologue`), as an epilogue's norm is.
     held |= {place for region in products for place in region.replayed}
@@ -139,7 +142,7 @@ def _front(index: Index, base: tuple[Hashable, Hashable]) -> list[Written]:
 
 def _outside(index: Index, held: set[int]) -> Iterator[Region]:
     """`index`'s product regions (`_regions`) holding none of `held`'s equations."""
-    return (found for found in _regions(index) if held.isdisjoint(found.places))
+    return (found for found in regions(index) if held.isdisjoint(found.places))
 
 
 def _taken(index: Index, found: Region, decided: Callable[[Region], RegionDecision]) -> Region | None:
@@ -205,28 +208,134 @@ def _fusing(replay: Callable, fused_gemm) -> Callable:
     return lambda *inputs: fused_gemm.fused(replay, *inputs)
 
 
+class _Graph(NamedTuple):
+    producer: dict[jcore.Var, int]
+    readers: dict[jcore.Var, set[int]]
+    escaping: set[jcore.Var]
+
+
+def _graph(body: jcore.Jaxpr) -> _Graph:
+    producer = {var: place for place, equation in enumerate(body.eqns) for var in equation.outvars}
+    readers: dict[jcore.Var, set[int]] = collections.defaultdict(set)
+    for place, equation in enumerate(body.eqns):
+        for var in equation.invars:
+            if isinstance(var, jcore.Var):
+                readers[var].add(place)
+    escaping = {var for var in body.outvars if isinstance(var, jcore.Var)}
+    return _Graph(producer, readers, escaping)
+
+
+type _Ranges = tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]
+
+
+class _BodyAnalysis:
+    """Facts about exact binders and equations, not the program's constant values or decisions."""
+
+    def __init__(self):
+        self.graph: _Graph | None = None
+        self.barriers: frozenset[int] | None = None
+        self.entrywise: frozenset[int] | None = None
+        self.products: tuple[Region, ...] | None = None
+        self.ranges: _Ranges | None = None
+        self.anchors: dict[jcore.Primitive, tuple[int, ...]] = {}
+        self.structures: dict[tuple, tuple] = {}
+        self.walks: dict[tuple[str, jcore.Var, int], dict[jcore.Var, int]] = {}
+
+
+class _FitAnalysis:
+    def __init__(self):
+        self.bodies: weakref.WeakKeyDictionary[jcore.Jaxpr, _BodyAnalysis] = weakref.WeakKeyDictionary()
+        self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
+        self.aliases: weakref.WeakKeyDictionary[jcore.Jaxpr, weakref.ReferenceType[jcore.Jaxpr]] = (
+            weakref.WeakKeyDictionary())
+        self.aval_encodings: dict[int, tuple[Hashable, bytes]] = {}
+
+    def owner(self, body: jcore.Jaxpr) -> jcore.Jaxpr:
+        if (alias := self.aliases.get(body)) is not None and (owner := alias()) is not None:
+            return owner
+        # Attached constants are not in a body's structural digest. Its binders and effects are.
+        key = id(body.eqns), id(body.outvars), id(body.effects), tuple(body.constvars), tuple(body.invars)
+        if (owner := self.wrapped.get(key)) is None:
+            owner = self.wrapped[key] = body
+        self.aliases[body] = weakref.ref(owner)
+        return owner
+
+    def of(self, body: jcore.Jaxpr) -> _BodyAnalysis:
+        if (found := self.bodies.get(body)) is not None:
+            return found
+        owner = self.owner(body)
+        if (found := self.bodies.get(owner)) is None:
+            found = self.bodies[owner] = _BodyAnalysis()
+        self.bodies[body] = found
+        return found
+
+
+_FIT = _cache.untraced(contextvars.ContextVar[_FitAnalysis | None]("fit_algebra_analysis", default=None))
+
+
+@contextlib.contextmanager
+def fit_analysis() -> Iterator[None]:
+    """Share binder-level analysis while a fit lowers alternative rungs of its original trace."""
+    token = _FIT.set(_FitAnalysis())
+    try:
+        yield
+    finally:
+        _FIT.reset(token)
+
+
+def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """Live owner of a reboxed typed body's structural digest; never used to run the body."""
+    scope = _FIT.get()
+    return jaxpr if scope is None else scope.owner(jaxpr)
+
+
+def fit_aval_encodings() -> dict[int, tuple[Hashable, bytes]] | None:
+    """The current fit's already encoded plain abstract value descriptors, by exact normalized key."""
+    scope = _FIT.get()
+    return None if scope is None else scope.aval_encodings
+
+
+def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:
+    scope = _FIT.get()
+    return _BodyAnalysis() if scope is None else scope.of(jaxpr.jaxpr)
+
+
+def proven_ranges(jaxpr: jcore.Jaxpr) -> _Ranges:
+    """Range proofs with all body constants treated as formal inputs, never read from a rung's values."""
+    from dew.algebra import terms
+
+    if _FIT.get() is None:
+        return terms.proven(jaxpr)
+    analysis = _analysis_of(jaxpr)
+    if analysis.ranges is None:
+        analysis.ranges = terms.proven(jaxpr)
+    return analysis.ranges
+
+
 class Index:
-    """A body's equations by the values they make (`producer`), each value's readers (`readers`: the places
-    of the equations that read it), the values the body returns (`escaping`) and its constants' values where
-    it holds them (`consts`): what the region finders read (`_regions`, `recognize.recognized`); and what
-    recognition finds once per index: its values made from constants alone (`constants`) and its walks from
-    a value by direction and reach (`walks`)."""
+    """Exact typed graph facts shared by a fit and the current body's constants, which are not shared."""
 
     def __init__(self, jaxpr: jcore.Jaxpr):
         self.jaxpr = jaxpr
         held = len(jaxpr.consts) == len(jaxpr.constvars)
         self.consts = dict(zip(jaxpr.constvars, jaxpr.consts, strict=True)) if held else {}
-        self.producer = {var: place for place, equation in enumerate(jaxpr.eqns) for var in equation.outvars}
-        self.readers: dict[jcore.Var, set[int]] = collections.defaultdict(set)
-        for place, equation in enumerate(jaxpr.eqns):
-            for var in equation.invars:
-                if isinstance(var, jcore.Var):
-                    self.readers[var].add(place)
-        self.escaping = {var for var in jaxpr.outvars if isinstance(var, jcore.Var)}
         self.constants: frozenset[jcore.Var] | None = None
-        self.barriers: frozenset[int] | None = None
-        self.entrywise: frozenset[int] | None = None
-        self.walks: dict[tuple[str, jcore.Var, int], dict[jcore.Var, int]] = {}
+        self.analysis = _analysis_of(jaxpr)
+        if self.analysis.graph is None:
+            self.analysis.graph = _graph(jaxpr)
+        self.producer, self.readers, self.escaping = self.analysis.graph
+        self.walks = self.analysis.walks
+
+    def structure(self, inputs: tuple[jcore.Var, ...], places: tuple[int, ...],
+                  outputs: Sequence[jcore.Var]) -> tuple:
+        """An exact typed region's structural key, independent of the chosen kernel or rung."""
+        from dew.algebra import program, terms
+
+        key = terms.keys_are_sized(), inputs, places, tuple(outputs)
+        if (found := self.analysis.structures.get(key)) is None:
+            found = program.structure_of(inputs, [self.jaxpr.eqns[place] for place in places], outputs)
+            self.analysis.structures[key] = found
+        return found
 
 
 class Written(NamedTuple):
@@ -318,102 +427,17 @@ def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
             and all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)))
 
 
-def _activation(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
-    """Whether `equation` is a gated product's region (`derivatives.Activation`, `activations.gated_product`'s
-    span over its gate and up projections) on values of `shape`: an epilogue's member (`_regions`), replayed
-    as the activation's arithmetic on the tile (`activations.gated_hook`), never as its body, which on an
-    H100 is SwiGLU's Pallas kernel (a call no epilogue runs)."""
+def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = None) -> str | None:
+    """The gated activation replayed on a tile, never the marked body's kernel. For region discovery,
+    require the stated tile shape; without one use the equation's output shape."""
     kind = equation.params.get("kind") if equation.primitive is derivatives.marked_call_p else None
-    return (isinstance(kind, derivatives.Activation) and kind.gated and len(equation.invars) == 2
-            and all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)))
-
-
-def decode_regions(jaxpr: jcore.Jaxpr, *, rows: int) -> tuple[Region, ...]:
-    """Report two projections, their gated activation, and the down projection at decode rows.
-
-    These regions are evidence for a launch-control experiment, not splices. The writer keeps the
-    original dots, their rounding, and the cache and routing boundaries.
-    """
-    index = Index(jaxpr)
-    return tuple(region for place, equation in enumerate(jaxpr.eqns)
-                 if len(equation.outvars) == 1 and _activation(equation, _shape(equation.outvars[0]))
-                 if (region := _decode_gated(index, place, rows)) is not None)
-
-
-def _decode_gated(index: Index, joined: int, rows: int) -> Region | None:
-    equations = index.jaxpr.eqns
-    gate, up = equations[joined].invars
-    hidden, = equations[joined].outvars
-    if len(shape := _shape(hidden)) != 2 or shape[0] != rows:
-        return None
-    if not isinstance(gate, jcore.Var) or not isinstance(up, jcore.Var) or gate is up:
-        return None
-    first, second = index.producer.get(gate), index.producer.get(up)
-    if first is None or second is None or first == second:
-        return None
-    if index.readers[gate] != {joined} or index.readers[up] != {joined} or len(index.readers[hidden]) != 1:
-        return None
-    if any(var in index.escaping for var in (gate, up, hidden)):
-        return None
-    down, = index.readers[hidden]
-    if any(not _decode_product(equations[place]) for place in (first, second, down)):
-        return None
-    if (equations[first].invars[0] is not equations[second].invars[0]
-            or equations[down].invars[0] is not hidden):
-        return None
-    places = (*sorted((first, second)), joined, down)
-    ctx = equations[down].ctx
-    if any(equations[place].ctx != ctx for place in places):
-        return None
-    if any(equations[place].effects for place in range(places[0], down + 1)):
-        return None
-    outputs = tuple(equations[down].outvars)
-    at = min((reader for out in outputs for reader in index.readers[out]), default=len(equations))
-    return Region(places, region_inputs(index.jaxpr, places), outputs, at)
-
-
-def lower_decode(jaxpr: jcore.Jaxpr, *, rows: int, enabled: bool = False) -> jcore.Jaxpr:
-    """Experimental A/B arm: lower a contiguous gated region as one nested program.
-
-    This is not a GPU kernel. XLA owns all three written dots, their rounding, the original
-    activation, and any fusion it can do. Placed or interleaved regions stay as written.
-    """
-    from dew.algebra.terms import body_key, provenance_key
-
-    if not enabled or jax_config.disable_jit.value or not jax.sharding.get_abstract_mesh().empty:
-        return jaxpr
-    written = []
-    for region in decode_regions(jaxpr, rows=rows):
-        first, down = region.places[0], region.places[-1]
-        if down - first + 1 != len(region.places):
-            continue
-        equations = list(jaxpr.eqns[first:down + 1])
-        atoms = (atom for eqn in equations for atom in (*eqn.invars, *eqn.outvars))
-        if any(not isinstance(aval := atom.aval, ShapedArray) or aval.weak_type
-               or not aval.sharding.mesh.empty for atom in atoms):
-            continue
-        if any(eqn.ctx.cur_abstract_mesh is not None and not eqn.ctx.cur_abstract_mesh.empty
-               for eqn in equations):
-            continue
-        debug = jcore.DebugInfo("algebra_decode", "gated decode region", None, None)
-        body = jcore.Jaxpr([], list(region.inputs), list(region.outputs), equations, debug_info=debug)
-        closed = jcore.Jaxpr(body, [])
-        if (key := body_key(closed)) is not None:
-            written.append(Written(region.places, region.inputs, region.outputs, down, _decode_call(body),
-                                   ("decode", key, provenance_key(closed))))
-    return _spliced(jaxpr, written) if written else jaxpr
-
-
-def _decode_call(body: jcore.Jaxpr) -> Callable:
-    def gated_decode(*operands):
-        return tuple(jax_core.eval_jaxpr(body, (), *operands))
-
-    return gated_decode
-
-
-def _decode_product(equation: jcore.JaxprEqn) -> bool:
-    form = product_form(equation)
-    return form is not None and not (form.grouped or form.transpose_lhs)
+    if isinstance(kind, derivatives.Activation) and kind.gated and len(equation.invars) == 2:
+        if shape is None:
+            (out,) = equation.outvars
+            shape = _shape(out)
+        if all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)):
+            return kind.name
+    return None
 
 
 def _captured(index: Index, scanned: Sequence[int], members: set[int], claimed: set[int]) -> set[int]:
@@ -453,7 +477,7 @@ def _prologue(index: Index, start: int, claimed: set[int]) -> tuple[int, ...]:
         if place is None or place in members or place in claimed:
             continue
         producer_eqn = jaxpr.eqns[place]
-        if not (_elementwise(producer_eqn, shape) or _activation(producer_eqn, shape)):
+        if not (_elementwise(producer_eqn, shape) or activation_name(producer_eqn, shape)):
             continue
         members.add(place)
         frontier.extend(var for var in producer_eqn.invars if isinstance(var, jcore.Var))
@@ -465,7 +489,9 @@ def regions(index: Index) -> tuple[Region, ...]:
     a caller weighing a region's variants itself (`fewer`, `analyzed`, over the same `index`, one a body as
     `recognize.recognized` takes it) starts from these. `fused_program` skips those an attention or
     recurrence region `recognize` writes holds an equation of."""
-    return tuple(_regions(index))
+    if index.analysis.products is None:
+        index.analysis.products = tuple(_regions(index))
+    return index.analysis.products
 
 
 def fewer(index: Index, region: Region) -> tuple[Region, ...]:
@@ -492,12 +518,21 @@ def analyzed(index: Index, region: Region):
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None
             ) -> RegionDecision:
-    """`region` of `index`'s body as `fused_program` decides it (`_takes`, held for its structure in the
-    context a kernel is chosen in, `_decided`, its trace-stable part `_base` where the caller has it):
-    whether it is fused, and whether the region without its prologue or without its epilogue could be
-    (`RegionDecision`). A caller weighing a region's variants itself (`regions`, `fewer`, `analyzed`)
-    reads the pass's rule by it, never a copy of it."""
-    return _decided(_identity(index.jaxpr, region), lambda: _takes(index, region), _base=_base)
+    """`region` of `index`'s body as `fused_program` decides it (`_takes`), held for the region's type and
+    context, lasting across processes where its key and fact reads are portable (`fusion_prices`).
+    Its variants are weighed by the same rule, without copying the selection policy."""
+    identity = index.structure(region.inputs, region.replayed, region.outputs)
+    context = choice_context_of(_base)
+    prologue = tuple(place in region.prologue for place in region.replayed)
+
+    def weighed() -> RegionDecision:
+        from dew.algebra import fusion_prices
+
+        # Its probes' routes are no program's: a report collects the calls a program runs.
+        with generation.routes(alone=True):
+            return fusion_prices.priced(index, region, identity, context, lambda: _takes(index, region))
+
+    return _cache.holding(_held, (identity, prologue, context), weighed, DECISIONS_HELD)
 
 
 def taken(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None) -> Region | None:
@@ -538,7 +573,7 @@ def _regions(index: Index) -> list[Region]:
             # stays its boundary: a producer's stage runs no name. A gated product's region (`_activation`) is
             # one too, its other projection a captured operand.
             if place in claimed or not (_elementwise(later, shape) or _named_value(later, shape)
-                                        or _activation(later, shape)):
+                                        or activation_name(later, shape)):
                 at = place
                 break
             places.append(place)
@@ -595,11 +630,11 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
                 # At its traced result's dtype, the dot's own (JAX's rule, not a promotion of its operands').
                 (traced,) = _shapes(equation.outvars)
                 made = [_product(form, operands, equation.params["precision"], traced.dtype, fused_gemm)]
-            elif _activation(equation, _shape(equation.outvars[0])):
+            elif (activation := activation_name(equation)) is not None:
                 # A gated product's arithmetic as an epilogue traces it, whatever route its span's body took.
                 from dew.nn import activations
 
-                made = [activations.gated_hook(equation.params["kind"].name)(*operands)]
+                made = [activations.gated_hook(activation)(*operands)]
             else:
                 # As written, a manual mesh's casts among them (`pvary`, its axes the program's): on whole
                 # arrays a cast is the program's own, and a kernel's tile reads it as the value it casts (the
@@ -693,7 +728,7 @@ written takes (train 1515's P8-F1). Set, it is a context variable every held dec
 (`options.trace_context`)."""
 
 
-def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> Hashable:
+def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> tuple:
     """`choice_context()` reusing a precomputed `base_context()` while reading live `refusal_snapshot()`."""
     if base is None:
         return choice_context()
@@ -703,7 +738,7 @@ def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> Hashable
     return derive_ctx, (trace_ctx, report.refusal_snapshot())
 
 
-def choice_context() -> Hashable:
+def choice_context() -> tuple:
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
     the derivation's (`derive.context`: the mesh, the target priced for, the numerics and precision) beside
@@ -713,26 +748,6 @@ def choice_context() -> Hashable:
     from dew.nn.kernels.options import held_context
 
     return derive.context(), held_context()
-
-
-def _identity(jaxpr: jcore.Jaxpr, region: Region) -> Hashable:
-    """A product region's structure (`program.structure`'s, the algebra's windows' key): all its call reads
-    of it (`_replayed` takes its constants as inputs, and its literals by their values)."""
-    from dew.algebra import program
-
-    return program.structure_of(region.inputs, [jaxpr.eqns[place] for place in region.replayed],
-                                region.outputs)
-
-
-def _decided(identity: Hashable, decide: Callable[[], RegionDecision], *,
-             _base: tuple[Hashable, Hashable] | None = None) -> RegionDecision:
-    """A region's decision (`decide`), weighed once for its structure (`_identity`) in the context a kernel
-    is chosen in (`choice_context`), held with the facts its probes read (`_cache.holding`)."""
-    def weighed() -> RegionDecision:
-        # Its probes' routes are no program's: the routes a block collects are the kernels it runs.
-        with generation.routes(alone=True):
-            return decide()
-    return _cache.holding(_held, (identity, choice_context_of(_base)), weighed, DECISIONS_HELD)
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:

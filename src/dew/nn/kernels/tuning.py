@@ -205,7 +205,7 @@ def encoded(value: object) -> JSON:
     (a template's hook) by its module and name, a dataclass, a tuple and a mapping. Anything else, a lambda, a
     closure or a local function among them, has no JSON form here, and raises: a measured pick for a launch
     with a hook needs a module-level hook."""
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or (isinstance(value, (bool, int, float, str)) and not isinstance(value, enum.Enum)):
         return value
     if isinstance(value, list):
         return [encoded(element) for element in value]
@@ -1636,12 +1636,12 @@ def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.Bound
 
 def _stored(path: str) -> list:
     """The entries of the store at `path`, as JSON; none where it is missing or no store."""
-    if not os.path.exists(path):
-        return []
     try:
         with open(path) as file:
             return list(json.load(file)["data"])
-    except (ValueError, KeyError, TypeError) as error:
+    except FileNotFoundError:
+        return []
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
         _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s", path, error)
         return []
 
@@ -1719,36 +1719,53 @@ def _verdicts_path(target: str) -> str:
 
 
 def _stored_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
-                  target: str, key: str, label: str) -> Rebuilt | None:
+                  target: str, key: str, label: str, *, sealed: bool = False) -> Rebuilt | None:
     """Read `key` from `_verdicts_path(target)` (cached in `cache` by the store's path, so a process that
     names another compilation cache reads that one's) and decode it."""
     path = _verdicts_path(target)
-    with _LOADING:
-        if path not in cache:
-            cache[path] = {entry[key_field]: entry[value_field] for entry in _stored(path)
-                           if isinstance(entry, dict) and key_field in entry}
-        found = cache[path].get(key)
+    batch = _CHOICE_BATCH.get() if sealed else None
+    queued = None if batch is None else batch.get((target, path))
+    found = None if queued is None else queued.get(key)
     try:
-        return None if found is None else decoded(found)
-    except Unreadable as unread:
+        if found is None:
+            with _LOADING:
+                if path not in cache:
+                    cache[path] = _indexed_entries(_stored(path), key_field, value_field)
+                found = cache[path].get(key)
+        if found is None:
+            return None
+        if sealed:
+            match found:
+                case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
+                    found = payload
+                case _:
+                    raise Unreadable("the sealed choice does not match its key and payload")
+        return decoded(found)
+    except (OSError, Unreadable, RecursionError) as unread:
         _log.warning("a %s stored for %s is not this checkout's, so its launch runs again: %s",
                      label, target, unread)
         return None
 
 
-def _store_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
-                 target: str, key: str, value: Hashable | dict[str, tuple[str, assembled.Binary]]) -> None:
-    """Atomically write `{key_field: key, value_field: encoded(value)}` to `_verdicts_path(target)`."""
-    written = encoded(value)
-    dest = _verdicts_path(target)
+def _indexed_entries(entries: Sequence, key_field: str, value_field: str) -> dict[str, _records.JSON]:
+    return {key: entry[value_field] for entry in entries
+            if isinstance(entry, dict) and isinstance(key := entry.get(key_field), str)
+            and value_field in entry}
+
+
+def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
+                   target: str, dest: str, written: Mapping[str, _records.JSON]) -> None:
+    """Merge a batch with the current on-disk store under its one writer lock."""
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with filelock.FileLock(dest + '.lock'):
-        kept = [entry for entry in _stored(dest)
-                if not (isinstance(entry, dict) and entry.get(key_field) == key)]
-        write_atomically(dest, json.dumps({"target": target,
-                                           "data": [*kept, {key_field: key, value_field: written}]}))
-    with _LOADING:
-        cache.setdefault(dest, {})[key] = written
+        kept = [entry for entry in _stored(dest) if not (
+            isinstance(entry, dict) and isinstance(key := entry.get(key_field), str) and key in written)]
+        added = [{key_field: key, value_field: value} for key, value in written.items()]
+        write_atomically(dest, json.dumps({"target": target, "data": [*kept, *added]}))
+        with _LOADING:
+            if dest not in cache:
+                cache[dest] = _indexed_entries(kept, key_field, value_field)
+            cache[dest].update(written)
 
 
 def stored_verdict(target: str, key: str) -> Rebuilt | None:
@@ -1761,24 +1778,63 @@ def stored_verdict(target: str, key: str) -> Rebuilt | None:
 def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> None:
     """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_verdicts_path`), as
     the picks are (`encoded`), one writer at a time, the file replaced whole."""
-    _store_entry(_VERDICTS, "certified", "verdict", target, key, verdict)
+    _store_entries(_VERDICTS, "certified", "verdict", target, _verdicts_path(target), {key: encoded(verdict)})
 
 
 _CHOICES: dict[str, dict[str, _records.JSON]] = {}
 """Each store's derived choices this process read from it or stored there (`stored_choice`), by its path
 and key, beside its certification verdicts (`_verdicts_path`)."""
 
+type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
+
+_CHOICE_BATCH: contextvars.ContextVar[_ChoiceBatch | None] = _cache.untraced(
+    contextvars.ContextVar("stored_choice_batch", default=None))
+
+
+@contextlib.contextmanager
+def storing_choices() -> Iterator[None]:
+    """Use deferred choices immediately, and write them once per store on successful outer exit."""
+    if _CHOICE_BATCH.get() is not None:
+        yield
+        return
+    pending: _ChoiceBatch = {}
+    token = _CHOICE_BATCH.set(pending)
+    try:
+        yield
+    finally:
+        _CHOICE_BATCH.reset(token)
+    for (target, path), written in pending.items():
+        _store_choices(target, path, written)
+
+
+def _choice_checksum(target: str, key: str, payload: _records.JSON) -> str:
+    """Bind the complete record to its target and lookup key before decoding any of it."""
+    canonical = json.dumps((target, key, payload), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _store_choices(target: str, path: str, written: dict[str, _records.JSON]) -> None:
+    try:
+        _store_entries(_CHOICES, "priced", "choice", target, path, written)
+    except OSError as error:
+        _log.warning("the choices for %s could not be stored at %s: %s", target, path, error)
+
 
 def stored_choice(target: str, key: str) -> Rebuilt | None:
     """A derived choice stored for `key` on `target` (`store_choice`), beside its certification verdicts
     (`_verdicts_path`), read once a process; none where none is stored or this checkout cannot rebuild it."""
-    return _stored_entry(_CHOICES, "priced", "choice", target, key, "derived choice")
+    return _stored_entry(_CHOICES, "priced", "choice", target, key, "derived choice", sealed=True)
 
 
 def store_choice(target: str, key: str, choice: Hashable) -> None:
-    """`choice` stored for `key` on `target` beside its certification verdicts (`_verdicts_path`), one writer
-    at a time, the file replaced whole."""
-    _store_entry(_CHOICES, "priced", "choice", target, key, choice)
+    """Keep a checked choice beside the verdicts; disk writes are optional for deciding the route."""
+    payload = encoded(choice)
+    envelope: _records.JSON = [_choice_checksum(target, key, payload), payload]
+    path = _verdicts_path(target)
+    if (batch := _CHOICE_BATCH.get()) is not None:
+        batch.setdefault((target, path), {})[key] = envelope
+    else:
+        _store_choices(target, path, {key: envelope})
 
 
 def shapes(value):
