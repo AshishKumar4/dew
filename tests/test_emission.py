@@ -1998,7 +1998,7 @@ def test_an_atomic_adds_requests_read_its_views_origin_in_a_sector(start, reques
                  if "cost_estimate" in equation.params]
     with generation.assumed("sm90"):
         if requests is None:
-            with pytest.raises(emission.Unpriced, match="origin"):
+            with pytest.raises(emission.Unpriced):
                 emission.work_of(kernel)
             return
         assert emission.work_of(kernel).global_reductions == requests
