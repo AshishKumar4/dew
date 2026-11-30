@@ -1523,6 +1523,18 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
     return red_before + red, failed_before + failed, before + own
 
 
+def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float]) -> dict:
+    """Row `name`'s tests, each by its node with its seconds (`tests`): its cases `own`, a run past a
+    recycle's earlier ones among them (`graded_across`), and the tests a recalled attempt passed, which it
+    set aside (`progress.resumed`); and those of them pytest skipped (`skipped`), by which a lane's runner
+    tells a file whose every test skipped (a GPU file on a CPU host) from one that ran (dew-ops run_tests,
+    row 14313)."""
+    return {"tests": {**{node: seconds for node, seconds in done_before.items()
+                         if grading.holds(name, node)},
+                      **{grading.node_of(case): float(case.get("time") or 0) for case in own}},
+            "skipped": sorted({grading.node_of(case) for case in own if case.find("skipped") is not None})}
+
+
 def tested(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str, grace: float,
            common: str, environ: Mapping[str, str], coverage: Path | None = None,
            network: bool = False, kept: Mapping[str, tuple[str, str]] | None = None, recorded: bool = True,
@@ -1618,9 +1630,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                      **({"unobserved": True} if unobserved else {}),
                      # A pytest a signal ended, its file's red whole: the signal, for whoever it routes to.
                      **({"signal": -returncode} if red and returncode < 0 and not expired else {}),
-                     "tests": {**{node: seconds for node, seconds in done_before.items()
-                                  if grading.holds(name, node)},
-                               **{grading.node_of(case): float(case.get("time") or 0) for case in own}},
+                     **row_tests(name, own, done_before),
                      # The tests that compiled a program the shared cache lacked (`grading.compiled_cold`),
                      # an earlier attempt's among them (`progress.resumed`): their seconds are a cold run's,
                      # which the durations record keeps apart (`folded_entries`).

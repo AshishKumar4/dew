@@ -440,6 +440,20 @@ def max_programs(family: mosaic.Family, consumers: int, target=None) -> int:
         return family.programs(consumers, family.scalar_registers() if family.budgets_registers else None)
 
 
+def gemm_consumers(family: mosaic.Family) -> int:
+    """The compute roles a GEMM tile may name a program (`Tiles.warpgroups`, at most `CONSUMERS`), which its
+    launch then names: the most its family runs where a launch names them (`Family.shared_consumers`:
+    mma.sync's two over one collective cp.async pipeline on an A100), held legal so a tile pinned there runs
+    (M-NG-97's two-consumer arms: cuBLAS's 256 x 128 tiles two warpgroups each, M-NG-96-a100; one program
+    at one warpgroup ran its tensor pipe 57% active against two programs' 86%, M-NG-94-a100). A derivation
+    picks among its family's own (`Family.consumers`, `derivation.derived`), which stays one on an A100 until
+    a receipt times the two (its price ties them, every A100 cell's derivation moving to two untimed,
+    probe/gemm-44h)."""
+    from dew.nn.kernels.templates.gemm.tiling import CONSUMERS
+
+    return min(family.shared_consumers, CONSUMERS)
+
+
 def granular_tile(family: mosaic.Family, config: "Tiles", dtype, *, target,
                   steps: tuple[int, ...] | None = None, accumulators: int = 1, exact_sums: bool = False,
                   stream_blocks: Callable[[], dict[str, tuple[tuple[int, ...], object]]] | None = None
@@ -447,9 +461,8 @@ def granular_tile(family: mosaic.Family, config: "Tiles", dtype, *, target,
     """Whether `config` satisfies `family`'s granularity, register-program residency, fixed accumulator rows,
     and power-of-two tensor-memory column budget (shared by `_Mosaic` and `MosaicSyrk`, rows 11982, 12302)."""
     from dew.nn.kernels.templates import resources
-    from dew.nn.kernels.templates.gemm.tiling import CONSUMERS
 
-    if (config.warpgroups > min(family.consumers, CONSUMERS)
+    if (config.warpgroups > gemm_consumers(family)
             or config.programs > max_programs(family, config.warpgroups, target) or config.stages < 2
             or config.block_m % (family.role_rows * config.sharing)
             or config.block_n % family.column_unit(dtype)

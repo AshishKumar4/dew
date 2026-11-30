@@ -243,8 +243,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
             def walking(counter, scheduled: persistent.Scheduled, done):
                 # `counter`: the step every ring is at; `done`: the tile's turn, its once slots'.
-                steps = jnp.where(scheduled.active, scheduled.steps, 0)
-                return self._tile_walk(rings, counter, steps, scheduled.views, index, interpret=interpret,
+                return self._tile_walk(rings, counter, scheduled, index, interpret=interpret,
                                        in_flight=in_flight, unrolled=unrolled,
                                        once=self._tile_once(held, scheduled.once, done, index))
 
@@ -257,19 +256,12 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     def _tile_once(self, held: dict[str, Ring], views: Mapping, done, wg) -> tuple[Callable, Callable] | None:
         """Consumer `wg`'s once streams of a persistent tile at its turn `done` (`PersistentWalk`'s): its
-        slots' acquisition, loaded by the producer (`rings.loads`), and their release after its walk; None
-        where the tile holds none."""
-        del views, wg
+        slots taken as a plain walk's are at turn 0 (`taken_once`, loaded by the producer, `rings.loads`, or
+        a loading consumer), and given back after its walk; None where the tile holds none."""
         if not held:
             return None
-
-        def acquire() -> dict:
-            return {name: ring.acquire(ring.turn(done)) for name, ring in held.items()}
-
-        def release() -> None:
-            released_once(held, done)
-
-        return acquire, release
+        return (functools.partial(self.taken_once, held, views, wg, done),
+                functools.partial(released_once, held, done))
 
     def _stores(self, smems, index, forms: tuple[Output, ...] = ()) -> Callable:
         """Consumer `index`'s `store(output, value, ref, place)` (`persist`'s): its share of each output
@@ -292,17 +284,23 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         return store
 
-    def _tile_walk(self, rings: dict[str, Ring], counter, steps, views: dict, wg, *, interpret: bool,
-                   in_flight: int, unrolled: bool,
+    def _tile_walk(self, rings: dict[str, Ring], counter, scheduled: persistent.Scheduled, wg, *,
+                   interpret: bool, in_flight: int, unrolled: bool,
                    once: tuple[Callable, Callable] | None = None) -> persistent.PersistentWalk:
-        """`persist`'s walk of one tile's `steps` for consumer `wg` (`persistent.PersistentWalk`: its one step
-        or its segments), the rings at `counter`, each step's index counted from the tile's first, over the
-        streams the layout gives the tile (`_tile_streams`), its `once` slots acquired and released
-        (`_tile_once`)."""
-        streams = self._tile_streams(rings, counter, steps, views, wg)
+        """`persist`'s walk of one `scheduled` tile's steps for consumer `wg` (`persistent.PersistentWalk`:
+        its one step or its segments), the rings at `counter`, each step's index counted from the tile's
+        first, over the streams the layout gives the tile (`_tile_streams`: its steps where it is active, an
+        inactive tile's none, as a loading consumer primes them where the tile is visited), its `once` slots
+        acquired and released (`_tile_once`). Its segments are read against the steps the schedule states
+        (`persistent.segmented`'s check where they are known; masked first, a literal count was a value no
+        check reads, Train 1530's review F2); its one step walks its active steps, a traced count, as it
+        compiled before that check (walked at the schedule's literal count, a Hopper's blockwise-scaled FP8
+        product spilled at every tile and found no config: Train 1533's return of K01-89)."""
+        steps, walked = scheduled.steps, jnp.where(scheduled.active, scheduled.steps, 0)
+        streams = self._tile_streams(rings, counter, walked, scheduled.views, wg)
 
         def walk(step, start, shapes, *, initial=None):
-            segments = persistent.at_counter(persistent.segmented(step, steps), counter)
+            segments = persistent.at_counter(persistent.segmented(step, steps, walked), counter)
             return self.walk(streams, segments, start, shapes, interpret, in_flight=in_flight,
                              initial=initial, unrolled=unrolled)
 

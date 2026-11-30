@@ -4,6 +4,7 @@ made: a claim its own run can show costs no second run, and a claim that needs o
 independent runs) is paid once a scenario."""
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import hashlib
 import importlib
@@ -18,7 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from process_support import device_flags, fresh
+from process_support import Primed, device_flags
 
 from dew._cache import enable_compilation_cache
 from dew.checkpoints import Checkpoints
@@ -89,17 +90,24 @@ def covering(axes: Mapping[str, Sequence], admits: Callable[[dict], bool] | None
 
 # --- a scenario's runs, each in a fresh process ------------------------------------------------------------
 
-def in_fresh_process(module: str, devices: int, function: str, *arguments):
+def fresh_process(module: str, devices: int) -> Primed:
+    """A fresh process that sees `devices` CPU devices (`process_support.device_flags`, the one way a worker
+    of the suite sets its count), started now with Dew and `module` imported, waiting for the call of one of
+    `module`'s functions (`in_fresh_process`): a process started ahead of its call imports beside the runs
+    before it. A run's device count is its process's, fixed as its backend opens. Dew is imported first, as
+    `dew train` imports it, so a run whose record asks XLA for flags this process lacks runs the process
+    again with them before jaxlib loads (`_devices.hold_xla_flags`); faulthandler prints a native crash's
+    Python stacks, as the suite's other workers do (`process_support.worker_env`)."""
+    return Primed(f"import json, sys\nimport dew\nimport {module}\n",
+                  f"print(json.dumps(getattr({module}, sys.argv[1])(*json.loads(sys.argv[2]))))",
+                  flags=device_flags(devices), platforms="cpu", variables={"PYTHONFAULTHANDLER": "1"})
+
+
+def in_fresh_process(module: str, devices: int, function: str, *arguments, process: Primed | None = None):
     """`module`'s `function` called on `arguments` (JSON's values) in a fresh process that sees `devices` CPU
-    devices (`process_support.device_flags`, the one way a worker of the suite sets its count): what it
-    returns (JSON's). A run's device count is its process's, fixed as its backend opens. Dew is imported
-    first, as `dew train` imports it, so a run whose record asks XLA for flags this process lacks runs the
-    process again with them before jaxlib loads (`_devices.hold_xla_flags`); faulthandler prints a native
-    crash's Python stacks, as the suite's other workers do (`process_support.worker_env`)."""
-    script = (f"import json, sys\nimport dew\nimport {module}\n"
-              f"print(json.dumps(getattr({module}, sys.argv[1])(*json.loads(sys.argv[2]))))")
-    return fresh(script, function, json.dumps(arguments), flags=device_flags(devices), platforms="cpu",
-                 variables={"PYTHONFAULTHANDLER": "1"})
+    devices (`fresh_process`), `process` where one was started ahead for it: what it returns (JSON's)."""
+    with fresh_process(module, devices) if process is None else process as started:
+        return started.call(function, json.dumps(arguments))
 
 
 PAUSE = 1 / 3
@@ -163,12 +171,17 @@ class Recorded:
     devices: int
     trust: tuple[str, ...] = ()
 
-    def trained(self, phase: Phase = CELL) -> tuple[Path, dict[str, float]]:
-        """The run trained in `phase`: its run directory, and the persistent-cache counts of its process once
-        it has ended (`recorded_run`): every program it compiled, a final validation's and a checkpoint's
-        after its last logged step among them, as a `Called` run's are."""
+    def process(self) -> Primed:
+        """A fresh process for a run of this cell, started now (`fresh_process`)."""
+        return fresh_process("scenario_contract", self.devices)
+
+    def trained(self, phase: Phase = CELL, process: Primed | None = None) -> tuple[Path, dict[str, float]]:
+        """The run trained in `phase`, in `process` where one was started for it (`process`): its run
+        directory, and the persistent-cache counts of its process once it has ended (`recorded_run`): every
+        program it compiled, a final validation's and a checkpoint's after its last logged step among them,
+        as a `Called` run's are."""
         ran = in_fresh_process("scenario_contract", self.devices, "recorded_run", str(self.record),
-                               {**self.settings, **phase.settings()}, list(self.trust))
+                               {**self.settings, **phase.settings()}, list(self.trust), process=process)
         return Path(ran["run"]), ran["counts"]
 
 
@@ -195,10 +208,15 @@ class Called:
     root: Path
     devices: int
 
-    def trained(self, phase: Phase = CELL) -> tuple[Path, dict[str, float]]:
-        """The run trained in `phase`: its run directory, and its process's persistent-cache counts."""
+    def process(self) -> Primed:
+        """A fresh process for a run of this cell, started now (`fresh_process`)."""
+        return fresh_process(self.module, self.devices)
+
+    def trained(self, phase: Phase = CELL, process: Primed | None = None) -> tuple[Path, dict[str, float]]:
+        """The run trained in `phase`, in `process` where one was started for it (`process`): its run
+        directory, and its process's persistent-cache counts."""
         counts = in_fresh_process(self.module, self.devices, self.function, dict(self.cell), str(self.root),
-                                  dataclasses.asdict(phase))
+                                  dataclasses.asdict(phase), process=process)
         return self.root / "runs" / phase.name, counts
 
 
@@ -235,26 +253,29 @@ def assert_resumes_onto_its_uninterrupted_run(prepared: Recorded | Called, root:
     the run resumed a second time from the same pause, its own copy of the paused run in a fresh process
     beside the first, is held alike, both against the cache the runs before them left, and each ends where
     the uninterrupted run ends. The uninterrupted run's directory, which a claim of `prepared`'s trained run
-    reads after (a sampling's, `assert_samples_from_its_cached_programs`)."""
+    reads after (a sampling's, `assert_samples_from_its_cached_programs`). The resumed run's process starts
+    beside the runs it resumes (`Recorded.process`), its imports run while they train."""
     whole_phase, paused_phase, resumed_phase = resumption(root)
     cache = Path(str(resumed_phase.cache))
-    # Two processes of their own, run side by side: each its own run directory, one cache, compiling alike.
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        (whole, _), (paused, _) = pool.map(prepared.trained, (whole_phase, paused_phase))
-    end = Checkpoints(str(whole)).latest
-    assert end is not None and 0 < Checkpoints(str(paused)).latest < end
-    resumes = [resumed_phase]
-    if Checkpoints(str(paused)).stored().get("ema") is not None:
-        again = dataclasses.replace(resumed_phase, name=f"{resumed_phase.name}-again")
-        shutil.copytree(paused, paused.with_name(again.name))
-        resumes.append(again)
-    held = checkpointed(whole)
-    before = written(cache)
-    # Side by side, as the uninterrupted and paused runs are: each its own copy of the paused run.
-    with concurrent.futures.ThreadPoolExecutor(len(resumes)) as pool:
-        finished = list(pool.map(prepared.trained, resumes))
+    with contextlib.ExitStack() as processes:
+        resumes = [(resumed_phase, processes.enter_context(prepared.process()))]
+        # Two processes of their own, run side by side: each its own run directory, one cache, compiling
+        # alike.
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            (whole, _), (paused, _) = pool.map(prepared.trained, (whole_phase, paused_phase))
+        end = Checkpoints(str(whole)).latest
+        assert end is not None and 0 < Checkpoints(str(paused)).latest < end
+        if Checkpoints(str(paused)).stored().get("ema") is not None:
+            again = dataclasses.replace(resumed_phase, name=f"{resumed_phase.name}-again")
+            shutil.copytree(paused, paused.with_name(again.name))
+            resumes.append((again, processes.enter_context(prepared.process())))
+        held = checkpointed(whole)
+        before = written(cache)
+        # Side by side, as the uninterrupted and paused runs are: each its own copy of the paused run.
+        with concurrent.futures.ThreadPoolExecutor(len(resumes)) as pool:
+            finished = list(pool.map(lambda resume: prepared.trained(*resume), resumes))
     compiled = written(cache) - before
-    for phase, (resumed, counts) in zip(resumes, finished, strict=True):
+    for (phase, _), (resumed, counts) in zip(resumes, finished, strict=True):
         assert Checkpoints(str(resumed)).latest == end, phase.name
         ran = checkpointed(resumed)
         assert held.keys() == ran.keys(), set(held) ^ set(ran)
@@ -279,18 +300,28 @@ def cached(cache: str, module: str, function: str, *arguments) -> dict:
             "drawn": [str(drawn.dtype), list(drawn.shape), hashlib.sha256(drawn.tobytes()).hexdigest()]}
 
 
-def assert_samples_from_its_cached_programs(module: str, function: str, *arguments, root: Path) -> None:
+def sampling_process() -> Primed:
+    """A fresh process for a sampling of a repeated run (`assert_samples_from_its_cached_programs`), started
+    now (`fresh_process`)."""
+    return fresh_process("scenario_contract", 1)
+
+
+def assert_samples_from_its_cached_programs(module: str, function: str, *arguments, root: Path,
+                                            first: Primed | None = None) -> None:
     """A repeated run reuses its compiled programs, sampling (testing.md's contracts): `module`'s sampling
     `function` on `arguments`, run twice, each time in a fresh process compiling into one persistent cache
-    under `root` (`cached`). The first fills it; the second compiles nothing the first did not (none missed
-    the cache, and it found one) and draws what the first drew, bit for bit."""
+    under `root` (`cached`), the first in `first` where a caller started it ahead (`sampling_process`). The
+    first fills it; the second compiles nothing the first did not (none missed the cache, and it found one)
+    and draws what the first drew, bit for bit. The second's process starts beside the first's sampling, its
+    imports run while the first samples."""
     cache = str(root / "sampling-cache")
-    first, second = (in_fresh_process("scenario_contract", 1, "cached", cache, module, function, *arguments)
-                     for _ in range(2))
-    assert first["counts"]["train/cache_misses"] > 0, first["counts"]
-    assert second["counts"]["train/cache_misses"] == 0 and second["counts"]["train/cache_hits"] > 0, (
-        second["counts"])
-    assert second["drawn"] == first["drawn"]
+    with sampling_process() if first is None else first as ahead, sampling_process() as after:
+        filled, repeated = (in_fresh_process("scenario_contract", 1, "cached", cache, module, function,
+                                             *arguments, process=process) for process in (ahead, after))
+    assert filled["counts"]["train/cache_misses"] > 0, filled["counts"]
+    assert repeated["counts"]["train/cache_misses"] == 0 and repeated["counts"]["train/cache_hits"] > 0, (
+        repeated["counts"])
+    assert repeated["drawn"] == filled["drawn"]
 
 
 # --- one first step under two layouts, held by check 1 (`placement_parity.layouts_agree`) -----------------

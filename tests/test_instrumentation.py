@@ -350,6 +350,30 @@ ENTRY %main (p0: f32[8,16], p1: f32[16,4]) -> f32[8,4] {
 """
 
 
+BOUNDED_KERNEL = """HloModule step
+
+ENTRY %main (p0: f32[8,16]) -> (f32[8,16], f32[8,16]) {
+  %p0 = f32[8,16]{1,0} parameter(0)
+  %bounded = f32[8,16]{1,0} custom-call(%p0), custom_call_target="tpu_custom_call", \
+backend_config="{\\"custom_call_config\\": {\\"cost_estimate\\": {\\"flops\\": 3000}}}", \
+frontend_attributes={dew_bounded="1",dew_model_flops="2000"}
+  %exact = f32[8,16]{1,0} custom-call(%p0), custom_call_target="tpu_custom_call", \
+backend_config="{\\"custom_call_config\\": {\\"cost_estimate\\": {\\"flops\\": 1000}}}"
+  ROOT %pair = (f32[8,16]{1,0}, f32[8,16]{1,0}) tuple(%bounded, %exact)
+}
+"""
+
+
+def test_a_kernel_declaring_its_statement_the_most_makes_the_count_an_upper_bound():
+    """A Pallas kernel that declares the work it states the most its data takes (`BOUNDED`: a grouped GEMM's,
+    whose groups' sizes are data) is counted at that statement as a bound's (`StepFlops.bounded`, its
+    hardware's), its model's share as declared, beside a kernel stating its work exactly: the step's
+    utilizations named upper bounds (row 14274)."""
+    flops = hlo_flops(BOUNDED_KERNEL)
+    assert (flops.model, flops.hardware, flops.bounded) == (3000.0, 4000.0, 3000.0)
+    assert flops.bound == "_upper_bound"
+
+
 def test_a_kernel_the_hlo_does_not_size_makes_the_hardware_count_a_named_lower_bound():
     """A Pallas kernel's Triton call states no work, so the count holds the matmul alone and says
     how many launches it left out; its utilizations are then reported as lower bounds, never under

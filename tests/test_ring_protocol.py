@@ -17,6 +17,7 @@ import pytest
 import ring_protocol
 from gathered_walks import gathered_kernel, tile_value
 from ring_protocol import Event, Violation, _Splat, explore, programs
+from test_mosaic_toolkit import _multiplying
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import mosaic_sm90, rings, swizzling
@@ -54,15 +55,20 @@ SEGMENT_CASES = [
 @functools.cache
 def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool,
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
-           among: bool = False, once: bool = False):
+           among: bool = False, once: bool = False, fed: bool = False, split: int | None = None,
+           products: bool = False):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
     walk none), its streams one barrier pair between them where `joined` (`rings.joined`), each step's
     source chosen between two arrays by its tile where `among` (`rings.Among`), each active tile holding a
-    block of its own of a once stream where `once` (`Scheduled.once`, one deep, every step reading it): each
-    warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
-    family = mosaic_sm90.WGMMA
+    block of its own of a once stream where `once` (`Scheduled.once`, one deep, every step reading it), its
+    first consumer loading every ring where `fed` (`mosaic_sm90.FED`: no producer), each tile's steps two
+    adjacent segments cut at `split` where given (`PersistentWalk`'s segments, their bounds traced), each
+    step a warpgroup product of its first two streams' slots into its accumulator where `products` (its
+    reads the product's, asynchronous until a wait retires it): each warpgroup's program and the barriers'
+    arrivals (`ring_protocol.programs`)."""
+    family = mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
 
@@ -89,7 +95,14 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
                         slot[0, 0]
                     return carry, accumulators
 
-                walk(step, None, ())
+                stepped = _multiplying(family, *names[:2], interpret=False) if products else step
+                shapes = (BLOCK,) if products else ()
+                if split is None:
+                    walk(stepped, None, shapes)
+                    return
+                steps = tile_value(tile, tiles)
+                cut = jnp.minimum(split, steps)
+                walk(((stepped, 0, cut), (stepped, cut, steps)), None, shapes)
 
             def finish(*_, **__):
                 pass
@@ -107,7 +120,7 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
     kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
                            grid_names=("programs",), consumers=consumers, interpret=False, name="ring_model")
     rows = max(sum(tiles), 1) * BLOCK[0]
-    return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + 1)
+    return programs(kernel, jnp.zeros((rows, BLOCK[1]), jnp.bfloat16), threads=consumers + (not fed))
 
 
 @pytest.mark.parametrize("case", CASES, ids=[
@@ -211,6 +224,33 @@ def test_segments_of_one_walk_release_their_slots_before_the_producer_reuses_the
     for consumer in threads[:-1]:
         assert sum(event.kind == "read" for event in consumer) == total
         assert sum(event.kind == "arrive" for event in consumer) == total
+    assert explore(threads, arrivals) > 0
+
+
+FED_SEGMENT_CASES = [{**case, "streams": STREAMS} for case in ring_protocol.configurations(
+    stages=(2, 3), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1, 2),
+    unrolled=BOUNDS["unrolled"], split=(0, 1)) if case["in_flight"] < case["stages"]]
+"""A consumer-fed persistent walk's tiles in two segments, each step a product of its two streams' slots:
+its loading consumer alone and beside a peer, products in flight past none, one or two steps, a first
+segment empty or of one step, an inactive tile between two."""
+
+
+@pytest.mark.parametrize("case", FED_SEGMENT_CASES, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
+    f"-split{c['split']}-{'unrolled' if c['unrolled'] else 'stepped'}" for c in FED_SEGMENT_CASES])
+def test_a_consumer_fed_tiles_segments_keep_products_in_flight_across_them(case):
+    """A consumer-fed bundle's persistent tiles (`mosaic_sm90.FED`: its first consumer loads every ring) each
+    walked in two adjacent segments, each step a product reading its slots until a wait retires it, kept in
+    flight past its step or not: each segment's last steps in flight given back at its end once their
+    products are done (`_walked`'s drain), each refilling the step a ring ahead (`Feed.refilled`), so the
+    loader loads every step's slots once, each consumer issues each step's product, and every interleaving
+    holds each property, no slot refilled while a product still reads it (Train 1530's review F5: refused on
+    the premise that a segment's last release waits for the walk's end)."""
+    threads, arrivals = walked(**case, fed=True, products=True)
+    total = sum(case["tiles"])
+    assert sum(event.kind == "load" for event in threads[0]) == len(STREAMS) * total
+    for consumer in threads:
+        assert sum(event.kind == "product" for event in consumer) == total
     assert explore(threads, arrivals) > 0
 
 

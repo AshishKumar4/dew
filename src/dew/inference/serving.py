@@ -139,6 +139,7 @@ from dew.inference.tasks import (
 )
 from dew.lora import adapter_names
 from dew.mesh import batch_axes
+from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import (
     CONTEXT,
@@ -156,7 +157,7 @@ from dew.nn.kv_cache import GROUPS, POOLED, ROUNDING_KEYS, KVCache, is_paged, le
 from dew.nn.precision import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import pack_projections, packed_layout
-from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving
+from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving, StagedStacks
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.nn.visibility import with_served_blocks
@@ -405,6 +406,13 @@ class DenseRows:
 
     def reloaded(self) -> None:
         """A dense cache shares nothing across rows to invalidate."""
+
+
+def _abstract(tree):
+    """`tree` with each array its shape, dtype and placement alone (`jax.ShapeDtypeStruct`), its buffers freed
+    where nothing else holds them (`Server.release`)."""
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(jnp.shape(leaf), jnp.result_type(leaf),
+                                                          sharding=getattr(leaf, "sharding", None)), tree)
 
 
 def _nbytes(leaf) -> int:
@@ -829,9 +837,7 @@ class Server:
 
         self._prefill_apart(prefill_mesh)
         with self._context():
-            groups, source_shapes = packed_layout(model, variables)
-            self._weight_groups.extend(groups)
-            self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
+            self._hold_layout(model, variables)
             # The free slots' types beside their cache: an admission's prefill's (`_admitted_types`).
             shapes = jax.eval_shape(functools.partial(
                 opened, model, pad_id=self.pad_id, slots=slots, capacity=capacity, plan=rows.placement.plan,
@@ -869,10 +875,69 @@ class Server:
                 # The compile that chose the layout is the decoding step: compiling it again at the
                 # formats would repeat the server's largest compile (`resident_formats`).
                 self._step = chosen
-            self._resident, self._carried = split_donated(
-                opened_in(formats)(model, self.variables, self.pad_id, slots, capacity, rows.placement.plan,
-                                   self.prng, types))
-            self._keep_states(formats)
+            self._formats, self._types = formats, types
+            self._open()
+            self._move_programs(formats)
+
+    def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
+        """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
+        projection groups held packed (`packed_layout`), the runs they hold stacked as their scan reads them
+        (`resident`) with the collections holding them so, and each leaf's shape and dtype as its source
+        reads it, on its stored layer (`stored_layers`): a reload's leaves are checked and cast a layer at a
+        time, before their runs stack."""
+        groups, source_shapes = packed_layout(model, variables)
+        self._weight_groups.extend(groups)
+        staged = tuple(name for name, tree in variables.items() if stacked_by_stage(tree))
+        sites = (model.stage_sites(source_shapes, stage_count(source_shapes))
+                 if staged and isinstance(model, StagedStacks) else ())
+        self._scanned = (sites, staged, source_shapes)
+        self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
+        layered = jax.eval_shape(functools.partial(stored_layers, model), source_shapes) if staged else (
+            source_shapes)
+        self._layered_shapes = jax.tree_util.tree_flatten_with_path(layered)[0]
+
+    def _open(self) -> None:
+        """Open the cache in the formats the step reads it in (`opened_in`), every slot free, and the store of
+        row states beside it (`_keep_states`)."""
+        self._resident, self._carried = split_donated(opened_in(self._formats)(
+            self.model, self.variables, self.pad_id, self.slots, self.capacity, self.rows.placement.plan,
+            self.prng, self._types))
+        self._keep_states(self._formats)
+        self._released = False
+
+    def release(self) -> None:
+        """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
+        sleeps through the trainer's update (verl's vLLM `sleep`): its cache's pages and row states and its
+        copy of the weights, each prefix page forgotten; what it planned and compiled it keeps. Refused while
+        a request runs or waits on any process the server spans, every process taking the release together,
+        and, as `reload`, not thread-safe against `step` or a request's admission,
+        which the caller serializes it with. A released server admits no request until `reload` hands it
+        weights, its cache opened anew: an episode collector's served cohorts, one server reloaded with each
+        cohort's snapshot (`dew.objectives.rl.EpisodeCollector.cache`)."""
+        # A server over several processes releases with no request on any of them, where one releasing
+        # alone beside a process still holding one discarded the buffers their next step reads.
+        if not self.idle():
+            raise ValueError("a server releases its cache and weights with no request running or waiting on "
+                             "any process it spans; settle them (run) first")
+        # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
+        # weights by.
+        self.variables = _abstract(self.variables)
+        if self.prefill_mesh is not None:
+            self._prefill_variables = _abstract(self._prefill_variables)
+        self._resident, self._carried = _abstract(self._resident), _abstract(self._carried)
+        self._states = self._host = self._host_states = None
+        self.rows.reloaded()
+        self._released = True
+
+    def idle(self) -> bool:
+        """Whether no request waits or runs, and no call's draws wait to be read (`busy`), on any process the
+        server spans: on a mesh over several, every process asks together and hears every one's answer."""
+        return not any(self._agreed("serving idle", lambda: self.busy, bool)[1])
+
+    @property
+    def released(self) -> bool:
+        """Whether the server holds no cache and no weights (`release`) until `reload` hands it some."""
+        return self._released
 
     def _prefill_apart(self, mesh: Mesh | None) -> None:
         """Prefill the admitted prompts on `mesh`, apart from the decoding mesh (`from_task`'s
@@ -896,8 +961,8 @@ class Server:
 
     def _keep_states(self, formats) -> None:
         """Open the store of row states a shared prefix is read with, where the rows keep state beside
-        their pages (`PagedRows.stateful`), and the programs that move them (`state_programs`), each run by
-        its executable as the steps are (`Fetched`): its slots and entries are padded to fixed sizes."""
+        their pages (`PagedRows.stateful`), and the host tiers' stores, every entry free: its slots and
+        entries are padded to fixed sizes. The programs that move them are the server's (`_move_programs`)."""
         self._states: Variables | None = None
         """Each row state leaf (`row_state`) with its slot axis holding the groups' `States` entries,
         placed as the slots are; None where rows keep none."""
@@ -928,9 +993,7 @@ class Server:
                 return jax.device_put(jnp.zeros((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]),
                                                 leaf.dtype), leaf.sharding) if row_state(path) else None
 
-            states = jax.tree_util.tree_map_with_path(store, self.cache)
-            self._states = states
-            self._restored, self._captured = map(Fetched, state_programs(formats, states))
+            self._states = jax.tree_util.tree_map_with_path(store, self.cache)
         self._host_states: dict[int, list[np.ndarray]] | None = None
         """The row state store's host tier: each of this process's host slots, by the slot's global index,
         its entry of each state leaf (`dew.inference.pages.States`); None without one."""
@@ -938,13 +1001,23 @@ class Server:
                        and rows.pages[0].states is not None else 0)
         if self._states is not None and states_host:
             self._host_states = {}
-            self._read_entries, self._written_entries = map(Fetched, entry_programs(self._states,
-                                                                                    self._admitted))
         self._host: dict[int, list[np.ndarray]] | None = None
         """The prefix cache's host tier: each of this process's host slots, by the slot's global index, its
         page of each pool leaf (`dew.inference.pages.Transfers`); None without one."""
         if isinstance(rows, PagedRows) and rows.pages[0].host:
             self._host = {}
+
+    def _move_programs(self, formats) -> None:
+        """The programs that move row states between the cache and their store (`state_programs`) and the
+        store's entries and the pool's pages to and from the host (`entry_programs`, `page_programs`), each
+        run by its executable as the steps are (`Fetched`): made once a server, by the placements alone,
+        which every opening of its cache (`_open`) keeps."""
+        if self._states is not None:
+            self._restored, self._captured = map(Fetched, state_programs(formats, self._states))
+            if self._host_states is not None:
+                self._read_entries, self._written_entries = map(Fetched, entry_programs(self._states,
+                                                                                        self._admitted))
+        if self._host is not None:
             self._read_pages, self._written_pages = map(Fetched, page_programs(formats, self._admitted))
 
     @contextlib.contextmanager
@@ -1113,7 +1186,8 @@ class Server:
         """Whether a request waits or runs, or a call's draws wait to be read."""
         return bool(self._waiting.queue or self._rows or self._pending is not None)
 
-    def reload(self, variables: Variables, progress: Progress | None = None) -> None:
+    def reload(self, variables: Variables, progress: Progress | None = None, *,
+               borrowed: bool = False) -> None:
         """Serve `variables` from the next step on, in place of the current weights, at the run's
         `progress` where one is given (a run's version, `NativeRolloutServer.load`), else at the one it
         served. A progress takes the place of one of its kind: a server built at the run's end serves
@@ -1123,13 +1197,25 @@ class Server:
         that is not floating point must match its dtype too. A floating leaf
         is cast to the served precision, so the compiled step keeps running
         without a recompile. The leaves are copied onto the served placement,
-        so the caller may donate its buffers right after. Running rows keep
+        so the caller may donate its buffers right after; `borrowed`, a leaf
+        already on that placement and in the served dtype, in the tree's own
+        layout of its projections (each group's members apart) and its runs
+        laid out as the served tree holds them (stacked by stage where it does),
+        is served as it is, for a caller that holds the
+        tree unchanged until the server is released (an episode collector's
+        cohort, run whole between its trainer's updates,
+        `dew.objectives.rl.EpisodeCollector`): a tree held a layer at a time
+        over a served store holding its runs stacked (`tasks.resident`) has its
+        runs stacked into banks of the server's, its other leaves served as
+        they are. Running rows keep
         their cache and draw their next token from the new weights, and
         prefix pages the old weights wrote are no longer shared. `reload` is
         not thread-safe against `step`, so the caller must serialize the two.
         A server drawing speculative blocks reloads between requests alone: a
         running row's next block opens on the boundary logits its last block
-        verified under the old weights, which no next-step draw recomputes.
+        verified under the old weights, which no next-step draw recomputes. A
+        released server (`release`) places the weights where its own were and
+        opens its cache anew.
         """
         if self.rows.placement.plan is not None and self._rows:
             raise ValueError("a server drawing speculative blocks reloads with no row running, as a running "
@@ -1138,20 +1224,42 @@ class Server:
         if progress is not None and (progress.updates is None) != (self.progress.updates is None):
             raise ValueError("a server serves the run's end or a run's progress, as it was built; build it "
                              "from a task at a run's progress (LMObjective.policy) to serve a run's versions")
-        # A stage-local run's state is read on its stored layers, as the served tree holds them.
-        from dew.nn.backbones.layer_names import stored_layers
-
+        # Each leaf read on its stored layer (a stage-local run's state cut back onto them), checked against
+        # the served leaf's layer and cast where it lies (`normalized`): checked before they stack, a layer's
+        # rows of unlike dtypes (int32 beside float32) never promote into one float bank that reads as a
+        # float cast. A served tree holding its runs stacked by stage (`resident`, row 14219, or a
+        # stage-local state's, over its stages) has the leaves laid out as it holds them (`restaged`: its
+        # runs stacked over its stages, the leaves it keeps on their layers left there), then checked
+        # against it whole, so a layout the rebuild misses is refused, never placed over another's.
+        # Read under the kernel choices the server was made under (`_context`), which plan a stage-local
+        # store's runs as the served layout's were planned (a pipeline's banks a layer each under
+        # `layer_scan="plain"`), whatever thread reloads it.
+        sites, staged, served = self._scanned
+        # A tree laid out as the served one already, leaf for leaf (a one-stage state's next snapshot), is
+        # checked whole where it lies, its banks never cut and stacked again; any other layout is cut onto
+        # its layers first.
+        laid_out = staged and [path for path, _ in jax.tree_util.tree_flatten_with_path(variables)[0]] == [
+            path for path, _ in self._source_shapes]
+        with self._context():
+            if laid_out:
+                incoming = normalized(variables, self._source_shapes)
+            else:
+                incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
+                if staged:
+                    incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).
-        packed = pack_projections(normalized(stored_layers(self.model, variables), self._source_shapes),
-                                  self._weight_groups)
-        self.variables = reloaded(packed, self.variables)
+        packed = pack_projections(incoming, self._weight_groups)
+        self.variables = reloaded(packed, self.variables, borrowed=borrowed)
         if self.prefill_mesh is not None:
             self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()
+        if self.released:
+            with self._context():
+                self._open()
 
     def submit(self, prompt: Prompt, max_new_tokens: int | None = None, *,
                key: int | jax.Array, adapter: str | None = None) -> Ticket:
@@ -1183,6 +1291,8 @@ class Server:
         a continuation (`_Row.continuation`) with its own tokens and pages, all on the request's one ticket,
         which the first seated claims (`_claimed`) and the last finished settles with their generations in
         order (`_finish`)."""
+        if self.released:
+            raise ValueError("a released server admits a request once reload hands it weights")
         first = self._prepared(prompt, max_new_tokens, seed, fold, adapter)
         ticket = self._queued(first)
         for continuation in range(1, self.n):

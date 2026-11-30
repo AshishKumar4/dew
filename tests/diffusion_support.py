@@ -37,6 +37,15 @@ class SourceOracle(nn.Module):
         return jnp.sin(x) * 0.07 + expand(temb, x) * 0.001
 
 
+class ZeroEndpoint(nn.Module):
+    """A model whose clean estimate is zero everywhere, whatever it is handed: x walks along its noise level
+    alone, a stochastic walk's steps its noise's alone."""
+
+    @nn.compact
+    def __call__(self, x, temb):
+        return jnp.zeros_like(x)
+
+
 class ConditionalSourceOracle(nn.Module):
     """`SourceOracle` offset by its condition, so a guided walk reads back the combination that was
     applied (`tools/guidance_reference.py` walks APG over it)."""

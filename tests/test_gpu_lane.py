@@ -161,13 +161,18 @@ def test_the_gpu_lane_runs_a_files_gpu_marked_tests_alone(tmp_path, lane):
     ("  --x=1   --x=2  ", "", "--x=1 --x=2"),
     ("--x=1 stray --y=2", "--z=1", "--x=1 --z=1 stray --y=2"),
     ("--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=1", "--a=2",
-     "--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=2")])
+     "--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=2"),
+    ("--a=1 --xla_dump_to='/logs/run", "--b=1", "--a=1 --xla_dump_to='/logs/run' --b=1"),
+    ('--xla_dump_to="/logs/a\\', "--b=1", '--xla_dump_to="/logs/a\\\\" --b=1'),
+    ('--xla_dump_to="/logs/end\\"', "--b=1", '--xla_dump_to="/logs/end\\"" --b=1')])
 def test_the_lanes_flags_replace_their_own_names_and_keep_the_rest_as_inherited(inherited, owned, set):
     """The lane's flags (`owned`) set over the inherited ones as XLA reads XLA_FLAGS
     (xla/parse_flags_from_env.cc, `_xla_flags.overridden`): each of its names replaces every inherited
     occurrence of that name, its own last value once; every other inherited flag kept in its order, repeats
     and all, a list flag's occurrences amending one another as stated (18:00Z audit C10); a quoted value
-    holding spaces one flag; the lane's set before a span that is no flag, past which XLA reads nothing."""
+    holding spaces one flag; the lane's set before a span that is no flag, past which XLA reads nothing; a
+    quoted value the flags end before its closing quote, which XLA ends there, closed before the lane's
+    (a trailing backslash and an escaped quote kept as the ones XLA reads), never swallowing them."""
     import lane_environment
 
     assert lane_environment.xla_flags.overridden(inherited, owned) == set
@@ -202,6 +207,29 @@ def test_deterministic_ops_are_asked_for_as_xla_reads_its_flags(monkeypatch, fla
 
     monkeypatch.setenv("XLA_FLAGS", flags)
     assert deterministic_ops_requested() is asked
+
+
+def test_a_flags_file_xla_flags_names_is_read_for_its_flags_and_the_lanes_set_over_them(tmp_path):
+    """XLA_FLAGS naming a file of flags (a value that is no flag, xla/parse_flags_from_env.cc's
+    `SetArgvFromEnv`) is read for the file's flags, as XLA reads it: the lane's own set over them, every other
+    one kept, in a value XLA reads them all from (train 1525 F1: the lane's flags joined before the file's
+    name, XLA read them and never the file). A name no file answers to is refused, as XLA ends the process
+    there."""
+    import lane_environment
+
+    flags = tmp_path / "xla.flags"
+    flags.write_bytes(b'--xla_dump_to="/logs/two\r\n  spaces"\r\n--xla_allow_excess_precision=true\r\n'
+                      b"--xla_force_host_platform_device_count=3\r\n")
+    environ = lane_environment.configured({"JAX_PLATFORMS": "cpu", "XLA_FLAGS": str(flags)})
+    read = {name: lane_environment.xla_flags.flag(environ["XLA_FLAGS"], name)
+            for name in ("xla_dump_to", "xla_allow_excess_precision", "xla_force_host_platform_device_count")}
+    # Its bytes as XLA reads them: a quoted value's own line ending kept, the lines' parting flags.
+    assert read == {"xla_dump_to": "/logs/two\r\n  spaces", "xla_allow_excess_precision": "true",
+                    "xla_force_host_platform_device_count": str(lane_environment.MESH_DEVICES)}
+    absent = tmp_path / "absent.flags"
+    with pytest.raises(OSError) as refused:
+        lane_environment.configured({"JAX_PLATFORMS": "cpu", "XLA_FLAGS": str(absent)})
+    assert refused.value.filename == str(absent)
 
 
 def test_a_lane_configured_again_states_each_xla_flag_once():

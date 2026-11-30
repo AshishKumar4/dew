@@ -590,6 +590,44 @@ def test_muon_steps_an_adapted_head_whose_factors_it_splits_between_its_optimize
 
 
 @attending("reference")
+def test_an_adapter_over_a_loaded_tasks_store_binds_each_layers_kernel(decoder, reference, tmp_path):
+    """A LoRA applied to a loaded task's weights (`dew.pipeline`), whose store stacks each run its decode
+    scans by stage and packs its projection groups (`projections.staged_owned`, `packed_owned`), binds each
+    layer's own projection, a packed group's member among them, as it binds the source's own tree (train
+    1536's review, F1: the call found no two-axis kernel and refused): with each layer's factors drawn, the
+    adapter computes the logits the source's own adapter computes over the same factors, its save writes
+    them, and a load of that save over the task's weights computes them again."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    import dew
+    from dew.inference.tasks import TextGeneration
+
+    task = dew.pipeline(str(LLAMA), dtype="float32")
+    assert isinstance(task, TextGeneration)
+    spec = LoRA(rank=2, modules=("up_proj", "down_proj"))
+    adapter, own = (spec.apply(model, variables, key=0) for model, variables in (
+        (task.model, task.variables), (decoder.model, decoder.variables)))
+    assert set(adapter.targets) == set(own.targets) == {("params", f"layers_{layer}", "mlp", projection)
+                                                        for layer in (0, 1) for projection in spec.modules}
+    # Every factor drawn, a layer's apart from the others', the same over both bases.
+    rng = np.random.default_rng(14329)
+    drawn = {path: jnp.asarray(rng.standard_normal(np.shape(leaf)), jnp.asarray(leaf).dtype)
+             for path, leaf in flatten_dict(dict(own.variables["params"])).items()
+             if path[-1] in lora.FACTORS}
+
+    def factored(held):
+        return {**held.variables, "params": unflatten_dict({**flatten_dict(dict(held.variables["params"])),
+                                                            **drawn})}
+
+    tokens = jnp.asarray(reference["input_ids"])
+    logits = np.asarray(compiled_apply(adapter.model, factored(adapter), tokens))
+    np.testing.assert_array_equal(logits, np.asarray(compiled_apply(own.model, factored(own), tokens)))
+    adapter.save(factored(adapter), tmp_path)
+    loaded = LoRA.load(task.model, task.variables, tmp_path)
+    np.testing.assert_array_equal(np.asarray(compiled_apply(loaded.model, loaded.variables, tokens)), logits)
+
+
+@attending("reference")
 def test_a_fresh_adapter_is_the_identity_and_matches_by_suffix(decoder, reference):
     """PEFT's target_modules: a suffix names every projection under it; B
     starts at zero so the adapted forward is the base forward; A is drawn
