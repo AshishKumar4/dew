@@ -357,7 +357,8 @@ def recorded_unprepared(store: Path, test: str, excinfo) -> str:
     from truths_ahead import UNPREPARED, stopped_in, unprepared
 
     frames = [(str(entry.path), entry.lineno + 1) for entry in reversed(excinfo.traceback)]
-    unprepared(store, test, frames, excinfo.exconly().splitlines()[0][:400], site=stopped_in(excinfo.value))
+    detail = "\n".join(f"  {file}:{line}" for file, line in frames)
+    unprepared(store, test, frames, f"{excinfo.exconly()}\n{detail}", site=stopped_in(excinfo.value))
     return json.loads((store / UNPREPARED).read_text())["where"]
 
 
