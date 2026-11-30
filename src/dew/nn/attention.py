@@ -456,7 +456,6 @@ def triton_attention(query, key, value, causal: bool):
     """
     import tokamax
 
-
     return on_attention_shards(lambda query, key, value: tokamax.dot_product_attention(
         query * query.shape[-1] ** -0.5, key, value, scale=1.0, is_causal=causal,
         implementation='triton'), query, key, value)
