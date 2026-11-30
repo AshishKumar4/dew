@@ -239,8 +239,8 @@ def off_anchor_delta(state: OffAnchor, anchor_value: jax.Array, dout: jax.Array,
 def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, total: jax.Array,
                 state_total: jax.Array, anchor_value: jax.Array, dout: jax.Array,
                 key_index: jax.Array, shift: jax.Array, *,
-                rows: Callable[[jax.Array, jax.Array], jax.Array], dropped: float = 1.0, power: float = 1.0
-                ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                rows: Callable[[jax.Array, jax.Array], jax.Array], dropped: float = 1.0, power: float = 1.0,
+                together: bool = False) -> tuple[jax.Array, jax.Array, jax.Array]:
     """`off_anchor_delta` from a training forward's split sums (`training_step`), the backward's first
     pass taken by the forward: `B` with the initial state's share inside it, the other keys' weights'
     sum, the anchor's own weight, the denominator `total` and the initial state's own `state_total`, all
@@ -257,7 +257,11 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
     chosen alike at any scale; a normalized row's sums (an output's) took it already. Taken
     with each weight over the total, sums near fp32's largest times 4/3 overflowed where D is finite (row
     8652). Each row's product with dO is `rows`' (`off_anchor_delta`'s), of the sums as dO reads them
-    (`read`)."""
+    (`read`). With `together` (XLA's glue around a launch, whose `rows` takes any rows first), the three
+    numerators that read `B` are one product over a stack of them, each row's its own over its last axis as
+    apart, so XLA's one reduction reads `B` once: three products each reading it, XLA priced recomputing `B`
+    over its total in each at no gain and left it apart, 537 MB written and read again a d256 GH200 step
+    (~295 us, M-NA-67, row 5272); a kernel's body takes them apart."""
     multiplier = np.float32(dropped)
     over = jnp.where(normalized_rows(shift), 1.0, inverse(power2(total, -shift)))
     # The state's weight in one division: past 2^126 a total's inverse is subnormal, which flushes to 0,
@@ -280,12 +284,18 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
             lhs = jnp.where(small, anchor_value * scale, anchor_value)
             rhs = jnp.where(small, cotangent, cotangent * scale)
             anchor = rows(read(lhs, rhs), rhs)
-        others_dot = rows(read(others, cotangent), cotangent)
-        about_zero_combined = rows(read(split_output(others, own_held, anchor_value), cotangent), cotangent)
+        terms = (others, split_output(others, own_held, anchor_value),
+                 others - expand(others_held, anchor_value) * anchor_value)
+        if together:
+            numerators = jnp.stack(terms, axis=-2)
+            stacked = jnp.broadcast_to(cotangent[..., None, :], numerators.shape)
+            others_dot, about_zero_combined, off_anchor_combined = jnp.moveaxis(
+                rows(read(numerators, stacked), stacked), -1, 0)
+        else:
+            others_dot, about_zero_combined, off_anchor_combined = (
+                rows(read(term, cotangent), cotangent) for term in terms)
         about_zero = jnp.where(finite(about_zero_combined), about_zero_combined,
                                others_dot + (own * over) * anchor)
-        off_anchor_combined = rows(
-            read(others - expand(others_held, anchor_value) * anchor_value, cotangent), cotangent)
         off_anchor = jnp.where(finite(off_anchor_combined), off_anchor_combined,
                                others_dot - (others_total * over) * anchor)
         return anchor, off_anchor - state_weight * anchor, about_zero

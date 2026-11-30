@@ -2158,10 +2158,10 @@ def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axe
     axis in scope holds, mapped unnamed: the mesh's sums of every level's pullback, an inner batch's within
     it, read the mesh's axes, where a batch named as one of them took them for its own (train 1511's
     reviews), a pullback's own sums to its operand's type among them (a factored GEMM's, a scan's: under
-    the name a checked map refused them, batch 25's head review). A pullback reading such a batch's lane by
-    its name reads the device's place (Train 1518's open P1), until no pullback sums over the mesh itself.
-    With `summed_first`, a batch reaching the map through its cotangent alone pulled back once, its
-    cotangent summed (`linear_map`)."""
+    the name a checked map refused them, batch 25's head review). Mapped unnamed, a pullback reading the
+    batch's name otherwise than by a reduction over the mesh would read the device's place for its lane,
+    so such a pullback is refused (`_shadowed`, row 14278). With `summed_first`, a batch reaching the map
+    through its cotangent alone pulled back once, its cotangent summed (`linear_map`)."""
     import jax
     import jax.numpy as jnp
 
@@ -2170,9 +2170,12 @@ def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axe
     def pulled(residuals, cotangent):
         if summed_first and _unmapped(residual_axes, moving_axes):
             return pullback(residuals, jax.tree.map(_batch_summed, cotangent))
-        shadows = mapped.get("axis_name") in jax.sharding.get_abstract_mesh().axis_names
+        name = mapped.get("axis_name")
+        shadows = name in jax.sharding.get_abstract_mesh().axis_names
         named = {key: value for key, value in mapped.items() if key != "axis_name" or not shadows}
-        back = jax.vmap(pullback, in_axes=(residual_axes, 0), **named)(residuals, cotangent)
+        batched = jax.vmap(pullback, in_axes=(residual_axes, 0), **named)
+        operands = (residuals, cotangent)
+        back = _shadowed(batched, operands, name) if shadows else batched(*operands)
         leaves, tree = jax.tree.flatten(back)
         axes = jax.tree.leaves(moving_axes, is_leaf=lambda axis: axis is None)
         typed = [summed_to(leaf, aval) for leaf, aval in zip(leaves, types, strict=True)]
@@ -2181,6 +2184,46 @@ def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axe
             for leaf, axis in zip(typed, axes, strict=True)])
 
     return pulled
+
+
+def _shadowed(batched: Callable, operands: tuple, name: Hashable):
+    """`batched(*operands)`, a batched pullback whose lanes are mapped unnamed where the batch's `name` is a
+    mesh axis's in scope (`_batched_pullback`), traced once and run as traced; refused where its program
+    reads the axis as a device's place: an equation naming it in `axis_name`, the parameter by which JAX's
+    collectives that read a device's place name their axes (`lax.axis_index`, `ppermute`, a gather, a
+    scatter, an all-to-all), at any depth: a call's program, a loop's, a branch's, a Pallas kernel's (Mosaic
+    GPU reads a mesh axis's name in a kernel as the device's place, whatever its grid names; a kernel whose
+    own grid binds the name is refused with it). The batch's own apply reads its lane there, each lane's
+    gradient wrong (Train 1518's review, row 14278). JAX's reductions and typings over the mesh name theirs
+    in `axes` (`lax.psum`'s, beside positional dimensions): each device's value alike on every lane, they
+    read the mesh's axis as they mean to (a pullback's sums to its operand's type, `sharding.summed_to`; an
+    aligned sum's digits' range and a factored GEMM's exponents, agreed across the devices before their one
+    rounding, `aligned._levels`, `factored._shared_max`). The program is read with every high-level
+    operation in it expanded as JAX lowers it (`partial_eval.lower_jaxpr2`: a nested linear map's apply,
+    traced at its operands' own types in the axes and mesh its equation is staged in, a shard map's within
+    it among them). `lax.axis_size` is read as the program is traced, no equation holding it, and a custom
+    derivative's rule runs only where the pullback is differentiated again, so neither is seen."""
+    import jax
+    from jax._src.interpreters import partial_eval
+    from jax.core import eval_jaxpr
+    from jax.extend.core import jaxprs_in_params
+
+    def read(jaxpr) -> None:
+        for equation in jaxpr.eqns:
+            named = equation.params.get("axis_name")
+            if name in (named if isinstance(named, tuple) else (named,)):
+                raise NotImplementedError(
+                    f"a batch named {name!r} within the mesh axis of that name pulls a linear map back "
+                    f"through {equation.primitive.name} over {name!r}, which its lanes mapped unnamed read "
+                    "as the device's place, not the lane's (`generation._batched_pullback`): name the "
+                    "batch's axis apart from the mesh's (`jax.vmap`'s `axis_name`)")
+            for inner in jaxprs_in_params(equation.params):
+                read(inner)
+
+    traced, shapes = jax.make_jaxpr(batched, return_shape=True)(*operands)
+    read(partial_eval.lower_jaxpr2(traced) if traced.is_high else traced)
+    return jax.tree.unflatten(jax.tree.structure(shapes),
+                              eval_jaxpr(traced.jaxpr, traced.consts, *jax.tree.leaves(operands)))
 
 
 def bf16_dot_runs() -> bool:

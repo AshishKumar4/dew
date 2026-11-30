@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_forms import as_given
 from attention_oracle import traced_attention_terms
 from generation_support import INTERPRETS
 from reference_error import assert_as_exact, with_gradients
@@ -32,18 +33,19 @@ FORMS = {"fast": (False, False), "accurate": (True, True)}
 """Each form's `(natural, accurate)`."""
 
 
-def _draw(products: int, dtype=jnp.bfloat16, *, queries: int = TOKENS, keys: int = TOKENS):
-    """A draw of `products` queries and keys, a value and the output's cotangent, unit Gaussians by seed."""
+def _draw(products: int, dtype=jnp.bfloat16, *, queries: int = TOKENS, keys: int = TOKENS, batch: int = 1):
+    """A draw of `products` queries and keys, a value and the output's cotangent over `batch` rows, unit
+    Gaussians by seed."""
     count = keys
 
     def draw(seed: int):
         streams = jax.random.split(jax.random.key(seed), 2 * products + 2)
-        laid = [jax.random.normal(stream, (1, queries, HEADS, WIDTH), jnp.float32).astype(dtype)
+        laid = [jax.random.normal(stream, (batch, queries, HEADS, WIDTH), jnp.float32).astype(dtype)
                 for stream in streams[:products]]
-        keys = [jax.random.normal(stream, (1, count, KV_HEADS, WIDTH), jnp.float32).astype(dtype)
+        keys = [jax.random.normal(stream, (batch, count, KV_HEADS, WIDTH), jnp.float32).astype(dtype)
                 for stream in streams[products:2 * products]]
-        value = jax.random.normal(streams[-2], (1, count, KV_HEADS, WIDTH), jnp.float32).astype(dtype)
-        dout = jax.random.normal(streams[-1], (1, queries, HEADS, WIDTH), jnp.float32).astype(dtype)
+        value = jax.random.normal(streams[-2], (batch, count, KV_HEADS, WIDTH), jnp.float32).astype(dtype)
+        dout = jax.random.normal(streams[-1], (batch, queries, HEADS, WIDTH), jnp.float32).astype(dtype)
         return (*laid, *keys, value, dout)
 
     return draw
@@ -670,3 +672,119 @@ def test_a_wide_summed_calls_prologue_sees_its_queries_own_dtype():
                                         attention_products.SUM, hooks, scale=1.0, natural=True, accurate=True)
         expected = np.asarray(jax.nn.softmax(jnp.asarray([0.0, 1.0], jnp.float64)))[1]
         np.testing.assert_array_equal(np.asarray(out)[0, 0, 0, 0], np.asarray(expected, out.dtype))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("split", ["batch", "width"])
+def test_products_placed_apart_on_an_explicit_mesh_attend_through_the_shard_boundary(split):
+    """Two products' queries and keys on a 2-device Explicit mesh, the first's split along the batch (or along
+    a width of 2 beside the second's 1) and the second's replicated, summed into one call's query and key
+    (`attention_products.summed`, as a model's content and rope products are) and attended through the
+    mesh's shard boundary (`scaled_dot_product_attention`'s template route, `on_attention_shards`): its
+    output and every operand's gradient on par with a softmax over the products' logits summed on one device
+    (check 1), each gradient placed as its operand is (Train 1529's review K-F3, row 14288). A width split
+    leaves the summed query replicated, which the boundary's map, splitting its rows, took only once placed
+    as its spec (`sharding.manual_map`)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.attention import scaled_dot_product_attention
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    widths = (8, 8) if split == "batch" else (2, 1)
+    first = P("data") if split == "batch" else P(None, None, None, "data")
+    specs = (first, P(), first, P(), first if split == "batch" else P())
+
+    def attended(q1, q2, k1, k2, value):
+        query, key = attention_products.summed((q1, q2), (k1, k2))
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
+
+    def draw(seed):
+        streams = jax.random.split(jax.random.key(seed), 6)
+        shapes = [(2, 16, 2, widths[0]), (2, 16, 2, widths[1]), (2, 16, 1, widths[0]), (2, 16, 1, widths[1]),
+                  (2, 16, 1, 8), (2, 16, 2, 8)]
+        return tuple(jax.random.normal(stream, shape, jnp.float32)
+                     for stream, shape in zip(streams, shapes, strict=True))
+
+    placements = []
+
+    @jax.jit
+    def ours(*inputs):
+        operands = [jax.sharding.reshard(x, spec) for x, spec in zip(inputs[:-1], specs, strict=True)]
+        out, pull = jax.vjp(attended, *operands)
+        grads = pull(jax.sharding.reshard(inputs[-1], jax.typeof(out).sharding.spec))
+        placements.append([(jax.typeof(grad).sharding.spec, jax.typeof(operand).sharding.spec)
+                           for grad, operand in zip(grads, operands, strict=True)])
+        return out, *grads
+
+    def placed(*inputs):
+        with jax.set_mesh(mesh):
+            return ours(*inputs)
+
+    spans, scale = template.spans(16, 16, 2, causal=True), sum(widths) ** -0.5
+
+    def reference(q1, q2, k1, k2, value):
+        logits = template.scores(q1, k1, spans, scale=scale) + template.scores(q2, k2, spans, scale=scale)
+        return _softmax_reference(logits, value, q1.dtype)
+
+    assert_as_exact(as_given(placed), jax.jit(with_gradients(reference)), draw,
+                    f"summed products through the shard boundary, {split} split", seeds=SEEDS)
+    assert all(grad == operand for each in placements for grad, operand in each), placements
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_auto_meshs_operand_joins_an_explicit_meshs_on_the_explicit_mesh():
+    """A key split along its width on a 2-device Explicit mesh and another on an Auto mesh of the same
+    devices (its entries read as replicated), joined along their width (`sharding.concatenated`): the width
+    joined whole, both on the Explicit mesh, where the Auto mesh's key, its entries those of the target, was
+    left on its own mesh and the join refused two meshes (batch 25's review, row 14279)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn import sharding
+
+    devices = jax.devices()[:2]
+    explicit = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=devices)
+    auto = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=devices)
+    first = jnp.arange(32, dtype=jnp.float32).reshape(2, 16)
+    second = 100 + jnp.arange(16, dtype=jnp.float32).reshape(2, 8)
+    other = jax.device_put(second, NamedSharding(auto, P()))
+    with jax.set_mesh(explicit):
+        split = jax.device_put(first, NamedSharding(explicit, P(None, "data")))
+        joined = sharding.concatenated([split, other], axis=1)
+    np.testing.assert_array_equal(np.asarray(joined), np.concatenate([first, second], axis=1))
+    assert jax.typeof(joined).sharding.mesh == jax.typeof(split).sharding.mesh
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_template_call_on_a_mesh_of_auto_and_explicit_axes_holds_check_1():
+    """A causal template attention call of two rows on a 2 x 2 mesh whose batch axis is Auto and whose tensor
+    axis is Explicit, its two query heads split on the tensor axis beside one key head: through the shard
+    boundary (`on_attention_shards`, `sharding.manual_map`) its output and gradients on par with the reference
+    path on one device (check 1). JAX's map leaves its operands' placement to the partitioner where any axis
+    it takes manual is Auto, so the map places none (batch 29's review: a reshard naming the Auto axis that
+    splits its rows, which JAX refuses)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.attention import scaled_dot_product_attention
+
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    heads = P(None, None, "tensor")
+
+    def attended(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
+
+    @jax.jit
+    def ours(query, key, value, cotangent):
+        operands = [jax.sharding.reshard(x, spec) for x, spec in ((query, heads), (key, P()), (value, P()))]
+        out, pull = jax.vjp(attended, *operands)
+        return out, *pull(jax.sharding.reshard(cotangent, jax.typeof(out).sharding.spec))
+
+    def placed(*inputs):
+        with jax.set_mesh(mesh):
+            return ours(*inputs)
+
+    def reference(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=True, implementation="reference")
+
+    assert_as_exact(as_given(placed), jax.jit(with_gradients(reference)), _draw(1, jnp.float32, batch=2),
+                    "template attention on a mesh of an Auto and an Explicit axis", seeds=SEEDS)
