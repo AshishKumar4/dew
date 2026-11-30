@@ -18,10 +18,11 @@ from process_support import REPO_ROOT, run_pool, spawn
 
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, Loading
-from dew.data.sinks import export, write_array_record
+from dew.data.sinks import export
 from dew.data.sources import Files, Memory
 from dew.data.sources.codec import Unencodable, content_fingerprint, decode, encode, pack_dict_of_byte_arrays
 from dew.data.sources.iterator import from_iter
+from dew.data.sources.records import write_array_record
 from dew.data.steps.text import ValidTargets
 from dew.data.storage import Store, commit_export
 from dew.distributed.batches import restore_position

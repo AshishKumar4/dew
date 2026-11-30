@@ -309,6 +309,19 @@ def test_a_hub_objects_commit_is_asked_of_its_filesystems_own_endpoint(tmp_path)
     assert json.loads(done.stdout) == [commit, f"models/owner/data@{commit}/rows.json"]
 
 
+def test_a_store_is_described_while_a_providers_module_is_still_importing(tmp_path, monkeypatch):
+    """A local store asked whether it is S3's while another thread imports s3fs, its module listed but its
+    filesystem not yet bound (CPython lists a module as it starts executing), is not, and is described (the
+    review of row 5556's head: the class read off the module that had not bound it raised)."""
+    import types
+
+    from dew.data.storage import is_filesystem
+
+    monkeypatch.setitem(sys.modules, "s3fs", types.ModuleType("s3fs"))
+    store = Store(str(tmp_path / "value"))
+    assert not is_filesystem(store.resolve()[0], "s3")
+    assert store.describe()
+
 def test_named_profile_resolves_secrets_lazily(monkeypatch):
     _profile("credentialtest", "memory", {"credential": "env:DEW_TEST_MISSING_SECRET"})
     monkeypatch.delenv("DEW_TEST_MISSING_SECRET", raising=False)
@@ -549,12 +562,14 @@ def test_url_chain_reads_and_writes_memory(tmp_path):
     assert store.read() == b"changed"
 
 
-def test_gcs_generation_preconditions_are_sent_to_the_json_api():
+def test_gcs_generation_preconditions_are_sent_to_the_json_api(tmp_path):
     """A Store over gcsfs's JSON API sends a write's generation precondition, and reads the generation
-    it names. The client is a process of its own whose gcsfs is imported with its zonal and
-    hierarchical-namespace transport off (GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT=false, which gcsfs reads
-    at its import): that transport discovers a bucket's layout over gRPC before it reads, which this
-    HTTP fake does not serve."""
+    it names, at a gs:// URL and at a storage profile's whose base is gcsfs's other name, gcs:// (the
+    review of row 5556's head: a profile states its own name and its base's, and read by the protocol it
+    states, it was refused conditional writes). The client is a process of its own whose gcsfs is imported
+    with its zonal and hierarchical-namespace transport off (GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT=false, which
+    gcsfs reads at its import): that transport discovers a bucket's layout over gRPC before it reads, which
+    this HTTP fake does not serve."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -616,38 +631,45 @@ def test_gcs_generation_preconditions_are_sent_to_the_json_api():
     with ThreadingHTTPServer(("127.0.0.1", 0), GCS) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        profiles = tmp_path / "storage.toml"
+        profiles.write_text(f'[lake]\nbase = "gcs"\ntoken = "anon"\nendpoint_url = "{endpoint}"\n')
         try:
             client = subprocess.run([sys.executable, "-c", """
 import sys
 import gcsfs
 from dew.data.storage import PreconditionFailed, Store
 
-store = Store("gs://bucket/value", {"token": "anon", "endpoint_url": sys.argv[1]})
-assert type(store.resolve()[0]) is gcsfs.core.GCSFileSystem
-first = store.put_if_absent(b"first")
-assert store.get_versioned().data == b"first"
-try:
-    store.put_if_absent(b"duplicate")
-except PreconditionFailed:
-    pass
-else:
-    raise AssertionError("a second put_if_absent was not refused")
-second = store.put_if_match(b"second", first)
-try:
-    store.put_if_match(b"stale", first)
-except PreconditionFailed:
-    pass
-else:
-    raise AssertionError("a put_if_match on a stale generation was not refused")
-assert store.get_versioned().version == second
-assert store.read() == b"second"
-""", f"http://127.0.0.1:{server.server_port}"], capture_output=True, text=True,
-                env={**os.environ, "GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT": "false"})
+for url, options in (("gs://bucket/value", {"token": "anon", "endpoint_url": sys.argv[1]}),
+                     ("lake://bucket/profiled", {})):
+    store = Store(url, options)
+    assert isinstance(store.resolve()[0], gcsfs.core.GCSFileSystem), url
+    first = store.put_if_absent(b"first")
+    assert store.get_versioned().data == b"first"
+    try:
+        store.put_if_absent(b"duplicate")
+    except PreconditionFailed:
+        pass
+    else:
+        raise AssertionError(f"a second put_if_absent at {url} was not refused")
+    second = store.put_if_match(b"second", first)
+    try:
+        store.put_if_match(b"stale", first)
+    except PreconditionFailed:
+        pass
+    else:
+        raise AssertionError(f"a put_if_match at {url} on a stale generation was not refused")
+    assert store.get_versioned().version == second
+    assert store.read() == b"second"
+""", endpoint], capture_output=True, text=True,
+                env={**os.environ, "GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT": "false",
+                     "DEW_STORAGE_CONFIG": str(profiles)})
         finally:
             server.shutdown()
             thread.join()
     assert client.returncode == 0, client.stderr
-    assert [payload for _, payload in versions["value"]] == [b"first", b"second"]
+    for key in ("value", "profiled"):
+        assert [payload for _, payload in versions[key]] == [b"first", b"second"], key
 
 
 @pytest.mark.network

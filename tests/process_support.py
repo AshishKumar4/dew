@@ -37,23 +37,76 @@ def keeping_picks() -> str:
     return without_deterministic_ops(os.environ.get("XLA_FLAGS", ""))
 
 
+def fresh_environment(cache_dir=None, flags: str | None = None, source: Path = REPO_ROOT / "src",
+                      platforms: str | None = None,
+                      variables: Mapping[str, str] | None = None) -> dict[str, str]:
+    """A fresh interpreter's environment (`fresh`, `Primed`): the package at `source` (this checkout's) and
+    these tests, compiling into `cache_dir` under XLA `flags` where given, else into this process's cache
+    under its flags, seeing the platforms `platforms` names where given (`JAX_PLATFORMS`), else this
+    process's, and the environment `variables` set over this process's."""
+    return {**os.environ, "PYTHONPATH": os.pathsep.join((str(source), str(REPO_ROOT / "tests"))),
+            **({} if cache_dir is None else {"JAX_COMPILATION_CACHE_DIR": str(cache_dir)}),
+            **({} if flags is None else {"XLA_FLAGS": flags}),
+            **({} if platforms is None else {"JAX_PLATFORMS": platforms}), **(variables or {})}
+
+
 def fresh(script: str | Path, *arguments: str, cache_dir=None, flags: str | None = None,
           source: Path = REPO_ROOT / "src", cwd: Path | None = None, platforms: str | None = None,
           variables: Mapping[str, str] | None = None):
-    """`script`'s last printed JSON, run by a fresh interpreter on the package at `source` (this
-    checkout's) and these tests: its text, or the file at its path, in `cwd` where given, compiling into
-    `cache_dir` under XLA `flags` where given, else into this process's cache under its flags, seeing
-    the platforms `platforms` names where given (`JAX_PLATFORMS`), else this process's, and the
-    environment `variables` set over this process's."""
-    environment = {**os.environ, "PYTHONPATH": os.pathsep.join((str(source), str(REPO_ROOT / "tests"))),
-                   **({} if cache_dir is None else {"JAX_COMPILATION_CACHE_DIR": str(cache_dir)}),
-                   **({} if flags is None else {"XLA_FLAGS": flags}),
-                   **({} if platforms is None else {"JAX_PLATFORMS": platforms}), **(variables or {})}
+    """`script`'s last printed JSON, run by a fresh interpreter in the environment `fresh_environment` makes
+    of the rest: its text, or the file at its path, in `cwd` where given."""
+    environment = fresh_environment(cache_dir, flags, source, platforms, variables)
     command = [str(script)] if isinstance(script, Path) else ["-c", script]
     run = subprocess.run([sys.executable, *command, *arguments], env=environment, check=False,
                          capture_output=True, text=True, cwd=cwd)
     assert run.returncode == 0, run.stderr[-3000:]
     return json.loads(run.stdout.splitlines()[-1])
+
+
+HANDED = "DEW_PRIMED_ARGUMENTS_{pid}"
+"""Where a primed interpreter keeps the arguments its call handed it (`Primed`), under its own process id: a
+process that runs itself again with other XLA flags (`dew._devices.hold_xla_flags`, `os.execve` of its own
+command line, which holds no handed argument) keeps its id and finds them there, and no process it starts
+reads them as its own."""
+
+
+class Primed:
+    """A fresh interpreter, in the environment `fresh_environment` makes of `options`, started at once: it
+    runs `prelude`, then waits for its call (`call`), whose arguments become its `sys.argv` for `body`, whose
+    last printed JSON the call returns. What the prelude imports runs beside whatever runs before the call,
+    where `fresh` would import it after (a scenario's resumed run beside the runs it resumes, a repeated
+    sampling beside the first). Its group is owned (`dew._cleanup.owned_group`): it ends, and its pipes close,
+    as the interpreter closes, called or not, however the block it closes with ends."""
+
+    def __init__(self, prelude: str, body: str, **options):
+        from dew._cleanup import owned_group
+
+        waits = ("import json as _json, os as _os, sys as _sys\n"
+                 f"_handed = {HANDED!r}.format(pid=_os.getpid())\n"
+                 "if _handed not in _os.environ:\n"
+                 "    _os.environ[_handed] = _sys.stdin.readline()\n"
+                 "_sys.argv[1:] = _json.loads(_os.environ[_handed])\n")
+        self._owned = contextlib.ExitStack()
+        self._process = self._owned.enter_context(owned_group(
+            [sys.executable, "-c", f"{prelude}\n{waits}{body}"], env=fresh_environment(**options),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        self._called = False
+
+    def call(self, *arguments: str):
+        """The interpreter's `body` run with `arguments` as its `sys.argv`: its last printed JSON, once it has
+        exited 0. Called once."""
+        assert not self._called, "a primed interpreter runs one call"
+        self._called = True
+        out, err = self._process.communicate(json.dumps(arguments) + "\n")
+        assert self._process.returncode == 0, err[-3000:]
+        return json.loads(out.splitlines()[-1])
+
+    def __enter__(self) -> "Primed":
+        return self
+
+    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None,
+                 traceback: TracebackType | None) -> None:
+        self._owned.__exit__(kind, error, traceback)
 
 
 def prepare_worker(args, *, multi_host: bool | None = False) -> None:
