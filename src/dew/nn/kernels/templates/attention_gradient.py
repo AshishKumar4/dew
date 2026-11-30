@@ -287,9 +287,10 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
         terms = (others, split_output(others, own_held, anchor_value),
                  others - expand(others_held, anchor_value) * anchor_value)
         if together:
-            stacked = jnp.broadcast_to(cotangent[..., None, :], (*others.shape[:-1], 3, others.shape[-1]))
+            numerators = jnp.stack(terms, axis=-2)
+            stacked = jnp.broadcast_to(cotangent[..., None, :], numerators.shape)
             others_dot, about_zero_combined, off_anchor_combined = jnp.moveaxis(
-                rows(read(jnp.stack(terms, axis=-2), stacked), stacked), -1, 0)
+                rows(read(numerators, stacked), stacked), -1, 0)
         else:
             others_dot, about_zero_combined, off_anchor_combined = (
                 rows(read(term, cotangent), cotangent) for term in terms)
