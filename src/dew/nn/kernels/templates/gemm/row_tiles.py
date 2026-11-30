@@ -12,21 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dew: a grouped GEMM's row tiles (`mosaic_gpu.gmm`, `tgmm`): its call's tile table (`grouped_table`),
-each tile's group read from it (`GroupInfo`), the rows its schedule reads (`row_extent`), and a kernel
-gradient's runs of each group's rows (`sliced`)."""
+"""Dew: a grouped GEMM's row tiles (`mosaic_gpu.gmm`, `tgmm`): the rows a tile starts at a multiple of
+(`row_unit`) and its outputs' rows (`output_rows`), its call's tile table (`grouped_table`), each tile's
+group read from it (`GroupInfo`), the rows its schedule reads (`row_extent`), and a kernel gradient's runs of
+each group's rows (`sliced`)."""
 
 import dataclasses
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels import tables
+from dew.nn.kernels.templates import axes, mosaic
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.gemm.tiling import Tiles
 
 TMA_ROWS = 8
 """The rows a TMA descriptor tiles by, to which `gmm` pads its rows and a group's first tile starts."""
+
+
+def row_unit(family: mosaic.Family, dtype) -> int:
+    """Dew: the rows a tile's first row is a multiple of (`mosaic_gpu.tile_groups`): a TMA descriptor's 8
+    (`TMA_ROWS`), or where a family's copies start at whole tiles of its layout
+    (`mosaic.Transport.copies_tiled_rows`: a TPU core's 8 sublanes of 32-bit words, 16 rows of bf16), the rows
+    of `dtype` they hold."""
+    return 8 * 4 // jnp.dtype(dtype).itemsize if family.copies_tiled_rows else TMA_ROWS
+
+
+def output_rows(rows: int, tiles: "Tiles", family: mosaic.Family, dtype) -> int:
+    """Dew: the rows `gmm` walks of a call's `rows` and allocates its outputs over (`mosaic_gpu._walked_rows`,
+    `_declared`): whole units of its tiles' first rows (`row_unit`), a whole row tile at least where its
+    family stores whole tiles of its layout (`mosaic.Transport.copies_tiled_rows`)."""
+    least = tiles.block_m * tiles.cluster if family.copies_tiled_rows else 0
+    return max(axes.whole(rows, row_unit(family, dtype)), least)
 
 
 class TileGroup(NamedTuple):

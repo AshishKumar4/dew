@@ -277,6 +277,28 @@ def _epilogued_case(matrix: tuple[int, int], rows: int, epilogue, sides: int, st
         return grouped_matmul.grouped_case(*call, product=product, whole=True)
 
 
+@pytest.mark.parametrize(('timed', 'matrix'), RECEIPTS.values(), ids=RECEIPTS)
+def test_the_algebra_pass_takes_a_measured_epilogued_product(timed, matrix):
+    """At the measured GH200 cells, the default algebra pass takes the fused launch from a plain JAX dot
+    and its consumers, with no forced route or hand-written fused product."""
+    from dew import algebra
+
+    rows = timed.fewest
+    depth, width = matrix
+
+    def projection(x, w, *sides):
+        acc = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        return consumed(acc, *sides)
+
+    lhs = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16)
+    rhs = jax.ShapeDtypeStruct((depth, width), jnp.bfloat16)
+    sides = (jax.ShapeDtypeStruct((rows, width), jnp.float32),) * residuals(timed.epilogue or ())
+    with generation.assumed('sm90'), generation.routes() as found:
+        algebra.rewritten_program(jax.make_jaxpr(projection)(lhs, rhs, *sides))
+    routes = {(route.choice, route.kernel) for route in found}
+    assert {('grouped_matmul', 'mosaic'), ('gemm_epilogue', 'fused')} <= routes, found
+
+
 @pytest.mark.parametrize(("timed", "matrix"), RECEIPTS.values(), ids=RECEIPTS)
 def test_an_epilogued_cell_holds_the_epilogue_its_receipt_timed_as_its_hook_states_it(timed, matrix):
     """A dense forward's launch through an epilogue (`grouped_cells.EPILOGUED`, M-AL-7) is the template's cell

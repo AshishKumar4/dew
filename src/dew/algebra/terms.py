@@ -569,14 +569,14 @@ def _abstract_key(value: ShapedArray, sized: bool = True) -> Hashable:
 
 
 def _cycle_guard(value, kind: type, seen: set[int], *, reject_device: bool,
-                 build: Callable[[], Hashable]) -> Hashable:
+                 build: Callable[[], Hashable], opaques: list[Hashable] | None = None) -> Hashable:
     """Run `build()` with `id(value)` on active ancestor stack `seen`; on a cycle raise `_Unshareable` when
     `reject_device` else key `value` by identity."""
     obj_id = id(value)
     if obj_id in seen:
         if reject_device:
             raise _Unshareable
-        return "object", _named(kind), _Identity(value)
+        return _opaque_parameter(_named(kind), _Identity(value), opaques)
     seen.add(obj_id)
     try:
         return build()
@@ -585,21 +585,26 @@ def _cycle_guard(value, kind: type, seen: set[int], *, reject_device: bool,
 
 
 def _container_param_key(value, kind: type, recurse: Callable, seen: set[int], *,
-                         reject_device: bool) -> Hashable | None:
+                         reject_device: bool, opaques: list[Hashable] | None = None) -> Hashable | None:
     """Cycle-safe structural key for Python containers and `functools.partial`, or None for other types."""
     if isinstance(value, functools.partial):
-        return _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "partial", recurse(value.func), recurse(value.args), recurse(value.keywords)))
+        return _cycle_guard(value, kind, seen, reject_device=reject_device, opaques=opaques, build=lambda: (
+            "partial", recurse(value.func, opaques), recurse(value.args, opaques),
+            recurse(value.keywords, opaques)))
     if isinstance(value, (tuple, list)) and not isinstance(value, jax.sharding.PartitionSpec):
-        return _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "sequence", _named(kind), tuple(recurse(part) for part in value)))
+        return _cycle_guard(value, kind, seen, reject_device=reject_device, opaques=opaques, build=lambda: (
+            "sequence", _named(kind), tuple(recurse(part, opaques) for part in value)))
+    # Sort by the keys themselves, before assigning their positions in the opaque table.
     if isinstance(value, (set, frozenset)):
-        return _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "set", tuple(sorted((recurse(part) for part in value), key=repr))))
-    if isinstance(value, Mapping):
-        return _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "mapping", tuple(sorted(((recurse(k), recurse(v)) for k, v in value.items()), key=repr))))
-    return None
+        key = _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
+            "set", tuple(sorted((recurse(part, None) for part in value), key=repr))))
+    elif isinstance(value, Mapping):
+        key = _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
+            "mapping", tuple(sorted(((recurse(k, None), recurse(v, None)) for k, v in value.items()),
+                                    key=repr))))
+    else:
+        return None
+    return key if opaques is None else _collect_opaque(key, opaques)
 
 
 def parameter_key(value) -> Hashable:
@@ -718,7 +723,7 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
             "record", _named(kind), tuple((f.name, _parameter_key(getattr(value, f.name), seen)
                                            if hasattr(value, f.name) else (f.name, "unset"))
                                           for f in dataclasses.fields(value))))
-    if (boxed := _container_param_key(value, kind, lambda part: _parameter_key(part, seen), seen,
+    if (boxed := _container_param_key(value, kind, lambda part, _: _parameter_key(part, seen), seen,
                                       reject_device=False)) is not None:
         return boxed
     if isinstance(value, types.FunctionType):
@@ -831,7 +836,8 @@ def _body_key_of(jaxpr: jcore.Jaxpr) -> _SubKey | None:
     return made
 
 
-def _dataclass_param_key(value, kind: type, *, reject_device: bool, seen: set[int]) -> Hashable:
+def _dataclass_param_key(value, kind: type, *, reject_device: bool, seen: set[int],
+                         opaques: list[Hashable] | None) -> Hashable:
     """In-process structural key for a dataclass preserving class, identity-eq, extra attrs, and cycles."""
     fields = dataclasses.fields(value)
     names = {field.name for field in fields}
@@ -842,56 +848,75 @@ def _dataclass_param_key(value, kind: type, *, reject_device: bool, seen: set[in
     if kind.__eq__ is object.__eq__ or (inst is not None and not set(inst).issubset(names)) or extra_slots:
         if reject_device:
             raise _Unshareable
-        return "object", _named(kind), _Identity(value)
+        return _opaque_parameter(_named(kind), _Identity(value), opaques)
     return _cycle_guard(
-        value, kind, seen, reject_device=reject_device,
-        build=lambda: ("record", ("object", "class", kind), tuple(
-            (f.name, _in_process_param_key(getattr(value, f.name), reject_device=reject_device, seen=seen))
+        value, kind, seen, reject_device=reject_device, opaques=opaques,
+        build=lambda: ("record", _opaque_parameter("class", kind, opaques), tuple(
+            (f.name, _in_process_param_key(getattr(value, f.name), opaques,
+                                           reject_device=reject_device, seen=seen))
             for f in fields)))
 
 
-def _in_process_param_key(value, *, reject_device: bool, seen: set[int] | None = None) -> Hashable:
-    """In-process structural key for an equation parameter preserving executable callable, primitive, and
-    extended-dtype identities while never copying `jax.Array` device buffers to host."""
+def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_device: bool,
+                          seen: set[int] | None = None) -> Hashable:
+    """In-process structural key retaining executable identities and never copying device buffers. In an
+    ordered tree the opaque entries take their slots as the key is built, not in a second walk of it."""
     kind = type(value)
     if value is None or kind in (bool, str, int):
         return kind.__name__, value
     if kind is float:
         return "float", value.hex()
     if isinstance(value, ShapedArray):
-        return _abstract_key(value), _extended_dtype(value.dtype)
+        key = _abstract_key(value), _extended_dtype(value.dtype)
+        return key if opaques is None else _collect_opaque(key, opaques)
     if isinstance(value, jcore.Jaxpr):
         if reject_device:
             if (child := _body_key_of(value)) is None:
                 raise _Unshareable
-            return "jaxpr", child.digest, ("object", "subkey", child), ()
+            return "jaxpr", child.digest, _opaque_parameter("subkey", child, opaques), ()
         child = _in_process_digest(value)
+        reference = _opaque_parameter("subkey", child, opaques)
         consts = tuple(_nested_const_key(c) for c in value.consts) if value.consts else ()
-        return "jaxpr", child.digest, ("object", "subkey", child), consts
+        if consts and opaques is not None:
+            consts = tuple(_collect_opaque(c, opaques) for c in consts)
+        return "jaxpr", child.digest, reference, consts
     if isinstance(value, jax.Array) and not isinstance(value, jax_core.Tracer):
         if reject_device:
             raise _Unshareable
-        return "object", _named(kind), _Identity(value)
+        return _opaque_parameter(_named(kind), _Identity(value), opaques)
     if isinstance(value, (types.FunctionType, types.BuiltinFunctionType)):
-        return "object", _named(kind), value
+        return _opaque_parameter(_named(kind), value, opaques)
     active = set() if seen is None else seen
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _dataclass_param_key(value, kind, reject_device=reject_device, seen=active)
+        return _dataclass_param_key(value, kind, reject_device=reject_device, seen=active, opaques=opaques)
     if (boxed := _container_param_key(
-            value, kind, lambda part: _in_process_param_key(part, reject_device=reject_device, seen=active),
-            active, reject_device=reject_device)) is not None:
+            value, kind, lambda part, slots: _in_process_param_key(part, slots, reject_device=reject_device,
+                                                                  seen=active),
+            active, reject_device=reject_device, opaques=opaques)) is not None:
         return boxed
     if callable(value) and not isinstance(value, (type, np.dtype, jax.sharding.Mesh)):
         if reject_device:
             raise _Unshareable
         if kind.__eq__ is object.__eq__:
-            return "object", _named(kind), _Identity(value)
+            return _opaque_parameter(_named(kind), _Identity(value), opaques)
         try:
             hash(value)
         except TypeError:
-            return "object", _named(kind), _Identity(value)
-        return "object", _named(kind), value
-    return _parameter_key_other(value, kind, active)
+            return _opaque_parameter(_named(kind), _Identity(value), opaques)
+        return _opaque_parameter(_named(kind), value, opaques)
+    key = _parameter_key_other(value, kind, active)
+    return key if opaques is None else _collect_opaque(key, opaques)
+
+
+def _opaque_parameter(name: str, value: Hashable, opaques: list[Hashable] | None) -> Hashable:
+    key = ("object", name, value)
+    return key if opaques is None else _object_ref(key, opaques)
+
+
+def _object_ref(key: tuple, opaques: list[Hashable]) -> Hashable:
+    slot = len(opaques)
+    opaques.append(key)
+    return "object_ref", key[1], slot
 
 
 def _collect_opaque(key, opaques: list[Hashable]) -> Hashable:
@@ -900,9 +925,7 @@ def _collect_opaque(key, opaques: list[Hashable]) -> Hashable:
     if not isinstance(key, tuple):
         return key
     if len(key) == 3 and key[0] == "object":
-        slot = len(opaques)
-        opaques.append(key)
-        return "object_ref", key[1], slot
+        return _object_ref(key, opaques)
     # Most subkeys are plain. Retain their tuples; only copy a path with a hoisted entry.
     rebuilt = None
     for index, part in enumerate(key):
@@ -920,7 +943,7 @@ def _digest_parameters(equation: jcore.JaxprEqn, opaques: list[Hashable],
         return _collect_opaque(parameters_key(equation.primitive, params)[1], opaques)
     parameters_by_name = params.items()
     ordered = sorted(parameters_by_name) if len(params) > 1 else parameters_by_name
-    return tuple((name, _collect_opaque(_in_process_param_key(part, reject_device=reject_device), opaques))
+    return tuple((name, _in_process_param_key(part, opaques, reject_device=reject_device))
                  for name, part in ordered)
 
 

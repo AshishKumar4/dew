@@ -1085,6 +1085,9 @@ class Rewrite:                        # one region's
   and the target it is priced for.
   Every layer of a stack and every compile of one step (the planner's candidates, a resumed run's
   relowering) take the first derivation, spliced into each program apart.
+  In-process body keys assign opaque parameters their slots while normalizing ordered parameter trees,
+  without a second walk of the same tuples. Unordered parameters are sorted before slots are assigned;
+  identities, const-free admission and the stored derivation digest are unchanged.
 - `passes` is the seam's switch. `ALGEBRA` lives in JAX's trace context, so every jit and every executable map
   that keys on `trace_context` (jit's own, `OuterProgram.key_of`) retraces when it changes: a program already held
   never runs a form traced under another switch or priced for another target. The gate opens it per arm: off for
@@ -1402,6 +1405,10 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   scaled readout carries the score's exponent through the chunk weight and corrected value before landing.
   A subnormal static reader scale stays in the scaled sum of its memory, momentum and local reads;
   the token replay likewise carries it into the whole contraction.
+- Scaled sums align broadcast operands through `dew.nn.sharding.placed_alike` on Explicit meshes. Independent
+  splits on different dimensions survive together; without an Explicit split, the decay keeps its own
+  shape until it meets the value. Scaled arithmetic widens operands before taking pending sums, and leaves
+  those reshardings outside its custom derivative so JAX transposes them to the original operands.
 - The rule sets derivation needs beside §6.4's:
   - `decoupled`: dependent reductions split with correction terms; a running maximum chosen by `range`;
     log-sum-exp and moment merges;

@@ -2110,6 +2110,115 @@ def test_a_read_moving_its_reader_split_apart_from_its_state_keeps_each_terms_pl
     with use_abstract_mesh(mesh):
         out = jax.eval_shape(tangent, laid((4,)), laid((3, 4)), laid((4,), "x"), laid((3, 4)))
     assert out.shape == (3,)
+@pytest.mark.mesh(devices=4)
+def test_a_decayed_products_broadcast_keeps_independent_explicit_splits():
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2, 2), ('rows', 'values'), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    row, column = NamedSharding(mesh, P('rows', None)), NamedSharding(mesh, P('values'))
+
+    def value_and_pullback(a, b):
+        out, pull = jax.vjp(lambda a, b: scan._decayed_terms(((0, 1),), jnp.float32(0), a, b), a, b)
+        return out, pull(jnp.ones_like(out))
+
+    with jax.set_mesh(mesh):
+        a = jax.device_put(np.asarray([[2], [3]], np.float32), row)
+        b = jax.device_put(np.asarray([4, 5], np.float32), column)
+        out, (da, db) = jax.jit(value_and_pullback)(a, b)
+    assert out.sharding.is_equivalent_to(NamedSharding(mesh, P('rows', 'values')), 2)
+    assert da.sharding.is_equivalent_to(row, 2)
+    assert db.sharding.is_equivalent_to(column, 1)
+    np.testing.assert_array_equal(out, [[8, 10], [12, 15]])
+    np.testing.assert_array_equal(da, [[9], [9]])
+    np.testing.assert_array_equal(db, [5, 5])
+
+
+@pytest.mark.parametrize('partial', [None, 'reduced', 'unreduced'])
+def test_alignment_leaves_broadcast_lazy_without_a_split_or_with_a_partial_sum(partial):
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec as P, use_abstract_mesh
+
+    from dew.nn.sharding import placed_alike
+
+    mesh = AbstractMesh((2, 2), ('rows', 'values'), axis_types=(AxisType.Explicit,) * 2)
+    spec = P(None) if partial is None else P('values', **{partial: {'rows'}})
+    inputs = (jax.ShapeDtypeStruct((), jnp.float32, sharding=NamedSharding(mesh, P())),
+              jax.ShapeDtypeStruct((4,), jnp.float32, sharding=NamedSharding(mesh, spec)))
+    with use_abstract_mesh(mesh):
+        outputs = jax.eval_shape(lambda *xs: tuple(placed_alike(xs, broadcast=True)), *inputs)
+    assert [(x.shape, x.sharding) for x in outputs] == [(x.shape, x.sharding) for x in inputs]
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize('partial', ['decay', 'fp16 product'])
+def test_decayed_products_take_explicit_partial_sums_wide_and_transpose_to_both_inputs(partial):
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2, 2), ('rows', 'values'), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    exponent = partial == 'decay'
+    dtype = np.float32 if exponent else np.float16
+    lhs = np.asarray([1, 1] if exponent else [192, 192], dtype)
+    rhs = np.asarray([[-1, -2], [1, 2]] if exponent else [[256, 128], [256, 128]], dtype)
+
+    def value_and_pullback(left, right):
+        def decay(left, right):
+            sums = jnp.einsum('r,rv->v', left, right, out_sharding=P('values', unreduced={'rows'}))
+            if exponent:
+                return scan._decayed_terms(((0,),), sums, np.asarray([2, 3], dtype))
+            return scan._decayed_terms(((0, 1),), dtype(0), sums, dtype(0.25))
+
+        value, pull = jax.vjp(decay, left, right)
+        return value, pull(jnp.ones_like(value))
+
+    with jax.set_mesh(mesh):
+        left = jax.device_put(lhs, NamedSharding(mesh, P('rows')))
+        right = jax.device_put(rhs, NamedSharding(mesh, P('rows', 'values')))
+        found, (dleft, dright) = jax.jit(value_and_pullback)(left, right)
+    assert found.sharding.is_equivalent_to(NamedSharding(mesh, P('values')), 1)
+    assert dleft.sharding.is_equivalent_to(left.sharding, 1)
+    assert dright.sharding.is_equivalent_to(right.sharding, 2)
+    if exponent:
+        np.testing.assert_array_equal(found, [2, 3])
+        np.testing.assert_array_equal(dleft, [-8, 8])
+        np.testing.assert_array_equal(dright, [[2, 3], [2, 3]])
+    else:
+        np.testing.assert_array_equal(found, [24576, 12288])
+        np.testing.assert_array_equal(dleft, [96, 96])
+        np.testing.assert_array_equal(dright, [[48, 48], [48, 48]])
+
+
+@pytest.mark.mesh
+def test_a_log_linear_read_across_chunks_and_its_pullback_on_an_explicit_mesh():
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels.log_linear import WITHIN, levels, log_linear_attention
+
+    length = WITHIN + 3
+    q, k = (np.zeros((2, length, 1, 1), jnp.bfloat16) for _ in range(2))
+    shape = (2, length, 2, 1)
+    v = np.zeros(shape, jnp.bfloat16)
+    q[:, -1, 0, 0] = [1, 2]
+    k[:, 0, 0, 0] = 2
+    v[:, 0, :, 0] = [[3, 5], [4, 6]]
+    decay = np.zeros(shape[:-1], np.float32)
+    weight = np.zeros((*shape[:-1], levels(length)), np.float32)
+    weight[:, -1, :, -1] = 1
+
+    def read(q, k, v, decay, weight):
+        out, pull = jax.vjp(lambda v: log_linear_attention(q, k, v, decay, weight, scale=1.0), v)
+        return out, pull(jnp.ones_like(out))[0]
+
+    mesh = jax.make_mesh((2,), ('rows',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, P('rows'))
+    with jax.set_mesh(mesh):
+        out, dv = jax.jit(read)(*(jax.device_put(x, split) for x in (q, k, v, decay, weight)))
+    expect, value_gradient = (np.zeros(shape, jnp.bfloat16) for _ in range(2))
+    expect[:, -1, :, 0] = [[6, 10], [16, 24]]
+    value_gradient[:, 0, :, 0] = [[2, 2], [4, 4]]
+    assert out.sharding.is_equivalent_to(split, 4) and dv.sharding.is_equivalent_to(split, 4)
+    np.testing.assert_array_equal(out, expect)
+    np.testing.assert_array_equal(dv, value_gradient)
 
 
 DEPTHS = {"past the least normal": (2.0 ** 100, None), "past two normal factors": (2.0 ** 127, -58.375)}
