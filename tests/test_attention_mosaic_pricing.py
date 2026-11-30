@@ -155,3 +155,24 @@ def test_a_portable_choice_reads_no_parts_l2():
     assert server.l2_rate is not None and workstation.l2_rate is None
     for target in (server, workstation):
         assert cost.rates(attention_mosaic_derivation._priced(target), device=True).l2 == math.inf
+
+
+def test_a_forward_prices_each_launch_at_the_residency_it_compiles():
+    """An H100's d64 causal inference forward (B2 S8192, 32 query heads over 8) at Tiles(64, 64, s, 2): three
+    stages and six stage its keys and values in 67 and 116 KB, so its register model holds two programs a
+    multiprocessor at three and one at six (`MosaicForward.resident`), but each launch compiles for one (no
+    attention launch states a `min_blocks_per_sm`, `emission.resident_of`) and walks the same steps, so each
+    prices alike, issued or not, where three stages priced at two at half six's (row 14308: the 64 x 64 tile
+    priced at two led M-NA-60's issued pick, +19.4% on a GH200)."""
+    from test_attention_mosaic import _forward_call
+
+    from dew.nn.kernels.templates import attention as template
+
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    op, ba = _forward_call((2, 8192, 32, 8), 64, 64, template.Kept.NONE)
+    held, staged = (attention_mosaic.Tiles(64, 64, stages, 2, family=WGMMA) for stages in (3, 6))
+    with generation.assumed("sm90"):
+        assert (op.resident(ba, held, target), op.resident(ba, staged, target)) == (2, 1)
+        for issued in (False, True):
+            assert op.price_config(ba, held, target, issued=issued) == op.price_config(ba, staged, target,
+                                                                                       issued=issued)
