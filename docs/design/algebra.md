@@ -377,17 +377,6 @@ fitted to them, and a rule set ships only with measured receipts.
   The paired form and the products apart are its comparisons. At model width, check the output and the
   input and three weight cotangents against float64 truth; a target uses a fused form by default only on
   native parity or better and with timing separated from the session's A/A noise where a gain is claimed.
-  For the decode launch-control experiment (row 6107), `decode_regions` reports a dense gate/up/down
-  region around a gated activation when the two projections share their row input and the intermediate
-  values have no other reader. It rejects mixed equation contexts and any intervening effects. The report
-  does not replace the dots, cross a rematerialization name, or choose a launch. The measurement arm
-  `fusion.lower_decode(..., enabled=True)` takes a contiguous, unplaced region into one nested JAX
-  program. It preserves the written dot and activation equations and keys replay by the recorded
-  equation contexts and provenance. Interleaved, placed or unshareable bodies stay as written. The
-  packed `GatedMLP` names the packed pair before activation for rematerialization policies; neither a
-  packed reshape by itself nor crossing those names gives an equivalent experiment. XLA may inline
-  the nested call: this is not a new kernel or a launch-count promise. Compare with the command-buffer
-  control in M-AL-3 before pursuing a native form.
 - **Recognition (compile time, rows 3450, 4783):** a region of a program is written as one of Dew's calls (its
   attention, chunked linear recurrence, RMSNorm, stream and gated norms, SwiGLU) only where the region is
   proven to compute that call, by its normal form's identity or in the e-graph (`dew.algebra.recognize`). Each
