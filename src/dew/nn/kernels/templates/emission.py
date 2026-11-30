@@ -2029,18 +2029,18 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
         # Another trace's count of it, or none where that count raised: then its own, which raises alike.
         found = counting.result()
         return _launched(kernel, stated) if found is None else found
-    launched = None
+    settled: Launched | None = None
     try:
-        launched = _launched(kernel, stated)
+        settled = _launched(kernel, stated)
+        return settled
     finally:
         with _COUNTING:
             del _IN_FLIGHT[key]
-            if launched is not None:
-                _COUNTED[key] = launched
+            if settled is not None:
+                _COUNTED[key] = settled
                 while len(_COUNTED) > _COUNTED_MOST:
                     _COUNTED.popitem(last=False)
-        counting.set_result(launched)
-    return launched
+        counting.set_result(settled)
 
 
 def _count_key(kernel, stated: Stated) -> Hashable | None:
