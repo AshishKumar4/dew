@@ -631,7 +631,8 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
     later one continuing the chain's last (a state and questions over it, `depth` one): the function of its
     layout (its coordinates) and operands, the layout as the call supplies it, its operands' shapes, its chunk
     and its table's stored elements a row (`Forks.held` memories)."""
-    from dew.nn.kernels.recurrence_chunk import CHUNK_SIZE, chunk_gated_delta_rule
+    from dew.nn.kernels.recurrence import CHUNK_SIZE
+    from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
     from dew.nn.linear import fork_start, forked_scan
     from dew.nn.mixers.mamba2 import CHUNK_SIZE as SSD_CHUNK, _chunked
 

@@ -18,6 +18,7 @@ from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew.nn import derivatives
 from dew.nn.kernels.templates import axes, swizzling
 
 Ref = state_types.AbstractRef | state_types.TransformedRef
@@ -275,12 +276,18 @@ def released_once(rings: dict, counter) -> None:
         released(rings, next(iter(rings.values())).turn(counter))
 
 
+stream_index = derivatives.marked(derivatives.Streamed(), lambda index: index)
+"""A producer's streamed step's index through its mark (`derivatives.Streamed`), the identity inlined as it
+lowers: what a count of its work reads as one step of the stream its consumers share (`streamed`)."""
+
+
 def streamed(rings: tuple, views, lo, hi, *, counted=0) -> None:
     """A producer's loads of steps `lo` to `hi` into `rings`, each ring's step counted from `lo`, `counted`
     turns past the ring's first (a walk of the same steps again, its rotation continuing), and loaded from
-    its view of `views(step)`, then each ring drained."""
+    its view of `views(step)`, then each ring drained; each step marked (`stream_index`)."""
     @pl.loop(lo, hi)
     def _(index):
+        index = stream_index(index)
         given = dict(zip(_keyed(rings), views(index), strict=True))
         stepped_in(_keyed(rings), lambda key, ring: ring.turn(index - lo + counted),
                    lambda key, ring: given[key])

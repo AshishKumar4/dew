@@ -4,7 +4,6 @@ their training shapes."""
 
 import dataclasses
 import functools
-import importlib
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -44,17 +43,17 @@ class KernelCase(NamedTuple):
     (`kernel_compile.Expected`: its launches, each one's shards, its collectives), else None."""
 
 
-def _pinned(launch, tiles, *args, compensated: bool = False, terms: bool = False, **kwargs):
-    """`launch`'s kernel on `args`, pinned to `tiles` (`tuning.pinned`): the function its module
-    names as the launch (`NAME`); where `compensated`, the last of `args` the decay prefix's remainder
-    (`g_lo`), and where `terms`, the two before it the query side's decay terms (the WY backward's)."""
+def _pinned(launch, entry: Callable, tiles, *args, compensated: bool = False, terms: bool = False, **kwargs):
+    """`entry`, the function the rule calls as `launch`'s kernel, on `args`, pinned to `tiles`
+    (`tuning.pinned`); where `compensated`, the last of `args` the decay prefix's remainder (`g_lo`), and
+    where `terms`, the two before it the query side's decay terms (the WY backward's)."""
     if compensated:
         *args, kwargs["g_lo"] = args
     if terms:
         *args, pairs, after = args
         kwargs["terms"] = (pairs, after)
     with tuning.pinned({type(launch): tiles}):
-        return getattr(importlib.import_module(type(launch).__module__), launch.NAME)(*args, **kwargs)
+        return entry(*args, **kwargs)
 
 
 def _case_call(launch, tiles, shape, dtype, *, reverse=False):
@@ -73,17 +72,21 @@ def _case_call(launch, tiles, shape, dtype, *, reverse=False):
     pairs = jax.ShapeDtypeStruct(inverse.shape, jnp.float32)
     entered = jax.ShapeDtypeStruct((batch * (length // chunk), value_heads, width, columns), narrow)
     state = jax.ShapeDtypeStruct((batch, value_heads, width, columns), jnp.float32)
-    operands = {
-        "cumulated": (gated,),
-        "kkt_solve": (keyed, gated, beta),
-        "recompute_w_u": (keyed, valued, beta, inverse, gated),
-        "chunk_fwd_h": (keyed, weighted, valued, gated, state),
-        "chunk_fwd_o": (keyed, keyed, valued, entered, gated),
-        "chunk_bwd_dv_local": (keyed, keyed, gated, valued),
-        "chunk_bwd_dhu": (keyed, keyed, weighted, gated, state, valued, valued),
-        "chunk_bwd_dqkwg": (keyed, keyed, valued, weighted, gated, entered, valued, valued, entered),
-        "prepare_wy_repr_bwd": (keyed, valued, beta, gated, inverse, weighted, valued, keyed, pairs, gated),
+    # Each launch's entry as the rule calls it, and its operands.
+    entries = {
+        "cumulated": (recurrence.cumulated, (gated,)),
+        "kkt_solve": (fla_gdn.kkt_solve, (keyed, gated, beta)),
+        "recompute_w_u": (fla_gdn.recompute_w_u, (keyed, valued, beta, inverse, gated)),
+        "chunk_fwd_h": (fla_gdn.chunk_fwd_h, (keyed, weighted, valued, gated, state)),
+        "chunk_fwd_o": (fla_gdn.chunk_fwd_o, (keyed, keyed, valued, entered, gated)),
+        "chunk_bwd_dv_local": (fla_gdn.chunk_bwd_dv_local, (keyed, keyed, gated, valued)),
+        "chunk_bwd_dhu": (fla_gdn.chunk_bwd_dhu, (keyed, keyed, weighted, gated, state, valued, valued)),
+        "chunk_bwd_dqkwg": (fla_gdn.chunk_bwd_dqkwg,
+                            (keyed, keyed, valued, weighted, gated, entered, valued, valued, entered)),
+        "prepare_wy_repr_bwd": (fla_gdn.prepare_wy_repr_bwd,
+                                (keyed, valued, beta, gated, inverse, weighted, valued, keyed, pairs, gated)),
     }
+    entry, operands = entries[kernel]
     kwargs = {"chunk": chunk, "interpret": False}
     if kernel == "cumulated":
         kwargs.update(scale=fla_gdn.RCP_LN2, reverse=reverse)
@@ -91,9 +94,9 @@ def _case_call(launch, tiles, shape, dtype, *, reverse=False):
         kwargs["scale"] = width ** -0.5
     # Each launch as the rule calls it, the decay's prefix compensated: its remainder the last operand.
     compensated = kernel != "cumulated"
-    return (functools.partial(_pinned, launch, tiles, compensated=compensated,
+    return (functools.partial(_pinned, launch, entry, tiles, compensated=compensated,
                               terms=kernel == "prepare_wy_repr_bwd", **kwargs),
-            operands[kernel] + ((gated,) if compensated else ()))
+            operands + ((gated,) if compensated else ()))
 
 
 def kernel_cases(target: str, dtypes: tuple[str, ...] = ("bfloat16", "float32")) -> Iterator[KernelCase]:
@@ -103,7 +106,7 @@ def kernel_cases(target: str, dtypes: tuple[str, ...] = ("bfloat16", "float32"))
     with generation.assumed(target):
         wide = chunked_launch._wide()
     for dtype in dtypes:
-        launches = [*vars(fla_gdn).values(), *vars(recurrence).values()]
+        launches = [*vars(fla_gdn).values(), *vars(chunked_launch).values()]
         for launch in (x for x in launches if isinstance(x, chunked_launch._Launch)):
             for shape_name, shape in COMPILED_SHAPES.items():
                 if shape["width"] > fla_gdn.WIDEST and dtype == "float32":

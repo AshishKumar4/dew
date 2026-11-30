@@ -2429,7 +2429,7 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
 def _rows(state: Partial) -> Partial:
     """`state` with its leading axes and its rows one axis of rows (`acc` `[rows, Dv]`, `m` and `total`
     `[rows]`, a scale's alike): each row's softmax is its own, so a merge or a finish of a split decode's
-    states (`[..., splits, ..., bq]`, `decode_attention._combined`) is the declaration's over all their
+    states (`[..., splits, ..., bq]`, `decode_launch._combined`) is the declaration's over all their
     rows."""
     leading = state.m.ndim
     return jax.tree.map(lambda part: part.reshape(-1, *part.shape[leading:]), state)
