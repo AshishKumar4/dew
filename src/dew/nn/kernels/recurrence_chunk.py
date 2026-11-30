@@ -55,6 +55,7 @@ from dew.nn.precision import (
 from dew.nn.residuals import recomputed_memory, recurrence_output
 from dew.nn.sharding import (
     HEADS,
+    explicit_placement,
     grouped_heads,
     manual_map,
     rows_like,
@@ -481,21 +482,32 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
             product_kernel, operands: tuple, walked: tuple, gate, weight, *, work, dtype, fuses: bool):
     """`_on_kernels`' call whose output leaves through the epilogue's gated norm `norm` (`hooks.output`): the
     recurrence on its kernels (`_per_product`), its output named as the recurrence's
-    (`residuals.recurrence_output`), through the layers' norm in XLA, outside the kernels' rule, so a remat
-    rung keeping that output keeps one array of it and forms the norm again from it. Where no derivative is
-    taken, the template's forward takes the norm in its output launch where the call `fuses` it (no skip, no
-    turn, its output in the operands' dtype, read back in it), its plan holds it and its gate and weight vary
-    where the recurrence does (a checked `shard_map`'s): its kernels' rule fusing the norm in training, a
-    rung kept the normed output beside the output the norm read, as the norm's gradient takes no other (the
-    gate scales the normalized output: at a gate of zero the output is zero and the gate's gradient is not),
-    3.42 GiB a GPU of Qwen3.5-4B's two-device step (row 14433)."""
+    (`residuals.recurrence_output`), through the layers' norm after the launches (`recurrence.normed`),
+    outside the kernels' rule, so a remat rung keeping that output keeps one array of it and forms the norm
+    again from it, the normed output placed as the launch places it (an Explicit mesh's gate splitting heads
+    the output's one key head does not, the fused output's type). Where no derivative is taken, the template's
+    forward takes the norm in its output launch where the call `fuses` it (no skip, no turn, its output in the
+    operands' dtype, read back in it), its plan holds it and its gate and weight vary where the recurrence
+    does (a checked `shard_map`'s): its kernels' rule fusing the norm in training, a rung kept the normed
+    output beside the output the norm read, as the norm's gradient takes no other (the gate scales the
+    normalized output: at a gate of zero the output is zero and the gate's gradient is not), 3.42 GiB a GPU of
+    Qwen3.5-4B's two-device step (row 14433)."""
     def through(out, gate, weight):
         read = recurrence_output(out.astype(norm.read_in or work))
-        return recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype, axes=HEADS)
+        normalized = recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype,
+                                       axes=HEADS)
+        placed = explicit_placement(jax.typeof(out))
+        return normalized if placed is None else jax.sharding.reshard(normalized, placed)
+
+    # The forward's kernel chosen once, its route reported once, whichever rule traces it.
+    forward = kernel_of('forward')
+
+    def chosen(product: str) -> str:
+        return forward if product == 'forward' else kernel_of(product)
 
     def apart(operands, walked, gate, weight):
         # The skip's `D` (operand 5) is the call's parameter.
-        out, final = _per_product(kernel_of, run, *operands, *walked, parameters=(5,))
+        out, final = _per_product(chosen, run, *operands, *walked, parameters=(5,))
         return through(out, gate, weight), final
 
     def fits() -> bool:
@@ -509,10 +521,9 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
         return apart(operands, walked, gate, weight)
 
     def alone(operands, walked, gate, weight):
-        kernel = kernel_of('forward')
-        if kernel == 'mosaic_gpu':
-            return run(kernel, *operands, *walked, normed=norm, gate=gate, weight=weight)
-        out, final = run(kernel, *operands, *walked)
+        if forward == 'mosaic_gpu':
+            return run(forward, *operands, *walked, normed=norm, gate=gate, weight=weight)
+        out, final = run(forward, *operands, *walked)
         return through(out, gate, weight), final
 
     def trained(primals, tangents):

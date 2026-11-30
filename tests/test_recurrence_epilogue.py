@@ -345,6 +345,32 @@ def test_the_output_launchs_norm_lowers_on_a_hopper(block):
     assert not failures(found), failures(found)
 
 
+@pytest.mark.parametrize('form', NORM_FORMS.values(), ids=NORM_FORMS)
+def test_a_normed_calls_gradient_with_its_gate_split_over_its_heads_is_the_call_whole(form):
+    """The chunked op's gated norm (`recurrence_chunk._normed`) over one key head of two value heads on the
+    template, its gate's heads split over an Explicit mesh axis of two devices, differentiated after a jit
+    staged it: the forward alone takes the norm in its output launch and the gradient runs it after the
+    launches, each output placed as the launch places it (the reviewer's case: one key head the launch
+    cannot split, the gate split, the two outputs' types otherwise apart), its gradients those of the same
+    call with its gate whole, bit for bit."""
+    mesh = jax.make_mesh((2,), ('tensor',), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
+    hooks = recurrence.Hooks(decay='scalar', scale=0.125, output=epilogue_norm(form))
+    q, k, v, g, beta, z, weight = epilogue_draw(0)
+    weights = np.random.default_rng(1967).standard_normal((1, 128, 2, 64)).astype(np.float32)
+
+    def loss(z, q, k, v):
+        out, _ = chunk_on('mosaic_gpu', hooks, Chunk(q, k, v, log_decay=g, beta=beta, z=z, weight=weight))
+        return jnp.sum(out.astype(jnp.float32) * weights)
+
+    differentiated = jax.grad(jax.jit(loss), argnums=(0, 1, 2, 3))
+    with jax.set_mesh(mesh):
+        split = jax.device_put(z, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None,
+                                                                                              'tensor')))
+        found = differentiated(split, q, k, v)
+    for each, whole in zip(found, differentiated(z, q, k, v), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(whole))
+
+
 def test_a_skip_beside_the_norm_declines_the_epilogue_on_par_with_the_portable_rule():
     """A bf16 chunked call on the template without the delta rule, with a skip and the gated norm: the
     epilogue declined (the output launch adds no skip before a norm, `_normed`'s `fuses`), the norm
