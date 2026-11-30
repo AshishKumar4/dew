@@ -53,7 +53,7 @@ from dew.nn.kernels.templates.cost import (
     repeated,
     stored,
 )
-from dew.nn.kernels.templates.emitted import Emitted, Ending, Role, mean
+from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean
 from dew.nn.kernels.templates.product import product_mode
 
 
@@ -116,7 +116,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
             counting = _Counting(place, shared)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
-                              counting.peak))
+                              counting.peak, streamed=counting.streamed))
         return roles
 
     roles = counted()
@@ -775,6 +775,7 @@ class _Loop:
     work: Work = dataclasses.field(default_factory=Work)
     marks: float = 0
     tiles: float = 0
+    streams: float = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -854,11 +855,13 @@ def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
     return hi - lo == 1 if at == "only" else hi - lo >= 2
 
 
-def _grouped(arms: list[dict]) -> dict:
-    """Each key of `arms` (each arm's endings by its walk's index) to every arm's endings at it, an arm's
-    none where it holds none there."""
-    keys = dict.fromkeys(key for arm in arms for key in arm)
-    return {key: [arm.get(key, []) for arm in arms] for key in keys}
+def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> Ending | Choice:
+    """`ending` (a conditional's arms' `Choice`, each of theirs) at the walk `walk` names for its own index
+    among its count's walks (`Ending.walk`), one of every step of the walk where it names none."""
+    if isinstance(ending, Choice):
+        arms = tuple(tuple(_rewalked(each, walk) for each in arm) for arm in ending.arms)
+        return Choice(arms, ending.weights)
+    return ending._replace(walk=None if ending.walk is None else walk(ending.walk))
 
 
 def _past(work: Work, base: Work) -> Work:
@@ -904,9 +907,11 @@ class _Counting:
         self.fixed = Work()
         self.walks: list[Work] = []
         self.tiled = Work()
+        # Its stream's step's work (`Role.streamed`), a producer's.
+        self.streamed = Work()
         # Its walks' loops' end trips' work past steady ones' and how their trips follow from their steps
         # (`Role.endings`).
-        self.endings: list[Ending] = []
+        self.endings: list[Ending | Choice] = []
         self.loops = [_Loop() for _ in range(loops)]
         # The variables the program's constants alone decide (`run`, `_static`), and the provenance of the
         # last body's outputs it ran.
@@ -1007,13 +1012,16 @@ class _Counting:
         # it goes by and is released once.
         root: dict = {}
         first_computed: dict = {}
-        for equation in equations:
+        # The repeated reductions the lowering merges, which read nothing of their own.
+        merged: set = set()
+        for at, equation in enumerate(equations):
             if equation.primitive in _ALIASES:
                 for variable, operand in zip(equation.outvars, equation.invars, strict=False):
                     if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
                         root[variable] = root.get(operand, operand)
             if (computes := _computes(equation)) is not None:
                 if (first := first_computed.setdefault(computes, equation.outvars)) is not equation.outvars:
+                    merged.add(at)
                     root.update((variable, root.get(original, original))
                                 for variable, original in zip(equation.outvars, first, strict=True))
 
@@ -1023,8 +1031,8 @@ class _Counting:
         # Each value's last reader (the outputs' after every equation), and the registers a thread holds its
         # live values in: its inputs (a loop trip's constants to the end) and constants it reads, each
         # equation's outputs from it to their last reader.
-        last = {owner(atom): at for at, equation in enumerate(equations) for atom in equation.invars
-                if isinstance(atom, jax_core.Var)}
+        last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
+                for atom in equation.invars if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
         words = functools.partial(_words, laid=self.shared.laid, threads=self.threads,
                                   indexed=self.shared.indexed)
@@ -1363,6 +1371,9 @@ class _Counting:
         if isinstance(params["kind"], derivatives.TileVisit):
             if self.loops:
                 self.loops[-1].tiles += 1
+        elif isinstance(params["kind"], derivatives.Streamed):
+            if self.loops:
+                self.loops[-1].streams += 1
         elif self.loops:
             self.loops[-1].marks += 1
         return self.run(params["call_jaxpr"], values, static=given)
@@ -1432,7 +1443,7 @@ class _Counting:
         # other trips' places.
         steady = trip("steady", 0)
         odd = trip("steady", 1) if "parity" in consulted else steady
-        marked = steady.loops[-1].marks > 0 or steady.loops[-1].tiles > 0
+        marked = steady.loops[-1].marks > 0 or steady.loops[-1].tiles > 0 or steady.loops[-1].streams > 0
         # The first and last trips of a walk each take their own work in place of a steady one's, where a
         # guard read which trip it is (`corrected`, their landings left for the next count's waits).
         corrected = ranged is not None and steady.loops[-1].marks > 0 and not self.loops
@@ -1451,7 +1462,7 @@ class _Counting:
         # trip's by its own, so a trip marking more steps bounds a step at its share (the review of K01-88); a
         # trip marking none bounds none.
         runs = marked or (ranged is not None and _runs(*ranged[1:3]))
-        unit = "marks" if steady.loops[-1].marks else "tiles" if steady.loops[-1].tiles else None
+        unit = next((name for name in ("marks", "tiles", "streams") if getattr(steady.loops[-1], name)), None)
 
         def units(trial: "_Counting") -> float:
             return 1 if unit is None else getattr(trial.loops[-1], unit)
@@ -1466,7 +1477,7 @@ class _Counting:
         self.fixed = self.fixed + steady.fixed
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         work = dataclasses.replace(mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
-        found = _Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles)
+        found = _Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams)
         self.ended(found, walks=True)
         if corrected:
             # Each end's trip in place of a steady one's, apart from the work outside its walks: a program's
@@ -1505,7 +1516,7 @@ class _Counting:
         del given
         (mesh,), (inner,) = equation.params["meshes"], equation.params["jaxprs"]
         ((name, count),) = mesh.shape.items()
-        steps, marks, tiles = [], 0.0, 0.0
+        steps, marks, tiles, streams = [], 0.0, 0.0, 0.0
         # Its body's refs the ones it captures (a device buffer its copies read, `_Buffer`), its barriers
         # each warp's alike.
         captured = values if len(values) == len(inner.invars) else [None] * len(inner.invars)
@@ -1523,21 +1534,23 @@ class _Counting:
                 self.shared.arrivals.left(counted.landing)
             self.fixed = self.fixed + counted.fixed
             self.tiled = self.tiled + counted.tiled
+            self.streamed = self.streamed + counted.streamed
             # Its warps' loops' ends its walk's, every warp's (summed as its step is).
-            for ending in counted.endings:
-                self.joined(ending.ends, ending.only, ending.trips,
-                            len(self.walks) if counted.walks else None)
+            walk = len(self.walks) if counted.walks else None
+            self.endings.extend(_rewalked(ending, lambda _: walk) for ending in counted.endings)
             if counted.walks:
                 steps.append(mean(counted.walks))
             if self.loops:
                 self.loops[-1].work = self.loops[-1].work + counted.loops[-1].work
                 marks = max(marks, counted.loops[-1].marks)
                 tiles = max(tiles, counted.loops[-1].tiles)
+                streams = max(streams, counted.loops[-1].streams)
         if steps:
             self.walks.append(sum(steps, Work()))
         if self.loops:
             self.loops[-1].marks += marks
             self.loops[-1].tiles += tiles
+            self.loops[-1].streams += streams
 
     def scanned(self, equation, values: list, given: list[bool]) -> list:
         """A loop of the trips its jaxpr states (a scan's), each trip counted as it runs, its carry's
@@ -1562,15 +1575,19 @@ class _Counting:
 
     def ended(self, found: _Loop, *, walks: bool) -> None:
         """A loop counted (`found`): its work and marks its enclosing loop's, else a walk where it `walks`
-        steps, else the program's own work."""
+        steps, a tile's where it visits tiles, a stream's step where it streams, else the program's own
+        work."""
         if self.loops:
             self.loops[-1].work = self.loops[-1].work + found.work
             self.loops[-1].marks += found.marks
             self.loops[-1].tiles += found.tiles
+            self.loops[-1].streams += found.streams
         elif walks and found.marks:
             self.walks.append(repeated(found.work, 1 / found.marks))
         elif walks and found.tiles:
             self.tiled = self.tiled + repeated(found.work, 1 / found.tiles)
+        elif walks and found.streams:
+            self.streamed = self.streamed + repeated(found.work, 1 / found.streams)
         else:
             self.fixed = self.fixed + found.work
 
@@ -1643,33 +1660,17 @@ class _Counting:
         if self.loops:
             self.fixed = self.fixed + taken([trial.fixed for trial in trials])
         else:
-            # Outside every loop each arm's whole enveloped at each count of trips a program may walk (its
-            # work and its walk's ends: none, one trip, two or more), so the launch's blend of them takes an
-            # arm's whole, not one arm's work and another's ends (the review of K01-90); arms whose walks'
-            # trips follow their steps apart take their ends at two trips or more, every program's.
-            held = [trial.held() for trial in trials]
-            none = taken(held)
-            self.fixed = self.fixed + none
-            # Arms walking their loops alike (`aligned`) each loop's ends at its own walk's index, so a loop
-            # takes them at its segment's share of the steps (the review of K01-95: both arms' ends at the
-            # whole walk's steps priced two trips where each loop took one); else every loop's together.
-            groups = ({at: [ending for ending in trial.endings if ending.walk == at] for at in range(count)}
-                      for trial in trials) if aligned else ({None: list(trial.endings)} for trial in trials)
-            for at, arms in _grouped(list(groups)).items():
-                mappings = {ending.trips for endings in arms for ending in endings}
-                if not mappings:
-                    continue
-                two = taken([each + sum((ending.ends for ending in endings), Work())
-                             for each, endings in zip(held, arms, strict=True)])
-                if len(mappings) > 1:
-                    # Arms whose trips follow their steps apart: their ends at two trips or more, every
-                    # program's.
-                    self.fixed = self.fixed + _past(two, none)
-                    continue
-                one = taken([each + sum((ending.only for ending in endings), Work())
-                             for each, endings in zip(held, arms, strict=True)])
-                self.joined(_past(two, none), _past(one, none), mappings.pop(),
-                            None if at is None else len(self.walks) + at)
+            # Outside every loop the arms' work outside their walks enveloped (`taken`), and their walks' ends
+            # each arm's apart (`Choice`), priced at its own loops' shares and trips and combined as the arms
+            # are: the most any arm takes where its data decides, weighed where a share's issue picks it (the
+            # reviews of K01-90 and K01-95: one arm's work with another's ends, two arms' ends added).
+            self.fixed = self.fixed + taken([trial.held() for trial in trials])
+            if any(trial.endings for trial in trials):
+                base = len(self.walks)
+                arms = tuple(tuple(_rewalked(ending, (lambda at: base + at) if aligned else (lambda at: None))
+                                   for ending in trial.endings) for trial in trials)
+                issued = self.shared.issued
+                self.endings.append(Choice(arms, None if index is not _ISSUED else (1 - issued, issued)))
         # Arms walking as many loops each their walk loop by loop, a segment each where their launch states
         # its walk's segments (Train 1536's review, F4: two arms of two marked loops each folded to one walk,
         # which their two segments then refused); else their loops' mean, one walk.
@@ -1678,10 +1679,12 @@ class _Counting:
         elif any(trial.walks for trial in trials):
             self.walks.append(taken([mean(trial.walks) if trial.walks else Work() for trial in trials]))
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
+        self.streamed = self.streamed + taken([trial.streamed for trial in trials])
         if self.loops:
             self.loops[-1].work = self.loops[-1].work + taken([trial.loops[-1].work for trial in trials])
             self.loops[-1].marks += max(trial.loops[-1].marks for trial in trials)
             self.loops[-1].tiles += max(trial.loops[-1].tiles for trial in trials)
+            self.loops[-1].streams += max(trial.loops[-1].streams for trial in trials)
         return [None] * len(branches[0].outvars)
 
 
@@ -1747,7 +1750,8 @@ def _placed(primitive, values: list):
     return place.compared(primitive, other) if place is values[0] else None
 
 
-_MARKS = (derivatives.Rare, derivatives.WalkStep, derivatives.TileVisit, derivatives.Issued)
+_MARKS = (derivatives.Rare, derivatives.WalkStep, derivatives.Streamed, derivatives.TileVisit,
+          derivatives.Issued)
 """The marked spans a count reads by their kind (`_Counting.marked`)."""
 
 _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, lax.scan_p: _Counting.scanned,
