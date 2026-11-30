@@ -867,9 +867,9 @@ def test_singleton_ratios_emit_no_window_loop_and_hold_degenerate_values():
         (lambda x, y: ratios._ratio_sums((x, y), signed_form), (a, b)),
     ):
         traced = jax.make_jaxpr(sum_fn)(*args).jaxpr
-        all_prims = {eq.primitive for eq in equations(traced)}
-        assert jax.lax.while_p not in all_prims
-        assert jax.lax.optimization_barrier_p not in {eq.primitive for eq in equations(traced, prune=protected)}
+        assert all(eq.primitive is not jax.lax.while_p for eq in equations(traced))
+        exposed = equations(traced, prune=protected)
+        assert all(eq.primitive is not jax.lax.optimization_barrier_p for eq in exposed)
     merged_traced = jax.make_jaxpr(
         lambda o, w, m: means._merged_state_value(o, w, m, units=windows.Units(), axis=0))(
             a, b[:, 0], np.asarray([-3.0], np.float32)).jaxpr
