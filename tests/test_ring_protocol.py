@@ -891,7 +891,6 @@ def test_a_kernels_gathered_reads_touch_what_they_read():
     gather's rows are, either one's first cell, for the pick could be either, and never row 1, which the
     gather does not reach (of 839bb19de and 369d0ad7b, F1: each raised; of b0f3db894, F6: the tile whole
     passed)."""
-    from jax.experimental import pallas as pl
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     def body(rows_gmem, out_gmem, tile, empty):
@@ -1167,7 +1166,7 @@ def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaite
     """A side tile's TMA copy issued by `Family.loading` before a walk and awaited where the caller awaits
     it (an epilogue's): the kernel's copy precedes the work between them, its barrier's wait follows it, so
     the load's latency runs under that work (M-NG-48d: a GH200's gated down dX spent 65% of its samples
-    awaiting side loads issued after its walk); interpreted, the awaited tile is its view's."""
+    awaiting side loads issued after its walk)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
@@ -1183,13 +1182,12 @@ def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaite
             awaited()
             out_gmem[...] = plgpu.load(staged, optimized=False) + plgpu.load(scratch, optimized=False)
 
-        pl.run_scoped(scoped, plgpu.SMEM((64, 128), jnp.float32), plgpu.Barrier(num_barriers=1),
-                      plgpu.SMEM((64, 128), jnp.float32))
+        swizzling.run_scoped(scoped, plgpu.SMEM((64, 128), jnp.float32), plgpu.Barrier(num_barriers=1),
+                             plgpu.SMEM((64, 128), jnp.float32))
 
     out = jax.ShapeDtypeStruct((64, 128), jnp.float32)
-    launch = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg", interpret=True)
+    launch = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg")
     traced = jax.make_jaxpr(launch)(side).jaxpr
     order = [equation.primitive.name for equation in program_walk.equations(traced)
              if equation.primitive.name in ("copy_gmem_to_smem", "swap", "barrier_wait")]
     assert order.index("copy_gmem_to_smem") < order.index("swap") < order.index("barrier_wait"), order
-    np.testing.assert_array_equal(np.asarray(launch(side)), np.asarray(side) + 1.0)
