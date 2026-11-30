@@ -9,6 +9,7 @@ import math
 import re
 import weakref
 from collections.abc import Callable, Sequence
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -101,8 +102,13 @@ def body_work(fn: Callable, avals: Sequence, arg_types: Sequence, values: Sequen
     return found[key]
 
 
+Atomic = Literal["add", "max", "min", "and", "or", "xor"]
+"""The updates Mosaic GPU's atomic store makes (`FragmentedArray.store_untiled`'s `atomic`, Pallas'
+`AtomicOpType` values)."""
+
+
 def atomic_store_work(layout: fragmented_array.FragmentedLayout, shape: tuple[int, ...], dtype: DTypeLike,
-                      view: tuple[tuple[int, ...], tuple[int, ...]], atomic: str, *, optimized: bool,
+                      view: tuple[tuple[int, ...], tuple[int, ...]], atomic: Atomic, *, optimized: bool,
                       warp: int | None = None) -> Work:
     """What Mosaic GPU's atomic update of a register array into device memory issues a warpgroup
     (`atomic_store_p`, either semantics' lowering: `FragmentedArray.store_untiled(atomic=...)`), read from the
@@ -118,7 +124,7 @@ def atomic_store_work(layout: fragmented_array.FragmentedLayout, shape: tuple[in
 
 @functools.lru_cache(maxsize=256)
 def _atomic_store(capability: tuple, layout: fragmented_array.FragmentedLayout, shape: tuple[int, ...],
-                  dtype: str, view: tuple[tuple[int, ...], tuple[int, ...]], atomic: str, optimized: bool,
+                  dtype: str, view: tuple[tuple[int, ...], tuple[int, ...]], atomic: Atomic, optimized: bool,
                   warp: int | None) -> Work:
     integral = jnp.issubdtype(jnp.dtype(dtype), jnp.integer)
     signed = bool(jnp.issubdtype(jnp.dtype(dtype), jnp.signedinteger)) if integral else None
