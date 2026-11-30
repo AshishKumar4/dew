@@ -1412,8 +1412,9 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   the token replay likewise carries it into the whole contraction.
 - Scaled sums align broadcast operands through `dew.nn.sharding.placed_alike` on Explicit meshes. Independent
   splits on different dimensions survive together; without an Explicit split, the decay keeps its own
-  shape until it meets the value. Scaled arithmetic widens operands before taking pending sums, and leaves
-  those reshardings outside its custom derivative so JAX transposes them to the original operands.
+  shape until it meets the value. Scaled arithmetic widens operands before taking pending sums: a float32
+  partial sum uses float64 so its collective cannot overflow before the decay or scale reduces it. JAX
+  transposes those reshardings outside the nonlinear derivative, back to the original operands.
 - The rule sets derivation needs beside §6.4's:
   - `decoupled`: dependent reductions split with correction terms; a running maximum chosen by `range`;
     log-sum-exp and moment merges;
