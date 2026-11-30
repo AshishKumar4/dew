@@ -14,7 +14,7 @@ from test_emission import _ROW
 
 from dew.nn import programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm80, persistent
+from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm80, persistent, rings
 from dew.nn.kernels.templates.cost import Stated
 
 
@@ -690,6 +690,72 @@ def test_a_segments_ends_count_at_the_trips_its_own_share_walks(armed):
     kernel = _row_kernel(body)
     assert [emission.launch_work(kernel, Stated(steps=steps, segments=(0.5, 0.5))).exponentials
             for steps in (2, 8)] == [0, 512]
+
+
+def test_data_decided_arms_take_their_own_ends_never_two_arms_together():
+    """Under a conditional its data decides, one arm takes a row's exponentials on its first segment's first
+    and last trips alone and the other on its second segment's: at eight stated steps, four a segment, each
+    arm issues 256 and the launch the most of either, not both arms' ends added (the second review of
+    K01-95: 512)."""
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def walk(trips, ends: bool):
+            def step(index, carry):
+                index = mosaic.step_index(index)
+                if ends:
+                    pl.when((index == 0) | (index + 1 == trips))(
+                        lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+                return carry
+
+            lax.fori_loop(0, trips, step, 0)
+
+        def arm(first: bool):
+            walk(trips, ends=first)
+            walk(trips, ends=not first)
+
+        lax.cond(staged[1] > 0, functools.partial(arm, True), functools.partial(arm, False))
+        _stored(staged, out)
+
+    kernel = _row_kernel(body)
+    assert emission.launch_work(kernel, Stated(steps=8, segments=(0.5, 0.5))).exponentials == 256
+
+
+def test_a_producers_stream_steps_as_often_as_a_walking_consumers_share():
+    """A producer streaming its consumer's ring a step a trip (`rings.streamed`'s `stream_index`) takes its
+    step's work as many times as the walking consumer steps, its loop's trips the launch's stated steps over
+    its walking warpgroups: eight steps, a row's exponentials each, where its loop counted once a program
+    took one row's (the review of K01-95, R1: a producer's copies and control once a program)."""
+    row = jax.ShapeDtypeStruct((128,), jnp.float32)
+
+    def body(source, out, staged, barrier):
+        _read(source, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        @pl.when(lax.axis_index("wg") == 0)
+        def _():
+            def walk(index, carry):
+                staged[0] = staged[0] + mosaic.step_index(index).astype(jnp.float32)
+                return carry
+
+            lax.fori_loop(0, trips, walk, 0)
+
+        @pl.when(lax.axis_index("wg") == 1)
+        def _():
+            def stream(index, carry):
+                staged[...] = jnp.exp(staged[...] + rings.stream_index(index).astype(jnp.float32))
+                return carry
+
+            lax.fori_loop(0, trips, stream, 0)
+
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=8)).exponentials == 8 * 128
 
 
 def test_a_data_decided_arms_of_as_many_walk_loops_keep_their_segments():
