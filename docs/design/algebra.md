@@ -211,7 +211,10 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
   - **linear scans** (dev time; §6.9), built as the derivation's own sets; **error-free transforms** (dev
     time; §6.9), applied by the compensated candidate's printer. TwoSum writes a sum or difference as
     a rounded word and residual, TwoProduct does the same for a float32 or float64 multiply read directly
-    by an elementwise sum or difference, and pair addition and compensated reductions carry those errors.
+    by an elementwise sum, difference, or sum reduction. A compensated reduction takes an existing residual
+    with its value into the same accumulator, before either word has to be rounded into the other.
+    Inlined calls do not hide the connection between a product and its sum. The generated word operations
+    differentiate the written sum or product, not its split, with no second cotangent through the residual.
     The transforms use the protected operations of `dew.nn.precision` and are admitted on the case's
     measured range by Check 1. Residuals are not alternate terms in the real-valued e-graph: there they
     are mathematically zero, so extraction would erase the rounding information.
@@ -360,8 +363,21 @@ fitted to them, and a rule set ships only with measured receipts.
   type check) and the bodies it weighs regions in through
   `program.fused_bodies` (each body it rewrites as a region of its own, as it reads it, weighed in the
   context it weighs it in, a manual mesh's; for a platform, a platform choice's branch its lowering runs
-  alone), never a copy of their rules. A
-  region's written program, Dew's call traced over its inputs' types, is traced once a process for the region's
+  alone), never a copy of their rules.
+  A shape-only region price can survive a process restart (row 5556). The sealed decision store keys the
+  sized region, target capacities and rates, and its typed selection context; opaque values, unregistered
+  contexts, and unstated fact readers stay in-process only. A hit re-asks the recorded facts before taking
+  the price, so the current lowering records the same dependencies. The store checks the key against the
+  whole decision and its facts; an incomplete or mismatched entry misses. A rewrite writes its new prices
+  as one batch per target store and does not require write access to use its computed decisions. Writing the
+  selected region still traces and type-checks the executable separately.
+  Within one fit, probes of an unchanged typed body share its graph, region discovery, structural keys,
+  and range proofs with constants treated as binders. The table has weak trace owners and shares reboxed
+  bodies only when their equation sequence and binders are the same. A changed graph gets its own analysis.
+  Constant contents, selection, and the written program still use their existing live facts and context.
+  Reboxed bodies also read the existing admitted digest from the live owner and a fit spells each plain
+  abstract value key once. Opaque parameters keep their original admission and exact identity checks.
+  A region's written program, Dew's call traced over its inputs' types, is traced once a process for the region's
   identity in the context a kernel is chosen in (`fusion.choice_context`: the state a trace reads,
   `dew.nn.kernels.options.trace_context`, XLA's deterministic-ops flag among it, complete by default: a value it leaves
   out costs a trace, never a stale program; and the compiles' refused launches), and written into each later lowering holding the region, reporting the
@@ -372,17 +388,6 @@ fitted to them, and a rule set ships only with measured receipts.
   The paired form and the products apart are its comparisons. At model width, check the output and the
   input and three weight cotangents against float64 truth; a target uses a fused form by default only on
   native parity or better and with timing separated from the session's A/A noise where a gain is claimed.
-  For the decode launch-control experiment (row 6107), `decode_regions` reports a dense gate/up/down
-  region around a gated activation when the two projections share their row input and the intermediate
-  values have no other reader. It rejects mixed equation contexts and any intervening effects. The report
-  does not replace the dots, cross a rematerialization name, or choose a launch. The measurement arm
-  `fusion.lower_decode(..., enabled=True)` takes a contiguous, unplaced region into one nested JAX
-  program. It preserves the written dot and activation equations and keys replay by the recorded
-  equation contexts and provenance. Interleaved, placed or unshareable bodies stay as written. The
-  packed `GatedMLP` names the packed pair before activation for rematerialization policies; neither a
-  packed reshape by itself nor crossing those names gives an equivalent experiment. XLA may inline
-  the nested call: this is not a new kernel or a launch-count promise. Compare with the command-buffer
-  control in M-AL-3 before pursuing a native form.
 - **Recognition (compile time, rows 3450, 4783):** a region of a program is written as one of Dew's calls (its
   attention, chunked linear recurrence, RMSNorm, stream and gated norms, SwiGLU) only where the region is
   proven to compute that call, by its normal form's identity or in the e-graph (`dew.algebra.recognize`). Each
@@ -1413,8 +1418,9 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
 - Scaled sums align broadcast operands through `dew.nn.sharding.placed_alike` on Explicit meshes. Independent
   splits on different dimensions survive together; without an Explicit split, the decay keeps its own
   shape until it meets the value. Scaled arithmetic widens operands before taking pending sums: a float32
-  partial sum uses float64 so its collective cannot overflow before the decay or scale reduces it. JAX
-  transposes those reshardings outside the nonlinear derivative, back to the original operands.
+  partial sum uses float64 so its collective cannot overflow before the decay or scale reduces it.
+  The casts use the operands' bits so a subnormal scale or rounded result is not flushed; JAX transposes
+  the reshardings outside the nonlinear derivative, back to the original operands.
 - The rule sets derivation needs beside §6.4's:
   - `decoupled`: dependent reductions split with correction terms; a running maximum chosen by `range`;
     log-sum-exp and moment merges;

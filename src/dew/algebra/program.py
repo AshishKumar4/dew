@@ -182,13 +182,18 @@ def rewritten_program(closed: jcore.Jaxpr, *, saturation: Saturation) -> jcore.J
         fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
-class _Scope(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class _Scope:
     """Pass-scoped keys computed once outside `shard_map` contexts (`_passed`, `_within`)."""
 
     deriving: Hashable
     kernels_key: Hashable
     fusion_base: tuple[Hashable, Hashable] | None
-    structural_safe: bool
+
+    @functools.cached_property
+    def structural_safe(self) -> bool:
+        """Walk the context only if a body actually tries cross-trace reuse."""
+        return not _holds_retained_object(self.fusion_base)
 
 
 def _holds_retained_object(value) -> bool:
@@ -224,7 +229,7 @@ def _scope_for(accurate: bool, saturation: Saturation, kernels: bool) -> _Scope:
     """Compute derivation and kernel-choice keys once for the current trace and mesh context."""
     deriving = _deriving(accurate, saturation)
     if not kernels:
-        return _Scope(deriving, None, None, structural_safe=True)
+        return _Scope(deriving, None, None)
     from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS
     from dew._devices import deterministic_ops_requested
 
@@ -234,7 +239,7 @@ def _scope_for(accurate: bool, saturation: Saturation, kernels: bool) -> _Scope:
     kernels_key = (base[0], generation.backend(), generation.assumption(), KERNEL_CHOICES.value,
                    KERNEL_PINS.value, generation.draws(), deterministic_ops_requested(),
                    fusion.LOWERED_AS_REWRITTEN.get(), FORWARD_MODE_ATTENTION.value)
-    return _Scope(deriving, kernels_key, base, structural_safe=not _holds_retained_object(base))
+    return _Scope(deriving, kernels_key, base)
 
 
 def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels: bool) -> jcore.Jaxpr:
@@ -245,7 +250,10 @@ def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels
     made = closed
     if closed.eqns:
         scope = _scope_for(accurate, saturation, kernels)
-        made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
+        from dew.nn.kernels.tuning import storing_choices
+
+        with storing_choices() if kernels else contextlib.nullcontext():
+            made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
     kernel_report.record_pass(time.perf_counter() - began)
     return made
 
@@ -333,7 +341,7 @@ def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: Saturation,
     windows = _window_clusters(jaxpr, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
     deriving = ((_deriving(accurate, saturation) if _deriving_key is None else _deriving_key)
                 if windows else None)
-    held = _held(jaxpr) if windows else None
+    held = fusion.proven_ranges(jaxpr) if windows else None
     for window, yielded, origins in windows:
         began = time.perf_counter()
         done, reused = _derived(window, accurate, saturation, deriving, _declared(window, held, origins))
@@ -361,7 +369,7 @@ read first."""
 
 
 def structure_of(invars: Sequence[jcore.Var], eqns: Sequence[jcore.JaxprEqn],
-                 outvars: Sequence) -> Hashable:
+                 outvars: Sequence) -> tuple:
     """Structural key over `(invars, eqns, outvars)` without allocating a synthetic `Jaxpr`."""
     position = {var: index for index, var in enumerate(invars)}
 
@@ -412,21 +420,14 @@ def _deriving(accurate: bool, saturation: Saturation) -> Hashable:
             rules.admitted_names(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
-def _held(jaxpr: jcore.Jaxpr) -> tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]:
-    """What `jaxpr` proves of each value (`terms.proven`: its magnitudes and `Apart`), its constants taken as
-    inputs: what its windows read of the values they take from outside them."""
-    return terms.proven(jaxpr)
-
-
 def _declared(
     window: jcore.Jaxpr,
     proven: tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]] | None,
     eq_origins: Sequence[jcore.Var] = (),
 ) -> dict[int, terms.Proven]:
-    """What `window`'s inputs and internal equations hold (`terms.Proven`, inputs at `0..len(invars)-1` and
-    proven internal equation outputs at `len(invars) + eq_idx`): each as the enclosing program proves it
-    (`_held`), so multi-hop proofs whose origin lies outside `WINDOW` (e.g. `_SoftmaxTrack` across
-    `reduce_max -> sub -> exp -> reduce_sum`) stay proven inside the window."""
+    """What the window's inputs and internal equations hold: input positions, then equation positions.
+    The enclosing program's range proofs survive even when their origin is outside this window (e.g.
+    a softmax's reduce_max -> sub -> exp -> reduce_sum)."""
     declared: dict[int, terms.Proven] = {}
     if proven is None:
         return declared

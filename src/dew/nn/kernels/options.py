@@ -12,6 +12,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import enum
 import functools
 import hashlib
 import json
@@ -32,10 +33,10 @@ from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
-from dew._devices import xla_flag
+from dew._devices import deviceless, xla_flag
 from dew._facts import Facts, stated, traced_fact
 from dew._stated import Unestablished
-from dew.nn.kernels.generation import route_marks, withdrawn
+from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
 from dew.telemetry.compiles import Span, spanning
@@ -1463,7 +1464,10 @@ def _given_tuple(given) -> tuple:
     return () if given is None else (given,) if isinstance(given, int | str) else tuple(given)
 
 
-def trace_context() -> Hashable:
+type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
+
+
+def trace_context() -> TraceContext:
     """What a trace reads of this thread's context beside its function and its arguments' types: the key a
     trace kept outside the compile point is held by (a step's candidates, `dew.training._candidates`; a
     fused region's written program, `dew.algebra.fusion`). What JAX keys a trace on (its configuration's
@@ -1501,9 +1505,121 @@ def trace_context() -> Hashable:
                        key=lambda pair: (pair[0].name, id(pair[0])))
     entry = sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr))
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
-            stated(nn.get_logical_axis_rules()),
+            tuple(map(stated, nn.get_logical_axis_rules())),
             tuple(sorted((name, value) for name, value in os.environ.items() if name.startswith("DEW_"))),
             deterministic_ops_requested())
+
+
+@dataclasses.dataclass(frozen=True)
+class PriceContext:
+    """An across-process price context, not an executable key.
+
+    JAX states are named typed values, including manual axis sizes; mesh gives axis types and devices.
+    Placement holds logical links and parameter layouts. Assumption holds generation and lowering mode.
+    Selector holds named compiler and certification options; environment holds Dew's variable values.
+    """
+
+    jax_states: tuple
+    mesh: tuple
+    placement: tuple
+    logical_axes: tuple
+    assumption: tuple | None
+    selector: tuple
+    environment: tuple
+    deterministic: bool
+
+
+_UNSET_CONTEXT = object()
+
+
+def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
+    """Portable selector options and semantic placement, or None where any live state is unknown.
+
+    The optional trace snapshot is the process price's already captured one. No refusal registry keys
+    this state: a saved price re-asks the launch facts that its own trace read.
+    """
+    return _price_context_from(trace_context() if _trace is None else _trace)
+
+
+@functools.lru_cache(maxsize=64)
+def _price_context_from(trace: TraceContext) -> PriceContext | None:
+    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import report
+
+    traced, mesh, placement, scoped, axes, environ, deterministic = trace
+    # A name is not a ContextVar identity. Admit only the actual selector settings, never another
+    # library's variable of the same name or a live callback in one of the settings.
+    settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
+    unknown = [(variable, value) for variable, value in scoped if variable not in settings]
+    if unknown:
+        empty = contextvars.Context()
+        if any(empty.run(variable.get, _UNSET_CONTEXT) is not value for variable, value in unknown):
+            return None
+    active = dict(scoped)
+    assumed = generation.assumption()
+    assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
+    try:
+        states = tuple((name, _price_state(value))
+                       for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
+        selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
+        return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
+                            tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
+    except Unestablished as refused:
+        _log.debug("selector context is not portable: %s", refused)
+        return None
+
+
+def _price_state(value):
+    """Only typed selector data; an unknown extension value or a callable cannot name a store entry."""
+    if value is jax_config.config_ext.unset:
+        return ("jax unset",)
+    if type(value) is object:
+        from tokamax._src.config import _DEFAULT
+
+        if value is _DEFAULT:
+            return ("tokamax default",)
+    if value is None or type(value) in (bool, int, float, str):
+        return value
+    if isinstance(value, enum.Enum):
+        return type(value).__module__, type(value).__qualname__, value.name
+    if isinstance(value, Assumption):
+        # Target capacities and rates have their own key; this slot states only the lowering mode.
+        return ("assumption", value.generation, value.interpreted, value.portable)
+    if isinstance(value, jax_core.AxisEnv):
+        return ("axis environment", _price_state(value.axis_sizes), _price_state(value.spmd_axis_names),
+                _price_state(value.explicit_mesh_axis_names))
+    if isinstance(value, jax.Device):
+        return _price_device(value)
+    if isinstance(value, jax.sharding.Mesh):
+        return _price_mesh(value)
+    if isinstance(value, AbstractMesh):
+        dev = value.abstract_device
+        device = None if dev is None else (dev.platform, dev.device_kind, dev.num_cores)
+        return ("abstract mesh", _price_state(value.shape), _price_state(value.axis_types), device)
+    if isinstance(value, Mapping):
+        entries = ((_price_state(k), _price_state(v)) for k, v in value.items())
+        return ("mapping", tuple(sorted(entries, key=repr)))
+    if isinstance(value, (tuple, list)):
+        return tuple(map(_price_state, value))
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted(map(_price_state, value), key=repr)))
+    if isinstance(value, np.dtype):
+        return "dtype", value.name
+    if not callable(value) and dataclasses.is_dataclass(value) and type(value).__module__.startswith("dew."):
+        return (type(value).__module__, type(value).__qualname__, tuple(
+            (field.name, _price_state(getattr(value, field.name))) for field in dataclasses.fields(value)))
+    raise Unestablished(f"cannot state {type(value).__qualname__} in a fusion price")
+
+
+def _price_mesh(mesh: jax.sharding.Mesh) -> tuple:
+    devices = () if mesh.empty else tuple(map(_price_device, mesh.devices.flat))
+    return "concrete mesh", _price_state(mesh.shape), _price_state(mesh.axis_types), devices
+
+
+def _price_device(device) -> tuple:
+    location = device.platform, device.device_kind, device.process_index, device.id
+    return "device", *location, deviceless(device)
 
 
 def held_context() -> Hashable:
