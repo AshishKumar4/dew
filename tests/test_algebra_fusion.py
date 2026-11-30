@@ -9,6 +9,7 @@ import functools
 import json
 import subprocess
 import sys
+import weakref
 
 import jax
 import jax.numpy as jnp
@@ -857,8 +858,8 @@ def test_a_failed_store_read_does_not_let_a_new_price_replace_the_file(tmp_path)
     assert hits == 0 and path.is_symlink()
 
 
-def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes(monkeypatch):
-    from dew.algebra import fusion, program, terms
+def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes():
+    from dew.algebra import fusion
 
     def projection(x, weight):
         return jax.lax.dot_general(x, weight, (((1,), (0,)), ((), ())),
@@ -866,36 +867,50 @@ def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes(monkeypat
 
     args = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
     body = jax.make_jaxpr(projection)(*args)
-    counts = {}
+    second_rung = body.replace(jaxpr=body.jaxpr)
 
-    def count(module, name):
-        original = getattr(module, name)
-        counts[name] = 0
-
-        def measured(*args, **kwargs):
-            counts[name] += 1
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(module, name, measured)
-
-    count(fusion, "_regions")
-    count(program, "structure_of")
-    count(terms, "proven")
-
-    def lower(route):
-        index = fusion.Index(body)
-        (region,) = fusion.regions(index)
-        fusion.proven_ranges(body)
+    def lower(traced, route):
+        index = fusion.Index(traced)
+        found = fusion.regions(index)
+        (region,) = found
         with generation.chosen(grouped_matmul=route):
-            return fusion.decided(index, region).taken
+            taken = fusion.decided(index, region).taken
+        return taken, found, fusion.proven_ranges(traced)
 
     with generation.assumed("sm90"):
         with fusion.fit_analysis():
-            assert lower("mosaic") and not lower("xla")
-        assert set(counts.values()) == {1}
+            first, regions, ranges = lower(body, "mosaic")
+            declined, again, proofs = lower(second_rung, "xla")
+            assert first and not declined and again is regions and proofs is ranges
+            other = jax.make_jaxpr(lambda x, w: projection(x, w))(*args)
+            (region,) = fusion.regions(fusion.Index(other))
+            assert region.outputs == tuple(other.outvars) and region.outputs != regions[0].outputs
+
+            transient = body.jaxpr.replace()
+            gone = weakref.ref(transient)
+            fusion.regions(fusion.Index(body.replace(jaxpr=transient)))
+            del transient
+            assert gone() is None
         with fusion.fit_analysis():
-            assert not lower("xla")
-        assert set(counts.values()) == {2}
+            assert fusion.regions(fusion.Index(body)) is not regions
+
+
+def test_a_fit_does_not_reuse_an_unsized_region_key_for_a_sized_one():
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import fusion, terms
+
+    mesh = AbstractMesh((2,), ("rows",), (AxisType.Explicit,))
+    placement = NamedSharding(mesh, PartitionSpec("rows"))
+    x = jax.ShapeDtypeStruct((8, 4), jnp.float32, sharding=placement)
+    w = jax.ShapeDtypeStruct((4, 4), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+    with jax.sharding.use_abstract_mesh(mesh), fusion.fit_analysis():
+        index = fusion.Index(jax.make_jaxpr(jnp.matmul)(x, w))
+        (region,) = fusion.regions(index)
+        values = region.inputs, region.replayed, region.outputs
+        with terms.unsized():
+            layout = index.structure(*values)
+        assert index.structure(*values) != layout
 
 
 def _template_routes(trace) -> list:

@@ -208,17 +208,28 @@ def _fusing(replay: Callable, fused_gemm) -> Callable:
     return lambda *inputs: fused_gemm.fused(replay, *inputs)
 
 
+class _Graph(NamedTuple):
+    producer: dict[jcore.Var, int]
+    readers: dict[jcore.Var, set[int]]
+    escaping: set[jcore.Var]
+
+
+def _graph(body: jcore.Jaxpr) -> _Graph:
+    producer = {var: place for place, equation in enumerate(body.eqns) for var in equation.outvars}
+    readers: dict[jcore.Var, set[int]] = collections.defaultdict(set)
+    for place, equation in enumerate(body.eqns):
+        for var in equation.invars:
+            if isinstance(var, jcore.Var):
+                readers[var].add(place)
+    escaping = {var for var in body.outvars if isinstance(var, jcore.Var)}
+    return _Graph(producer, readers, escaping)
+
+
 class _BodyAnalysis:
     """Facts about exact binders and equations, not the program's constant values or decisions."""
 
-    def __init__(self, body: jcore.Jaxpr):
-        self.producer = {var: place for place, equation in enumerate(body.eqns) for var in equation.outvars}
-        self.readers: dict[jcore.Var, set[int]] = collections.defaultdict(set)
-        for place, equation in enumerate(body.eqns):
-            for var in equation.invars:
-                if isinstance(var, jcore.Var):
-                    self.readers[var].add(place)
-        self.escaping = {var for var in body.outvars if isinstance(var, jcore.Var)}
+    def __init__(self):
+        self.graph: _Graph | None = None
         self.barriers: frozenset[int] | None = None
         self.entrywise: frozenset[int] | None = None
         self.products: tuple[Region, ...] | None = None
@@ -246,9 +257,9 @@ def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:
     body = jaxpr.jaxpr
     scope = _FIT.get()
     if scope is None:
-        return _BodyAnalysis(body)
+        return _BodyAnalysis()
     if (found := scope.get(body)) is None:
-        found = scope[body] = _BodyAnalysis(body)
+        found = scope[body] = _BodyAnalysis()
     return found
 
 
@@ -273,17 +284,17 @@ class Index:
         self.consts = dict(zip(jaxpr.constvars, jaxpr.consts, strict=True)) if held else {}
         self.constants: frozenset[jcore.Var] | None = None
         self.analysis = _analysis_of(jaxpr)
-        self.producer = self.analysis.producer
-        self.readers = self.analysis.readers
-        self.escaping = self.analysis.escaping
+        if self.analysis.graph is None:
+            self.analysis.graph = _graph(jaxpr)
+        self.producer, self.readers, self.escaping = self.analysis.graph
         self.walks = self.analysis.walks
 
     def structure(self, inputs: tuple[jcore.Var, ...], places: tuple[int, ...],
                   outputs: Sequence[jcore.Var]) -> tuple:
         """An exact typed region's structural key, independent of the chosen kernel or rung."""
-        from dew.algebra import program
+        from dew.algebra import program, terms
 
-        key = inputs, places, tuple(outputs)
+        key = terms.keys_are_sized(), inputs, places, tuple(outputs)
         if (found := self.analysis.structures.get(key)) is None:
             found = program.structure_of(inputs, [self.jaxpr.eqns[place] for place in places], outputs)
             self.analysis.structures[key] = found
