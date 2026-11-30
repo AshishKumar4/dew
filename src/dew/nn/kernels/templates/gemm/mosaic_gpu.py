@@ -98,15 +98,18 @@ JOINED = 'joined'
 matrix's into the one accumulator."""
 
 
-def walk_cost(shares: int, steps: int, *arrays, tiles: int) -> unit_cost.Stated:
+def walk_cost(shares: int, steps: int, *arrays, tiles: int, issued: int | None = None) -> unit_cost.Stated:
     """A GEMM launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`, kernel-templates.md §6: a kernel's work read from what it emits, row 14181): the
-    steps its walk issues, each of its `shares` (a consumer's share of a tile on a multiprocessor,
-    `walked_shares`) `steps` deep, the output tiles its programs visit together (`tiles`, each its finish's
-    work once, row 14189), and the bytes each of `arrays`, the operands it is called with and its outputs,
-    takes in memory once (`cost.stored`: a barrier or a semaphore none). The model's share of its work its
-    launch declares apart (`Family.kernel`'s `model_flops`)."""
-    return unit_cost.Stated(shares * steps, unit_cost.stored(*arrays), tiles=tiles)
+    steps its walk takes, each of its `shares` (a consumer's share of a tile on a multiprocessor,
+    `walked_shares`) `steps` deep, its loads and prologue every share's; the steps whose share issues its
+    products, `issued` of the shares (`issued_shares`: one past its group's rows issues none, `_idle`), every
+    share where None; the output tiles its programs visit together (`tiles`, each its finish's work once, row
+    14189); and the bytes each of `arrays`, the operands it is called with and its outputs, takes in memory
+    once (`cost.stored`: a barrier or a semaphore none). The model's share of its work its launch declares
+    apart (`Family.kernel`'s `model_flops`)."""
+    return unit_cost.Stated(shares * steps, unit_cost.stored(*arrays), tiles=tiles,
+                            issued=None if issued is None else min(issued, shares) * steps)
 
 
 def walked_shares(tiles: Tiles, walked: int) -> int:
@@ -115,6 +118,15 @@ def walked_shares(tiles: Tiles, walked: int) -> int:
     the walk schedules, one past its rows among them, whose loads and prologue run and whose products a
     predicate skips (`_idle`), which the emission counts as emitted."""
     return walked * tiles.cluster * tiles.sharing
+
+
+def issued_shares(tiles: Tiles, rows: int, groups: int | None) -> int:
+    """The consumer shares of a column of tiles over `rows` rows that issue products (row 14227): a dense
+    walk's each share's `Tiles.share` rows in turn, exactly; a grouped walk's at most that and one more where
+    a group's first row falls inside a share, as each of `groups` past the first may (a share both its
+    groups' tiles hold, each issuing its own rows'): an upper bound, the groups' sizes the data's
+    (`walked_tiles`')."""
+    return -(-rows // tiles.share) + (0 if groups is None else max(min(groups, rows) - 1, 0))
 
 
 def walked_tiles(extent: int, tile: int, groups: int | None, rows: int | None = None) -> int:
@@ -134,7 +146,12 @@ def _gmm_cost(tiles: Tiles, extents: tuple[int, int | None], groups: int | None,
     its programs visit, its `grid`'s every slot, each slice of a split tile its own: a slot no group's rows
     reach finishes as a routed one does (a grouped walk's unrouted rows)."""
     walked = walked_tiles(extents[0], tiles.block_m * tiles.cluster, groups, extents[1]) * grid[1]
-    return walk_cost(walked_shares(tiles, walked), steps, *arrays, tiles=grid[0] * grid[1] * tiles.splits)
+    rows = extents[0] if extents[1] is None else extents[1]
+    # The shares that issue, where a predicate skips an idle one's products (`_idle`: a tile shared by
+    # consumers); every scheduled share's elsewhere.
+    issued = None if tiles.sharing == 1 else issued_shares(tiles, rows, groups) * grid[1]
+    return walk_cost(walked_shares(tiles, walked), steps, *arrays, tiles=grid[0] * grid[1] * tiles.splits,
+                     issued=issued)
 
 
 def row_unit(family: mosaic.Family, dtype) -> int:
