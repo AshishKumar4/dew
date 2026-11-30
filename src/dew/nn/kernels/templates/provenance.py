@@ -273,9 +273,7 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
     if primitive is lax.scan_p:
         consts, carried, xs = map(list, params["ft_in"].update(given).unpack())
         body = params["jaxpr"].jaxpr
-        unroll = params["unroll"]
-        # A scan its lowering unrolls whole runs its body once a trip, no loop between them.
-        whole = unroll is True or (not isinstance(unroll, bool) and unroll >= params["length"])
+        whole = unrolled(params)
         kept = _looped(lambda held, into: _propagated(body, [*consts, *held, *([None] * len(xs))], into,
                                                       facts)[:len(held)],
                        carried, found, facts, params["length"] if whole else None)
@@ -289,6 +287,13 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
         # F5: an sm80 accumulator's sum barriered before its add raised `Unpriced`).
         return list(given)
     return facts.leaf(equation, given, hint)
+
+
+def unrolled(params: Mapping) -> bool:
+    """Whether a scan's lowering unrolls it whole (`params`, its equation's): its body once a trip, no loop
+    between them, where it unrolls every one of its trips."""
+    unroll = params["unroll"]
+    return unroll is True or (not isinstance(unroll, bool) and unroll >= params["length"])
 
 
 def _looped(trip: Callable[[list, MutableMapping], list], entering: list, found: MutableMapping,

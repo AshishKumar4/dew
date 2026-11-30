@@ -737,21 +737,6 @@ def _in_place(equation, dying: set, words: Callable) -> int:
     return min(reused, words(equation.outvars[0]))
 
 
-def _ahead(equation, words: Callable) -> int:
-    """The registers of the operand fragments an mma.sync product's issuer has loaded ahead while the product
-    reads its own (`mosaic_sm80.MmaIssuer.operand_steps_ahead`: the next instruction's slices loaded before the
-    current one's finish, CUTLASS's warp-level k-iterations), held beside them: as many of each register
-    operand as it loads ahead (row 14187: an sm80 dQ walk's fragments read as dying at their products, which
-    ptxas's schedule holds ahead of them); none for another product."""
-    if equation.primitive is not gpu.mma_p:
-        return 0
-    # Its issuer, mma.sync's (deferred: the bundles import this module).
-    from dew.nn.kernels.templates.mosaic_sm80 import MmaIssuer
-
-    return MmaIssuer.operand_steps_ahead * sum(words(atom) for atom in equation.invars[1:3]
-                                         if isinstance(atom, jax_core.Var))
-
-
 class _View(NamedTuple):
     """A view of a device buffer as a store into it lays out its elements: its `shape` and element
     `strides`, and the byte offsets within an L2 sector its origin may take (`origins`)."""
@@ -1046,6 +1031,13 @@ def _takes(at: str, start: _Bound, stop: _Bound) -> bool:
     return hi - lo == 1 if at == "only" else hi - lo >= 2
 
 
+def _grouped(arms: list[dict]) -> dict:
+    """Each key of `arms` (each arm's endings by its walk's index) to every arm's endings at it, an arm's
+    none where it holds none there."""
+    keys = dict.fromkeys(key for arm in arms for key in arm)
+    return {key: [arm.get(key, []) for arm in arms] for key in keys}
+
+
 def _past(work: Work, base: Work) -> Work:
     """`work`'s units past `base`'s, its paths none (a walk's ends' corrections, `Role.ends`)."""
     return dataclasses.replace(work + repeated(base, -1), chains=())
@@ -1186,12 +1178,31 @@ class _Counting:
         live = collections.Counter(atom for atoms in (*(equation.invars for equation in equations),
                                                       jaxpr.outvars)
                                    for atom in atoms if isinstance(atom, jax_core.Var))
-        # Each variable's last reader (the outputs' after every equation), and the registers a thread holds
-        # its live values in: its inputs (a loop trip's constants to the end) and constants it reads, each
+        # Each value whose registers another's are (`root`: an alias's output its operand's, `_ALIASES`; a
+        # reduction repeating an earlier one's outputs the earlier one's, as the lowering's CSE merges them,
+        # `_computes`), resolved before any lifetime is read, so a value lives to the last reader of any name
+        # it goes by and is released once.
+        root: dict = {}
+        first_computed: dict = {}
+        for equation in equations:
+            if equation.primitive in _ALIASES:
+                for variable, operand in zip(equation.outvars, equation.invars, strict=False):
+                    if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
+                        root[variable] = root.get(operand, operand)
+            if (computes := _computes(equation)) is not None:
+                if (first := first_computed.setdefault(computes, equation.outvars)) is not equation.outvars:
+                    root.update((variable, root.get(original, original))
+                                for variable, original in zip(equation.outvars, first, strict=True))
+
+        def owner(atom):
+            return root.get(atom, atom)
+
+        # Each value's last reader (the outputs' after every equation), and the registers a thread holds its
+        # live values in: its inputs (a loop trip's constants to the end) and constants it reads, each
         # equation's outputs from it to their last reader.
-        last = {atom: at for at, equation in enumerate(equations) for atom in equation.invars
+        last = {owner(atom): at for at, equation in enumerate(equations) for atom in equation.invars
                 if isinstance(atom, jax_core.Var)}
-        last.update((atom, len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
+        last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
         words = functools.partial(_words, laid=self.shared.laid, threads=self.threads, indexed=self.shared.indexed)
         around = self.around
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates.
@@ -1206,24 +1217,12 @@ class _Counting:
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
         # the lowering's CSE merges it (Mosaic GPU's `canonicalize,cse`).
         computed: dict = {}
-        # Each value an alias holds (`_ALIASES`) by the value whose registers it is.
-        rooted: dict = {}
         for at, equation in enumerate(equations):
-            if equation.primitive in _ALIASES:
-                # Its outputs its operands' own registers, held until the later of their last readers.
-                for variable, operand in zip(equation.outvars, equation.invars, strict=False):
-                    if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
-                        root = rooted.get(operand, operand)
-                        rooted[variable] = root
-                        last[root] = max(last.get(root, -1), last.get(variable, -1))
             computes = _computes(equation)
             if computes is not None and (first := computed.get(computes)) is not None:
                 held.update(zip(equation.outvars, (held.get(variable) for variable in first), strict=True))
                 for variable, original in zip(equation.outvars, first, strict=True):
                     (self.static.add if original in self.static else self.static.discard)(variable)
-                # Its outputs the first's registers, held until the later of their last readers.
-                for variable, original in zip(equation.outvars, first, strict=True):
-                    last[original] = max(last.get(original, -1), last.get(variable, -1))
                 continue
             if computes is not None:
                 computed[computes] = equation.outvars
@@ -1233,7 +1232,7 @@ class _Counting:
             self.sites.append(id(equation))
             # Everything live here, its operands among them, held around a body it runs.
             operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
-            dying = {atom for atom in operands if last.get(atom) == at}
+            dying = {owner(atom) for atom in operands if last.get(owner(atom)) == at} & kept
             self.around = around + holding
             try:
                 outputs = self.moved(equation, values, live) or self.equation(equation, values, given)
@@ -1241,17 +1240,15 @@ class _Counting:
                 self.sites.pop()
                 self.around = around
             made = sum(words(variable) for variable in equation.outvars
-                       if not isinstance(variable, jax_core.DropVar) and variable not in rooted)
+                       if not isinstance(variable, jax_core.DropVar) and variable not in root)
             # Its outputs in the registers of operands it reads for the last time where its lowering writes
-            # them in place (`_in_place`), and the operand fragments its issuer loads ahead of a product
-            # (`_ahead`), held beside it.
-            self.peak = max(self.peak, around + holding + made - _in_place(equation, dying & kept, words)
-                            + _ahead(equation, words))
+            # them in place (`_in_place`).
+            self.peak = max(self.peak, around + holding + made
+                            - _in_place(equation, {atom for atom in operands if owner(atom) in dying}, words))
             made_here = {variable for variable in equation.outvars
-                         if last.get(variable, -1) > at and variable not in rooted}
-            holding += sum(map(words, made_here))
-            kept |= made_here
-            holding -= sum(words(atom) for atom in dying & kept)
+                         if last.get(variable, -1) > at and variable not in root}
+            holding += sum(map(words, made_here)) - sum(map(words, dying))
+            kept = (kept | made_here) - dying
             held.update(zip(equation.outvars, outputs, strict=True))
             # A body it ran here states its outputs' provenance (a call's, a scope's, a branch's); else the
             # operation's own (`_static`).
@@ -1727,6 +1724,11 @@ class _Counting:
         self.loops.append(_Loop())
         for _ in range(length):
             carried = self.run(body, [*consts, *carried, *([None] * len(xs))], static=static)[:len(carried)]
+        if (control := self.shared.control) is not None and not provenance.unrolled(params):
+            # Its back edges, a trip's branch each of its rolled trips (`Control.trip`): `unroll` trips a
+            # rolled one, none where it unrolls whole.
+            rolled = -(-length // max(int(params["unroll"]), 1))
+            self.loops[-1].work = self.loops[-1].work + Work(control=control.trip * rolled * self.threads)
         self.ended(self.loops.pop(), walks=False)
         return [*carried, *([None] * (len(body.outvars) - len(carried)))]
 
@@ -1807,6 +1809,9 @@ class _Counting:
                 self.shared.arrivals.left(trial.landing)
             trials.append(trial)
         taken = most if index is not _ISSUED else functools.partial(_shared, issued=self.shared.issued)
+        walked = {len(trial.walks) for trial in trials}
+        count = walked.pop() if len(walked) == 1 else 0
+        aligned = bool(count) and all(ending.walk is not None for trial in trials for ending in trial.endings)
         if self.loops:
             self.fixed = self.fixed + taken([trial.fixed for trial in trials])
         else:
@@ -1815,22 +1820,32 @@ class _Counting:
             # arm's whole, not one arm's work and another's ends (the review of K01-90); arms whose walks'
             # trips follow their steps apart take their ends at two trips or more, every program's.
             held = [trial.held() for trial in trials]
-            mappings = {ending.trips for trial in trials for ending in trial.endings}
-            two = taken([each + sum((ending.ends for ending in trial.endings), Work())
-                         for each, trial in zip(held, trials, strict=True)])
-            if len(mappings) > 1:
-                self.fixed = self.fixed + two
-            else:
-                none = taken(held)
-                one = taken([each + sum((ending.only for ending in trial.endings), Work())
-                             for each, trial in zip(held, trials, strict=True)])
-                self.fixed = self.fixed + none
-                self.joined(_past(two, none), _past(one, none), next(iter(mappings), None), None)
+            none = taken(held)
+            self.fixed = self.fixed + none
+            # Arms walking their loops alike (`aligned`) each loop's ends at its own walk's index, so a loop
+            # takes them at its segment's share of the steps (the review of K01-95: both arms' ends at the
+            # whole walk's steps priced two trips where each loop took one); else every loop's together.
+            groups = ({at: [ending for ending in trial.endings if ending.walk == at] for at in range(count)}
+                      for trial in trials) if aligned else ({None: list(trial.endings)} for trial in trials)
+            for at, arms in _grouped(list(groups)).items():
+                mappings = {ending.trips for endings in arms for ending in endings}
+                if not mappings:
+                    continue
+                two = taken([each + sum((ending.ends for ending in endings), Work())
+                             for each, endings in zip(held, arms, strict=True)])
+                if len(mappings) > 1:
+                    # Arms whose trips follow their steps apart: their ends at two trips or more, every
+                    # program's.
+                    self.fixed = self.fixed + _past(two, none)
+                    continue
+                one = taken([each + sum((ending.only for ending in endings), Work())
+                             for each, endings in zip(held, arms, strict=True)])
+                self.joined(_past(two, none), _past(one, none), mappings.pop(),
+                            None if at is None else len(self.walks) + at)
         # Arms walking as many loops each their walk loop by loop, a segment each where their launch states
         # its walk's segments (Train 1536's review, F4: two arms of two marked loops each folded to one walk,
         # which their two segments then refused); else their loops' mean, one walk.
-        walked = {len(trial.walks) for trial in trials}
-        if len(walked) == 1 and (count := walked.pop()):
+        if aligned:
             self.walks.extend(taken([trial.walks[at] for trial in trials]) for at in range(count))
         elif any(trial.walks for trial in trials):
             self.walks.append(taken([_mean(trial.walks) if trial.walks else Work() for trial in trials]))
