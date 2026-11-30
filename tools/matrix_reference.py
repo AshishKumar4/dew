@@ -147,16 +147,6 @@ class BlockAnswers:
         return self.blocks(inputs)
 
 
-MAMBA_RELEASE = ("import importlib.metadata as m, torch\n"
-                 "print(m.version('mamba_ssm'), torch.cuda.get_device_name())")
-"""The torch side's mamba_ssm release (its installed version) and its device, a line."""
-
-DESTINATIONS = {"mamba_ssm": Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "mamba2" /
-                "matrix_seeded.npz"}
-"""Where an upstream's recording lands that tests/recurrence_matrix.py's `RECORDED` does not register yet
-(registered beside its fetched manifest once uploaded)."""
-
-
 def main() -> None:
     """`--serve <source>`: fla's torch side. Else the recording of each named cell of the upstream named,
     saved as its fixture (`recurrence_matrix.RECORDED`)."""
@@ -164,13 +154,13 @@ def main() -> None:
         serve(sys.argv[2])
         return
     import os
-    import subprocess
 
     from delta_rule_support import FLA_LAYER_SIDE
     from fetched_fixtures import save
     from recorded_references import provenance
     from recurrence_matrix import RECORDED, tier_release
     from reference_worker import session
+    from ssd_support import mamba_release
 
     upstream, python, *labels = sys.argv[1:]
     stored = {}
@@ -191,8 +181,7 @@ def main() -> None:
         reference, license = f"fla-core-{version}", "MIT"
     elif upstream == "mamba_ssm":
         os.environ["DEW_MAMBA_PYTHON"] = python
-        version, device = subprocess.run([python, "-c", MAMBA_RELEASE], check=True, capture_output=True,
-                                         text=True).stdout.split(maxsplit=1)
+        version, device = mamba_release(python)
         # The release a replay holds the recording to, checked before any GPU time is spent.
         if version != tier_release(upstream):
             raise SystemExit(f"{python} serves mamba_ssm {version}; the tier's reference is "
@@ -208,7 +197,7 @@ def main() -> None:
         upstream, version, device.strip(),
         f"PYTHONPATH=src:tests:tools python tools/matrix_reference.py {upstream} <python> <case>...",
         truth="Dew's token recurrence in float64 on the GPU")
-    written = save(RECORDED.get(upstream, DESTINATIONS.get(upstream)), stored, reference=reference,
+    written = save(RECORDED[upstream], stored, reference=reference,
                    license=license)
     print(f"wrote {written}", flush=True)
 

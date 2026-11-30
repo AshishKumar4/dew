@@ -254,3 +254,42 @@ def test_a_pinned_one_column_chunk_of_a_transposed_output_is_refused_where_a_sha
     tile = tiling.Tiles(128, 128, 64, 4, 1, warpgroups=2, family="wgmma", staging=(32, 2))
     with generation.assumed("sm90"):
         assert launch.candidate(ba, tile, generation.gpu_target()) == taken
+
+
+@pytest.mark.skipif(not generation.compile_only_gpus("sm80"), reason="no compile-only A100")
+def test_an_a100_product_pinned_at_two_consumer_warpgroups_lowers_through_the_public_route():
+    """An A100's dense product pinned at 256 x 128 x 64, three stages, two consumer warpgroups a program
+    (mma.sync's shared consumers, `pricing.gemm_consumers`: cuBLAS's issue width, M-NG-96-a100), taken through
+    the public route (`gemm.gemm` under `tuning.pinned`) and compiled for an A100 with no spill, where its
+    legality had read the family's derived consumers alone and the pin was refused (Toolkit's K01-97 review;
+    M-NG-97 times it). Its steps 64 deep: two consumers share a step's 32-row block by its columns only past
+    Toolkit's K01-97."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels
+
+    arm = tiling.Tiles(256, 128, 64, 3, 8, warpgroups=2, family="mma.sync")
+    specs = (jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
+    with generation.assumed("sm80"):
+        case = KernelCase("sm80_two_consumers", lambda: (functools.partial(_pinned_product, arm), specs))
+        (record,) = compile_mosaic_kernels([case], "sm80")
+    assert not record.get("error") and record["kernels"], record
+    assert all(kernel.get("spilled") == 0 for kernel in record["kernels"]), record
+
+
+def test_an_a100_tile_at_two_consumers_takes_one_output_and_refuses_two():
+    """An A100's dense product at a tile naming two consumer warpgroups (mma.sync's shared consumers) is a
+    candidate where it stores one output and refused where its epilogue stores two, which two mma.sync
+    consumers do not stage (`Family.output_staging`), before its resources are planned, where the pin had
+    passed its legality and raised in planning (theme 44's review F2)."""
+    launch = grouped_matmul.MosaicGmm()
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    tile = tiling.Tiles(256, 128, 64, 3, 8, warpgroups=2, family="mma.sync")
+    two = Hooks(epilogue=lambda acc: (acc.astype(jnp.bfloat16), acc), out_dtypes=(jnp.bfloat16, jnp.float32))
+    with generation.assumed("sm80"):
+        target = generation.gpu_target()
+        for hooks, taken in ((Hooks(), True), (two, False)):
+            ba = launch.bind(bf16((1024, 512)), bf16((1, 512, 256)), jax.ShapeDtypeStruct((1,), jnp.int32),
+                             out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True, hooks=hooks)
+            assert launch.candidate(ba, tile, target) == taken, hooks
+            assert launch.legal(ba, tile, target) == taken, hooks
+

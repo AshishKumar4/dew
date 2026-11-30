@@ -315,3 +315,78 @@ def test_a_named_batchs_pullback_reads_its_lanes_name():
 
     gradient = jax.grad(lambda x: jax.vmap(lane, axis_name="lane")(x).sum())(jnp.ones((2,), jnp.float32))
     np.testing.assert_array_equal(np.asarray(gradient), [1.0, 2.0])
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("within", ["body", "call", "map", "kernel"],
+                         ids=["in its body", "in a call within it", "in a linear map within it",
+                              "in a kernel within it"])
+def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(within):
+    """A linear map `x (1 + i)` of each lane `i` of a batch named as the mesh's axis ("data", within a checked
+    `shard_map` over it, two lanes a device; `lax.axis_index` in its apply and its pullback alike, the
+    pullback's in its body, in a call within it, in a linear map's apply within it, its program staged
+    apart, or in a Pallas kernel within it, which Mosaic GPU reads as the device's place, its `shard_map`
+    unchecked as JAX's distributed kernels run): its lanes mapped
+    unnamed so a pullback's own sums read the mesh, its pullback would read each device's place, `[1, 1]`
+    and `[2, 2]`, for the lanes' `[1, 2]`: refused, where the gradient was silently wrong (Train 1518's
+    review, row 14278, `generation._shadowed`; the kernel's, batch 27's head review)."""
+    from jax.experimental import pallas as pl
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.kernels.generation import linear_map
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+
+    def scaled(x):
+        return x * (1.0 + jax.lax.axis_index("data"))
+
+    def nested(cotangent):
+        return linear_map(lambda _, x: scaled(x), lambda _, cotangent: cotangent, cotangent, cotangent)
+
+    def kernel(cotangent):
+        def body(cotangent_ref, out_ref):
+            out_ref[...] = scaled(cotangent_ref[...])
+
+        return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct(cotangent.shape, cotangent.dtype),
+                              interpret=True)(cotangent)
+
+    pulled = {"body": scaled, "call": jax.jit(scaled), "map": nested, "kernel": kernel}[within]
+
+    def lane(x):
+        return linear_map(lambda _, x: scaled(x), lambda _, cotangent: pulled(cotangent), x, x)
+
+    local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
+                          out_specs=P("data"), check_vma=within != "kernel")
+    with pytest.raises(NotImplementedError):
+        jax.grad(lambda x: local(x).sum())(jnp.ones((4, 8), jnp.float32))
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_batch_named_as_the_meshs_axis_pulls_back_through_a_shard_map_within_its_pullback():
+    """A linear map of each lane of a batch named as the mesh's axis "data" (within a checked `shard_map` over
+    it alone, the mesh's "model" left to the compiler), its pullback a `shard_map` over "model" of a linear
+    map summing its cotangent's halves (`lax.psum` over "model" in its apply): the pullback read with its
+    nested map expanded in the axes its `shard_map` binds, as JAX lowers it (`generation._shadowed`), the
+    gradient of the sum 2 an entry, where its apply traced apart from them read "model" unbound and the
+    legal pullback raised (batch 27's head review)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.kernels.generation import linear_map
+
+    mesh = jax.make_mesh((2, 2), ("data", "model"), axis_types=(AxisType.Auto,) * 2,
+                         devices=jax.devices()[:4])
+
+    def summed(cotangent):
+        return linear_map(lambda _, x: jax.lax.psum(x, "model"), lambda _, cotangent: cotangent, cotangent,
+                          cotangent)
+
+    within = jax.shard_map(summed, in_specs=P("model"), out_specs=P("model"), axis_names={"model"})
+
+    def lane(x):
+        return linear_map(lambda _, x: x, lambda _, cotangent: within(cotangent), x, x)
+
+    local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
+                          out_specs=P("data"), axis_names={"data"})
+    gradient = jax.jit(jax.grad(lambda x: local(x).sum()))(jnp.ones((4, 4), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(gradient), np.full((4, 4), 2.0, np.float32))
+

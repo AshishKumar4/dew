@@ -162,6 +162,16 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "form": ("plain", "scanned"),
         "window": ("one", "accumulated", "split"),
     },
+    "router": {
+        "generation": ("sm90", "sm80"),
+        "experts": ("60", "128", "512"),
+        "top_k": ("2", "8"),
+        "weights": ("normalized", "scored"),
+    },
+    "memory": {
+        "memory": ("ttt_linear", "titans_linear"),
+        "rows": ("whole", "padded"),
+    },
 }
 """Each family's axes and their values. Attention's: the GPU; the head width; 8 query heads over 8 key heads,
 2, or 4; a causal, a full or a causal call over three documents and padding; no hook, two key or two tile
@@ -204,7 +214,12 @@ product; the norm's plain, stream (a residual stream and its norm) or gated form
 an up projection apart or of one packed projection; the operands' dtype; the feature width, narrower than a
 warp, ragged, a whole row of a program, or past the norm's register tile (4096 and 16384 features: the norm
 refuses the last). The narrow copies' (the choice `narrow_copies`): the GPU; the dtype the decoder computes
-in; its layers plain or scanned; one microbatch an update, two accumulated, or one batch read in two parts."""
+in; its layers plain or scanned; one microbatch an update, two accumulated, or one batch read in two parts.
+The MoE router's (the choice `router`): the GPU; its experts (Qwen1.5-MoE's 60, padded to a warpgroup's 128,
+Qwen3-MoE's 128, Qwen3-Next's 512); the experts a token chooses; their weights renormalized over the chosen or
+as scored.
+The in-context memories' (the choice `memory_form`): TTT-Linear's or Titans' linear memory; whole rows of one
+document or rows padded left and right of it (no GPU: its form is XLA's arithmetic, its cells the CPU's)."""
 
 SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
     "attention": (
@@ -272,6 +287,8 @@ CELLS: dict[str, tuple[str, str]] = {
     "delta_decode": ("delta_decode_matrix", "a_decode_token_is_on_par"),
     "norm_swiglu": ("norm_swiglu_matrix", "a_fused_entrys_training_step_is_on_par"),
     "narrow_copies": ("narrow_copies_matrix", "a_narrow_copy_training_run_is_on_par"),
+    "router": ("router_matrix", "a_routers_choice_is_on_par"),
+    "memory": ("memory_matrix", "a_memorys_training_step_is_on_par"),
 }
 """Each family's matrix cell function, by its module and name (`gpu_flow.cell`)."""
 
@@ -297,8 +314,10 @@ FLOWS: tuple[str, ...] = (
     "tests/test_gpu_recurrence.py::test_the_recurrence_matrix_holds_on_this_gpu",
     "tests/test_gpu_recurrence.py::test_the_generated_recurrence_score_tile_holds_on_the_gpu",
     "tests/test_gpu_recurrence.py::test_the_short_conv_matrix_holds_on_this_gpu",
+    "tests/test_gpu_models.py::test_the_router_matrix_holds_on_this_gpu",
 )
-"""GPU tier matrix flows by node id: seeded native cases, plus the gated MLP native route matrix."""
+"""GPU tier matrix flows by node id: seeded native cases, plus the gated MLP's and the router's native
+matrices."""
 
 TPU_FLOWS: tuple[str, ...] = (
     "tests/test_attention_splash.py::test_the_attention_kernels_matrix_holds_on_this_tpu",

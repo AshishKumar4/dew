@@ -19,6 +19,7 @@ from dew.inference.serving import PagedKV
 from dew.inference.tasks import TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import ModelInputs, pad_token_rows
+from dew.nn.kernels import generation
 from dew.nn.kv_cache import KVCache
 from dew.objectives.rl import EpisodeCollector
 from dew.objectives.rl.episodes import EpisodeStatus, Observation
@@ -64,8 +65,9 @@ def conversations(identity):
     yield Conversation()
 
 
-def collector(model, variables, sampling, **changes) -> EpisodeCollector:
-    return EpisodeCollector(TextGeneration(model, variables), conversations, lambda episode: 1.0, PROMPT,
+def collector(model, variables, sampling, *, n: int = 1, **changes) -> EpisodeCollector:
+    """A collector of `conversations` over `model`'s policy drawing `n` continuations a prompt."""
+    return EpisodeCollector(TextGeneration(model, variables, n=n), conversations, lambda episode: 1.0, PROMPT,
                             RESPONSE, TURNS, sampling=sampling, **changes)
 
 
@@ -345,3 +347,86 @@ def test_a_served_cohort_after_an_update_draws_what_the_updated_policy_draws():
     theirs = collected(collector(model, stepped, SAMPLED), stepped)
     np.testing.assert_array_equal(ours["contexts"], theirs["contexts"])
     np.testing.assert_array_equal(ours["tokens"], theirs["tokens"])
+
+
+def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_path):
+    """A collector's served cohorts (`EpisodeCollector.cache`) share one server: made for the first, each
+    later cohort's snapshot reloaded into it (`Server.reload`), and its cache, states and copy of the weights
+    released when a cohort's collection returns (`Server.release`), which admits nothing until reloaded: a
+    later cohort draws what a fresh collector's own server draws over the same snapshot, every action and
+    likelihood (row 14230: a server made a cohort was most of a served cohort's host time). A cohort whose
+    keys another PRNG draws, traced under other kernel choices (its stack run a layer at a time) or compiled
+    with other XLA options is served by a server made for it, as a fresh collector's is, each changed alone
+    from the server held before it (train 1531's review: a server made under other trace states or options
+    was reused)."""
+    from contextlib import ExitStack
+
+    from dew.nn.kernels.options import compiled_with
+
+    model = attention_model()
+    first, second = (nn.unbox(jax.jit(model.init)(jax.random.key(seed), jnp.ones((1, 2), jnp.int32)))
+                     for seed in (0, 1))
+    served = collector(model, first, GREEDY, cache=PagedKV(page_size=2))
+    collected(served, first)
+    server = served.served.server
+    assert server is not None and server.released
+    with pytest.raises(ValueError):
+        server.submit([1, 2], 1, key=0)
+    # Each cohort's context changes one state more than the one before it.
+    changes = {"the same trace states": (),
+               "another PRNG": (lambda: jax.default_prng_impl("rbg"),),
+               "a stack a layer at a time": (lambda: generation.chosen(layer_scan="plain"),),
+               "other XLA options": (lambda: compiled_with({"xla_dump_to": str(tmp_path)}),)}
+    entered: tuple = ()
+    for label, change in changes.items():
+        entered += change
+        held = served.served.server
+        with ExitStack() as stack:
+            for context in entered:
+                stack.enter_context(context())
+            again = collected(served, second)
+            fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second)
+        assert served.served.server.released
+        assert (served.served.server is held) == (label == "the same trace states"), label
+        for name, expected in fresh.items():
+            np.testing.assert_array_equal(again[name], expected, err_msg=f"{label} {name}")
+
+
+def test_a_cohort_whose_policy_binds_its_snapshot_to_another_model_is_served_by_that_model():
+    """A policy whose `bind` hands a cohort's snapshot to another model over a tree of the same shapes (its
+    logits scaled otherwise) is served by that model, as a fresh collector's policy over it draws, every
+    action and likelihood: the server a cohort before was made for its own model, which a reload of the
+    weights alone keeps (train 1536's review, F2)."""
+    model = attention_model()
+    scaled = replace(model, logits_scaling=2.0)
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    rescaling = {"on": False}
+
+    class Rescaling(TextGeneration):
+        def bind(self, variables, progress=None):
+            held = super().bind(variables, progress)
+            return replace(held, model=scaled) if rescaling["on"] else held
+
+    served = EpisodeCollector(Rescaling(model, variables), conversations, lambda episode: 1.0, PROMPT,
+                              RESPONSE, TURNS, sampling=GREEDY, cache=PagedKV(page_size=2))
+    collected(served, variables)
+    rescaling["on"] = True
+    again = collected(served, variables)
+    fresh = collected(collector(scaled, variables, GREEDY, cache=PagedKV(page_size=2)), variables)
+    for name, expected in fresh.items():
+        np.testing.assert_array_equal(again[name], expected, err_msg=name)
+
+
+@pytest.mark.distributed
+def test_a_cohort_one_process_refuses_is_refused_on_every_process_before_any_serves(tmp_path):
+    """A served cohort over two processes whose first process's policy draws two continuations a prompt,
+    which a served cohort refuses, and the other's one: both raise at the cohort's one agreed round, the
+    first its refusal and the other its peer's, where the first refused alone and the other waited at the
+    agreement for it (train 1531's review)."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    worker = Path(__file__).with_name("serving_worker.py")
+    reports = run_pool("pooled_cohort_refusal", tmp_path / "pool", 2, script=worker, devices=1, timeout=180)
+    assert [report["raised"] for report in reports] == ["TypeError", "PeerFailure"]

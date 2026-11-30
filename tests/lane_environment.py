@@ -86,9 +86,10 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
     """
     environ.setdefault("JAX_PLATFORMS", "cpu")
     platforms = environ["JAX_PLATFORMS"].split(",")
-    inherited = environ.get("XLA_FLAGS", "")
-    # The lane's own flags, each replacing an inherited one of its name; every other inherited flag kept as
-    # stated, in its order (`_xla_flags.overridden`).
+    # The flags XLA reads from the inherited XLA_FLAGS, a file of them read once (`_xla_flags.inline`), so the
+    # lane's choices and its flags read the same file's one state. The lane's own flags, each replacing an
+    # inherited one of its name; every other inherited flag kept as stated, in its order (`overridden`).
+    inherited = xla_flags.inline(environ.get("XLA_FLAGS", ""))
     flags = []
     if xla_flags.flag(inherited, "xla_allow_excess_precision") is None:
         # Every rounding the program states, as a run keeps them

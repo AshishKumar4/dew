@@ -139,6 +139,11 @@ class Choice(enum.StrEnum):
     scanned body; "plain" runs every layer unrolled."""
     LINEAR_CE = 'linear_ce'
     LOW_RANK = 'low_rank'
+    MEMORY_FORM = 'memory_form'
+    """How an in-context memory's call of rows of one document runs, decided without a selector
+    (`dew.nn.memory.InContextMemory`): "derived", the default, on its mini-batched form where the memory is
+    one (`dew.nn.kernels.recurrence_inner`) and on its general path otherwise; "form" on its form, refusing a
+    call the form cannot take; "general" on its general path."""
     MERGE = 'merge'
     """How a split walk's slices merge (`dew.nn.kernels.templates.merged`), decided without a selector:
     "mosaic", Mosaic GPU's launch, or "triton", Pallas Triton's (the default `merged._uses_mosaic` states)."""
@@ -149,6 +154,7 @@ class Choice(enum.StrEnum):
     PAGED_DECODE = 'paged_decode'
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'
+    ROUTER = 'router'
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'
     SPARSE_ATTENTION = 'sparse_attention'
@@ -163,7 +169,8 @@ CHOICES = frozenset(choice.value for choice in Choice)
 
 SITE_KERNELS: dict[Choice, frozenset[str]] = {Choice.NARROW_COPIES: frozenset({'on', 'off'}),
                                                Choice.LAYER_SCAN: frozenset({'plain', 'scanned'}),
-                                               Choice.MERGE: frozenset({'mosaic', 'triton'})}
+                                               Choice.MERGE: frozenset({'mosaic', 'triton'}),
+                                               Choice.MEMORY_FORM: frozenset({'derived', 'form', 'general'})}
 """The kernels of each choice a site decides without a selector (`chosen_kernel`), which `chosen` names
 among: a selector's are its op's own, which its selection refuses a name outside of (`selection.select`);
 one of these a site reads by name alone, a misspelt name read as not its kernel (`narrow_copies="of"`,
@@ -350,16 +357,27 @@ class Architecture:
     exponentials_per_clock: float | None = None
     integer_per_clock: float | None = None
     integer_multiply_adds_per_clock: float | None = None
-    global_reduction_bytes_per_clock: float | None = None
-    """The bytes a multiprocessor reduces into global memory a clock an element at a time (`red.global`,
-    `Work.global_reductions`), an effective rate fitted to whole kernels: on an A100 (M-NA-9,
+    global_reduction_requests_per_clock: float | None = None
+    """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock, each
+    lane's a 32-bit word or less (`red.global`, `Work.global_reductions`: a warp instruction's distinct
+    32-byte sectors), an effective rate fitted to whole kernels whose adds bound them: on an A100 (M-NA-9,
     A100-SXM4-40GB at 1.095 GHz) the fused attention backward's predicated-on RED.E.ADD.F32 lanes' bytes
-    (its dQ, dK and dV adds, four bytes a lane) over its whole kernel's elapsed clocks were 2.97, 3.00 and
-    3.69 bytes a clock a multiprocessor at head widths 64, 128 and 256, stated at the two narrower's 3.0. Its
-    counters beside them, observations rather than a measured ceiling: lg_throttle 38-51% of the kernel's
-    not-issued samples, 90-95% of those at the adds, L2's atomic input 26-33% busy. None where unmeasured,
-    where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of them is
-    never cheaper)."""
+    (its dQ, dK and dV adds, four bytes a lane, an mma.sync accumulator's layout: eight half-filled sectors a
+    warp's instruction, 16 bytes a request) over its whole kernel's elapsed clocks were 2.97, 3.00 and 3.69
+    bytes a clock a multiprocessor at head widths 64, 128 and 256, stated at the two narrower's 3.0, 0.1875
+    requests. Its counters beside them, observations rather than a measured ceiling: lg_throttle 38-51% of
+    the kernel's not-issued samples, 90-95% of those at the adds, L2's atomic input 26-33% busy. None where
+    unmeasured, where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of
+    them is never cheaper); four words a lane's requests (`Work.quad_reductions`) no part states (row
+    14289)."""
+    pair_reduction_requests_per_clock: float | None = None
+    """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where each
+    lane reduces two 32-bit words (`.v2.f32`, `Work.pair_reductions`), fitted to whole kernels as
+    `global_reduction_requests_per_clock` is; None where unmeasured."""
+    l2_reduction_bytes_per_clock: float | None = None
+    """The bytes a multiprocessor's TMA reductions reduce into global memory a clock (`Work.bulk_reductions`):
+    whole sectors at L2's reduction input, its peak. None where unmeasured (a part with no TMA, or one no
+    counter has read), where those reductions are work at no rate."""
     tma: bool = False
     dependent_launch: bool = False
     tmem_columns: int | None = None
@@ -442,7 +460,7 @@ _AMPERE = Architecture(('mma.sync',), {'16bit': 2048, 'tf32': 1024},
                                       issue_interval=8.7, programs_hide_issue=False),
                        vector_per_clock=128, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
-                       global_reduction_bytes_per_clock=3.0)
+                       global_reduction_requests_per_clock=3.0 / 16)
 _AMPERE_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512},
                                 Multiprocessor(register_raises=None),
                                 vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
@@ -466,6 +484,22 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        Multiprocessor(resident_threads=2048, resident_blocks=32, issue_interval=4.6),
                        vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
+                       # Element-wise reductions: scalar `red.global.add.f32` of a wgmma accumulator's layout
+                       # (two lanes' adjacent columns half a sector each, eight sectors a warp's instruction),
+                       # 2.23G sectors at L2's reduction input for 35.7 GB of payload in 33.2 ms on a GH200's
+                       # 132 multiprocessors at 1.83 GHz, 0.278 requests a clock, a whole kernel's fit as
+                       # Ampere's is (M-NA-66r-gh200: attention_dkv_shared at width 256, bound by its
+                       # load-store unit's throttle, not by L2).
+                       global_reduction_requests_per_clock=2.23e9 / (33.2e-3 * 132 * 1.83e9),
+                       # The same kernel's adds two words a lane (`red.global.add.v2.f32`, fork post5): one
+                       # request a sector, whole sectors, eight a warp's instruction, 1.116G of them over
+                       # 35.76M cycles on each of its 132 multiprocessors, 0.236 a clock (M-NA-68p-gh200, ncu
+                       # at 1.83 GHz, lg_throttle its first stall).
+                       pair_reduction_requests_per_clock=1.1157e9 / (35.76e6 * 132),
+                       # TMA reductions: L2's reduction input at its peak, whole 32-byte sectors, 163.6 a
+                       # nanosecond at 1.824 GHz over 132 multiprocessors (M-NA-67-gh200, ncu
+                       # lts__t_sectors_srcunit_tex_op_red); a whole kernel's TMA reduce ran 44% of it.
+                       l2_reduction_bytes_per_clock=21.7,
                        tma=True, dependent_launch=True, cluster=2)
 # Blackwell's tcgen05 family: tcgen05 (sm_100a) and mma.sync, no wgmma; tensor memory, a pair's 2-CTA
 # products and multicast, block-scaled operands (PTX ISA, tcgen05.mma's kind::mxf8f6f4 and mxf4nvf4).
@@ -1015,8 +1049,11 @@ TARGETS = {target.generation: target for target in (
               # (its two rounds 225.32 and 225.25).
               clocked={'NVIDIA A100-SXM4': Clocked(step=5.96e-6, kernel_step=225.3e-9)},
               # tools/device_facts.py on an A100-SXM4-40GB: its stream FS-DEVICEFACTS2-a100's (1.555 TB/s by
-              # its clocks), its launch FS-DEVICEFACTS4-a100's.
-              measured={'NVIDIA A100-SXM4-40GB': Measured(6.04e-6, 1.486e12, launch=2.11e-6)},
+              # its clocks), its launch FS-DEVICEFACTS4-a100's; its L2's warm read 2.827 TB/s over 256 KiB to
+              # 16 MiB, 5.23 us fixed, 1.9 times its cold stream's 1.492 (M-FS-116-a100, two rounds within
+              # 0.05%).
+              measured={'NVIDIA A100-SXM4-40GB': Measured(6.04e-6, 1.486e12, launch=2.11e-6,
+                                                          l2_bytes_per_second=2.827e12)},
               # PCIe Gen4 x16, the A100 datasheet's 64 GB/s both ways (SXM4 and PCIe parts alike).
               host_links={'NVIDIA A100': 32e9}),
     GpuTarget('sm86', 'NVIDIA A10', 99 * 1024,
@@ -2141,10 +2178,10 @@ def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axe
     axis in scope holds, mapped unnamed: the mesh's sums of every level's pullback, an inner batch's within
     it, read the mesh's axes, where a batch named as one of them took them for its own (train 1511's
     reviews), a pullback's own sums to its operand's type among them (a factored GEMM's, a scan's: under
-    the name a checked map refused them, batch 25's head review). A pullback reading such a batch's lane by
-    its name reads the device's place (Train 1518's open P1), until no pullback sums over the mesh itself.
-    With `summed_first`, a batch reaching the map through its cotangent alone pulled back once, its
-    cotangent summed (`linear_map`)."""
+    the name a checked map refused them, batch 25's head review). Mapped unnamed, a pullback reading the
+    batch's name otherwise than by a reduction over the mesh would read the device's place for its lane,
+    so such a pullback is refused (`_shadowed`, row 14278). With `summed_first`, a batch reaching the map
+    through its cotangent alone pulled back once, its cotangent summed (`linear_map`)."""
     import jax
     import jax.numpy as jnp
 
@@ -2153,9 +2190,12 @@ def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axe
     def pulled(residuals, cotangent):
         if summed_first and _unmapped(residual_axes, moving_axes):
             return pullback(residuals, jax.tree.map(_batch_summed, cotangent))
-        shadows = mapped.get("axis_name") in jax.sharding.get_abstract_mesh().axis_names
+        name = mapped.get("axis_name")
+        shadows = name in jax.sharding.get_abstract_mesh().axis_names
         named = {key: value for key, value in mapped.items() if key != "axis_name" or not shadows}
-        back = jax.vmap(pullback, in_axes=(residual_axes, 0), **named)(residuals, cotangent)
+        batched = jax.vmap(pullback, in_axes=(residual_axes, 0), **named)
+        operands = (residuals, cotangent)
+        back = _shadowed(batched, operands, name) if shadows else batched(*operands)
         leaves, tree = jax.tree.flatten(back)
         axes = jax.tree.leaves(moving_axes, is_leaf=lambda axis: axis is None)
         typed = [summed_to(leaf, aval) for leaf, aval in zip(leaves, types, strict=True)]
@@ -2164,6 +2204,46 @@ def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axe
             for leaf, axis in zip(typed, axes, strict=True)])
 
     return pulled
+
+
+def _shadowed(batched: Callable, operands: tuple, name: Hashable):
+    """`batched(*operands)`, a batched pullback whose lanes are mapped unnamed where the batch's `name` is a
+    mesh axis's in scope (`_batched_pullback`), traced once and run as traced; refused where its program
+    reads the axis as a device's place: an equation naming it in `axis_name`, the parameter by which JAX's
+    collectives that read a device's place name their axes (`lax.axis_index`, `ppermute`, a gather, a
+    scatter, an all-to-all), at any depth: a call's program, a loop's, a branch's, a Pallas kernel's (Mosaic
+    GPU reads a mesh axis's name in a kernel as the device's place, whatever its grid names; a kernel whose
+    own grid binds the name is refused with it). The batch's own apply reads its lane there, each lane's
+    gradient wrong (Train 1518's review, row 14278). JAX's reductions and typings over the mesh name theirs
+    in `axes` (`lax.psum`'s, beside positional dimensions): each device's value alike on every lane, they
+    read the mesh's axis as they mean to (a pullback's sums to its operand's type, `sharding.summed_to`; an
+    aligned sum's digits' range and a factored GEMM's exponents, agreed across the devices before their one
+    rounding, `aligned._levels`, `factored._shared_max`). The program is read with every high-level
+    operation in it expanded as JAX lowers it (`partial_eval.lower_jaxpr2`: a nested linear map's apply,
+    traced at its operands' own types in the axes and mesh its equation is staged in, a shard map's within
+    it among them). `lax.axis_size` is read as the program is traced, no equation holding it, and a custom
+    derivative's rule runs only where the pullback is differentiated again, so neither is seen."""
+    import jax
+    from jax._src.interpreters import partial_eval
+    from jax.core import eval_jaxpr
+    from jax.extend.core import jaxprs_in_params
+
+    def read(jaxpr) -> None:
+        for equation in jaxpr.eqns:
+            named = equation.params.get("axis_name")
+            if name in (named if isinstance(named, tuple) else (named,)):
+                raise NotImplementedError(
+                    f"a batch named {name!r} within the mesh axis of that name pulls a linear map back "
+                    f"through {equation.primitive.name} over {name!r}, which its lanes mapped unnamed read "
+                    "as the device's place, not the lane's (`generation._batched_pullback`): name the "
+                    "batch's axis apart from the mesh's (`jax.vmap`'s `axis_name`)")
+            for inner in jaxprs_in_params(equation.params):
+                read(inner)
+
+    traced, shapes = jax.make_jaxpr(batched, return_shape=True)(*operands)
+    read(partial_eval.lower_jaxpr2(traced) if traced.is_high else traced)
+    return jax.tree.unflatten(jax.tree.structure(shapes),
+                              eval_jaxpr(traced.jaxpr, traced.consts, *jax.tree.leaves(operands)))
 
 
 def bf16_dot_runs() -> bool:

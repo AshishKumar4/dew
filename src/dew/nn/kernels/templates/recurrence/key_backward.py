@@ -346,8 +346,8 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
 
     A step a value row's columns (`_key_values_walked`): the row whole where it fits, else walked a few value
     blocks a step, the system's and the write gates' sums carried across the steps (`_carried_summed`), the
-    last step finishing them, a segment of its own (as `_key_memory_back`'s walk); a persistent tile walks
-    one step, so such a walk takes a program a chunk."""
+    last step finishing them, a segment of its own (as `_key_memory_back`'s walk), persistent as a whole
+    row's is (a persistent tile's plan its segments and carry, `mosaic.Walk.persisted`)."""
     chunk = call.chunk
     from dew.nn.kernels.templates.recurrence.mainloop_backward import _value_grads
 
@@ -408,7 +408,7 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
                          grid_names=("chunks", "heads"), blocks=_key_values_streams(call, values), stages=1,
                          live=chunk_liveness(5), steps=steps, model=model,
                          held=_key_values_held(call, vb, walked=walked), staging=staging, landing=landing,
-                         persistent=not family.operands_in_registers and not walked)(
+                         persistent=not family.operands_in_registers)(
         dv, v, a, beta, d_system, taken)
 
 

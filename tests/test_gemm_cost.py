@@ -25,15 +25,22 @@ SHARE_STEP = 2 * TILE.share * TILE.block_n * TILE.block_k
 """The FLOPs a consumer's share of a tile issues a step."""
 
 
-def _counted(launch, *arrays) -> tuple[float, float]:
-    """The model's and the hardware's FLOPs of the one Mosaic launch `launch` lowers for an H100, as its
-    custom call states them and the lowered program's reader reads them (`lowered.kernel_launches`)."""
+def _launch(launch, *arrays):
+    """The one Mosaic launch `launch` lowers for an H100 and its calls, as the lowered program's reader reads
+    them (`lowered.kernel_launches`)."""
     from dew.nn.kernels.lowered import kernel_launches
 
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
         lowered = jax.jit(launch).trace(*arrays).lower(lowering_platforms=("cuda",))
     ((call, times),) = [each for each in kernel_launches(lowered) if each[0].kind == "mosaic_gpu"]
+    return call, times
+
+
+def _counted(launch, *arrays) -> tuple[float, float]:
+    """The model's and the hardware's FLOPs of the one Mosaic launch `launch` lowers for an H100, as its
+    custom call states them (`_launch`)."""
+    call, times = _launch(launch, *arrays)
     assert call.model_flops is not None and call.flops is not None, call
     return call.model_flops * times, call.flops * times
 
@@ -131,3 +138,32 @@ def test_a_ragged_products_model_work_is_its_rows():
     model's work it declares its six rows', not the rows its walk pads them to (train 1517's review F3)."""
     model, _ = _gmm(6, (1, 1, 1, 1, 1, 1, 0, 0))
     assert model == 2 * 6 * DEPTH * WIDTH
+
+
+def test_a_grouped_launch_declares_its_stated_work_the_most_its_data_takes():
+    """A grouped product's and kernel gradient's launches state the tiles and steps their groups take at most
+    (`mosaic_gpu.walked_tiles`: which rows the groups route and where each starts are the data's) and declare
+    that statement a bound's, so Dew's FLOP count names their step's utilizations upper bounds (row 14274):
+    a grouped call of several groups, and of one group whose sizes need not route every row; a dense call
+    states its count exactly and declares none."""
+    rows = 384
+    lhs = jax.ShapeDtypeStruct((rows, DEPTH), jnp.bfloat16)
+
+    def bounded(launch, *arrays) -> bool:
+        return _launch(launch, *arrays)[0].bounded
+
+    for sizes in ((100, 200, 84), (128,)):
+        matrices = jax.ShapeDtypeStruct((len(sizes), DEPTH, WIDTH), jnp.bfloat16)
+        assert bounded(_product(rows, sizes), lhs, matrices), sizes
+    assert not bounded(_product(rows, None), lhs, jax.ShapeDtypeStruct((1, DEPTH, WIDTH), jnp.bfloat16))
+
+    def gradient(sizes, dense=False):
+        def launch(lhs, rhs):
+            return mosaic_gpu.tgmm(lhs, rhs, jnp.asarray(sizes, jnp.int32), tiles=TILE, out_dtype=jnp.float32,
+                                   multiprocessors=132, dense=dense)
+        return launch
+
+    cotangent = jax.ShapeDtypeStruct((rows, WIDTH), jnp.bfloat16)
+    assert bounded(gradient((100, 200, 84)), lhs, cotangent)
+    assert bounded(gradient((128,)), lhs, cotangent)
+    assert not bounded(gradient((rows,), dense=True), lhs, cotangent)

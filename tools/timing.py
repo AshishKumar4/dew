@@ -45,6 +45,7 @@ import time
 from pathlib import Path
 from typing import TextIO
 
+import xla_flags
 from reference_source import loaded
 
 TOOLS = Path(__file__).resolve().parent
@@ -163,14 +164,22 @@ def timed(timer, call, args: tuple, evict: bool) -> dict:
             "wall_ms": wall}
 
 
-def worker_env(env: dict, clock: str) -> dict:
-    """An arm's `env` as its worker on `clock` runs: a worker reading device time runs no command buffers,
-    which CUPTI does not read whole (`benchmark.Ungraphed`), unless the arm's own env names them; the flag
-    goes after the XLA flags the worker would inherit, whose last occurrence holds."""
-    if clock != "device" or instrument().UNGRAPHED_FLAG.removesuffix("=") in env.get("XLA_FLAGS", ""):
+def worker_env(env: dict, clock: str, tree: Path) -> dict:
+    """An arm's `env` as its worker on `clock` runs, in `tree`: a worker reading device time runs no command
+    buffers, which CUPTI does not read whole (`benchmark.Ungraphed`), unless the arm's own env names them; the
+    flag goes after the XLA flags the worker would inherit, whose last occurrence holds. A file of flags
+    XLA_FLAGS names is read as the worker reads it, from its tree (`xla_flags.located`)."""
+    if clock != "device":
         return env
-    flags = env.get("XLA_FLAGS", os.environ.get("XLA_FLAGS", ""))
-    return {**env, "XLA_FLAGS": f"{flags} {instrument().UNGRAPHED_FLAG}".strip()}
+    ungraphed = instrument().UNGRAPHED_FLAG
+    # The flags the worker inherits, the arm's where it names any (an empty value its own), read once (a file
+    # of them, `xla_flags.inline`): its check and its worker's env read the one state of that file.
+    owned = "XLA_FLAGS" in env
+    flags = xla_flags.inline(xla_flags.located(env["XLA_FLAGS"] if owned else os.environ.get("XLA_FLAGS", ""),
+                                               tree))
+    if not (owned and xla_flags.flag(flags, ungraphed[2:-1]) is not None):
+        flags = xla_flags.appended(flags, ungraphed)
+    return {**env, "XLA_FLAGS": flags}
 
 
 class Process:
@@ -178,7 +187,7 @@ class Process:
 
     def __init__(self, tree: Path, env: dict, setup: list[str], clock: str, cache: Path):
         cache.mkdir(parents=True, exist_ok=True)
-        env = worker_env(env, clock)
+        env = worker_env(env, clock, tree)
         # Several workers share one GPU: none preallocates it unless an arm's env says otherwise.
         variables = {**os.environ, "XLA_PYTHON_CLIENT_PREALLOCATE": "false", **env,
                      "DEW_TIMING_INSTRUMENT": str(INSTRUMENT), "JAX_COMPILATION_CACHE_DIR": str(cache),

@@ -68,6 +68,17 @@ if TYPE_CHECKING:
     from .templates.gemm import allocations, pricing
 
 
+def _stages_for(family: mosaic.Family, outputs: tuple, config: tiling.Tiles) -> bool:
+    """Whether `family` stages `outputs` for a tile naming more consumers than it derives
+    (`pricing.gemm_consumers`): as its persist stages them (`Family.output_staging`), mma.sync's two
+    consumers one output a tile, refused as a candidate before its resources are planned."""
+    try:
+        family.output_staging(outputs, config.warpgroups, config.staging)
+    except NotImplementedError:
+        return False
+    return True
+
+
 def _stored_dtypes(ba) -> tuple:
     """The dtypes a bound product call stores: its epilogue's outputs', else its one output's."""
     return ba.arguments['hooks'].out_dtypes or (ba.arguments['out_dtype'],)
@@ -766,12 +777,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # 128-byte units (row 14182).
         staged = ba if config.splits == 1 else self._partials(ba)
         stored = _stored_dtypes(staged)
+        outputs = quantized.outputs((config.share, columns), stored,
+                                    quantized.forms_of(staged.arguments['hooks'].out_forms, stored))
         if not self._granular(ba, config, family, target) or config.staging_refusal(
-                quantized.outputs((config.share, columns), stored,
-                                  quantized.forms_of(staged.arguments['hooks'].out_forms, stored)),
-                family.specialized(config.share, columns),
+                outputs, family.specialized(config.share, columns),
                 first=None if self._stores_group_rows(staged, family) else 0,
                 extent=self._output_rows(staged, config, family)) is not None:
+            return False
+        if config.warpgroups > family.consumers and not _stages_for(family, outputs, config):
             return False
         if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(
                 hooks.out_forms, config, dense=bool(ba.arguments.get('dense')))):

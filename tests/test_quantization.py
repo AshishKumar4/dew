@@ -35,6 +35,7 @@ from dew.distributed.placement import Layout, MeshSpec
 from dew.lora import _low_rank as lora_low_rank, _updated as lora_update
 from dew.nn.attention_residuals import depth_mixed
 from dew.nn.backbones.dit import SimpleDiT
+from dew.nn.backbones.layer_names import stored_layers
 from dew.nn.blocks import torch_bicubic_resize
 from dew.nn.kv_cache import hadamard, rotated
 from dew.nn.precision import FP32_SUMS
@@ -1030,9 +1031,11 @@ def test_an_objective_over_a_quantized_packed_task_holds_the_canonical_tree():
     directory = Path(__file__).parent / "fixtures/hf/llama-tiny"
     served = dew.pipeline(str(directory), dtype="float32").quantized(
         Quantization(weight_only=True, patterns=(".*_proj",)))
-    assert "qkv_proj" in served.variables["params"]["layers_0"]["self_attn"]
+    # The served tree holds its runs stacked as its scan reads them; a reader by layer reads them so.
+    packed_layer = stored_layers(served.model, served.variables)["params"]["layers_0"]
+    assert "qkv_proj" in packed_layer["self_attn"]
     held = LMObjective(served.model, 3, variables=served.variables).variables
-    layer, packed_layer = held["params"]["layers_0"], served.variables["params"]["layers_0"]
+    layer = stored_layers(served.model, held)["params"]["layers_0"]
     assert "qkv_proj" not in layer["self_attn"] and "gate_up_proj" not in layer["mlp"]
     for (block, packed_name), names in ((("self_attn", "qkv_proj"), ("q_proj", "k_proj", "v_proj")),
                                         (("mlp", "gate_up_proj"), ("gate_proj", "up_proj"))):
@@ -1066,7 +1069,7 @@ def test_an_objective_over_a_quantized_packed_task_holds_the_canonical_tree():
     packed_only = dew.pipeline(str(directory), dtype="float32").quantized(
         Quantization(patterns=(".*/qkv_proj",)))
     kept = LMObjective(packed_only.model, 3, variables=packed_only.variables).variables
-    assert "qkv_proj" in kept["params"]["layers_0"]["self_attn"]
+    assert "qkv_proj" in stored_layers(packed_only.model, kept)["params"]["layers_0"]["self_attn"]
     tokens = draw(0)[0]
     np.testing.assert_array_equal(packed_only.model.apply(kept, tokens),
                                   packed_only.model.apply(packed_only.variables, tokens))
@@ -1762,7 +1765,7 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
     from dew.nn.inputs import Admitted
     from dew.nn.kernels import generation
     from dew.nn.kernels.generation import Choice
-    from dew.nn.kv_cache import KVCache
+    from dew.nn.kv_cache import KVCache, leaf_name, row_axis
 
     rows, width = 4, 6
     model = CausalTransformer(vocab_size=50, **{**TINY_DECODER, "num_kv_heads": 2, "head_dim": 64,
@@ -1778,7 +1781,11 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
                 return model.apply({**params, "cache": cache}, jnp.zeros((rows, 1), jnp.int32),
                                    attention_mask=jnp.ones((rows, 1), bool), decode=True, mutable=["cache"])
             valid = jnp.ones((1, rows + 2 * width), bool)
-            tables = next(iter(cache.values()))["self_attn"]["page_table"][jnp.asarray([3, 0])]
+            # A layer's page table (each layer's alike), its run's layers first where the stack scans
+            # (`row_axis`).
+            path, table = next((path, leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(cache)
+                               if leaf_name(path) == "page_table")
+            tables = table[(0,) * row_axis(path)][jnp.asarray([3, 0])]
             admitted = Admitted(slots=jnp.asarray([3, rows]), cursors=jnp.asarray([0, 0]), continuing=True,
                                 tables=tables)
             return model.apply({**params, "cache": cache}, jnp.zeros(valid.shape, jnp.int32),
@@ -2154,7 +2161,8 @@ def test_a_quantized_packed_kernel_splits_into_its_members_bit_for_bit(tile):
     directory = Path(__file__).parent / "fixtures/hf/llama-tiny"
     served = dew.pipeline(str(directory), dtype="float32").quantized(
         Quantization(weight_only=True, patterns=(".*_proj",), tile_size=tile))
-    packed = served.variables["params"]["layers_0"]["self_attn"]["qkv_proj"]["kernel"]
+    layer = stored_layers(served.model, served.variables)["params"]["layers_0"]
+    packed = layer["self_attn"]["qkv_proj"]["kernel"]
     config = json.loads((directory / "config.json").read_text())
     width = packed.array.qvalue.shape[-1]
     heads, kv_heads = config["num_attention_heads"], config["num_key_value_heads"]

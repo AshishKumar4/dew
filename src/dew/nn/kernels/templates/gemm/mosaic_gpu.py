@@ -114,7 +114,8 @@ from dew.nn.kernels.templates.gemm.tiling import GMM, GUARDED_GMM, TGMM, Tiles
 from dew.nn.kernels.templates.product import SCALE_DEPTH
 
 
-def walk_cost(shares: int, steps: int, *arrays, tiles: int, issued: int | None = None) -> unit_cost.Stated:
+def walk_cost(shares: int, steps: int, *arrays, tiles: int, issued: int | None = None,
+              bounded: bool = False) -> unit_cost.Stated:
     """A GEMM launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`, kernel-templates.md §6: a kernel's work read from what it emits, row 14181): the
     steps its walk takes, each of its `shares` (a consumer's share of a tile on a multiprocessor,
@@ -122,10 +123,11 @@ def walk_cost(shares: int, steps: int, *arrays, tiles: int, issued: int | None =
     products, `issued` of the shares (`_gmm_cost`: one past its group's rows issues none, `_idle`), every
     share where None; the output tiles its programs visit together (`tiles`, each its finish's work once, row
     14189); and the bytes each of `arrays`, the operands it is called with and its outputs, takes in memory
-    once (`cost.stored`: a barrier or a semaphore none). The model's share of its work its launch declares
-    apart (`Family.kernel`'s `model_flops`)."""
+    once (`cost.stored`: a barrier or a semaphore none); `bounded` where they are the most its data takes (a
+    grouped call's, `cost.Stated.bounded`: its groups' sizes, which rows they route and where each starts,
+    are data). The model's share of its work its launch declares apart (`Family.kernel`'s `model_flops`)."""
     return unit_cost.Stated(shares * steps, unit_cost.stored(*arrays), tiles=tiles,
-                            issued=None if issued is None else issued * steps)
+                            issued=None if issued is None else issued * steps, bounded=bounded)
 
 
 def walked_shares(tiles: Tiles, walked: int) -> int:
@@ -151,7 +153,8 @@ def _gmm_cost(tiles: Tiles, extents: tuple[int, int | None], groups: int | None,
     tiles (`walked_tiles`: a grouped walk's the most its `groups` take, no more of them nonempty than the
     call's rows), a column of tiles each, every share of them (`walked_shares`) `steps` deep; and the tiles
     its programs visit, its `grid`'s every slot, each slice of a split tile its own: a slot no group's rows
-    reach finishes as a routed one does (a grouped walk's unrouted rows)."""
+    reach finishes as a routed one does (a grouped walk's unrouted rows). A grouped walk's statement is
+    the most its data takes (`walk_cost`'s `bounded`)."""
     walked = walked_tiles(extents[0], tiles.block_m * tiles.cluster, groups, extents[1]) * grid[1]
     rows = extents[0] if extents[1] is None else extents[1]
     # The shares that issue, where a predicate skips an idle one's products (`_idle`: a tile shared by
@@ -160,7 +163,7 @@ def _gmm_cost(tiles: Tiles, extents: tuple[int, int | None], groups: int | None,
     # most its groups take, row 14227); every scheduled share's elsewhere.
     issued = None if tiles.sharing == 1 else walked_tiles(rows, tiles.share, groups, rows) * grid[1]
     return walk_cost(walked_shares(tiles, walked), steps, *arrays, tiles=grid[0] * grid[1] * tiles.splits,
-                     issued=issued)
+                     issued=issued, bounded=groups is not None)
 
 
 APPROX_MATH = False
@@ -1804,7 +1807,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         multiprocessors=programs, interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=step_scales, unstaged=unstaged, registers=registers, shared=shared,
-        depth_steps=depth_steps, origin=origin)
+        depth_steps=depth_steps, origin=origin, bounded=not (dense or whole_steps))
 
 
 def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype, multiprocessors: int,
@@ -1908,12 +1911,12 @@ def _tgmm_declared(lhs, rhs, sizes, shape: tuple[int, int, int], dtype, k_major:
 
 @tuning.lowered_once(('shape', 'tiles', 'out_dtype', 'multiprocessors', 'interpret', 'prologue',
                       'prologue_axes', 'exact_sums', 'depth_steps', 'origin', 'tail', 'k_major', 'unstaged',
-                      'registers', 'shared'))
+                      'registers', 'shared', 'bounded'))
 def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles, out_dtype,
                    multiprocessors: int, interpret, prologue, prologue_operands: tuple, prologue_axes: tuple,
                    exact_sums: bool, depth_steps: int, origin: int, tail=None, k_major: bool = False,
                    step_scales=None, unstaged: bool = False, registers: int | None = None,
-                   shared: int | None = None) -> jax.Array:
+                   shared: int | None = None, bounded: bool = False) -> jax.Array:
     """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its share of the depth
     by all the columns, one MMA a step (two: CUTLASS's cooperative sm90 schedule), on its instruction family's
     bundle (`family_of`), its streams running across the persistent loop's tiles where the family streams so
@@ -2027,7 +2030,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                            producer=tiles.producers.of(TGMM), shared=shared, moves=MOVES,
                            resident=tiles.programs, scalars=len(groups), model_flops=2 * rows * m * n,
                            cost=walk_cost(walked_shares(tiles, grid[0] * grid[1]), depth_steps, *called,
-                                          out_type, tiles=g * grid[0] * grid[1]))
+                                          out_type, tiles=g * grid[0] * grid[1], bounded=bounded))
     return kernel(*called)
 
 def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Family, tiles: Tiles, m: int,
