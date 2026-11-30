@@ -1582,6 +1582,9 @@
 "tests/test_delayed_nvfp4_training.py": [
 "tests/test_delayed_nvfp4_training.py::test_a_split_step_rolls_the_largest_its_microbatches_recorded_into_each_history_once_an_update"
 ],
+"tests/test_derived_catalogue.py": [
+"tests/test_derived_catalogue.py::test_a_step_compiled_ahead_asks_for_no_derivation_its_catalogue_lacks"
+],
 "tests/test_derived_plan.py": [
 "tests/test_derived_plan.py::test_a_run_over_two_devices_that_sets_its_remat_derives_its_share_and_compiles_once",
 "tests/test_derived_plan.py::test_a_split_the_derivation_leaves_no_byte_to_spare_is_one_it_fits",
