@@ -28,9 +28,9 @@ def joined_need(monkeypatch, emb):
 def test_individual_dot_reclaims_joined_muon_memory(monkeypatch, emb):
     jax.config.update("jax_enable_compilation_cache", False)
     flag = "xla_cpu_experimental_ynn_fusion_type"
-    other = "individual_convolution,reduce"
+    other = "LIBRARY_FUSION_TYPE_INDIVIDUAL_CONVOLUTION,LIBRARY_FUSION_TYPE_REDUCE"
     results = {}
-    for enabled, value in ((False, other), (True, "individual_dot," + other)):
+    for enabled, value in ((False, other), (True, "LIBRARY_FUSION_TYPE_INDIVIDUAL_DOT," + other)):
         options.release()
         with options.compiled_with({flag: value}), monkeypatch.context() as measuring:
             assert options.compiler_options()[flag] == value
