@@ -2220,7 +2220,8 @@ def test_a_stated_link_is_the_one_a_step_compiled_ahead_records_and_a_handed_run
     other = {"tensor": Link(1.0, 1.0)}
     with caplog.at_level("WARNING", logger="dew.training.ahead"):
         assert stated.over(other) == stated.over(FAST) == stated.links
-    assert len(caplog.records) == 1
+    # Its own word on the links, once; a kernel's word on its registers while the step traces is another's.
+    assert len([record for record in caplog.records if record.name == "dew.training.ahead"]) == 1
 
 
 def a_run_handed_a_step_compiled_ahead_traces_with_the_links_it_was_compiled_with(tmp_path):
