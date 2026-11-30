@@ -12,6 +12,7 @@ and in shared memory. A primitive no rule here prices raises (`Unpriced`): the c
 instruction a kernel emits."""
 
 import collections
+import concurrent.futures
 import dataclasses
 import functools
 import itertools
@@ -39,8 +40,8 @@ from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 from jax.experimental.mosaic.gpu.mma import MMALayouts
 
 from dew.nn import derivatives, division, programs
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import assembled, inline_work, resources
+from dew.nn.kernels import generation, launches
+from dew.nn.kernels.templates import inline_work, report, resources
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -2015,11 +2016,10 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
 
 
 def _counted_once(kernel, stated: Stated) -> "Launched":
-    """A kernel equation's count (`_launched`), once a process for a kernel its launch names
-    (`report.named`: the name its module goes by, one name one kernel, `report.kernel_bodies`) at one
-    statement, on one architecture its body lowers for: every later trace of the kernel (a planner's
-    candidates, a step traced again past a refusal or for its compile) reads it (`_COUNTED`). A kernel no
-    launch names, or a statement holding traced values, counted afresh."""
+    """A kernel equation's count (`_launched`), once a process for what it reads (`_count_key`): every later
+    trace of the kernel (a planner's candidates, a step traced again past a refusal or for its compile) reads
+    it (`_COUNTED`), a trace counting it meanwhile on another thread (a replay's) waited for rather than
+    counted again. A kernel `_count_key` names none of counted afresh."""
     key = _count_key(kernel, stated)
     if key is None:
         return _launched(kernel, stated)
@@ -2027,36 +2027,51 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
         if (found := _COUNTED.get(key)) is not None:
             _COUNTED.move_to_end(key)
             return found
-    # Counted outside the lock: a trace on another thread (a replay's, `report.lowered_aside`'s) counts its
-    # own meanwhile, the same count.
-    launched = _launched(kernel, stated)
-    with _COUNTING:
-        _COUNTED[key] = launched
-        while len(_COUNTED) > _COUNTED_MOST:
-            _COUNTED.popitem(last=False)
+        counting = _IN_FLIGHT.get(key)
+        if owned := counting is None:
+            counting = _IN_FLIGHT[key] = concurrent.futures.Future()
+    if not owned:
+        # Another trace's count of it, or none where that count raised: then its own, which raises alike.
+        found = counting.result()
+        return _launched(kernel, stated) if found is None else found
+    launched = None
+    try:
+        launched = _launched(kernel, stated)
+    finally:
+        with _COUNTING:
+            del _IN_FLIGHT[key]
+            if launched is not None:
+                _COUNTED[key] = launched
+                while len(_COUNTED) > _COUNTED_MOST:
+                    _COUNTED.popitem(last=False)
+        counting.set_result(launched)
     return launched
 
 
 def _count_key(kernel, stated: Stated) -> Hashable | None:
-    """What a kernel equation's count reads (`_launched`): its kernel by its launch's name for it, its body's
-    operands, grid, cluster and threads, its special functions' forms, the architecture it lowers for
-    (`generation.lowering_capability`) and its launch's statement; None where no launch names it or a
-    statement's value is traced."""
+    """What a kernel equation's count reads (`_launched`), None where it cannot be named: its kernel by the
+    name `report.named` gave it in this process (the digest of its launch's identity, the config its emission
+    reads and its form, which its body is traced from: `report.named_here`), its body's operands and the
+    launch's buffers they view (`_buffers`, whole and aliased), its grid, cluster, threads and their axis'
+    name, its special functions' forms, the platform and the architecture it lowers for, the target an
+    interpreted body counts for, and its launch's statement; a kernel no launch named, or a statement holding
+    a traced value, none."""
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
-        name, threads = mesh.kernel_name, mesh.num_threads
+        name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
     else:
         name, threads = kernel.params["name"], None
-    if not isinstance(name, str) or assembled.kernel_of(name)[1] is None:
+    if not isinstance(name, str) or not report.named_here(name):
         return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
         # A statement a trace holds (a ragged walk's steps) is its trace's own.
         return None
     forms = forms_of(kernel.params["compiler_params"])
-    return (name, kernel.primitive.name, tuple(var.aval for var in _body(kernel).invars), _grid(kernel),
-            tuple(_cluster(kernel).items()), threads,
+    return (name, kernel.primitive.name, tuple(var.aval for var in _body(kernel).invars),
+            tuple(sorted(_buffers(kernel).items())), _grid(kernel), tuple(_cluster(kernel).items()), threads,
             next((kind for kind, table in _FORMS_BY_KIND.items() if forms is table), None),
-            generation.lowering_capability(), stated)
+            generation.lowering_platform(), generation.lowering_capability(),
+            generation.interpreted_target().generation, launches.interpreting(), stated)
 
 
 def launch_programs(kernel) -> int:
@@ -2213,7 +2228,10 @@ candidates counted their same launches afresh each trace (row 5556: 176 counts t
 plan's 868 s and 109 took 59 s of a step-memory case's 213 s, ub9-prof3 at 29c42f3dc)."""
 _COUNTED_MOST = 4096
 _COUNTING = threading.Lock()
-"""`_COUNTED`'s guard: traces on several threads read and fill it."""
+"""`_COUNTED`'s and `_IN_FLIGHT`'s guard: traces on several threads read and fill them."""
+_IN_FLIGHT: "dict[Hashable, concurrent.futures.Future]" = {}
+"""Each count a trace is taking (`_counted_once`), by its key, the count it settles to (None where it
+raised), which another trace of the kernel meanwhile waits for."""
 
 
 def forms_of(compiler_params) -> Mapping | None:
