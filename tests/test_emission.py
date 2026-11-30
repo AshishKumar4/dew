@@ -704,22 +704,48 @@ def test_a_launch_stating_its_walks_segments_takes_each_segments_loops_at_its_sh
         emission.emitted(jaxpr, 2, "wg", segments=(0.5, 0.25, 0.25))
 
 
-def test_a_launchs_stated_control_issues_beside_its_bodys_instructions():
-    """A launch's walks' control as it states it (`Stated.control`: its family's measured instructions a step,
-    every walking warp's and its producer's, row 14308) takes issue slots beside what its body issues, none
-    of its units' seconds but the schedulers'."""
-    def body(row, out, staged):
-        staged[...] = jnp.exp(row[...])
-        out[...] = staged[...]
+@pytest.mark.parametrize("name", ["sm90", "sm80"])
+def test_a_walks_control_primitives_issue_as_their_architecture_lowers_them(name):
+    """Each control primitive a walk issues takes the instructions a warp its architecture's lowering emits
+    (`Architecture.control`, row 14322: a GH200's executed SASS read primitive by primitive), every warp of
+    its warpgroup each: a step's wait on the ring slot its counter picks with that slot's turn, its product's
+    call with both operands' descriptors formed from their slots and each advanced to its call's three further
+    instructions, the product's wait, its slot's release and the loop's trip; the walk's prologue fence and
+    a wait on a barrier of its own, no slot picked, at the wait's own instructions. A device whose SASS no
+    count has read (an A100's) issues none of them, its products' instructions alone."""
+    def body(out_gmem, a, b, full, empty, once):
+        del out_gmem
+        plgpu.commit_smem()
+        plgpu.barrier_wait(once)
 
-    launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32)])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
-                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
-    plain = emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0))
-    stated = emission.launch_work(kernel, Stated(steps=0, bytes_accessed=0, control=4096.0))
-    assert (stated.control - plain.control, cost.issued(stated) - cost.issued(plain)) == (4096.0, 4096.0)
-    assert dataclasses.replace(stated, control=plain.control, issue_excess=plain.issue_excess) == plain
+        def scope(acc):
+            def step(index, carry):
+                slot = lax.rem(index, 2)
+                plgpu.barrier_wait(full.at[slot])
+                plgpu.wgmma(acc, a.at[slot], b.at[slot])
+                plgpu.wgmma_wait(0)
+                plgpu.barrier_arrive(empty.at[slot])
+                return carry
+
+            # Trips its data decides: a while's, whose trip the count takes once where it stands.
+            lax.fori_loop(0, lax.axis_index("wg") + 8, step, 0)
+
+        swizzling.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+        plgpu.SMEM((2, 64, 64), jnp.bfloat16, transforms=_SWIZZLED),
+        plgpu.SMEM((2, 64, 128), jnp.bfloat16, transforms=_SWIZZLED),
+        plgpu.Barrier(num_barriers=2), plgpu.Barrier(num_arrivals=1, num_barriers=2), plgpu.Barrier()])
+    with generation.assumed(name):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+        control = generation.lowering_architecture().control
+    products = 128 * 4
+    if control is None:
+        assert role.fixed.control == products, role
+        return
+    step = (control.wait + control.turn + control.product + 2 * (control.descriptor + 3 * control.advance)
+            + control.retire + control.arrival + control.trip)
+    assert role.fixed.control == products + 128 * (control.commit + control.wait + step), role
 
 
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():

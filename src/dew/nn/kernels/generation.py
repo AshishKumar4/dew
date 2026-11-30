@@ -270,6 +270,40 @@ SETMAXNREG = RegisterRaises(24, 256, 8)
 
 
 @dataclasses.dataclass(frozen=True)
+class Control:
+    """The instructions a warp issues for each control primitive of a Mosaic GPU kernel beside its arithmetic,
+    as its lowering emits them on an architecture (`Architecture.control`, read primitive by primitive from
+    executed SASS, each loop's instructions one address group of its execution count): what a walk issues to
+    wait, arrive, copy and issue its products, which no unit's rate prices and each takes an issue slot
+    (`templates.emission`'s count, `cost.Work.control`). Each a warp's instructions an issue of its
+    primitive:
+    `wait` a barrier wait's (its try-wait and its branch, `SYNCS.PHASECHK.TRANS64.TRYWAIT`, `BRA`), and a
+    `turn` beside it where its barrier is a ring's slot a walk's counter picks (the slot's address and its
+    parity: integer and uniform-datapath arithmetic of no other primitive in the loop's group); `arrival` a
+    barrier arrival's (`SYNCS.ARRIVE`); `retire` a warpgroup product's wait or its accumulator's read
+    (`WARPGROUP.DEPBAR`); `product` a warpgroup product's call or its accumulator's store
+    (`WARPGROUP.ARRIVE`); `descriptor` the shared-memory descriptor a call forms of each operand a ring's slot
+    holds (`USHF.R.U64`, `ULOP3.LUT`, `UMOV`, `UIADD3`, `UIADD3.X`; one of an operand a walk holds whole is
+    formed once, outside its loop) and `advance` its step to each of the call's further instructions
+    (`UIADD3.64`), `wide` the no-ops the assembler places after a call 256 columns wide (`NOP`); `copy` a TMA
+    copy's (its elected thread, its coordinates moved to uniform registers, `UTMALDG` or `UTMASTG`, its
+    expected bytes' arrival and its warpgroup's `BAR.SYNC`); `commit` a fence of shared memory's writes before
+    an asynchronous read (`MEMBAR`, `FENCE.VIEW.ASYNC.S`); and `trip` a loop's trip (its back-edge branch)."""
+
+    wait: float
+    turn: float
+    arrival: float
+    retire: float
+    product: float
+    descriptor: float
+    advance: float
+    wide: float
+    copy: float
+    commit: float
+    trip: float
+
+
+@dataclasses.dataclass(frozen=True)
 class Multiprocessor:
     """A CUDA multiprocessor's resources, which the templates' register and resource models read
     (`templates.resources`, `templates.cost`) and a compile ahead's target describes (`target_config`): the
@@ -371,6 +405,10 @@ class Architecture:
     """The bytes a multiprocessor's TMA reductions reduce into global memory a clock (`Work.bulk_reductions`):
     whole sectors at L2's reduction input, its peak. None where unmeasured (a part with no TMA, or one no
     counter has read), where those reductions are work at no rate."""
+    control: Control | None = None
+    """Its Mosaic GPU kernels' control primitives' instructions a warp (`Control`), as their lowering emits
+    them here; None where no SASS has been read (a walk's control unpriced, its issue its arithmetic's and its
+    products' alone)."""
     tma: bool = False
     dependent_launch: bool = False
     tmem_columns: int | None = None
@@ -493,6 +531,18 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        # nanosecond at 1.824 GHz over 132 multiprocessors (M-NA-67-gh200, ncu
                        # lts__t_sectors_srcunit_tex_op_red); a whole kernel's TMA reduce ran 44% of it.
                        l2_reduction_bytes_per_clock=21.7,
+                       # Hopper's, from a GH200's executed SASS at Dew's 0.12.1 build (M-FS-123-gh200 20261130T052515Z,
+                       # M-FS-123b 20261130T061947Z, M-FS-121b 20261130T055557Z; ncu source counts, each loop's address
+                       # group): the attention forward's consumer step at 64 x 64, 64 x 128 and 64 x 256 (66, 69 and 83
+                       # instructions a warp past its arithmetic and HGMMAs: four waits on ring slots and their four
+                       # arrivals, two calls and an accumulator's store, three waits and two accumulator reads, the
+                       # keys' and values' descriptors and their 9, 13 and 21 advances, the queries' formed once), the
+                       # dense GEMM's at 64 x 128 (85: three calls of both operands from slots, 18 advances) and 128 x
+                       # 256 and the grouped forward's (both 3 no-ops a 256-wide call); a ring slot's address and parity
+                       # 6 a wait in both kernels (24 and 26 instructions of their groups no other primitive issues); a
+                       # copy 24.5 to 29.5 a warp in the forward's producer (two a step) and 33.5 in the dense GEMM's.
+                       control=Control(wait=2, turn=6, arrival=1, retire=1, product=1, descriptor=5.5, advance=1,
+                                       wide=3, copy=28, commit=2, trip=1),
                        tma=True, dependent_launch=True, cluster=2)
 # Blackwell's tcgen05 family: tcgen05 (sm_100a) and mma.sync, no wgmma; tensor memory, a pair's 2-CTA
 # products and multicast, block-scaled operands (PTX ISA, tcgen05.mma's kind::mxf8f6f4 and mxf4nvf4).
@@ -2436,10 +2486,24 @@ def lowering_capability() -> tuple[int, int] | None:
     within a non-interpreted `assumed`, its generation's; else the placed device's (`placed_device`,
     concrete or a compile-only mesh's abstract one), whichever backend the process opened. None off a CUDA
     GPU, or interpreted."""
+    found = _lowering_generation()
+    return None if found is None else capability(found)
+
+
+def lowering_architecture() -> Architecture | None:
+    """The instruction family a call's kernels lower for (`lowering_capability`'s generation's), whose
+    lowering's facts a kernel's count reads (`Architecture.control`); None where `lowering_capability` is."""
+    found = _lowering_generation()
+    return None if found is None else architecture(found)
+
+
+def _lowering_generation() -> str | None:
+    """The generation a call's kernels lower for (`lowering_capability`): a non-interpreted assumption's, else
+    a placed CUDA device's; None off a CUDA GPU, or interpreted."""
     if (found := assumption()) is not None:
-        return None if found.interpreted else capability(found.generation)
+        return None if found.interpreted else found.generation
     device = placed_device()
-    return capability(_generation(device)) if device.platform == 'gpu' else None
+    return _generation(device) if device.platform == 'gpu' else None
 
 
 def lowering_platform() -> str | None:

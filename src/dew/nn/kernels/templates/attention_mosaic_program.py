@@ -1326,13 +1326,11 @@ class TileWalk(NamedTuple):
 
 class Walked(NamedTuple):
     """A launch's walk counted from one traversal of its holders' tiles (`walks`): the steps it takes, every
-    consumer's of a head (`steps`), the steps the longest of its programs walks (`longest`), the tiles its
-    programs stream, each program's slices' union (`streamed`: its producer's steps), and the steps of tiles
-    its query blocks see whole (`whole`, `seen_whole`), where asked (else 0)."""
+    consumer's of a head (`steps`), the steps the longest of its programs walks (`longest`), and the steps of
+    tiles its query blocks see whole (`whole`, `seen_whole`), where asked (else 0)."""
 
     steps: int
     longest: int
-    streamed: int
     whole: int
 
 
@@ -1361,7 +1359,7 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) ->
         raise ValueError("a key block's walk sees its tiles whole by `whole_run`'s run, which `walks` "
                          "does not count")
     (block_q, block_k), (holders, splits) = tile_walk.blocks, (tile_walk.holders, tile_walk.splits)
-    steps = longest = streamed = seen = 0
+    steps = longest = seen = 0
     for first in range(0, len(ranges), holders):
         program = ranges[first:first + holders]
         counts = [seen_whole(spec.form, (first + at) * block_q, hi, block_q, block_k, spec.keys, spec.queries,
@@ -1376,9 +1374,8 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) ->
             steps += sum(stop - start for start, stop in walked)
             seen += sum(max(0, min(count, stop) - start) for (start, stop), count in zip(walked, counts,
                                                                                          strict=True))
-            streamed += hi - lo
             longest = max(longest, hi - lo)
-    return Walked(steps * tile_walk.sharing, longest, streamed, seen * tile_walk.sharing)
+    return Walked(steps * tile_walk.sharing, longest, seen * tile_walk.sharing)
 
 
 def seen_whole(form: str, first, walked, block_q: int, block_k: int, keys: int, queries: int | None, *,
@@ -1430,25 +1427,21 @@ def _chosen(condition: bool, chosen, otherwise):
     return chosen if condition else otherwise
 
 
-def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk, segmented: bool = False,
-           control: tuple[float, float] | None = None) -> Stated | None:
+def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk,
+           segmented: bool = False) -> Stated | None:
     """A launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`): the steps its walk takes, every head's, and its longest program's (`walks`), its
     bytes each buffer its body touches once, which its count finds (audit C3: a backward's row statistics);
     where its query blocks walk the tiles they see whole apart from their masked ones (`segmented`:
-    `_Program.segmented` of `forward_whole_run`'s run), those two segments' shares of its steps; and its
-    walks' own `control` (a consumer's warp's instructions a step and a producer's a tile it streams, its
-    family's measured, `mosaic.Family.step_control`), in issue slots, every warp of each warpgroup's (row
-    14308). None for a spans call, whose steps no launch knows (`reached`): its cost counts as unsized, never
-    as 0. The model's share of its work the launch declares apart (`modelled`)."""
+    `_Program.segmented` of `forward_whole_run`'s run), those two segments' shares of its steps. None for a
+    spans call, whose steps no launch knows (`reached`): its cost counts as unsized, never as 0. The model's
+    share of its work the launch declares apart (`modelled`)."""
     walked = walks(spec, tile_walk, whole=segmented)
     if walked is None:
         return None
     segments = ((walked.whole / walked.steps, 1 - walked.whole / walked.steps) if segmented and walked.steps
                 else None)
-    issued = (None if control is None else resources.THREADS * batch * heads
-              * (control[0] * walked.steps + control[1] * walked.streamed))
-    return Stated(walked.steps * batch * heads, longest=walked.longest, segments=segments, control=issued)
+    return Stated(walked.steps * batch * heads, longest=walked.longest, segments=segments)
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:
