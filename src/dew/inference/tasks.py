@@ -63,11 +63,13 @@ from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoi
 from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmask, refuse_causal
 from dew.interop.sources import SourceReference
 from dew.interop.weights import decoding_storage
+from dew.nn.backbones.layer_names import scanned_store
+from dew.nn.host_memory import on_host
 from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
 from dew.nn.kernels import generation
 from dew.nn.precision import Numerics
 from dew.nn.progress import END, Progress
-from dew.nn.projections import packed_owned
+from dew.nn.projections import packed_owned, staged_owned, training_split
 from dew.nn.protocols import Bounded, CacheCapacity, StatesVocabulary, TokenModel, logits_width, refuse_prefix
 from dew.sampling import decoding, vocabulary
 from dew.sampling.decoding import Stopping, id_row
@@ -1302,13 +1304,32 @@ def _saved_processor(settings: TaskSettings, config: ModelConfig, run: str) -> P
 
 def resident(model: nn.Module, variables: Variables) -> Variables:
     """`variables` as decoding reads them (`decoding_storage`), each leaf held in host memory, as
-    `Pretrained.load(on_host=True)` returns them, cast on the host and then placed on the device
-    once: replicated on the mesh the tree's arrays sit on, or committed to this process's default
-    device as it is now (`jax.default_device`), so a later call made elsewhere runs where the
-    weights are rather than moving them. A jax.Array stays where it is, a pinned-host bank's among
-    them. A task's generations and a server's steps read their weights so, where a host leaf
-    would be copied to the device again at each call."""
-    return held(decoding_storage(model, variables))
+    `Pretrained.load(on_host=True)` returns them, cast on the host and then placed on the device once:
+    replicated on the mesh the tree's arrays sit on, or committed to this process's default device as it
+    is now (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than
+    moving them. A task's generations and a server's steps read their weights so, where a host leaf would
+    be copied to the device again at each call. A store held a layer at a time has each run of layers its
+    stack scans stacked where its rows lie, as its scan reads it, stacked by stage
+    (`layer_names.scanned_store`), its projections packed in those banks alone (`projections.packed_owned`):
+    each step reads its runs where they lie, where a scanned run's layers were stacked into its bank at each
+    call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). A host store's runs stack
+    on the host, and the devices hold the one copy placed. A borrowed store already on the devices (a jitted
+    init's) keeps every array its caller holds: its runs' banks are the returned store's own, beside the rows
+    they stack, a copy that each scanned step otherwise made and dropped again (row 14305, M-IG-32: 3.26
+    times the step, its concatenates of every run 5.8 ms of each Qwen3-30B-A3B-layer step), no more memory
+    than one such step held, now held as long as the returned store (a task's `placed`); its other leaves
+    are read where they lie. A server reloaded with a caller's layers stacks banks of its own
+    (`Server.reload`), beside a task's that a caller keeps. A store that holds its
+    runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split for training
+    (`projections.training_split`) and a store any of whose leaves its layout keeps in host memory
+    (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied; a call
+    that runs the stack unrolled reads a stacked store's runs cut onto their layers
+    (`decoder_stack.off_stages`)."""
+    stored = decoding_storage(model, variables)
+    if training_split(stored) or on_host(stored):
+        return held(stored)
+    scanned = scanned_store(model, stored)
+    return held(stored if scanned is stored else packed_owned(model, scanned, banks=True))
 
 
 def held(variables: Variables) -> Variables:
@@ -1362,14 +1383,18 @@ class _NativeTextTask(SavedRunTask, InItsForm):
             ) -> tuple[nn.Module, Variables, SettingsT, Processor | None]:
         """A run's model at `dtype`, as `checked` accepts it before any weight loads, its weights
         as its objective restores them, its task settings, and its host processor. The task owns
-        the weights it restored: their projections pack here, once, as a source's do at its load
-        (`dew.pipeline`), so every route reads the same packed weights."""
+        the weights it restored: their projections pack here, once, and their runs stack as its decode's
+        scan reads them, as a source's do at its load (`dew.pipeline`; `projections.packed_owned`,
+        `projections.staged_owned`), so every route reads the same weights and no step stacks a run
+        again."""
         config = saved_model(run.record, dtype)
         held = saved_settings(run.record, settings)
         model = config.build()
         checked(model, held)
         variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype)
-        return model, packed_owned(model, variables), held, _saved_processor(held, config, run.directory)
+        # A run's tree split for training is read whole, as the task holds it (`__post_init__`).
+        owned = staged_owned(model, packed_owned(model, thaw(variables)))
+        return model, owned, held, _saved_processor(held, config, run.directory)
 
     def _decoded[GenerationT: (Generation, CanvasGeneration)](self, generated: GenerationT) -> GenerationT:
         """`generated` carrying the processor's row decoder, or none without a processor."""
@@ -1491,14 +1516,25 @@ class TextGeneration(_NativeTextTask):
         arrays are quantized one kernel at a time on the default device and
         then return to host storage. If one kernel will not fit on that
         device, load the weights onto the task's mesh before quantizing them.
+        Weights holding their runs stacked as the decode's scan reads them (a
+        load's) quantize a row at a time and stack again, a run no rule
+        quantizes sharing this task's arrays, so the devices hold this task's
+        weights and the quantized ones alone.
         """
+        from dew.nn.backbones.layer_names import stored_layers
         from dew.quantization import quantize_for_serving
 
         if example is None:
             example = ((0,) * (prediction_depths(self.model) + 1),)
         inputs = prepared_inputs(None, example, images=None)
-        model, variables = quantize_for_serving(self.model, self.variables, spec,
-                                                inputs.tokens, **inputs.kwargs())
+        # A store whose runs are stacked (`projections.staged_owned`) quantizes on its stored layers, each
+        # row read where a rule quantizes it alone (`StoredRow`); its rows then stack again, the quantized
+        # ones (the quantization's own) through the host, a run's rows left as stored its bank, and a leaf
+        # this task holds never given up.
+        layered = stored_layers(self.model, self.variables, lazily=True)
+        model, variables = quantize_for_serving(self.model, layered, spec, inputs.tokens, **inputs.kwargs())
+        if layered is not self.variables:
+            variables = staged_owned(model, variables, borrowed=self.variables)
         return replace(self, model=model, variables=variables)
 
     @classmethod
