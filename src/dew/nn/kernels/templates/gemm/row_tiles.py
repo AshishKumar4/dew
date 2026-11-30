@@ -57,9 +57,18 @@ class GroupInfo:
     """Dew: the matrix the tile multiplies (`TileGroup.matrix`)."""
 
     @classmethod
-    def create(cls, table, tile, tid, unit: int = 8):
+    def create(cls, table, tile, tid, unit: int = 8, rows: int | None = None):
         """Dew: the group info of row tile `tid`, read from its call's tile table (`TileGroup`) rather than
-        walked over every group's length in each tile."""
+        walked over every group's length in each tile. With `rows` (an operand its loads may not read past,
+        `rows` long: cp.async's, a TPU core's; a tile's at least and whole `unit`s, `mosaic_gpu._walked_rows`
+        extending a shorter one), the tile's window of rows (`block_start`) ends within them, its group's rows
+        where they were (`actual_start`, `actual_end`), so the operand is read where it lies rather than
+        copied a tile longer (row 14309: an A100's 8-group 4096 x 2048 x 768 forward copied its 16 MiB of
+        rows)."""
+        if rows is not None and (rows < tile or rows % unit):
+            raise ValueError(f"a {tile}-row tile's window within {rows} rows takes a tile's at least, in "
+                             f"whole {unit}-row units")
+        last = None if rows is None else rows - tile
         tile = jnp.int32(tile)
         entry = tables.unpacked(TileGroup, lambda column: table[tid, column])
         # Mosaic's copies and stores read a slice's start as a multiple of the rows its tiling takes
@@ -71,6 +80,10 @@ class GroupInfo:
         # reads its side rows from its origin unmasked on an A100 (head review of afa1aedcd8).
         actual_end = jnp.maximum(jnp.minimum(entry.group_end, block_start + tile), actual_start)
         empty = actual_end == actual_start
+        if last is not None:
+            # Its window shifted back to the operand's last tile where it would read past it: the rows before
+            # its group's, another group's, multiplied as a partial tile's are and stored by none.
+            block_start = jnp.minimum(block_start, last)
         block_start = pl.multiple_of(jnp.where(empty, 0, block_start), unit)
         actual_start, actual_end = (jnp.where(empty, 0, bound) for bound in (actual_start, actual_end))
         start_within_block = actual_start - block_start
@@ -190,27 +203,31 @@ def prefix_sums(values: jax.Array) -> jax.Array:
     return jnp.sum(jnp.where(held, values[None, :], 0), axis=1, dtype=values.dtype)
 
 
-def sliced(group_sizes: jax.Array, block_k: int, splits: int) -> jax.Array:
+def sliced(group_sizes: jax.Array, block_k: int, splits: int, origin: int) -> jax.Array:
     """Dew: each group's rows as `splits` consecutive runs (group-major, a run's size each): the group's
-    `block_k`-row blocks, from its first row's block, shared out in whole blocks as evenly as they divide, the
-    first run starting at the group's first row and the last ending at its last; a run of a group with
-    fewer blocks than runs is empty."""
-    starts, ends, blocks, block_starts = group_blocks(group_sizes, block_k)
+    `block_k`-row steps, from its first step's (`group_blocks`' at `origin`), shared out in whole steps as
+    evenly as they divide, the first run starting at the group's first row and the last ending at its last;
+    a run of a group with fewer steps than runs is empty."""
+    starts, ends, blocks, block_starts = group_blocks(group_sizes, block_k, origin)
     shares = jnp.arange(1, splits)[None, :] * blocks[:, None] // splits
     inner = jnp.clip(block_starts[:, None] + shares * block_k, starts[:, None], ends[:, None])
     bounds = jnp.concatenate([starts[:, None], inner, ends[:, None]], axis=1)
     return jnp.diff(bounds, axis=1).reshape(-1).astype(jnp.int32)
 
 
-def group_blocks(group_sizes: jax.Array, block_k: int) -> tuple:
-    """Each group's first row, end, count of `block_k`-row blocks, and its first block's first row, from the
-    groups' one prefix sum (`prefix_sums`, as `grouped_table` reads them)."""
+def group_blocks(group_sizes: jax.Array, block_k: int, origin: int) -> tuple:
+    """Each group's first row, end, count of `block_k`-row steps, and its first step's first row, from the
+    groups' one prefix sum (`prefix_sums`, as `grouped_table` reads them): a group's steps from its first row
+    rounded down to `origin` (a multiple of it dividing `block_k`), whole steps on to its end, so a step
+    holds fewer than `origin` of a neighbouring group's rows before its own and its last step alone runs
+    past it (`boundaries.step_origin`: a TMA copy's 8 rows, or a whole step, the block grid)."""
     group_sizes = group_sizes.astype(jnp.int32)
     group_ends = prefix_sums(group_sizes)
     group_starts = group_ends - group_sizes
-    group_block_starts = group_starts // block_k * block_k
-    group_block_ends = -(group_ends // -block_k) * block_k
-    return group_starts, group_ends, (group_block_ends - group_block_starts) // block_k, group_block_starts
+    group_block_starts = lax.bitwise_and(group_starts, jnp.int32(-origin)) if origin & (origin - 1) == 0 \
+        else group_starts // origin * origin
+    steps = _ceil_divided(group_ends - group_block_starts, block_k) * (group_sizes > 0)
+    return group_starts, group_ends, steps, group_block_starts
 
 
 def row_extent(rows: int, row_tile: int, unit: int = TMA_ROWS) -> int:
