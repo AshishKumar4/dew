@@ -318,14 +318,17 @@ def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
             and all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)))
 
 
-def _activation(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
-    """Whether `equation` is a gated product's region (`derivatives.Activation`, `activations.gated_product`'s
-    span over its gate and up projections) on values of `shape`: an epilogue's member (`_regions`), replayed
-    as the activation's arithmetic on the tile (`activations.gated_hook`), never as its body, which on an
-    H100 is SwiGLU's Pallas kernel (a call no epilogue runs)."""
+def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = None) -> str | None:
+    """The gated activation replayed on a tile, never the marked body's kernel. For region discovery,
+    require the stated tile shape; without one use the equation's output shape."""
     kind = equation.params.get("kind") if equation.primitive is derivatives.marked_call_p else None
-    return (isinstance(kind, derivatives.Activation) and kind.gated and len(equation.invars) == 2
-            and all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)))
+    if isinstance(kind, derivatives.Activation) and kind.gated and len(equation.invars) == 2:
+        if shape is None:
+            (out,) = equation.outvars
+            shape = _shape(out)
+        if all(_shape(var) == shape for var in (*equation.invars, *equation.outvars)):
+            return kind.name
+    return None
 
 
 def decode_regions(jaxpr: jcore.Jaxpr, *, rows: int) -> tuple[Region, ...]:
@@ -336,7 +339,7 @@ def decode_regions(jaxpr: jcore.Jaxpr, *, rows: int) -> tuple[Region, ...]:
     """
     index = Index(jaxpr)
     return tuple(region for place, equation in enumerate(jaxpr.eqns)
-                 if len(equation.outvars) == 1 and _activation(equation, _shape(equation.outvars[0]))
+                 if len(equation.outvars) == 1 and activation_name(equation) is not None
                  if (region := _decode_gated(index, place, rows)) is not None)
 
 
@@ -453,7 +456,7 @@ def _prologue(index: Index, start: int, claimed: set[int]) -> tuple[int, ...]:
         if place is None or place in members or place in claimed:
             continue
         producer_eqn = jaxpr.eqns[place]
-        if not (_elementwise(producer_eqn, shape) or _activation(producer_eqn, shape)):
+        if not (_elementwise(producer_eqn, shape) or activation_name(producer_eqn, shape)):
             continue
         members.add(place)
         frontier.extend(var for var in producer_eqn.invars if isinstance(var, jcore.Var))
@@ -547,7 +550,7 @@ def _regions(index: Index) -> list[Region]:
             # stays its boundary: a producer's stage runs no name. A gated product's region (`_activation`) is
             # one too, its other projection a captured operand.
             if place in claimed or not (_elementwise(later, shape) or _named_value(later, shape)
-                                        or _activation(later, shape)):
+                                        or activation_name(later, shape)):
                 at = place
                 break
             places.append(place)
@@ -604,11 +607,11 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
                 # At its traced result's dtype, the dot's own (JAX's rule, not a promotion of its operands').
                 (traced,) = _shapes(equation.outvars)
                 made = [_product(form, operands, equation.params["precision"], traced.dtype, fused_gemm)]
-            elif _activation(equation, _shape(equation.outvars[0])):
+            elif (activation := activation_name(equation)) is not None:
                 # A gated product's arithmetic as an epilogue traces it, whatever route its span's body took.
                 from dew.nn import activations
 
-                made = [activations.gated_hook(equation.params["kind"].name)(*operands)]
+                made = [activations.gated_hook(activation)(*operands)]
             else:
                 # As written, a manual mesh's casts among them (`pvary`, its axes the program's): on whole
                 # arrays a cast is the program's own, and a kernel's tile reads it as the value it casts (the

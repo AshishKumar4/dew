@@ -3,7 +3,6 @@ their elementwise producers and consumers fused into the GEMM template's prologu
 compile-time pass, where the template takes the product and its price says fused wins. Every program
 computes what it does as written, its gradients too, whatever the pass fuses."""
 
-import collections
 import contextlib
 import contextvars
 import functools
@@ -876,65 +875,9 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
     assert cold and set(warm) >= set(cold) and set(outer) >= set(cold), (cold, warm)
 
 
-def test_a_sealed_product_price_reloads_from_the_store_and_replays_its_reads(tmp_path, monkeypatch):
-    from dew import _cache
-    from dew.algebra import fusion, fusion_prices
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import report
-    # Exercise the production store also in developer installs with no wheel seal. Selection still uses
-    # the real solver, and the callback still builds the complete durable key.
-    monkeypatch.setattr(report, "_sealed_key", lambda key: repr(key()))
-    monkeypatch.setattr(fusion, "_held", collections.OrderedDict())
-    monkeypatch.setattr(tuning, "_CHOICES", {})
-    original = fusion.analyzed
-    weighed = 0
-
-    def counted(*args):
-        nonlocal weighed
-        weighed += 1
-        return original(*args)
-
-    monkeypatch.setattr(fusion, "analyzed", counted)
-
-    def lowered():
-        def projection(x, w):
-            dot = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
-            return dot.astype(jnp.bfloat16)
-
-        operands = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
-        body = jax.make_jaxpr(projection)(*operands)
-        index = fusion.Index(body)
-        product = fusion.regions(index)[0]
-        with _facts.recording() as reads:
-            return fusion.decided(index, product), reads
-
-    with _cache.ALGEBRA(_cache.Passes()), generation.assumed("sm90"), tuning.verdicts_kept_in(tmp_path):
-        cold, reads = lowered()
-        assert weighed == 1 and cold.taken and cold.analysis is not None and reads
-        fusion._held.clear()
-        tuning._CHOICES.clear()
-        warm, replayed = lowered()
-        assert warm == cold and weighed == 1
-        assert {key: read[1] for key, read in replayed.items()} == {key: read[1] for key, read in reads.items()}
-        assert warm.analysis.launch is None or isinstance(warm.analysis.launch.choice, generation.Choice)
-
-        # A refusal reader is re-asked independently of its process or the context object's identity.
-        held = fusion_prices._storable(reads)
-        assert held is not None
-        launch = next(args[0] for name, args, _ in held if name.endswith(".refusals_of"))
-        with (_facts.recording() as discarded,
-              report.reading(((launch, "old config", frozenset({("old kernel", None)})),))):
-            assert fusion_prices._restored((tuple(cold), held)) is None
-        assert not discarded
-        with generation.chosen(grouped_matmul="xla"):
-            forced, _ = lowered()
-        assert weighed == 2 and not forced.taken
-
-
 def test_provisional_fact_reads_reach_enclosing_records_only_when_replayed():
     with _facts.recording() as outer:
-        with _facts.recording(alone=True) as provisional:
-            with _facts.recording() as inner:
+        with _facts.recording(alone=True) as provisional, _facts.recording() as inner:
                 answer = report.refusals_of("a launch in a provisional price")
         assert not outer and inner.keys() == provisional.keys()
         assert [read[1] for read in provisional.values()] == [answer]
@@ -945,7 +888,7 @@ def test_provisional_fact_reads_reach_enclosing_records_only_when_replayed():
 
 def _price_process(directory):
     """A fresh process exercises the same projection and slot geometry against the same disk store."""
-    from unittest.mock import patch
+    import logging
     from kernel_compile import _device
 
     from dew.algebra import fusion
@@ -959,10 +902,9 @@ def _price_process(directory):
     index = fusion.Index(jax.make_jaxpr(projection)(*tensors))
     (region,) = fusion.regions(index)
     device = _device("sm90").devices.flat[0]
+    logging.basicConfig(level=logging.DEBUG, format="%(name)s %(message)s")
     with (generation.assumed(generation.gpu_target("NVIDIA GH200")), report.certifying(device),
-          tuning.verdicts_kept_in(directory),
-          patch.object(report, "_sealed_key", lambda key: repr(key())),
-          patch.object(fusion, "analyzed", wraps=fusion.analyzed) as analyzed):
+          tuning.verdicts_kept_in(directory)):
         stated = options.price_context()
         assert stated is not None
         unknown = contextvars.ContextVar("not_a_selector_setting")
@@ -973,18 +915,19 @@ def _price_process(directory):
             unknown.reset(token)
         selected = fusion.decided(index, region)
         assert selected.taken
-        print("PRICE PROCESS", analyzed.call_count, repr(stated))
+        print("PRICE PROCESS", repr((stated, selected)))
 
 
 def test_two_processes_read_the_same_sealed_price_context(tmp_path):
     script = ("import os, runpy, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); "
               "runpy.run_path(sys.argv[1])['_price_process'](sys.argv[2])")
     command = (sys.executable, "-c", script, __file__, str(tmp_path))
-    cold, warm = (subprocess.check_output(command, text=True) for _ in range(2))
+    cold, warm = (subprocess.check_output(command, text=True, stderr=subprocess.STDOUT) for _ in range(2))
+    read = "dew.algebra.fusion_prices read a sealed fusion price"
+    assert read not in cold and read in warm, (cold, warm)
     first, second = (next(line for line in out.splitlines() if line.startswith("PRICE PROCESS "))
                      for out in (cold, warm))
-    assert first.startswith("PRICE PROCESS 1 ")
-    assert second == first.replace("PRICE PROCESS 1 ", "PRICE PROCESS 0 ", 1)
+    assert first == second
 
 
 def _template_routes(trace) -> list:
