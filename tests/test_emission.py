@@ -795,6 +795,41 @@ def test_a_barriered_value_holds_its_operands_registers_and_dies_at_its_last_rea
     assert live(barriered=True) == live(barriered=False) == 64 * 128 // 128
 
 
+@pytest.mark.parametrize("barriered", [False, True])
+def test_a_call_handed_an_operand_and_its_alias_holds_one_value(barriered):
+    """A tile passed to a call twice, as itself or beside a barrier of it, and read last there, is one
+    value's registers its body frees inside (`_Counting.handed`, each dying owner handed once): the call's
+    sum written in place of its first operand holds one 64 x 128 fp32 tile, 64 registers a thread, either
+    way (the review of K01-97, row 14431: both positions handed, the body began at two copies)."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = staged[...]
+        other = lax.optimization_barrier(tile) if barriered else tile
+        staged[...] = jax.jit(lambda left, right: left + right)(tile, other)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
+def test_a_layout_cast_of_a_value_read_last_takes_its_registers():
+    """A loaded tile cast to the layout a product reads (`plgpu.layout_cast`), read no more, is held once:
+    the cast writes its operand's registers (`_in_place`), 64 a thread for a 64 x 128 fp32 tile, as an
+    mma.sync fragment's load and cast are one array (row 14187: an sm80 d128 forward's key slices read
+    twice)."""
+    def body(out_gmem, staged):
+        del out_gmem
+        staged[...] = plgpu.layout_cast(staged[...], plgpu.Layout.WGMMA) * 2.0
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
     """Two works side by side (`Work.__add__`, built past its `__init__`), every field of each drawn
     nonzero: each unit the two's sum, field by field as `dataclasses.fields(Work)` lists them, its span the
