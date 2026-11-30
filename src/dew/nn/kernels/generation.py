@@ -511,7 +511,12 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        # A warp's issue interval in a walk, 4.6 clocks on a GH200: M-NA-21's decode walk
                        # (Q16/K128, three stages, one warpgroup a program and one resident, one warp a
                        # scheduler) 345.1 us over its 75.66 us of issue slots, 4.56; M-FS-70's KDA intra
-                       # launch at two warps a scheduler 57% not issued, 2 / 0.43 = 4.65.
+                       # launch at two warps a scheduler 57% not issued, 2 / 0.43 = 4.65. Not a serial walk's at
+                       # two warps a scheduler or more (row 14308): the d64 forward's six arms of M-FS-121b
+                       # (64 x 64, 64 x 128 on three consumers and 64 x 256, causal and full; ncu) took their
+                       # tensor pipe's active cycles plus 1.21 to 1.29 clocks an instruction a scheduler, which
+                       # its serial price orders as measured, where this interval over two warps (2.3 slots an
+                       # instruction) priced the causal 64 x 256 walk above 64 x 128's, which ran 16% slower.
                        Multiprocessor(resident_threads=2048, resident_blocks=32, issue_interval=4.6),
                        vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
