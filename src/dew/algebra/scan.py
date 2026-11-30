@@ -1199,8 +1199,11 @@ def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.
     the state move: Mamba-3's chunked forward mode 1.54 to 1.56 times its token recurrence's error under the
     gate's unfused compile, the 0.12.1 pin). The side-by-side contraction is `_scaled_contract`'s own, so its
     scalar meets the first operand before its products. Its own derivative is its terms' taken apart
-    (`generation.symbolic_tangent`), so a held operand's zero direction never meets an infinite factor."""
+    (`generation.symbolic_tangent`), so a held operand's zero direction never meets an infinite factor. Terms
+    an Explicit mesh places apart at one operand (a direction split where its operand is whole) are taken
+    apart as well: laid side by side, the one array would need one placement of them."""
     from dew.nn.kernels import generation
+    from dew.nn.sharding import explicit_placement
 
     inputs, output = subscripts.split("->")
     axes = inputs.split(",")
@@ -1216,10 +1219,11 @@ def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.
         return sum(rule(*term) for term in terms(held, directions))
 
     def joined(held, directions):
-        laid = terms(held, directions)
+        slots = [[term[at] for term in terms(held, directions)] for at in range(len(axes))]
+        if any(len({explicit_placement(jax.typeof(part)) for part in slot}) > 1 for slot in slots):
+            return apart(held, directions)
         # Concatenated, not stacked: under vmap an Explicit split of one term's batch reaches the other's.
-        return beside(*(jnp.concatenate([term[at][..., None] for term in laid], axis=-1)
-                        for at in range(len(axes))))
+        return beside(*(jnp.concatenate([part[..., None] for part in slot], axis=-1) for slot in slots))
 
     def tangent(primals, tangents):
         out = joined(*primals)

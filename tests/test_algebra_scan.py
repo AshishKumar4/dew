@@ -2091,6 +2091,27 @@ def test_a_read_moving_its_reader_and_its_state_batches_its_directions_over_an_e
     assert out.shape == (2, 4) and out.sharding.spec[0] == "x", out.sharding
 
 
+def test_a_read_moving_its_reader_split_apart_from_its_state_keeps_each_terms_placement():
+    """The tangent of a read whose reader and state an Explicit mesh holds whole, along a reader direction
+    split over its keys and a whole state direction: its two terms placed apart are taken apart
+    (`scan._joint_tangent`), each its own contraction, where laid side by side the one array needed one
+    placement of both (JAX refuses to concatenate arrays placed apart)."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec, use_abstract_mesh
+
+    mesh = AbstractMesh((2,), ("x",), axis_types=(AxisType.Explicit,))
+    contract = scan._scaled_contract("j,ij->i", 1.0, None)
+
+    def laid(shape, *split):
+        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, PartitionSpec(*split)))
+
+    def tangent(reader, state, moved, along):
+        return jax.jvp(contract, (reader, state), (moved, along))[1]
+
+    with use_abstract_mesh(mesh):
+        out = jax.eval_shape(tangent, laid((4,)), laid((3, 4)), laid((4,), "x"), laid((3, 4)))
+    assert out.shape == (3,)
+
+
 DEPTHS = {"past the least normal": (2.0 ** 100, None), "past two normal factors": (2.0 ** 127, -58.375)}
 """The isolated write's size and its three gates (`isolated_draw`): about 2^100 through gates of -39 to -41
 (`e^-120`, past fp32's least normal, row 9660), or about 2^127 through three of -58.375 (`e^-175.125`, past
