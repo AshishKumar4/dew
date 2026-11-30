@@ -1456,7 +1456,11 @@ def _read(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     own equations alone keeps whole (row 6783: lm-moe's start certified and built two grouped launches of
     its forward, 7.9 s of its compile, which XLA then dropped)."""
     kept, _ = partial_eval.dce_jaxpr(jaxpr, used_outputs=True, instantiate=True)
-    return jaxpr.replace(eqns=kept.eqns)
+    # JAX reboxes even an unchanged body. Preserve its admitted key and equation provenance in that case.
+    before, after = jaxpr.eqns, kept.eqns
+    if len(before) == len(after) and all(old is new for old, new in zip(before, after, strict=True)):
+        return jaxpr
+    return jaxpr.replace(eqns=after)
 
 
 class _Span(NamedTuple):
