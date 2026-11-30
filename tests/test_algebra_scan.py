@@ -2055,6 +2055,42 @@ def test_a_rank_one_subnormal_read_keeps_the_explicit_value_axis():
     assert out.sharding == values.sharding
 
 
+def test_a_read_moving_its_reader_and_its_state_differentiates_its_tangent_along_one_alone():
+    """A read's tangent where both its reader and its state move, its terms' products summed as one
+    contraction (`scan._joint_tangent`), differentiated along its reader alone: its state's infinite value
+    meets no zero direction of the reader's held term (the reader's own derivative, `dH`, is 1)."""
+    contract = scan._scaled_contract("j,ij->i", 1.0, None)
+    state = jnp.full((1, 1), jnp.inf, jnp.float32)
+
+    def tangent(reader):
+        directions = (jnp.ones(1, jnp.float32), jnp.ones((1, 1), jnp.float32))
+        return jax.jvp(contract, (reader, state), directions)[1]
+
+    _, along = jax.jvp(tangent, (jnp.ones(1, jnp.float32),), (jnp.ones(1, jnp.float32),))
+    np.testing.assert_array_equal(along, [1.0])
+
+
+def test_a_read_moving_its_reader_and_its_state_batches_its_directions_over_an_explicit_split():
+    """The tangents of a read moving its reader and its state, batched over directions whose batch an
+    Explicit axis splits, its operands held whole: the batch stays split (`scan._joint_tangent` lays its
+    terms side by side so the held operands take the directions' split)."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec, use_abstract_mesh
+
+    mesh = AbstractMesh((2,), ("x",), axis_types=(AxisType.Explicit,))
+    contract = scan._scaled_contract("j,ij->i", 1.0, None)
+
+    def laid(shape, *split):
+        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, PartitionSpec(*split)))
+
+    def tangents(reader, state, readers, states):
+        return jax.vmap(lambda moved, along: jax.jvp(contract, (reader, state), (moved, along))[1])(
+            readers, states)
+
+    with use_abstract_mesh(mesh):
+        out = jax.eval_shape(tangents, laid((3,)), laid((4, 3)), laid((2, 3), "x"), laid((2, 4, 3), "x"))
+    assert out.shape == (2, 4) and out.sharding.spec[0] == "x", out.sharding
+
+
 DEPTHS = {"past the least normal": (2.0 ** 100, None), "past two normal factors": (2.0 ** 127, -58.375)}
 """The isolated write's size and its three gates (`isolated_draw`): about 2^100 through gates of -39 to -41
 (`e^-120`, past fp32's least normal, row 9660), or about 2^127 through three of -58.375 (`e^-175.125`, past
