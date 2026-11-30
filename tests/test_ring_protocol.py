@@ -891,6 +891,7 @@ def test_a_kernels_gathered_reads_touch_what_they_read():
     gather's rows are, either one's first cell, for the pick could be either, and never row 1, which the
     gather does not reach (of 839bb19de and 369d0ad7b, F1: each raised; of b0f3db894, F6: the tile whole
     passed)."""
+    from jax.experimental import pallas as pl
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     def body(rows_gmem, out_gmem, tile, empty):
@@ -1167,7 +1168,6 @@ def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaite
     it (an epilogue's): the kernel's copy precedes the work between them, its barrier's wait follows it, so
     the load's latency runs under that work (M-NG-48d: a GH200's gated down dX spent 65% of its samples
     awaiting side loads issued after its walk)."""
-    from jax.experimental import pallas as pl
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn import programs as program_walk
