@@ -263,7 +263,7 @@ def softmax_primal(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     primal = equation.params["call_jaxpr"].jaxpr
     traced_from = primal.debug_info
     if (traced_from is None or traced_from.func_name != "_softmax"
-            or f" at {_JAX_NN_SOURCE}:" not in traced_from.func_src_info):
+            or traced_from.func_filename != _JAX_NN_SOURCE):
         return None
     return primal
 
