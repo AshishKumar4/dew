@@ -202,10 +202,14 @@ class Walk(NamedTuple):
     def drawn(self, count: int, seed: int, dtype=None) -> tuple[jax.Array, jax.Array]:
         """The prior's `count` draws at `seed`, in `dtype` where given (a float64 walk from the float32 walk's
         draws widened, each step's innovations too, `_unit_noise`), and the key the walk's innovations
-        draw from."""
-        key = jax.random.PRNGKey(seed)
-        x_T = self.process.noise(jax.random.fold_in(key, 0), (count, *self.shape))
-        return (x_T if dtype is None else x_T.astype(dtype)), jax.random.fold_in(key, 1)
+        draw from (`innovations`)."""
+        x_T = self.process.noise(jax.random.fold_in(jax.random.PRNGKey(seed), 0), (count, *self.shape))
+        return (x_T if dtype is None else x_T.astype(dtype)), self.innovations(seed)
+
+    @staticmethod
+    def innovations(seed: int) -> jax.Array:
+        """The key a walk at `seed` draws its steps' innovations from, beside its prior's draws (`drawn`)."""
+        return jax.random.fold_in(jax.random.PRNGKey(seed), 1)
 
     def walking(self) -> Callable[[jax.Array, jax.Array], jax.Array]:
         """The walk as one program (`jax.jit`) of a prior's draws and a key, compiled once a shape and dtype,
@@ -258,7 +262,7 @@ def assert_walks_its_law(walk: Walk, count: int = 256):
     walking = walk.walking()
     with concurrent.futures.ThreadPoolExecutor(max_workers=WALKERS) as pool:
         still = pool.submit(walking, jnp.zeros((count, *walk.shape), jnp.float32),
-                            walk.drawn(count, LAW_SEEDS + 1)[1])
+                            walk.innovations(LAW_SEEDS + 1))
         first = pool.submit(_wide, walk, walking, count, LAW_SEEDS + 1)
         innovated = bool(np.any(np.asarray(still.result())))
         narrow = [pool.submit(lambda seed: np.asarray(walking(*walk.drawn(count, seed)), np.float64).ravel(),
