@@ -70,7 +70,7 @@ from dew.training.memory import (
     local_devices,
     memory_record,
     remat_admits,
-    remat_stated,
+    remat_stated as remat_stated_by,
     remat_topmost,
     rung_record,
     step_fits,
@@ -685,8 +685,14 @@ class StepCompiler[L, E]:
 
     def __init__(self, objective: Objective[L, E], links: Mapping[str, Link] | None,
                  ahead: AheadOfTime | None, phase_passes: PhasePasses[L, E], remat: Remat = "auto",
-                 executables: HeldExecutables | None = None):
+                 executables: HeldExecutables | None = None, *, remat_stated: bool | None = None):
         self.objective = objective
+        # Whether the run as configured set its own remat (`memory.remat_stated`), read once before any record
+        # moves the objective: a checkpoint's rung (`resume_rung`) or a saved plan the objective climbs to is
+        # Dew's own choice, never the run's pin, so a resume climbs past it as a first start does (row 14433:
+        # a resume from a checkpoint at `minimal_with_scan_and_conv` asked no rung above it and was refused).
+        # `remat_stated` given, the configured run's (a compiler made from another one's, `anew`).
+        self.remat_stated = remat_stated_by(objective) if remat_stated is None else remat_stated
         # What the step may recompute (`FitPolicy.remat`), which each search climbs its ladder within; a
         # later phase's planner takes the objective as a climb left it (`dew.training.ahead`).
         self.remat: Remat = remat
@@ -1056,7 +1062,8 @@ class StepCompiler[L, E]:
         """A compiler of this one's objective, links, step compiled ahead and pass counts, nothing planned:
         where a run lays its state out otherwise than the plans this one made were for
         (`dew.training.streaming.laid_start`), whose ladder climbs and plans read no step of that layout."""
-        return StepCompiler(self.objective, self._stated_links, self.ahead, self.phase_passes, self.remat)
+        return StepCompiler(self.objective, self._stated_links, self.ahead, self.phase_passes, self.remat,
+                            remat_stated=self.remat_stated)
 
     @property
     def unplaced(self) -> Planned | None:
@@ -1379,10 +1386,11 @@ class StepCompiler[L, E]:
             recorded = {**record(searched.rung, 'plan'), 'split': searched.split}
             source = "this process's search of the step"
         before = self.rung()
-        # Where the run was configured, before a record moves it: the ladder a frontier reads below its plan,
-        # and whether the run itself stated a remat policy (not one a saved plan climbed to).
+        # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
+        # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a
+        # checkpoint or a saved plan climbed to.
         origin = Rung.of(self.objective, self._xla_defaults, self._narrow, self._ns_group)
-        stated = remat_stated(self.objective)
+        stated = self.remat_stated
         if recorded is not None and not remat_admits(self.objective, record(recorded, 'plan'), self.remat):
             # A plan saved by a run of another policy (an ahead step's, a checkpoint's), which this one's
             # recomputation contradicts: searched afresh from where the run was configured.
