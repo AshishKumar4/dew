@@ -833,20 +833,29 @@ def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     return sub
 
 
+def _plain_descriptor(part) -> bool:
+    """An encoded aval cannot extend the life of an identity-bearing caller object."""
+    kind = type(part)
+    if kind is tuple:
+        return all(map(_plain_descriptor, part))
+    return kind in (str, int, float, bool, bytes, type(None))
+
+
 def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | None:
     if jaxpr.consts or jaxpr.constvars:
         return None
-    inner = jaxpr.jaxpr
-    if inner in _BODY_KEYS:
-        return _BODY_KEYS[inner]
     from dew.algebra.fusion import fit_body_owner
 
-    owner = fit_body_owner(inner)
+    original = jaxpr.jaxpr
+    inner = fit_body_owner(original)
+    if inner in _BODY_KEYS:
+        return _BODY_KEYS[inner]
+    if inner is not original and original in _BODY_KEYS:
+        known = _BODY_KEYS[original]
+        _BODY_KEYS[inner] = known
+        return known
     if cached_only:
-        return _BODY_KEYS.get(owner)
-    if owner is not inner and owner in _BODY_KEYS:
-        return _BODY_KEYS[owner]
-    inner = owner
+        return None
     try:
         made: _SubKey | None = _SubKey(*_body_digest(inner, in_process=True, reject_device=True))
     except _Unshareable:
@@ -1024,7 +1033,7 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
         if len(opaques) != before:
             return key
         spelled = repr(key).encode()
-        if shared is not None:
+        if shared is not None and _plain_descriptor(shape):
             shared[id(shape)] = shape, spelled
         plain_types[identity] = ordinal = descriptor(spelled)
         return ordinal
