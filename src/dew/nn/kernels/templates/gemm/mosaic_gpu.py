@@ -1943,12 +1943,16 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles
                   parts=(prologue, gather), rewritten=rewrites(family, k_major, unstaged))
     group_sizes = group_sizes.astype(jnp.int32)
     out_dtype = jnp.dtype(out_dtype)
+    # A group's steps from its own first row (`boundaries.step_origin`), a split's runs' too.
+    origin = step_origin(family, row_unit(family, lhs.dtype), block_k,
+                         whole=k_major or step_scales is not None, sides=prologue_operands,
+                         sides_axes=prologue_axes)
     if tiles.splits > 1:
         return _tgmm_split(lhs, rhs, group_sizes, (g, m, n), tiles=tiles, out_dtype=out_dtype,
                            multiprocessors=multiprocessors, interpret=interpret, prologue=prologue,
                            prologue_operands=prologue_operands, prologue_axes=prologue_axes,
                            exact_sums=exact_sums, gather=gather, dense=dense, registers=registers,
-                           shared=shared)
+                           shared=shared, origin=origin)
     # Dew: the rows padded to a multiple of 8, as `gmm`'s, past every group; to whole row blocks where the
     # family's loads read past an operand unpredicated (its last group's last block). A table is padded to
     # whole row blocks always, a pad reading row 0 of its operand, which stays as it is: its producer reads
@@ -1961,11 +1965,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles
     row_axis = 1 if k_major else 0
     lhs, rhs = (rows_padded(operand, row_axis, multiple) if table is None else operand
                 for operand, table in zip((lhs, rhs), tables, strict=True))
-    # A group's steps from its own first row (`boundaries.step_origin`), each table entry a step reads past
-    # the last group's end within the table's extent.
-    origin = step_origin(family, row_unit(family, lhs.dtype), block_k,
-                         whole=k_major or step_scales is not None, sides=prologue_operands,
-                         sides_axes=prologue_axes)
+    # Each table entry a step reads past the last group's end within the table's extent.
     tables = tuple(
         None if table is None else _row_table(table, operand.shape[row_axis],
                                               axes.whole(table.shape[0], math.lcm(8, block_k))
@@ -2006,19 +2006,16 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles
 
 def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype, multiprocessors: int,
                 interpret, prologue, prologue_operands: tuple, prologue_axes: tuple, exact_sums: bool, gather,
-                dense: bool, registers: int | None, shared: int | None) -> jax.Array:
+                dense: bool, registers: int | None, shared: int | None, origin: int) -> jax.Array:
     """Dew: `tgmm` at a split tile (`Tiles.splits`, `shape` its groups, depth and width): each group's rows in
-    `splits` runs of whole steps from the group's first step (`boundaries.step_origin`), the first and last
-    clipped to its rows, each run a group of its own, its fp32 partial summed after. The operands go as they
-    came, the run's call padding them (a padded table and its ungathered operand would meet at two row
-    counts). An exact sum's runs sum exactly too, and their partials by IEEE adds in the runs' order: a
-    reassociation of IEEE sums, which the exact-sum contract (`templates.product.promoted`) allows, where the
-    tensor cores' truncating adds are what it rules out."""
+    `splits` runs of whole steps from the group's first step (at `origin`, the launch's
+    `boundaries.step_origin`), the first and last clipped to its rows, each run a group of its own, its fp32
+    partial summed after. The operands go as they came, the run's call padding them (a padded table and its
+    ungathered operand would meet at two row counts). An exact sum's runs sum exactly too, and their partials
+    by IEEE adds in the runs' order: a reassociation of IEEE sums, which the exact-sum contract
+    (`templates.product.promoted`) allows, where the tensor cores' truncating adds are what it rules out."""
     g, m, n = shape
-    family = family_of(tiles, lhs.dtype)
-    sliced = row_tiles.sliced(group_sizes, tiles.block_k, tiles.splits,
-                              step_origin(family, row_unit(family, lhs.dtype), tiles.block_k, whole=False,
-                                          sides=prologue_operands, sides_axes=prologue_axes))
+    sliced = row_tiles.sliced(group_sizes, tiles.block_k, tiles.splits, origin)
     # A side operand by group follows its group into each of its runs: its value repeated a run each, in
     # the runs' group-major order, so a run's group reads its own group's (`axes.at_group`, modulo the
     # side's groups, as a stacked layer's call numbers them).
