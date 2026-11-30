@@ -60,7 +60,7 @@ from test_recurrence_chunk import (
 )
 from upstream_support import upstream_arm
 
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.selection import KernelRefused
 from dew.parity import MOST_SEEDS
 from dew.parity_stages import REDRAW
@@ -101,7 +101,7 @@ def _fla(named: dict[str, str], leaves: dict, cotangents: tuple, starts) -> dict
 def _mamba(named: dict[str, str], leaves: dict, cotangents: tuple, starts) -> dict:
     """mamba_ssm's own scan on stacked draws (`mamba_side`), in the chunks the cell's call takes."""
     del named
-    return mamba_side(leaves, cotangents, starts, recurrence_chunk.CHUNK_SIZE)
+    return mamba_side(leaves, cotangents, starts, recurrence.CHUNK_SIZE)
 
 
 UPSTREAMS = {"fla": _fla, "mamba_ssm": _mamba}

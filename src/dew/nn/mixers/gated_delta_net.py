@@ -39,7 +39,7 @@ class GatedDeltaNetMixer(MixerBase):
     def build(self, ctx: MixerContext):
         if not ctx.causal:
             raise ValueError("gated_delta_net requires causal=True; its recurrence has no bidirectional mode")
-        from dew.nn.kernels.recurrence_chunk import CHUNK_SIZE
+        from dew.nn.kernels.recurrence import CHUNK_SIZE
         from dew.nn.linear import GatedDeltaNet
 
         return functools.partial(

@@ -90,15 +90,17 @@ def covering(axes: Mapping[str, Sequence], admits: Callable[[dict], bool] | None
 
 # --- a scenario's runs, each in a fresh process ------------------------------------------------------------
 
-def fresh_process(module: str, devices: int) -> Primed:
+def fresh_process(module: str, devices: int, *imported: str) -> Primed:
     """A fresh process that sees `devices` CPU devices (`process_support.device_flags`, the one way a worker
-    of the suite sets its count), started now with Dew and `module` imported, waiting for the call of one of
-    `module`'s functions (`in_fresh_process`): a process started ahead of its call imports beside the runs
-    before it. A run's device count is its process's, fixed as its backend opens. Dew is imported first, as
-    `dew train` imports it, so a run whose record asks XLA for flags this process lacks runs the process
-    again with them before jaxlib loads (`_devices.hold_xla_flags`); faulthandler prints a native crash's
-    Python stacks, as the suite's other workers do (`process_support.worker_env`)."""
-    return Primed(f"import json, sys\nimport dew\nimport {module}\n",
+    of the suite sets its count), started now with Dew, `module` and the modules its call reads (`imported`)
+    imported, waiting for the call of one of `module`'s functions (`in_fresh_process`): a process started
+    ahead of its call imports beside the runs before it. A run's device count is its process's, fixed as its
+    backend opens. Dew is imported first, as `dew train` imports it, so a run whose record asks XLA for flags
+    this process lacks runs the process again with them before jaxlib loads (`_devices.hold_xla_flags`);
+    faulthandler prints a native crash's Python stacks, as the suite's other workers do
+    (`process_support.worker_env`)."""
+    imports = "".join(f"import {name}\n" for name in (module, *imported))
+    return Primed(f"import json, sys\nimport dew\n{imports}",
                   f"print(json.dumps(getattr({module}, sys.argv[1])(*json.loads(sys.argv[2]))))",
                   flags=device_flags(devices), platforms="cpu", variables={"PYTHONFAULTHANDLER": "1"})
 
@@ -300,10 +302,13 @@ def cached(cache: str, module: str, function: str, *arguments) -> dict:
             "drawn": [str(drawn.dtype), list(drawn.shape), hashlib.sha256(drawn.tobytes()).hexdigest()]}
 
 
-def sampling_process() -> Primed:
-    """A fresh process for a sampling of a repeated run (`assert_samples_from_its_cached_programs`), started
-    now (`fresh_process`)."""
-    return fresh_process("scenario_contract", 1)
+def sampling_process(module: str) -> Primed:
+    """A fresh process for a sampling of a repeated run by `module`'s function
+    (`assert_samples_from_its_cached_programs`), started now with `module` imported beside the harness
+    (`fresh_process`), so its import runs beside the runs before the call too (train 1536's F5: primed with
+    the harness alone, the entry module was imported once the call came). Its compiles are counted from the
+    call on, as before (`cached`): importing a module compiles none of its sampling's programs."""
+    return fresh_process("scenario_contract", 1, module)
 
 
 def assert_samples_from_its_cached_programs(module: str, function: str, *arguments, root: Path,
@@ -315,7 +320,7 @@ def assert_samples_from_its_cached_programs(module: str, function: str, *argumen
     and draws what the first drew, bit for bit. The second's process starts beside the first's sampling, its
     imports run while the first samples."""
     cache = str(root / "sampling-cache")
-    with sampling_process() if first is None else first as ahead, sampling_process() as after:
+    with sampling_process(module) if first is None else first as ahead, sampling_process(module) as after:
         filled, repeated = (in_fresh_process("scenario_contract", 1, "cached", cache, module, function,
                                              *arguments, process=process) for process in (ahead, after))
     assert filled["counts"]["train/cache_misses"] > 0, filled["counts"]

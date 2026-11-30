@@ -39,7 +39,6 @@ from dew.nn.kernels.templates.attention import (
     DQ_GRADS,
     NATURAL,
     TILED,
-    AttentionLaunch,
     BackwardRows,
     Gradients,
     Hooks,
@@ -57,6 +56,7 @@ from dew.nn.kernels.templates.attention import (
     prologues_taken,
     walked_initial,
 )
+from dew.nn.kernels.templates.attention_launch import AttentionLaunch
 from dew.nn.kernels.templates.attention_mosaic_backward import _launch_backward
 from dew.nn.kernels.templates.attention_mosaic_coop import _coop_allocations
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
