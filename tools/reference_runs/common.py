@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from reference_source import loaded
+from reference_source import loaded, package
 from trace_window import kernel_category, kernel_totals
 
 SOURCE = Path(__file__).resolve().parents[2] / "src" / "dew"
@@ -38,7 +38,8 @@ EVIDENCE = Path(os.environ.get(
 
 
 # Dew's host-only records and target table, read without its backend import policy.
-gpu_target = loaded("dew_gpu_targets", SOURCE / "nn/kernels/generation.py").gpu_target
+package("dew_gpu_targets", SOURCE / "nn/kernels")
+from dew_gpu_targets.generation import gpu_target
 if TYPE_CHECKING:
     from dew.telemetry.workload import WorkloadWork
 else:
