@@ -1248,7 +1248,8 @@ def test_chunked_moments_handles_narrow_float16_and_bfloat16_inputs(dtype, mode)
 
     def draw_weighted(seed):
         rng = np.random.default_rng([9041, seed])
-        return ((10.0 + rng.standard_normal(shape)).astype(dtype), rng.uniform(0.25, 2.0, shape).astype(dtype))
+        return ((10.0 + rng.standard_normal(shape)).astype(dtype),
+                rng.uniform(0.25, 2.0, shape).astype(dtype))
 
     def draw_masked(seed):
         rng = np.random.default_rng([9042, seed])
@@ -1259,7 +1260,8 @@ def test_chunked_moments_handles_narrow_float16_and_bfloat16_inputs(dtype, mode)
     def draw_cov(seed):
         rng = np.random.default_rng([9043, seed])
         return ((10.0 + rng.standard_normal(shape)).astype(dtype),
-                (-5.0 + rng.standard_normal(shape)).astype(dtype), rng.uniform(0.25, 2.0, shape).astype(dtype))
+                (-5.0 + rng.standard_normal(shape)).astype(dtype),
+                rng.uniform(0.25, 2.0, shape).astype(dtype))
 
     weighted = functools.partial(moments.chunked_moments, tile=4, mode=mode)
     covariance = functools.partial(moments.chunked_covariance, tile=4, mode=mode)
@@ -2058,29 +2060,36 @@ def _direct_moment_forms(x, mode):
     return evaluate
 
 
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize(("values", "weights", "direction", "expected"), [
+ZERO_WEIGHT_CASES = (
     ([0.0, 2.0], [1.0, 0.0], [0.0, 1.0], (2.0, 4.0)),
     ([10.0, 12.0], [1.0, 0.0], [0.0, 1.0], (2.0, 4.0)),
     ([2.0 ** 70, 2.0 ** 70], [1.0, 0.0], [0.0, 1.0], (0.0, 0.0)),
     ([2.0 ** 70, 2.0 ** 70], [0.0, 1.0], [1.0, 0.0], (0.0, 0.0)),
     ([3.0, 5.0], [0.0, 0.0], [1.0, 2.0], (13.0, 59.0)),
-], ids=["one-zero", "shifted", "large-right-zero", "large-left-zero", "all-zero"])
-def test_direct_weighted_moment_forms_keep_zero_weight_jvp(mode, values, weights, direction, expected):
-    x, w, dw = (jnp.asarray([row], jnp.float32) for row in (values, weights, direction))
-    _, (dm, dv) = jax.jvp(_direct_moment_forms(x, mode), (w,), (dw,))
-    np.testing.assert_array_equal(dm, [expected[0]])
-    np.testing.assert_array_equal(dv, [expected[1]])
+)
 
 
 @pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize("weights", [[1.0, 0.0], [0.0, 1.0]], ids=["right-zero", "left-zero"])
-def test_direct_weighted_variance_pullback_is_zero_at_equal_large_values(mode, weights):
-    x = jnp.full((1, 2), 2.0 ** 70, jnp.float32)
-    w = jnp.asarray([weights], jnp.float32)
-    evaluate = _direct_moment_forms(x, mode)
-    dw = jax.grad(lambda q: evaluate(q)[1].sum())(w)
-    np.testing.assert_array_equal(dw, np.zeros((1, 2), np.float32))
+def test_direct_weighted_moment_forms_keep_zero_weight_jvp(mode):
+    @jax.jit
+    def verify(x, w, dw):
+        return jax.jvp(_direct_moment_forms(x, mode), (w,), (dw,))[1]
+
+    for values, weights, direction, expected in ZERO_WEIGHT_CASES:
+        x, w, dw = (np.asarray([row], np.float32) for row in (values, weights, direction))
+        np.testing.assert_array_equal(verify(x, w, dw), np.asarray(expected, np.float32)[:, None])
+
+
+@pytest.mark.parametrize("mode", ["walk", "merge"])
+def test_direct_weighted_variance_pullback_is_zero_at_equal_large_values(mode):
+    @jax.jit
+    def verify(x, w):
+        evaluate = _direct_moment_forms(x, mode)
+        return jax.grad(lambda q: evaluate(q)[1].sum())(w)
+
+    x = np.full((1, 2), 2.0 ** 70, np.float32)
+    for weights in ([1.0, 0.0], [0.0, 1.0]):
+        np.testing.assert_array_equal(verify(x, np.asarray([weights], np.float32)), np.zeros_like(x))
 
 
 def test_chunked_covariance_balances_unequal_scales():
