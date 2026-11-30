@@ -1559,6 +1559,11 @@ def _price_state(value):
     """Only typed selector data; an unknown extension value or a callable cannot name a store entry."""
     if value is jax_config.config_ext.unset:
         return ("jax unset",)
+    if type(value) is object:
+        from tokamax._src.config import _DEFAULT
+
+        if value is _DEFAULT:
+            return ("tokamax default",)
     if value is None or type(value) in (bool, int, float, str):
         return value
     if isinstance(value, enum.Enum):
