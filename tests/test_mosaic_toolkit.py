@@ -28,6 +28,7 @@ from dew.nn.kernels.templates import (
     mosaic,
     mosaic_sm80,
     outputs,
+    persistent,
     product,
     resources,
     rings,
@@ -2461,3 +2462,19 @@ def test_a_staged_outputs_launch_states_its_cost():
                   if "cost_estimate" in equation.params]
     assert (estimate.bytes_accessed, estimate.flops, estimate.transcendentals) == (stored, 0, 0)
 
+
+
+def test_a_tiles_segments_refuse_one_ending_before_it_starts():
+    """A tile walk's segments take its steps in order, each once (`persistent.segmented`): adjacent ones whose
+    middle ends before it starts (`[0, 2), [2, 1), [1, 2)`, steps 1 and 2 taken twice) are refused, as one of
+    known bounds ending before its start among segments a trace bounds is (Train 1536's review, F2); ones in
+    order stand."""
+    def step(*_):
+        return None
+
+    with pytest.raises(ValueError):
+        persistent.segmented(((step, 0, 2), (step, 2, 1), (step, 1, 2)), 2)
+    with pytest.raises(ValueError):
+        jax.make_jaxpr(lambda steps: persistent.segmented(((step, 0, 3), (step, 3, 1), (step, 1, steps)),
+                                                          steps))(jnp.int32(4))
+    assert persistent.segmented(((step, 0, 1), (step, 1, 2)), 2) == ((step, 0, 1), (step, 1, 2))
