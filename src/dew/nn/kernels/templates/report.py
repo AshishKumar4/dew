@@ -429,6 +429,15 @@ def _named(name: str | None, model: "RegisterModel | None") -> str | None:
     return launch_name(kernel, own)
 
 
+def named_here(name: str) -> bool:
+    """Whether `name` is a kernel's name `named` gave in this process: its digest the one of a launch's
+    identity, the part of its config its kernel's emission reads and its form, which the kernel's body is
+    traced from."""
+    _, digest = kernel_of(name)
+    with _GUARD:
+        return digest is not None and digest in _LAUNCHES
+
+
 def launch_metadata() -> bytes:
     """The launch tracing (`launching`) as its kernels' calls carry it beside their names (`named`): its
     digest, a Mosaic GPU call's caller metadata (`plgpu.CompilerParams.metadata`, kept in its compiled call's
