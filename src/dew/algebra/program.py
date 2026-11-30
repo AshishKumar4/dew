@@ -420,10 +420,9 @@ def _declared(
     proven: tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]] | None,
     eq_origins: Sequence[jcore.Var] = (),
 ) -> dict[int, terms.Proven]:
-    proven internal equation outputs at `len(invars) + eq_idx`): each as the enclosing program proves it
-    (`fusion.proven_ranges`), so multi-hop proofs whose origin lies outside `WINDOW`
-    (`_held`), so multi-hop proofs whose origin lies outside `WINDOW` (e.g. `_SoftmaxTrack` across
-    `reduce_max -> sub -> exp -> reduce_sum`) stay proven inside the window."""
+    """What the window's inputs and internal equations hold: input positions, then equation positions.
+    The enclosing program's range proofs survive even when their origin is outside this window (e.g.
+    a softmax's reduce_max -> sub -> exp -> reduce_sum)."""
     declared: dict[int, terms.Proven] = {}
     if proven is None:
         return declared

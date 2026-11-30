@@ -723,7 +723,6 @@ def _entrywise_places(index: fusion.Index) -> frozenset[int]:
     """Places of single-output, barrier-free elementwise equations (`_entrywise_eqn`), cached on `index`."""
     if index.analysis.entrywise is None:
         barriers = _barriers(index)
-        barriers = _barriers(index)
         index.analysis.entrywise = frozenset(
             place for place, equation in enumerate(index.jaxpr.eqns)
             if place not in barriers and _entrywise_eqn(equation))
