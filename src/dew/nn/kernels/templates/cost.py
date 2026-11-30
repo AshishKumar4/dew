@@ -65,9 +65,7 @@ class Stated:
     warpgroup's walk takes (`segments`, in the order its body walks them, each an equal run of its loops: a
     causal walk's tiles it sees whole, then its masked ones, `emission.Emitted.stepped`), None where its
     loops step alike, their mean (row 14308: a causal forward's masked loop, a step in 32 of its walk, was
-    counted as half of it); and the issue slots its walks' own control takes beside its body's arithmetic
-    and products (`control`, `Work.control`: its family's measured instructions a step,
-    `mosaic.Family.step_control`, every walking warp's and its producer's), None where unmeasured."""
+    counted as half of it)."""
 
     steps: float
     bytes_accessed: int | None = None
@@ -75,7 +73,6 @@ class Stated:
     tiles: float | None = None
     issued: float | None = None
     segments: tuple[float, ...] | None = None
-    control: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -264,11 +261,12 @@ class Work:
     control: float = 0.0
     """The instructions a body's warps issue that compute on no unit `units` prices, a lane's slot each (32 a
     warp's instruction), issue slots alone (`issued`): a warpgroup product's tensor-core instructions, each of
-    its warps issuing each (`emission._product`), and its walks' own control, their loops', their rings'
-    waits and arrivals and their products' fences, descriptors and waits, as a launch states it
-    (`Stated.control`; row 14308: a GH200 forward's consumer warp issued 79 of them a step beside its 16
-    HGMMAs, M-NA-41's executed SASS), and its reductions into global memory, whose L2 requests are their own
-    unit's (`global_reductions`)."""
+    its warps issuing each (`emission._product`), and its walks' own control, their loops' trips, their
+    rings' waits and arrivals, their copies and their products' calls, descriptors and waits, each primitive's
+    instructions as its architecture lowers it (`generation.Control`, `emission._Counting.controlled`; row
+    14322: a GH200 forward's consumer warp issued 66 to 83 of them a step beside its arithmetic and HGMMAs,
+    M-FS-121b's executed SASS), and its reductions into global memory, whose L2 requests are their own unit's
+    (`global_reductions`)."""
     chains: tuple[Chain, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
 
     def __add__(self, other: "Work") -> "Work":

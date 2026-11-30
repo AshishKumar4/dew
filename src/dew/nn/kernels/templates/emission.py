@@ -257,9 +257,11 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
               for at, var in enumerate(body.invars)]
     kernel = forms in _KERNEL_FORMS.values()
+    architecture = generation.lowering_architecture() if kernel else None
     shared = _Shared(forms, _Arrivals(), layouts(body) if kernel else {}, issued, cluster,
                      congruent=provenance.congruences(body) if kernel else {},
-                     indexed=provenance.indexed(body, _ELEMENTWISE) if kernel else frozenset())
+                     indexed=provenance.indexed(body, _ELEMENTWISE) if kernel else frozenset(),
+                     control=None if architecture is None else architecture.control)
     # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
     places: list[dict[Hashable, int]] = [
         {**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
@@ -375,6 +377,9 @@ class _Shared:
     indexed: frozenset = frozenset()
     """Its arrays its threads' places and constants alone decide (`provenance.indexed`): no registers'
     array (`_words`)."""
+    control: generation.Control | None = None
+    """Its control primitives' instructions a warp as its kernel's architecture lowers them
+    (`Architecture.control`, `_Counting.controlled`); None where unmeasured, or for no Mosaic GPU kernel."""
     expansions: dict[int, tuple] = dataclasses.field(default_factory=dict)
     touched: set[int] = dataclasses.field(default_factory=set)
 
@@ -551,6 +556,12 @@ _PRODUCTS = frozenset({gpu.wgmma_ref_p, gpu.tcgen05_mma_p})
 
 _COPIES = frozenset({gpu.copy_gmem_to_smem_p, gpu.copy_smem_to_gmem_p})
 """Copies between device and shared memory (`_copied`)."""
+
+_CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p,
+                       gpu.wgmma_accumulator_store_p, gpu.commit_smem_p})
+"""Synchronization that moves and computes nothing whose lowering issues instructions its architecture states
+(`Control`, `_Counting.controlled`): its waits, arrivals, product waits and accumulator reads and stores, and
+fences of shared memory."""
 
 _TO_TENSOR_MEMORY = frozenset({gpu.async_copy_smem_to_tmem_p, gpu.async_copy_scales_to_tmem_p})
 """Copies from shared into tensor memory, a block-scaled product's scales among them
@@ -762,12 +773,25 @@ def _columns(equation) -> float:
 
 def _shape(equation) -> tuple[int, int, int]:
     """A tensor-core product's `m, n, k`: its accumulator `[m, n]` and its left operand `[m, k]` as their
-    transforms read them (the trailing `*_transforms_tree` leaves of its operands)."""
+    transforms read them (the trailing `*_transforms_tree` leaves of its operands, `_transforms`)."""
+    trees, split = _transforms(equation)
     avals = [variable.aval for variable in equation.invars]
+
+    def leaves(name: str) -> list:
+        return [atom.aval for atom in split.get(name, ())]
+
+    m, n = _logical(avals[0], trees.get("acc_transforms_tree"), leaves("acc_transforms_tree"))[-2:]
+    k = _logical(avals[1], trees.get("a_transforms_tree"), leaves("a_transforms_tree"))[-1]
+    return m, n, k
+
+
+def _transforms(equation) -> tuple[dict, dict]:
+    """A tensor-core product's operands' transforms: each `*_transforms_tree` by its name, and its leaves (the
+    equation's trailing operands, in `_TRANSFORMS`' order) by the same name."""
     names = sorted(name for name in equation.params if name.endswith("_transforms_tree"))
     trees = {name: equation.params[name] for name in names}
     held = sum(tree.num_leaves for tree in trees.values() if tree is not None)
-    leaves = avals[len(avals) - held:]
+    leaves = equation.invars[len(equation.invars) - held:]
     split, at = {}, 0
     order = [name for name in _TRANSFORMS if name in trees]
     if set(order) != set(names):
@@ -775,9 +799,26 @@ def _shape(equation) -> tuple[int, int, int]:
     for name in order:
         count = 0 if trees[name] is None else trees[name].num_leaves
         split[name], at = leaves[at:at + count], at + count
-    m, n = _logical(avals[0], trees.get("acc_transforms_tree"), split.get("acc_transforms_tree", ()))[-2:]
-    k = _logical(avals[1], trees.get("a_transforms_tree"), split.get("a_transforms_tree", ()))[-1]
-    return m, n, k
+    return trees, split
+
+
+def _called(equation, control: generation.Control, picked: Callable[[Sequence], bool]) -> float:
+    """A warpgroup product's call's instructions a warp past its own (`Control.product`) and its tensor
+    instructions (`_product`): each operand it reads from shared memory (a ref; a register operand none) its
+    step to each of the call's further instructions (`Control.advance`) and, where a ring's slot a walk's
+    counter picks holds it (`picked` of its transforms' leaves), its descriptor formed (`Control.descriptor`;
+    one a walk holds whole is formed once, outside its loop); a call 256 columns wide its assembler's no-ops
+    (`Control.wide`)."""
+    _, n, k = _shape(equation)
+    _, split = _transforms(equation)
+    dtype = equation.invars[1].aval.dtype
+    instructions = -(-n // 256) * -(-k * jnp.dtype(dtype).itemsize // 32)
+    issued = control.wide * -(-n // 256) if n >= 256 else 0.0
+    for operand, name in ((equation.invars[1], "a_transforms_tree"), (equation.invars[2], "b_transforms_tree")):
+        if isinstance(operand.aval, state_types.AbstractRef):
+            issued += (instructions - 1) * control.advance
+            issued += control.descriptor if picked(split.get(name, ())) else 0.0
+    return issued
 
 
 def _ring_depth(barrier: jax_core.Var) -> int:
@@ -1077,8 +1118,7 @@ class _Counting:
         last = {atom: at for at, equation in enumerate(equations) for atom in equation.invars
                 if isinstance(atom, jax_core.Var)}
         last.update((atom, len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
-        threads = inline_work.WARP if self.lanes is not None else resources.THREADS
-        words = functools.partial(_words, laid=self.shared.laid, threads=threads, indexed=self.shared.indexed)
+        words = functools.partial(_words, laid=self.shared.laid, threads=self.threads, indexed=self.shared.indexed)
         around = self.around
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates.
         allocated, self.allocated = self.allocated, 0
@@ -1160,8 +1200,7 @@ class _Counting:
         lanes its operand's layout spreads it over where its provenance names that layout (`_butterfly`)."""
         layout = self.shared.laid.get(equation.invars[0]) if equation.primitive in _REDUCTIONS else None
         if isinstance(layout, fragments.TiledLayout):
-            threads = inline_work.WARP if self.lanes is not None else resources.THREADS
-            reduced = _laid_reduction(layout, equation.invars[0].aval, equation.params["axes"], threads,
+            reduced = _laid_reduction(layout, equation.invars[0].aval, equation.params["axes"], self.threads,
                                       equation.primitive, generation.lowering_capability())
             if reduced is not None:
                 return reduced
@@ -1240,12 +1279,12 @@ class _Counting:
         if primitive in _ARITHMETIC:
             self.add(self.computed(equation))
         elif primitive in _PRODUCTS:
-            self.add(_product(equation))
+            self.add(_product(equation) + self.controlled(equation))
         elif primitive is gpu.mma_p:
             acc, lhs = equation.invars[0].aval, equation.invars[1].aval
             self.add(_tensor(lhs.dtype, 2 * acc.shape[0] * acc.shape[1] * lhs.shape[1]))
         elif primitive in _COPIES:
-            self.add(self.copy(equation, values))
+            self.add(self.copy(equation, values) + self.controlled(equation))
         elif primitive in _TO_TENSOR_MEMORY:
             self.add(Work(shared_bytes=_smem_to_tmem_bytes(equation)))
         elif primitive is tpu.dma_start_p:
@@ -1275,12 +1314,52 @@ class _Counting:
             return self.marked(params, values, given)
         elif (expanded := self.expanded(equation)) is not None:
             return self.expansion(*expanded, values, given)
+        elif primitive in _CONTROLS:
+            self.add(self.controlled(equation))
         elif primitive not in _FREE:
             raise Unpriced(f"no rule prices {primitive} in a kernel's body")
         # An access of the launch's buffers (each of its own operations above, a region's run within it): a
         # copy's either way, a load's, a store's, a ref's read or swap, an atomic update's, a TPU copy's.
         self.shared.touched.update(value.at for value in values if isinstance(value, _Buffer))
         return unknown
+
+    def controlled(self, equation) -> Work:
+        """A control primitive's instructions as its kernel's architecture lowers them (`Control`,
+        `_Shared.control`), every warp of the role issuing them (`Work.control`): a barrier wait's, its
+        ring slot's turn beside it where a walk's counter picks the slot (`picked`); an arrival's; a
+        warpgroup product's wait's or its accumulator's read's; a call's (`_called`) or its accumulator's
+        store's; a TMA copy's, a load's or a store's; a fence of shared memory's writes. None where the
+        architecture states no lowering, or for another primitive."""
+        control, primitive = self.shared.control, equation.primitive
+        if control is None:
+            return Work()
+        if primitive is gpu.barrier_wait_p:
+            issued = control.wait + (control.turn if self.picked(equation.invars[1:]) else 0.0)
+        elif primitive is gpu.barrier_arrive_p:
+            issued = control.arrival
+        elif primitive in (gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p):
+            issued = control.retire
+        elif primitive is gpu.wgmma_accumulator_store_p:
+            issued = control.product
+        elif primitive is gpu.wgmma_ref_p:
+            issued = control.product + _called(equation, control, self.picked)
+        elif primitive in _COPIES:
+            issued = control.copy
+        elif primitive is gpu.commit_smem_p:
+            issued = control.commit
+        else:
+            return Work()
+        return Work(control=issued * self.threads)
+
+    @property
+    def threads(self) -> int:
+        """The threads of its role: a warp's lanes in a warp's body (`lanes`), else a warpgroup's."""
+        return inline_work.WARP if self.lanes is not None else resources.THREADS
+
+    def picked(self, atoms: Sequence) -> bool:
+        """Whether `atoms`, a ref's transforms' leaves, pick its place by a value the program does not hold
+        constant (`static`): a ring's slot a walk's counter turns."""
+        return any(isinstance(atom, jax_core.Var) and atom not in self.static for atom in atoms)
 
     def atomic(self, equation, values: list) -> Work:
         """An atomic update (an add into a sum other programs or roles add to): into shared memory
@@ -1418,6 +1497,9 @@ class _Counting:
                               hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
                               issuing=self.issuing, around=self.around)
             trial.run(body, inputs, static=static)
+            if (control := self.shared.control) is not None:
+                # Its back edge, a trip's branch (`Control.trip`).
+                trial.add(Work(control=control.trip * trial.threads))
             self.peak = max(self.peak, trial.peak)
             if landing:
                 self.shared.arrivals.left(trial.landing)
@@ -2133,8 +2215,8 @@ def launch_work(kernel, stated: Stated) -> Work:
     times and the rest each program's (`Emitted.issued`), the work under a consumer's share's issue at the
     share of the steps that issue (`Stated.issued`), its compulsory bytes its device's (those it states,
     else each buffer it touches once) and the bytes its copies read past each buffer's whole its L2's
-    (`Work.l2_bytes`), its span the steps its longest program walks (`Stated.longest`, else their mean), its
-    walks' control where it states it (`Stated.control`), and one kernel. Its cost estimate's (`_estimate`)
+    (`Work.l2_bytes`), its span the steps its longest program walks (`Stated.longest`, else their mean), and
+    one kernel. Its cost estimate's (`_estimate`)
     and a step's price (`work_of`, `attention_decode.priced_step`) alike."""
     return _launched(kernel, stated)[0]
 
@@ -2192,10 +2274,7 @@ def _launched(kernel, stated: Stated) -> "Launched":
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); another backend's unknown.
     mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in _KERNEL_FORMS.values()
-    # Its walks' own control as it states it (`Stated.control`), every walking warp's and its producer's,
-    # beside what its body issues.
-    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing),
-                                        control=work.control + (stated.control or 0.0)),
+    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
                     _warps(counted) if mosaic else 0.0, counted.live)
 
 
