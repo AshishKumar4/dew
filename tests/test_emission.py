@@ -1570,9 +1570,9 @@ def test_a_walks_issue_latency_follows_the_warps_its_steps_spread_over():
 
 def test_a_launch_states_the_residency_its_plan_compiled_it_for():
     """A Mosaic GPU launch compiled for two programs a multiprocessor (`mosaic.compiler_params(resident=2)`,
-    its `min_blocks_per_sm`) states it (`emission.resident_of`), and a program's launches price at it by
-    default (`emission.launches_seconds`): a grid of two programs a GH200 multiprocessor, issue-bound, prices
-    as one wave of two, apart from two waves of one; one compiled for none states one (row 4123: the KDA
+    its `min_blocks_per_sm`) states it (`emission.resident_of`), at which its launch prices
+    (`cost.launch_seconds`): a grid of two programs a GH200 multiprocessor, issue-bound, prices as one wave
+    of two, apart from two waves of one; one compiled for none states one (row 4123: the KDA
     recurrence's launches priced at one resident where their plans ran two, M-FS-73b's join median 0.65
     against 0.78 at their plans')."""
     from dew.nn.kernels.templates import mosaic as mosaic_templates
@@ -1602,15 +1602,15 @@ def test_a_launch_states_the_residency_its_plan_compiled_it_for():
         return cost.launch_seconds(work, emission.launch_programs(kernel), target, resident=resident,
                                    warps=emission.warps_of(kernel) or 0.0)
 
-    assert emission.launches_seconds(traced, target) == at(2) != at(1), (at(1), at(2))
+    assert at(emission.resident_of(kernel)) == at(2) != at(1), (at(1), at(2))
     assert emission.resident_of(launched(None)[1]) == 1
 
 
-def test_a_programs_launches_price_in_sequence_and_an_uncounted_one_leaves_it_unknown():
-    """A program of two costed launches (`emission.launches_seconds`) prices each at its own launch's seconds
-    (`cost.launch_seconds` of its work, programs and warps), their sum, through a call alike; one launch its
+def test_a_programs_launches_are_found_in_sequence_and_an_uncounted_one_leaves_them_unknown():
+    """A program of two costed launches (`emission.launched_kernels`) holds each with its own count, which a
+    price reads (`cost.launch_seconds` of its work, programs and warps), through a call alike; one launch its
     emission does not count, or launches under a scan (the review of lane/toolkit 61dd3c7d2), leave the
-    program's price unknown, never 0."""
+    program's launches unknown, never none."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     row = jax.ShapeDtypeStruct((128,), jnp.float32)
 
@@ -1623,20 +1623,25 @@ def test_a_programs_launches_price_in_sequence_and_an_uncounted_one_leaves_it_un
     kernels = [equation for equation in programs.equations(traced) if "cost_estimate" in equation.params]
     each = [cost.launch_seconds(emission.work_of(kernel), emission.launch_programs(kernel), target,
                                 warps=emission.warps_of(kernel) or 0.0) for kernel in kernels]
-    assert len(kernels) == 2 and emission.launches_seconds(traced, target) == each[0] + each[1], each
+    found = emission.launched_kernels(traced)
+    assert found is not None and [equation for equation, _ in found] == kernels, found
+    assert [cost.launch_seconds(launched.work, emission.launch_programs(equation), target,
+                                warps=launched.warps) for equation, launched in found] == each
+
     def halved(x_ref, o_ref):
         o_ref[...] = x_ref[...] * 0.5
 
     # A launch of a body no costed launch traced (one that did answers with its count, `work_of`).
     alone = plgpu.kernel(halved, out_type=row, num_threads=1, thread_name="wg")
     uncounted = jax.make_jaxpr(lambda x: alone(counted(x)))(row).jaxpr
-    assert emission.launches_seconds(uncounted, target) is None
-    # Through a call, priced as its launches; under a scan, whose trips no sequence states, unknown.
-    called = jax.make_jaxpr(jax.jit(lambda x: counted(counted(x))))(row).jaxpr
-    assert emission.launches_seconds(called, target) == each[0] + each[1]
+    assert emission.launched_kernels(uncounted) is None
+    # Through a call, its launches; under a scan, whose trips no sequence states, unknown.
+    called = emission.launched_kernels(jax.make_jaxpr(jax.jit(lambda x: counted(counted(x))))(row).jaxpr)
+    assert called is not None and [launched.work for _, launched in called] == [
+        launched.work for _, launched in found]
     scanned = jax.make_jaxpr(lambda x: lax.scan(lambda carry, _: (counted(carry), None), x, None,
                                                 length=4)[0])(row).jaxpr
-    assert emission.launches_seconds(scanned, target) is None
+    assert emission.launched_kernels(scanned) is None
 
 
 @pytest.mark.parametrize(("generation_name", "lanes"), [("sm80", 64), ("sm86", 128), ("sm89", 128),
