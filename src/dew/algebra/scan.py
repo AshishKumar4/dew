@@ -55,7 +55,7 @@ from dew import _cache
 from dew._cache import ALGEBRA
 from dew.algebra import carry, cost, derive, linear_scan, program, ratios, scaled, terms, windows
 from dew.algebra.forms import Derived, Refused, aval, environment, evaluate, scalar_case_batch
-from dew.nn import float_bits
+from dew.nn import float_bits, sharding
 from dew.nn.derivatives import Protected, contracted, declared_tangent
 from dew.nn.kernels.generation import symbolic_tangent
 from dew.nn.kernels.templates.axes import laid
@@ -1889,6 +1889,16 @@ def _linear_tangent(primals, tangents, out, moved, pulled, joined=None):
     return generation.linear_map(applied, transposed, primals, moving)
 
 
+def _decayed_terms(terms, exponent, *operands):
+    """A sum of products times exp(exponent), widened before any Explicit partial sum is taken."""
+    dtype = jnp.result_type(exponent, *operands)
+    work = jnp.promote_types(dtype, jnp.float32)
+    # A partial sum can overflow in its storage dtype before the scale rescues it. Take it outside the
+    # nonlinear rule, so JAX also transposes this reshard back to the original operand's cotangent type.
+    arrays = (sharding.resolved_sum(jnp.asarray(x).astype(work)) for x in (exponent, *operands))
+    return _decayed_products(terms, *arrays).astype(dtype)
+
+
 def _decayed_terms_value(terms, exponent, *operands):
     """The sum over `terms` (each a tuple of indices into `operands`) of its operands' product, times
     `exp(exponent)` (`exponent` at most 0, every array broadcast together), with one rounding into the
@@ -1901,14 +1911,10 @@ def _decayed_terms_value(terms, exponent, *operands):
     non-finite one to NaN, no product of the operands formed: 2^127 by 2^127 at -inf is zero). A term one of
     whose operands is zero is zero, whatever the others (`_times_decayed_value`'s rule at every order)."""
     used = sorted({index for term in terms for index in term})
-    dtype = jnp.result_type(exponent, *operands)
-    # The decomposition in at least fp32, each operand widened exactly (a 16-bit subnormal a normal fp32),
-    # the sum narrowed once at the end: in fp16 the decay's base-two split doubled -10 and its
-    # two-product splitter (4097) overflowed, NaN (train 1398's review of 9b6609de0).
-    work = jnp.promote_types(dtype, jnp.float32)
-    exponent = jnp.asarray(exponent).astype(work)
-    operands = [jnp.asarray(operand).astype(work) for operand in operands]
-    exponent, *operands = _placed_alike([exponent, *operands])
+    # The decomposition and the sum stay wide: in fp16 the decay's base-two split doubled -10 and its
+    # two-product splitter (4097) overflowed (train 1398's review of 9b6609de0).
+    work = exponent.dtype
+    exponent, *operands = sharding.placed_alike([exponent, *operands], broadcast=True)
     form = scaled.format_of(work)
     # The least power of two the decay holds: beneath it every sum of `terms` in the format (each product
     # below `2^(n (largest + 1))`, `n` its factors, the sum below the count of them) decays below the
@@ -1940,25 +1946,7 @@ def _decayed_terms_value(terms, exponent, *operands):
     unbounded = functools.reduce(jnp.logical_or, [
         functools.reduce(jnp.logical_or, [~jnp.isfinite(operands[index]) for index in term]) & ~zero
         for term, zero in zip(terms, zeros, strict=True)])
-    return jnp.where(gone, jnp.where(unbounded, np.asarray(np.nan, work), 0), found).astype(dtype)
-
-
-def _placed_alike(arrays) -> list:
-    """`arrays` broadcast together and placed alike where an Explicit axis splits one (as they are where none
-    does): each as the first split one is, so the terms' scaled products and their sums (`scaled.add`'s
-    selects and maxima) meet one placement, where a split product beside a replicated one of its shape was
-    refused (train 1430's review)."""
-    from dew.nn import sharding
-
-    split = next(filter(None, map(sharding.explicit_spec, arrays)), None)
-    if split is None:
-        # No Explicit split: the operands broadcast where they meet, a decay's split and exponential on
-        # its own shape (formed at the values' was most of a GH200's log-linear step, M-JS-310).
-        return list(arrays)
-    shape = jnp.broadcast_shapes(*(jnp.shape(x) for x in arrays))
-    arrays = [jnp.broadcast_to(x, shape) for x in arrays]
-    placed = next(filter(None, map(sharding.explicit_spec, arrays)))
-    return [jax.sharding.reshard(x, placed) for x in arrays]
+    return jnp.where(gone, jnp.where(unbounded, np.asarray(np.nan, work), 0), found)
 
 
 def _replaced(terms, operand: int, by: int) -> tuple:
@@ -1969,8 +1957,8 @@ def _replaced(terms, operand: int, by: int) -> tuple:
 
 
 def _decayed_terms_tangent(terms, primals, tangents):
-    """`_decayed_terms`'s value and tangent (`_decayed_terms_linear`)."""
-    out = _decayed_terms(terms, *primals)
+    """`_decayed_products`'s wide value and tangent (`_decayed_terms_linear`)."""
+    out = _decayed_products(terms, *primals)
     return out, _decayed_terms_linear(terms, primals, tangents, out)
 
 
@@ -2014,8 +2002,6 @@ def _broadcast_to(tangent, like):
     """`tangent` over `like`'s shape, varying over the manual mesh axes `like` varies over
     (`sharding.varying_like`), and placed as `like` is where an Explicit axis places it: a tangent formed
     from fewer operands than its primal, `_summed_to`'s dual."""
-    from dew.nn import sharding
-
     tangent = sharding.varying_like(jnp.broadcast_to(tangent, like.shape), like)
     placed = sharding.explicit_placement(jax.typeof(like))
     return tangent if placed is None else jax.sharding.reshard(tangent, placed)
@@ -2023,12 +2009,10 @@ def _broadcast_to(tangent, like):
 
 def _summed_to(cotangent, like):
     """`cotangent` as `like`'s cotangent, every sum taken wide (`sharding.summed_like`)."""
-    from dew.nn import sharding
-
     return sharding.summed_like(cotangent, like)
 
 
-_decayed_terms = contracted("test_a_decayed_sum_of_products_holds_every_order")(
+_decayed_products = contracted("test_a_decayed_sum_of_products_holds_every_order")(
     declared_tangent(Protected(), _decayed_terms_value, _decayed_terms_tangent, nondiff_argnums=(0,),
                      symbolic_zeros=True))
 
