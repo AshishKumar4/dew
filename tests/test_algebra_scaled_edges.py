@@ -119,10 +119,11 @@ def test_a_scaled_operation_at_degenerate_inputs_lands_its_float64_truth(name):
 def _orders(fn, direction):
     """`fn`'s value, its derivative along `direction`, and its second along it twice, one function."""
     def along(moved):
-        return jax.jvp(fn, (moved,), (direction,))[1]
+        return jax.jvp(fn, (moved,), (direction,))
 
     def orders(moved):
-        return fn(moved), along(moved), jax.jvp(along, (moved,), (direction,))[1]
+        (_, first), (_, second) = jax.jvp(along, (moved,), (direction,))
+        return fn(moved), first, second
 
     return orders
 
