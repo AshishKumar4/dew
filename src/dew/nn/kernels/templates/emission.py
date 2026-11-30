@@ -957,10 +957,11 @@ class _Counting:
         live = collections.Counter(atom for atoms in (*(equation.invars for equation in equations),
                                                       jaxpr.outvars)
                                    for atom in atoms if isinstance(atom, jax_core.Var))
-        # Each value whose registers another's are (`root`: an alias's output its operand's, `_ALIASES`; a
-        # reduction repeating an earlier one's outputs the earlier one's, as the lowering's CSE merges them,
-        # `_computes`), resolved before any lifetime is read, so a value lives to the last reader of any name
-        # it goes by and is released once.
+        # Each value whose registers another's are (`root`: an alias's output its operand's, `_ALIASES`, and a
+        # scope's or a call's that its body returns as it was given, `_passed`; a reduction repeating an
+        # earlier one's outputs the earlier one's, as the lowering's CSE merges them, `_computes`), resolved
+        # before any lifetime is read, so a value lives to the last reader of any name it goes by and is
+        # released once.
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates and
         # those its caller hands it (`owned`), one value where the caller hands one value at several names.
         allocated, self.allocated = self.allocated, 0
@@ -1763,9 +1764,9 @@ where it leaves them unknown."""
 
 def _rooted(equations: Sequence, root: dict) -> set[int]:
     """`root` (each value by the value whose registers it is, `_Counting.run`'s) taking `equations`' aliases'
-    outputs (`_ALIASES`: each its operand's) and the outputs of a reduction repeating an earlier one's (the
-    earlier's, as the lowering's CSE merges them, `_computes`); the positions of those repeats, which read
-    nothing of their own."""
+    outputs (`_ALIASES`: each its operand's), the outputs a scope or a call returns as its operands
+    (`_passed`) and the outputs of a reduction repeating an earlier one's (the earlier's, as the lowering's
+    CSE merges them, `_computes`); the positions of those repeats, which read nothing of their own."""
     first_computed: dict = {}
     merged: set[int] = set()
     for at, equation in enumerate(equations):
@@ -1773,6 +1774,8 @@ def _rooted(equations: Sequence, root: dict) -> set[int]:
             for variable, operand in zip(equation.outvars, equation.invars, strict=False):
                 if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
                     root[variable] = root.get(operand, operand)
+        for variable, operand in _passed(equation):
+            root[variable] = root.get(operand, operand)
         computes = _computes(equation)
         first = None if computes is None else first_computed.setdefault(computes, equation.outvars)
         if first is not None and first is not equation.outvars:
@@ -1780,6 +1783,27 @@ def _rooted(equations: Sequence, root: dict) -> set[int]:
             root.update((variable, root.get(original, original))
                         for variable, original in zip(equation.outvars, first, strict=True))
     return merged
+
+
+def _passed(equation) -> list[tuple[jax_core.Var, jax_core.Var]]:
+    """Each output of a scope (`run_scoped`) or a call (`programs.called`) that its body returns as one of the
+    operands it takes, beside that operand: the operand's own registers, as a call's result that is its
+    program's own parameter is its operand's buffer (row 14187: a fused backward's dV accumulator returned
+    through its scores' scope, read as a second accumulator, an sm90 d128 dK/dV 278 registers a thread
+    against ptxas's 240)."""
+    if equation.primitive is pallas.run_scoped_p:
+        body = equation.params["jaxpr"]
+        # Its operands its body's constants where it holds them so, else its leading inputs (`scoped`).
+        inputs = (body.constvars if equation.invars and len(body.constvars) == len(equation.invars)
+                  else body.invars[:len(equation.invars)])
+    elif (body := programs.called(equation)) is not None:
+        inputs = body.invars
+    else:
+        return []
+    operands = dict(zip(inputs, equation.invars, strict=True))
+    return [(variable, operand) for variable, returned in zip(equation.outvars, body.outvars, strict=True)
+            if isinstance(returned, jax_core.Var) and not isinstance(variable, jax_core.DropVar)
+            and isinstance(operand := operands.get(returned), jax_core.Var)]
 
 
 def _carried(equation) -> range | None:
