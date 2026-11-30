@@ -522,6 +522,10 @@ class Router(nn.Module):
         if select(ROUTER, case).kernel == 'fused':
             # The softmax router's choice and weights in one launch (`kernels.router`).
             weights, indices, scores = routed(logits, top_k=self.top_k, normalized=self.normalize_weights)
+            # What it chose by, stated as the unfused router states it (`selection`, a plain router's scores
+            # themselves): a capture of its choice reads that call (tests/selection_margins.py, train 1536's
+            # review), and a program computes nothing of it.
+            self.selection(scores)
             self._sown(logits, scores, indices)
             return weights * self.routed_scaling_factor, indices
         scores = self._activated(logits)
