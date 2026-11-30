@@ -17,6 +17,7 @@ import jax.numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation
+from dew.nn.kernels.multiprocessor import Multiprocessor
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.axes import whole
 
@@ -34,8 +35,8 @@ products. The relocatable compile's needs at sm90 (FS-K01 model2 and CAUSE-VECTO
 cap): a plain mainloop the accumulator and 32 (its step's descriptors too), exact sums two accumulators and
 16, an epilogue with a column vector the accumulator, the vector and 16."""
 
-def facts() -> generation.Multiprocessor:
-    """The resources of the multiprocessor the launches derive for (`generation.Multiprocessor`): the
+def facts() -> Multiprocessor:
+    """The resources of the multiprocessor the launches derive for (`multiprocessor.Multiprocessor`): the
     context's target's, an assumed one's or the device's, which every function here reads."""
     return generation.gpu_target().multiprocessor
 
@@ -496,7 +497,7 @@ def role_registers(weights: tuple[float, ...], programs: int = 1,
 
 @functools.lru_cache(maxsize=1024)
 def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
-                    multiprocessor: generation.Multiprocessor) -> tuple[int, ...]:
+                    multiprocessor: Multiprocessor) -> tuple[int, ...]:
     """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg
     (`handoffs.Schedule`'s roles), `programs` programs held by a multiprocessor at once: a warpgroup of weight
     0 lowers to `floor` (`producer_floor`), and the rest of the program's launch pool is shared among the

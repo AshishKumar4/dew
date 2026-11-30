@@ -74,13 +74,17 @@ def segmented(step, steps, walked=None) -> tuple:
     are segments, else its one step function over `walked` (the steps its walk runs, `steps` where None).
     Its segments take the tile's `steps` in order, each once, as its streams load them (`rings.loads`: a step
     no segment takes leaves its load unreleased, and the next one's waits for it forever, the review of
-    K01-87): checked where their bounds are known."""
+    K01-87): checked where their bounds are known, each segment's where its own are (none ending before it
+    starts: Train 1536's review, F2, `[0, 2), [2, 1), [1, 2)` took steps 1 and 2 twice)."""
     if not isinstance(step, tuple):
         return ((step, 0, steps if walked is None else walked),)
     bounds = [bound for _, lo, hi in step for bound in (lo, hi)]
     known = all(isinstance(bound, int) for bound in [*bounds, steps])
-    if known and (bounds[0] != 0 or bounds[-1] != steps
-                  or any(hi != lo for hi, lo in zip(bounds[1::2], bounds[2::2], strict=False))):
+    backwards = any(isinstance(lo, int) and isinstance(hi, int) and hi < lo for _, lo, hi in step)
+    # Its bounds compared only where all are known: a traced bound (a two-consumer cut at `wg`) has no truth.
+    ordered = not known or (bounds[0] == 0 and bounds[-1] == steps
+                            and all(hi == lo for hi, lo in zip(bounds[1::2], bounds[2::2], strict=False)))
+    if backwards or not ordered:
         raise ValueError(f"a tile's segments take its {steps} steps in order, each once, not {bounds}")
     return step
 
