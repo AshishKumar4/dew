@@ -133,6 +133,7 @@ class Choice(enum.StrEnum):
     GEMM_EPILOGUE = 'gemm_epilogue'
     GEMM_PROLOGUE = 'gemm_prologue'
     GROUPED_MATMUL = 'grouped_matmul'
+    HEAD = 'head'
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
     "scanned", the default (row 4074), runs each run of like layers and each period's repeats under one
