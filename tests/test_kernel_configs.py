@@ -1186,6 +1186,59 @@ def test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem(
     assert not compiles(0, scratch=(target.vmem_bytes + 2 * 2 ** 20) // row_bytes, **unbounded)
 
 
+TPU_STATED = {f"{tpu} {name} {role}": (tpu, role, depth, width, None)
+              for tpu in ("v5e", "v6e")
+              for name, (depth, width) in (("up", (2560, 9216)), ("down", (9216, 2560)))
+              for role in ("forward", "kernel gradient")}
+TPU_STATED["v6e down kernel gradient at 1152 x 1280 x 512"] = (
+    "v6e", "kernel gradient", 9216, 2560, tiling.Tiles(1152, 1280, 512, 2, 1, family="mxu"))
+"""Qwen3.5-4B's up and down projections at 8192 tokens on a TPU v5e and v6e, forward and kernel gradient, at
+the tile each derives, and the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held 33.30
+MiB at past a v6e's 32 (row 14248)."""
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+@pytest.mark.parametrize("case", list(TPU_STATED))
+def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
+    """A TPU GEMM's tile (`TPU_STATED`) states scoped VMEM within its core's and compiles for a compile-only
+    TPU with libtpu's scoped VMEM limited to what it states (`staged_bytes`): its accumulators held in VMEM in
+    place and its tiles stored with no tile-sized value beside them (`mosaic_tpu.VALUES`). Carried, a v5e's
+    1024 x 1024 x 512 product held 0.5 MiB past what it stated and the v6e's down projection's kernel
+    gradient at 1152 x 1280 x 512 33.30 MiB, now 22.64 (rows 10152, 14248, 14318; probe/gemm-40-v0, v4)."""
+    from jax.sharding import Mesh, SingleDeviceSharding
+
+    from dew.training.ahead import compile_only_tpus
+
+    tpu, role, depth, width, pinned = TPU_STATED[case]
+    device = compile_only_tpus(TPU_TOPOLOGIES[tpu])[0]
+    placed = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16,
+                               sharding=SingleDeviceSharding(device))
+    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+    gradient = role == "kernel gradient"
+    args = (placed((8192, depth)), placed((8192, width) if gradient else (1, depth, width)))
+    launch = grouped_matmul.MosaicTgmm() if gradient else grouped_matmul.MosaicGmm()
+    with generation.assumed(tpu):
+        target = generation.gpu_target()
+        options = {"out_dtype": "float32"} if gradient else {"out_dtype": "bfloat16", "trans_rhs": False}
+        bound = launch.bind(*args, sizes, interpret=False, dense=True, **options)
+        tile = pinned or launch.derived(bound, target)
+        stated = launch.staged_bytes(bound, tile, target)
+        assert stated <= target.scoped_vmem and launch.legal(bound, tile, target), (tile, stated)
+
+        def gemm(x, y):
+            group = jnp.asarray([8192], jnp.int32)
+            if gradient:
+                return mosaic_gpu.tgmm(x, y, group, tiles=tile, out_dtype=jnp.float32, multiprocessors=1,
+                                       dense=True)
+            return mosaic_gpu.gmm(x, y, group, tiles=tile, transpose_rhs=False, out_dtype=jnp.bfloat16,
+                                  multiprocessors=1, dense=True)
+
+        with jax.set_mesh(Mesh(np.array([device]), ("data",))):
+            lowered = jax.jit(gemm).trace(*args).lower(lowering_platforms=("tpu",))
+    lowered.compile(compiler_options={"xla_tpu_scoped_vmem_limit_kib": str(-(-stated // 1024))})
+
+
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
 @pytest.mark.parametrize("tpu", sorted(TPU_TOPOLOGIES))

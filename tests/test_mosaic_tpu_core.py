@@ -2,6 +2,7 @@
 adds into one ref in turn, its plans within its scoped VMEM and the GEMM template's kernel bodies on its
 bundle, interpreted on the host's CPU and lowered for a TPU v5e on any host."""
 
+import dataclasses
 import functools
 
 import jax
@@ -98,9 +99,10 @@ def test_a_tpu_cores_programs_add_into_an_in_place_ref_in_turn():
 
 def _gemm_on_a_tpu_core():
     """The GEMM template's kernel bodies on a TPU core's bundle (`mosaic_tpu.MXU`), each `(call, operands,
-    expected)` at small integers, so each product is exact in fp32: a dense forward with a bias epilogue,
-    the grouped forward (three groups, one empty, rows past the routed ones zero) with its matrices stored
-    as they come and transposed, and the grouped kernel gradient."""
+    expected)` at small integers, so each product is exact in fp32: a dense forward with a bias epilogue, its
+    tiles whole and its last partial (256 rows over 384, stored through a window read back), the grouped
+    forward (three groups, one empty, rows past the routed ones zero) with its matrices stored as they come
+    and transposed, and the grouped kernel gradient."""
     from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 
     rows, depth, width = 384, 512, 256
@@ -120,6 +122,9 @@ def _gemm_on_a_tpu_core():
                                          epilogue=lambda acc, b: acc + b[None, :], epilogue_operands=(bias,),
                                          epilogue_axes=(("columns",),)),
                        (x, w[:1], None), xf @ wf[0] + np.asarray(bias)[None, :]),
+        "dense partial": (functools.partial(mosaic_gpu.gmm, tiles=dataclasses.replace(tiles, block_m=256),
+                                            transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=1,
+                                            dense=True), (x, w[:1], None), xf @ wf[0]),
         "grouped": (functools.partial(grouped, transpose_rhs=False), (x, w, sizes), routed),
         "grouped transposed": (functools.partial(grouped, transpose_rhs=True),
                                (x, np.swapaxes(w, 1, 2), sizes), routed),
@@ -158,7 +163,8 @@ def test_a_tpu_launch_plans_one_program_within_its_cores_scoped_vmem():
         assert resources.plan([launch(target.scoped_vmem, signalled=True)], family, target) is None
 
 
-@pytest.mark.parametrize("case", ["dense bias", "grouped", "grouped transposed", "kernel gradient"])
+@pytest.mark.parametrize("case", ["dense bias", "dense partial", "grouped", "grouped transposed",
+                                  "kernel gradient"])
 def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
     """Interpreted on any host, each of the GEMM template's kernel bodies on a TPU core's bundle gives its
     product exactly, and it lowers for a TPU v5e, its devices abstract. Interpreted on the host's CPU
