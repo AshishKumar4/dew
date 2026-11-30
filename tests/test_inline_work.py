@@ -360,6 +360,17 @@ def test_a_reduction_whose_lanes_places_no_rule_reads_is_unpriced():
         _counted(body)
 
 
+def test_an_atomic_store_of_a_striped_array_reads_its_lanes_places_through_its_slices():
+    """Mosaic GPU's atomic add of a striped row (a selective scan's striped exchange, `scan.striped`: a word a
+    thread, a warp's threads adjacent) slices its view at each thread's place (`memref.subview`) and reads
+    its pointer off the slice's descriptor (`utils.memref_ptr`), whose offset the walk follows: each warp's
+    instruction reaches four sectors, its 32 words (row 14289)."""
+    with generation.assumed("sm90"):
+        work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=1), (256,),
+                                             jnp.float32, ((256,), (1,)), "add", optimized=False)
+    assert work == Work(global_reductions=2 * 4 * 4, device_bytes=256 * 4, control=256)
+
+
 @pytest.mark.parametrize(("name", "dtype", "requests"), [
     ("sm90", jnp.float32, 2048), ("sm80", jnp.float32, 2048), ("sm90", jnp.bfloat16, 1024)])
 def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instruction(name, dtype, requests):
