@@ -897,6 +897,8 @@ class _Counting:
         # (`peak`); and how many of the next body's last inputs it allocates (`allocated`, a scope's refs),
         # the only inputs a body counts as its own.
         self.around, self.peak, self.allocated = around, around, 0
+        # The inputs its next run is handed to free (`run`'s `handed`): a call's operands it reads last.
+        self.handing: frozenset[int] = frozenset()
         # Whether its consumer's share issues its products, where an arm of a conditional on it holds it
         # (`cond`, `_ISSUED`): a predicate of the same share within the arm its known value (`marked`).
         self.issuing = issuing
@@ -1053,8 +1055,12 @@ class _Counting:
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates.
         allocated, self.allocated = self.allocated, 0
         own = jaxpr.invars[len(jaxpr.invars) - allocated:] if allocated else []
-        # The values it holds itself (its own refs, its equations' outputs): its inputs are its caller's, held
-        # there, which no reading of them here frees.
+        # The inputs its caller hands it to free (`handing`: a call's operands it reads for the last time,
+        # which its lowering inlines, each dead at its last reading here, row 14187).
+        handed, self.handing = self.handing, frozenset()
+        own = [*own, *(jaxpr.invars[at] for at in handed)]
+        # The values it holds itself (its own refs, its equations' outputs, what it was handed): its other
+        # inputs are its caller's, held there, which no reading of them here frees.
         kept = {variable for variable in own if variable in last}
         holding = sum(map(words, kept))
         self.peak = max(self.peak, around + holding)
@@ -1078,12 +1084,19 @@ class _Counting:
             # Everything live here, its operands among them, held around a body it runs.
             operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
             dying = {owner(atom) for atom in operands if last.get(owner(atom)) == at} & kept
-            self.around = around + holding
+            # A call (`expanded`) runs in its caller once lowered: the operands it reads last its body's to
+            # free (`handing`), out of what its caller holds around it.
+            handing = frozenset(position for position, atom in enumerate(equation.invars)
+                                if isinstance(atom, jax_core.Var) and owner(atom) in dying
+                                ) if self.expanded(equation) is not None else frozenset()
+            handed_words = sum(map(words, dying)) if handing else 0
+            self.handing = handing
+            self.around = around + holding - handed_words
             try:
                 outputs = self.moved(equation, values, live) or self.equation(equation, values, given)
             finally:
                 self.sites.pop()
-                self.around = around
+                self.around, self.handing = around, frozenset()
             # Its outputs but aliases' and a store's old value no equation reads, whose load the lowering
             # drops (a ref's `swap`: row 14187, every store read as a tile beside the one it stores).
             made = sum(words(variable) for variable in equation.outvars
@@ -1091,7 +1104,7 @@ class _Counting:
                        and (equation.primitive is not state.swap_p or variable in last))
             # Its outputs in the registers of operands it reads for the last time where its lowering writes
             # them in place (`_in_place`).
-            self.peak = max(self.peak, around + holding + made
+            self.peak = max(self.peak, around + holding + made - handed_words
                             - _in_place(equation, {atom for atom in operands if owner(atom) in dying}, words))
             made_here = {variable for variable in equation.outvars
                          if last.get(variable, -1) > at and variable not in root}
@@ -1623,9 +1636,10 @@ class _Counting:
     def expansion(self, inner: jax_core.Jaxpr, constants: Sequence, taken: Sequence[int] | None, values: list,
                   given: list[bool]) -> list:
         """An equation's expansion (`expanded`) run over the operands it `taken` (each where None), its
-        constants its trace's own."""
+        constants its trace's own, the operands its caller hands it to free its inputs' (`handing`)."""
         if taken is not None:
             values, given = [values[at] for at in taken], [given[at] for at in taken]
+            self.handing = frozenset(taken.index(at) for at in self.handing if at in taken)
         return self.run(inner, values, constants, given, [True] * len(constants))
 
     def hoist(self, work: Work) -> None:
