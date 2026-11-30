@@ -349,7 +349,8 @@ fitted to them, and a rule set ships only with measured receipts.
   product a plain dot (row 8996); so a plain JAX program compiled through Dew runs the templates its products
   match (row 3450). A search that weighs a region's variants itself (row 9038's whole-layer search) reads them,
   over one `fusion.Index` a body, through `fusion.regions` (each product region as the pass finds it, before `fused_program` sets aside those an
-  attention or recurrence region holds; `fusion.eligible`, those it weighs, without them), `fusion.fewer` (every region of fewer of its stages, the region itself
+  attention or recurrence region holds; `fusion.eligible`, those it weighs beside the calls that excluded the
+  others), `fusion.fewer` (every region of fewer of its stages, the region itself
   not among them, in the order the pass weighs them, one walk with it), `fusion.analyzed` (the analysis the pass
   weighs a region by) and `fusion.product_form` (a product's form), and reads the pass's own choice through
   `fusion.decided` (its decision of a region, the analysis it priced it by held with it,

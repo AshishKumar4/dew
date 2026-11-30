@@ -120,13 +120,12 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     return _spliced(jaxpr, written, _base=base)
 
 
-def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None) -> tuple[Region, ...]:
-    """Each product region `fused_program` weighs (`regions`): all but those an attention or recurrence
-    region `recognize` writes as Dew's call holds an equation of (`_front`). A search weighing the pass's
-    regions itself (row 9038's layer plan) reads them here, and each one's decisions (`decided`, whose
-    `RegionDecision.analysis` holds its prices and routes) and selection (`taken`) over them."""
+def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
+             ) -> tuple[tuple[Region, ...], list[Written]]:
+    """The products `fused_program` weighs, and the attention/recurrence calls that claim the others.
+    Layer planning uses the same claims for its report rather than recognizing those calls twice."""
     front = _front(index, base_context() if _base is None else _base)
-    return tuple(_outside(index, {place for region in front for place in region.places}))
+    return tuple(_outside(index, {place for region in front for place in region.places})), front
 
 
 def _front(index: Index, base: tuple[Hashable, Hashable]) -> list[Written]:
