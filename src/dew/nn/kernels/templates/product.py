@@ -15,6 +15,7 @@ import numpy as np
 from flax.typing import Dtype, PrecisionLike
 
 from dew.nn import programs
+from dew.nn.float_bits import widened_exactly
 from dew.nn.kernels import generation
 from dew.nn.precision import (
     accumulated,
@@ -234,6 +235,35 @@ def interpreted(product: Product, lhs: jax.Array, rhs: jax.Array, dimension_numb
     if products_dtype(lhs, rhs) == jnp.dtype(jnp.float32):
         return accumulated(contraction, lhs, rhs, preferred_element_type=jnp.float32)
     return jax.lax.dot_general(lhs, rhs, dimension_numbers, preferred_element_type=jnp.float32)
+
+
+STEP_BYTES = 32
+"""The contraction one tensor core instruction takes, in bytes of its operands: 16 of a 16-bit operand's depth,
+8 of TF32's and 32 of FP8's, at every generation the families issue (wgmma's, mma.sync's and tcgen05's k)."""
+
+
+def stepped_sum(lhs: jax.Array, rhs: jax.Array, acc: jax.Array | None = None) -> jax.Array:
+    """`acc + lhs @ rhs` (`[M, K]` by `[K, N]`, fp32; `lhs @ rhs` where `acc` is None) as a tensor core's
+    instructions sum it, the product an interpreted launch's register families issue in their place
+    (`mosaic.Issuer.products` off a GPU): its contraction in the instruction's steps of `STEP_BYTES` of the
+    wider operand, each step's products summed in float64 (exactly, of 8- and 16-bit operands) and rounded
+    once to fp32 (the instruction's own sum), the steps added into the accumulator in order, an fp32 add each.
+    XLA:CPU's dot sums in an order it chooses by shape, instruction set and flags: the recurrence template's
+    initial memory's gradient, its products' sums over a chunk's tokens, read 2.32 times the portable math's
+    distance from float64 under XLA's own dot (`import dew`'s policy, JAX 0.12.1.post6) and 1.41 times under
+    YNNPACK's, 0.93 times so stated (scratch jsf10-probe3, the pin's last red)."""
+    rows, depth = lhs.shape
+    step = STEP_BYTES // max(jnp.dtype(lhs.dtype).itemsize, jnp.dtype(rhs.dtype).itemsize)
+    steps = -(-depth // step)
+    pad = steps * step - depth
+    # Each operand widened exactly to fp32 (an 8-bit code, a 16-bit value, a subnormal included), padded
+    # with zeros to whole steps, which add nothing.
+    left = jnp.pad(widened_exactly(lhs, jnp.float32), ((0, 0), (0, pad))).reshape(rows, steps, step)
+    right = jnp.pad(widened_exactly(rhs, jnp.float32), ((0, pad), (0, 0))).reshape(steps, step, -1)
+    by_step = functools.partial(jax.lax.dot_general, dimension_numbers=(((2,), (1,)), ((1,), (0,))))
+    sums = float64_sum(by_step, left, right, dtype=jnp.float32)
+    return functools.reduce(jnp.add, (sums[index] for index in range(steps)),
+                            *(() if acc is None else (acc,)))
 
 
 BF16_LARGEST = float(jnp.finfo(jnp.bfloat16).max)
