@@ -1169,9 +1169,18 @@ def summed_like(cotangent, like):
     exponent's was; train 1398's review). One transpose's reduction for every declared rule that broadcasts
     an operand (`dew.algebra.scan`'s, `dew.nn.kernels.recurrence_inner`'s; train 1430's review)."""
     summing = jnp.promote_types(jnp.promote_types(cotangent.dtype, like.dtype), jnp.float32)
-    total = summed_to(unbroadcast(cotangent.astype(summing), like.shape), like)
-    placed = explicit_placement(jax.typeof(like))
-    return total if placed is None else jax.sharding.reshard(total, placed)
+    return placed_like(summed_to(unbroadcast(cotangent.astype(summing), like.shape), like), like)
+
+
+def placed_like(value, like):
+    """`value` placed as `like`, a value or its type (`jax.typeof`'s, a saved one among them), is where an
+    Explicit axis places it (`explicit_placement`), as it is elsewhere: the one restoring of an operand's
+    placement on a value made for it, a cotangent summed to its operand's type (`summed_like`, a tabled step's
+    spread scaled back, `dew.sampling.solvers.common`, an aligned sum's factor's, `dew.nn.aligned`), a
+    direction typed as its probabilities (`dew.nn.categorical`) and a tangent broadcast to its primal's shape
+    (`dew.algebra.scan`)."""
+    placed = explicit_placement(like if isinstance(like, ShapedArray) else jax.typeof(like))
+    return value if placed is None else jax.sharding.reshard(value, placed)
 
 
 def checked() -> bool:

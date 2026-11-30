@@ -345,7 +345,7 @@ def test_the_workflows_task_answers_from_its_compiled_programs(backbone, tmp_pat
     answering its request (`answered`) twice in fresh processes over one persistent cache
     (`assert_samples_from_its_cached_programs`), the first's process started beside the run it answers from,
     its imports run while the run trains (`sampling_process`)."""
-    with sampling_process() as first:
+    with sampling_process("test_decision_workflow") as first:
         run, _ = recorded(ONCE, backbone, tmp_path).trained()
         assert_samples_from_its_cached_programs("test_decision_workflow", "answered",
                                                 dataclasses.asdict(ONCE), str(run), root=tmp_path,
