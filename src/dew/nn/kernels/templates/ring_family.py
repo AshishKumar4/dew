@@ -69,15 +69,19 @@ def _fenced(ctx) -> None:
     nvvm.fence_proxy(nvvm.ProxyKind.async_global)
 
 
-def _staged_swizzle(shape: tuple, dtype) -> int | None:
+def _staged_swizzle(shape: tuple, dtype, consumers: int) -> int | None:
     """A block's swizzle where its rows are wider than the widest swizzle but no whole number of them (160
-    bf16 columns: 320 bytes), the widest its columns take (`swizzling.swizzle_for`: 64 bytes there);
-    inference's own (None) for every block it staged before, a row of whole widest swizzles or one narrower
-    than one."""
+    bf16 columns: 320 bytes), the widest its columns take, and each of its `consumers`' even share of them,
+    where it divides them (`swizzling.swizzle_for`: 32 bytes for 160 among two; a 96-column block two walkers
+    slice 48 each at 32 bytes, where 64 bytes' 32-column tiles took no 48-column slice: train 1544's
+    recurrence mainloop red); inference's own (None) for every block it staged before, a row of whole widest
+    swizzles or one narrower than one."""
     widest = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES)
-    if shape[-1] <= widest or shape[-1] % widest == 0:
+    columns = shape[-1]
+    if columns <= widest or columns % widest == 0:
         return None
-    return swizzling.swizzle_for(dtype, shape[-1])
+    shares = (columns // consumers,) if consumers > 1 and columns % consumers == 0 else ()
+    return swizzling.swizzle_for(dtype, columns, *shares)
 
 
 class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
@@ -171,7 +175,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         allocated = {name: gathered_rows.ring(shape, dtype, stages, consumers=consumers) if name in gathered
                      else ring(shape, dtype, stages, consumers=consumers, multicast=name in multicast,
-                               swizzle=(swizzles or {}).get(name, _staged_swizzle(shape, dtype)),
+                               swizzle=(swizzles or {}).get(name, _staged_swizzle(shape, dtype, consumers)),
                                copies=(copies or {}).get(name, 1))
                      for name, (shape, dtype) in blocks.items()}
         # The streams `joined` names, one barrier pair between them (`rings.joined`), in the place of its
