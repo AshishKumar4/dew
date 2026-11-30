@@ -28,6 +28,7 @@ from arm_forms import dew_programs
 from diffusion_support import (
     DATA_STD,
     SourceOracle,
+    ZeroEndpoint,
     karras_raw,
     relative_gap,
     scheduler_draw,
@@ -1746,7 +1747,36 @@ def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
     prediction summed too, in range wherever it is: the clean weight 1 - t moving by -2 along 2, the two
     pixels' cotangents of 2^127 and -2^127 cancel to 0 (its review: weighed first, each passed the range,
     inf - inf), and moving by -1/2 along 1/2, two of 2^127 each move it by -2^127 and 2^127 and -2^127 by 0
-    (round 2: summed first, 2^128 was out of range before its weight halved it)."""
+    (round 2: summed first, 2^128 was out of range before its weight halved it), and two of 2^-126 by
+    -2^-126, the least normal (train 1534's F2: weighed first, each -2^-127 flushed)."""
+    step, x, t_next = broadcast_step()
+    _, pullback = jax.vjp(step, x, jnp.full((1, 1), 2.0, jnp.float32))
+    pulled_x, pulled_clean = pullback(jnp.ones((1, 2), jnp.float32))
+    np.testing.assert_array_equal(np.asarray(pulled_clean), np.full((1, 1), 2.0, np.float32))
+    np.testing.assert_array_equal(np.asarray(pulled_x), np.zeros((1, 2), np.float32))
+    top, least = 2.0 ** 127, 2.0 ** -126
+    cases = ((2.0, (top, -top), 0.0), (0.5, (top, top), -top), (0.5, (top, -top), 0.0),
+             (0.5, (least, least), -least))
+    for along, pixels, expected in cases:
+        _, moved = jax.jvp(functools.partial(broadcast_pulled, step, x, pixels=pixels), (t_next,),
+                           (jnp.full((1,), along, jnp.float32),))
+        np.testing.assert_array_equal(np.asarray(moved), np.full((1, 1), expected, np.float32),
+                                      err_msg=f"{pixels} along {along}")
+
+
+def test_a_tabled_steps_broadcast_pullback_reverses_over_reverse():
+    """The broadcast prediction's pullback (`broadcast_step`) has a gradient in the target time, reverse
+    over reverse: the clean weight's tangent on the two pixels' cotangents summed, -2 (train 1534's F1: its
+    weighing chose a branch by the weight's tangent, which reverse mode could not transpose)."""
+    step, x, t_next = broadcast_step()
+    reversed_twice = jax.grad(lambda end: jnp.sum(broadcast_pulled(step, x, end, (1.0, 1.0))))(t_next)
+    np.testing.assert_array_equal(np.asarray(reversed_twice), np.full((1,), -2.0, np.float32))
+
+
+def broadcast_step() -> tuple[Callable, jax.Array, jax.Array]:
+    """DPM-Solver's first order onto a clean target over a sample of two pixels beside a clean prediction of
+    one, which its sum broadcasts: the step of the sample, the prediction, its target time and its noise
+    prediction (the flow's own where none), with its sample and its target time."""
     process = Process(FlowMatchingScheduler(), DirectPredictionTransform())
     solver = DPMSolverMultistep(order=1, algorithm="dpmsolver")
     x = jnp.ones((1, 2), jnp.float32)
@@ -1757,23 +1787,15 @@ def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
         eps = (x - 0.25 * clean) / 0.75 if eps is None else eps
         return solver.step(x, t, end, clean, eps, state, jax.random.key(0), process, None)[0]
 
-    _, pullback = jax.vjp(step, x, jnp.full((1, 1), 2.0, jnp.float32))
-    pulled_x, pulled_clean = pullback(jnp.ones((1, 2), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(pulled_clean), np.full((1, 1), 2.0, np.float32))
-    np.testing.assert_array_equal(np.asarray(pulled_x), np.zeros((1, 2), np.float32))
+    return step, x, t_next
 
-    def pulled(end, pixels):
-        clean = jnp.full((1, 1), 2.0, jnp.float32)
-        _, back = jax.vjp(lambda clean: step(x, clean, end, jnp.zeros_like(x)), clean)
-        return back(jnp.asarray([pixels], jnp.float32))[0]
 
-    top = 2.0 ** 127
-    cases = ((2.0, (top, -top), 0.0), (0.5, (top, top), -top), (0.5, (top, -top), 0.0))
-    for along, pixels, expected in cases:
-        _, moved = jax.jvp(functools.partial(pulled, pixels=pixels), (t_next,),
-                           (jnp.full((1,), along, jnp.float32),))
-        np.testing.assert_array_equal(np.asarray(moved), np.full((1, 1), expected, np.float32),
-                                      err_msg=f"{pixels} along {along}")
+def broadcast_pulled(step: Callable, x: jax.Array, end: jax.Array, pixels) -> jax.Array:
+    """`broadcast_step`'s pullback to its prediction of 2 at target time `end`, its noise prediction zero,
+    from the two pixels' cotangents `pixels`."""
+    clean = jnp.full((1, 1), 2.0, jnp.float32)
+    _, back = jax.vjp(lambda clean: step(x, clean, end, jnp.zeros_like(x)), clean)
+    return back(jnp.asarray([pixels], jnp.float32))[0]
 
 
 def test_a_tcd_step_on_a_continuous_schedule_lands_at_its_float64_target():
@@ -2384,14 +2406,6 @@ def test_pndms_runge_kutta_weighs_a_low_precision_stage_in_fp32_as_diffusers_ste
 
     expected = np.asarray(transfer(x, jnp.asarray(weighed)))
     np.testing.assert_array_equal(np.asarray(stepped).view(np.uint32), expected.view(np.uint32))
-
-
-class ZeroEndpoint(nn.Module):
-    """A model whose clean estimate is zero everywhere: x walks along its noise level alone."""
-
-    @nn.compact
-    def __call__(self, x, temb):
-        return jnp.zeros_like(x)
 
 
 def test_lms_walks_a_variance_exploding_grid_near_float32s_largest():
