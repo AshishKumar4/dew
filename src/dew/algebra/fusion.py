@@ -239,14 +239,33 @@ class _BodyAnalysis:
         self.walks: dict[tuple[str, jcore.Var, int], dict[jcore.Var, int]] = {}
 
 
-_FIT = _cache.untraced(contextvars.ContextVar[weakref.WeakKeyDictionary[jcore.Jaxpr, _BodyAnalysis] | None](
-    "fit_algebra_analysis", default=None))
+class _FitAnalysis:
+    def __init__(self):
+        self.bodies: weakref.WeakKeyDictionary[jcore.Jaxpr, _BodyAnalysis] = weakref.WeakKeyDictionary()
+        self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
+
+    def of(self, body: jcore.Jaxpr) -> _BodyAnalysis:
+        if (found := self.bodies.get(body)) is not None:
+            return found
+        # The pinned JAX may rebox one trace with the same equations but different attached values.
+        # Identity IDs remain valid only while the recorded owner is alive; binders and graph must match.
+        key = id(body.eqns), id(body.outvars), tuple(body.constvars), tuple(body.invars)
+        if (previous := self.wrapped.get(key)) is None:
+            found = _BodyAnalysis()
+            self.wrapped[key] = body
+        else:
+            found = self.bodies[previous]
+        self.bodies[body] = found
+        return found
+
+
+_FIT = _cache.untraced(contextvars.ContextVar[_FitAnalysis | None]("fit_algebra_analysis", default=None))
 
 
 @contextlib.contextmanager
 def fit_analysis() -> Iterator[None]:
     """Share binder-level analysis while a fit lowers alternative rungs of its original trace."""
-    token = _FIT.set(weakref.WeakKeyDictionary())
+    token = _FIT.set(_FitAnalysis())
     try:
         yield
     finally:
@@ -254,13 +273,8 @@ def fit_analysis() -> Iterator[None]:
 
 
 def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:
-    body = jaxpr.jaxpr
     scope = _FIT.get()
-    if scope is None:
-        return _BodyAnalysis()
-    if (found := scope.get(body)) is None:
-        found = scope[body] = _BodyAnalysis()
-    return found
+    return _BodyAnalysis() if scope is None else scope.of(jaxpr.jaxpr)
 
 
 def proven_ranges(jaxpr: jcore.Jaxpr) -> tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]:
