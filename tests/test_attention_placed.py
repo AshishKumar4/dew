@@ -718,7 +718,7 @@ def test_the_rows_forward_states_each_product_its_issuer_walks(tiles):
     counted from its kernel's emission, `emission.costed`), each tile's logits and weighted values once, a
     multiply-add a reached pair, head and product column, the model's share the whole; an odd walk's and an
     even's alike, its first step's two logits and its last's none its steady step's two
-    (`emission.Role.step`)."""
+    (`emitted.Role.step`)."""
     rows, heads, kv_heads, width, queries = 1, 4, 2, 64, 128
     keys = 64 * tiles
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), jnp.bfloat16)

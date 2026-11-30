@@ -18,7 +18,7 @@ from reference_error import ahead_arm
 
 from dew.nn import precision, programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm100, persistent, swizzling
+from dew.nn.kernels.templates import cost, emission, emitted, mosaic, mosaic_sm100, persistent, swizzling
 from dew.nn.kernels.templates.cost import Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -45,7 +45,7 @@ def _walked(work):
     return lambda row, trips: lax.fori_loop(0, trips, step, row)
 
 
-def _emitted(fn, *args) -> emission.Emitted:
+def _emitted(fn, *args) -> emitted.Emitted:
     """`fn` counted as each of two warpgroups along `wg` runs it."""
     return emission.emitted(jax.make_jaxpr(fn, axis_env=[("wg", 2)])(*args), 2, "wg")
 
@@ -683,7 +683,7 @@ def test_a_walks_serial_loops_compose_their_paths_before_their_mean():
     round trip each take one a step (80.1 ns on a GH200), not half of one (base review 1e0a501f0 F2)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     segment = cost.Work(chains=(cost.Chain(barriers=1),))
-    role = emission.Role(cost.Work(), (segment, segment))
+    role = emitted.Role(cost.Work(), (segment, segment))
     assert role.step(lambda work: cost.chained(work, target)) == target.barrier_seconds
 
 
@@ -837,8 +837,8 @@ def test_a_launch_carries_each_warpgroups_paths_its_steps_times():
     keeps them (base review 1e0a501f0 F3)."""
     waits = cost.Chain(barriers=4)
     stepping = cost.Chain(products=1, columns=128)
-    roles = (emission.Role(cost.Work(chains=(waits,)), (cost.Work(chains=(stepping,)),)),)
-    assert emission.Emitted(roles).paths(8) == (cost.Chain(products=8, columns=1024, barriers=4),)
+    roles = (emitted.Role(cost.Work(chains=(waits,)), (cost.Work(chains=(stepping,)),)),)
+    assert emitted.Emitted(roles).paths(8) == (cost.Chain(products=8, columns=1024, barriers=4),)
 
 
 _SWIZZLED = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))
