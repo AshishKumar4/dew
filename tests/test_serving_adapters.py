@@ -18,8 +18,8 @@ from dew.inference.serving import PagedKV, Server
 from dew.sampling import Sampling, Speculative
 
 ADAPTER_SET_SEEDS, ADAPTED_LAYERS_SEEDS = 256, 8
-"""The declared seeds of the served adapter set's two sites and the adapter set over different layers', each sized
-paired by `seeds_for` on armada's CPUs (2026-11-12, eg-serving-sized at eff3f59346b)."""
+"""The declared seeds of the served adapter set's two sites and the adapter set over different layers',
+each sized paired by `seeds_for` on armada's CPUs (2026-11-12, eg-serving-sized at eff3f59346b)."""
 
 
 def drawn_adapter(model, variables, module: str, key: int, layouts=None):
