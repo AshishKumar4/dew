@@ -1041,8 +1041,9 @@ class _Counting:
                 for variable, operand in zip(equation.outvars, equation.invars, strict=False):
                     if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
                         root[variable] = root.get(operand, operand)
-            if ((computes := _computes(equation)) is not None
-                    and (first := first_computed.setdefault(computes, equation.outvars)) is not equation.outvars):
+            computes = _computes(equation)
+            first = None if computes is None else first_computed.setdefault(computes, equation.outvars)
+            if first is not None and first is not equation.outvars:
                 merged.add(at)
                 root.update((variable, root.get(original, original))
                             for variable, original in zip(equation.outvars, first, strict=True))
