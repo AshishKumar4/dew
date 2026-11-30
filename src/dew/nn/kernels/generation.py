@@ -366,6 +366,10 @@ class Architecture:
     not-issued samples, 90-95% of those at the adds, L2's atomic input 26-33% busy. None where unmeasured,
     where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of them is
     never cheaper)."""
+    l2_reduction_bytes_per_clock: float | None = None
+    """The bytes a multiprocessor's TMA reductions reduce into global memory a clock (`Work.bulk_reductions`):
+    whole sectors at L2's reduction input, its peak. None where unmeasured (a part with no TMA, or one no
+    counter has read), where those reductions are work at no rate."""
     tma: bool = False
     dependent_launch: bool = False
     tmem_columns: int | None = None
@@ -472,6 +476,16 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        Multiprocessor(resident_threads=2048, resident_blocks=32, issue_interval=4.6),
                        vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
+                       # Element-wise reductions: scalar `red.global.add.f32` of a wgmma accumulator's layout
+                       # (two lanes' adjacent columns half a sector each), 35.7 GB of payload in 33.2 ms on a
+                       # GH200's 132 multiprocessors at 1.83 GHz, 4.5 bytes a clock, a whole kernel's fit as
+                       # Ampere's is (M-NA-66r-gh200: attention_dkv_shared at width 256, bound by its
+                       # load-store unit's throttle, 3.35G single-sector requests, not by L2).
+                       global_reduction_bytes_per_clock=4.5,
+                       # TMA reductions: L2's reduction input at its peak, whole 32-byte sectors, 163.6 a
+                       # nanosecond at 1.824 GHz over 132 multiprocessors (M-NA-67-gh200, ncu
+                       # lts__t_sectors_srcunit_tex_op_red); a whole kernel's TMA reduce ran 44% of it.
+                       l2_reduction_bytes_per_clock=21.7,
                        tma=True, dependent_launch=True, cluster=2)
 # Blackwell's tcgen05 family: tcgen05 (sm_100a) and mma.sync, no wgmma; tensor memory, a pair's 2-CTA
 # products and multicast, block-scaled operands (PTX ISA, tcgen05.mma's kind::mxf8f6f4 and mxf4nvf4).
