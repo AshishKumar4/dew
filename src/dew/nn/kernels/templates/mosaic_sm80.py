@@ -157,8 +157,9 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
     """Each stream's block of the walk's `trip` (`sources[name]`: its `[S, D]` operand and its block indices
     at a trip) copied into its `slot`: by cp.async, each copy a group of its own, every consumer its share of
     the block's rows (whole 8-row tiles of each of a warpgroup's four warps; a vector's whole 16-byte
-    chunks) where several run the walk (the calling one's read where it copies, held live no longer);
-    interpreted, loaded and stored by one consumer alone, so no two write one row. Each
+    chunks), or of a block too short for that its columns (whole swizzled rows), where several run the walk
+    (the calling one's read where it copies, held live no longer); interpreted, loaded and stored by one
+    consumer alone, so no two write one row. Each
     read inside its operand: the launch extends every operand its rows read past (`bounded_loads`,
     `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked."""
     for name, (shape, _) in pipeline.blocks.items():
@@ -180,16 +181,22 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
             continue
         rows, threads = shape[0], pipeline.consumers
         granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
-        if rows % (threads * granule):
+        # A block too short to share by rows (a 32-deep step's [32, n] block among two consumers) shared by
+        # whole swizzled rows of its columns instead, each consumer every row of its columns.
+        unit = swizzling.swizzle_columns(destination.dtype, swizzling.SWIZZLE_BYTES)
+        by_columns = len(shape) > 1 and rows % (threads * granule) != 0 and shape[-1] % (threads * unit) == 0
+        if rows % (threads * granule) and not by_columns:
             raise NotImplementedError(f"a block of {rows} rows splits into no {threads} shares of whole "
-                                      f"{granule}-row chunks")
-        part = rows // threads
+                                      f"{granule}-row chunks, nor its {shape[-1]} columns into whole "
+                                      f"{unit}-column swizzles")
+        part = (shape[-1] if by_columns else rows) // threads
         thread = lax.axis_index("wg")
         for share in range(threads):
             @pl.when(thread == share)
             def _(share=share, source=source, destination=destination, part=part):
-                rows_of = pl.ds(share * part, part)
-                plgpu.copy_gmem_to_smem(source.at[rows_of], destination.at[rows_of], None,
+                taken = pl.ds(share * part, part)
+                at = (slice(None), taken) if by_columns else (taken,)
+                plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None,
                                         oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
 
 
