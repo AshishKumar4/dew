@@ -2046,7 +2046,9 @@ def _count_key(kernel, stated: Stated) -> Hashable | None:
         (mesh,) = kernel.params["meshes"]
         name, threads = getattr(mesh, "kernel_name", None), mesh.num_threads
     else:
-        name, threads = kernel.params["name_and_src_info"].name, None
+        # A pallas_call's name, a string or its name and source's (`NameAndSrcInfo`), by version.
+        named = kernel.params.get("name")
+        name, threads = getattr(named, "name", named), None
     if not isinstance(name, str) or assembled.kernel_of(name)[1] is None:
         return None
     forms = forms_of(kernel.params["compiler_params"])
