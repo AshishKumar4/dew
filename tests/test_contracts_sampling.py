@@ -103,7 +103,9 @@ TOP, LEAST = 2.0 ** 127, 2.0 ** -126
 @pytest.mark.parametrize(("weights", "cotangent", "spread"), [
     ([2.0], [TOP, 0.0, -TOP, 0.0], 0.0),
     ([TOP, 1.0], [TOP, -TOP, LEAST, 0.0], LEAST),
-], ids=["replicated weight, entries cancelling across devices", "a device's least normal past another's"])
+    ([2.0 ** 4], [2.0 ** -130, 0.0, 0.0, 0.0], LEAST),
+], ids=["replicated weight, entries cancelling across devices", "a device's least normal past another's",
+        "a device's subnormal entry"])
 def test_a_tabled_steps_weights_tangent_spreads_a_split_cotangent_as_one_sum(weights, cotangent, spread):
     """Under a checked `jax.shard_map` over two devices, a tabled step's weights' tangents spread a cotangent
     whose entries the map splits back onto a replicated float32 operand as one sum over both devices'
@@ -111,7 +113,9 @@ def test_a_tabled_steps_weights_tangent_spreads_a_split_cotangent_as_one_sum(wei
     and -2^127 on the other: 0 (train 1536's F2: each device's partial weighed first, 2^128 and -2^128 read
     inf and -inf, their pool NaN). Weights 2^127 and 1, one a device, over 2^127 and -2^127 on the first
     and the least normal on the second: the least normal (its head's review: every product aligned under
-    the first device's top binade, the second's read 2^-258, zero)."""
+    the first device's top binade, the second's read 2^-258, zero). A weight of 2^4 over a subnormal entry
+    of 2^-130 on one device: the least normal, the entry read from its bits (its head's review: JAX's frexp
+    flushed 2^-130 to zero, and the pool read zero)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.sampling.solvers.common import _pulled_by, _typed
@@ -154,38 +158,30 @@ def test_a_tabled_steps_weights_tangent_spreads_onto_an_operand_placed_as_the_op
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_spreads_device_partials_pool_a_subnormal_partial():
-    """Two devices' partials of a tabled step's spread, 2^-130 on one and 0 on the other under one scale of
-    2^4 (`solvers.common._pooled`), pool to 2^-126, the least normal: each partial's significand read from its
-    bits, a subnormal one's normalized (its head's review: JAX's frexp flushed 2^-130 to zero, and the pool
-    read zero)."""
+def test_a_tabled_steps_weights_tangent_split_alone_spreads_onto_a_replicated_operand_as_one_sum():
+    """Under a checked `jax.shard_map` over two devices, a tabled step's weights' tangents, one a device (2
+    and 3), over a replicated cotangent of 2 spread onto a replicated scalar operand: 10 on both, the
+    devices' products pooled, where only the cotangent's split chose what was pooled and each device kept
+    its own, 4 and 6, which the replicated output refused; and its weights' cotangent each device's own, 2,
+    where it came back replicated (row 14380's reviews)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
-    from dew.sampling.solvers.common import _pooled
+    from dew.sampling.solvers.common import _pulled_by, _typed
 
     mesh = jax.make_mesh((2,), ("rows",), devices=jax.devices()[:2])
+    specs = (PartitionSpec("rows"), PartitionSpec(), PartitionSpec())
 
-    def local(partial):
-        return _pooled(partial, jnp.full(partial.shape, 4, jnp.int32), ("rows",))
+    def local(weights, cotangent, operand):
+        return _pulled_by(weights, cotangent, ((_typed(operand),),))[0][0]
 
-    pooling = jax.shard_map(local, mesh=mesh, in_specs=PartitionSpec("rows"),
-                            out_specs=(PartitionSpec(), PartitionSpec()))
-    partials = jax.device_put(jnp.asarray([2.0 ** -130, 0.0], jnp.float32),
-                              NamedSharding(mesh, PartitionSpec("rows")))
-    total, shift = jax.jit(pooling)(partials)
-    np.testing.assert_array_equal(np.ldexp(np.asarray(total, np.float64), np.asarray(shift)), [LEAST])
-
-
-def test_a_tabled_steps_weighed_sum_over_terms_of_two_formats_is_one_sum():
-    """`solvers.common._weighed`, sum_i w_i t_i, over a float64 term and a float32 one under unit weights is
-    2: every product aligned under one shift (its head's review: each lifted to its own format's top, the
-    float32 product read 2^-896 of its value, 1 in all)."""
-    from dew.sampling.solvers.common import _weighed
-
-    with jax.enable_x64(new_val=True):
-        terms = (jnp.ones((1,), jnp.float64), jnp.ones((1,), jnp.float32))
-        weighed = _weighed(jnp.ones((2,), jnp.float32), terms)
-    np.testing.assert_array_equal(np.asarray(weighed), np.full((1,), 2.0))
+    spreading = jax.shard_map(local, mesh=mesh, in_specs=specs, out_specs=PartitionSpec())
+    values = (jnp.asarray([2.0, 3.0], jnp.float32), jnp.float32(2.0), jnp.float32(0.0))
+    placed = [jax.device_put(value, NamedSharding(mesh, spec))
+              for value, spec in zip(values, specs, strict=True)]
+    np.testing.assert_array_equal(np.asarray(jax.jit(spreading)(*placed)), np.float32(10.0))
+    # Its pullback in the weights each device's own: the cotangent of 1 times the replicated 2, on each.
+    _, pulled = jax.vjp(lambda weights: spreading(weights, *placed[1:]), placed[0])
+    np.testing.assert_array_equal(np.asarray(pulled(jnp.float32(1.0))[0]), np.full((2,), 2.0, np.float32))
 
 
 @pytest.mark.mesh(devices=2)

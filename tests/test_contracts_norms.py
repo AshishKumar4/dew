@@ -76,17 +76,19 @@ def test_accurate_exp_holds_every_order(edge):
                         cotangent, f"{plain.__name__} {edge}", truth_fn=plain, plain_fn=plain)
 
 
+@pytest.mark.parametrize("compensated", [False, True], ids=["exact", "compensated"])
 @pytest.mark.parametrize("edge", EDGES)
-def test_an_aligned_sum_holds_every_order(edge):
+def test_an_aligned_sum_holds_every_order(edge, compensated):
     """`aligned.aligned_sum` of three-factor terms summed along an axis (a forked call's entry write, its
-    terms aligned to the largest before the sum, its tangent the terms' own): every order finite wherever
-    float64 is a normal float32 and the plain sum of products is."""
+    terms aligned to the largest before the sum, its tangent the terms' own), exact and in its compensated
+    form (its value and first derivative so, a solved sampler step's): every order finite wherever float64
+    is a normal float32 and the plain sum of products is."""
     primals = normal_draw(7951, (2, 1, 1), (2, 6, 1), (2, 1, 5), scale=EDGES[edge])
     directions = normal_draw(7952, (2, 1, 1), (2, 6, 1), (2, 1, 5), scale=EDGES[edge])
     (cotangent,) = normal_draw(7953, (1, 6, 5))
 
     def aligned(weight, value, key):
-        return aligned_sum([(weight, value, key)], axis=0)
+        return aligned_sum([(weight, value, key)], axis=0, compensated=compensated)
 
     def plain(weight, value, key):
         return jnp.sum(weight * value * key, axis=0, keepdims=True)

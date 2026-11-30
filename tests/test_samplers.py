@@ -1466,9 +1466,9 @@ def test_a_cpu_walks_step_marks_its_own_arithmetic_and_not_the_model_it_calls():
 def test_a_weight_in_the_floats_top_binade_weighs_a_term_to_the_floats_largest():
     """A weight in float32's top binade, (1 + 2^-24 + 2^-46) 2^127, times 2 - 2^-22 is just under 2^128 and
     rounds to the float's largest: a step's sum, a history's difference weighed apart (w a - w b) and weighed
-    by its own map (`_weighed_apart`), and their pullbacks, each form it so, each product exact and their sum
+    as one operand (`_formed`), and their pullbacks, each form it so, each product exact and their sum
     rounded once, where the pair's high part times the term was infinite (review of train 1490's P-F1)."""
-    from dew.sampling.solvers.common import _split, _sum, _weighed_apart
+    from dew.sampling.solvers.common import _formed, _split, _sum
 
     unit = 2.0 ** -23
     weight = (1 + unit / 2 + unit * unit) * 2.0 ** 127
@@ -1478,7 +1478,7 @@ def test_a_weight_in_the_floats_top_binade_weighs_a_term_to_the_floats_largest()
     np.testing.assert_array_equal(np.asarray(_sum(row, [term])), largest)
     apart = jnp.asarray(_split(np.asarray([weight, -weight]), np.float32))
     for label, weighed in {"apart": lambda a, b: _sum(apart, [a, b]),
-                           "its own map": lambda a, b: _weighed_apart(row[0], a, b)}.items():
+                           "one operand": lambda a, b: _formed(row, [(a, b)])}.items():
         applied, pullback = jax.vjp(weighed, term, jnp.zeros_like(term))
         np.testing.assert_array_equal(np.asarray(applied), largest, err_msg=label)
         pulled_a, pulled_b = pullback(term)
@@ -1752,7 +1752,9 @@ def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
     pixels' cotangents of 2^127 and -2^127 cancel to 0 (its review: weighed first, each passed the range,
     inf - inf), and moving by -1/2 along 1/2, two of 2^127 each move it by -2^127 and 2^127 and -2^127 by 0
     (round 2: summed first, 2^128 was out of range before its weight halved it), and two of 2^-126 by
-    -2^-126, the least normal (train 1534's F2: weighed first, each -2^-127 flushed)."""
+    -2^-126, the least normal (train 1534's F2: weighed first, each -2^-127 flushed); and moving by -3/2
+    along 3/2, cotangents of 1 + 2^-23 and -1 move it by -3 2^-24 exactly (train 1538's F1: each weighed
+    first, 3/2 (1 + 2^-23) rounded before the pixels cancelled, read -2^-22)."""
     step, x, t_next = broadcast_step()
     _, pullback = jax.vjp(step, x, jnp.full((1, 1), 2.0, jnp.float32))
     pulled_x, pulled_clean = pullback(jnp.ones((1, 2), jnp.float32))
@@ -1760,7 +1762,7 @@ def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
     np.testing.assert_array_equal(np.asarray(pulled_x), np.zeros((1, 2), np.float32))
     top, least = 2.0 ** 127, 2.0 ** -126
     cases = ((2.0, (top, -top), 0.0), (0.5, (top, top), -top), (0.5, (top, -top), 0.0),
-             (0.5, (least, least), -least))
+             (0.5, (least, least), -least), (1.5, (1 + 2.0 ** -23, -1.0), -3 * 2.0 ** -24))
     for along, pixels, expected in cases:
         _, moved = jax.jvp(functools.partial(broadcast_pulled, step, x, pixels=pixels), (t_next,),
                            (jnp.full((1,), along, jnp.float32),))
