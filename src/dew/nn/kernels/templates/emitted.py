@@ -45,7 +45,7 @@ class Emitted:
         steps' work as they mark (a pipelined walk's opening, steady and closing loops: the opening issuing a
         step ahead, the closing none); with `fixed` and `tiled` summed once a count, which every reading of
         the launch's work takes (`issued`, `paths`: `launch_work` reads it a unit at a time; Train 1520's
-        review, F5). A loop's guards on its steps' place are read at their trips (`_Place`)."""
+        review, F5). A loop's guards on its steps' place are read at their trips (`ranges.Place`)."""
         return tuple(mean(role.walks, self.segments) if role.walks else None for role in self.roles)
 
     @functools.cached_property
