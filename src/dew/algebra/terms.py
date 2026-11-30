@@ -975,28 +975,16 @@ def _digest_parameters(equation: jcore.JaxprEqn, opaques: list[Hashable],
                  for name, part in ordered)
 
 
-def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
-                 reject_device: bool = False) -> tuple[str, tuple[Hashable, ...]]:
-    """Compute `(blake2b_hex, opaques)` for `jaxpr`. With `in_process=True`, executable callables,
-    primitive objects, and extended dtypes stay by exact identity in `opaques`; with `reject_device=True`,
-    any `jax.Array` literal/parameter or nested `consts` raises `_Unshareable` without touching device
-    buffers."""
-    hasher = hashlib.blake2b(digest_size=20)
-    opaques: list[Hashable] = []
-    ctx_keys: dict[int, Hashable] = {}
+def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *, in_process: bool):
+    """Spell each abstract descriptor once per fit and number it in this exact body."""
+    if not in_process:
+        return lambda given: _collect_opaque(parameter_key(given), opaques)
+
+    from dew.algebra.fusion import fit_aval_encodings
+
+    encodings = fit_aval_encodings()
     plain_types: dict[int, int] = {}
-    primitive_keys: dict[int, Hashable] = {}
-    binders: dict[jcore.Var, bytes] = {}
     descriptors: dict[bytes, int] = {}
-    encodings = None
-    if in_process:
-        from dew.algebra.fusion import fit_aval_encodings
-
-        encodings = fit_aval_encodings()
-
-    def feed(part: Hashable) -> None:
-        hasher.update(repr(part).encode())
-        hasher.update(b"\0")
 
     def descriptor(encoded: bytes) -> int:
         # Ordinals follow the exact encoding, not equality of an arbitrary parameter.
@@ -1004,21 +992,13 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
         if ordinal is None:
             ordinal = len(descriptors)
             descriptors[encoded] = ordinal
-            feed(("abstract_descriptor", encoded))
+            emit(("abstract_descriptor", encoded))
         return ordinal
 
-    def bind(variables: Sequence[jcore.Var]) -> None:
-        # Encode each ordinal once. Preserve both the in-process tag and persistent textual format.
-        for var in variables:
-            at = len(binders)
-            binders[var] = (((at << 8) | 1).to_bytes(9, "little") if in_process
-                            else repr(("var", at)).encode() + b"\0")
-
     def aval_key(given) -> Hashable:
-        if not in_process or not isinstance(given, ShapedArray):
+        if not isinstance(given, ShapedArray):
             return _collect_opaque(parameter_key(given), opaques)
-        # A body's binders hold their avals live. Ordinary repeated avals need no second walk through
-        # the nested shape and placement key. A key that appends an opaque still gets fresh slots.
+        # A body's binders hold these avals live; a key with opaque parts gets fresh slots.
         identity = id(given)
         if (ready := plain_types.get(identity)) is not None:
             return ready
@@ -1037,6 +1017,34 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
             shared[id(shape)] = shape, spelled
         plain_types[identity] = ordinal = descriptor(spelled)
         return ordinal
+
+    return aval_key
+
+
+def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
+                 reject_device: bool = False) -> tuple[str, tuple[Hashable, ...]]:
+    """Compute `(blake2b_hex, opaques)` for `jaxpr`. With `in_process=True`, executable callables,
+    primitive objects, and extended dtypes stay by exact identity in `opaques`; with `reject_device=True`,
+    any `jax.Array` literal/parameter or nested `consts` raises `_Unshareable` without touching device
+    buffers."""
+    hasher = hashlib.blake2b(digest_size=20)
+    opaques: list[Hashable] = []
+    ctx_keys: dict[int, Hashable] = {}
+    primitive_keys: dict[int, Hashable] = {}
+    binders: dict[jcore.Var, bytes] = {}
+
+    def feed(part: Hashable) -> None:
+        hasher.update(repr(part).encode())
+        hasher.update(b"\0")
+
+    aval_key = _body_aval_key(feed, opaques, in_process=in_process)
+
+    def bind(variables: Sequence[jcore.Var]) -> None:
+        # Encode each ordinal once. Preserve both the in-process tag and persistent textual format.
+        for var in variables:
+            at = len(binders)
+            binders[var] = (((at << 8) | 1).to_bytes(9, "little") if in_process
+                            else repr(("var", at)).encode() + b"\0")
 
     def feed_atom(atom) -> None:
         if isinstance(atom, jcore.Literal):
