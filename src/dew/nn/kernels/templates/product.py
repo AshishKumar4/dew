@@ -238,8 +238,9 @@ def interpreted(product: Product, lhs: jax.Array, rhs: jax.Array, dimension_numb
 
 
 STEP_BYTES = 32
-"""The contraction one tensor core instruction takes, in bytes of its operands: 16 of a 16-bit operand's depth,
-8 of TF32's and 32 of FP8's, at every generation the families issue (wgmma's, mma.sync's and tcgen05's k)."""
+"""The contraction one tensor core instruction takes, in bytes of its operands: 16 of a 16-bit operand's
+depth, 8 of TF32's and 32 of FP8's, at every generation the families issue (wgmma's, mma.sync's and tcgen05's
+k)."""
 
 
 def stepped_sum(lhs: jax.Array, rhs: jax.Array, acc: jax.Array | None = None) -> jax.Array:
