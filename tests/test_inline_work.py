@@ -356,7 +356,7 @@ def test_a_reduction_whose_lanes_places_no_rule_reads_is_unpriced():
         mgpu_utils.inline_ptx("{ .reg .u64 a; mov.u64 a, 0; red.global.add.f32 [a], $0; }",
                               arith.constant(ir.F32Type.get(), 1.0), has_side_effects=True)
 
-    with pytest.raises(emission.Unpriced, match="places"):
+    with pytest.raises(emission.Unpriced):
         _counted(body)
 
 

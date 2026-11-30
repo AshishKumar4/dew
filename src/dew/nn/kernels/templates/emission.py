@@ -617,22 +617,22 @@ def _bytes(aval) -> int:
     return _elements(aval) * jnp.dtype(aval.dtype).itemsize
 
 
-def _strided_view(ref, transforms) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+def _strided_view(ref: state_types.AbstractRef, transforms) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
     """The shape and element strides of the view `transforms` take of a device buffer `ref` (its own shape
     row-major, a kernel's operand): each index a slice keeps its axis (its size, its stride the buffer's
     times its step) and a scalar drops it; None for any other transform (a gather's array index, a reshape,
     a bitcast), whose lanes' places no rule here reads."""
-    inner = getattr(ref, "inner_aval", ref)
-    shape = tuple(inner.shape)
+    shape = tuple(ref.inner_aval.shape)
     strides = tuple(math.prod(shape[axis + 1:]) for axis in range(len(shape)))
     for transform in transforms or ():
         if not isinstance(transform, indexing.NDIndexer) or transform.int_indexer_shape:
             return None
         kept = []
         for index, stride in zip(transform.indices, strides, strict=True):
-            if isinstance(index, indexing.Slice):
+            if isinstance(index, pl.Slice):
                 kept.append((index.size, stride * index.stride))
-            elif getattr(index, "shape", ()) != ():
+            elif not (isinstance(index, int | np.integer)
+                      or (isinstance(index, jax_core.ShapedArray) and not index.shape)):
                 return None
         shape, strides = tuple(size for size, _ in kept), tuple(step for _, step in kept)
     return shape, strides
@@ -1191,7 +1191,9 @@ class _Counting:
         its buffer (a gather's) or the store emits what no rule counts."""
         params = equation.params
         ref, transforms, value = params["args_tree"].unflatten([atom.aval for atom in equation.invars])
-        if isinstance(ref, state_types.AbstractRef) and ref.memory_space == gpu_core.SMEM:
+        if not isinstance(ref, state_types.AbstractRef):
+            raise Unpriced(f"an atomic update of a {value.str_short()} into no ref: {ref}")
+        if ref.memory_space == gpu_core.SMEM:
             return Work(shared_bytes=_bytes(value))
         layout = (self.shared.laid.get(equation.invars[-1])
                   or inline_work.unconstrained_layout(tuple(value.shape), jnp.dtype(value.dtype)))
