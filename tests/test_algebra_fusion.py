@@ -889,6 +889,7 @@ def test_provisional_fact_reads_reach_enclosing_records_only_when_replayed():
 def _price_process(directory):
     """A fresh process exercises the same projection and slot geometry against the same disk store."""
     import logging
+
     from kernel_compile import _device
 
     from dew.algebra import fusion
