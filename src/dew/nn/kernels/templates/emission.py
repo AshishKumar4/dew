@@ -544,7 +544,9 @@ def _in_place(equation, dying: set, words: Callable) -> int:
     lowering writes in place: an element-wise operation's output an operand's of its shape, a register at a
     time as Mosaic GPU's fragmented arrays compute it (each register read before its own is written, so a
     chain of them holds one array, row 14187: a forward's scaled logits and their centred copy, 128
-    registers a thread each at 64 x 256, read as both held); a layout cast's of an operand of its shape
+    registers a thread each at 64 x 256, read as both held); an mma.sync product's its accumulator's (row
+    14187: an sm80 d128 forward's scores product read beside its accumulator); a layout cast's of an
+    operand of its shape
     (`layout_cast`, a no-op where the operand already holds the layout, as an mma.sync fragment's load
     does: an sm80 d128 forward's 64 x 64 key slice read as two 64-register arrays, 369 against ptxas's
     209-240); a warpgroup accumulator's read its ref's own registers (`wgmma_accumulator_deref`: the
@@ -553,6 +555,11 @@ def _in_place(equation, dying: set, words: Callable) -> int:
     last = [atom for atom in equation.invars if isinstance(atom, jax_core.Var) and atom in dying]
     if primitive is gpu.wgmma_accumulator_deref_p:
         return sum(map(words, last))
+    if primitive is gpu.mma_p:
+        # An mma.sync product's sum written over its accumulator (`D = A B + C`, its first operand), where
+        # it reads that accumulator last.
+        accumulator = equation.invars[0]
+        return words(accumulator) if accumulator in last else 0
     if primitive not in _IN_PLACE or len(equation.outvars) != 1:
         return 0
     shape = getattr(equation.outvars[0].aval, "shape", ())
