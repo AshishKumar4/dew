@@ -1273,12 +1273,13 @@ class _Counting:
 
     def atomic(self, equation, values: list) -> Work:
         """An atomic update (an add into a sum other programs or roles add to): into shared memory
-        (`red.shared::cta`) its value's bytes, shared ones; into device memory what Mosaic GPU's store of
-        it emits there (`inline_work.atomic_store_work`: its reductions' L2 requests by their width, its
-        bytes, its instructions), its value in the layout its provenance names (`layouts`), stored into its
-        destination's view (`_view`) at each byte offset within a sector its origin may take, where each
-        counts alike. Unpriced where no provenance names the value's layout, the view is no strided slice of
-        its buffer (a gather's), its origins count apart, or the store emits what no rule counts."""
+        (`red.shared::cta`) its value's bytes, shared ones; into device memory what Mosaic GPU's store of it
+        emits there (`inline_work.atomic_store_work`: its reductions' L2 requests by their width, its bytes,
+        its instructions), its value in the layout its provenance names (`layouts`), stored into its
+        destination's view (`_view`) at each byte offset within a sector its origin may take, the most
+        requests of them where they count apart (a bound). Unpriced where no provenance names the value's
+        layout, the view is no strided slice of its buffer (a gather's), or the store emits what no rule
+        counts."""
         params = equation.params
         ref, transforms, value = params["args_tree"].unflatten([atom.aval for atom in equation.invars])
         if not isinstance(ref, state_types.AbstractRef):
@@ -1292,17 +1293,18 @@ class _Counting:
             raise Unpriced(f"an atomic update of a {value.str_short()} into a view {transforms} of a "
                            f"{ref.str_short()} the count lays no lane of")
         try:
-            counts = {inline_work.atomic_store_work(layout, value.shape, value.dtype, view.shape,
-                                                    view.strides, origin, params["atomic_type"],
-                                                    optimized=params["optimized"], warp=self.lanes)
-                      for origin in view.origins}
+            each = [inline_work.atomic_store_work(layout, value.shape, value.dtype, view.shape,
+                                                  view.strides, origin, params["atomic_type"],
+                                                  optimized=params["optimized"], warp=self.lanes)
+                    for origin in sorted(view.origins)]
+            counts = set(each)
         except inline_work.Uncounted as error:
             raise Unpriced(f"an atomic update of a {value.str_short()} emits what no rule counts: {error}") \
                 from error
-        if len(counts) != 1:
-            raise Unpriced(f"an atomic update of a {value.str_short()} makes as many L2 requests as its "
-                           f"origin's place in a sector, which its starts leave open: {sorted(view.origins)}")
-        return counts.pop()
+        # Its origins' counts alike, or the most of them: which origins its programs' starts take, and how
+        # often, its residues do not say (a bound).
+        return counts.pop() if len(counts) == 1 else max(each, key=lambda work: (
+            work.global_reductions + work.pair_reductions + work.quad_reductions))
 
     def residue(self, held) -> tuple[int, int] | None:
         """An index's residues (`congruences`), `held` its atom and the value the count holds of it: the
@@ -1654,8 +1656,8 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
              residue: Callable) -> Work:
     """An inlined Mosaic GPU body's work: what the code it emits issues (`inline_work.body_work`), its
     arguments its operands' leading ones, their refs' transforms' leaves after them, its scalars' values
-    where the count holds them; a device buffer's view its strides and its origins within a sector
-    (`_view`, `residue` its starts'), unknown where no rule reads its transforms."""
+    where the count holds them; a device buffer's view its strides (`_view`), unknown where no rule reads
+    its transforms."""
     leading = params["pytree_args"].num_leaves
     # Each ref argument viewed as its body takes it: its view's transforms (a slot's index, a tile's
     # untiling) applied, as the lowering applies them (`_inline_mgpu_flat_transformed_args`).
@@ -1674,8 +1676,7 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
             device = isinstance(inner, jax_core.ShapedArray) and not jnp.issubdtype(inner.dtype,
                                                                                     jax.dtypes.extended)
         view = _view(variable.aval, held, residue) if device else None
-        views.append(None if not device else (None, frozenset({0})) if view is None
-                     else (view.strides, view.origins))
+        views.append(None if not device else () if view is None else view.strides)
     try:
         return inline_work.body_work(params["mgpu_fn"], avals, params["flat_arg_types"], values[:leading],
                                      warp, tuple(views))
@@ -2130,6 +2131,10 @@ def launch_work(kernel, stated: Stated) -> Work:
 def _launched(kernel, stated: Stated) -> "Launched":
     """`launch_work`'s work, and the warps a program's issue spreads over (`warps_of`)."""
     forms = forms_of(kernel.params["compiler_params"])
+    if forms is None and kernel.primitive is mpmd.mpmd_map_p and isinstance(
+            kernel.params["meshes"][0], gpu_core.Mesh | gpu_core.WarpMesh):
+        # A Mosaic GPU kernel stating no compiler parameters compiles with their defaults (accurate forms).
+        forms = ACCURATE_FORMS
     body = _body(kernel)
     # The share of its walk's steps whose consumer's share issues its products, each where it states none.
     share = 1.0 if stated.issued is None or not stated.steps else stated.issued / stated.steps

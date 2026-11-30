@@ -84,31 +84,23 @@ class Uncounted(ValueError):
 
 
 def body_work(fn: Callable, avals: Sequence, arg_types: Sequence, values: Sequence = (),
-              warp: int | None = None, views: Sequence = ()) -> Work:
+              warp: int | None = None, strides: Sequence = ()) -> Work:
     """What `fn`, an `inline_mgpu` body taking operands of `avals` as `arg_types` states them, issues a
     warpgroup (its `warp`'s 32 lanes where a warp's role runs it, `plgpu.warp_map`'s): the body emitted for
     the target the trace runs for (`generation.gpu_target`), each integer scalar operand whose value the
     count holds (`values`, None where unknown: a block's start along its launch's axis) a constant of it, so
-    the lanes its predicates take are read; each device buffer operand's view as `views` gives it, `(strides,
-    origins)`: its element strides (None where no rule reads them, its places unread) and the byte offsets
-    within a sector its origin may take, its count at each alike (else `Uncounted`); once a body, target,
-    operands, their layouts, values, views and warp (`_held`). Raises `Uncounted` where its code holds what
-    no rule counts."""
+    the lanes its predicates take are read; each device buffer operand's view at its element `strides` (`()`
+    where no rule reads them, its places unread; None row-major); its reductions' requests the most any
+    displacement of their common term makes (`_reduced`: its scalars and views may displace it). Once a body,
+    target, operands, their layouts, values, strides and warp (`_held`). Raises `Uncounted` where its code
+    holds what no rule counts."""
     known = tuple(_scalar(aval, value) for aval, value in itertools.zip_longest(avals, values))
-    held = tuple(itertools.islice(itertools.chain(views, itertools.repeat(None)), len(avals)))
+    held = tuple(itertools.islice(itertools.chain(strides, itertools.repeat(None)), len(avals)))
     capability = _capability()
     key = (capability, tuple(map(str, avals)), tuple(map(str, arg_types)), known, warp, held)
     found = _held.get(fn, {})
     if key not in found:
-        placed = [(at, sorted(view[1])) for at, view in enumerate(held) if view is not None]
-        counts = {_counted(fn, avals, arg_types, known, capability, warp, held,
-                           {at: _origin(origin, jnp.dtype(avals[at].inner_aval.dtype))
-                            for (at, _), origin in zip(placed, origins, strict=True)})
-                  for origins in itertools.product(*(each for _, each in placed))}
-        if len(counts) != 1:
-            raise Uncounted(f"an inline body whose count moves with its device views' places in a sector: "
-                            f"{[view for view in held if view is not None]}")
-        found[key] = counts.pop()
+        found[key] = _counted(fn, avals, arg_types, known, capability, warp, held)
         _held[fn] = found
     return found[key]
 
@@ -203,10 +195,10 @@ COPIED = "// dew.copied"
 
 
 def _counted(fn: Callable, avals: Sequence, arg_types: Sequence, known: Sequence, capability: tuple,
-             warp: int | None, views: Sequence, origins: Mapping[int, int]) -> Work:
+             warp: int | None, strides: Sequence) -> Work:
     def types() -> list[ir.Type]:
-        return [_stand_in_type(aval, kind, None if view is None else view[0] or ())
-                for aval, kind, view in zip(avals, arg_types, views, strict=True)]
+        return [_stand_in_type(aval, kind, each)
+                for aval, kind, each in zip(avals, arg_types, strides, strict=True)]
 
     def build(arguments: list) -> None:
         held = [argument if value is None else arith.constant(argument.type, value)
@@ -214,7 +206,7 @@ def _counted(fn: Callable, avals: Sequence, arg_types: Sequence, known: Sequence
         fn(_Launch(), *(_stand_in(aval, kind, argument)
                         for aval, kind, argument in zip(avals, arg_types, held, strict=True)))
 
-    return _walked(capability, types, build, warp, origins)
+    return _walked(capability, types, build, warp)
 
 
 def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callable[[list], None],
@@ -241,7 +233,7 @@ def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callab
         if warp is not None:
             # A warp's role runs it on its own 32 lanes.
             active = np.arange(LANES) // WARP == warp % (LANES // WARP)
-        lanes = _Lanes()
+        lanes = _Lanes(aligned=origins is not None)
         for at, elements in (origins or {}).items():
             if elements:
                 # Its place every lane's, its own: what reads it reads its lanes (`relative`).
@@ -298,6 +290,11 @@ class _Lanes:
     # lane holds alike where its arithmetic states them (an address: a base pointer plus a lane's column).
     varying: set = dataclasses.field(default_factory=set)
     relative: dict = dataclasses.field(default_factory=dict)
+    # Whether its addresses' term every lane holds alike is a whole number of sectors (Mosaic GPU's own
+    # store into a view whose origin the count seeds, `atomic_store_work`); else, an inline body's, whose
+    # scalars and views may displace them, a reduction's requests are the most any displacement makes
+    # (`_reduced`).
+    aligned: bool = False
 
     def region(self, region, active: np.ndarray) -> Work:
         work = Work()
@@ -519,7 +516,7 @@ class _Lanes:
                 value = op.operands[at - outputs]
                 return self.read(value), self.bounds(value), self.offsets(value)
 
-            return _assembly(ir.StringAttr(op.attributes["asm_string"]).value, active, operand)
+            return _assembly(ir.StringAttr(op.attributes["asm_string"]).value, active, operand, self.aligned)
         if name == "nvvm.cp.async.shared.global":
             # Each active lane's copy of `size` bytes from device into shared memory.
             copied = ir.IntegerAttr(op.attributes["size"]).value * moving
@@ -558,7 +555,7 @@ _PTX_INTEGER = ("lop3.", "shf.", "prmt.", "and.", "or.", "xor.", "not.", "shl.",
 _PTX_MULTIPLY = ("mul.", "mad.")
 
 
-def _assembly(text: str, active: np.ndarray, operand: Callable) -> Work:
+def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = False) -> Work:
     """Inline PTX's work, an instruction at a time: float arithmetic on the fp32 lanes (a packed pair's, `x2`,
     two an instruction), special functions on their units, integer arithmetic and bit manipulation on the
     integer units (a multiply on the FMA pipe; a compare's setp and a select's selp each an issue, ISETP and
@@ -662,7 +659,7 @@ def _assembly(text: str, active: np.ndarray, operand: Callable) -> Work:
             raise Uncounted(f"a memory instruction under a guard of unknown lanes ({guard}): {words[0]}")
         if words[0].startswith(("atom.", "red.")) and ".global" in words[0]:
             address = next((word for word in words[1:] if word.startswith("[")), "")
-            work = work + _reduced(words[0], places_of(address), running, issued)
+            work = work + _reduced(words[0], places_of(address), running, issued, aligned)
             continue
         work = work + _instruction(words, issued, moving)
     return work + closed(adding)
@@ -730,7 +727,8 @@ SECTOR = 32
 """The bytes of an L2 sector: the unit its reduction input takes a request's data in (`_reduced`)."""
 
 
-def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issued: float) -> Work:
+def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issued: float,
+             aligned: bool = False) -> Work:
     """A reduction into global memory (`red.global`, `atom.global`), one instruction of its issuing warps: its
     L2 requests, a warp's distinct 32-byte sectors (`SECTOR`) its `running` lanes' bytes from `places` reach
     (a lane's place up to a term every lane holds alike, which the count takes as a whole number of sectors:
@@ -751,9 +749,15 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
     width = _ptx_bytes(mnemonic)
     lanes, at = running.reshape(-1, WARP), places.reshape(-1, WARP)
     # A lane's bytes reach the sectors of its first byte and its last, a sector apart at most (`width`, at
-    # most a `.v4`'s 16 bytes, aligned to itself).
-    requests = sum(len(np.union1d(starts // SECTOR, (starts + width - 1) // SECTOR))
-                   for starts in (warp[held] for warp, held in zip(at, lanes, strict=True)) if starts.size)
+    # most a `.v4`'s 16 bytes, aligned to itself); where their common term is unproven, its places displaced
+    # by each term that keeps them aligned to their width (PTX's rule for an atomic's address) within a
+    # sector, the most requests any displacement makes (a bound).
+    held = [warp[taken] for warp, taken in zip(at, lanes, strict=True)]
+    first = -int(places[running][0]) % width
+    shifts = (0,) if aligned else range(first, first + SECTOR, width)
+    requests = max(sum(len(np.union1d((starts + shift) // SECTOR, (starts + shift + width - 1) // SECTOR))
+                       for starts in held if starts.size)
+                   for shift in shifts)
     moved = width * float(running.sum()) * (2 if mnemonic.startswith("atom.") else 1)
     field = "global_reductions" if width <= 4 else "pair_reductions" if width <= 8 else "quad_reductions"
     return dataclasses.replace(Work(device_bytes=moved, control=issued), **{field: float(requests)})

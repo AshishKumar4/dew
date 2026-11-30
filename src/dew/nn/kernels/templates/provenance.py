@@ -8,7 +8,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 
 import jax.numpy as jnp
 import numpy as np
@@ -36,8 +36,22 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> dict:
     among them: its layout is inference's choice from its uses, which no rule here reads. Its `elementwise`
     operations and its `reductions` the counting's (`emission`'s)."""
     found: dict = {}
-    _propagated(jaxpr, [None] * len(jaxpr.invars), found, _Layouts(elementwise, reductions))
+    _propagated(jaxpr, [None] * len(jaxpr.invars), found, _Layouts(elementwise, reductions, _stated(jaxpr)))
     return {var: layout.layout if isinstance(layout, _Default) else layout for var, layout in found.items()}
+
+
+def _stated(jaxpr) -> dict:
+    """Each value an inlined Mosaic GPU body (`inline_mgpu`) takes as an operand of a layout its arguments
+    state, that layout (its own, a load's that feeds it directly), through every nested body
+    (`programs.equations`)."""
+    stated: dict = {}
+    for equation in programs.equations(jaxpr):
+        if equation.primitive is gpu.inline_mgpu_p:
+            for atom, kind in zip(equation.invars, equation.params["flat_arg_types"], strict=False):
+                if isinstance(atom, jax_core.Var) and isinstance(kind, gpu_core.Layout
+                                                                 | gpu_core.ParameterizedLayout):
+                    stated[atom] = kind.to_mgpu()
+    return stated
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,8 +98,8 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
     """A value's register layout (`layouts`), its `elementwise` operations' and `reductions`' as a count
     reads them."""
 
-    def __init__(self, elementwise: frozenset, reductions: frozenset):
-        self.elementwise, self.reductions = elementwise, reductions
+    def __init__(self, elementwise: frozenset, reductions: frozenset, stated: Mapping):
+        self.elementwise, self.reductions, self.stated = elementwise, reductions, stated
 
     def leaf(self, equation, given: list, hint) -> list:
         primitive, params, outs = equation.primitive, equation.params, equation.outvars
@@ -105,6 +119,9 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
             transforms = params["tree"].unflatten(equation.invars[1:])
             if hint is not None:
                 return [hint]
+            if outs[0] in self.stated:
+                # An inlined body's operand as its arguments state it: Mosaic GPU loads it so.
+                return [self.stated[outs[0]]]
             if any(isinstance(each, gpu_core.UntilingTransform) for each in transforms):
                 return [fragments.WGMMA_LAYOUT]
             if all(isinstance(each, indexing.NDIndexer) for each in transforms):
@@ -151,9 +168,12 @@ class _Congruences(_Facts[tuple[int, int]]):
     def leaf(self, equation, given: list, hint) -> list:
         del hint
         primitive, outs = equation.primitive, equation.outvars
-        if (len(outs) != 1 or getattr(outs[0].aval, "shape", None) != () or None in given
+        if (len(outs) != 1 or getattr(outs[0].aval, "shape", None) != ()
                 or not jnp.issubdtype(outs[0].aval.dtype, jnp.integer)):
             return [None] * len(outs)
+        # An integer of no residue its provenance names is any: 0 plus a multiple of 1 (a program's index, a
+        # quotient), whose product by a constant still steps by it.
+        given = [(0, 1) if fact is None else fact for fact in given]
         if primitive is lax.add_p or primitive is lax.sub_p:
             (a, s), (b, t) = given
             return [(a + b if primitive is lax.add_p else a - b, math.gcd(s, t))]
