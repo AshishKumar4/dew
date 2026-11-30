@@ -202,12 +202,13 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             # register operand, and Qwen3.5-4B's packed d256 backward spilled 68 bytes at 255 (row 12844).
             coords = _read(coords)
     if masked is not None and _splits_scores(walk):
-        # Read where its weights first read them (after S's product where they were not read ahead).
-        tile_coords = functools.cache(lambda: _read(coords))
         stages_weights = on_weights is not None or after_weights is not None
+        # Read ahead of the products, or on a scaled walk bound after S's product (below).
+        tile_coords = coords
 
         def prepare_weights(s):
-            exps, w, sl, sn = _score_weights(walk, tile_coords(), (), s, rows[0], rows[1], masked=masked)
+            exps, w, sl, sn = _score_weights(walk, _read(tile_coords), (), s, rows[0], rows[1],
+                                             masked=masked)
             if on_weights is not None and not whole_operands:
                 on_weights(algebra.value_weights(exps, w, do_slot.dtype, walk.dropped))
             return w, sl, sn
@@ -217,6 +218,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             # registers hold even at the deepest ring (0 spills at 231.6 KB SMEM), while overlapping dV
             # with dP and `_score_cotangents` via `product_with`, dV's group in flight (rows 5272, 11998).
             s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
+            tile_coords = _read(coords)
             weights, slopes, seen = prepare_weights(s)
             if after_weights is not None and not whole_operands:
                 _, dp = family.product_with(do_slot, values_t, shape, after_weights)
@@ -234,7 +236,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             if after_weights is not None and not whole_operands:
                 after_weights()
         exponentials = weights
-        cotangents = _score_cotangents(tile_coords(), weights, dp, rows[2], rows[3], seen)
+        cotangents = _score_cotangents(_read(tile_coords), weights, dp, rows[2], rows[3], seen)
         cotangents = gradient.pulled(cotangents, slopes, seen, ())[0]
     else:
         if walk.scaled:
