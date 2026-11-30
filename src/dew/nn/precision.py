@@ -1957,28 +1957,21 @@ def compensated_difference(later, earlier):
     return (later[0] - earlier[0]) + (later[1] - earlier[1])
 
 
-def compensated_sum(values: jax.Array, axes: tuple[int, ...]) -> jax.Array:
-    """The sum of `values` over `axes`, rounded once: one XLA reduction whose accumulator is a
-    double-float `(hi, lo)` pair combined by `compensated_add`'s arithmetic, its plain sum carried beside
-    it for an infinity's fallback (`summed_total`), so it partitions as any reduction does, reads its
-    input once, and what the roundings dropped is added back at the end.
-
-    One plain reduction over a loss's every axis rounds as it goes; on 6144 JEPA squares it left the
-    sum one float32 step above the correctly rounded one, and the loss a float32 ulp from float64,
-    where numpy's float32 mean of the same squares was correctly rounded. A narrower float adds in
-    float32 and returns in its own dtype, as `jnp.sum` does; an integer sum is `jnp.sum`'s. The
-    derivative is `jnp.sum`'s."""
+def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
+                    residual: jax.Array | None = None) -> jax.Array:
+    """One compensated reduction (`summed_total`), with an optional low word of the same shape and type.
+    The tangent sums both words. Narrow floats add in float32; integers use `jnp.sum`."""
     if not jnp.issubdtype(values.dtype, jnp.floating):
         return jnp.sum(values, axes)
-    return _compensated_sum(values, tuple(axes))
+    return _compensated_sum(values, tuple(axes), residual)
 
 
-def _compensated(values: jax.Array, axes: tuple[int, ...]) -> jax.Array:
-    """The sum of `values` over `axes` its compensated pair rounds once, its tangent the plain sum's: a
-    protected span (`_compensated_sum`, `dew.nn.derivatives.declared_tangent`), whose compensation the
-    algebra pass must not cancel."""
+def _compensated(values: jax.Array, axes: tuple[int, ...], residual: jax.Array | None) -> jax.Array:
+    """The pair's rounded sum, protected by `dew.nn.derivatives.declared_tangent` so the algebra pass
+    cannot cancel its residual."""
     wide = values.astype(at_least_fp32(values.dtype))
-    return summed_total((wide, jnp.zeros_like(wide)), axes).astype(values.dtype)
+    low = jnp.zeros_like(wide) if residual is None else residual.astype(wide.dtype)
+    return summed_total((wide, low), axes).astype(values.dtype)
 
 
 def summed_pairs(pair: tuple[jax.Array, jax.Array], axes: Sequence[int]) -> tuple[jax.Array, jax.Array]:
@@ -2119,9 +2112,11 @@ def compensated_total(pair: tuple[jax.Array, jax.Array], plain: jax.Array) -> ja
     return jnp.where(jnp.isfinite(plain), pair[0] + pair[1], plain)
 
 
-def _compensated_sum_jvp(axes: tuple[int, ...], primals: tuple[jax.Array],
-                         tangents: tuple[jax.Array]) -> tuple[jax.Array, jax.Array]:
-    return _compensated_sum(primals[0], axes), jnp.sum(tangents[0], axes)
+def _compensated_sum_jvp(axes: tuple[int, ...], primals: tuple[jax.Array, jax.Array | None],
+                         tangents: tuple[jax.Array, jax.Array | None]) -> tuple[jax.Array, jax.Array]:
+    values, residual = primals
+    high, low = tangents
+    return _compensated_sum(values, axes, residual), jnp.sum(high if low is None else high + low, axes)
 
 
 _compensated_sum = contracted("test_the_precision_seams_hold_every_order")(
