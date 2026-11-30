@@ -46,34 +46,13 @@ def indexed(jaxpr, elementwise: frozenset) -> frozenset:
     scalars (a causal mask's coordinates and its comparisons with a row's bound), which ptxas holds as each
     register's constant beside a thread's few lane terms, no array of registers (`emission._words`)."""
     held: set = set()
-    _indexed(jaxpr, held, elementwise)
-    return frozenset(held)
-
-
-def _indexed(jaxpr, held: set, elementwise: frozenset) -> None:
-    """`indexed`'s walk: each equation of `jaxpr` in order, a nested body's inputs its operands' (a call's, a
-    scope's leading ones, a branch's), so an index tile passed into a body is one there too (row 14187: a fused
-    backward's row and column indices, two int32 tiles of 64 registers each as a scope's inputs)."""
-    for equation in jaxpr.eqns:
-        primitive, params = equation.primitive, equation.params
+    for equation in programs.equations(jaxpr):
+        primitive = equation.primitive
         operands = [atom for atom in equation.invars if isinstance(atom, jax_core.Var)]
         scalar = all(not getattr(atom.aval, "shape", ()) or atom in held for atom in operands)
         if primitive is lax.iota_p or (primitive in (lax.broadcast_in_dim_p, *elementwise) and scalar):
             held.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
-            continue
-        bodies = []
-        if (inner := programs.called(equation)) is not None:
-            bodies.append((inner, equation.invars))
-        elif primitive is pallas.run_scoped_p:
-            bodies.append((params["jaxpr"], equation.invars))
-        elif primitive is lax.cond_p:
-            bodies.extend((branch.jaxpr, equation.invars[1:]) for branch in params["branches"])
-        for body in () if bodies else jax_core.jaxprs_in_params(equation.params):
-            _indexed(body, held, elementwise)
-        for body, given in bodies:
-            held.update(var for var, atom in zip(body.invars, given, strict=False)
-                        if isinstance(atom, jax_core.Var) and atom in held)
-            _indexed(body, held, elementwise)
+    return frozenset(held)
 
 
 def _stated(jaxpr) -> dict:
