@@ -1552,7 +1552,7 @@ def _price_context_from(trace: TraceContext) -> PriceContext | None:
         states = tuple((name, _price_state(value))
                        for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
-        return PriceContext(states, _price_state(mesh), tuple(map(_price_state, placement)),
+        return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
                             tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
@@ -1581,8 +1581,7 @@ def _price_state(value):
     if isinstance(value, jax.Device):
         return _price_device(value)
     if isinstance(value, jax.sharding.Mesh):
-        devices = () if value.empty else tuple(map(_price_device, value.devices.flat))
-        return ("concrete mesh", _price_state(value.shape), _price_state(value.axis_types), devices)
+        return _price_mesh(value)
     if isinstance(value, AbstractMesh):
         dev = value.abstract_device
         device = None if dev is None else (dev.platform, dev.device_kind, dev.num_cores)
@@ -1602,7 +1601,12 @@ def _price_state(value):
     raise Unestablished(f"cannot state {type(value).__qualname__} in a fusion price")
 
 
-def _price_device(device: jax.Device) -> tuple:
+def _price_mesh(mesh: jax.sharding.Mesh) -> tuple:
+    devices = () if mesh.empty else tuple(map(_price_device, mesh.devices.flat))
+    return "concrete mesh", _price_state(mesh.shape), _price_state(mesh.axis_types), devices
+
+
+def _price_device(device) -> tuple:
     return ("device", device.platform, device.device_kind, device.process_index, device.id, deviceless(device))
 
 
