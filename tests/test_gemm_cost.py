@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
+from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 
@@ -37,37 +38,62 @@ def _counted(launch, *arrays) -> tuple[float, float]:
     return call.model_flops * times, call.flops * times
 
 
-def _gmm(rows: int, sizes: tuple[int, ...] | None) -> tuple[float, float]:
-    """`_counted` of a bf16 `gmm` of `rows` rows at `TILE`, grouped by `sizes` (None: dense)."""
-    def product(lhs, rhs):
-        groups = jnp.asarray([rows] if sizes is None else sizes, jnp.int32)
-        return mosaic_gpu.gmm(lhs, rhs, groups, tiles=TILE, transpose_rhs=False, out_dtype=jnp.bfloat16,
-                              multiprocessors=132, dense=sizes is None)
-
-    return _counted(product, jax.ShapeDtypeStruct((rows, DEPTH), jnp.bfloat16),
+def _gmm(rows: int, sizes: tuple[int, ...] | None, prologue=None) -> tuple[float, float]:
+    """`_counted` of a bf16 `gmm` of `rows` rows at `TILE`, grouped by `sizes` (None: dense), its rows
+    stage rewritten by `prologue` where given."""
+    return _counted(_product(rows, sizes, prologue), jax.ShapeDtypeStruct((rows, DEPTH), jnp.bfloat16),
                     jax.ShapeDtypeStruct((1 if sizes is None else len(sizes), DEPTH, WIDTH), jnp.bfloat16))
 
 
-def test_a_dense_products_stated_work_bounds_its_issued_shares():
+def _product(rows: int, sizes: tuple[int, ...] | None, prologue=None):
+    def product(lhs, rhs):
+        groups = jnp.asarray([rows] if sizes is None else sizes, jnp.int32)
+        return mosaic_gpu.gmm(lhs, rhs, groups, tiles=TILE, transpose_rhs=False, out_dtype=jnp.bfloat16,
+                              multiprocessors=132, dense=sizes is None, prologue=prologue)
+
+    return product
+
+
+def _exponentiated(tile):
+    return jnp.exp(tile.astype(jnp.float32)).astype(tile.dtype)
+
+
+def test_a_dense_products_stated_work_is_its_issuing_shares_products():
     """A dense product of 136 rows, its two tiles' four shares scheduled and three issuing products (the
     last tile's second share starts past the rows, its products skipped by a predicate, `mosaic_gpu._idle`):
-    the model's work its rows' alone, and the work its launch states at least the three shares' products
-    and at most the four's (row 14227 counts the predicated products apart); a declared estimate stated
-    the model's work as the hardware's."""
+    the model's work its rows' alone, and the work its launch states the three shares' products, each of
+    its four steps (`mosaic_gpu._gmm_cost`, row 14227), where a statement of every scheduled share
+    counted the idle one's; a declared estimate stated the model's work as the hardware's."""
     model, hardware = _gmm(136, None)
     assert model == 2 * 136 * DEPTH * WIDTH
-    assert 3 * 4 * SHARE_STEP <= hardware <= 2 * TILE.sharing * 4 * SHARE_STEP
+    assert hardware == 3 * 4 * SHARE_STEP
 
 
-def test_a_grouped_products_stated_work_bounds_its_issued_shares():
+def test_a_dense_products_prologue_runs_on_every_share_it_schedules():
+    """The same product's rows stage exponentiated by a prologue: every share of the two tiles, the idle
+    one's too, rewrites its share of each step's rows (the prologue runs ahead of the predicate that skips
+    its products), so its launch states four shares' exponentials a step where its products are three
+    shares' (row 14227: a statement of the issuing shares alone undercounted them)."""
+    arrays = (jax.ShapeDtypeStruct((136, DEPTH), jnp.bfloat16),
+              jax.ShapeDtypeStruct((1, DEPTH, WIDTH), jnp.bfloat16))
+    with generation.assumed("sm90"):
+        traced = jax.jit(_product(136, None, _exponentiated)).trace(*arrays)
+        estimates = [equation.params["cost_estimate"] for equation in programs.equations(traced.jaxpr.jaxpr)
+                     if equation.params.get("cost_estimate") is not None]
+    (estimate,) = estimates
+    assert estimate.transcendentals == 2 * TILE.sharing * 4 * TILE.share * TILE.block_k
+
+
+def test_a_grouped_products_stated_work_is_the_most_its_groups_issue():
     """A grouped product of 200 rows in groups of 70, 60 and 70: the model's work its rows' alone, and the
-    work its launch states at least the six shares its groups issue on (the first group's two of the first
-    tile, the second's one of each tile, the last's two of the second), at most its walk's four tiles'
-    (`walked_tiles`: each group past the first starting one more), where a declared estimate stated the
-    model's work as the hardware's and so priced the tiles' padding at nothing."""
+    work its launch states the six shares its groups issue on (the first group's two of the first tile, the
+    second's one of each tile, the last's two of the second), the most three groups' 200 rows issue on
+    (`mosaic_gpu._gmm_cost`: four shares' rows, and a share more a group past the first, row 14227),
+    of its walk's four tiles' eight (`walked_tiles`), where a declared estimate stated the model's work as
+    the hardware's and so priced the tiles' padding at nothing."""
     model, hardware = _gmm(200, (70, 60, 70))
     assert model == 2 * 200 * DEPTH * WIDTH
-    assert 6 * 4 * SHARE_STEP <= hardware <= 4 * TILE.sharing * 4 * SHARE_STEP
+    assert hardware == 6 * 4 * SHARE_STEP
 
 
 def test_a_dense_kernel_gradients_split_states_its_steps_once():

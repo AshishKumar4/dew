@@ -77,8 +77,11 @@ def consumer_form(jaxpr, sides: int) -> tuple:
     """What a consumer program of `sides` side arrays then the product's accumulator computes (`jaxpr`, as
     `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
     a side by its place, dtype and which of the accumulator's extents it spans, a constant by its type, an
-    earlier equation's output by its place, a literal by its value) and its outputs' dtypes, in order;
-    equations that only lay one operand's entries out again (`programs.rearranges`) passed through to it."""
+    earlier equation's output by its place, a literal by its value) and its outputs' dtypes, in order, then
+    the values it returns (`('outputs', operands)`: a named residual, `checkpoint_name`'s fp32 product beside
+    its rounding, is an output a launch writes, train 1526's review F1); equations that only lay one
+    operand's entries out again (`programs.rearranges`) passed through to it. `fused_gemm` states the program
+    its calls run in (`programs.flattened`), as the kernel's body runs it."""
     import jax.extend.core as jcore
 
     from dew.nn import programs
@@ -86,17 +89,17 @@ def consumer_form(jaxpr, sides: int) -> tuple:
     *held, acc = jaxpr.invars
     accumulated = tuple(acc.aval.shape)
     named: dict[object, tuple] = {acc: ('acc',)}
-    for var in jaxpr.constvars:
-        named[var] = ('constant', str(var.aval.dtype), tuple(var.aval.shape))
     for place, var in enumerate(held[:sides]):
         shape = tuple(var.aval.shape)
         named[var] = ('side', place, str(var.aval.dtype),
                       tuple(extent in shape for extent in accumulated), len(shape))
+    form = []
 
     def operand(var) -> tuple:
         return ('literal', repr(var.val)) if isinstance(var, jcore.Literal) else named[var]
 
-    form = []
+    for var in jaxpr.constvars:
+        named[var] = ('constant', str(var.aval.dtype), tuple(var.aval.shape))
     for eqn in jaxpr.eqns:
         operands = tuple(map(operand, eqn.invars))
         if programs.rearranges(eqn.primitive) and len(operands) == 1 and len(eqn.outvars) == 1:
@@ -105,7 +108,7 @@ def consumer_form(jaxpr, sides: int) -> tuple:
         for at, out in enumerate(eqn.outvars):
             named[out] = ('eqn', len(form), *((at,) if at else ()))
         form.append((eqn.primitive.name, operands, *(str(out.aval.dtype) for out in eqn.outvars)))
-    return tuple(form)
+    return (*form, ('outputs', tuple(map(operand, jaxpr.outvars))))
 
 
 @runtime_checkable

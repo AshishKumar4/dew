@@ -289,18 +289,28 @@ def test_the_instrument_reads_its_flags_in_an_arm_whose_dew_states_no_reader(tmp
 
 def test_a_device_worker_runs_no_command_buffers_unless_its_arm_names_them(monkeypatch, tmp_path):
     """A worker reading device time runs no command buffers, whatever kinds the XLA flags it inherits list
-    (a harness's `FUSION` among them); an arm naming them keeps its own, and a wall-clock worker runs as it
-    would."""
+    (a harness's `FUSION` among them); an arm naming them keeps its own, a flags file of its read from the
+    tree its worker runs in, and a wall-clock worker runs as it would."""
     from dew.telemetry.benchmark import graphs
 
     monkeypatch.setenv("XLA_FLAGS", "--xla_gpu_enable_command_buffer=FUSION")
     inherited = "--xla_gpu_enable_command_buffer=FUSION"
     monkeypatch.setenv("XLA_FLAGS", inherited)
     named = {"XLA_FLAGS": "--xla_gpu_enable_command_buffer=CUBLAS"}
+    # An arm's flags file, named from the tree its worker runs in, read there once and handed on as the flags
+    # XLA reads: its comment, past an exec's 128 KiB bound on one variable, none of the worker's env.
+    comment = "# the arm's graphs " + "x" * 200_000 + "\n"
+    (tmp_path / "arm.flags").write_text(f"--xla_gpu_enable_command_buffer=CUBLAS\n{comment}")
     with run_from("timing", "tools") as timing:
         workers = {(False, "device"): timing.worker_env({}, "device", tmp_path),
                    (True, "arm"): timing.worker_env(named, "device", tmp_path),
+                   (True, "arm's file"): timing.worker_env({"XLA_FLAGS": "arm.flags"}, "device", tmp_path),
                    (True, "wall"): timing.worker_env({}, "wall", tmp_path)}
     for (graphed, worker), env in workers.items():
         monkeypatch.setenv("XLA_FLAGS", env.get("XLA_FLAGS", inherited))
         assert graphs() is graphed, (worker, env)
+    # The worker the arm's file sets up starts, its flags those XLA reads.
+    started = subprocess.run([sys.executable, "-c", "import os; print(os.environ['XLA_FLAGS'])"],
+                             env={**os.environ, **workers[True, "arm's file"]}, capture_output=True,
+                             text=True, check=True)
+    assert started.stdout.split() == ["--xla_gpu_enable_command_buffer=CUBLAS"]

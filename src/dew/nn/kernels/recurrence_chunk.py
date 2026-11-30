@@ -42,7 +42,7 @@ from dew.nn import norms
 from dew.nn.attention_masks import repeat_kv_heads
 from dew.nn.derivatives import KernelGlue, Protected, contracted, with_gradients_formed_at
 from dew.nn.inputs import cu_seqlens
-from dew.nn.kernels import recurrence_coupled, recurrence_inner
+from dew.nn.kernels import recurrence_coupled
 from dew.nn.nested import nested
 from dew.nn.precision import (
     accurate_exp,
@@ -229,8 +229,6 @@ def _read_checked(hooks: recurrence.Hooks, operands: Chunk) -> dict:
     if hooks.conv is not None:
         raise ValueError("the chunked op takes the conv's output: its queries, keys and values")
     given = recurrence.read(hooks, operands, optional=('state',))
-    if hooks.inner is not None:
-        recurrence_inner.checked(given, operands)
     key, value = given['key'], given['value']
     if value.shape[2] % key.shape[2]:
         raise ValueError(f"{value.shape[2]} value heads over {key.shape[2]} key heads: each key head serves "
@@ -347,14 +345,7 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
     product's own range is fla's: a term whose factors meet a decay past the least normal one at a time
     reads zero as fla's does. A call names a kernel through `generation.chosen`
     alone, the recurrence template's 'mosaic_gpu' among them (row 959: the selectors decide every call). A
-    coupled momentum (`recurrence.Hooks.coupled`) runs on the portable math alone (`recurrence_coupled`), as
-    a memory learned a mini-batch at a time (`recurrence.Hooks.inner`) does in its own order
-    (`recurrence_inner`), its state `[B, Hv, Dk + 1, Dv]`."""
-    if hooks.inner is not None:
-        # Its operands read as every call's, unnormalized (its caller's to norm), its own preparation the one
-        # to mask its absent tokens, cast its rate and scale its queries (`recurrence_inner.chunked`).
-        return recurrence_inner.chunked(hooks.inner, _read_checked(hooks, operands), operands,
-                                        scale=1.0 if hooks.scale is None else hooks.scale, dtype=dtype)
+    coupled momentum (`recurrence.Hooks.coupled`) runs on the portable math alone (`recurrence_coupled`)."""
     given, query, key, value, g, beta, scale, dtype, work = _prologue_of(hooks, operands, dtype)
     state = operands.state
     if hooks.coupled is not None:

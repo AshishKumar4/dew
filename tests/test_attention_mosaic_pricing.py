@@ -34,7 +34,7 @@ CELLS = {
     # launches' dQ ptxas refused at 248 registers and 696 bytes of stack.
     ("sm90", "a certified step"): ((1, 1600, 4, 2), 128),
     # An RTX 3090, which states no rate of the fused launch's dQ adds
-    # (`Architecture.global_reduction_bytes_per_clock`).
+    # (`Architecture.global_reduction_requests_per_clock`).
     ("sm86", "Llama 3.2 1B"): ((2, 4096, 32, 8), 64),
 }
 """Each cell's call (rows, tokens, query heads, key heads) and head width."""

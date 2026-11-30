@@ -401,7 +401,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
     named_consumer = consumer
     consumer, names = _named(consumer, values, acc)
-    written, consumer = _rewritten_consumer(consumer, values, acc)
+    written, consumer, program = _rewritten_consumer(consumer, values, acc)
     leaves, treedef = jax.tree.flatten(values)
     axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch")
                   if prefetch else _axes(consumer, values, acc))
@@ -411,7 +411,6 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return _rewritten_consumer(named_consumer, values, acc)[0](values, plain())
     out_leaves, out_treedef = jax.tree.flatten(jax.eval_shape(consumer, values, acc))
     value_types = tuple(jax.typeof(leaf) for leaf in leaves)
-    program = jax.make_jaxpr(consumer)(values, acc).jaxpr
     # Its stage and declared derivative, from the consumer's program the algebra pass rewrote
     # (`_rewritten_consumer`), the launch takes as they are (`tuning.prepared_as`), stating what it
     # computes (`hooks.consumer_form`), which a receipt keys the product's cell by.
@@ -519,14 +518,18 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
                   'prologue_jvp': jvp}, formed
 
 
-def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable]:
+def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_core.Jaxpr]:
     """The consumer as the algebra pass rewrites it (docs/design/algebra.md §2), traced and rewritten once at
     the whole product `acc` beside its captured `values`, evaluated two ways from that one program: as
     written, each call it makes kept, its declared tangent its derivative (`_declared`), what XLA runs whole
     where the kernels refuse it; and inlined, each call read through to its body (`_inlined`: a marked
     span's, Dew's one logistic in a gated product's arithmetic, as a kernel's body lowers a call), where the
     fuser has no rule to tile a call (`_pulled`): the program the analysis tiles (`_axes`) and the epilogue
-    runs on each tile (`_tiled`, pulled at the whole product), as the producer's stage is (`_split`)."""
+    runs on each tile (`_tiled`, pulled at the whole product), as the producer's stage is (`_split`). Third,
+    that program with its calls run in it (`programs.flattened`, as the kernel's body runs them, a fused
+    multiply-add across a call one), whose work a launch prices (`Region.consumers`) and whose form its
+    epilogue states (`hooks.consumer_form`): never traced again (train 1526's review F2)."""
+
     closed, shapes = jax.make_jaxpr(algebra.rewritten(consumer), return_shape=True)(values, acc)
     structure = jax.tree.structure(shapes)
 
@@ -536,7 +539,7 @@ def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable]:
     def inlined(values, acc):
         return jax.tree.unflatten(structure, _inlined(closed, *jax.tree.leaves((values, acc))))
 
-    return written, inlined
+    return written, inlined, programs.flattened(closed.jaxpr)[0]
 
 
 def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct):

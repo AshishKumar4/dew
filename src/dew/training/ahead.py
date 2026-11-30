@@ -562,11 +562,12 @@ and its run the GPUs it holds, each its host devices (tests/lane_environment.py)
 def computation_flags(flags: str | None = None) -> tuple[str, ...]:
     """The XLA flags, `XLA_FLAGS` by default, that decide what a program computes (Dew's rounding and
     division, dew/__init__.py, among them): every one but a phase's own (`PHASE_FLAGS`) and its host's
-    (`HOST_FLAGS`), in their order, as XLA reads a flag given twice by its last value."""
+    (`HOST_FLAGS`), in their order, as XLA reads a flag given twice by its last value; text XLA reads past
+    them, which states nothing (a flags file's comment), none of them."""
     given = os.environ.get("XLA_FLAGS", "") if flags is None else flags
     # Each flag read whole as XLA reads it (`dew._xla_flags`): a quoted dump path naming a flag is no flag.
     return tuple(span for name, span in _xla_flags.spans(given)
-                 if not name.startswith((*PHASE_FLAGS, *HOST_FLAGS)))
+                 if name and not name.startswith((*PHASE_FLAGS, *HOST_FLAGS)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -673,14 +674,22 @@ class BuildTarget:
         return dataclasses.replace(built, cpu=host_cpu()) if devices[0].platform == "cpu" else built
 
     def differences(self, other: BuildTarget) -> list[str]:
-        """Each field `other` holds otherwise, said as this one's and other's: memory where other's is
-        known and below this one's (a device holding more than a build planned for runs it), a library
-        where this build loaded it and other's version is another (a build that loaded none wrote none of
-        its state), and never the topology, which names the compile and binds no loader."""
+        """Each field `other` holds otherwise, said as this one's and other's: its flags XLA reads (`flags`,
+        named alone); memory where other's is known and below this one's (a device holding more than a
+        build planned for runs it), a library where this build loaded it and other's version is another (a
+        build that loaded none wrote none of its state), and never the topology, which names the compile
+        and binds no loader."""
         named = [field.name for field in dataclasses.fields(self)
-                 if field.name not in ("memory", "topology", "libraries", "chips", "device_kind")]
+                 if field.name not in ("memory", "topology", "libraries", "chips", "device_kind", "flags")]
         found = [f"{name} {getattr(self, name)!r}, not {getattr(other, name)!r}" for name in named
                  if getattr(self, name) != getattr(other, name)]
+        # The flags that decide what a program computes (`computation_flags`), in their order: text XLA reads
+        # past them (a flags file's comment, its span beginning with no flag's `-`, `_xla_flags.spans`), which
+        # a build an earlier Dew saved holds, decides nothing (row 14299).
+        mine, given = (tuple(span for span in target.flags if span.startswith("-"))
+                       for target in (self, other))
+        if mine != given:
+            found.append(f"flags {mine!r}, not {given!r}")
         theirs = dict(other.libraries)
         found += [f"libraries {name} {version}, not {theirs.get(name)}" for name, version in self.libraries
                   if version is not None and theirs.get(name) != version]

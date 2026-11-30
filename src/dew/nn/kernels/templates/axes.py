@@ -45,8 +45,21 @@ def laid(array: jax.Array, subscript: Sequence[str], letters: Sequence[str]) -> 
 def blocked(ref, block: Sequence[int], indices: Sequence):
     """`ref`'s block of extents `block` at block indices `indices`, axis by axis (`pl.ds(index * extent,
     extent)`): a step's tile of a stream's view, as a `BlockSpec`'s index map reads it (a GPU ring's
-    `rings.viewed`, a TPU core's copy, `mosaic_tpu.Streams.copy`)."""
-    return ref.at[tuple(pl.ds(index * extent, extent) for index, extent in zip(indices, block, strict=True))]
+    `rings.viewed`, a TPU core's copy, a pipeline's cp.async fill, `mosaic_tpu.Streams.copy`). An index given
+    as a slice (`pl.ds`) is the block's own rows along its axis, an element offset rather than a block's, of
+    the block's extent (a kernel gradient's step from its group's first row, `gemm.boundaries.stepped_rows`,
+    row 3614); one of another extent is refused, never read past."""
+    return ref.at[tuple(_block_slice(index, extent) for index, extent in zip(indices, block, strict=True))]
+
+
+def _block_slice(index, extent: int):
+    """`blocked`'s slice of one axis: a block index's `extent` elements from `index * extent`, or a slice of
+    the block's own extent as it is."""
+    if not isinstance(index, pl.Slice):
+        return pl.ds(index * extent, extent)
+    if index.size != extent or index.stride != 1:
+        raise ValueError(f"a block's slice takes its {extent} elements, not {index}")
+    return index
 
 
 def placed[T](axes: Sequence[str], by_axis: Mapping[str, T],

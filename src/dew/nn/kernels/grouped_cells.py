@@ -366,15 +366,19 @@ SCOREBOARDS = (M_NG_45_A100, M_NG_27_GH200, M_NG_33_G4)
 product it timed is at parity, its products at parity the template's (`Scoreboard`): an A100's, a GH200's
 and an RTX PRO 6000's at 8,192 tokens (records/scoreboard.md's GEMM rows)."""
 
-M_FS_34 = {
+BEHIND = {
     'sm86': ("M-FS-34 / LF-P0-sm86-a10 (an A10, main 45131ca01, XLA tuned on the GPU): the template "
              "1.277x, 1.583x and 1.488x XLA's dot (forward, input and kernel gradient, medians of 13 "
              "projections at 8192 tokens)"),
     'sm89': ("M-FS-34 / LF-P0-sm89-l4 (an L4, main 45131ca01, XLA tuned on the GPU): the template 1.211x, "
              "1.445x and 1.214x XLA's dot (forward, input and kernel gradient, medians of 13 projections at "
-             "8192 tokens)")}
+             "8192 tokens)"),
+    'v5e': ("row 10152's TPU GEMM cells (a Colab TPU v5e, main fca8874a26, JAX 0.12.0.1.post142, "
+            "jobs/tpu10152/out4: wall medians of 120 template and 240 XLA calls): the template behind XLA's "
+            "dot at every one of Qwen3.5-4B's up, down and key projections at 8192 tokens, 1.573x/1.253x/"
+            "1.421x forward, 1.252x/1.566x/1.813x input gradient, 1.390x/1.399x/1.226x kernel gradient")}
 """The generations whose dense products the template runs behind XLA's dot at every kind, by kind alone
-(their receipts' cells too noisy to part: spreads to 28%), each with its receipt."""
+(their receipts' cells too noisy to part, spreads to 28%, or every cell behind), each with its receipt."""
 
 M_EM_2 = ("M-EM-2 (A100-SXM4-40GB at 1095 MHz, base/kernels 59b96a9b4c2, 400 role-swapped pairs, A/A within "
           "0.993-1.008): the template 1.07x CUTLASS's time, geomean of 5 grouped MoE rows (Qwen3-30B-A3B up "
@@ -393,8 +397,9 @@ NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80', 'sm90')
 """The normed projections' receipts: what they timed, the receipt, the generations they ran on, each a
 formed product's forward and kernel gradient the template's (M-EM-65, M-EM-67)."""
 
-CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'),)
-"""An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16."""
+CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'), ('outputs', (('eqn', 0),)))
+"""An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16, that
+rounding its one output."""
 
 def _residual(place: int) -> tuple:
     """A side of the product's own extents in fp32 (`hooks.consumer_form`'s), the `place`th."""
@@ -402,25 +407,32 @@ def _residual(place: int) -> tuple:
 
 
 ADDED = (('add', (('acc',), _residual(0)), 'float32'), ('add', (('eqn', 0), _residual(1)), 'float32'),
-         ('convert_element_type', (('eqn', 1),), 'bfloat16'))
+         ('convert_element_type', (('eqn', 1),), 'bfloat16'), ('outputs', (('eqn', 2),)))
 """The other (`Timed.epilogue`): two fp32 residuals the product's own extents added to its sums in turn, then
-the convert to bf16 (Qwen3.5-4B's region as the program pass prices it in its fine-tune step)."""
+the convert to bf16, its one output (Qwen3.5-4B's region as the program pass prices it in its fine-tune
+step)."""
 
 EPILOGUED = (Timed(frozenset({(768, 3072)}), 8192, 8192, stored='bfloat16', epilogue=CONVERTED),
-             Timed(frozenset({(2560, 9728)}), 2048, 2048, stored='bfloat16', epilogue=CONVERTED),
+             Timed(frozenset({(2560, 9728), (2560, 4096)}), 2048, 2048, stored='bfloat16',
+                   epilogue=CONVERTED),
              Timed(frozenset({(1024, 2560)}), 2048, 2048, stored='bfloat16', epilogue=ADDED),
-             Timed(frozenset({(1024, 4096)}), 4096, 4096, stored='bfloat16', epilogue=CONVERTED))
+             Timed(frozenset({(1024, 4096), (1024, 2816), (1024, 2048)}), 4096, 4096, stored='bfloat16',
+                   epilogue=CONVERTED))
 """The dense bf16 forwards M-AL-7 timed on a GH200 with their elementwise consumers in the template's
 epilogue (`M_AL_7`), each one product's one bf16 output, `[in, out]` over the tokens each step held: DiT-B's
-MLP up at 32 images' 8,192 tokens, Qwen3.5-4B's MLP up and a 1,024-wide projection into its residual (two
-adds) at a fine-tune's 2,048 tokens, and a hybrid LM's MLP up at 4 x 1,024."""
+MLP up at 32 images' 8,192 tokens, Qwen3.5-4B's MLP up, a 4,096-wide projection and a 1,024-wide projection
+into its residual (two adds) at a fine-tune's 2,048 tokens, and a dense and a hybrid LM's projections out of
+1,024 features at 4 x 1,024."""
 
 M_AL_7 = ("M-AL-7c-gh200 and M-AL-7d-gh200 (a GH200, main 3e92ca8fe, CUPTI medians of 5 x 20 interleaved, "
           "the A/A within 0.5%, check 1 on 8 seeds against float64 truth): the product with its epilogue in "
           "the template's launch against XLA's dot and its epilogue's fusion, 0.866x/0.863x at DiT-B's "
           "8192 x 768 -> 3072 (a convert), 0.900x at Qwen3.5-4B's 2048 x 2560 -> 9728 (a convert), "
           "0.896x/0.900x at its 2048 x 1024 -> 2560 (two adds and a convert), 0.927x/0.922x at a hybrid "
-          "LM's 4096 x 1024 -> 4096 (a convert); the template with the epilogue apart 1.2-1.9x XLA's")
+          "LM's 4096 x 1024 -> 4096 (a convert), 0.961x at the 4B's 2048 x 2560 -> 4096, 0.955x at a dense "
+          "LM's 4096 x 1024 -> 2816 and 0.967x at a hybrid LM's 4096 x 1024 -> 2048 (each a convert, check 1 "
+          "on 8 seeds against float64 truth at M-NG-82u-gh200); the template with the epilogue apart "
+          "1.2-1.9x XLA's")
 
 Cell = tuple[str, Made, bool, bool]
 """A receipt's cells' generation, what they make, and whether a prologue forms their rows and an epilogue
