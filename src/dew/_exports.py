@@ -38,7 +38,9 @@ class _Deferred(ModuleType):
     """A module `deferred` names: each attribute read off the module, imported at its first read, never
     held (a patch of the module's attribute is what the next read sees)."""
 
-    def __getattr__(self, name: str) -> object:
+    # Its attribute's type the module's own, as ModuleType states it: the referring module reads the module's
+    # types under TYPE_CHECKING, never this.
+    def __getattr__(self, name: str):
         return getattr(import_module(self.__name__), name)
 
 
