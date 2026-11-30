@@ -33,7 +33,7 @@ def estimate(flops: float, *arrays, transcendentals: float = 0) -> pl.CostEstima
     """A launch's cost as it states it to XLA and to Dew's FLOP count (the custom call's cost estimate,
     `dew.telemetry.instrumentation.sizes`): its `flops`, its `transcendentals`, and the bytes each of
     `arrays`, its operands and outputs, takes in memory once (`stored`)."""
-    return pl.CostEstimate(flops=int(flops), transcendentals=int(transcendentals),
+    return pl.CostEstimate(flops=round(flops), transcendentals=round(transcendentals),
                            bytes_accessed=stored(*arrays))
 
 

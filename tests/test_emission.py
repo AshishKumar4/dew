@@ -2139,6 +2139,15 @@ def test_a_walks_work_an_idle_share_skips_counts_at_the_steps_whose_share_issues
         emission.launch_work(kernel, Stated(steps=8, issued=issued)) for issued in (6, None))]
     assert counts == [(6 * 128, 8 * 128), (8 * 128, 8 * 128)]
 
+    # Its estimate, which XLA and Dew's FLOP count read, its counted work rounded: 63 of 90 steps issuing
+    # (a share no binary fraction states) state 63 rows' exponentials, where a truncation stated a unit
+    # short (the review of row 14227's GEMM head: a grouped walk's FLOPs one short).
+    launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=90, issued=63)))(_ROW)
+    assert [equation.params["cost_estimate"].transcendentals for equation in programs.equations(traced.jaxpr)
+            if "cost_estimate" in equation.params] == [63 * 128]
+
 
 def test_a_share_whose_issue_the_count_knows_counts_as_it_runs():
     """A share's predicate the count holds (a warpgroup's index decides it idle) issues nothing, whatever its
@@ -2176,25 +2185,31 @@ def test_a_share_whose_issue_the_count_knows_counts_as_it_runs():
     assert exponentials == [0, 6 * 2 * 128]
 
 
-def test_a_buffer_one_role_reads_takes_none_of_anothers_reads():
-    """Two warpgroups each copying a 512-byte row of their own once a step, one step each, reread neither:
-    each buffer's reads are the reads the roles copying it make, none of the other role's (the review of
-    k01-86: each buffer at the busiest role's count read each twice, 1,024 bytes past them)."""
-    first = jax.ShapeDtypeStruct((128,), jnp.float32)
+@pytest.mark.parametrize(("copied", "whole"), [(128, 128), (256, 512)], ids=["alike rows", "a wider half"])
+def test_a_buffer_one_role_reads_takes_none_of_anothers_reads(copied, whole):
+    """Two warpgroups each copying a buffer of their own once a step, one step each, reread neither: each
+    buffer's reads are the reads the roles copying it make, each at its own steps, none of the other role's.
+    Each a 512-byte row (the review of k01-86: each buffer at the busiest role's count read twice, 1,024
+    bytes past them), or the first 1,024 bytes of a 2,048-byte buffer beside the other's 512-byte row (Train
+    1527's review, K-F2: the busiest role's reads at every step, shared by the roles' read ratio, read the
+    row as 683 bytes, 171 past it)."""
+    row = jax.ShapeDtypeStruct((128,), jnp.float32)
 
-    def body(row, other, out, staged, barrier):
+    def body(one, other, out, staged, held, barrier):
         def step(index, carry):
             mosaic.step_index(index)
-            lax.cond(lax.axis_index("wg") == 0, lambda: _read(row, staged, barrier),
+            lax.cond(lax.axis_index("wg") == 0, lambda: _read(one.at[pl.ds(0, copied)], held, barrier),
                      lambda: _read(other, staged, barrier))
             return carry
 
         lax.fori_loop(0, staged[0].astype(jnp.int32), step, 0)
         _stored(staged, out)
 
-    launch = plgpu.kernel(body, out_type=first, num_threads=2, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, first).jaxpr)
+    launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((copied,), jnp.float32),
+                                         plgpu.Barrier()])
+    jaxpr = jax.make_jaxpr(launch)(jax.ShapeDtypeStruct((whole,), jnp.float32), row).jaxpr
+    (kernel,) = [equation for equation in programs.equations(jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     assert emission.launch_work(kernel, Stated(steps=2)).l2_bytes == 0
 
@@ -2223,14 +2238,19 @@ def test_a_launch_stating_no_bytes_moves_its_blocked_buffers_whole_and_an_aliase
 def test_a_buffer_a_loops_first_trip_alone_reads_is_moved():
     """A buffer a loop of no walk reads on its first trip alone (its place decides it), stating no bytes, is
     moved once beside its row and output, 1,024 bytes of a 256-wide row (the review of k01-86: no count of
-    the loop's work visits that trip)."""
+    the loop's work visits that trip); one its first trip reads at an odd index, which a range from 0 never
+    takes, is not (the review of K01-88: that trip tried at either parity)."""
     first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
 
-    def body(row, other, out, staged, wide, barrier):
+    def body(row, other, never, out, staged, wide, barrier):
         _read(row, staged, barrier)
 
         def trip(index, carry):
-            lax.cond(index == 0, lambda: _read(other, wide, barrier), lambda: None)
+            def opened():
+                _read(other, wide, barrier)
+                lax.cond(lax.rem(index, 2) == 1, lambda: _read(never, staged, barrier), lambda: None)
+
+            lax.cond(index == 0, opened, lambda: None)
             return carry
 
         lax.fori_loop(0, staged[0].astype(jnp.int32), trip, 0)
@@ -2239,6 +2259,174 @@ def test_a_buffer_a_loops_first_trip_alone_reads_is_moved():
     launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
                           scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
                                          plgpu.Barrier()])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+    jaxpr = jax.make_jaxpr(launch)(first, second, first).jaxpr
+    (kernel,) = [equation for equation in programs.equations(jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 1024 + 512
+
+
+def test_a_buffer_a_loops_odd_last_trip_alone_reads_is_moved():
+    """A buffer a loop of no walk reads on its last trip alone where that trip is odd (its place and its
+    parity decide it), stating no bytes, is moved once beside its row and output, 1,024 bytes of a 256-wide
+    row (Train 1527's review, K-F3: the end trips were tried at even parity alone); a buffer its last trip
+    reads at a remainder no parity gives is not: each guard is read at the trip, not both its arms taken."""
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def body(row, other, never, out, staged, wide, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def trip(index, carry):
+            def last():
+                parity = lax.rem(index, 2)
+                lax.cond(parity == 1, lambda: _read(other, wide, barrier), lambda: None)
+                lax.cond(parity == 2, lambda: _read(never, staged, barrier), lambda: None)
+
+            lax.cond(index + 1 < trips, lambda: None, last)
+            return carry
+
+        lax.fori_loop(jnp.int32(0), trips, trip, 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    jaxpr = jax.make_jaxpr(launch)(first, second, first).jaxpr
+    (kernel,) = [equation for equation in programs.equations(jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 1024 + 512
+
+
+def test_a_guard_on_a_weak_counters_place_is_read_at_each_trip():
+    """A walk over a range from a Python 0 (its counter weakly typed, so `index + 1 < trips` casts it to the
+    stop's strong type) whose every step but the last takes a row's exponentials, and every step reads its
+    512-byte row: its guard read at each trip's place through that cast, its four steps take three rows'
+    (Train 1527's review, K-F3: the cast lost the place, both arms taken at every trip, four rows), and
+    its reads every trip makes count, four past the row's first, 2,048 bytes (the review of K01-88: a trip
+    that read its place had counted no read)."""
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def step(index, carry):
+            index = mosaic.step_index(index)
+            _read(row, staged, barrier)
+            pl.when(index + 1 < trips)(lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+            return carry
+
+        lax.fori_loop(0, trips, step, 0)
+        _stored(staged, out)
+
+    work = emission.launch_work(_row_kernel(body), Stated(steps=4))
+    assert (work.exponentials, work.l2_bytes) == (3 * 128, 4 * 512)
+
+
+def test_a_clusters_ctas_each_count_their_own_work_and_the_leaders_alone_once():
+    """A launch of two clusters of two CTAs (a tcgen05 pair's), each CTA finishing its own 128-wide row a
+    tile (a persistent tile loop's exponentials) and the cluster's leader alone taking a row's square roots:
+    each CTA counted at its place in the cluster, three stated tiles' finishes are both CTAs' (3 x 2 x 128)
+    and the leader's square roots each cluster's once (2 x 128), where one CTA counted alone took half the
+    finishes and its leader's branch at every CTA; its programs the launch's four CTAs, each a
+    multiprocessor's (row 14275, Train 1526's review F5)."""
+    def body(out, staged):
+        del out
+
+        def visit(index, carry):
+            persistent.tile_index(index)
+            staged[...] = jnp.exp(staged[...])
+            return carry
+
+        lax.fori_loop(0, staged[0].astype(jnp.int32), visit, 0)
+        pl.when(lax.axis_index("cluster") == 0)(lambda: staged.__setitem__(..., jnp.sqrt(staged[...])))
+
+    launch = plgpu.kernel(body, out_type=_ROW, grid=(2,), grid_names=("programs",), cluster=(2,),
+                          cluster_names=("cluster",), num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32)])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)().jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=0, tiles=3)).exponentials == (3 * 2 + 2) * 128
+    assert emission.launch_programs(kernel) == 4
+
+
+@pytest.mark.parametrize("tracked", [None, plgpu.CopyPartition.REPLICATED], ids=["multicast", "replicated"])
+def test_a_multicast_loads_device_reads_are_each_ctas_share(tracked):
+    """A cluster of two CTAs loading a 512-byte row three times multicast between them (each CTA its half,
+    every one's shared memory the whole, as Mosaic GPU splits a collective load not partitioned: its leader
+    tracking it replicated or not) reads it three times a cluster, 2,560 bytes past it over two clusters,
+    and each CTA's shared memory takes the whole row each time and its store's (row 14275: each CTA counted
+    at its place, its whole row read twice a cluster; the review of K01-88: a replicated load so too)."""
+    def body(row, out, staged, barrier, met):
+        for _ in range(3):
+            plgpu.copy_gmem_to_smem(row, staged, barrier, collective_axes="cluster", leader_tracked=tracked)
+            if tracked is None:
+                plgpu.barrier_wait(barrier)
+                continue
+            # A replicated load's completions its leader's alone: the cluster meets past its wait.
+            pl.when(lax.axis_index("cluster") == 0)(lambda: plgpu.barrier_wait(barrier))
+            plgpu.barrier_arrive(met)
+            plgpu.barrier_wait(met)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=_ROW, grid=(2,), grid_names=("programs",), cluster=(2,),
+                          cluster_names=("cluster",), num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier(),
+                                         plgpu.ClusterBarrier(collective_axes=("cluster",))])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    work = emission.launch_work(kernel, Stated(steps=0))
+    assert (work.l2_bytes, work.shared_bytes) == (2 * 3 * 512 - 512, 4 * 3 * 512 + 4 * 512)
+
+
+def test_a_walks_reads_are_bounded_a_step_at_the_steps_each_trip_marks():
+    """A walk whose trips each copy its 512-byte row once and mark a step, its last trip marking a second (two
+    trips of three steps): a step's reads bounded at the least a step of any trip makes, a last trip's row
+    over its two steps, so three steps read 768 bytes past the row's first read, where each trip's row
+    counted over the steady trip's one step read 1,536, a third trip's no run takes (the review of
+    K01-88)."""
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def step(index, carry):
+            index = mosaic.step_index(index)
+            _read(row, staged, barrier)
+
+            def marked_again():
+                # Its last trip's second step.
+                staged[0] = staged[0] + mosaic.step_index(index).astype(jnp.float32)
+
+            pl.when(~(index + 1 < trips))(marked_again)
+            return carry
+
+        lax.fori_loop(0, trips, step, 0)
+        _stored(staged, out)
+
+    assert emission.launch_work(_row_kernel(body), Stated(steps=3)).l2_bytes == 768
+
+
+def test_a_one_trip_ranges_parity_is_its_known_stops():
+    """A loop from a start its data decides to a stop of 1, whose one trip alone (its first and its last)
+    reads a 256-wide buffer at an odd index: a range of one takes index 0 alone, so the buffer is never
+    moved, its row and output alone (the review of K01-88: the one trip tried at either parity)."""
+    first, second = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def body(row, other, out, staged, wide, barrier):
+        _read(row, staged, barrier)
+        lo = staged[0].astype(jnp.int32)
+
+        def trip(index, carry):
+            def only():
+                lax.cond(lax.rem(index, 2) == 1, lambda: _read(other, wide, barrier), lambda: None)
+
+            lax.cond((index == lo) & ~(index + 1 < 1), only, lambda: None)
+            return carry
+
+        lax.fori_loop(lo, 1, trip, 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=first, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((256,), jnp.float32),
+                                         plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(first, second).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=0)).device_bytes == 512 + 512
