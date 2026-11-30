@@ -278,9 +278,12 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
     so this is the actual sharded seam rather than a declaration about it. The
     case is deliberately awkward: a CLIP-length 77 context beside a
     rectangular 12x6 latent, so the joint sequence is 95 queries over 2
-    shards, and the loss and the parameter gradient are on par with the same
-    walk on a mesh that keeps sequences whole over drawn contexts and probes
-    (check 1).
+    shards, and the output and the parameter gradient of its loss are on par
+    with the same walk on a mesh that keeps sequences whole over drawn contexts
+    and probes (check 1): every element of the output, where the loss alone is
+    one value a draw, which the gate's draws leave undecided once the two
+    programs' sums round apart (JAX 0.12.1's pin: pooled 1.150, its interval
+    [0.757, 1.834] over 40 draws).
     """
     from dew.training import Layout, MeshSpec
 
@@ -302,14 +305,18 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
     def loss(variables, context, probe):
         output = model.apply({"params": variables, "buffers": buffers}, latent, times,
                              DenoisingCondition(context, pooled))
-        return jnp.sum(output * probe)
+        return jnp.sum(output * probe), output
+
+    def output_and_gradient(variables, context, probe):
+        (_, output), gradient = jax.value_and_grad(loss, has_aux=True)(variables, context, probe)
+        return output, gradient
 
     def placed(spec):
-        """The loss and its parameter gradient on `spec`'s mesh, the parameters placed as training places
-        them."""
+        """The output and its loss's parameter gradient on `spec`'s mesh, the parameters placed as training
+        places them."""
         mesh = spec.build()
         placement = Layout().shardings(mesh, {"params": params})["params"]
-        step = jax.jit(jax.value_and_grad(loss))
+        step = jax.jit(output_and_gradient)
 
         def run(context, probe):
             with jax.set_mesh(mesh):
@@ -328,9 +335,10 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
         def wide_loss(variables, context):
             output = wide.apply({"params": variables, "buffers": held["buffers"]}, held["inputs"][0],
                                 held["inputs"][1], DenoisingCondition(context, held["inputs"][2]))
-            return jnp.sum(output * probe)
+            return jnp.sum(output * probe), output
 
-        return jax.value_and_grad(wide_loss)(held["params"], context)
+        (_, output), gradient = jax.value_and_grad(wide_loss, has_aux=True)(held["params"], context)
+        return output, gradient
 
     assert_as_exact(split, dew_path(whole), draw, "SD3 on a sequence-sharded mesh", seeds=FEWEST_SEEDS,
                     truth_fn=truth)
