@@ -478,10 +478,10 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=_unrolled(prologue, packed_rows, exact_sums),
-                           **_summed(family, tiles, exact_sums, allocations.held), exchanged=allocations.exchanged,
+                           **_summed(family, tiles, exact_sums, allocations.held),
                            producer=tiles.producers.of(GMM), whole=allocations.whole,
                            **({'pingpong': True} if tiles.pingpong else {}),
-                           chunks=tiles.stated(allocations.outputs, family),
+                           chunks=tiles.stated(allocations.outputs, family), exchanged=allocations.exchanged,
                            **_prologue_rewrite(rewritten, family, prologue, (prologue_axes, prologue_gmems),
                                                (stepped, read, fixed), (fixed_smems, fixed_barriers), g))
         family.scoped(scope, *allocations.staged,
