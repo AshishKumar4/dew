@@ -23,6 +23,8 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from dew.nn.kernels.multiprocessor import Control, Multiprocessor
+
 if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
 
@@ -257,75 +259,6 @@ lab verifies on the GPU. 'flash' and 'cudnn' name CUDA libraries."""
 
 
 @dataclasses.dataclass(frozen=True)
-class RegisterRaises:
-    """The register counts a warpgroup's `setmaxnreg` moves a thread's allocation to: from `lowest` to
-    `highest` in steps of `step` (PTX ISA, "setmaxnreg": a count in 24 to 256, a multiple of 8, on sm_90a,
-    sm_100f and sm_120f)."""
-
-    lowest: int
-    highest: int
-    step: int
-
-    def below(self, registers: int) -> int:
-        """The most a `setmaxnreg` moves a thread to at or below `registers`: a program's entry share, a
-        thread's 255 at two warpgroups, is no step (row 6783)."""
-        return min(registers, self.highest) // self.step * self.step
-
-
-SETMAXNREG = RegisterRaises(24, 256, 8)
-"""`setmaxnreg`'s range on every architecture that takes it (PTX ISA, "setmaxnreg")."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Multiprocessor:
-    """A CUDA multiprocessor's resources, which the templates' register and resource models read
-    (`templates.resources`, `templates.cost`) and a compile ahead's target describes (`target_config`): the
-    most threads and blocks resident at once (`resident_threads`, `resident_blocks`), its 32-bit `registers`,
-    the most a thread holds (`thread_registers`), a block's limits (`block_registers`, `block_threads`,
-    `block_shared`, the static shared memory a block declares without opting in), the threads of a warp
-    (`warp_threads`), the allocator's `register_step` a thread (256 a warp), the shared memory the driver
-    reserves for each resident block (`reserved_shared`), the bytes its shared memory serves a clock
-    (`shared_bytes_per_clock`), the threads' instructions its warp schedulers issue a clock
-    (`issue_per_clock`: four schedulers, each one warp's instruction a clock, CUDA C++ Programming Guide 12.6
-    §16.6.1 to §16.8.1 for compute capabilities 7.x to 9.0; 10.x and 12.x, which no edition of it describes,
-    taken alike), the clocks between one warp's issues in a walk (`issue_interval`: its instructions'
-    dependent latency over a walk's mix, so `issue_interval` warps a scheduler keep it issuing; measured, None
-    where not), whether pricing lets the warps of programs resident beside each other hide each other's
-    issue intervals as one program's own warps do (`programs_hide_issue`: a pricing policy, the measured
-    walks' conservative reading where they disagree with it, not a stated fact of the hardware), and the
-    range its warpgroups' `setmaxnreg` moves a thread's registers in
-    (`register_raises`, None before Hopper). The defaults are the facts every CUDA compute capability from 7.5
-    to 12.x shares (CUDA C++ Programming Guide §5.1, Tables 33 and 34; 128 bytes a clock measured 126 to 128
-    on an A100 and an H800, Luo et al. 2025, "Dissecting the NVIDIA Hopper Architecture through
-    Microbenchmarking", Table 3) and setmaxnreg's range, which a target of no architecture (the CPU
-    interpreting a launch) reads too, under which every family's launch interprets."""
-
-    resident_threads: int = 1536
-    resident_blocks: int = 16
-    registers: int = 64 * 1024
-    thread_registers: int = 255
-    block_registers: int = 64 * 1024
-    block_threads: int = 1024
-    block_shared: int = 48 * 1024
-    warp_threads: int = 32
-    register_step: int = 8
-    reserved_shared: int = 1024
-    shared_bytes_per_clock: int = 128
-    issue_per_clock: int = 4 * 32
-    issue_interval: float | None = None
-    programs_hide_issue: bool = True
-    register_raises: RegisterRaises | None = SETMAXNREG
-
-    def raises(self) -> RegisterRaises:
-        """The range setmaxnreg moves a thread's registers in (`register_raises`); a multiprocessor before
-        Hopper's takes none, which no family raising its consumers runs on."""
-        if self.register_raises is None:
-            raise ValueError("this multiprocessor takes no setmaxnreg: a family raising its consumers' "
-                             "registers runs on Hopper's and Blackwell's")
-        return self.register_raises
-
-
-@dataclasses.dataclass(frozen=True)
 class Architecture:
     """The facts every device of one instruction family shares, from its compute capability (a TPU's
     generation), each component a template's bundle composes from stated per device, never implied by a
@@ -352,7 +285,7 @@ class Architecture:
 
     issuers: tuple[str, ...]
     tensor_rates: Mapping[str, int] = dataclasses.field(default_factory=dict)
-    multiprocessor: Multiprocessor | None = Multiprocessor()
+    multiprocessor: Multiprocessor | None = dataclasses.field(default_factory=Multiprocessor)
     vector_per_clock: float | None = None
     exponentials_per_clock: float | None = None
     integer_per_clock: float | None = None
@@ -378,6 +311,10 @@ class Architecture:
     """The bytes a multiprocessor's TMA reductions reduce into global memory a clock (`Work.bulk_reductions`):
     whole sectors at L2's reduction input, its peak. None where unmeasured (a part with no TMA, or one no
     counter has read), where those reductions are work at no rate."""
+    control: Control | None = None
+    """Its Mosaic GPU kernels' control primitives' instructions a warp (`Control`), as their lowering emits
+    them here; None where no SASS has been read (a walk's control unpriced, its issue its arithmetic's and its
+    products' alone)."""
     tma: bool = False
     dependent_launch: bool = False
     tmem_columns: int | None = None
@@ -480,7 +417,13 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        # A warp's issue interval in a walk, 4.6 clocks on a GH200: M-NA-21's decode walk
                        # (Q16/K128, three stages, one warpgroup a program and one resident, one warp a
                        # scheduler) 345.1 us over its 75.66 us of issue slots, 4.56; M-FS-70's KDA intra
-                       # launch at two warps a scheduler 57% not issued, 2 / 0.43 = 4.65.
+                       # launch at two warps a scheduler 57% not issued, 2 / 0.43 = 4.65. Not a serial walk's
+                       # at two warps a scheduler or more (row 14308): the d64 forward's six arms of M-FS-121b
+                       # (64 x 64, 64 x 128 on three consumers and 64 x 256, causal and full; ncu) took their
+                       # tensor pipe's active cycles plus 1.21 to 1.29 clocks an instruction a scheduler,
+                       # which its serial price orders as measured, where this interval over two warps (2.3
+                       # slots an instruction) priced the causal 64 x 256 walk above 64 x 128's, which ran 16%
+                       # slower.
                        Multiprocessor(resident_threads=2048, resident_blocks=32, issue_interval=4.6),
                        vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
@@ -500,6 +443,20 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        # nanosecond at 1.824 GHz over 132 multiprocessors (M-NA-67-gh200, ncu
                        # lts__t_sectors_srcunit_tex_op_red); a whole kernel's TMA reduce ran 44% of it.
                        l2_reduction_bytes_per_clock=21.7,
+                       # Hopper's, from a GH200's executed SASS at Dew's 0.12.1 build (M-FS-123-gh200
+                       # 20261130T052515Z, M-FS-123b 20261130T061947Z, M-FS-121b 20261130T055557Z; ncu source
+                       # counts, each loop's address group): the attention forward's consumer step at 64 x 64,
+                       # 64 x 128 and 64 x 256 (66, 69 and 83 instructions a warp past its arithmetic and
+                       # HGMMAs: four waits on ring slots and their four arrivals, two calls and an
+                       # accumulator's store, three waits and two accumulator reads, the keys' and values'
+                       # descriptors and their 9, 13 and 21 advances, the queries' formed once), the dense
+                       # GEMM's at 64 x 128 (85: three calls of both operands from slots, 18 advances) and 128
+                       # x 256 and the grouped forward's (both 3 no-ops a 256-wide call); a ring slot's
+                       # address and parity 6 a wait in both kernels (24 and 26 instructions of their groups
+                       # no other primitive issues); a copy 24.5 to 29.5 a warp in the forward's producer (two
+                       # a step) and 33.5 in the dense GEMM's.
+                       control=Control(wait=2, turn=6, arrival=1, retire=1, product=1, descriptor=5.5,
+                                       advance=1, wide=3, copy=28, commit=2, trip=1),
                        tma=True, dependent_launch=True, cluster=2)
 # Blackwell's tcgen05 family: tcgen05 (sm_100a) and mma.sync, no wgmma; tensor memory, a pair's 2-CTA
 # products and multicast, block-scaled operands (PTX ISA, tcgen05.mma's kind::mxf8f6f4 and mxf4nvf4).
@@ -2445,10 +2402,24 @@ def lowering_capability() -> tuple[int, int] | None:
     within a non-interpreted `assumed`, its generation's; else the placed device's (`placed_device`,
     concrete or a compile-only mesh's abstract one), whichever backend the process opened. None off a CUDA
     GPU, or interpreted."""
+    found = _lowering_generation()
+    return None if found is None else capability(found)
+
+
+def lowering_architecture() -> Architecture | None:
+    """The instruction family a call's kernels lower for (`lowering_capability`'s generation's), whose
+    lowering's facts a kernel's count reads (`Architecture.control`); None where `lowering_capability` is."""
+    found = _lowering_generation()
+    return None if found is None else architecture(found)
+
+
+def _lowering_generation() -> str | None:
+    """The generation a call's kernels lower for (`lowering_capability`): a non-interpreted assumption's, else
+    a placed CUDA device's; None off a CUDA GPU, or interpreted."""
     if (found := assumption()) is not None:
-        return None if found.interpreted else capability(found.generation)
+        return None if found.interpreted else found.generation
     device = placed_device()
-    return capability(_generation(device)) if device.platform == 'gpu' else None
+    return _generation(device) if device.platform == 'gpu' else None
 
 
 def lowering_platform() -> str | None:
