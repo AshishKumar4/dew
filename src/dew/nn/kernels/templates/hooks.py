@@ -57,6 +57,13 @@ NO_HOOK = Hook()
 """No hook at a site."""
 
 
+class FieldHook:
+    """A hook whose call reads its class's code and its frozen dataclass fields alone, which its type
+    promises by subclassing this: one rebuilt each call with equal fields (a softcap's `Capped`) shares its
+    analysis by its class and fields (`tuning._held_key`). Any other callable keys by its identity, whatever
+    its layout: a class's slots, constructor or init-only values may hold state its fields do not."""
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class RowHook:

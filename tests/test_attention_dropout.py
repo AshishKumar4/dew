@@ -50,7 +50,7 @@ from dew.nn.kernels.templates.hooks import Hook
 @pytest.fixture(autouse=True)
 def _off_a_gpu(request):
     """Each site runs where the template takes dropout, its plain-JAX mainloop off a GPU
-    (`attention_route.drops`; a GPU host's CPU), but the GPU sites, which hold the GPU's refusal."""
+    (`attention.drops`; a GPU host's CPU), but the GPU sites, which hold the GPU's refusal."""
     if request.node.get_closest_marker("gpu") is not None:
         yield
         return

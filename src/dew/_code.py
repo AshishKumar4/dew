@@ -195,9 +195,10 @@ def provenance(values: Sequence[object]) -> frozenset[str] | None:
     user's own, whose release or source states it. None, the whole package, where any is a callable no class
     of Dew's states (`stated_class`): a function (a hook, a prepared one), a bound method, a library's
     wrapper (a `functools.partial`) or an instance of a class made in a function. A kernel's identity traces
-    a hook at one tile alone (`attention.hook_program`), and no value names the code a wrapper calls (row
-    10743). A callable instance of a class of Dew's at its module's top level (a Flax module, a template's
-    hook such as `Capped`) is its class's code, as any other instance is, its fields walked as theirs are."""
+    a hook at one tile alone (`attention_launch.hook_program`), and no value names the code a wrapper calls
+    (row 10743). A callable instance of a class of Dew's at its module's top level (a Flax module, a
+    template's hook such as `Capped`) is its class's code, as any other instance is, its fields walked as
+    theirs are."""
     parts = [part for value in values for part in _held(value)]
     if any(callable(part) and not isinstance(part, type) and not stated_class(type(part)) for part in parts):
         return None

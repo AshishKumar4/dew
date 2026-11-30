@@ -27,7 +27,7 @@ from dew.nn.derivatives import (
     portable_formed,
     with_gradients_formed,
 )
-from dew.nn.kernels import generation, grouped_matmul, selection
+from dew.nn.kernels import generation, selection
 from dew.nn.kernels.formats import MxFp8, NvFp4Block
 from dew.nn.kernels.gemm import (
     blockwise_fp8_finished,
@@ -929,6 +929,8 @@ def _decided(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype
 def _launched_once(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype, product,
                    whole: bool) -> bool:
     """`launched`'s decision, its routes reported."""
+    from dew.nn.kernels import grouped_matmul
+
     width = matrix.shape[-1]
     abstract = functools.partial(jax.ShapeDtypeStruct, dtype=rows.dtype)
     # Dense as `gemm` runs it: a `[depth, width]` matrix, never a stack of one group (row 9707).

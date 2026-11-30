@@ -18,7 +18,6 @@ from typing import Literal, NamedTuple, Protocol, get_args, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
-import tokamax
 from flax.linen.dtypes import promote_dtype
 from jax._src import core as jax_core
 from jax.ad_checkpoint import checkpoint_name
@@ -455,6 +454,8 @@ def triton_attention(query, key, value, causal: bool):
     logits near 1e4, a MeanFlow step's key and value gradients 1e35 times
     xla's error).
     """
+    import tokamax
+
 
     return on_attention_shards(lambda query, key, value: tokamax.dot_product_attention(
         query * query.shape[-1] ** -0.5, key, value, scale=1.0, is_causal=causal,
