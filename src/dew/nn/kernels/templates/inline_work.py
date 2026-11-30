@@ -375,7 +375,13 @@ class _Lanes:
         # What an earlier trip of a loop held of it is no longer known (`walked`'s trips).
         for held in (self.values, self.partial, self.relative):
             held.pop(produced, None)
-        if isinstance(produced.type, ir.VectorType | ir.MemRefType):
+        if isinstance(produced.type, ir.VectorType):
+            return
+        if isinstance(produced.type, ir.MemRefType):
+            # A view's elements from its buffer's start, up to a uniform term (`relative_of`: a slice's at
+            # its lanes' indices, a fold's), which its pointer's arithmetic reads (`utils.memref_ptr`).
+            if (relative := self.relative_of(name, op)) is not None:
+                self.relative[produced] = relative
             return
         if name == "arith.constant":
             attribute = op.attributes["value"]
@@ -434,10 +440,19 @@ class _Lanes:
                     if held is not None and np.all(held == held[0]) and offsets[other] is not None:
                         return offsets[other] * held[0]
             case ("arith.extsi" | "arith.extui" | "arith.index_cast" | "arith.index_castui" | "arith.trunci"
-                  | "llvm.addrspacecast"):
+                  | "llvm.addrspacecast" | "llvm.ptrtoint" | "llvm.inttoptr" | "memref.collapse_shape"
+                  | "memref.expand_shape" | "memref.cast" | "builtin.unrealized_conversion_cast"):
                 # A cast moves no lane's place: an integer's width, a pointer's address space (a store's
-                # generic pointer into a global one, `FragmentedArray`'s atomic stores).
+                # generic pointer into a global one, `FragmentedArray`'s atomic stores) or its integer, a
+                # view's shape, a view as its descriptor (`utils.memref_ptr`).
                 return offsets[0]
+            case "llvm.extractvalue" if offsets[0] is not None:
+                # A view's descriptor's offset (its third field, its elements from its buffer's start); its
+                # pointers and its sizes and strides every lane holds alike.
+                position = list(ir.DenseI64ArrayAttr(op.attributes["position"]))
+                return offsets[0] if position == [2] else np.zeros(LANES, dtype=np.int64)
+            case "memref.subview" if offsets[0] is not None:
+                return _sliced(op, offsets)
             case "llvm.getelementptr" if all(each is not None for each in offsets):
                 index = op.operands[1] if len(op.operands) > 1 else None
                 return _element_offsets(op, offsets, index is None or index in self.values
@@ -929,6 +944,24 @@ def _element_offsets(op, offsets: list, known: bool) -> np.ndarray | None:
         return None
     return base + (_at_width(offsets[1], index_type.width, signed=True).astype(np.int64) if narrow
                    else offsets[1]) * stride
+
+
+def _sliced(op, offsets: list) -> np.ndarray | None:
+    """A `memref.subview`'s elements from its buffer's start up to a uniform term: its source's (`offsets[0]`)
+    plus each of its offsets, a constant or an operand's lanes (`offsets` after the source, its dynamic
+    offsets first), times its source's stride along it; None where a stride the source's type states none
+    of, or an offset no lane's place is read of."""
+    dynamic = ir.ShapedType.get_dynamic_stride_or_offset()
+    strides, _ = ir.MemRefType(op.operands[0].type).get_strides_and_offset()
+    static = list(ir.DenseI64ArrayAttr(op.attributes["static_offsets"]))
+    given = iter(offsets[1:])
+    total = offsets[0]
+    for offset, stride in zip(static, strides, strict=True):
+        lanes = next(given) if offset == dynamic else np.full(LANES, offset, dtype=np.int64)
+        if lanes is None or stride == dynamic:
+            return None
+        total = total + lanes * stride
+    return total
 
 
 def _stride(element: ir.Type) -> int | None:
