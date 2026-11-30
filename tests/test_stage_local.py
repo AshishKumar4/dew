@@ -1059,13 +1059,16 @@ def test_a_frozen_base_read_where_it_lies_holds_no_more_than_the_layers_unscanne
 
 @pytest.mark.mesh(devices=1)
 def test_a_frozen_base_under_a_saving_rung_holds_no_more_than_naming_none():
-    """A LoRA run over a frozen base read where it lies, its eight layers scanned on one stage, holds no more
+    """A LoRA run over a frozen base read where it lies, its 24 layers scanned on one stage, holds no more
     temporaries for its step under the saving rung `minimal` than naming none: its blocks' own remat drops
-    the CSE barriers a scanned body's separate loops make needless (`decoder_block.scanned_remat`), where it
-    held one more of every value it saved (row 4751: 12.97 MB against 12.58 MB here)."""
+    the CSE barriers a scanned body's separate loops make needless (`decoder_block.scanned_remat`), where its
+    backward's body held one more of every value it saved (row 4751; 0.23 MB more than naming none here).
+    The rung spares a layer's stacks each layer and recomputes the values it drops once an iteration, so it
+    saves only past a depth: on XLA:CPU's own dot the recomputed attention scores' float32 temporaries
+    outweigh eight layers' stacks, and 24 layers' spare 0.18 MB (train 1533)."""
     held = {}
     for remat in (None, "minimal"):
-        model = decoder(dtype="bfloat16", num_layers=8, emb_features=256, mlp_features=1024, num_heads=4,
+        model = decoder(dtype="bfloat16", num_layers=24, emb_features=256, mlp_features=1024, num_heads=4,
                         num_kv_heads=4, remat=remat)
         base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
         adapter = LoRA(rank=4, modules=("q_proj", "v_proj")).apply(model, base, key=1)
