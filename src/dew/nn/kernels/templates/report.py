@@ -433,7 +433,7 @@ def named_here(name: str) -> bool:
     """Whether `name` is a kernel's name `named` gave in this process: its digest the one of a launch's
     identity, the part of its config its kernel's emission reads and its form, which the kernel's body is
     traced from."""
-    _, digest = kernel_of(name)
+    digest = kernel_of(name)[1]
     with _GUARD:
         return digest is not None and digest in _LAUNCHES
 
