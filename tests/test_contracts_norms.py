@@ -156,6 +156,12 @@ def test_the_precision_seams_hold_every_order(edge):
 
     assert_contract(lambda values: precision.compensated_sum(values, (1,)), (summed,), (summed_direction,),
                     summed_cotangent, f"a compensated sum {edge}", truth_fn=plain_sum, plain_fn=plain_sum)
+    (residual,) = normal_draw(2654, summed.shape, scale=EDGES[edge] * 2 ** -25)
+    assert_contract(lambda values, low: precision.compensated_sum(values, (1,), residual=low),
+                    (summed, residual), (summed_direction, summed_direction), summed_cotangent,
+                    f"a compensated sum of pairs {edge}",
+                    truth_fn=lambda values, low: plain_sum(values + low),
+                    plain_fn=lambda values, low: plain_sum(values) + plain_sum(low))
     assert_contract(lambda x: precision.rounded_operand(x, jnp.bfloat16), (numerator,),
                     (numerator_direction,), cotangent, f"a rounded operand {edge}",
                     plain_fn=lambda x: x.astype(jnp.bfloat16).astype(x.dtype))
@@ -172,6 +178,25 @@ def test_the_precision_seams_hold_every_order(edge):
                     (numerator_direction, denominator_direction, scale_direction, numerator_direction),
                     cotangent, f"a sum of products rounded once {edge}", truth_fn=plain_terms,
                     plain_fn=plain_terms)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_generated_compensated_words_hold_every_order(edge):
+    from dew.algebra._generated import added_words, multiplied_words
+
+    def written(a, b, c, d):
+        return (a * b) + (c + d)
+
+    def compensated(a, b, c, d):
+        high, low = added_words(multiplied_words(a, b), added_words(c, d))
+        return high + low
+
+    shape = (2, 5)
+    values = tuple(normal_draw(2670 + i, shape, scale=EDGES[edge] ** 0.25)[0] for i in range(4))
+    directions = tuple(normal_draw(2680 + i, shape)[0] for i in range(4))
+    (cotangent,) = normal_draw(2690, shape)
+    assert_contract(compensated, values, directions, cotangent, f"generated compensated words {edge}",
+                    truth_fn=written, plain_fn=written)
 
 
 @pytest.mark.parametrize("edge", EDGES)

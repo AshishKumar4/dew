@@ -41,7 +41,7 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, forms, fusion, normal_form, program, rules, terms
 from dew.algebra.forms import aval
-from dew.nn.derivatives import Protected, marked_call_p
+from dew.nn.derivatives import marked_call_p
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.programs import (
@@ -113,11 +113,23 @@ def recognized(jaxpr: jcore.Jaxpr, index: fusion.Index, families: Sequence[Famil
         return _recognizing(jaxpr, index, held, families, anchors, _base=base)
     key = (body, held, tuple(map(_family_key, families)), fusion.choice_context_of(base))
 
+    values = None
+
     def recognizing() -> list:
-        return [_positioned(jaxpr, written)
-                for written in _recognizing(jaxpr, index, held, families, anchors, _base=base)]
+        nonlocal values
+        written = _recognizing(jaxpr, index, held, families, anchors, _base=base)
+        if not written:
+            return []
+        values = _values(jaxpr)
+        positions = {var: place for place, var in enumerate(values)}
+        return [_positioned(positions, region) for region in written]
+
     found = _cache.holding(_HELD_BODIES, key, recognizing, fusion.DECISIONS_HELD)
-    return [_placed(jaxpr, written) for written in found]
+    if not found:
+        return []
+    if values is None:
+        values = _values(jaxpr)
+    return [_placed(values, region) for region in found]
 
 
 _HELD_BODIES: collections.OrderedDict[Hashable, Held[list]] = collections.OrderedDict()
@@ -126,22 +138,19 @@ positioned (`_positioned`) and held with the facts its probes read. Recognition 
 body on its own: unrelated nested calls can dominate hashing even for a body with no candidates."""
 
 
-def _positions(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, int]:
-    """Each value of a body by its position: its constants, inputs, then each equation's outputs in order."""
-    values = [*jaxpr.constvars, *jaxpr.invars, *(var for equation in jaxpr.eqns for var in equation.outvars)]
-    return {var: place for place, var in enumerate(values)}
+def _values(jaxpr: jcore.Jaxpr) -> list[jcore.Var]:
+    """Body values in positional order: constants, inputs, then outputs of each equation."""
+    return [*jaxpr.constvars, *jaxpr.invars, *(var for equation in jaxpr.eqns for var in equation.outvars)]
 
 
-def _positioned(jaxpr: jcore.Jaxpr, written: fusion.Written) -> tuple:
-    """`written` with its values by their positions (`_positions`), for another body of one structure."""
-    at = _positions(jaxpr)
+def _positioned(at: dict[jcore.Var, int], written: fusion.Written) -> tuple:
+    """A recognized region with its values replaced by positions, for another body of the same structure."""
     return (written.places, tuple(at[var] for var in written.inputs),
             tuple(at[var] for var in written.outputs), written.at, written.call, written.key)
 
 
-def _placed(jaxpr: jcore.Jaxpr, held: tuple) -> fusion.Written:
-    """A positioned recognition (`_positioned`) in `jaxpr`'s own values."""
-    values = [*jaxpr.constvars, *jaxpr.invars, *(var for equation in jaxpr.eqns for var in equation.outvars)]
+def _placed(values: list[jcore.Var], held: tuple) -> fusion.Written:
+    """A positioned recognition (`_positioned`) in the current body's own values."""
     places, inputs, outputs, at, call, key = held
     return fusion.Written(places, tuple(values[place] for place in inputs),
                           tuple(values[place] for place in outputs), at, call, key)
@@ -291,8 +300,8 @@ def _binds(equation: jcore.JaxprEqn, primitives: Sequence[jcore.Primitive]) -> b
 def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     """The operation `equation` is where it is one of Dew's, read as the normal form reads it
     (`normal_form.stated_primitive`): a marked span stating it, or Dew's own declaration of it, a declared
-    derivative whose primal is one span of the kind Dew's one logistic binds (`_logistic_kind`: its operation
-    and the rule it is declared with), whose rule is no barrier (`BARRIERS`): the call written in its place
+    derivative whose primal is a single span of the operation and tangent declared by Dew's logistic
+    (`activations.LOGISTIC_KIND`), whose rule is no barrier (`BARRIERS`): the call written in its place
     differentiates it alike (`precision.logistic_and_slope`). None for any other equation, one declared
     with another rule among them: a fused call would drop that rule. Train 1026's review: Dew's silu hid a
     SwiGLU's sigmoid from its anchor and barred its region."""
@@ -303,22 +312,12 @@ def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     primal = equation.params["call_jaxpr"].jaxpr
     if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
         return None
+    from dew.nn.activations import LOGISTIC_KIND
+
     (span,) = primal.eqns
-    if span.primitive is not marked_call_p or span.params["kind"] != _logistic_kind():
+    if span.primitive is not marked_call_p or span.params["kind"] != LOGISTIC_KIND:
         return None
     return normal_form.stated_primitive(span)
-
-
-@functools.cache
-def _logistic_kind() -> Protected:
-    """The kind Dew's one logistic binds its primal's span with (`activations.logistic`, traced once): the
-    operation it states and the rule it is declared with (`derivatives.declared_tangent`)."""
-    from dew.nn.activations import logistic
-
-    # Its abstract argument alone: no value made on a default device that computes nothing (a prepare's).
-    (declared,) = jax.make_jaxpr(logistic)(jax.ShapeDtypeStruct((), jnp.float32)).jaxpr.eqns
-    (span,) = declared.params["call_jaxpr"].jaxpr.eqns
-    return span.params["kind"]
 
 
 def _bound(jaxpr: jcore.Jaxpr) -> frozenset[jcore.Primitive]:
