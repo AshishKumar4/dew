@@ -2390,18 +2390,16 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         `partials` is then a ref a leaf, in its structure. Interpreted (`ready` None), the tile's first
         program combines, which the interpreter walks after every other (`tail.ordered`). `partials` and
         `firsts` are a workspace, a slot written only where programs share a tile (none where one program
-        walks it, nor the combining program's own interpreted): refs the launch takes in place (a
+        walks it): refs the launch takes in place (a
         `lax.empty` ref, `gemm.mosaic_gpu._workspace`), never declared outputs, which would be left
         partly unwritten (NSNAN-2). `slot`, where given, is the tile's own slot of `firsts` (a balanced
         tail's, `tail.Tail.segment`: a slot a tail tile, not a program), which its first program writes and
-        its combiner reads; the first program's index elsewhere."""
-        # Its partials moved as its threads' loads and stores: a family moving them in bulk takes its
-        # `exchange` (`RingFamily.fixed_up`), none here.
-        del exchange
+        its combiner reads; the first program's index elsewhere. `exchange`, a consumer's buffers its family
+        moves a partial through in bulk (`moved_partials`), the same handoff."""
         opening = partials if firsts is None else firsts
         opened = first if slot is None else slot
 
-        def left(refs, at=program) -> None:
+        def left_whole(refs, at) -> None:
             # Unoptimized: a partial's leaf may move less than a cache line (a 16-row decode's statistics,
             # 64 bytes), which an optimized global transfer refuses.
             jax.tree.map(lambda leaf, ref: plgpu.store(ref.at[at], leaf, optimized=False), summed, refs)
@@ -2451,20 +2449,41 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
 
             store(lax.fori_loop(0, (gathered - first - 1 + ahead - 1) // ahead, merged, running))
 
+        if (moved := self.moved_partials(summed, partials, opening, opened, first, gathered, store, combine,
+                                         interpret=ready is None, exchange=exchange)) is not None:
+            # Its partials moved in bulk (`moved_partials`), the same handoff below.
+            left, merged = moved
+        else:
+            left, merged = left_whole, (lambda: combined(read(opening, opened)))
         if ready is None:
-            pl.when(program != first)(lambda: left(partials))
-            pl.when(program == first)(lambda: combined(summed))
+            # Interpreted, the tile's first program walked last (`tail.ordered`): its own partial left in its
+            # slot, then every partial merged.
+            pl.when(program != first)(lambda: left(partials, program))
+
+            @pl.when(program == first)
+            def _():
+                left(opening, opened)
+                merged()
             return
         pl.when(gathered - first == 1)(lambda: store(summed))
 
         @pl.when(gathered - first > 1)
         def _():
-            pl.when(program != first)(lambda: left(partials))
+            pl.when(program != first)(lambda: left(partials, program))
             pl.when(program == first)(lambda: left(opening, opened))
             last = across.arrived(ready.at[gathered - 1], gathered - first)
             # The first program's partial read back from its slot by any last arriver: selected against its
             # own value, both stayed live through the merge (267 registers at a 128 x 256 dW tile, EM-probe2).
-            pl.when(last == 1)(lambda: combined(read(opening, opened)))
+            pl.when(last == 1)(merged)
+
+    def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
+                       interpret: bool, exchange) -> tuple[Callable, Callable] | None:
+        """How `fixed_up` moves a tile's partials in bulk through `exchange` (`stores.Exchange`): its writer
+        of a program's partial into a slot (`left(refs, at)`) and its last arriver's merge and store
+        (`merged()`); None where its threads' loads and stores move them (no exchange, or a family moving
+        none so, `RingFamily.bulk_exchange`'s)."""
+        del summed, partials, opening, opened, first, gathered, store, combine, interpret, exchange
+        return None
 
     def scoped(self, body, *allocations, streams, products: tuple | None = None, **after):
         """`Transport.scoped` (`after`), and with `products`, `(consumers, widths, lefts)`, the issuer's
