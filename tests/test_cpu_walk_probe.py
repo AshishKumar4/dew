@@ -1,7 +1,6 @@
 """Cold XLA:CPU compile of the same compensated sampler HLO at both pins."""
 
 import os
-import re
 import resource
 import subprocess
 import sys
@@ -21,6 +20,8 @@ VARIANTS = {
     "split-one": "--xla_cpu_parallel_codegen_split_count=1",
     "fusion-off": "--xla_disable_hlo_passes=fusion",
     "fusion-operand-8": "--xla_backend_extra_options=xla_cpu_max_fusion_operands=8",
+    "fusion-operand-192": "--xla_backend_extra_options=xla_cpu_max_fusion_operands=192",
+    "fusion-operand-384": "--xla_backend_extra_options=xla_cpu_max_fusion_operands=384",
     "fusion-operand-unlimited": "--xla_backend_extra_options=xla_cpu_max_fusion_operands=0",
     "no-while-hoisting": "--xla_backend_extra_options=xla_cpu_small_while_loop_byte_threshold=0",
 }
@@ -28,12 +29,20 @@ VARIANTS = {
 
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_compile_walk(variant):
+    run_probe(variant)
+
+
+@pytest.mark.parametrize("variant", ("default", "fusion-operand-unlimited"))
+def test_fusion_budget_regression(variant):
+    run_probe(variant, "structural-check")
+
+
+def run_probe(variant, *args):
     env = dict(os.environ, XLA_FLAGS=VARIANTS[variant], JAX_PLATFORMS="cpu", JAX_ENABLE_COMPILATION_CACHE="false")
-    result = subprocess.run([sys.executable, __file__, variant], env=env, check=False)
-    assert result.returncode == 0
+    subprocess.run([sys.executable, __file__, variant, *args], env=env, check=True)
 
 
-def compile_walk(variant):
+def compile_walk(variant, *args):
     import jax
     import jax.extend.backend
     import jaxlib
@@ -49,14 +58,21 @@ def compile_walk(variant):
     elapsed = perf_counter() - started
     rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     print(f"CPU_WALK {variant} compile_s={elapsed:.3f} peak_rss_mib={rss_mib:.1f}", flush=True)
-    fusions = 0
+    counts = []
+    body_sizes = []
     for module in executable.hlo_modules():
-        printing = xla_client.hlo.HloPrintOptions()
-        printing.print_metadata = False
-        text = module.to_string(printing)
-        fusions += sum(1 for _ in re.finditer(r"^  (?:ROOT )?%?\S+ = [^\n]+? fusion\(", text, re.MULTILINE))
-    print(f"CPU_WALK {variant} fusions={fusions}", flush=True)
+        nonfusion = {comp.name for comp in module.make_nonfusion_computations()}
+        for comp in module.computations():
+            instructions = comp.instructions()
+            if comp.name not in nonfusion:
+                body_sizes.append(len(instructions))
+            counts.extend(len(inst.operands) for inst in instructions if inst.opcode == xla_client.hlo.HloOpcode.kFusion)
+    print(f"CPU_WALK {variant} fusions={len(counts)} capped_at_96={counts.count(96)} "
+          f"max_operands={max(counts, default=0)} total_fused_ops={sum(body_sizes)} "
+          f"max_fused_ops={max(body_sizes, default=0)}", flush=True)
+    if args == ("structural-check",):
+        assert len(counts) < 200, f"{len(counts)} sampler fusions; expected fewer than 200"
 
 
 if __name__ == "__main__":
-    compile_walk(sys.argv[1])
+    compile_walk(*sys.argv[1:])
