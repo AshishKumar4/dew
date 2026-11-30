@@ -650,13 +650,14 @@ GROUP_NORM_SEEDS = 32
 
 
 @pytest.mark.parametrize("dtype", [None, jnp.bfloat16, jnp.float32])
-@pytest.mark.parametrize("shape", [(2, 6, 16), (2, 4, 5, 16)])
+@pytest.mark.parametrize("shape", [(64,), (2, 6, 16), (2, 4, 5, 16)])
 def test_group_norm_is_flax_s(rng, dtype, shape):
     """Without an activation, `dew.nn.norms.GroupNorm` is flax's
     `nn.GroupNorm`, with its parameter tree: its statistics in the module's
     dtype, else the input's, at least fp32, and its result cast by flax's dtype
     rule, as near float64 over drawn inputs and parameters as flax's (check 1,
-    `assert_as_exact`)."""
+    `assert_as_exact`), a row of channels alone among them, as flax's module
+    takes one."""
     ours, reference = GroupNorm(4, epsilon=1e-5, dtype=dtype), nn.GroupNorm(4, epsilon=1e-5, dtype=dtype)
     x = jax.random.normal(rng, shape, jnp.float32)
     params, flax_params = ours.init(rng, x), reference.init(rng, x)

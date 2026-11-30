@@ -136,6 +136,16 @@ def xla_flag(name: str) -> str | None:
     return _flag(os.environ.get('XLA_FLAGS', ''), name)
 
 
+def run_flag(name: str) -> str | None:
+    """The value the run itself names for `--<name>` in XLA_FLAGS (`xla_flag`), None where it names none or
+    holds Dew's own policy setting there (`_POLICY`, `keep_roundings`'s, inherited by a process `import dew`
+    started): an option a program's compiler options may take over
+    (`dew.nn.kernels.options.compiler_options`), where a flag the run named wins."""
+    value = xla_flag(name)
+    policy = _POLICY.get(name)
+    return None if value is None or (policy is not None and _flag(policy, name) == value) else value
+
+
 def _flag(flags: str, name: str) -> str | None:
     """The value `--<name>` carries in `flags`, as `xla_flag` reads it: as XLA does (`dew._xla_flags`), a
     quoted value naming another flag no flag of its own."""

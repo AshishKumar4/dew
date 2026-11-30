@@ -283,7 +283,11 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
     and probes (check 1): every element of the output, where the loss alone is
     one value a draw, which the gate's draws leave undecided once the two
     programs' sums round apart (JAX 0.12.1's pin: pooled 1.150, its interval
-    [0.757, 1.834] over 40 draws).
+    [0.757, 1.834] over 40 draws). The loss each program reduces is held apart,
+    within float32's bound of its own output's products summed exactly (a sum
+    of n of them off by at most n u / (1 - n u) of their magnitudes' sum,
+    Higham's): a reduction across the split that dropped or repeated a shard's
+    part is caught where no count of draws would resolve the ratio.
     """
     from dew.training import Layout, MeshSpec
 
@@ -307,16 +311,16 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
                              DenoisingCondition(context, pooled))
         return jnp.sum(output * probe), output
 
-    def output_and_gradient(variables, context, probe):
-        (_, output), gradient = jax.value_and_grad(loss, has_aux=True)(variables, context, probe)
-        return output, gradient
+    def stepped(variables, context, probe):
+        (value, output), gradient = jax.value_and_grad(loss, has_aux=True)(variables, context, probe)
+        return value, output, gradient
 
     def placed(spec):
-        """The output and its loss's parameter gradient on `spec`'s mesh, the parameters placed as training
-        places them."""
+        """The loss, the output and the loss's parameter gradient on `spec`'s mesh, the parameters placed as
+        training places them."""
         mesh = spec.build()
         placement = Layout().shardings(mesh, {"params": params})["params"]
-        step = jax.jit(output_and_gradient)
+        step = jax.jit(stepped)
 
         def run(context, probe):
             with jax.set_mesh(mesh):
@@ -325,7 +329,8 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
         return run
 
     # Two programs of Dew's, the sequence split against it whole: held so, and not bit for bit.
-    split, whole = (as_given(placed(spec)) for spec in (MeshSpec(fsdp=2, sequence=2), MeshSpec(fsdp=4)))
+    runs = [placed(spec) for spec in (MeshSpec(fsdp=2, sequence=2), MeshSpec(fsdp=4))]
+    split, whole = (as_given(lambda context, probe, run=run: run(context, probe)[1:]) for run in runs)
     wide = model.clone(dtype=jnp.float64)
     held = float64_held({"params": params, "buffers": buffers,
                          "inputs": (latent, times, pooled)})
@@ -342,6 +347,15 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
 
     assert_as_exact(split, dew_path(whole), draw, "SD3 on a sequence-sharded mesh", seeds=FEWEST_SEEDS,
                     truth_fn=truth)
+    rounding = float(np.finfo(np.float32).eps) / 2
+    for seed in range(4):
+        context, probe = draw(seed)
+        for run in runs:
+            value, output, _ = run(context, probe)
+            products = np.asarray(output, np.float64) * np.asarray(probe, np.float64)
+            terms = products.size + 1
+            bound = terms * rounding / (1 - terms * rounding) * np.abs(products).sum()
+            assert abs(float(value) - products.sum()) <= bound, (seed, float(value), products.sum(), bound)
 
 
 # The tiny pipeline the reference tool saves and walks: two CLIP towers, a T5
