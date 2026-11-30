@@ -336,7 +336,7 @@ def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: Saturation,
     windows = _window_clusters(jaxpr, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
     deriving = ((_deriving(accurate, saturation) if _deriving_key is None else _deriving_key)
                 if windows else None)
-    held = _held(jaxpr) if windows else None
+    held = fusion.proven_ranges(jaxpr) if windows else None
     for window, yielded, origins in windows:
         began = time.perf_counter()
         done, reused = _derived(window, accurate, saturation, deriving, _declared(window, held, origins))
@@ -415,19 +415,13 @@ def _deriving(accurate: bool, saturation: Saturation) -> Hashable:
             rules.admitted_names(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
-def _held(jaxpr: jcore.Jaxpr) -> tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]:
-    """What `jaxpr` proves of each value (`terms.proven`: its magnitudes and `Apart`), its constants taken as
-    inputs: what its windows read of the values they take from outside them."""
-    return terms.proven(jaxpr)
-
-
 def _declared(
     window: jcore.Jaxpr,
     proven: tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]] | None,
     eq_origins: Sequence[jcore.Var] = (),
 ) -> dict[int, terms.Proven]:
-    """What `window`'s inputs and internal equations hold (`terms.Proven`, inputs at `0..len(invars)-1` and
     proven internal equation outputs at `len(invars) + eq_idx`): each as the enclosing program proves it
+    (`fusion.proven_ranges`), so multi-hop proofs whose origin lies outside `WINDOW`
     (`_held`), so multi-hop proofs whose origin lies outside `WINDOW` (e.g. `_SoftmaxTrack` across
     `reduce_max -> sub -> exp -> reduce_sum`) stay proven inside the window."""
     declared: dict[int, terms.Proven] = {}
