@@ -576,7 +576,8 @@ def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool
     if not candidates:
         return []
     made = {var: equation for equation in jaxpr.eqns for var in equation.outvars}
-    rsqrts, reciprocals, fma_readers = _reuse_siblings(jaxpr, [eqn for eqn, name in candidates if name == "div"])
+    divisions = [eqn for eqn, name in candidates if name == "div"] if "div" in active else ()
+    rsqrts, reciprocals, fma_readers = _reuse_siblings(jaxpr, divisions)
 
     def maker(atom) -> jcore.JaxprEqn | None:
         equation = None if isinstance(atom, jcore.Literal) else made.get(atom)
