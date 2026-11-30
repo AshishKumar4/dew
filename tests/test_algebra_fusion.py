@@ -857,6 +857,47 @@ def test_a_failed_store_read_does_not_let_a_new_price_replace_the_file(tmp_path)
     assert hits == 0 and path.is_symlink()
 
 
+def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes(monkeypatch):
+    from dew.algebra import fusion, program, terms
+
+    def projection(x, weight):
+        return jax.lax.dot_general(x, weight, (((1,), (0,)), ((), ())),
+                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    args = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
+    body = jax.make_jaxpr(projection)(*args)
+    counts = {}
+
+    def count(module, name):
+        original = getattr(module, name)
+        counts[name] = 0
+
+        def measured(*args, **kwargs):
+            counts[name] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, measured)
+
+    count(fusion, "_regions")
+    count(program, "structure_of")
+    count(terms, "proven")
+
+    def lower(route):
+        index = fusion.Index(body)
+        (region,) = fusion.regions(index)
+        fusion.proven_ranges(body)
+        with generation.chosen(grouped_matmul=route):
+            return fusion.decided(index, region).taken
+
+    with generation.assumed("sm90"):
+        with fusion.fit_analysis():
+            assert lower("mosaic") and not lower("xla")
+        assert set(counts.values()) == {1}
+        with fusion.fit_analysis():
+            assert not lower("xla")
+        assert set(counts.values()) == {2}
+
+
 def _template_routes(trace) -> list:
     """The grouped matmul's routes `trace()` reports that run the template."""
     with generation.routes() as found:
