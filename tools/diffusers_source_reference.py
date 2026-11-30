@@ -60,6 +60,8 @@ import numpy as np
 import torch
 from diffusers_reference_helpers import (
     fed_noise as fed_noise,
+    kept_apart,
+    reads_draws,
     restore_transformers_names,
     scheduler_module,
     step_noise as step_noise,
@@ -218,18 +220,15 @@ FORWARD_ONLY = ("cfg.epsilon",)
 """The seeded cases whose seeds hold their walk and not its gradient (SEEDED_CASES)."""
 
 
-def reads_draws(name: str) -> bool:
-    """Whether seeded case `name`'s float32 walk reads its per-step draws: from one draw's initial state and
-    cotangent, its latents and VJP under the draws Dew's solver makes and under zeros differ."""
+def drawing_case(name: str) -> bool:
+    """Whether seeded case `name`'s float32 walk from one draw's initial state and cotangent reads its
+    per-step draws (`reads_draws`)."""
     case, module = CASES[name], scheduler_module(CASES[name].scheduler)
     case = replace(case, steps=SEEDED_STEPS.get(name, case.steps))
     generator = torch.Generator().manual_seed(0)
     initial, cotangent = (torch.randn(SEEDED_SHAPE, generator=generator) for _ in range(2))
-    noises = step_noise(SEEDED_SHAPE, STEPS, np.float64)
-    drawn = trajectory(module, case, initial, cotangent, torch.float32, noises)
-    still = trajectory(module, case, initial, cotangent, torch.float32,
-                       [np.zeros_like(noise) for noise in noises])
-    return any(not np.array_equal(drawn[leaf], still[leaf]) for leaf in drawn)
+    return reads_draws(lambda noises: trajectory(module, case, initial, cotangent, torch.float32, noises),
+                       step_noise(SEEDED_SHAPE, STEPS, np.float64))
 
 
 def seeds(destination: Path, drawing: bool = False) -> None:
@@ -243,7 +242,7 @@ def seeds(destination: Path, drawing: bool = False) -> None:
     `<case>.steps` records. A thresholding case's draw
     clears its clip by `selection_margins.MARGIN` (`threshold_clearance`): a seed takes its first draw that
     does (`selection_margins.clearing`). With `drawing`, only the cases whose walk reads those draws
-    (`reads_draws`) are recorded again, every other case kept as `destination`'s recording holds it: what a
+    (`drawing_case`) are recorded again, every other case kept as `destination`'s recording holds it: what a
     change of JAX's normal draws moves (JAX 0.12.1's accurate erf_inv)."""
     import diffusers
     import jax
@@ -260,9 +259,8 @@ def seeds(destination: Path, drawing: bool = False) -> None:
     if drawing:
         from reference_error import recording
 
-        names = tuple(name for name in SEEDED_CASES if reads_draws(name))
-        arrays = {key: value for key, value in recording(destination).items()
-                  if key != "provenance" and not any(key.startswith(f"{name}.") for name in names)}
+        names = tuple(name for name in SEEDED_CASES if drawing_case(name))
+        arrays = kept_apart(recording(destination), names)
     for name in names:
         case, module = CASES[name], scheduler_module(CASES[name].scheduler)
         case = replace(case, steps=SEEDED_STEPS.get(name, case.steps))
