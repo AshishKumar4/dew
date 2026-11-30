@@ -2095,16 +2095,21 @@ def test_alignment_leaves_broadcast_lazy_without_a_split_or_with_a_partial_sum(p
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize('partial', ['decay', 'fp16 product'])
+@pytest.mark.parametrize('partial', ['decay', 'fp16 product', 'fp32 product'])
 def test_decayed_products_take_explicit_partial_sums_wide_and_transpose_to_both_inputs(partial):
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     mesh = jax.make_mesh((2, 2), ('rows', 'values'), axis_types=(AxisType.Explicit,) * 2,
                          devices=jax.devices()[:4])
     exponent = partial == 'decay'
-    dtype = np.float32 if exponent else np.float16
-    lhs = np.asarray([1, 1] if exponent else [192, 192], dtype)
-    rhs = np.asarray([[-1, -2], [1, 2]] if exponent else [[256, 128], [256, 128]], dtype)
+    if partial == 'fp32 product':
+        dtype = np.float32
+        lhs = np.full(2, 2.0 ** 63, dtype)
+        rhs = np.tile(np.asarray([2.0 ** 64, 2.0 ** 63], dtype), (2, 1))
+    else:
+        dtype = np.float32 if exponent else np.float16
+        lhs = np.asarray([1, 1] if exponent else [192, 192], dtype)
+        rhs = np.asarray([[-1, -2], [1, 2]] if exponent else [[256, 128], [256, 128]], dtype)
 
     def value_and_pullback(left, right):
         def decay(left, right):
@@ -2127,6 +2132,10 @@ def test_decayed_products_take_explicit_partial_sums_wide_and_transpose_to_both_
         np.testing.assert_array_equal(found, [2, 3])
         np.testing.assert_array_equal(dleft, [-8, 8])
         np.testing.assert_array_equal(dright, [[2, 3], [2, 3]])
+    elif partial == 'fp32 product':
+        np.testing.assert_array_equal(found, [2.0 ** 126, 2.0 ** 125])
+        np.testing.assert_array_equal(dleft, [3 * 2.0 ** 61, 3 * 2.0 ** 61])
+        np.testing.assert_array_equal(dright, np.full((2, 2), 2.0 ** 61))
     else:
         np.testing.assert_array_equal(found, [24576, 12288])
         np.testing.assert_array_equal(dleft, [96, 96])

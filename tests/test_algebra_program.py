@@ -19,7 +19,7 @@ from egglog import EGraph
 from reference_error import assert_as_exact, assert_computes_the_oracle, equations
 from test_algebra import cheaper_spliced, count_above, rows, traces_cheaper, two_sums
 
-from dew import algebra
+from dew import algebra, jit
 from dew.algebra import cost, program, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options
@@ -543,14 +543,56 @@ def test_a_clamped_divider_reuses_its_held_negative_power_only_in_range(broadcas
         return a, np.where(z < 0, np.float32(0.5), np.float32(2))
 
     with algebra.rules.enabling_dev("reuse"):
-        rewritten = algebra.rewritten(layer)
-        traced = jax.make_jaxpr(rewritten)(*draw(0))
+        rewritten = jit(layer)
+        traced = rewritten.trace(*draw(0)).jaxpr
         ops = [eq.primitive for eq in equations(traced.jaxpr)]
         assert ops.count(jax.lax.div_p) == (0 if floored else 1)
         assert ops.count(jax.lax.integer_pow_p) == 1
         if floored:
-            assert_as_exact(jax.jit(rewritten), jax.jit(layer), draw,
+            assert_as_exact(rewritten, jax.jit(layer), draw,
                             "clamped dividend with a held reciprocal", seeds=8)
+
+
+@pytest.mark.parametrize("floored", [False, True])
+def test_a_selected_divisor_reuses_a_live_reciprocal_only_with_a_strict_floor(floored):
+    def layer(a, pick):
+        # Including zero in the domain proves only a nonzero floor, not the rule's strict one.
+        divisor = jax.lax.select(pick, jnp.full_like(a, 4), jnp.full_like(a, int(floored)))
+        return a / divisor, jax.lax.integer_pow(divisor, -1)
+
+    def draw(seed):
+        a, z = rows(seed, (16, 32), (16, 32))
+        return a, z > 0
+
+    with algebra.rules.enabling_dev("reuse"):
+        rewritten = jit(layer)
+        probe = rewritten.trace(*draw(0)).jaxpr
+        assert any(eqn.primitive is jax.lax.div_p for eqn in equations(probe.jaxpr)) is not floored
+        if floored:
+            assert_as_exact(rewritten, jax.jit(layer), draw,
+                            "a divisor selected from nonzero values", seeds=8)
+
+
+def test_as_traced_reciprocal_reuse_does_not_merge_large_cotangents_before_scaling():
+    def layer(a, z):
+        one, four = map(jnp.float32, (1, 4))
+        divisor = -jax.lax.clamp(one, z, four)
+        return jax.lax.div(a, divisor), jax.lax.integer_pow(divisor, -1)
+
+    a, z, cotangent = map(jnp.float32, (1, 2, 2.0 ** 127))
+    with algebra.rules.enabling_dev("reuse"):
+        compiled = jit(layer).trace(a, z).jaxpr
+        assert not any(eqn.primitive is jax.lax.div_p for eqn in equations(compiled))
+        _, pull = jax.vjp(algebra.rewritten(layer), a, z)
+        _, dz = pull((cotangent, cotangent))
+    np.testing.assert_array_equal(dz, np.float32(2.0 ** 126))
+
+
+def test_opt_in_reuse_opens_no_window_for_divisions_without_a_reciprocal():
+    shape = jax.ShapeDtypeStruct((8,), jnp.float32)
+    written = jax.make_jaxpr(lambda a, b, c: (a / b, a / c))(shape, shape, shape)
+    with algebra.rules.enabling_dev("reuse"):
+        assert not program._windows(written, post_ad=True)
 
 
 def test_a_scaled_matrix_contraction_starts_its_rewrite_window():
@@ -2007,7 +2049,7 @@ def test_reuse_pulls_sibling_rsqrt_into_division_windows_and_drops_sqrt(case):
     with algebra.rules.enabling_dev("reuse"):
         x0, z0 = rows(0, (16, 32), (16, 32))
         before = jax.make_jaxpr(fn)(x0, z0)
-        after = jax.make_jaxpr(algebra.rewritten(fn))(x0, z0)
+        after = jit(fn).trace(x0, z0).jaxpr
         before_eqs, after_eqs = list(equations(before.jaxpr)), list(equations(after.jaxpr))
         assert any(eq.primitive is jax.lax.sqrt_p for eq in before_eqs)
         assert not any(eq.primitive is jax.lax.sqrt_p for eq in after_eqs)
@@ -2015,7 +2057,7 @@ def test_reuse_pulls_sibling_rsqrt_into_division_windows_and_drops_sqrt(case):
         divs_before = sum(eq.primitive is jax.lax.div_p for eq in before_eqs)
         divs_after = sum(eq.primitive is jax.lax.div_p for eq in after_eqs)
         assert divs_after == divs_before - 1
-        assert_as_exact(jax.jit(algebra.rewritten(fn)), jax.jit(fn),
+        assert_as_exact(jit(fn), jax.jit(fn),
                         lambda seed: rows(seed, (16, 32), (16, 32)), f"reuse {case}", seeds=8)
 
 
@@ -2024,8 +2066,7 @@ def test_reuse_refuses_unfloored_root_rewrites_reduce_sum_and_keys_jit_context()
     `reduce_sum` divisor rewrites both `a / sqrt(y)[:, None]` (dropping `sqrt_p` and one `div_p`) and direct
     reciprocal reuse `b + a / y[:, None]` with sibling `1 / y` (leaving only the one shared reciprocal
     `div_p` and matching float64 Check 1), `enabling_dev` refuses accuracy-measured `bounded` sets (`stable`),
-    and one `jax.jit(rewritten(fn))` callable traces separately across off -> on -> off
-    `enabling_dev("reuse")` transitions."""
+    and one Dew jit traces separately across off -> on -> off scope transitions."""
     def unfloored(a, v):
         pos = jnp.abs(v)
         return jnp.tanh(a) / jnp.sqrt(pos)[:, None], jax.lax.rsqrt(pos)
@@ -2048,27 +2089,27 @@ def test_reuse_refuses_unfloored_root_rewrites_reduce_sum_and_keys_jit_context()
     a0, b0, z0 = rows(0, (8, 16), (8, 16), (8, 16))
     v0 = np.full((8,), 2.0, np.float32)
     with algebra.rules.enabling_dev("reuse"):
-        after_unfloored = jax.make_jaxpr(algebra.rewritten(unfloored))(a0, v0)
+        after_unfloored = jit(unfloored).trace(a0, v0).jaxpr
         assert any(eq.primitive is jax.lax.sqrt_p for eq in equations(after_unfloored.jaxpr))
 
         before_rs = list(equations(jax.make_jaxpr(reduce_sum_root)(a0, z0).jaxpr))
-        after_rs = list(equations(jax.make_jaxpr(algebra.rewritten(reduce_sum_root))(a0, z0).jaxpr))
+        after_rs = list(equations(jit(reduce_sum_root).trace(a0, z0).jaxpr))
         assert any(eq.primitive is jax.lax.sqrt_p for eq in before_rs)
         assert not any(eq.primitive is jax.lax.sqrt_p for eq in after_rs)
         assert sum(eq.primitive is jax.lax.rsqrt_p for eq in after_rs) == 1
         assert (sum(eq.primitive is jax.lax.div_p for eq in after_rs)
                 == sum(eq.primitive is jax.lax.div_p for eq in before_rs) - 1)
-        assert_as_exact(jax.jit(algebra.rewritten(reduce_sum_root)), jax.jit(reduce_sum_root),
+        assert_as_exact(jit(reduce_sum_root), jax.jit(reduce_sum_root),
                         lambda seed: rows(seed, (8, 16), (8, 16)), "reuse reduce_sum root", seeds=8)
 
         before_sm = list(equations(jax.make_jaxpr(softmax_like)(a0, b0, z0).jaxpr))
-        after_sm = list(equations(jax.make_jaxpr(algebra.rewritten(softmax_like))(a0, b0, z0).jaxpr))
+        after_sm = list(equations(jit(softmax_like).trace(a0, b0, z0).jaxpr))
         assert sum(eq.primitive is jax.lax.div_p for eq in before_sm) == 2
         assert sum(eq.primitive is jax.lax.div_p for eq in after_sm) == 1
-        assert_as_exact(jax.jit(algebra.rewritten(softmax_like)), jax.jit(softmax_like),
+        assert_as_exact(jit(softmax_like), jax.jit(softmax_like),
                         lambda seed: rows(seed, (8, 16), (8, 16), (8, 16)), "reuse reduce_sum", seeds=8)
     # One jitted callable must trace separately across off -> on -> off scope transitions.
-    jitted = jax.jit(algebra.rewritten(gated))
+    jitted = jit(gated)
     off_before = equations(jitted.trace(a0, z0).jaxpr.jaxpr)
     assert any(eq.primitive is jax.lax.sqrt_p for eq in off_before)
     with algebra.rules.enabling_dev("reuse"):
@@ -2127,7 +2168,7 @@ def test_shared_divisor_fanout_stays_bounded_and_proven_matches_region_on_chaine
     xs0 = tuple(np.ones((8, 16), np.float32) for _ in range(120))
     with algebra.rules.enabling_dev("reuse"):
         closed_fan = jax.make_jaxpr(fanout)(xs0, z0)
-        wins = program._windows(closed_fan.jaxpr)
+        wins = program._windows(closed_fan.jaxpr, post_ad=True)
     assert wins and all(len(win.eqns) <= program.CLUSTER for win, _ in wins)
 
     def chained_bcast(x):

@@ -822,10 +822,12 @@ def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     return sub
 
 
-def _body_key_of(jaxpr: jcore.Jaxpr) -> _SubKey | None:
+def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | None:
     if jaxpr.consts or jaxpr.constvars:
         return None
     inner = jaxpr.jaxpr
+    if cached_only:
+        return _BODY_KEYS.get(inner)
     if inner in _BODY_KEYS:
         return _BODY_KEYS[inner]
     try:
@@ -1082,12 +1084,11 @@ def jaxpr_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = False) -> tuple[str, 
     return digest
 
 
-def body_key(closed: jcore.Jaxpr) -> Hashable | None:
-    """Exact DAG-memoized in-process structural key for whole-body rewrite reuse
-    (`program._STRUCTURAL_CLOSED`), or None when `closed` (or any nested body) holds constants or concrete
-    `jax.Array` buffers: preserves primitive, callback-closure, equation-context, and extended PRNG dtype
-    identities while never copying device buffers to host."""
-    return _body_key_of(closed)
+def body_key(closed: jcore.Jaxpr, *, cached_only: bool = False) -> Hashable | None:
+    """Exact DAG-memoized structural key for whole-body reuse. Bodies holding constants or concrete
+    device buffers (even in a nested call) are not shared. With `cached_only`, read a key already admitted
+    by the owning rewrite; do not digest the body again for recognition."""
+    return _body_key_of(closed, cached_only=cached_only)
 
 
 def _walk_sub_provenance(value, out: list[str], seen: set[int]) -> None:

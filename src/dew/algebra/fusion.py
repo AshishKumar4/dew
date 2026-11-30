@@ -120,13 +120,12 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     return _spliced(jaxpr, written, _base=base)
 
 
-def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None) -> tuple[Region, ...]:
-    """Each product region `fused_program` weighs (`regions`): all but those an attention or recurrence
-    region `recognize` writes as Dew's call holds an equation of (`_front`). A search weighing the pass's
-    regions itself (row 9038's layer plan) reads them here, and each one's decisions (`decided`, whose
-    `RegionDecision.analysis` holds its prices and routes) and selection (`taken`) over them."""
+def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
+             ) -> tuple[tuple[Region, ...], list[Written]]:
+    """The products `fused_program` weighs, and the attention/recurrence calls that claim the others.
+    Layer planning uses the same claims for its report rather than recognizing those calls twice."""
     front = _front(index, base_context() if _base is None else _base)
-    return tuple(_outside(index, {place for region in front for place in region.places}))
+    return tuple(_outside(index, {place for region in front for place in region.places})), front
 
 
 def _front(index: Index, base: tuple[Hashable, Hashable]) -> list[Written]:
@@ -210,8 +209,8 @@ class Index:
     """A body's equations by the values they make (`producer`), each value's readers (`readers`: the places
     of the equations that read it), the values the body returns (`escaping`) and its constants' values where
     it holds them (`consts`): what the region finders read (`_regions`, `recognize.recognized`); and what
-    recognition finds once of the body, held as long as the index lives: its key (`key`), its values made
-    from constants alone (`constants`) and its walks from a value by direction and reach (`walks`)."""
+    recognition finds once per index: its values made from constants alone (`constants`) and its walks from
+    a value by direction and reach (`walks`)."""
 
     def __init__(self, jaxpr: jcore.Jaxpr):
         self.jaxpr = jaxpr
@@ -224,7 +223,6 @@ class Index:
                 if isinstance(var, jcore.Var):
                     self.readers[var].add(place)
         self.escaping = {var for var in jaxpr.outvars if isinstance(var, jcore.Var)}
-        self.key: Hashable | None = None
         self.constants: frozenset[jcore.Var] | None = None
         self.barriers: frozenset[int] | None = None
         self.entrywise: frozenset[int] | None = None
