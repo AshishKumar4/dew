@@ -367,8 +367,10 @@ fitted to them, and a rule set ships only with measured receipts.
   A shape-only region price can survive a process restart (row 5556). The sealed decision store keys the
   sized region, target capacities and rates, and its typed selection context; opaque values, unregistered
   contexts, and unstated fact readers stay in-process only. A hit re-asks the recorded facts before taking
-  the price, so the current lowering records the same dependencies. A price is not a trace of the launch:
-  writing the selected region still traces and type-checks the executable separately.
+  the price, so the current lowering records the same dependencies. The store checks the key against the
+  whole decision and its facts; an incomplete or mismatched entry misses. A rewrite writes its new prices
+  as one batch per target store and does not require write access to use its computed decisions. Writing the
+  selected region still traces and type-checks the executable separately.
   A region's written program, Dew's call traced over its inputs' types, is traced once a process for the region's
   identity in the context a kernel is chosen in (`fusion.choice_context`: the state a trace reads,
   `dew.nn.kernels.options.trace_context`, XLA's deterministic-ops flag among it, complete by default: a value it leaves

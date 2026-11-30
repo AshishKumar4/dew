@@ -245,7 +245,10 @@ def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels
     made = closed
     if closed.eqns:
         scope = _scope_for(accurate, saturation, kernels)
-        made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
+        from dew.nn.kernels.tuning import storing_choices
+
+        with storing_choices() if kernels else contextlib.nullcontext():
+            made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
     kernel_report.record_pass(time.perf_counter() - began)
     return made
 
