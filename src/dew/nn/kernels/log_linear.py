@@ -220,9 +220,9 @@ def _levels_above(query, key, value, g, weights, *, within):
         # lost and the NaN read past it (train 1423's review).
         whole_cut = whole_cut[:, :, 0::2] | whole_cut[:, :, 1::2]
         whole = jnp.where(whole_cut, -jnp.inf, whole[:, :, 0::2] + whole[:, :, 1::2])
-    # Back to the tokens' layout `[B, T, H, P]`, once.
-    out = jnp.moveaxis(out, (1, 3), (3, 4)).reshape(rows, padded, heads, columns)
-    return out[:, :length]
+    # Merge time and head groups separately so JAX can carry their Explicit placements through each view.
+    by_token = jnp.moveaxis(out, (1, 3), (3, 4)).reshape(rows, padded, groups, heads // groups, columns)
+    return by_token.reshape(rows, padded, heads, columns)[:, :length]
 
 
 PLAIN, GUARDED = False, True
@@ -508,7 +508,11 @@ def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, pac
             return x[:, :length]
 
     def blocked(x):
-        return laid(x).reshape(rows * count, WITHIN, *x.shape[2:])
+        # Splitting token slots and merging the resulting chunk axis into rows are two layout operations.
+        # An Explicit row split survives each; JAX cannot infer the layout of the combined reshape.
+        features = x.shape[2:]
+        slots = laid(x).reshape(rows, count, WITHIN, *features)
+        return slots.reshape(rows * count, WITHIN, *features)
 
     def grouped(x):
         # A value head's operand beside its key head's: `[blocks, WITHIN, G, H / G, ...]`.
@@ -528,4 +532,7 @@ def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, pac
     # us in a GH200's forward, M-JS-146ll); then a block's key heads, then every row's blocks.
     value_heads = jax.vmap(head, in_axes=(None, None, 1, 1, 1), out_axes=1)
     out = jax.vmap(jax.vmap(value_heads, in_axes=1, out_axes=1))(q, k, v, g, weights)
-    return unlaid((scale * out).reshape(rows, count * WITHIN, heads, -1))
+    columns = out.shape[-1]
+    out = (scale * out).reshape(rows * count, WITHIN, heads, columns)
+    out = out.reshape(rows, count, WITHIN, heads, columns)
+    return unlaid(out.reshape(rows, count * WITHIN, heads, columns))
