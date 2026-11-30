@@ -360,13 +360,13 @@ fitted to them, and a rule set ships only with measured receipts.
   type check) and the bodies it weighs regions in through
   `program.fused_bodies` (each body it rewrites as a region of its own, as it reads it, weighed in the
   context it weighs it in, a manual mesh's; for a platform, a platform choice's branch its lowering runs
-  alone), never a copy of their rules. A
+  alone), never a copy of their rules.
   A shape-only region price can survive a process restart (row 5556). The sealed decision store keys the
   sized region, target capacities and rates, and its typed selection context; opaque values, unregistered
   contexts, and unstated fact readers stay in-process only. A hit re-asks the recorded facts before taking
   the price, so the current lowering records the same dependencies. A price is not a trace of the launch:
   writing the selected region still traces and type-checks the executable separately.
-  region's written program, Dew's call traced over its inputs' types, is traced once a process for the region's
+  A region's written program, Dew's call traced over its inputs' types, is traced once a process for the region's
   identity in the context a kernel is chosen in (`fusion.choice_context`: the state a trace reads,
   `dew.nn.kernels.options.trace_context`, XLA's deterministic-ops flag among it, complete by default: a value it leaves
   out costs a trace, never a stale program; and the compiles' refused launches), and written into each later lowering holding the region, reporting the
