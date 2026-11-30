@@ -5,6 +5,7 @@ class walks (tools/diffusers_source_reference.py), and a grid's own limits, a
 row walked alone and a seeded Brownian path, to what the source does there.
 """
 
+import functools
 import json
 from pathlib import Path
 
@@ -35,9 +36,15 @@ SOURCE = json.loads((DIFFUSERS_FIXTURES / "source_schedulers.json").read_text())
 SOURCE_ARRAYS = np.load(DIFFUSERS_FIXTURES / "source_schedulers.npz")
 SOURCE_ROUNDING = np.load(DIFFUSERS_FIXTURES / "source_rounding.npz")
 SOURCE_SEEDS = DIFFUSERS_FIXTURES / "source_seeds.npz"
-SOURCE_SEEDED = recording(SOURCE_SEEDS)
-"""The seeded pointwise cases' trajectory gradients over check 1's seeds (`tools/diffusers_source_reference.py
-seeds`), each name's arrays under its own prefix."""
+
+
+@functools.cache
+def source_seeded():
+    """The seeded pointwise cases' trajectory gradients over check 1's seeds
+    (`tools/diffusers_source_reference.py seeds`), each name's arrays under its own prefix: a fetched fixture
+    (`recording`), read where a test reads it, so a collection that fetched none collects the file
+    (verdict.sh's main-tip collection)."""
+    return recording(SOURCE_SEEDS)
 
 
 def source_case(name: str):
@@ -114,7 +121,7 @@ def test_source_config_rebuilds_its_scheduler_trajectory_and_gradient(name):
     prior = float(process.sampler_schedule.prior_scale())
     assert abs(prior - float(SOURCE_ARRAYS[f"{name}.prior"])) < 1e-5 * max(prior, 1.0)
     seeds = declared_seeds(SOURCE_SEEDS)[name]
-    seeded_steps = int(SOURCE_SEEDED[f"{name}.steps"])
+    seeded_steps = int(source_seeded()[f"{name}.steps"])
     if seeded_steps != len(times) - 1:
         # A case whose seeds walk a shorter grid (`SEEDED_STEPS`: DDIM's thresholding conditioned over its
         # first two steps) walks its whole grid as well, from the recorded start (train 1419).
@@ -124,7 +131,7 @@ def test_source_config_rebuilds_its_scheduler_trajectory_and_gradient(name):
     walked, grid = schedule.sampling(seeded_steps)
     arm = source_walked(schedule, walked, grid, rescale, SOURCE["label"], SOURCE["guidance_scale"],
                         gradient=name != "cfg.epsilon")
-    draw, recorded, truth = indexed_recording(SOURCE_SEEDED, name, seeds)
+    draw, recorded, truth = indexed_recording(source_seeded(), name, seeds)
     seeded = jax.jit(arm)
     assert_as_exact(lambda index, inputs: seeded(inputs), recorded, draw, name, seeds=seeds, truth_fn=truth)
     if name == "cfg.epsilon":
