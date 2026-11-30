@@ -791,7 +791,7 @@ def _price_process(directory):
     index = fusion.Index(jax.make_jaxpr(projection)(*tensors))
     (region,) = fusion.regions(index)
     device = _device("sm90").devices.flat[0]
-    logging.basicConfig(level=logging.WARNING, format="%(name)s %(message)s")
+    logging.basicConfig(level=logging.WARNING, format="%(name)s %(message)s", stream=sys.stdout)
     logging.getLogger("dew.algebra.fusion_prices").setLevel(logging.DEBUG)
     with (generation.assumed(generation.gpu_target("NVIDIA GH200")), report.certifying(device),
           tuning.verdicts_kept_in(directory)):
@@ -814,7 +814,7 @@ def test_two_processes_read_the_same_sealed_price_context(tmp_path):
     script = ("import os, runpy, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); "
               "runpy.run_path(sys.argv[1])['_price_process'](sys.argv[2])")
     command = (sys.executable, "-c", script, __file__, str(tmp_path))
-    cold, warm = (subprocess.check_output(command, text=True, stderr=subprocess.STDOUT) for _ in range(2))
+    cold, warm = (subprocess.check_output(command, text=True) for _ in range(2))
     read = "dew.algebra.fusion_prices read a sealed fusion price"
     assert read not in cold and read in warm, (cold, warm)
     first, second = (next(line for line in out.splitlines() if line.startswith("PRICE PROCESS "))
