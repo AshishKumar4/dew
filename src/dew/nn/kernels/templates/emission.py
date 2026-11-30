@@ -2044,11 +2044,9 @@ def _count_key(kernel, stated: Stated) -> Hashable | None:
     statement's value is traced."""
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
-        name, threads = getattr(mesh, "kernel_name", None), mesh.num_threads
+        name, threads = mesh.kernel_name, mesh.num_threads
     else:
-        # A pallas_call's name, a string or its name and source's (`NameAndSrcInfo`), by version.
-        named = kernel.params.get("name")
-        name, threads = getattr(named, "name", named), None
+        name, threads = kernel.params["name"], None
     if not isinstance(name, str) or assembled.kernel_of(name)[1] is None:
         return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
