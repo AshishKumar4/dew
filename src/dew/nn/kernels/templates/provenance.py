@@ -5,6 +5,7 @@ The work counter (`emission`) reads them: an array's lanes (a reduction's, an at
 origin within an L2 sector."""
 
 import collections
+import dataclasses
 import functools
 import math
 from collections.abc import Callable, MutableMapping, Sequence
@@ -36,7 +37,16 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> dict:
     operations and its `reductions` the counting's (`emission`'s)."""
     found: dict = {}
     _propagated(jaxpr, [None] * len(jaxpr.invars), found, _Layouts(elementwise, reductions))
-    return found
+    return {var: layout.layout if isinstance(layout, _Default) else layout for var, layout in found.items()}
+
+
+@dataclasses.dataclass(frozen=True)
+class _Default:
+    """The layout a load takes where nothing states one (`_strided_layout`), which an operation combining it
+    with an array its provenance lays out yields in that array's: Mosaic GPU combines arrays of one layout
+    alone, so the load's must be the other's."""
+
+    layout: fragments.WGStridedFragLayout
 
 
 def congruences(jaxpr) -> dict:
@@ -98,7 +108,8 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
             if any(isinstance(each, gpu_core.UntilingTransform) for each in transforms):
                 return [fragments.WGMMA_LAYOUT]
             if all(isinstance(each, indexing.NDIndexer) for each in transforms):
-                return [_strided_layout(tuple(outs[0].aval.shape), jnp.dtype(outs[0].aval.dtype))]
+                default = _strided_layout(tuple(outs[0].aval.shape), jnp.dtype(outs[0].aval.dtype))
+                return [None if default is None else _Default(default)]
             return unknown
         if primitive is gpu.mma_p:
             m, n = outs[0].aval.shape
@@ -117,10 +128,13 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
                 return unknown
             return [layout.reduce(tuple(axis - untiled for axis in axes))]
         if primitive in self.elementwise:
+            # Its operands' one layout, a stated one's over a load's default (`_Default`).
             shape = tuple(getattr(outs[0].aval, "shape", ()))
             held = {layout for layout, atom in zip(given, equation.invars, strict=True)
                     if layout is not None and tuple(getattr(atom.aval, "shape", ())) == shape}
-            return [next(iter(held))] if len(held) == 1 else unknown
+            stated = {layout for layout in held if not isinstance(layout, _Default)}
+            chosen = stated or held
+            return [next(iter(chosen))] if len(chosen) == 1 else unknown
         return unknown
 
     def carried(self, trip: Callable[[list], list], entering: list) -> list:
@@ -257,21 +271,22 @@ def _carried(trip: Callable[[list], list], entering: list) -> list:
     """The layouts a loop's carries hold (`while_p`'s, `scan_p`'s), `trip` a trip's yields of its carries'
     layouts and `entering` theirs as the loop starts: a carry entering with none its provenance names (a
     splat's, a zero `broadcast_in_dim`'s, which Mosaic GPU lays out as its trips yield it: an accumulator a
-    walk's products fill) takes the layout its trip yields, once; a carry its trip yields in another layout
-    than it holds holds none. Each pass adopts or drops a carry's layout, never both twice, so passes stop
-    by twice the carries' count (row 14289: an mma.sync walk's dQ tile, an unrolled scan's carry from zeros,
-    held no layout)."""
-    carried, adopted = list(entering), [layout is not None for layout in entering]
+    walk's products fill), or with a load's default (`_Default`), takes the layout its trip yields, once; a
+    carry its trip yields in another layout than it holds holds none. Each pass adopts or drops a carry's
+    layout, never both twice, so passes stop by twice the carries' count (row 14289: an mma.sync walk's dQ
+    tile, an unrolled scan's carry from zeros, held no layout)."""
+    carried = list(entering)
+    adopted = [layout is not None and not isinstance(layout, _Default) for layout in entering]
     while True:
         out = trip(carried)
         held = []
         for at, (before, after) in enumerate(zip(carried, out, strict=True)):
-            if before is None and not adopted[at] and after is not None:
+            if (before is None or isinstance(before, _Default)) and not adopted[at] and after is not None:
                 adopted[at] = True
                 held.append(after)
             else:
                 held.append(before if before == after else None)
-                adopted[at] = adopted[at] or before is not None
+                adopted[at] = adopted[at] or (before is not None and not isinstance(before, _Default))
         if held == carried:
             return carried
         carried = held
