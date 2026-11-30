@@ -21,7 +21,7 @@ from reference_error import assert_as_exact
 from test_algebra_derive import shaped, walked
 
 from dew.algebra import SATURATION, derive
-from dew.nn.kernels import decode_attention, generation
+from dew.nn.kernels import decode_launch, generation
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
@@ -29,7 +29,7 @@ from dew.nn.kernels.templates import (
     attention_portable,
     attention_program,
 )
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import FieldHook, Hook, Side
 from dew.nn.precision import float32_einsum
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
@@ -558,10 +558,10 @@ def test_a_derived_backward_masks_its_hook_cotangents_where_padding_reads_no_key
 
 
 def test_a_split_decodes_states_merge_and_finish_by_the_derived_forms():
-    """A split decode's slices' states (`[rows, splits, queries, heads]`, `decode_attention._combined`) of an
+    """A split decode's slices' states (`[rows, splits, queries, heads]`, `decode_launch._combined`) of an
     fp16 call under the run's fast forms, merged and finished by the derived forms over every row whatever
     the states' leading axes: on par with XLA's merge in one sum against float64's (check 1)."""
-    spec = decode_attention._spec(0.25, 1.0, None, natural=False, dtype=jnp.float16, sinks=False,
+    spec = decode_launch._spec(0.25, 1.0, None, natural=False, dtype=jnp.float16, sinks=False,
                                   stored=jnp.float16)
 
     def states(seed):
@@ -572,7 +572,7 @@ def test_a_split_decodes_states_merge_and_finish_by_the_derived_forms():
 
     def combined(sums, peaks, totals):
         with fast():
-            return decode_attention._combined(spec, sums, peaks, totals, axis=1)
+            return decode_launch._combined(spec, sums, peaks, totals, axis=1)
 
     def exact(sums, peaks, totals):
         # XLA's merge of the states in one sum, in base 2 (`spec.base2`): raw products' peaks (`spec.raw`)
@@ -906,7 +906,6 @@ def test_step_live_tiles_covers_keys_first_ragged_spans_and_array_field_hooks():
     orients keys-first `(block_k, block_q)` tiles, reflects ragged full visibility and multi-run spans,
     excludes HEAD/QUERY grads from keys-first `KEY_ROWS`, and caches array-holding `FieldHook`s via
     `tuning._held_key` while propagating genuine `TypeError`s."""
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import attention_mosaic
     from dew.nn.kernels.templates.attention_mosaic_scores import _visibility_facts, step_live_tiles
 
@@ -960,7 +959,7 @@ def test_step_live_tiles_covers_keys_first_ragged_spans_and_array_field_hooks():
     assert dkv_tile > dkv_head and dkv_tile > dkv_query, (dkv_tile, dkv_head, dkv_query)
 
     @dataclasses.dataclass(frozen=True)
-    class ArrayHook(tuning.FieldHook):
+    class ArrayHook(FieldHook):
         scale: jax.Array
         calls: list[int] = dataclasses.field(default_factory=list)
 

@@ -17,7 +17,7 @@ import pytest
 from reference_error import assert_as_exact
 
 from dew.algebra import SATURATION, linear_scan, program, scan
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.precision import float32_matmul
 
 TOKENS, STATE, WIDTH, CHUNK = 128, 16, 32, 32
@@ -622,7 +622,7 @@ def test_a_chunk_form_any_target_extracts_computes_the_token_scan(update_fn, ope
 WIDE = 128
 """A production gated delta net's head: its keys' and its values' width (Qwen3.5's)."""
 
-WIDE_CHUNK = recurrence_chunk.held_chunk(recurrence_chunk.CHUNK_SIZE, WIDE)
+WIDE_CHUNK = recurrence_chunk.held_chunk(recurrence.CHUNK_SIZE, WIDE)
 """The chunk the delta rule's portable walk takes at that width (`recurrence_chunk.held_chunk`)."""
 
 

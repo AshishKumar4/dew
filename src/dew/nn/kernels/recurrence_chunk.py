@@ -72,11 +72,6 @@ from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, 
 from .ssd import _chunk_scan, ssd_kernel_platform
 from .templates import base, copies, report as launch_report, scan as block_scan
 
-CHUNK_SIZE = 64
-"""Tokens per chunk of the chunked form, the reference's default
-(`torch_chunk_gated_delta_rule(..., chunk_size=64)`). The chunked and the
-recurrent form agree at any size; the size only trades memory for
-parallelism, and 64 is what the reference's kernels assume."""
 
 def held_chunk(chunk_size: int, key_width: int) -> int:
     """The delta rule's chunk at `key_width`: `chunk_size`, at most twice the keys' width. A measured
@@ -89,7 +84,7 @@ def held_chunk(chunk_size: int, key_width: int) -> int:
 
 
 
-def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: int = CHUNK_SIZE, *,
+def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: int = recurrence.CHUNK_SIZE, *,
                            starts=None, max_segments: int | None = None,
                            write_bound: float | None = None, decay_bound: float | None = None,
                            unit_queries: bool = False, firsts=None, loads=None, stores=None, held: int = 0,
@@ -326,7 +321,7 @@ def _padded_zero(given: dict, valid) -> dict:
     return {name: kept(x) if name in PADDED else x for name, x in given.items()}
 
 
-def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = CHUNK_SIZE,
+def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurrence.CHUNK_SIZE,
           max_segments: int | None = None, dtype=None):
     """`(output [B, S, Hv, Dv], final memory [B, Hv, Dk, Dv])` of a sequence through the recurrence of
     `hooks` (`recurrence.Hooks`, the decode step's form), the output in `dtype` (the queries', keys'
@@ -1203,7 +1198,7 @@ def _headed_entry(entry, heads: int, *varying) -> tuple:
 
 
 def chunk_gated_oja_rule(query, key, value, gv, beta, state=None, starts=None, *, scale: float | None = None,
-                         chunk_size: int = CHUNK_SIZE, dtype=None):
+                         chunk_size: int = recurrence.CHUNK_SIZE, dtype=None):
     """Oja's rule with a gate a value dimension (fla's `chunk_gated_oja_rule`, fla/ops/gated_oja_rule, its
     `beta` a head's): each value head's memory `h` `[Dk, Dv]` decayed along its values, its values erased
     from it and written, `h = h D (I - beta v v^T) + beta k v^T` with `D = diag(exp(gv))`, each token read
@@ -1555,7 +1550,8 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
     return jnp.where(begins[:, None, None, None], 0.0, memory)
 
 
-def transferred(query, key, value, g, beta, starts=None, *, chunk_size: int = CHUNK_SIZE) -> jax.Array:
+def transferred(query, key, value, g, beta, starts=None, *,
+                chunk_size: int = recurrence.CHUNK_SIZE) -> jax.Array:
     """The delta rule's transfer over a slice of its tokens, `[B, Hv, Dk, Dk]` in at least fp32: the linear
     map `F` the slice's tokens apply to the memory entering it (`S_out = F S_in + Z`), zero where a document
     starts in it (`starts`), each chunk's transition chained onto the chunks' before it in fp32 from the
@@ -1887,7 +1883,7 @@ def _blocked_rule(query, key, value, g, beta, state, starts, firsts=None, *, seg
     # A row's padding after its documents runs as one more sequence of its own.
     spans = None if segments is None else cu_seqlens(starts, B * (segments + 1), firsts)
     port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
-    out, final = port(query, key, value, g, beta, state, spans, scale, CHUNK_SIZE,
+    out, final = port(query, key, value, g, beta, state, spans, scale, recurrence.CHUNK_SIZE,
                       not generation.triton_runs(), not recomputed_memory(), wide)
     out = out[..., :width].reshape(B, S, Hv, split * width)[..., :Dv]
     final = final[:, :, :Dk, :width]

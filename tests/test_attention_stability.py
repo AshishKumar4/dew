@@ -45,7 +45,7 @@ from reference_error import (
 )
 
 from dew.nn.documents import CrossDocuments
-from dew.nn.kernels import decode_attention, generation, tuning
+from dew.nn.kernels import decode_attention, decode_launch, generation, tuning
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
@@ -1769,7 +1769,7 @@ DECODED = [(family, form) for family, form in FAMILY_RUNS
            and not (form == "natural" and jnp.dtype(FAMILIES[family].dtype) == jnp.float32)]
 """The families a decode step is: one query a row, a head width the decode kernel takes (16 to 256),
 sinks or none (a resumed state is the template's); fp32 operands in the default form alone, which resolves
-to natural logits for them (`decode_attention._spec`, ledger 2151), so the resolution a caller gets is the
+to natural logits for them (`decode_launch._spec`, ledger 2151), so the resolution a caller gets is the
 one checked."""
 
 
@@ -1784,7 +1784,7 @@ def _decode_attend(query: jax.Array, key: jax.Array, value: jax.Array, lengths, 
                    sinks: jax.Array | None = None, **form) -> jax.Array:
     """`decode_attention.attend` over `key` and `value` padded to whole decode blocks (`_cache`), with
     `splits` slices pinned (as an A100's launch on a CPU, where `INTERPRETED` holds)."""
-    pin = {decode_attention.DecodeAttention: decode_attention.Split(splits)}
+    pin = {decode_launch.DecodeAttention: decode_attention.Split(splits)}
     target = generation.assumed("sm80") if INTERPRETED else contextlib.nullcontext()
     with target, tuning.pinned(pin):
         return decode_attention.attend(query, _cache(key), _cache(value), jnp.asarray(lengths, jnp.int32),
@@ -1884,7 +1884,7 @@ def test_a_decode_steps_logits_past_the_folds_reach_weigh_as_the_references():
     truth[:2] = weights
     for splits in (1, 2):
         target = generation.assumed("sm80") if INTERPRETED else contextlib.nullcontext()
-        with target, tuning.pinned({decode_attention.DecodeAttention: decode_attention.Split(splits)}):
+        with target, tuning.pinned({decode_launch.DecodeAttention: decode_attention.Split(splits)}):
             out = decode_attention.attend(query, _cache(key), _cache(value), jnp.asarray([2], jnp.int32),
                                           interpret=INTERPRETED)
         np.testing.assert_array_equal(np.asarray(out[0, 0, 0]), np.asarray(truth.astype(jnp.bfloat16)),
