@@ -18,7 +18,7 @@ from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.gemm import pricing, row_tiles, sides_extended, tiling
 from dew.nn.kernels.templates.gemm.boundaries import step_origin
-from dew.nn.kernels.templates.gemm.mosaic_gpu import row_unit, walked_tiles
+from dew.nn.kernels.templates.gemm.mosaic_gpu import walked_tiles
 
 TABLE_CASES = [([120, 8], 64, None), ([3, 200, 1, 0, 57], 128, None), ([0, 0, 13], 256, None),
                ([64, 64], 64, None), ([7] * 9, 128, None), ([0, 1, 0, 0, 1, 1, 0, 5], 64, None),
@@ -158,7 +158,7 @@ def test_a_kernel_gradients_steps_start_each_row_sides_copy_at_whole_16_bytes(dt
     with generation.assumed("sm90"):
         family = pricing.family_of(tiles, jnp.bfloat16)
     side = jax.ShapeDtypeStruct((4096,), dtype)
-    origin = step_origin(family, row_unit(family, jnp.bfloat16), 64, whole=False, sides=(side,),
+    origin = step_origin(family, row_tiles.row_unit(family, jnp.bfloat16), 64, whole=False, sides=(side,),
                          sides_axes=(("rows",),))
     sizes = [8, 56, 64, 3, 125, 0, 200, 9]
     _, _, steps, firsts = row_tiles.group_blocks(jnp.asarray(sizes, jnp.int32), 64, origin)

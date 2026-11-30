@@ -98,7 +98,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     tile_columns,
     tile_rows,
 )
-from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS
+from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, output_rows, row_unit
 from dew.nn.kernels.templates.gemm.tiling import GMM, GUARDED_GMM, TGMM, Tiles
 from dew.nn.kernels.templates.product import SCALE_DEPTH, block_format
 
@@ -156,13 +156,6 @@ def _gmm_cost(tiles: Tiles, extents: tuple[int, int | None], groups: int | None,
                      issued=issued)
 
 
-def row_unit(family: mosaic.Family, dtype) -> int:
-    """Dew: the rows a tile's first row is a multiple of (`tile_groups`): a TMA descriptor's 8 (`TMA_ROWS`),
-    or where a family's copies start at whole tiles of its layout (`mosaic.Transport.copies_tiled_rows`: a
-    TPU core's 8 sublanes of 32-bit words, 16 rows of bf16), the rows of `dtype` they hold."""
-    return 8 * 4 // jnp.dtype(dtype).itemsize if family.copies_tiled_rows else TMA_ROWS
-
-
 @dataclasses.dataclass(frozen=True)
 class Allocations:
     """Dew: a GEMM launch's shared memory at its tile, as its kernel scopes it (`gmm_allocations`,
@@ -185,6 +178,18 @@ class Allocations:
     summed: bool = False
     """Whether its launch sums its products into its outputs' tiles in place across its steps (`tgmm`'s), so
     a core holding its values in scratch memory holds each once more (`Issuer.value_scratch`'s `summed`)."""
+    copied: tuple = ()
+    """The streams whose blocks its products hold once more, which a core holding its values in scratch
+    memory counts (`Issuer.value_scratch`'s `blocks`): its products' left operand, read transposed (the MXU
+    contracts it over its columns alone) or as it lies (a v5e's matmul lowering's, gemm-40-v4)."""
+    accumulators: tuple | None = None
+    """The fp32 tiles its products sum into, `(shape, dtype)` each, which a core holding its values in scratch
+    memory holds (`Issuer.value_scratch`'s `held`, or its `outputs` where `carried`): its outputs' where
+    None; a pair's or a joined product's two beside its one output, a fused cross-entropy's logits where it
+    stores none."""
+    carried: bool = False
+    """Whether its walk carries its sums as values (an exactly summed walk's running sums, `_summed`), which a
+    core holding its values in scratch memory holds beside each step's product, not in place."""
 
     def scope(self, family: mosaic.Family, tiles: "Tiles", steps: int | None = None,
               rewritten: bool = False, *, reduces: bool = False,
@@ -203,8 +208,13 @@ class Allocations:
                                  multicast=multicast(tiles, family, self.shared), gathered=self.gathered,
                                  joined=operand_streams(rewritten))
         held, walks = family.lifetimes(streams, steps)
-        # A core holding its values in scratch memory holds them beside (`mosaic.Issuer.value_scratch`).
-        values = family.value_scratch(self.blocks, self.outputs, summed=self.outputs if self.summed else ())
+        # A core holding its values in scratch memory holds them beside (`mosaic.Issuer.value_scratch`): its
+        # accumulators held in place by its persistent launch (`Family.persist`'s), or carried.
+        accumulators = self.outputs if self.accumulators is None else self.accumulators
+        values = family.value_scratch({name: self.blocks[name] for name in self.copied},
+                                      accumulators if self.carried else (),
+                                      summed=self.outputs if self.summed else (),
+                                      held=() if self.carried else accumulators)
         if walks:
             return resources.Scope(program=(*held, self.staged, persisted, values), walks=walks,
                                    after=tuple((buffer.shape, buffer.dtype) for buffer in staging),
@@ -285,7 +295,9 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                                 held['fixed_barriers'], decoded),
                        quantized.outputs(part, dtypes, forms),
                        tuple(name for name in ('matrix', 'paired') if name in blocks),
-                       GATHERED_STREAMS if gathered and not interpret else ())
+                       GATHERED_STREAMS if gathered and not interpret else (),
+                       copied=tuple(name for name in ('rows', JOINED) if name in blocks),
+                       accumulators=((part, jnp.float32),) * 2 if paired or joined else None)
 
 
 def _scale_tiles(block_m: int, block_n: int, block_k: int, dtype) -> dict:
@@ -326,7 +338,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
                        (((tiles.share, tile_columns(tiles, family)), jnp.dtype(out_dtype)),),
                        () if gathered[1] else ('ring_1',), () if interpret else _tgmm_rings(gathered),
-                       summed=True)
+                       summed=True, copied=('ring_0',))
 
 
 def _stepped(family: mosaic.Family, axes_of: tuple, stepping: str) -> tuple[tuple, tuple, tuple]:
@@ -655,7 +667,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=_unrolled(prologue, packed_rows, exact_sums),
-                           accumulators=(part,) * accumulators, **_summed(family, tiles, exact_sums),
+                           **_summed(family, tiles, exact_sums, (part,) * accumulators),
                            producer=tiles.producers.of(GMM),
                            **({'pingpong': True} if tiles.pingpong else {}),
                            chunks=tiles.stated(allocations.outputs, family),
@@ -1199,8 +1211,8 @@ GATHERED_STREAMS = ('rows',)
 def _gmm_walked(lhs, gather, scatter, joined, tiles: Tiles, dtype, transpose_lhs: bool, dense: bool,
                 interpret) -> tuple[tuple, int]:
     """Dew: `gmm`'s rows as its schedule walks them (`_walked_rows`), whole tiles where its family stores
-    whole tiles, `joined` rows (of `lhs`'s shape) padded as `lhs`: `(lhs, gather, scatter, joined, m,
-    extent)` and the rows' unit (`row_unit`)."""
+    whole tiles, `joined` rows (of `lhs`'s shape) padded as `lhs`: `(lhs, gather, scatter, joined, m, extent)`
+    and the rows' unit (`row_unit`)."""
     family = family_of(tiles, dtype)
     unit = row_unit(family, dtype)
     walked_rows = functools.partial(_walked_rows, tiles=tiles, transpose_lhs=transpose_lhs, dense=dense,
@@ -1219,14 +1231,6 @@ def windowed(family: mosaic.Family, interpret: bool, gathered: bool) -> bool:
     return (not family.bounded_loads or interpret) and not gathered
 
 
-def output_rows(rows: int, tiles: Tiles, family: mosaic.Family, dtype) -> int:
-    """Dew: the rows `gmm` walks of a call's `rows` and allocates its outputs over (`_walked_rows`,
-    `_declared`): whole units of its tiles' first rows (`row_unit`), a whole row tile at least where its
-    family stores whole tiles of its layout (`mosaic.Transport.copies_tiled_rows`)."""
-    least = tiles.block_m * tiles.cluster if family.copies_tiled_rows else 0
-    return max(axes.whole(rows, row_unit(family, dtype)), least)
-
-
 def _walked_rows(lhs, gather, scatter, tiles: Tiles, *, transpose_lhs: bool, dense: bool,
                  bounded: bool, family: mosaic.Family, dtype) -> tuple:
     """Dew: `gmm`'s rows as its schedule walks them: `lhs`, or a gathered product's table (`gather`; the
@@ -1239,9 +1243,8 @@ def _walked_rows(lhs, gather, scatter, tiles: Tiles, *, transpose_lhs: bool, den
     (TMA's) the operands stay as they are. Elsewhere (cp.async's loads, a TPU core's DMAs, the interpreter's
     slices, which clamp rather than read zeros) a grouped tile's window ends within its rows (`windowed`),
     so they are extended to a tile at most (an operand shorter than one), where they had been copied a
-    tile's rows longer each call: on an H100, before its TMA loads were bounded, a kernel of its own of 0.035
-    to 0.33 ms beside a dense product of 0.34 to 2.4 (BREAKDOWN1-h100); on an A100, an 8-group 4096 x 2048
-    x 768 forward's 16 MiB of rows, the 6 MiB its peak held past Triton's (row 14309, M-FS-103). A dense
+    tile's rows longer each call (an A100's 8-group 4096 x 2048 x 768 forward's 16 MiB of rows, the 6 MiB
+    its peak held past Triton's: row 14309, M-FS-103). A dense
     call's tiles start at whole row tiles, so it reads to its last tile's end alone, no copy where its rows
     fill whole tiles: on an A100 that copy was 0.094 ms of Llama 3 8B o's 1.52 ms forward
     (BC-A100-EXTENT-AB1). A gathered or scattered call's table takes the extent: its gather table is
@@ -1568,10 +1571,16 @@ def _side_group(group, groups: int):
     return jnp.minimum(group.group_id, groups - 1)
 
 
-def _summed(family: mosaic.Family, tiles: Tiles, exact_sums: bool) -> dict:
-    """Dew: the persist arguments of an exactly summed launch on a family that sums its windows itself
-    (`mosaic.Family.sums_in_persist`): a window's steps (`summed_window`); none on any other."""
-    return {'summed': family.summed_window(tiles.block_k)} if exact_sums and family.sums_in_persist else {}
+def _summed(family: mosaic.Family, tiles: Tiles, exact_sums: bool, accumulators: tuple) -> dict:
+    """Dew: a launch's persist arguments of its sums: its `accumulators`, and a window's steps where it sums
+    exactly on a family that sums its windows itself (`mosaic.Family.sums_in_persist`, `summed_window`); no
+    accumulators where an exactly summed walk carries its running sums itself on any other
+    (`_walked_products`), so a family holding them (a TPU core's VMEM) holds none (`Allocations.carried`)."""
+    if not exact_sums:
+        return {'accumulators': accumulators}
+    if family.sums_in_persist:
+        return {'accumulators': accumulators, 'summed': family.summed_window(tiles.block_k)}
+    return {'accumulators': ()}
 
 
 def _walked_products(family: mosaic.Family, walk, step, shape: tuple, count: int, exact_sums: bool,
@@ -2203,10 +2212,10 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
             walks = (g * grid[0] * grid[1],) if tail is None else (tail.segments, pairs)
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
-                           in_flight=family.in_flight, unrolled=unrolled, accumulators=(part,),
+                           in_flight=family.in_flight, unrolled=unrolled,
                            producer=tiles.producers.of(TGMM),
                            chunks=tiles.stated(allocations.outputs, family),
-                           **_summed(family, tiles, exact_sums),
+                           **_summed(family, tiles, exact_sums, (part,)),
                            **stage_rewrite(rewritten, family, starts_gmem, ends_gmem, block_k))
 
         family.scoped(scope, *allocations.staged,
