@@ -6,6 +6,9 @@ packed prefill, as the full pass; the outer gradients through a self-generated t
 reading the initial network; and an orthogonalized step. Its compositions are
 `test_memory_composition`'s."""
 
+import contextlib
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import memory_matrix
@@ -36,9 +39,9 @@ from memory_support import (
 )
 from reference_error import assert_as_exact, with_gradients
 
-from dew.batch import coordinates
+from dew.batch import Forks, coordinates
 from dew.nn.inputs import PLAIN_CALL, AttentionMetadata, MixerCall
-from dew.nn.memory import Gate, InContextMemory, Objective, ResidualMemory
+from dew.nn.memory import Gate, InContextMemory, MLPMemory, Objective, ResidualMemory
 
 SEEDS = {"self-generated gradients": 512, "decoded gated_linear_attention": 32,
          **{f"{name} gradients": seeds for name, seeds in GRADIENT_SEEDS.items()}}
@@ -187,6 +190,35 @@ def test_a_memory_chosen_onto_its_mini_batched_form_runs_it_or_refuses_the_call(
         return
     with pytest.raises(KernelRefused):
         jax.eval_shape(formed(run), params, x)
+
+
+def test_a_forked_memory_off_the_recurrence_reports_the_general_path_unforced_whatever_its_choice():
+    """A call over forks of a memory off the shared recurrence (Titans' deep memory) computes each document's
+    chain as a row of its own (`InContextMemory._unfolded`) on the general path, the only one its rows take:
+    a choice of the memory's form decides no fork (`__call__`'s guard), so its route names the general path
+    unforced, derived or chosen onto the general path alike (train 1536's review: the chosen one reported
+    `forced='general'`)."""
+    from dew.nn.kernels import generation
+
+    module = InContextMemory(network=MLPMemory(hidden=(16,)), heads=2, head_features=8, chunk=4,
+                             normalize=True, learning_rate=Gate(scale=0.1), momentum=Gate(),
+                             retention=Gate(bias=-2.0))
+    # Two documents, the second continuing the first (its parent), each of four tokens.
+    segments = jnp.asarray([[1, 1, 1, 1, 2, 2, 2, 2]], jnp.int32)
+    parents = np.asarray([[0, 1]], np.int32)
+    forks = Forks(jnp.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
+    tokens = coordinates(valid=segments > 0, segments=segments, max_segments=2)
+    call = MixerCall(AttentionMetadata(coordinates=dataclasses.replace(tokens, forks=forks)))
+    x = jnp.ones((1, 8, 16), jnp.float32)
+    params = module.init(jax.random.key(0), x, call)
+
+    def routes(chosen: str | None):
+        with (generation.chosen(memory_form=chosen) if chosen else contextlib.nullcontext(),
+              generation.routes() as found):
+            jax.eval_shape(lambda params: module.apply(params, x, call), params)
+        return {(route.kernel, route.forced) for route in found if route.choice == "memory_form"}
+
+    assert routes(None) == routes("general") == {("general", None)}
 
 
 @pytest.mark.parametrize("name", ["linear_attention", "delta_rule"])
