@@ -52,7 +52,8 @@ from dew.nn.kernels.templates.stores import (
     Scattered,
     Stores,
     column_chunks,
-    exchange_staging,
+    exchange_barriers,
+    exchanged_staging,
     output_staging,
     staged_chunks,
 )
@@ -79,7 +80,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
     bulk_exchange: bool = False
     """Whether a balanced tail's fp32 partials move through shared memory by TMA (`fixed_up`'s exchange):
     its accumulator's layout written to and read back from a swizzled chunk (WGMMA's); mma.sync's layouts
-    infer none for it (an sm120 tile's lowering refused it), tensor memory's leave by its threads' stores."""
+    infer none for it (an sm120 tile's lowering refused it), tensor memory's leave by its threads' stores.
+    A persistent launch exchanging so (`persist`'s and `persist_scratch`'s `exchanged`) scopes the exchange's
+    barriers, its chunks in its first output's staging bytes."""
+
+    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
+                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
+        scratch, addresses = super().persist_scratch(consumers, rewrites, pingpong=pingpong)
+        moving = exchanged and self.bulk_exchange
+        return ((*scratch, exchange_barriers(consumers)) if moving else scratch), addresses
     bounded_loads = True
     fixes_up = True
     gathers_rows = True
@@ -226,12 +235,14 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         held = {} if once is None else self.opened(once)
         staging = self.output_staging(outputs, consumers, chunks)
         forms = tuple(map(Output.of, outputs))
-        # A balanced tail's partials moved in bulk through its first output's staging bytes (`exchanged`,
-        # `stores.exchange_staging`), with their barriers.
-        exchange = (exchange_staging(staging[0], consumers, Output.of(outputs[0]).shape[0])
-                    if exchanged and self.bulk_exchange else ())
-        if exchange:
-            staging = [exchange[0], *staging[1:]]
+        # A balanced tail's partials moved in bulk through its first output's staging bytes where they hold
+        # them (`bulk_exchange`, `stores.exchanged`), with their barriers (`persist_scratch`'s).
+        moving = exchanged and self.bulk_exchange
+        union = (exchanged_staging(staging[0], consumers, Output.of(outputs[0]).shape[0])
+                 if moving and outputs else None)
+        if union is not None:
+            staging = [union, *staging[1:]]
+        barriers = [exchange_barriers(consumers)] if moving else []
         # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`).
         turns = [self.meeting(consumers)] if pingpong else []
 
@@ -249,13 +260,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         def scoped(*refs):
             smems, rest = list(refs[:len(staging)]), refs[len(staging):]
             exchanges = None
-            if exchange:
-                (smems[0], exchanged_smem), barriers, rest = smems[0], rest[0], rest[1:]
-                exchanges = (exchanged_smem, barriers)
+            if barriers:
+                held, rest = rest[0], rest[1:]
+                if union is not None:
+                    (smems[0], moved) = smems[0]
+                    exchanges = (moved, held)
             consumer = consuming(smems, rest[0] if rest else None, exchanges)
             self.scheduled(consumers, consumer, loading, floor=producer)
 
-        swizzling.run_scoped(scoped, *staging, *exchange[1:], *turns, collective_axes="wg")
+        swizzling.run_scoped(scoped, *staging, *barriers, *turns, collective_axes="wg")
 
     def _tiled(self, rings: dict[str, Ring], held: dict[str, Ring], tiles: tuple[int, ...],
                schedule: Callable, issue: Callable, finish: Callable, smems, *, axis: str, interpret: bool,
@@ -320,8 +333,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         if exchanges is None:
             return Stores(store)
-        exchanged, barriers = exchanges
-        return Stores(store, Exchange(exchanged.at[index], barriers, 2 * index))
+        moved, barriers = exchanges
+        return Stores(store, Exchange(moved.at[index], barriers, 2 * index))
 
     def _tile_walk(self, rings: dict[str, Ring], counter, steps, views: dict, wg, *, interpret: bool,
                    in_flight: int, unrolled: bool,

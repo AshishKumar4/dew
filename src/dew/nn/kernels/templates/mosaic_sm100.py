@@ -729,7 +729,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             ("epilogue",)),), floor=producer)
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False) -> tuple[tuple, int]:
+                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
+        del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
         # Its accumulator turns' barriers, filled and drained (`persist`), each rewritten ring's slots'
         # publish barriers (`prepared`), and its tensor memory's address.
@@ -758,7 +759,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         run while the epilogue promotes the one before. Its tiles hold no once streams: a tile's walk is
         its product warp's and its epilogue's apart, its accumulators in tensor memory, so no one role walks a
         tile's plan whole (`mosaic.Walk.persisted`)."""
-        del exchanged  # its partials leave tensor memory as its threads' stores (`Family.fixed_up`)
+        del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
         if once is not None:
             raise NotImplementedError(f"{self.name}'s tiles hold no once streams: a tile's products and its "

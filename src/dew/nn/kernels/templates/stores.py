@@ -259,14 +259,24 @@ class Stores:
         return self.write(output, value, ref, place, within=within)
 
 
-def exchange_staging(staging, consumers: int, rows: int) -> tuple:
-    """`staging`, a launch's first output's chunk buffers (`output_staging`'s), allocated beside the fp32
-    partial's exchange buffers its consumers share the bytes of (`plgpu.RefUnion`: an exchange and a store
-    never live at once, the exchange done before its tile's stores), and the exchange's barriers, a pair a
-    consumer (`Exchange`)."""
-    exchanged = plgpu.SMEM((consumers, 2, rows, EXCHANGED_COLUMNS), jnp.float32,
-                           transforms=swizzling.swizzle_transforms(jnp.float32, 128))
-    return plgpu.RefUnion(staging, exchanged), plgpu.Barrier(num_barriers=2 * consumers)
+def exchanged_staging(staging, consumers: int, rows: int):
+    """`staging`, a launch's first output's chunk buffers (`output_staging`'s), allocated with the fp32
+    partial's exchange chunks its consumers share the bytes of (`plgpu.RefUnion`: an exchange and a store
+    never live at once, the exchange done before its tile's stores), where its bytes hold them, so its
+    shared memory is as its planner sized it; None where they do not (the partials then moved by the
+    threads' loads and stores)."""
+    chunks = plgpu.SMEM((consumers, 2, rows, EXCHANGED_COLUMNS), jnp.float32,
+                        transforms=swizzling.swizzle_transforms(jnp.float32, 128))
+    held = math.prod(staging.shape) * jnp.dtype(staging.dtype).itemsize
+    if held < consumers * 2 * rows * EXCHANGED_COLUMNS * 4:
+        return None
+    return plgpu.RefUnion(staging, chunks)
+
+
+def exchange_barriers(consumers: int):
+    """The exchange's barriers (`Exchange.barriers`), a pair a consumer, which a persistent launch of a
+    family moving partials in bulk scopes (`RingFamily.persist_scratch`, `persist`)."""
+    return plgpu.Barrier(num_barriers=2 * consumers)
 
 
 def column_chunks(value: jax.Array, width: int) -> list[tuple[int, jax.Array]]:
