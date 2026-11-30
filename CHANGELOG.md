@@ -22,7 +22,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   collective agree on it; the lowering cache's primitive scan reads only the modules holding a primitive, and answers
   a primitive it found without its lock; the lowering cache admits a kernel body that is a frozen dataclass of a
   declared package's, keyed by its fields; Mosaic GPU's global fp32 atomic adds take vectors of two and four; and
-  Mosaic GPU's Blackwell matrix multiply and its commit are predicated on their issuing lane, not branched around. A
+  Mosaic GPU's Blackwell matrix multiply and its single-CTA commit are predicated on their issuing lane, not branched
+  around. A
   grouped XLA product's non-finite weight stays in its own group's rows on a GPU too.
 - On Linux, Dew's build of egglog is 14.0.0.post2 from Dew's package index: a repeated run of the e-graph costs
   what is new to it (a wholly added ruleset returned at once, declarations' hashes kept), Dew's attention
