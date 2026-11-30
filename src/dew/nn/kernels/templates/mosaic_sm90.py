@@ -253,6 +253,7 @@ class Wgmma(WgmmaIssuer, ring_family.RingFamily):
     # program takes.
     consumers = 3
     cluster = 2  # TMA multicast to a pair, CUTLASS's grouped GEMM's and cuBLASLt's on an H100
+    bulk_exchange = True
 
 
 WGMMA = Wgmma()

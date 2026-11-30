@@ -742,7 +742,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 unrolled: bool = False, accumulators: tuple = (), summed: int = 0,
                 prepared: Callable | None = None, producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False) -> None:
+                once: dict | None = None, whole: bool = False, exchanged: bool = False) -> None:
         """`mosaic.Family.persist`, its tiles' accumulators turning in tensor memory, no ping-pong
         (`takes_pingpong`). With `prepared`, `prepared(tile, index, slots)` rewrites each step's slots before
         its products read them (a kernel gradient's neighbouring groups' rows zeroed), run by a role of its
@@ -758,6 +758,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         run while the epilogue promotes the one before. Its tiles hold no once streams: a tile's walk is
         its product warp's and its epilogue's apart, its accumulators in tensor memory, so no one role walks a
         tile's plan whole (`mosaic.Walk.persisted`)."""
+        del exchanged  # its partials leave tensor memory as its threads' stores (`Family.fixed_up`)
         self.pingponged(pingpong)
         if once is not None:
             raise NotImplementedError(f"{self.name}'s tiles hold no once streams: a tile's products and its "
