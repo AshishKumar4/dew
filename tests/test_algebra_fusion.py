@@ -878,7 +878,7 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
 def test_provisional_fact_reads_reach_enclosing_records_only_when_replayed():
     with _facts.recording() as outer:
         with _facts.recording(alone=True) as provisional, _facts.recording() as inner:
-                answer = report.refusals_of("a launch in a provisional price")
+            answer = report.refusals_of("a launch in a provisional price")
         assert not outer and inner.keys() == provisional.keys()
         assert [read[1] for read in provisional.values()] == [answer]
         _facts.replay(provisional)
@@ -902,7 +902,8 @@ def _price_process(directory):
     index = fusion.Index(jax.make_jaxpr(projection)(*tensors))
     (region,) = fusion.regions(index)
     device = _device("sm90").devices.flat[0]
-    logging.basicConfig(level=logging.DEBUG, format="%(name)s %(message)s")
+    logging.basicConfig(level=logging.WARNING, format="%(name)s %(message)s")
+    logging.getLogger("dew.algebra.fusion_prices").setLevel(logging.DEBUG)
     with (generation.assumed(generation.gpu_target("NVIDIA GH200")), report.certifying(device),
           tuning.verdicts_kept_in(directory)):
         stated = options.price_context()
@@ -913,9 +914,11 @@ def _price_process(directory):
             assert options.price_context() is None
         finally:
             unknown.reset(token)
-        selected = fusion.decided(index, region)
-        assert selected.taken
-        print("PRICE PROCESS", repr((stated, selected)))
+        with _facts.recording() as reads:
+            selected = fusion.decided(index, region)
+        assert selected.taken and reads
+        facts = sorted((key, answer) for key, (_, answer) in reads.items())
+        print("PRICE PROCESS", repr((stated, selected, facts)))
 
 
 def test_two_processes_read_the_same_sealed_price_context(tmp_path):

@@ -507,7 +507,7 @@ def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | 
 
         # Its probes' routes are no program's: a report collects the calls a program runs.
         with generation.routes(alone=True):
-            return fusion_prices.kept(index, region, identity, context, lambda: _takes(index, region))
+            return fusion_prices.priced(index, region, identity, context, lambda: _takes(index, region))
 
     return _cache.holding(_held, (identity, prologue, context), weighed, DECISIONS_HELD)
 
