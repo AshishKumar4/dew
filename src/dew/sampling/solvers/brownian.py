@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import NamedTuple
 
 import jax
@@ -78,8 +79,30 @@ def _brownian_walks(state: _Brownian, points, shape, depth: int) -> tuple[jax.Ar
     drawn once and read by both, each value bit for bit its own walk's. A DPM-Solver SDE step reads two
     points of the path, its middle and its end, whose descents share the path's coarse levels
     (`DPMSolverSDE.step`)."""
-    return tuple(low + position * (high - low)
-                 for low, high, position, _ in _cells(state, points, shape, depth))
+    return _values(_cells(state, points, shape, depth))
+
+
+def _values(cells: tuple[tuple[jax.Array, ...], ...]) -> tuple[jax.Array, ...]:
+    """The path at the point each of `cells` holds (`_cells`), read straight across its finest cell: the one
+    interpolation the walk's steps (`_path`) and its queries (`_brownian_walks`) read."""
+    return tuple(low + position * (high - low) for low, high, position, _ in cells)
+
+
+def _position(state: _Brownian, point) -> jax.Array:
+    """`point`'s place in the bridge's interval (`_scaled`), clipped to it (`_clipped`): a point outside it
+    at its nearer end."""
+    return _clipped(_scaled(state, point))
+
+
+def _scaled(state: _Brownian, point) -> jax.Array:
+    """`point`'s place in the bridge's interval, its low end 0 and its high end 1: a zero-width interval's,
+    which no walk queries (`_cells`), over a width of one."""
+    span = state.high - state.low
+    return (point - state.low) / jnp.where(span > 0, span, 1.0)
+
+
+_clipped = functools.partial(jnp.clip, min=0.0, max=1.0)
+"""A scaled place (`_scaled`) held to the bridge's interval, [0, 1]."""
 
 
 def _cells(state: _Brownian, points, shape, depth: int) -> tuple[tuple[jax.Array, ...], ...]:
@@ -87,11 +110,10 @@ def _cells(state: _Brownian, points, shape, depth: int) -> tuple[tuple[jax.Array
     two ends, the point's normalized position within it, and its dyadic index."""
     span = state.high - state.low
     # A grid whose only interval lands on sigma zero prepares a zero-width
-    # interval and never queries it; the walk stays at the path's origin.
-    scale = jnp.where(span > 0, span, 1.0)
+    # interval and never queries it; the walk stays at the path's origin (`_position`).
     root = jnp.sqrt(span) * jax.random.normal(jax.random.fold_in(state.key, 0), shape, dtype=jnp.float32)
-    start = tuple((jnp.zeros(shape, jnp.float32), root, jnp.clip((point - state.low) / scale, 0.0, 1.0),
-                   jnp.zeros((), jnp.int32)) for point in points)
+    start = tuple((jnp.zeros(shape, jnp.float32), root, _position(state, point), jnp.zeros((), jnp.int32))
+                  for point in points)
 
     def drawn(level, index):
         node = jax.random.fold_in(jax.random.fold_in(state.key, level), 2 * index + 1)
@@ -126,15 +148,27 @@ def _path(state: _Brownian, points, shape, depth: int) -> tuple[tuple[jax.Array,
     divided by the width's square root twice, so a difference of a Brownian path's size is a draw's before it
     is scaled, in range wherever the slope is (round 2 of its review: the descent's own derivative, the
     position's tangent doubled at each level, overflowed over a narrow interval, and 0 times it read NaN);
-    zero for a point outside the bridge's interval, where the path holds its end's value."""
+    times the derivative of the point's position (`_position`) as a descent to it reads it, the interval's
+    width aside (`_within`): so a slope the walk holds where it stands is the derivative a query there reads,
+    at the interval's ends too (train 1534's F4: at its top, the start of a walk from the schedule's first
+    time, the whole slope, twice a query's)."""
     cells = _cells(state, points, shape, depth)
     span = state.high - state.low
     # The cell's width's square root, the bridge's over 2**(depth / 2), each factor a float32's.
     root = jnp.sqrt(jnp.where(span > 0, span, 1.0)) * jnp.sqrt(jnp.ldexp(jnp.float32(1.0), -depth))
-    values = tuple(low + position * (high - low) for low, high, position, _ in cells)
-    slopes = tuple(jnp.where((state.low <= point) & (point <= state.high), (high - low) / root / root, 0.0)
-                   for point, (low, high, _, _) in zip(points, cells, strict=True))
-    return values, slopes
+    slopes = []
+    for point, (low, high, _, _) in zip(points, cells, strict=True):
+        slope = (high - low) / root / root
+        slopes.append(_within(state, point).astype(slope.dtype) * slope)
+    return _values(cells), tuple(slopes)
+
+
+def _within(state: _Brownian, point) -> jax.Array:
+    """The derivative of `point`'s position (`_position`) in its scaled place (`_scaled`), the clip's own
+    (`_clipped`): one inside the interval, none outside it, where the path holds its end's value, and at
+    either end a half, as JAX differentiates a descent to that point."""
+    scaled = _scaled(state, point)
+    return jax.jvp(_clipped, (scaled,), (jnp.ones_like(scaled),))[1]
 
 
 def _normalized(increment, first, second) -> jax.Array:
