@@ -1924,19 +1924,6 @@ def launched_kernels(jaxpr: jax_core.Jaxpr) -> list[tuple[jax_core.JaxprEqn, Lau
     return found
 
 
-def launches_seconds(jaxpr: jax_core.Jaxpr, target: generation.GpuTarget, *,
-                     resident: Callable[[jax_core.JaxprEqn], int] = resident_of) -> float | None:
-    """A traced program's native launches (`launched_kernels`) priced on `target`, in sequence: each
-    kernel's work as its costed launch counted it, over its programs (`launch_programs`) at the residency its
-    plan gives it (`resident`; its compiled plan's by default, `resident_of`) and the warps it issues over,
-    through `cost.launch_seconds`; None where `launched_kernels` is. What XLA runs beside them is the
-    algebra's to price (`dew.algebra.program.priced`)."""
-    if (found := launched_kernels(jaxpr)) is None:
-        return None
-    return sum(launch_seconds(launched.work, launch_programs(equation), target, resident=resident(equation),
-                              warps=launched.warps) for equation, launched in found)
-
-
 def work_of(kernel) -> Work | None:
     """A kernel equation's work as its costed launch counted it (`launch_work`), None where no costed launch
     counted it (a launch whose cost its emission does not count, `costed`)."""
