@@ -251,7 +251,7 @@ def _epilogued_case(matrix: tuple[int, int], rows: int, epilogue, sides: int, st
     """The `GroupedCase` of an H100's dense forward of bf16 operands, `matrix` `[in, out]` over `rows` tokens
     through `epilogue` reading `sides` fp32 arrays of the product's extents, into `stored`, a pair's second
     matrix beside it where `paired`, its product declared in `compute` (an fp32 product's bf16 parts' probe,
-    `gemm._parts_launched`, where fp32)."""
+    `gemm_route._parts_launched`, where fp32)."""
     from dew.nn.kernels.templates.gemm.hooks import Hooks
     from dew.nn.kernels.templates.product import declared
 

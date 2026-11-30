@@ -40,6 +40,21 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> dict:
     return {var: layout.layout if isinstance(layout, _Default) else layout for var, layout in found.items()}
 
 
+def indexed(jaxpr, elementwise: frozenset) -> frozenset:
+    """The arrays of a kernel's body (`jaxpr`, its nested bodies' too) its threads' places and constants alone
+    decide: an `iota`'s, a scalar's or a constant's broadcast, and the `elementwise` operations over those and
+    scalars (a causal mask's coordinates and its comparisons with a row's bound), which ptxas holds as each
+    register's constant beside a thread's few lane terms, no array of registers (`emission._words`)."""
+    held: set = set()
+    for equation in programs.equations(jaxpr):
+        primitive = equation.primitive
+        operands = [atom for atom in equation.invars if isinstance(atom, jax_core.Var)]
+        scalar = all(not getattr(atom.aval, "shape", ()) or atom in held for atom in operands)
+        if primitive is lax.iota_p or (primitive in (lax.broadcast_in_dim_p, *elementwise) and scalar):
+            held.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
+    return frozenset(held)
+
+
 def _stated(jaxpr) -> dict:
     """Each value an inlined Mosaic GPU body (`inline_mgpu`) takes as an operand of a layout its arguments
     state, that layout (its own, a load's that feeds it directly), through every nested body
@@ -258,9 +273,7 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
     if primitive is lax.scan_p:
         consts, carried, xs = map(list, params["ft_in"].update(given).unpack())
         body = params["jaxpr"].jaxpr
-        unroll = params["unroll"]
-        # A scan its lowering unrolls whole runs its body once a trip, no loop between them.
-        whole = unroll is True or (not isinstance(unroll, bool) and unroll >= params["length"])
+        whole = unrolled(params)
         kept = _looped(lambda held, into: _propagated(body, [*consts, *held, *([None] * len(xs))], into,
                                                       facts)[:len(held)],
                        carried, found, facts, params["length"] if whole else None)
@@ -268,7 +281,19 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
     if (inner := programs.called(equation)) is not None:
         # A call (a jit's, a custom rule's, a custom batching's): its program on its operands one for one.
         return _propagated(inner, given, found, facts)
+    if primitive is lax.optimization_barrier_p:
+        # Its operands themselves, one for one: the barrier orders, it holds each value as it is (its
+        # lowering's, Mosaic GPU's), so a load's layout reaches the atomic add after it (Train 1536's review,
+        # F5: an sm80 accumulator's sum barriered before its add raised `Unpriced`).
+        return list(given)
     return facts.leaf(equation, given, hint)
+
+
+def unrolled(params: Mapping) -> bool:
+    """Whether a scan's lowering unrolls it whole (`params`, its equation's): its body once a trip, no loop
+    between them, where it unrolls every one of its trips."""
+    unroll = params["unroll"]
+    return unroll is True or (not isinstance(unroll, bool) and unroll >= params["length"])
 
 
 def _looped(trip: Callable[[list, MutableMapping], list], entering: list, found: MutableMapping,

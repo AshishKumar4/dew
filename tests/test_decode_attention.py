@@ -23,7 +23,7 @@ from sharded import assert_runs_per_shard
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
-from dew.nn.kernels import decode_attention
+from dew.nn.kernels import decode_attention, decode_launch
 from dew.nn.kernels.generation import chosen
 from dew.nn.kernels.templates import assembled
 from dew.nn.precision import FP32_SUMS
@@ -162,7 +162,7 @@ def test_the_decode_kernel_reads_each_row_to_its_length_at_every_config(dtype, w
 
     for config in map(decode_attention.Split, CHECKED_SPLITS):
         def attend(query, key, value, config=config):
-            pin = tuning.pinned({decode_attention.DecodeAttention: config})
+            pin = tuning.pinned({decode_launch.DecodeAttention: config})
             with on_the_gpu(), pin, jax.default_matmul_precision("default"):
                 return decode_attention.attend(query, key, value, lengths, *windowing, interpret=not ON_GPU)
 
@@ -271,7 +271,7 @@ def _sinks_and_softcap_hold_check_1(dtype, hooks, natural, splits):
     config = decode_attention.Split(splits)
 
     def pinned(query, key, value):
-        pin = tuning.pinned({decode_attention.DecodeAttention: config})
+        pin = tuning.pinned({decode_launch.DecodeAttention: config})
         with pin, jax.default_matmul_precision("default"):
             return attend(query, key, value, lengths)
 
@@ -843,7 +843,7 @@ def test_the_paged_decode_kernel_reads_each_row_through_its_table_at_every_confi
     config = decode_attention.Split(splits)
 
     def attend(query, key_pages, value_pages):
-        with on_the_gpu(), tuning.pinned({decode_attention.PagedDecodeAttention: config}):
+        with on_the_gpu(), tuning.pinned({decode_launch.PagedDecodeAttention: config}):
             return decode_attention.attend_paged(query, key_pages, value_pages, table, lengths,
                                                  *((starts,) if windowed else ()), natural=natural,
                                                  interpret=not ON_GPU)
@@ -930,7 +930,7 @@ def test_the_decode_kernels_compile_on_tritons_compiler_within_each_gpus_block(t
 
     built = {"dense": lambda: dense(jnp.dtype(variant)), "natural": lambda: natural(variant == "sinks"),
              "paged": lambda: paged(variant)}[kernel]
-    op = decode_attention.PagedDecodeAttention if kernel == "paged" else decode_attention.DecodeAttention
+    op = decode_launch.PagedDecodeAttention if kernel == "paged" else decode_launch.DecodeAttention
     cases = [KernelCase(f"{kernel}/{variant}/{splits}", lambda: pinned(built, op, splits))]
     found = compile_kernels(cases, target)
     assert len(found) == len(cases)
@@ -1026,7 +1026,7 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(with
 
 
 def test_decode_residency_derives_from_target_shared_memory_and_threads():
-    """`decode_attention._resident` and `_heuristic` derive residency from `GpuTarget.shared_limit` and
+    """`decode_launch._resident` and `_heuristic` derive residency from `GpuTarget.shared_limit` and
     `GpuTarget.multiprocessor` rather than a fixed constant (row 1954): an H100 holds more resident programs
     than an A100, which holds more than a 99 KB sm86 GPU."""
     from dew.nn.kernels import generation
@@ -1035,7 +1035,7 @@ def test_decode_residency_derives_from_target_shared_memory_and_threads():
     h100 = generation.gpu_target("sm90")
     a100 = generation.gpu_target("sm80")
     a10 = generation.gpu_target("sm86")
-    assert decode_attention._resident(step_bytes, h100) > decode_attention._resident(step_bytes, a100)
-    assert decode_attention._resident(step_bytes, a100) > decode_attention._resident(step_bytes, a10)
-    assert decode_attention._heuristic(32, 64, step_bytes, h100).splits >= decode_attention._heuristic(
+    assert decode_launch._resident(step_bytes, h100) > decode_launch._resident(step_bytes, a100)
+    assert decode_launch._resident(step_bytes, a100) > decode_launch._resident(step_bytes, a10)
+    assert decode_launch._heuristic(32, 64, step_bytes, h100).splits >= decode_launch._heuristic(
         32, 64, step_bytes, a10).splits

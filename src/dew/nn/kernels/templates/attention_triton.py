@@ -41,7 +41,6 @@ from dew.nn.kernels.templates.attention import (
     NATURAL,
     TILED,
     WARPS,
-    AttentionLaunch,
     Gradients,
     Hooks,
     Kept,
@@ -70,6 +69,7 @@ from dew.nn.kernels.templates.attention import (
     walked_initial,
     within,
 )
+from dew.nn.kernels.templates.attention_launch import AttentionLaunch
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import TRACED_TILE
 from dew.nn.precision import power2

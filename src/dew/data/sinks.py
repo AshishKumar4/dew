@@ -27,7 +27,7 @@ from dew.data.sources.files import Format, _arrow_filesystem, declared_format
 from dew.data.sources.index import length_index
 from dew.data.sources.records import write_array_record
 from dew.data.steps.text import count_rules, stated_rules
-from dew.data.storage import EXPORT_MANIFEST, Store, commit_export, hub_head, hub_repository
+from dew.data.storage import EXPORT_MANIFEST, Store, commit_export, hub_head, hub_repository, is_filesystem
 
 if TYPE_CHECKING:
     from dew.data.pipeline import Dataset, Pipeline
@@ -47,11 +47,10 @@ def _chunks(values: Iterable[Batch | bytes | None], rows: int) -> Iterator[list[
 def _hub_export(
     values, url: str, *, format, rows_per_shard, partitioning, storage_options, metadata, length_field
 ) -> Mapping[str, object]:
-    from huggingface_hub import CommitOperationAdd, HfFileSystem
-
     fs, path = Store(url, storage_options).resolve()
-    if not isinstance(fs, HfFileSystem):
+    if not is_filesystem(fs, "hf"):
         raise ValueError(f"HF export URL did not resolve to HfFileSystem: {url}")
+    from huggingface_hub import CommitOperationAdd
     resolved, api = hub_repository(fs, path, f"HF export needs a repository URL, not a bucket URL: {url}")
     parent = hub_head(api, resolved)
     if parent is None:

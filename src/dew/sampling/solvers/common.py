@@ -21,7 +21,7 @@ from dew.nn.float_bits import float_bits
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32, ordered_two_sum, power2, summed_once, two_product
 from dew.nn.programs import on_host
-from dew.nn.sharding import broadcast_axes, excess_axes, explicit_placement, summed_like, unbroadcast
+from dew.nn.sharding import broadcast_axes, excess_axes, placed_like, summed_like, unbroadcast
 
 # tests/test_samplers.py checks the Diffusers-named solvers' trajectories and
 # trajectory gradients against fixtures recorded by tools/diffusers_reference.py;
@@ -581,9 +581,7 @@ def _weighed_down(weight: jax.Array, cotangent: jax.Array, like: jax.ShapeDtypeS
         partial, shift = _pooled(partial, shift, pooled)
     # Placed as `like` once scaled back: the shift keeps the products' placement (an Explicit axis's split
     # of a dimension `like` holds whole; its head's review), which `like`'s replaces.
-    summed = power2(partial, shift)
-    placed = explicit_placement(jax.typeof(like))
-    return summed if placed is None else jax.sharding.reshard(summed, placed)
+    return placed_like(power2(partial, shift), like)
 
 
 def _pooled(partial: jax.Array, shift: jax.Array, axes: tuple[str, ...]) -> tuple[jax.Array, jax.Array]:
