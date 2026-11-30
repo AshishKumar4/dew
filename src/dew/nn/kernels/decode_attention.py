@@ -12,10 +12,10 @@ decode had built a mask instead and run jax.nn's xla attention, which
 transposed the whole cache at every step: 5.5 of an H100's 21.8 ms decode
 step of a 4B model with 42 windowed layers at 64 slots. One slice a row
 writes the output itself; more write each slice's fp32 sums, its running
-maximum and its softmax's total, which XLA combines (`_combined`). A decode
+maximum and its softmax's total, which XLA combines (`decode_launch._combined`). A decode
 step of a few rows over a long context launches rows x heads programs, two
 for one row of Qwen3.5's attention on a GPU of 108 or 132 multiprocessors;
-slices fill the GPU, as many as its multiprocessors hold (`_heuristic`). Six
+slices fill the GPU, as many as its multiprocessors hold (`decode_launch._heuristic`). Six
 of Qwen3.5-0.8B's 256-wide layers at a 384-slot capacity, 128 rows with 16
 drawing, took 0.28 ms against the folded form's 1.12 and jax.nn's 2.40 on an
 RTX 4080, and 0.20 against 0.33 and 0.41 at 32 rows (docs/performance.md).
@@ -179,10 +179,10 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, lengths: jax.Arra
     the call's positions times its group are at most `QUERIES`. A `softcap`
     bounds the scaled logits (`softcap · tanh(logit / softcap)`, Gemma 2's);
     `sinks` `[N]` put one value-free logit a head in each row's softmax;
-    `natural` keeps the logits natural (`algebra.Forward.base2`; None: for fp32 operands alone, `_spec`). Its
-    Pallas call has no derivative: `dew.nn.attention` differentiates it as the
-    attention it stands in for. A cache of no keys gives the empty result
-    (`_empty`), no launch."""
+    `natural` keeps the logits natural (`algebra.Forward.base2`; None: for fp32
+    operands alone, `decode_launch._spec`). Its Pallas call has no derivative:
+    `dew.nn.attention` differentiates it as the attention it stands in for. A
+    cache of no keys gives the empty result (`_empty`), no launch."""
     if key.shape[1] == 0:
         return _empty(query, value)
     sunk = None if sinks is None else _row_sinks(sinks, key.shape[2], query.shape[1])

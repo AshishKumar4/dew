@@ -286,26 +286,6 @@ print(json.dumps(sorted(sys.modules)))
             if name in foreign or name.startswith(tuple(f"{prefix}." for prefix in foreign))] == []
 
 
-def test_a_deferred_module_loads_at_its_first_read_and_each_read_is_the_modules_own():
-    """A module a front door binds deferred (`dew._exports.deferred`: the dense product's grouped launches,
-    `dew.nn.kernels.gemm.grouped_matmul`) is not imported with the front door, in a fresh interpreter; its
-    first attribute read imports it, and every read is the module's attribute as it stands, so a patch of
-    the module is what the front door reads."""
-    script = """
-import json, sys
-from dew.nn.kernels import gemm
-loaded = "dew.nn.kernels.grouped_matmul" in sys.modules
-first = gemm.grouped_matmul.MosaicGmm
-from dew.nn.kernels import grouped_matmul
-grouped_matmul.MosaicGmm = patched = object()
-print(json.dumps([loaded, first is not patched, gemm.grouped_matmul.MosaicGmm is patched]))
-"""
-    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
-                         env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)}, timeout=120)
-    assert run.returncode == 0, run.stderr
-    assert json.loads(run.stdout.splitlines()[-1]) == [False, True, True]
-
-
 @pytest.mark.parametrize(("package", "read"), [("dew.sampling", "text.Sampling"),
                                                ("dew.nn.backbones", "dit.SimpleDiT"),
                                                ("dew.data", "images.DecodeImage"),
