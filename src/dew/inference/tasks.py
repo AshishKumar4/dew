@@ -1316,10 +1316,10 @@ def resident(model: nn.Module, variables: Variables) -> Variables:
     on the host, and the devices hold the one copy placed. A borrowed store already on the devices (a jitted
     init's) keeps every array its caller holds: its runs' banks are the returned store's own, beside the rows
     they stack, a copy that each scanned step otherwise made and dropped again (row 14305, M-IG-32: 3.26
-    times the step, its concatenates of every run 5.8 ms of each Qwen3-30B-A3B-layer step), so no more
-    memory than a step held; its other leaves are read where they lie. The banks live as long as the store
-    that holds them (a task's `placed`): a server reloaded with the caller's layers stacks banks of its own
-    (`Server.reload`), where the task's store handed over is served where it lies. A store that holds its
+    times the step, its concatenates of every run 5.8 ms of each Qwen3-30B-A3B-layer step), no more memory
+    than one such step held, now held as long as the returned store (a task's `placed`); its other leaves
+    are read where they lie. A server reloaded with a caller's layers stacks banks of its own
+    (`Server.reload`), beside a task's that a caller keeps. A store that holds its
     runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split for training
     (`projections.training_split`) and a store any of whose leaves its layout keeps in host memory
     (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied; a call
