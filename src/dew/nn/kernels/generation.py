@@ -154,6 +154,7 @@ class Choice(enum.StrEnum):
     PAGED_DECODE = 'paged_decode'
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'
+    ROUTER = 'router'
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'
     SPARSE_ATTENTION = 'sparse_attention'
