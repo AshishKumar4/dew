@@ -595,14 +595,17 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     keyed = _reverse_keyed(call, 0)[0]
     blocks = stream_blocks(queries=((chunk, width), keyed), keys=((chunk, width), keyed),
                            **({"w": ((chunk, width), dataclasses.replace(call.held, rows=call.rows))}
-                              if call.delta else {}),
-                           out=((chunk, walked_width), given),
-                           local=((chunk, walked_width), _value_grads(call)),
-                           **({"values": ((chunk, walked_width), given)} if gates else {}))
+                              if call.delta else {}))
+    value_blocks = stream_blocks(out=((chunk, walked_width), given),
+                                 local=((chunk, walked_width), _value_grads(call)),
+                                 **({"values": ((chunk, walked_width), given)} if gates else {}))
     if call.per_key:
         # The memory each chunk entered, a key slice a stream (`_entered_views`).
-        blocks |= stream_blocks(**{f"entered{i}": ((call.block, walked_width), call.memories)
-                                   for i in range(width // call.block)})
+        value_blocks |= stream_blocks(**{f"entered{i}": ((call.block, walked_width), call.memories)
+                                         for i in range(width // call.block)})
+    blocks.update(value_blocks)
+    swizzles = ({part: resources.widest_swizzle(dtype, bv) for part, (_, dtype) in value_blocks.items()}
+                if tiles.walkers > 1 else None)
     finals = stream_blocks(**{f"final{i}": ((call.block, walked_width), final)
                               for i in range(width // call.block)})
     out_type = (*out_type, *(() if table is None else table_returned(call, table, batch)))
@@ -621,7 +624,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
                          live=sequence_live(walks),
                          staging=(*staging_tiles(held, *dict.fromkeys(((call.block, bv), (chunk, bv)))),
                                   (plgpu.SMEM((chunk, bv), held.stored),)),
-                         once=finals,
+                         once=finals, swizzles=swizzles,
                          landing={**memory_landing(call, bv), "corrected": values.landing(chunk, bv),
                                   **final_landing, **table_landing(call, table is not None, bv)},
                          after=after)
