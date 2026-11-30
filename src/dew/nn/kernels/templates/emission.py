@@ -1599,11 +1599,11 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
         avals.append(functools.reduce(lambda aval, transform: transform.transform_type(aval),
                                       transforms or (), variable.aval))
         # A device buffer of words (a semaphore's are an extended dtype's, no view's).
-        aval = variable.aval
-        inner = getattr(aval, "inner_aval", None)
-        device = (isinstance(aval, state_types.AbstractRef) and isinstance(inner, jax_core.ShapedArray)
-                  and aval.memory_space not in (gpu_core.SMEM, gpu_core.TMEM)
-                  and not jnp.issubdtype(inner.dtype, jax.dtypes.extended))
+        aval, device = variable.aval, False
+        if isinstance(aval, state_types.AbstractRef) and aval.memory_space not in (gpu_core.SMEM, gpu_core.TMEM):
+            inner = aval.inner_aval
+            device = isinstance(inner, jax_core.ShapedArray) and not jnp.issubdtype(inner.dtype,
+                                                                                    jax.dtypes.extended)
         view = _view(variable.aval, held, residue) if device else None
         views.append(None if not device else (None, frozenset({0})) if view is None
                      else (view.strides, view.origins))
