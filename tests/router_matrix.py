@@ -19,9 +19,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import selection_margins
 from gpu_flow import cell
 from kernel_matrix import AXES
 from reference_error import FEWEST_SEEDS, assert_as_exact
+from scipy.special import softmax
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.router import ROUTER
@@ -88,22 +90,11 @@ def _step(case: dict[str, str], kernel: str):
     return step
 
 
-MARGIN = 1e-5
-"""The least float64 gap a drawn token keeps between its `top_k`-th and next score (`cutoff_gap`, as
-tests/test_router_source.py's draws keep theirs): float32's router and the float64 truth choose its experts
-alike, so check 1 charges no expert one arm chose and the other did not to arithmetic."""
-
-
-def cutoff_gap(logits: np.ndarray, top_k: int) -> float:
-    """The float64 softmax of `logits`' gap between its `top_k`-th score and the next."""
-    scores = np.exp(logits - logits.max())
-    ordered = -np.sort(-scores / scores.sum())
-    return float(ordered[top_k - 1] - ordered[top_k])
-
-
 def _drawn(case: dict[str, str]):
     """A draw of `case`'s router kernel (its logits of unit scale), its tokens, each drawn until its choice
-    clears `MARGIN`, the gates' and the scores' cotangents and a direction of the kernel by seed."""
+    clears the selection margin every site's draws clear (`selection_margins`: float32's router and the
+    float64 truth choose its experts alike, so check 1 charges no expert one arm chose and the other did not
+    to arithmetic), the gates' and the scores' cotangents and a direction of the kernel by seed."""
     experts = int(case["experts"])
 
     top_k = int(case["top_k"])
@@ -115,7 +106,8 @@ def _drawn(case: dict[str, str]):
         tokens = []
         while len(tokens) < np.prod(TOKENS):
             token = rng.standard_normal(FEATURES).astype(np.float32)
-            if cutoff_gap(token.astype(np.float64) @ weight.astype(np.float64), top_k) >= MARGIN:
+            scores = softmax(token.astype(np.float64) @ weight.astype(np.float64))
+            if selection_margins.top_margin(scores, top_k) >= selection_margins.MARGIN:
                 tokens.append(token)
         drawn = (rng.standard_normal((*TOKENS, experts)), rng.standard_normal((*TOKENS, experts)),
                  rng.standard_normal((FEATURES, experts)))

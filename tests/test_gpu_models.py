@@ -110,5 +110,12 @@ def test_the_router_matrix_holds_on_this_gpu():
 
     run_cells([*cells_of(kernel_matrix.check("router")),
                *(Cell(f"the fused router holds every order: {edge}",
-                      functools.partial(contracts_gemm.test_the_fused_router_holds_every_order, edge))
+                      functools.partial(contracts_gemm.test_the_fused_router_holds_every_order, edge),
+                      at_run=CONTRACT_AT_RUN)
                  for edge in contracts_gemm.EDGES)])
+
+
+CONTRACT_AT_RUN = ("a derivative contract runs its programs at every order and holds them to each other, no "
+                   "check-1 site its prepare compiles ahead (train 1536: run in an sm90 prepare, it reached "
+                   "for the compile-only device's executable)")
+"""Why the fused router's contract cells compile at their run (`Cell.at_run`)."""

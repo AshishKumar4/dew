@@ -78,6 +78,26 @@ def test_a_row_of_nan_scores_routes_to_the_experts_xlas_top_k_takes(normalized):
     assert fused.tolist() == plain.tolist() and fused.max() < 60, (fused, plain)
 
 
+def test_a_fused_routers_choice_is_captured_as_it_chose():
+    """The scores a fused router chooses by are captured as an unfused router's are (`selection_margins`'
+    `capturing`, which reads a Router's `selection`): their top-k is the experts it routed each token to, so
+    a site's draw holds its margin on either route (train 1536's review: the fused route returned before
+    its selection, and a capture found none)."""
+    from selection_margins import capturing
+
+    module = Router(num_experts=8, in_features=4, top_k=2)
+    x = jnp.asarray(np.random.default_rng(14338).standard_normal((3, 4)), jnp.float32)
+    variables = module.init(jax.random.key(0), x)
+    for kernel in ("fused", "xla"):
+        assumed = generation.assumed("sm90", interpreted=True) if INTERPRETED else contextlib.nullcontext()
+        with assumed, generation.chosen(router=kernel), generation.routes() as found:
+            (_, indices), held = capturing(module, variables, x)
+        assert (ROUTER.choice, kernel) in {(route.choice, route.kernel) for route in found}
+        [selection] = held["intermediates"]["selection"]
+        chosen = np.sort(np.argsort(-np.asarray(selection), axis=-1)[..., :2], axis=-1)
+        np.testing.assert_array_equal(chosen, np.sort(np.asarray(indices), axis=-1), err_msg=kernel)
+
+
 @pytest.mark.mesh(devices=2)
 def test_the_fused_routers_derivative_types_its_experts_as_its_rows_under_a_checked_map():
     """The fused router's forward derivative over token rows a checked map splits between two devices
