@@ -1,13 +1,14 @@
 """The template toolkit's TPU bundle (`MXU`): the shared mainloops on a TPU's TensorCore, through Pallas TPU.
 
 A TPU core has no warps, warpgroups or registers a kernel budgets: its products are the MXU's, read from VMEM
-blocks and accumulated into an fp32 tile a walk holds in VMEM, and its operand blocks arrive in VMEM by DMA.
-So its issuer (`MxuIssuer`) multiplies a step's VMEM blocks into an fp32 value, and its transport
-(`VmemRings`) holds a walk's accumulators in scoped VMEM, each step's products added onto them in place, and
-streams each step's blocks into a ring of VMEM slots by asynchronous copies a step ahead (two
-slots, double buffered, each awaited at its DMA semaphore), stores an output tile's rows as one whole window
-of them from VMEM, read back first and its rows past the tile's own kept (its DMAs start at whole tiles of
-the layout, `copies_tiled_rows`), and runs a persistent launch's tiles round-robin over the launch's
+blocks into fp32 values, and its operand blocks arrive in VMEM by DMA. So its issuer (`MxuIssuer`) multiplies
+a step's VMEM blocks into an fp32 value, and its transport (`VmemRings`) holds the accumulators a persistent
+launch states in scoped VMEM, each step's products added onto them in place (a walk over others, an exact
+sum's or a launch's own, carries its values), streams each step's blocks into a ring of VMEM slots by
+asynchronous copies a step ahead (two slots, double buffered, each awaited at its DMA semaphore), stores an
+output tile's rows as one whole window of them from VMEM (a tile storing every row of its window as it
+stands; another's window read back first and its rows past the tile's own kept: its DMAs start at whole
+tiles of the layout, `copies_tiled_rows`), and runs a persistent launch's tiles round-robin over the launch's
 programs, one a core. A program is one role: no producer runs beside it, and nothing is multicast."""
 
 import contextvars
@@ -424,6 +425,11 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 row_start, first, stored, column, *_ = place
                 staged = staging[output]
                 rows, unit = staged.shape[0] // 2, 8 * 4 // staged.dtype.itemsize
+                if ref.shape[0] % unit:
+                    # A window shifted back to the output's end would start off its layout's tiles, and
+                    # a launch's outputs are whole tiles of it (`gemm.row_tiles.output_rows`, `_aligned`).
+                    raise ValueError(f"a TPU core stores whole {unit}-row tiles of a {staged.dtype} output, "
+                                     f"not {ref.shape[0]} rows")
                 if _static(first, 0) and _static(stored, rows):
                     # A tile storing every row of its window (a dense call's whole tile) stages and copies it
                     # whole, nothing read back, its value written as computed: where a read-back ran first,
