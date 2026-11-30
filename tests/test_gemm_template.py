@@ -15,7 +15,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, SUMS_IN_IEEE, generations, lowers, runs
 from jax.experimental.pallas import fuser
 from jax.sharding import AbstractDevice, AbstractMesh, AxisType, Mesh
-from reference_error import as_given, assert_as_exact, with_gradients
+from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
 from dew.nn.kernels import (
@@ -332,7 +332,7 @@ def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
     pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: COOPERATIVE}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients at {forward}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
@@ -343,12 +343,12 @@ def test_a_tile_its_consumers_feed_holds_check_1_with_its_gradients(case):
     """The Hopper launches pinned to a cooperative tile its first consumer feeds (`FED`), interpreted, its
     rings reused across a program's tiles, grouped and dense: the value and every gradient through the
     template's reverse mode, each product (forward, input gradient, kernel gradient) on that tile, as exact
-    as the plain program's from float64 truth, eagerly (the interpreter's ordered callbacks). Its hooked
+    as the plain program's from float64 truth. Its hooked
     forms hold check 1 at `test_a_cooperative_tile_holds_check_1_with_its_hooks`."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
     pinned = {grouped_matmul.MosaicGmm: FED, grouped_matmul.MosaicTgmm: FED}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients at {FED}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
@@ -372,15 +372,11 @@ def _gradients(run):
 @pytest.mark.parametrize("case", GRADIENT_CASES)
 def test_the_templates_gradients_hold_check_1(generation_name, case):
     """Every operand's cotangent through the template's own reverse mode, against JAX's derivative of
-    the plain program, from float64 truth. The Mosaic interpreters run ordered callbacks, which a jitted
-    `linear_call` cannot carry, so their gradients run eagerly."""
+    the plain program, from float64 truth, each generation's arm compiled by the gate."""
     spec = CASES[case]
     with generation.assumed(generation_name):
-        dew = _gradients(_dew(spec, interpret_on_cpu=True))
-        # The sm90 interpreter runs eagerly; the gate compiles the other generations' arm itself.
-        dew = as_given(dew) if generation_name == "sm90" else dew
-        assert_as_exact(dew, _gradients(_plain(spec)), _gradient_draw(spec),
-                        f"{case} gradients on {generation_name}", seeds=SEEDS,
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
+                        _gradient_draw(spec), f"{case} gradients on {generation_name}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
 
@@ -2132,12 +2128,12 @@ def test_a_cooperative_tiles_gradients_hold_check_1():
     cotangent passes through it 16-bit, so every reverse
     product is a Mosaic launch: the input gradient through the cooperative transposed launch, the kernel
     gradient through the cooperative kernel gradient, each consumer its depth half, against JAX's
-    derivative of the plain program (eagerly: `test_the_templates_gradients_hold_check_1`)."""
+    derivative of the plain program (`test_the_templates_gradients_hold_check_1`)."""
     case = "bias"
     spec = Case(epilogue=biased, epilogue_sides=lambda x, w, ms, nw, b, u, s: (Side(b, ("columns",)),))
     pinned = {grouped_matmul.MosaicGmm: COOPERATIVE, grouped_matmul.MosaicTgmm: COOPERATIVE}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} cooperative gradients", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
