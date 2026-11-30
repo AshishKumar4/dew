@@ -1248,14 +1248,14 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
     place and its tiles stored with no tile-sized value beside them (`mosaic_tpu.VALUES`). Carried, a v5e's
     1024 x 1024 x 512 product held 0.5 MiB past what it stated and the v6e's down projection's kernel
     gradient at 1152 x 1280 x 512 33.30 MiB, now 22.64 (rows 10152, 14248, 14318; probe/gemm-40-v0, v4)."""
-    from jax.sharding import Mesh, SingleDeviceSharding
+    from jax.sharding import Mesh, make_single_device_sharding
 
     from dew.training.ahead import compile_only_tpus
 
     tpu, role, depth, width, pinned = TPU_STATED[case]
     device = compile_only_tpus(TPU_TOPOLOGIES[tpu])[0]
     placed = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16,
-                               sharding=SingleDeviceSharding(device))
+                               sharding=make_single_device_sharding(device))
     sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
     gradient = role == "kernel gradient"
     args = (placed((8192, depth)), placed((8192, width) if gradient else (1, depth, width)))
