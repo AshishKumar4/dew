@@ -664,11 +664,13 @@ def test_a_mosaic_fp16_dropping_forward_with_initial_or_past_binade_is_eligible_
                         seeds=FEWEST_SEEDS)
 
 
-def test_split_delta_keeps_tiny_others_when_anchor_times_multiplier_overflows():
+@pytest.mark.parametrize("together", [False, True], ids=["apart", "together"])
+def test_split_delta_keeps_tiny_others_when_anchor_times_multiplier_overflows(together):
     """Row 9096: at rate 1 - 2^-53 (`dropped = power = 2^53`), an anchor value `[2^80, 0]` whose product with
     the multiplier passes fp32's largest must not overflow before contracting with `dO = [0, 2^20]` (nor
     with `dO = [2^-40, 2^20]`): `split_delta` keeps the other kept key's `[0, 2^-126]` at weight `e^-22`
-    in `in_units` (`~2^-84.7`) instead of overflowing to NaN or flushing to 0 in `plain`."""
+    in `in_units` (`~2^-84.7`) instead of overflowing to NaN or flushing to 0 in `plain`; its numerators
+    taken apart or `together`, as the Mosaic route's glue takes them (row 5272)."""
     power = 2.0 ** 53
     weight = np.exp(-22.0)
     others = jnp.array([[[[0.0, np.float32(weight * 2.0 ** -126 * power)]]]], jnp.float32)
@@ -682,7 +684,7 @@ def test_split_delta_keeps_tiny_others_when_anchor_times_multiplier_overflows():
     dout_zero = jnp.array([[[[0.0, 2.0 ** 20]]]], jnp.float32)
     anchor, delta, chosen = attention_gradient.split_delta(
         others, own, others_total, total, state_total, anchor_value, dout_zero, key_index, shift,
-        rows=attention_gradient.summed_rows, dropped=power, power=power)
+        rows=attention_gradient.summed_rows, dropped=power, power=power, together=together)
     expected_delta = np.float32(weight * 2.0 ** -126 * power) * np.float32(2.0 ** 20)
     assert float(anchor[0, 0, 0]) == 0.0
     assert int(chosen[0, 0, 0]) == 0
@@ -690,7 +692,7 @@ def test_split_delta_keeps_tiny_others_when_anchor_times_multiplier_overflows():
     dout_small = jnp.array([[[[2.0 ** -40, 2.0 ** 20]]]], jnp.float32)
     anchor2, delta2, _ = attention_gradient.split_delta(
         others, own, others_total, total, state_total, anchor_value, dout_small, key_index, shift,
-        rows=attention_gradient.summed_rows, dropped=power, power=power)
+        rows=attention_gradient.summed_rows, dropped=power, power=power, together=together)
     assert np.isfinite(float(anchor2[0, 0, 0])) and np.isfinite(float(delta2[0, 0, 0]))
     assert float(anchor2[0, 0, 0]) == 2.0 ** 93
 
