@@ -14,7 +14,7 @@ import enum
 import functools
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 import jax
 import jax.numpy as jnp
@@ -190,7 +190,6 @@ class _Printer:
     (`platforms`: the platforms its `platform_index` equation names), and, compensated, each sum's double word
     by the value it computes and the values already read from one."""
 
-    compensated: bool
     lines: list[Binding | str] = dataclasses.field(default_factory=list)
     names: dict[jcore.Var, str] = dataclasses.field(default_factory=dict)
     platforms: dict[jcore.Var, tuple] = dataclasses.field(default_factory=dict)
@@ -241,7 +240,7 @@ def source(closed: core.Jaxpr, name: str, *, compensated: bool = False,
 def formed(closed: core.Jaxpr, *, compensated: bool = False,
            borrow_shapes: bool = False) -> tuple[Body, bool]:
     """Collect bindings and their typed operands before rendering any component source."""
-    printer = _Printer(compensated)
+    printer = _Printer()
     inputs = [printer.fresh("x") for _ in closed.jaxpr.invars]
     printer.names.update(zip(closed.jaxpr.invars, inputs, strict=True))
     if borrow_shapes:
@@ -252,7 +251,8 @@ def formed(closed: core.Jaxpr, *, compensated: bool = False,
     for var, value in zip(closed.jaxpr.constvars, closed.consts, strict=True):
         printer.names[var] = printer.fresh("c")
         printer.lines.append(Binding((printer.names[var],), _literal(value), constant=True))
-    _body(printer, closed.jaxpr)
+    uses = _sum_uses(closed.jaxpr) if compensated else None
+    _body(printer, closed.jaxpr, uses)
     outputs = tuple(printer.operand(atom) for atom in closed.jaxpr.outvars)
     return Body(tuple(inputs), tuple(printer.lines), outputs), printer.used
 
@@ -281,16 +281,14 @@ def held(function: Callable, closed: core.Jaxpr) -> None:
         raise Unprintable(f"its printed outputs are {found}, the program's {expected}")
 
 
-def _body(printer: _Printer, jaxpr: jcore.Jaxpr) -> None:
+def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
     """Each equation of `jaxpr` printed in order, a call's body in its place (`INLINED`)."""
-    summands = ({atom for eq in jaxpr.eqns if _sum_pair(eq) or _sum_reduction(eq) for atom in eq.invars
-                 if isinstance(atom, jcore.Var)} if printer.compensated else set())
-    for equation in jaxpr.eqns:
+    for place, equation in enumerate(jaxpr.eqns):
         primitive = equation.primitive
         if primitive is jcore.primitives.platform_index_p:
             printer.platforms[equation.outvars[0]] = tuple(equation.params["platforms"])
             continue
-        inner, operands = _inlined(printer, equation)
+        inner, operands = _inlined(printer.platforms, equation)
         if inner is not None:
             # A program's own constants with it (JAX's closed program is its jaxpr's alias).
             body: core.Jaxpr = inner.jaxpr
@@ -301,11 +299,11 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr) -> None:
                 printer.lines.append(Binding((printer.names[var],), _literal(value), constant=True))
             for var, atom in zip(body.invars, operands, strict=True):
                 _alias(printer, var, atom)
-            _body(printer, body)
+            _body(printer, body, uses.nested[place] if uses is not None else None)
             for var, atom in zip(equation.outvars, body.outvars, strict=True):
                 _alias(printer, var, atom)
             continue
-        if printer.compensated and (transform := _eft(equation, summands)) is not None:
+        if uses is not None and (transform := _eft(equation, uses.summed)) is not None:
             _compensated(printer, equation, transform)
             continue
         if getattr(lax, f"{primitive.name}_p", None) is not primitive:
@@ -346,14 +344,14 @@ def _parameter(value) -> Operand:
     raise Unprintable(f"no literal form of a {type(value).__name__} parameter")
 
 
-def _inlined(printer: _Printer, equation: jcore.JaxprEqn) -> tuple:
+def _inlined(indices: Mapping[jcore.Var, tuple], equation: jcore.JaxprEqn) -> tuple:
     """The body an equation is printed as in its place and the operands its inputs are, or `(None, ())`: a
     call's body (`INLINED`), or a platform choice's default branch (a `cond` on a `platform_index` that names
     one, `printer.platforms`), its index dropped."""
     if equation.primitive.name in INLINED:
         return equation.params.get("jaxpr", equation.params.get("call_jaxpr")), equation.invars
     index = equation.invars[0] if equation.primitive is lax.cond_p and equation.invars else None
-    platforms = printer.platforms.get(index) if isinstance(index, jcore.Var) else None
+    platforms = indices.get(index) if isinstance(index, jcore.Var) else None
     if platforms is not None and None in platforms:
         return equation.params["branches"][platforms.index(None)], equation.invars[1:]
     return None, ()
@@ -390,6 +388,33 @@ def _dtype(atom) -> np.dtype:
 
 def _floating(var) -> bool:
     return isinstance(var.aval, ShapedArray) and jnp.issubdtype(var.aval.dtype, jnp.floating)
+
+
+@dataclasses.dataclass
+class _SumUses:
+    summed: set[jcore.Var]
+    nested: dict[int, _SumUses]
+
+
+def _sum_uses(jaxpr: jcore.Jaxpr, returns: Iterable[jcore.Var] = ()) -> _SumUses:
+    """The printed program's summands, including either side of an inlined argument or return alias."""
+    indices = {eq.outvars[0]: tuple(eq.params["platforms"]) for eq in jaxpr.eqns
+               if eq.primitive is jcore.primitives.platform_index_p}
+    summed = set(returns)
+    nested = {}
+    for place in range(len(jaxpr.eqns) - 1, -1, -1):
+        equation = jaxpr.eqns[place]
+        if _sum_pair(equation) or _sum_reduction(equation):
+            summed.update(atom for atom in equation.invars if isinstance(atom, jcore.Var))
+        inner, operands = _inlined(indices, equation)
+        if inner is not None:
+            outputs = zip(equation.outvars, inner.jaxpr.outvars, strict=True)
+            returned = (var for out, var in outputs if out in summed and isinstance(var, jcore.Var))
+            uses = _sum_uses(inner.jaxpr, returned)
+            nested[place] = uses
+            summed.update(atom for var, atom in zip(inner.jaxpr.invars, operands, strict=True)
+                          if var in uses.summed and isinstance(atom, jcore.Var))
+    return _SumUses(summed, nested)
 
 
 def _sum_pair(equation: jcore.JaxprEqn) -> bool:
@@ -435,18 +460,14 @@ def _compensated(printer: _Printer, equation: jcore.JaxprEqn, transform: str) ->
     pair = printer.fresh("p")
     printer.pairs[out] = pair
     if transform == "product":
-        hi, lo = printer.fresh(), printer.fresh()
-        printer.emit(f"{hi}, {lo}", "precision.two_product",
-                     [printer.atom(left), printer.atom(right), "bit_split=True"])
-        # The residual restores the rounded product's real value, not another product's tangent.
-        printer.lines.append(f"    {pair} = ({hi}, lax.stop_gradient({lo}))")
+        printer.emit(pair, "_generated.multiplied_words", [printer.atom(left), printer.atom(right)])
     elif any(isinstance(atom, jcore.Var) and atom in printer.pairs for atom in (left, right)):
-        printer.emit(pair, "precision.compensated_add",
+        printer.emit(pair, "_generated.added_words",
                      [printer.pair(left), printer.pair(right, negated=equation.primitive is lax.sub_p)])
     else:
         left, right = printer.atom(left), printer.atom(right)
         signed_right = f"-({right})" if equation.primitive is lax.sub_p else right
-        printer.emit(pair, "precision.two_sum", [left, signed_right])
+        printer.emit(pair, "_generated.added_words", [left, signed_right])
 
 
 def refused(closed: core.Jaxpr, *, compensated: bool = False) -> str | None:

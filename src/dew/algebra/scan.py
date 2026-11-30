@@ -1901,10 +1901,13 @@ def _decayed_terms(terms, exponent, *operands):
     # nonlinear rule, so JAX also transposes this reshard back to the original operand's cotangent type.
     inputs = (exponent, *operands)
     wide = work == jnp.float32 and any(_wide_partial(x) for x in inputs)
-    with jax.enable_x64() if wide else contextlib.nullcontext():
-        lane = jnp.float64 if wide else work
-        arrays = (sharding.resolved_sum(jnp.asarray(x).astype(lane)) for x in inputs)
-        return _decayed_products(terms, *arrays).astype(dtype)
+    if wide:
+        with jax.enable_x64():
+            arrays = (sharding.resolved_sum(float_bits.widened_exactly(x, jnp.float64)) for x in inputs)
+            found = float_bits.narrowed_float32(_decayed_products(terms, *arrays))
+            return found.astype(dtype)
+    arrays = (sharding.resolved_sum(jnp.asarray(x).astype(work)) for x in inputs)
+    return _decayed_products(terms, *arrays).astype(dtype)
 
 
 def _wide_partial(value) -> bool:
