@@ -221,7 +221,7 @@ def _restored(found: object) -> RegionDecision | None:
                         reader = _reader(name, args)
                         if reader is not None and _data(_facts.stated(reader(*args))) == expected:
                             continue
-                    return None
+                return None
         except (_Unstated, TypeError, ValueError) as rejected:
             _log.debug("stored fusion facts unreadable: %s", rejected)
             return None
