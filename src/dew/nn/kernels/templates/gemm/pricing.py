@@ -10,7 +10,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
 import jax.numpy as jnp
 
@@ -22,10 +22,7 @@ from dew.nn.kernels.templates import (
     product as product_of,
     tail as tail_of,
 )
-from dew.nn.kernels.templates.gemm.tiling import TilesTemplate as TilesTemplate
-
-if TYPE_CHECKING:
-    from dew.nn.kernels.templates.gemm.tiling import Tiles
+from dew.nn.kernels.templates.gemm.tiling import Tiles, TilesTemplate as TilesTemplate
 
 
 def family_of(tiles: "Tiles", dtype, target: generation.GpuTarget | None = None) -> mosaic.Family:
@@ -221,32 +218,33 @@ class TimedTail(NamedTuple):
     """A dense launch a receipt timed with its last wave balanced split alike (each tail tile's depth in
     `partitions // tiles` parts, `tail._partitions`) against the same tile walked, which takes that tail
     where `dense_tail` refuses one (kernel-templates.md §7: a default follows the shapes its receipt
-    measured): the generation and cluster pairs it ran on (`generation`, `pairs`: a measurement's
-    provenance), whether it is a kernel gradient, its `(m, n, k)` extents as called (before a launch pads
-    its depth), operands' dtype and output's bytes an element, its tile (`block_m`, `block_n`, `block_k`,
-    `stages`, `grid_block_n`, `cluster`), the partitions it ran and its receipt; plain, as it ran: its rows
-    read as loaded (no prologue) and its sums the tensor cores' (no exact sums)."""
-    generation: str
+    measured): the part and cluster pairs it ran on (`device`, its `GpuTarget.device_kind`, and `pairs`: a
+    measurement's provenance), whether it is a kernel gradient, its `(m, n, k)` extents as called (before a
+    launch aligns them to its tiles), operands' dtype and output's bytes an element, its whole tile
+    configuration (`Tiles`, its output's chunk staging among it), the partitions it ran and its receipt;
+    plain, as it ran: its rows read as loaded (no prologue) and its sums the tensor cores' (no exact sums)."""
+    device: str
     pairs: int
     gradient: bool
     extents: tuple[int, int, int]
     dtype: str
     stored: int
-    tile: tuple[int, int, int, int, int, int]
+    tile: "Tiles"
     partitions: int
     evidence: str
 
 
 M_NG_87 = ("M-NG-87 (a GH200, theme/gemm-41 313c23da65, receipt M-NG-87-88-90b-gh200/20261130T145553Z, CUPTI "
            "medians of 5 rounds)")
+_GH200_DW = Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
 TIMED_TAILS = (
-    TimedTail("sm90", 66, gradient=True, extents=(2560, 9216, 8192), dtype="bfloat16", stored=4,
-              tile=(128, 256, 64, 4, 8, 2), partitions=60,
+    TimedTail("NVIDIA GH200 480GB", 66, gradient=True, extents=(2560, 9216, 8192), dtype="bfloat16",
+              stored=4, tile=_GH200_DW, partitions=60,
               evidence=f"{M_NG_87}: Qwen3.5-4B's up projection's kernel gradient at 8192 tokens into fp32, "
               "5 waves and 30 tiles over 66 pairs, its tail's tiles split in two 474.0 us against 501.3 "
               "walked, XLA's 490.9"),
-    TimedTail("sm90", 66, gradient=True, extents=(5120, 10240, 8192), dtype="bfloat16", stored=4,
-              tile=(128, 256, 64, 4, 8, 2), partitions=64,
+    TimedTail("NVIDIA GH200 480GB", 66, gradient=True, extents=(5120, 10240, 8192), dtype="bfloat16",
+              stored=4, tile=_GH200_DW, partitions=64,
               evidence=f"{M_NG_87}: Qwen3-32B's query-key-value projection's kernel gradient at 8192 tokens "
               "into fp32, 12 waves and 8 tiles, its tail's tiles split in eight 1218.1 us against 1271.8 "
               "walked, XLA's 1167.8"),
@@ -257,26 +255,28 @@ past `dense_tail`'s cluster rule (`TimedTail`); until a balanced tail's price me
 tile's critical path, `mosaic.Family.fixed_up`; Main, 2026-11-30) no other launch takes one by its price."""
 
 
-def _timed_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], target, pairs: int, *, stored: float,
+def _timed_tail(tiles: "Tiles", dtype, called: tuple[int, int, int], target, pairs: int, *, stored: float,
                 gradient: bool, plain: bool) -> TimedTail | None:
-    """The receipt that timed this launch's split-alike tail (`TIMED_TAILS`), if one did: its device, the
-    product it makes, its extents and arithmetic, its tile, and a plain launch as it ran."""
-    tile = (tiles.block_m, tiles.block_n, tiles.block_k, tiles.stages, tiles.grid_block_n, tiles.cluster)
-    launch = (pairs, gradient, tuple(extents), jnp.dtype(dtype).name, stored, tile)
+    """The receipt that timed this launch's split-alike tail (`TIMED_TAILS`), if one did: its part, the
+    product it makes, its extents as called and its arithmetic, its whole tile, and a plain launch as it
+    ran (train 1540's review F1-F2: an H100 of as many pairs, a width aligned to the receipt's or another
+    staging is no timed launch)."""
+    launch = (target.device_kind, pairs, gradient, tuple(called), jnp.dtype(dtype).name, stored, tiles)
     return None if not plain else next(
-        (timed for timed in TIMED_TAILS if timed.generation == target.generation
-         and (timed.pairs, timed.gradient, timed.extents, timed.dtype, timed.stored, timed.tile) == launch),
-        None)
+        (timed for timed in TIMED_TAILS
+         if (timed.device, timed.pairs, timed.gradient, timed.extents, timed.dtype, timed.stored,
+             timed.tile) == launch), None)
 
 
 def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: tuple[int, int],
                target, programs: int, *, stored: float, dense: bool = True, gradient: bool = False,
-               plain: bool = False) -> tail_of.Tail | None:
+               plain: bool = False, called: tuple[int, int, int] | None = None) -> tail_of.Tail | None:
     """The one balanced-tail decision for a dense GEMM over `(m, n, k)` `extents` (as called, its depth
     unpadded) at `tiles` on `target`: shared by planner (`grouped_matmul._Mosaic`) and kernel
     (`mosaic_gpu._dense_tail`, row 11945); `stored`, the bytes its outputs store an element of its `(m, n)`
     output, as its launch declares them (padded); `gradient` and `plain`, whether it is a kernel gradient
-    and one whose rows are read as loaded and summed by the tensor cores (`TIMED_TAILS`' launches)."""
+    and one whose rows are read as loaded and summed by the tensor cores, and `called`, its extents as its
+    call states them where its launch aligned them (`TIMED_TAILS`' launches)."""
     if not merges(tiles, dtype, dense=dense, target=target):
         return None
     family = family_of(tiles, dtype, target)
@@ -295,8 +295,8 @@ def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: 
     steps = -(-k // tiles.block_k)
     timed = None
     if tiles.cluster > 1 and (waves > 1 or rem > pairs // 2):
-        timed = _timed_tail(tiles, dtype, extents, target, pairs, stored=stored, gradient=gradient,
-                            plain=plain)
+        timed = _timed_tail(tiles, dtype, extents if called is None else called, target, pairs,
+                            stored=stored, gradient=gradient, plain=plain)
         if timed is None or not rem:
             return None
     # Its partials' workspace is the launch's beside its operands and output, within its budget
