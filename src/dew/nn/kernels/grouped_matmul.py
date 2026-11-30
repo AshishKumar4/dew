@@ -2094,7 +2094,7 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     kernels run nowhere, so XLA's program takes every call and a kernel `generation.chosen` names raises)
     or the GPU it states (`generation.assumed`). Every branch insists on a named kernel. `selected`, the
     route a caller's own selection of this call found unreported (a reverse pass's one launch for several
-    products, `gemm._one_launch`): taken and reported as it is, the call selected once (row 8735)."""
+    products, `gemm_route._one_launch`): taken and reported as it is, the call selected once (row 8735)."""
     case = grouped_case(launches, arguments, options, product=product, whole=whole)
     # A caller's route is taken as it found it unless it names a launch its operands' placement refuses
     # (`whole`; a preview of their shapes alone, row 13724): the call is then selected again as it lies.

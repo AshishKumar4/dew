@@ -40,6 +40,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 
+from dew.algebra.scan import RESET_DECAY
 from dew.batch import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, logical_spec, mesh_axes
 from dew.nn.dense import Dense, watched_or_owned
@@ -670,8 +671,6 @@ def sequence_entered(run, decay, starts):
     earlier shards leave it (`recurrence_algebra.entering`, `lead`'s each a head of the span, a scale's
     `[1, 1]` memory), and the slice runs again from that memory: the Mamba-1 and lightning layers' split
     (tests/test_mamba.py, tests/test_recurrent_sequence_split.py)."""
-    from .kernels.recurrence_chunk import RESET_DECAY
-
     _, leaving = run(None)
     batch, lead = decay.shape[0], decay.shape[1:]
     if starts is not None:

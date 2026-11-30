@@ -1,8 +1,7 @@
 """The lookup of a lazily exporting package: each name its `_EXPORTS` declares (a name to the module that
 defines it, or to the package's own module of that name, which it exports as the module), imported from
 that module when first used, so importing the package imports none of them. tools/gen_exports.py writes
-the package's TYPE_CHECKING imports and `__all__` from the same mapping. A module's own reference to
-another module it reads only where it launches is the same lookup a module at a time (`deferred`)."""
+the package's TYPE_CHECKING imports and `__all__` from the same mapping."""
 
 from collections.abc import Callable
 from importlib import import_module
@@ -32,22 +31,3 @@ def lookup(package: str, exports: dict[str, str]
         return list(exports)
 
     return __getattr__, __dir__
-
-
-class _Deferred(ModuleType):
-    """A module `deferred` names: each attribute read off the module, imported at its first read, never
-    held (a patch of the module's attribute is what the next read sees)."""
-
-    # Its attribute's type the module's own, as ModuleType states it: the referring module reads the module's
-    # types under TYPE_CHECKING, never this.
-    def __getattr__(self, name: str):
-        return getattr(import_module(self.__name__), name)
-
-
-def deferred(module: str) -> ModuleType:
-    """`module` as a module that reads it only where it runs refers to it (PEP 562's lookup, `lookup`'s,
-    for one module): imported at the first attribute read off it, so importing the referring module imports
-    none of it (row 5556: a model's configuration loaded the kernels' launch machinery through a front door
-    whose products launch through it). The referring module imports `module` under TYPE_CHECKING for its
-    types."""
-    return _Deferred(module)

@@ -38,7 +38,7 @@ import contextvars
 import dataclasses
 import functools
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -46,7 +46,6 @@ import numpy as np
 from flax.typing import PrecisionLike
 from jax.custom_derivatives import zero_from_primal
 
-from dew._exports import deferred
 from dew.algebra import bits
 from dew.nn.derivatives import (
     KernelGlue,
@@ -66,6 +65,13 @@ from dew.nn.kernels.formats import (
     e8m0_exponents,
 )
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
+from dew.nn.kernels.grouped_cells import (
+    BLOCKWISE_CELLS,
+    NVFP4_CELLS,
+    NVFP4_DECODE_ROWS,
+    Blockwise,
+    PackedRows,
+)
 from dew.nn.kernels.templates import product as product_of
 from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.templates.gemm import (
@@ -93,26 +99,15 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
-from dew.nn.precision import (
-    accumulated,
-    asks_default_precision,
-    at_least_fp32,
-    exact_products,
-    stated_algorithm,
-    twice_scaled,
-)
+from dew.nn.precision import accumulated, at_least_fp32, exact_products, stated_algorithm, twice_scaled
 from dew.nn.programs import read_by
 from dew.nn.sharding import explicit_spec, varying_like
 
-from .grouped_cells import BLOCKWISE_CELLS, NVFP4_CELLS, NVFP4_DECODE_ROWS, Blockwise, PackedRows
-
 if TYPE_CHECKING:
-    from . import grouped_matmul, grouped_quantized
+    from . import grouped_quantized
     from .templates import base
     from .templates.gemm import tiling
-else:  # its grouped launches, read where a product launches or plans (row 5556)
-    grouped_matmul = deferred("dew.nn.kernels.grouped_matmul")
-    grouped_quantized = deferred("dew.nn.kernels.grouped_quantized")
+
 
 
 _UNBUILT: contextvars.ContextVar[bool] = contextvars.ContextVar('gemm_unbuilt', default=False)
@@ -247,11 +242,19 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
               if isinstance(after, Residualized) and residuals else None)
     # A named residual is the forward's as it ran, a remat policy's to keep (`linear_tangent`'s `nested`).
     differentiable = contracted("test_a_grouped_gemm_holds_every_order")(
-        generation.linear_tangent(forward, grouped_matmul.GROUPED.bound(backward), portable,
+        generation.linear_tangent(forward, _grouped_bound(backward), portable,
                                    live_cotangents=True, zero_cotangents=True, unread=(9,),
                                    kind=KernelGlue(), nested=not any(named), primal=primal))
     return differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, None if applied is None else jax.lax.stop_gradient(applied), beside)
+
+
+def _grouped_bound(backward):
+    """`backward` bound to the grouped product's selector (`grouped_matmul.GROUPED`), as `gemm`'s derivative
+    reads it, the launch's module loaded where a call is made (row 5556)."""
+    from dew.nn.kernels import grouped_matmul
+
+    return grouped_matmul.GROUPED.bound(backward)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -454,6 +457,8 @@ def joined_depths(products: Sequence[tuple[jax.Array, jax.Array]], group_sizes: 
     """The sum of `products`' `rows @ matrix` (dense or grouped by `group_sizes`), in the first rows' dtype,
     rounded to `out_dtype`: walked in place via `mosaic_gpu.gmm`'s `chained` launch when Mosaic takes it
     (zero copy of base operands; row 1304), else joined along depth into one `gemm`."""
+    from dew.nn.kernels.gemm_route import _launch_route
+
     from .templates.gemm import chained as chained_mod
 
     dtype = products[0][0].dtype
@@ -935,6 +940,9 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None) -> jax.Array:
     """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
     whole: in the wider of their dtypes (a wider cotangent never rounded to the rows')."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.gemm_route import _part_counts, _parts_launched
+
     dense = group_sizes is None
     compute = jnp.promote_types(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
@@ -1126,6 +1134,8 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     4861) read at that layer in place, as `gemm` reads a stacked matrix's (`gemm`'s `layer`): the packed
     kernel's groups read the layer's matrices from its first where they lie in the stack, no slice of it made,
     and elsewhere the layer's bank alone is decoded."""
+    from dew.nn.kernels import grouped_quantized
+
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
     matrix.admitted()
@@ -1381,6 +1391,8 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
                    dense: bool = False, interpret: bool) -> tuple[jax.Array, ...]:
     """The blockwise FP8 product's outputs (`blockwise_fp8_product`'s, `blockwise_fp8_finished`'s), each a
     tuple's: the template's step-scaled walk where its selector names it, else XLA's."""
+    from dew.nn.kernels import grouped_quantized
+
     from .templates.gemm import quantized
 
     sizes_spec = jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32)
@@ -1454,6 +1466,8 @@ def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_bloc
     `group_blocks[g]` whole 128-row blocks, in order (a recipe pads each group's rows to them, DeepGEMM's
     contiguous layout), so no block straddles groups. Its selector (`BLOCKWISE_FP8`) runs the template's
     rows-contiguous kernel gradient where named (`mosaic_gpu.tgmm`'s `k_major`), else XLA's."""
+    from dew.nn.kernels import grouped_quantized
+
     launch = grouped_quantized.MosaicStepScaledTgmm()
     # Bound as the call it is, its operands' rows first as a kernel gradient states them: abstract shapes
     # alone during planning so transposes and scaled counts run only in the chosen branch.
@@ -1568,6 +1582,7 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     thirty-second of the rows' bytes (row 4851). Its outputs a tuple: the sums alone, or with `epilogue`
     its outputs in `dtypes` and `out_forms` through the launch's epilogue of its `sides` (each at its
     `side_axes`; `nvfp4_block_finished`), XLA's the same function of its sums (`_finished`)."""
+    from dew.nn.kernels import grouped_quantized
     from dew.nn.kernels.templates import mosaic_sm100
 
     from .templates.gemm import quantized
@@ -1722,6 +1737,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     output (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient, `_input_cotangents`); `selected`,
     the route a caller's selection of the call found (`_one_launch`'s), run and reported as it is
     (`grouped_matmul.launched`'s)."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.gemm_route import _part_counts, _parts_launched
+
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                joined, beside, chained, *, interpret):
         # An fp32 product asked above the default precision runs as its operands' bf16 parts where a launch
@@ -1810,6 +1828,8 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     and the product it declares: one construction for the launch it runs and for a reverse pass's question
     of which launch a call would run (`_keeps_launch`), its operands arrays or, a question's, abstract
     (`jax.ShapeDtypeStruct`, `side_by_side`'s)."""
+    from dew.nn.kernels import grouped_matmul
+
     before_sides, before_axes, before_broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
     after_sides, after_axes, after_broadcast = hook_sides.launchable(epilogue_arrays, epilogue_axes)
     # Matrices side by side state one dtype, each one's output's (`gmm_call`'s `beside`); an epilogue stating
@@ -1931,6 +1951,8 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     where the prologue's VJP ran apart. With `wide_rows`, `lhs`'s cotangent is left wide (fp32 or wider),
     through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums before it rounds
     once (row 12396)."""
+    from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch
+
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'transpose_rhs': not plain['transpose_rhs'], 'dense': plain['dense'], 'first': plain['first'],
                'gather': plain['gather']}
@@ -2015,6 +2037,8 @@ def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior
     the VJP formed (the kernel gradient's rows, `_pulled`); None where that hook would move the product off
     the launch its plain product runs on (`_keeps_launch`), whose caller then pulls the cotangent back in
     XLA."""
+    from dew.nn.kernels.gemm_route import _keeps_launch
+
     dtype = jnp.dtype(compute)
 
     def formed(x, *sides):
@@ -2053,6 +2077,9 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
     automatic mesh axis splits them; a device's own rows where the caller maps them per shard): a layer's
     choice of the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.gemm_route import _one_launch, _pin_refuses
+
     sizes = jnp.full((1,), rows.shape[0], jnp.int32)
     grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
     dtypes = (jnp.dtype(out_dtype),) * len(matrices)
@@ -2073,109 +2100,6 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     return None if _one_launch(reached, None, rows.dtype, None, options, whole=whole) is None else forward
 
 
-def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, whole: bool) -> tuple | None:
-    """The one launch an input gradient's products (`reached`'s `(cotangent, matrix)` pairs) take whole over
-    their joined depths, as `_input_cotangents` calls it: `(cotangent, matrix, form, route)`, `_gemm`'s first
-    product, its `form` and the route Mosaic GPU's launch takes it by (`_mosaic_route`, found unreported:
-    `_gemm` runs and reports it, the call selected once, row 8735), else None. Its forms, in turn: a paired
-    product's two, each matrix and each cotangent of one shape (`joined`, the matrix `paired`: a joined
-    product's contract, `mosaic_gpu.gmm`'s; row 6783); every product of some depth (a product of none adds
-    nothing, and its operand has no extent a TMA descriptor takes, c3b97e20f F4), in the portable program's
-    transpose order (`chained`: projections side by side of their own widths, `beside`, row 8282), its
-    derivation refusing depths of no whole steps (`mosaic_gpu.chained_refusal`). Cotangents of one dtype and
-    no gathered rows; elsewhere each product runs as before, the next adding it in its epilogue. `whole`,
-    whether a launch sees the operands whole (no automatic mesh axis splits them)."""
-    if options['gather'] is not None or len({d.dtype for d, _ in reached}) > 1:
-        return None
-    forms = []
-    if len(reached) == 2 and len({d.shape for d, _ in reached}) == len({w.shape for _, w in reached}) == 1:
-        (d, matrix), (d_paired, paired) = reached
-        forms.append((d, matrix, {'paired': paired, 'joined': d_paired}))
-    nonempty = [(d, matrix) for d, matrix in reached if d.shape[1]]
-    if len(nonempty) > 1:
-        (d, matrix), *rest = nonempty[::-1]
-        forms.append((d, matrix, {'chained': tuple(rest)}))
-    for d, matrix, form in forms:
-        route = _launch_route(d, matrix, form, group_sizes, dtype, prologue, options, whole)
-        if route:
-            return d, matrix, form, route
-    return None
-
-
-def _launch_route(d, matrix, form: dict, group_sizes, dtype, prologue, options: dict, whole: bool):
-    """The route Mosaic GPU's launch takes `d @ matrix` in `form` (`_one_launch`'s) by, as `_gemm` binds it
-    (`_mosaic_route`), else False."""
-    interpret = xla_products.interpreted(options['interpret_on_cpu'])
-    sizes = jnp.full((1,), d.shape[0], jnp.int32) if group_sizes is None else group_sizes
-    out = at_least_fp32(dtype) if prologue is not None else jnp.dtype(dtype)
-    call, product = _gemm_call(d, matrix, sizes, None, (), (), None, (), (), (out,), several=False,
-                               transpose_rhs=options['transpose_rhs'], interpret=interpret,
-                               precision=options['precision'], dense=options['dense'],
-                               paired=form.get('paired'), first=options['first'], gather=None, scatter=None,
-                               summed_as=(dtype,), joined=form.get('joined'), chained=form.get('chained', ()))
-    return _mosaic_route(call, product, whole)
-
-
-def _mosaic_route(call: tuple, product, whole: bool) -> generation.Route | Literal[False]:
-    """The route `grouped_matmul.GROUPED` selects Mosaic GPU's launch for `call` (`_gemm_call`'s: products
-    in one launch, `side_by_side`'s and `_one_launch`'s) of `product` by, its operands seen `whole`, decided
-    and reported nowhere (`selection.decided`: the dispatch that runs it publishes it), else False: another
-    kernel's, a refusal of a named kernel, or a pin the launch's own resolution refuses for the call
-    (`tuning.KernelOp.pin_refuses`: base review 2e4651b2e F1, a chain narrowed a 64-column pin to
-    16). Each is the products' decision to run apart, as before."""
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-    try:
-        route = selection.decided(grouped_matmul.GROUPED, case)
-    except selection.KernelRefused:
-        # A named kernel refusing the products in one launch: they run apart, each through its own call,
-        # where that refusal is reported if it refuses one.
-        return False
-    if route.kernel != grouped_matmul.MosaicGmm.name or _pin_refuses(call):
-        return False
-    return route
-
-
-def _pin_refuses(call: tuple) -> bool:
-    """Whether a pin of Mosaic GPU's launch refuses `call` (`_gemm_call`'s) as the launch resolves it
-    (`tuning.KernelOp.pin_refuses`): products one launch would take whole an optional form, whose refusal
-    runs them apart (base review 156a4595a F5); none where no pin is held."""
-    launch = grouped_matmul.MosaicGmm()
-    return launch.pin_refuses(launch.bind(*call[1], **call[2]))
-
-
-def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed_as: tuple,
-                  options: dict) -> bool:
-    """Whether `lhs @ rhs` with `hook` its epilogue over `sides` (`_added`'s prior product, a prologue's
-    pulled-back tiles) runs on the launch its plain product runs on (`grouped_matmul.GROUPED`'s choice, read
-    without reporting it: `selection.selected`), each the call `_gemm` makes of it (`_gemm_call`), its outputs
-    `outs` (the plain product's the first alone); options as `_gemm`'s (`_input_cotangents`'). A hooked call a
-    chosen kernel refuses keeps nothing (its plain products run apart, its hook in XLA). An fp32 product
-    asked above the default precision runs as its bf16 parts' launches, the hook the last part's
-    (`_gemm`'s `_in_parts`), so the launches asked about are those parts' (a wide cotangent's chained input
-    gradient, `_input_cotangents`)."""
-    interpret = xla_products.interpreted(options['interpret_on_cpu'])
-    group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes
-    if _part_counts(lhs.dtype, rhs.dtype, options['precision']) is not None:
-        lhs, rhs = lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16)
-    kernels = []
-    for epilogue, after, dtypes in ((None, (), outs[:1]), (hook, sides, outs)):
-        call, product = _gemm_call(lhs, rhs, group_sizes, None, (), (), epilogue, after,
-                                   (('rows', 'columns'),) * len(after), dtypes, several=len(dtypes) > 1,
-                                   transpose_rhs=options['transpose_rhs'], interpret=interpret,
-                                   precision=options['precision'], dense=options['dense'], paired=None,
-                                   first=options['first'], gather=options['gather'], scatter=None,
-                                   summed_as=summed_as)
-        whole = launched_whole(lhs, rhs, group_sizes, after, options['first'], options['gather'])
-        case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-        try:
-            kernels.append(selection.selected(grouped_matmul.GROUPED, case).name)
-        except selection.KernelRefused:
-            if epilogue is None:
-                raise
-            return False
-    return kernels[0] == kernels[1]
-
-
 def _kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arrays, prologue_axes, compute,
                      work, plain: dict):
     """A matrix's kernel gradient from its accumulator's cotangent `d_product`: the rows multiplied as the
@@ -2185,6 +2109,8 @@ def _kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arr
     stack's whose groups read its matrices from `plain['first']` (`_grouped`) is theirs there and zero at
     every other. Each operand's rows are read at its table of `plain['tables']` where given (`gemm_t`'s
     `gather`: a gathered product's tokens, `lhs` then the tokens, and a scattered product's cotangent)."""
+    from dew.nn.kernels.gemm_route import _prologue_keeps_launch
+
     tables = plain['tables']
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'gather': None if all(table is None for table in tables) else tables}
@@ -2209,62 +2135,10 @@ def _kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arr
                                                plain['first'], 0)
 
 
-def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
-                           options: dict) -> bool:
-    """Whether a kernel gradient with `prologue` on its rows runs on the launch its plain product runs on
-    (`grouped_matmul.GROUPED`'s choice, read without reporting it: `selection.selected`), each the call
-    `_gemm_t` makes of it (`grouped_matmul.tgmm_call`): where it does not (tcgen05's kernel gradient takes no
-    prologue), the rows are formed by XLA and the product is the plain one's (`_kernel_gradient`), never
-    XLA's program of the whole product."""
-    interpret = xla_products.interpreted(options['interpret_on_cpu'])
-    dense = group_sizes is None
-    sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
-    product = declared(lhs.dtype, options['precision'], outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
-    sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
-    kernels = []
-    for hooks, after in ((NO_HOOKS, ()),
-                         (Hooks(prologue, axes, prologue_broadcast=broadcast), sides)):
-        call = grouped_matmul.tgmm_call(lhs, rhs.astype(lhs.dtype), sizes, after, options['gather'],
-                                        out_dtype=out_dtype, hooks=hooks, interpret=interpret,
-                                        promoted=product.promoted, dense=dense)
-        case = grouped_matmul.grouped_case(*call, product=product,
-                                           whole=launched_whole(lhs, rhs, sizes, after, options['gather']))
-        try:
-            kernels.append(selection.selected(grouped_matmul.GROUPED, case).name)
-        except selection.KernelRefused:
-            if hooks is NO_HOOKS:
-                raise
-            return False
-    return kernels[0] == kernels[1]
-
-
-def _part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
-    """The bf16 parts each operand of a product is multiplied as on a family's launch, its operands' values
-    `lhs_dtype`'s and `rhs_dtype`'s: where the product is fp32's and asked whole above the default precision,
-    which the families' tensor cores multiply only in TF32, each operand's bf16 parts
-    (`product.bf16_part_count`: derived via `error.product_precision` for fp32, `product.parts` for 16-bit),
-    each pair's product exact and their sums fp32's (`_in_parts`); None where the product is the operands'
-    own (a 16-bit one's, an fp32 one at the default precision TF32's, a declared algorithm's a portable
-    route's)."""
-    if (jnp.promote_types(lhs_dtype, rhs_dtype) != jnp.float32
-            or asks_default_precision(precision, configured=True)
-            or not exact_products(precision, jnp.float32)):
-        return None
-    return bf16_part_count(lhs_dtype), bf16_part_count(rhs_dtype)
-
-
 def _in_dtype(prologue, dtype, rows, *sides):
     """`prologue` on widened `rows` read back in their own `dtype` (exact) and its result rounded there, as
     the portable program rounds a prologue's rows before a product in a wider dtype (`_gemm_t`)."""
     return prologue(rows.astype(dtype), *sides).astype(dtype)
-
-
-def _parts_launched(call: tuple, product, *, whole: bool) -> bool:
-    """Whether a launch of the template's or Triton's takes a call of an fp32 product's bf16 parts (`call`, a
-    part's, and its `product`) as the grouped selector chooses (`selection.selected`, unreported: each part's
-    own call reports its route): where XLA's program would run it instead, the fp32 product runs whole."""
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-    return selection.selected(grouped_matmul.GROUPED, case).name not in ('xla', grouped_matmul.APART.name)
 
 
 def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arrays, epilogue_axes, dtypes):
