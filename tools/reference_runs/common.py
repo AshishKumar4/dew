@@ -37,9 +37,9 @@ EVIDENCE = Path(os.environ.get(
     "REFERENCE_RUNS_DIR", Path.home() / ".cache/dew/verification-evidence/reference-runs"))
 
 
-# Dew's host-only records and target table, read without its backend import policy: the table's own fact types
-# (`dew.nn.kernels.multiprocessor`, which it imports) loaded first under their module's name, so its import reads
-# them and imports no package of Dew's.
+# Dew's host-only records and target table, read without its backend import policy: the table's own fact
+# types (`dew.nn.kernels.multiprocessor`, which it imports) loaded first under their module's name, so its
+# import reads them and imports no package of Dew's.
 loaded("dew.nn.kernels.multiprocessor", SOURCE / "nn/kernels/multiprocessor.py")
 gpu_target = loaded("dew_gpu_targets", SOURCE / "nn/kernels/generation.py").gpu_target
 if TYPE_CHECKING:
