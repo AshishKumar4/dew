@@ -540,8 +540,9 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
     registers a thread each at 64 x 256, read as both held); an mma.sync product's its accumulator's (row
     14187: an sm80 d128 forward's scores product read beside its accumulator); a layout cast's where its
     operand already holds the layout (`laid`: `to_layout` returns its fragments; a relayout, a
-    transposition's shuffles, holds both while it moves them); a warpgroup accumulator's read its ref's own
-    registers (`wgmma_accumulator_deref`: the fragments its products wrote, handed back)."""
+    transposition's shuffles, holds both while it moves them); a slice's, tiles of its operand's registers
+    (`FragmentedArray.__getitem__`); a warpgroup accumulator's read its ref's own registers
+    (`wgmma_accumulator_deref`: the fragments its products wrote, handed back)."""
     primitive = equation.primitive
     last = [atom for atom in equation.invars if isinstance(atom, jax_core.Var) and atom in dying]
     if primitive is gpu.wgmma_accumulator_deref_p:
@@ -551,6 +552,9 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
         # it reads that accumulator last.
         accumulator = equation.invars[0]
         return words(accumulator) if accumulator in last else 0
+    if primitive is lax.slice_p:
+        # A slice of tiles of its operand's registers (`FragmentedArray.__getitem__`), its operand read last.
+        return words(equation.outvars[0]) if equation.invars[0] in last else 0
     if primitive is gpu_core.layout_cast_p:
         # A cast to the layout its operand already holds is the operand (`to_layout` returns its fragments);
         # a relayout (a transposition's shuffles) holds both while it moves them.
@@ -967,7 +971,7 @@ class _Counting:
         allocated, self.allocated = self.allocated, 0
         own, root = self.owned(jaxpr, allocated)
         # The repeated reductions the lowering merges, which read nothing of their own.
-        merged = _rooted(equations, root)
+        merged = _rooted(equations, root, live)
 
         def owner(atom):
             return root.get(atom, atom)
@@ -1762,14 +1766,19 @@ _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, 
 where it leaves them unknown."""
 
 
-def _rooted(equations: Sequence, root: dict) -> set[int]:
+def _rooted(equations: Sequence, root: dict, live: Mapping) -> set[int]:
     """`root` (each value by the value whose registers it is, `_Counting.run`'s) taking `equations`' aliases'
-    outputs (`_ALIASES`: each its operand's), the outputs a scope or a call returns as its operands
+    outputs (`_ALIASES`: each its operand's), a slice's of an operand read elsewhere too (`live`: Mosaic GPU
+    slices tiles of a fragmented array's registers, `FragmentedArray.__getitem__`; one its operand's last
+    reader takes them in place, `_in_place`), the outputs a scope or a call returns as its operands
     (`_passed`) and the outputs of a reduction repeating an earlier one's (the earlier's, as the lowering's
     CSE merges them, `_computes`); the positions of those repeats, which read nothing of their own."""
     first_computed: dict = {}
     merged: set[int] = set()
     for at, equation in enumerate(equations):
+        if equation.primitive is lax.slice_p and isinstance(operand := equation.invars[0], jax_core.Var) \
+                and live[operand] > 1:
+            root[equation.outvars[0]] = root.get(operand, operand)
         if equation.primitive in _ALIASES:
             for variable, operand in zip(equation.outvars, equation.invars, strict=False):
                 if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
