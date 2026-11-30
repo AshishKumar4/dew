@@ -188,6 +188,19 @@ def pytest_pyfunc_call(pyfuncitem):
 
 
 @pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    if item.name != "test_a_run_whose_shapes_plan_their_copies_apart_steps_each_as_its_plan_reads":
+        yield
+        return
+    from test_hr_sgd_dump_probe import arm_dumps
+
+    with arm_dumps(item.module):
+        outcome = yield
+    if outcome.excinfo is None:
+        outcome.force_exception(AssertionError("probe: read the successful SGD arms' pass dumps"))
+
+
+@pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     """A test the gate fails reports its findings as data (`reference_error.Finding`), the JUnit property
     `gate_findings`, a JSON list of each finding's leaf, rule, measure (an infinite one `Infinity`) and
