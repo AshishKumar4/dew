@@ -284,7 +284,7 @@ class Architecture:
 
     issuers: tuple[str, ...]
     tensor_rates: Mapping[str, int] = dataclasses.field(default_factory=dict)
-    multiprocessor: Multiprocessor | None = Multiprocessor()
+    multiprocessor: Multiprocessor | None = dataclasses.field(default_factory=Multiprocessor)
     vector_per_clock: float | None = None
     exponentials_per_clock: float | None = None
     integer_per_clock: float | None = None

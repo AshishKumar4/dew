@@ -114,10 +114,10 @@ class Emitted:
                 return ending.combined([sum(corrected(role, each) for each in arm) for arm in ending.arms])
             # A loop's steps a program: its segment's share of its walk's (a causal walk's masked tiles, one
             # trip a program where its whole ones walk many: Train 1536's review, F3), else the walk's.
-            walked = each
-            loops = len(role.walks) // len(self.segments) if self.segments else 0
-            if loops and ending.walk is not None:
-                walked = each * self.segments[ending.walk // loops]
+            walked, segments = each, self.segments
+            loops = len(role.walks) // len(segments) if segments else 0
+            if segments and loops and ending.walk is not None:
+                walked = each * segments[ending.walk // loops]
             offset, per = ending.trips
             trips = (walked - offset) / per
             both = min(max(trips - 1.0, 0.0), 1.0)
