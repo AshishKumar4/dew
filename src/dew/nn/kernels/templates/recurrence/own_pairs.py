@@ -407,9 +407,9 @@ def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: 
                          held=_own_held(call, keys, len(products), anchors),
                          staging=staging, landing=landing, name=_named("recurrence_intra_own", products),
                          issues=anchors, reducing=anchors,
-                         # Persistent: its walk's carry, prologue and read each tile's
-                         # (`mosaic.Walk.persisted`).
-                         persistent=True,
+                         # A program a tile: persistent (its carry, prologue and read each tile's,
+                         # `mosaic.Walk.persisted`) it took an A100's Kimi forward 398 -> 414 us and a GH200's
+                         # no shorter (M-JS-330).
                          swizzles={name: resources.widest_swizzle(dtype, keys)
                                    for name, (_, dtype) in blocks.items()})(*inputs)
 
