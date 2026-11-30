@@ -1241,45 +1241,35 @@ def test_chunked_moments_handles_narrow_float16_and_bfloat16_inputs(dtype, mode)
     """Same-dtype float16 and bfloat16 inputs work in weighted, masked, and covariance chunked moments in
     both walk and merge modes, returning the input floating dtype and matching float64 truth (Check 1)."""
     from dew.algebra import moments
+    shape = (2, 16)  # Four tiles; two independent rows also check the last-axis reduction.
+
+    def same_dtype(out, _):
+        assert all(value.dtype == jnp.dtype(dtype) for value in jax.tree.leaves(out))
 
     def draw_weighted(seed):
         rng = np.random.default_rng([9041, seed])
-        return ((10.0 + rng.standard_normal((4, 32))).astype(dtype),
-                rng.uniform(0.25, 2.0, (4, 32)).astype(dtype))
+        return ((10.0 + rng.standard_normal(shape)).astype(dtype), rng.uniform(0.25, 2.0, shape).astype(dtype))
 
     def draw_masked(seed):
         rng = np.random.default_rng([9042, seed])
-        mask = rng.random((4, 32)) > 0.25
+        mask = rng.random(shape) > 0.25
         mask[:, 0] = True
-        return (10.0 + rng.standard_normal((4, 32))).astype(dtype), mask
+        return (10.0 + rng.standard_normal(shape)).astype(dtype), mask
 
     def draw_cov(seed):
         rng = np.random.default_rng([9043, seed])
-        return ((10.0 + rng.standard_normal((4, 32))).astype(dtype),
-                (-5.0 + rng.standard_normal((4, 32))).astype(dtype),
-                rng.uniform(0.25, 2.0, (4, 32)).astype(dtype))
+        return ((10.0 + rng.standard_normal(shape)).astype(dtype),
+                (-5.0 + rng.standard_normal(shape)).astype(dtype), rng.uniform(0.25, 2.0, shape).astype(dtype))
 
-    x0, w0 = draw_weighted(0)
-    mean_w, var_w = moments.chunked_moments(x0, w0, tile=8, mode=mode)
-    assert mean_w.dtype == jnp.dtype(dtype) and var_w.dtype == jnp.dtype(dtype)
-    assert_as_exact(
-        jax.jit(lambda x_, w_, kind=mode: moments.chunked_moments(x_, w_, tile=8, mode=kind)),
-        jax.jit(moments.weighted_moments), draw_weighted, f"narrow weighted {dtype} ({mode})", seeds=8)
-
-    xm0, m0 = draw_masked(0)
-    mean_m, var_m = moments.chunked_moments(xm0, m0, tile=8, mode=mode)
-    assert mean_m.dtype == jnp.dtype(dtype) and var_m.dtype == jnp.dtype(dtype)
-    assert_as_exact(
-        jax.jit(lambda x_, m_, kind=mode: moments.chunked_moments(x_, m_, tile=8, mode=kind)),
-        jax.jit(moments.masked_moments), draw_masked, f"narrow masked {dtype} ({mode})", seeds=8)
-
-    xc0, yc0, wc0 = draw_cov(0)
-    mx_c, my_c, cov_c = moments.chunked_covariance(xc0, yc0, wc0, tile=8, mode=mode)
-    assert mx_c.dtype == jnp.dtype(dtype) and my_c.dtype == jnp.dtype(dtype)
-    assert cov_c.dtype == jnp.dtype(dtype)
-    assert_as_exact(
-        jax.jit(lambda x_, y_, w_, kind=mode: moments.chunked_covariance(x_, y_, w_, tile=8, mode=kind)),
-        jax.jit(moments.weighted_covariance), draw_cov, f"narrow cov {dtype} ({mode})", seeds=8)
+    weighted = functools.partial(moments.chunked_moments, tile=4, mode=mode)
+    covariance = functools.partial(moments.chunked_covariance, tile=4, mode=mode)
+    for name, run, reference, draw in (
+        ("weighted", weighted, moments.weighted_moments, draw_weighted),
+        ("masked", weighted, moments.masked_moments, draw_masked),
+        ("covariance", covariance, moments.weighted_covariance, draw_cov),
+    ):
+        assert_as_exact(jax.jit(run), jax.jit(reference), draw,
+                        f"narrow {name} {dtype} ({mode})", seeds=8, held=same_dtype)
 
 
 def test_direct_weighted_broadcast_keeps_marginal_shapes_and_counts_each_weight_once():

@@ -1965,19 +1965,24 @@ def _scan_bf16_state_init(step):
     return scan_fn
 
 
+@jax.jit
+def forced_fla_delta(state, q, k, v, g, beta):
+    from dew.nn.kernels import recurrence, recurrence_chunk
+
+    return recurrence_chunk.chunk(
+        recurrence.Hooks(decay="scalar", delta=True),
+        recurrence_chunk.Chunk(
+            state=state, query=jnp.swapaxes(q, 0, 1), key=jnp.swapaxes(k, 0, 1),
+            value=jnp.swapaxes(v, 0, 1), log_decay=jnp.swapaxes(g, 0, 1),
+            beta=jnp.swapaxes(jax.nn.sigmoid(beta), 0, 1)), dtype=jnp.bfloat16)
+
+
 def _assert_fla_cancel_preserved(scan_fn, state, q, k, v, g, beta, *, token_idx: int, expected: float,
                                  fla_expected: float = 0.0):
     """Assert direct forced FLA rounds `token_idx` to `fla_expected` while `dew.jit(scan_fn)` preserves
     exact cancellation matching `jax.jit(scan_fn)` bit-for-bit."""
-    from dew.nn.kernels import recurrence, recurrence_chunk
-
     with generation.chosen(gated_delta_rule="fla"):
-        fla_out, _ = recurrence_chunk.chunk(
-            recurrence.Hooks(decay="scalar", delta=True),
-            recurrence_chunk.Chunk(
-                state=state, query=jnp.swapaxes(q, 0, 1), key=jnp.swapaxes(k, 0, 1),
-                value=jnp.swapaxes(v, 0, 1), log_decay=jnp.swapaxes(g, 0, 1),
-                beta=jnp.swapaxes(jax.nn.sigmoid(beta), 0, 1)), dtype=jnp.bfloat16)
+        fla_out, _ = forced_fla_delta(state, q, k, v, g, beta)
         assert float(np.asarray(fla_out, np.float32)[0, token_idx, 0, 0]) == fla_expected
         recognized, written, _ = recurrence_programs(scan_fn)
         ref_fin, ref_out = written(state, q, k, v, g, beta)
