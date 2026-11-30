@@ -1980,13 +1980,13 @@ def test_a_scan_unrolled_whole_carries_each_trips_layouts_in_turn():
         plgpu.Layout.WG_STRIDED((256,), vec_size=2).to_mgpu(), narrow.to_mgpu(), narrow.to_mgpu()]
 
 
-@pytest.mark.parametrize(("start", "requests"), [(0, 64), (2, 72), (None, (64 + 68 + 6 * 72) / 8)])
+@pytest.mark.parametrize(("start", "requests"), [(0, 64), (2, 72), (None, 72)])
 def test_an_atomic_adds_requests_read_its_views_origin_in_a_sector(start, requests):
     """A row of 256 fp32 words added atomically from the strided layout a load takes (two adjacent words a
     lane, a scalar add each) into a view of a 1-D buffer: at its start, 64 requests, eight a warp's
     instruction; two words in, 72, nine, its lanes' bytes reaching one sector more; at a start its program's
-    index sets (any word), the mean over the eight word offsets within a sector it may take, the programs'
-    starts sweeping them (`emission._view`, row 14289)."""
+    index sets (any word), the most of the eight word offsets within a sector it may take, 72, a bound
+    (`emission._view`, row 14289)."""
     row = jax.ShapeDtypeStruct((256,), jnp.float32)
 
     def body(x_ref, o_ref):
@@ -2000,6 +2000,26 @@ def test_an_atomic_adds_requests_read_its_views_origin_in_a_sector(start, reques
                  if "cost_estimate" in equation.params]
     with generation.assumed("sm90"):
         assert emission.work_of(kernel).global_reductions == requests
+
+
+def test_a_load_an_inlined_body_takes_holds_the_layout_its_arguments_state():
+    """A tile loaded and handed to an inlined body whose arguments state its layout (WGMMA) holds that
+    layout, as Mosaic GPU loads it, not the strided one a load nothing states takes (`provenance._stated`;
+    row 14289's review)."""
+    tile = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
+
+    def body(x_ref, o_ref):
+        loaded = x_ref[...]
+        plgpu.inline_mgpu(arg_types=(plgpu.Layout.WGMMA,))(lambda ctx, x: None)(loaded)
+        plgpu.atomic_add(o_ref, loaded.astype(jnp.float32))
+
+    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 128), jnp.float32), grid=(1,),
+                          grid_names=("programs",), compiler_params=plgpu.CompilerParams())
+    traced = jax.make_jaxpr(launch)(tile).jaxpr
+    loads = [equation.outvars[0] for equation in programs.equations(traced)
+             if equation.primitive.name == "get"]
+    laid = emission.layouts(traced)
+    assert loads and all(laid[each] == plgpu.Layout.WGMMA.to_mgpu() for each in loads)
 
 
 def test_an_inlined_bodys_results_hold_the_layouts_its_return_types_state():
