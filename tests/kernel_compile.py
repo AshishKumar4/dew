@@ -1197,8 +1197,8 @@ def _assembly(module: str, generation: str, build: str) -> Assembly:
         text, cubin = _ptxas_cubin(ptx, generation, RELOCATABLE, ptxas)
         return compile_evidence.Evidence(text, cubin, None if cubin is None else sass.sass_listing(cubin))
 
-    # What ptxas and nvdisasm say of it, kept by what decides it (`compile_evidence`): read where a run made it
-    # before, every check below reading it afresh.
+    # What ptxas and nvdisasm say of it, kept by what decides it (`compile_evidence`): read where a run made
+    # it before, every check below reading it afresh.
     text, cubin, listing = compile_evidence.evidence(
         compile_evidence.key(ptx, _arch(generation), RELOCATABLE, ptxas, disassembler), made)
     entry = PTX_ENTRY.search(ptx)
