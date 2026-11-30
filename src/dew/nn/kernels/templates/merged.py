@@ -438,7 +438,7 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
     # part's copy latency each, over a program's reads (its blocks read alike) and none of its stores. A
     # GH200's merge at one row, 8 and 16 slices of 64 channels, took 3.84 and 7.10 us (M-NA-20-gh200), its
     # device work priced 1.30 and 1.72 without them (FS-5274-LAT1).
-    waited = cost.Chain(copies=float(passes), copy_bytes=read_bytes / launched, stages=1)
+    waited = cost.Chain(whole_copies=float(passes), whole_copy_bytes=read_bytes / launched)
     # A Triton launch's measured slope a slot (`_triton_slot_steps`), the copies' path's alternative, not
     # added to its waits: the launches' measured growth holds both.
     slots = () if family is not None else (cost.Chain(span=_triton_slot_steps(total_slices)),)
