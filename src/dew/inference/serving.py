@@ -1198,10 +1198,15 @@ class Server:
         is cast to the served precision, so the compiled step keeps running
         without a recompile. The leaves are copied onto the served placement,
         so the caller may donate its buffers right after; `borrowed`, a leaf
-        already on that placement and in the served dtype is served as it is,
-        for a caller that holds the tree unchanged until the server is
-        released (an episode collector's cohort, run whole between its
-        trainer's updates, `dew.objectives.rl.EpisodeCollector`). Running rows keep
+        already on that placement and in the served dtype, laid out as the
+        served tree holds it, is served as it is, for a caller that holds the
+        tree unchanged until the server is released (an episode collector's
+        cohort, run whole between its trainer's updates,
+        `dew.objectives.rl.EpisodeCollector`): a tree held a layer at a time
+        over a served store holding its runs stacked (`tasks.resident`) has its
+        runs stacked into banks of the server's, its other leaves served as
+        they are, so a task's store (`placed`) is the one to hand over to share
+        its banks. Running rows keep
         their cache and draw their next token from the new weights, and
         prefix pages the old weights wrote are no longer shared. `reload` is
         not thread-safe against `step`, so the caller must serialize the two.

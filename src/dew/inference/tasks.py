@@ -64,11 +64,12 @@ from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmas
 from dew.interop.sources import SourceReference
 from dew.interop.weights import decoding_storage
 from dew.nn.backbones.layer_names import scanned_store
+from dew.nn.host_memory import on_host
 from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
 from dew.nn.kernels import generation
 from dew.nn.precision import Numerics
 from dew.nn.progress import END, Progress
-from dew.nn.projections import packed_owned, staged_owned
+from dew.nn.projections import packed_owned, staged_owned, training_split
 from dew.nn.protocols import Bounded, CacheCapacity, StatesVocabulary, TokenModel, logits_width, refuse_prefix
 from dew.sampling import decoding, vocabulary
 from dew.sampling.decoding import Stopping, id_row
@@ -1313,13 +1314,20 @@ def resident(model: nn.Module, variables: Variables) -> Variables:
     each step reads its runs where they lie, where a scanned run's layers were stacked into its bank at each
     call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). A host store's runs stack
     on the host, and the devices hold the one copy placed. A borrowed store already on the devices (a jitted
-    init's) keeps every array its caller holds: its runs' banks are the task's own, beside the rows they
-    stack, a copy that each scanned step otherwise made and dropped again (row 14305, M-IG-32: 3.26 times
-    the step, its concatenates of every run 5.8 ms of each Qwen3-30B-A3B-layer step), so no more memory than
-    a step held; its other leaves are read where they lie. A store that holds its runs stacked already (a
-    load's, `projections.staged_owned`; a trainer's) is read where it lies, never copied; a call that runs
-    the stack unrolled reads a stacked store's runs cut onto their layers (`decoder_stack.off_stages`)."""
+    init's) keeps every array its caller holds: its runs' banks are the returned store's own, beside the rows
+    they stack, a copy that each scanned step otherwise made and dropped again (row 14305, M-IG-32: 3.26
+    times the step, its concatenates of every run 5.8 ms of each Qwen3-30B-A3B-layer step), so no more
+    memory than a step held; its other leaves are read where they lie. The banks live as long as the store
+    that holds them (a task's `placed`): a server reloaded with the caller's layers stacks banks of its own
+    (`Server.reload`), where the task's store handed over is served where it lies. A store that holds its
+    runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split for training
+    (`projections.training_split`) and a store any of whose leaves its layout keeps in host memory
+    (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied; a call
+    that runs the stack unrolled reads a stacked store's runs cut onto their layers
+    (`decoder_stack.off_stages`)."""
     stored = decoding_storage(model, variables)
+    if training_split(stored) or on_host(stored):
+        return held(stored)
     scanned = scanned_store(model, stored)
     return held(stored if scanned is stored else packed_owned(model, scanned, banks=True))
 

@@ -3,8 +3,9 @@ layers a scanned stack reads stacked there as its one-stage scan reads it, stack
 placed, and one a task owns on the devices (a load's) at its load, through the host, and the cache its
 holders open so, which each step reads and writes where they lie (row 14219), drawing what the stack run
 unrolled draws over the same store; a store a task borrows on the devices a layer at a time has its runs
-stacked once beside the caller's arrays (row 14305), and the weights a released server's reload borrows are
-read where they lie."""
+stacked once beside the caller's arrays (row 14305), as a host-memory layout's and a training split's are
+not; the weights a released server's reload borrows are read where they lie where laid out as it holds
+them."""
 
 import jax
 import jax.numpy as jnp
@@ -203,10 +204,11 @@ def test_a_one_stage_fits_store_split_between_its_bank_and_layers_keeps_its_qkv_
 def test_a_released_server_reloads_weights_it_borrows_where_they_lie(stacked):
     """A released server reloaded with weights it borrows (`reload(..., borrowed=True)`, an episode
     collector's cohort's snapshot of its trainer's tree, held unchanged while the cohort is served) serves
-    each leaf already on its placement and in its dtype as it is, a store stacked as its scan reads it (a
-    one-stage fit's) its banks among them, never cut onto its layers and stacked again, where a reload of its
-    own places a copy of every leaf (train 1531's review: each later cohort copied its trainer's tree); both
-    draw alike."""
+    each leaf already on its placement and in its dtype, laid out as its store holds it, as it is: a store
+    stacked as its scan reads it (a one-stage fit's) every leaf, its banks among them, never cut onto its
+    layers and stacked again; a store a layer at a time the leaves outside its runs, its runs stacked into
+    banks of the server's (row 14305), where a reload of its own places a copy of every leaf (train 1531's
+    review: each later cohort copied its trainer's tree); both draw alike."""
     from dew.nn.backbones.layer_names import scanned_store
 
     model = attention_stack()
@@ -217,18 +219,25 @@ def test_a_released_server_reloads_weights_it_borrows_where_they_lie(stacked):
                           sampling=Sampling(temperature=0, eos_token_ids=None))
     trained = jax.tree.map(lambda leaf: leaf * 1.5, params)
 
-    def buffers(tree) -> set[int]:
-        return {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(tree)}
+    def buffers(tree) -> dict[str, int]:
+        return {jax.tree_util.keystr(path): leaf.unsafe_buffer_pointer()
+                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
 
-    shared, drawn = {}, {}
+    given = buffers(trained)
+    shared, banks, drawn = {}, {}, {}
     for borrowed in (True, False):
         server = Server.from_task(task, slots=2, capacity=128)
         server.release()
         server.reload(trained, borrowed=borrowed)
-        part = (lambda tree: tree["params"]["stages"]) if stacked else (lambda tree: tree)
-        shared[borrowed] = buffers(part(server.variables)) & buffers(part(trained))
+        served = buffers(server.variables)
+        shared[borrowed] = {path for path, pointer in served.items() if given.get(path) == pointer}
+        banks[borrowed] = {pointer for path, pointer in served.items() if "'stages'" in path}
         drawn[borrowed] = server([[3, 4, 5]], 5, key=3)
-    assert shared[True] and not shared[False], shared
+    outside = {path for path in given if "layers_" not in path}
+    assert not shared[False], shared
+    assert shared[True] == (set(given) if stacked else outside), shared
+    if not stacked:
+        assert banks[True] and not banks[True] & set(given.values()), banks
     for actual, expected in zip(drawn[True], drawn[False], strict=True):
         assert_same_generation(actual, expected)
 
@@ -292,26 +301,73 @@ def test_a_run_banked_beside_its_layers_rows_draws_what_its_layers_draw():
 def test_a_borrowed_store_on_the_devices_stacks_each_run_once_beside_its_callers_arrays():
     """A task over weights a jitted init left on the devices a layer at a time (borrowed) stacks each run its
     scan reads once, where its rows lie, into banks of its own (`tasks.resident`): every array its caller
-    holds stays whole, the leaves outside its runs read where they lie, and no decode step stacks a run of
-    its weights or states again, where each step had concatenated every run into a bank and dropped it (row
-    14305, M-IG-32: the step 3.26 times the unrolled one's at Qwen3-30B-A3B's layers); its scan draws what
-    the stack run unrolled draws over the same store."""
+    holds stays whole, each leaf outside its runs is the caller's at its path, and no decode step stacks a run
+    of its weights or states again, where each step had concatenated every run into a bank and dropped it
+    (row 14305, M-IG-32: the step 3.26 times the unrolled one's at Qwen3-30B-A3B's layers); its scan over the
+    banks draws what a task over the caller's own rows draws unrolled."""
     from dew.nn.backbones.layer_names import stacked_by_stage
     from dew.nn.kernels import generation
 
-    bound = hybrid_task(periodic_hybrid_model)
-    given = jax.tree.leaves(bound.variables)
+    model = periodic_hybrid_model()
+    init = jax.jit(lambda *args: nn.unbox(model.init(*args)))
+    params = init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+
+    def task() -> TextGeneration:
+        return TextGeneration(model, params, RunProcessor(Digits()),
+                              sampling=Sampling(temperature=0, eos_token_ids=EOS))
+
+    bound = task()
+    given = dict(jax.tree_util.tree_leaves_with_path(params))
     placed = bound.placed
-    outside = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(placed)
-               if "stages" not in jax.tree_util.keystr(path)]
-    assert stacked_by_stage(placed["params"]) and not any(leaf.is_deleted() for leaf in given)
-    assert outside and {id(leaf) for leaf in outside} <= {id(leaf) for leaf in given}
-    assert not (stacked := stacked_runs(bound.model, bound.variables, 4, held=placed)), stacked
+    outside = {path: leaf for path, leaf in jax.tree_util.tree_leaves_with_path(placed)
+               if "'stages'" not in jax.tree_util.keystr(path)}
+    assert stacked_by_stage(placed["params"]) and not any(leaf.is_deleted() for leaf in given.values())
+    assert outside and all(given.get(path) is leaf for path, leaf in outside.items()), list(outside)
+    assert not (stacked := stacked_runs(model, params, 4, held=placed)), stacked
     scanned = [bound(prompt, budget, key=index)
                for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
     with generation.chosen(layer_scan="plain"):
+        rows = task()
         for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
-            assert_same_draws(bound(prompt, budget, key=index), scanned[index])
+            assert_same_draws(rows(prompt, budget, key=index), scanned[index])
+
+
+def test_a_store_its_layout_banks_in_host_memory_is_read_where_it_lies():
+    """A store whose layout keeps its layers in host memory, a bank a layer (an unscanned stack's banks,
+    `dew.inference.banks`, each layer fetched as it is read), is read where it lies under a scanned stack
+    (`tasks.resident`): every leaf its layout placed, in host memory still, no run stacked onto the devices
+    beside it (row 14305's review: its rows would have stacked out of host memory)."""
+    from bank_support import SelectedReads, fixture, host_layout
+    from model_support import stacked as stacking
+
+    from dew.inference.banks import HeldBanks
+    from dew.inference.tasks import resident
+
+    with stacking(scanned=False):
+        model, variables, *_ = fixture("root")
+        (site,) = model.bank_sites(variables)
+        hosted = SelectedReads(HeldBanks(variables), model.bank_sites(variables)).place(
+            model, layout=host_layout(site))
+    with stacking(scanned=True):
+        placed = resident(model, hosted)
+    kinds = {jax.tree_util.keystr(path): leaf.sharding.memory_kind
+             for path, leaf in jax.tree_util.tree_leaves_with_path(hosted)}
+    assert "pinned_host" in kinds.values()
+    assert {jax.tree_util.keystr(path): leaf.sharding.memory_kind
+            for path, leaf in jax.tree_util.tree_leaves_with_path(placed)} == kinds
+
+
+def test_a_borrowed_training_split_stays_on_its_layers():
+    """A tree split for training (`dew.batch.freeze`: its frozen members held by their layers' paths in
+    `FROZEN`) served as it is held (`tasks.resident`, `projections.training_split`): no run of it stacked
+    into a bank its split would not keep, every leaf the caller's."""
+    from dew.batch import freeze
+    from dew.inference.tasks import resident
+
+    bound = hybrid_task(periodic_hybrid_model)
+    split = freeze(bound.variables, lambda path: not any(key.startswith("layers_") for key in path))
+    placed = resident(bound.model, split)
+    assert [id(leaf) for leaf in jax.tree.leaves(placed)] == [id(leaf) for leaf in jax.tree.leaves(split)]
 
 
 def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over():
