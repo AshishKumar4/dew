@@ -65,6 +65,37 @@ def test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu(name, target, monk
         model_flows.held_reference(flow, reference)
 
 
+@pytest.mark.parametrize("target", ["sm80", "sm90"])
+def test_a_packed_flow_takes_its_packed_experts_and_the_templates_attention_in_each_program(target,
+                                                                                           monkeypatch):
+    """The packed experts' flow (a user's sinks flow) takes, in each of its programs on an A100 and an
+    H100, whose kernels claim both, its experts' NVFP4 products and its attention off the reference path,
+    each independently of the other (row 14329); named onto the reference path for either, it holds
+    neither (`model_flows.held_routes`, train 1537's review: the flow's attention named back onto the
+    reference path passed)."""
+    flow = model_flows.flow_named("sinks, a user's")
+    assert isinstance(flow, model_flows.Flow) and flow.packed
+    monkeypatch.setenv("XLA_FLAGS", model_flows.flow_flags(flow))
+    programs = model_flows.programs_of(flow)
+    generic = model_flows.generic_kernels()
+    with generation.assumed(target), jax.default_matmul_precision(flow.precision):
+        found = {kind: _routes(programs[f"{kind} dew"]) for kind in flow.kinds}
+        claimed = model_flows.claimed(flow, found)
+        for kind in flow.kinds:
+            taken = {str(route.choice): set() for route in found[kind]}
+            for route in found[kind]:
+                taken[str(route.choice)].add(route.kernel)
+            for choice in ("attention", "nvfp4"):
+                assert choice in claimed[kind] and taken[choice] - generic[choice], (target, kind, taken)
+        reference = model_flows.reference_kernels()
+        for side in ({"attention": reference["attention"], "decode": reference["decode"]},
+                     {"nvfp4": reference["nvfp4"]}):
+            named = dataclasses.replace(flow, chosen={kind: {**flow.chosen.get(kind, {}), **side}
+                                                      for kind in flow.kinds})
+            with pytest.raises(model_flows.Unreached):
+                model_flows.held_routes(named, found, target)
+
+
 def test_a_training_step_on_the_templates_plain_jax_mainloop_does_not_reach_its_route(monkeypatch):
     """An attention flow whose training step took the plain-JAX mainloop in one pass, its backward, beside a
     GPU's own in the rest (the GPU's preferred mainloop turned down there, as one declining a call would),
