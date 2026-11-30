@@ -1049,7 +1049,7 @@ def memory_stored(call: Call, ref, value, i: int, row, column, bv: int, lands: d
     (`Call.memories`) at `row` and `column` of `ref`, each part through its own landing tile
     (`memory_landing`) and left in flight after `before()` (`walk_stores`), a store of its own: through one
     tile, a part's copy out waited for every store in flight before the next part was written there
-    (`mosaic.stored`), where the walk's stores overlap the next step's work (the states walk waiting each out
+    (`stores.stored`), where the walk's stores overlap the next step's work (the states walk waiting each out
     took 9.5% of its samples on an H100, SE-sass-h100-be7214123)."""
     memories = call.memories
     views = memories.views(ref, row, call.block, column, bv)

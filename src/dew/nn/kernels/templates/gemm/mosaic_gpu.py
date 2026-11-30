@@ -697,7 +697,7 @@ def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family,
     (workspace, ready, pairs), (first, gathered, slot), cta = partials, gathered, mosaic.cluster_index(pair)
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     family.fixed_up(accs[0], held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
-                    finished, firsts=firsts, slot=slot, exchange=store.exchange)
+                    finished, firsts=firsts, slot=slot, exchange=store.partials)
 
 
 def _stored_rows(group, part_row, rows: int, m: int, *, dense: bool, row_tile: int) -> tuple:
@@ -2048,7 +2048,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
                     lambda value: store(0, value, out_gmem, place), firsts=firsts, slot=slot,
-                    exchange=store.exchange)
+                    exchange=store.partials)
 
 
 def ragged_rows(m: int, *, prologue, k_major: bool) -> bool:
