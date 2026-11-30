@@ -662,6 +662,11 @@ def held_routes(flow: ModelFlow, found: Mapping[str, list], target: str) -> None
     generic = generic_kernels()
     native = claimed(flow, found)
     for kind, choices in flow.native.items():
+        if forced := sorted(choice for choice in choices
+                            if flow.chosen.get(kind, {}).get(choice) in generic.get(choice, ())):
+            # A route the flow is for that its own Dew arm names onto the reference path: no GPU's kernel
+            # would ever take it, so `claimed` reads no claim and the flow held nothing (train 1537's review).
+            raise Unreached(f"{flow.name}: its {kind} is for {forced} and names them onto the reference path")
         taken = {}
         for route in found[kind]:
             taken.setdefault(str(route.choice), set()).add(route.kernel)

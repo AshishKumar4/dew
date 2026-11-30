@@ -2056,14 +2056,23 @@ def _rules(spec: Quantization, training: bool) -> list:
 
 
 def _serving_parameters(parameters: Variables, shaped: Variables) -> Variables:
-    """Quantize one kernel at a time, retaining its host or device placement."""
+    """Quantize one kernel at a time, retaining its host or device placement. A parameter no rule quantizes
+    (its shape a plain array's) stays as given: a run's row read as it is read (`layer_names.StoredRow`) is
+    still that, read only where a rule quantizes it."""
+    from dew.nn.backbones.layer_names import StoredRow
+
     qwix = _qwix()
     shapes = flatten_dict(shaped)
     quantized = {}
     for path, parameter in flatten_dict(parameters).items():
-        host = isinstance(parameter, np.ndarray)
+        if isinstance(shapes[path], jax.ShapeDtypeStruct):
+            quantized[path] = parameter
+            continue
+        # A row read as it is read (`layer_names.StoredRow`) is where its bank is.
+        host = isinstance(parameter.bank if isinstance(parameter, StoredRow) else parameter, np.ndarray)
         converted = qwix.quantize_params(
-            {"weight": jnp.asarray(parameter) if host else parameter}, {"weight": shapes[path]})["weight"]
+            {"weight": parameter if isinstance(parameter, jax.Array) else jnp.asarray(parameter)},
+            {"weight": shapes[path]})["weight"]
         quantized[path] = jax.device_get(converted) if host else converted
         # Release a host kernel's device buffers before converting the next.
         del converted
@@ -2110,7 +2119,10 @@ def quantize_for_serving(model: nn.Module, variables: Variables, spec: Quantizat
                 scope.put_variable(collection, name, value)
         return served.clone(parent=scope)(*args, **kwargs)
 
-    _, abstracted = unboxed(abstract(core.init(initialized), jax.random.key(0), variables))
+    # A leaf read as it is read (a run's row, `layer_names.StoredRow`) is traced by its shape alone.
+    shapes = jax.tree.map(lambda leaf: leaf if isinstance(leaf, jax.Array | np.ndarray | np.generic)
+                          else jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
+    _, abstracted = unboxed(abstract(core.init(initialized), jax.random.key(0), shapes))
     parameters = _serving_parameters(variables["params"], abstracted["params"])
     return served, {**variables, "params": parameters}
 

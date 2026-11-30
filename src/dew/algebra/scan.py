@@ -36,6 +36,7 @@ Every other update or readout is refused, named.
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import functools
 import math
@@ -1927,9 +1928,12 @@ def _linear_tangent(primals, tangents, out, moved, pulled, joined=None):
     # 256 and -255.5 under a shared bf16 exponent summed in bf16 read 0, not 0.5, and float64 values 2^130
     # and -2^130 + 2^126 summed in fp32 read inf less inf, not 2^126 (train 1398's and a head review).
     work = jnp.promote_types(jnp.result_type(*primals), jnp.float32)
+    x64 = jax.config.x64_enabled
 
     def transposed(held, cotangent):
-        return tuple(pulled(held, index, cotangent.astype(work)).astype(work) for index in live)
+        # A wide partial sum may have been staged with x64 enabled locally around the forward.
+        with jax.enable_x64() if x64 and not jax.config.x64_enabled else contextlib.nullcontext():
+            return tuple(pulled(held, index, cotangent.astype(work)).astype(work) for index in live)
 
     moving = tuple(tangents[index].astype(work) for index in live)
     return generation.linear_map(applied, transposed, primals, moving)
@@ -1941,8 +1945,21 @@ def _decayed_terms(terms, exponent, *operands):
     work = jnp.promote_types(dtype, jnp.float32)
     # A partial sum can overflow in its storage dtype before the scale rescues it. Take it outside the
     # nonlinear rule, so JAX also transposes this reshard back to the original operand's cotangent type.
-    arrays = (sharding.resolved_sum(jnp.asarray(x).astype(work)) for x in (exponent, *operands))
-    return _decayed_products(terms, *arrays).astype(dtype)
+    inputs = (exponent, *operands)
+    wide = work == jnp.float32 and any(_wide_partial(x) for x in inputs)
+    with jax.enable_x64() if wide else contextlib.nullcontext():
+        lane = jnp.float64 if wide else work
+        arrays = (sharding.resolved_sum(jnp.asarray(x).astype(lane)) for x in inputs)
+        return _decayed_products(terms, *arrays).astype(dtype)
+
+
+def _wide_partial(value) -> bool:
+    """A float32 sum can exceed float32 before a following scale lowers it; float64 holds the collective."""
+    aval = jax.typeof(value)
+    if aval.dtype != jnp.float32:
+        return False
+    placed = sharding.explicit_placement(aval)
+    return placed is not None and bool(placed.spec.unreduced)
 
 
 def _decayed_terms_value(terms, exponent, *operands):

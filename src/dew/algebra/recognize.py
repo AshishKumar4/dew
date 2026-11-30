@@ -96,10 +96,10 @@ def recognized(jaxpr: jcore.Jaxpr, index: fusion.Index, families: Sequence[Famil
     a kernel of Dew's, written as that call (the module's account): `families` in order (`ATTENTION`,
     `RECURRENCES`, `NORMS`), an anchor's candidates in the order its family names them, the first equal one
     taken, no two regions sharing an equation nor one `held` (a product's epilogue's). Each region's choice
-    is held by its family, structure and constant values (`_HELD_REGIONS`), the body's recognition by its
-    key and its families, never their anchors alone (`_HELD_BODIES`). A body with no local unclaimed anchor
-    is answered before its key is built; nested control bodies are searched separately, not anchored at their
-    enclosing equation."""
+    is held by its family, structure and constant values (`_HELD_REGIONS`). A body's recognition is
+    shared by a key its rewrite already proved safe and by its families, never their anchors alone
+    (`_HELD_BODIES`). Without that key, discover candidates and reuse their region decisions directly.
+    Nested control bodies are searched separately, not anchored at their enclosing equation."""
     if _bound(jaxpr).isdisjoint(family.anchor for family in families):
         return []
     anchors = tuple(tuple(place for place, equation in enumerate(jaxpr.eqns)
@@ -108,7 +108,10 @@ def recognized(jaxpr: jcore.Jaxpr, index: fusion.Index, families: Sequence[Famil
     if not any(anchors):
         return []
     base = fusion.base_context() if _base is None else _base
-    key = (_keyed(jaxpr, index), held, tuple(map(_family_key, families)), fusion.choice_context_of(base))
+    body = terms.body_key(jaxpr, cached_only=True)
+    if body is None:
+        return _recognizing(jaxpr, index, held, families, anchors, _base=base)
+    key = (body, held, tuple(map(_family_key, families)), fusion.choice_context_of(base))
 
     def recognizing() -> list:
         return [_positioned(jaxpr, written)
@@ -118,25 +121,9 @@ def recognized(jaxpr: jcore.Jaxpr, index: fusion.Index, families: Sequence[Famil
 
 
 _HELD_BODIES: collections.OrderedDict[Hashable, Held[list]] = collections.OrderedDict()
-"""Each body's recognition by its structure, its constants and the context it was weighed in
-(`recognized`), positioned (`_positioned`), with the facts its regions' probes read
-(`_cache.holding`): every retrace of a step, and every layer body of one structure, recognized once,
-the latest `fusion.DECISIONS_HELD` held."""
-
-
-def _keyed(jaxpr: jcore.Jaxpr, index: fusion.Index) -> Hashable:
-    """`jaxpr`'s key (`_body_key`), built once a body however many family sets are asked of it (the
-    compile point asks attention's, then the norms'), held on its index."""
-    if index.key is None:
-        index.key = _body_key(jaxpr, index)
-    return index.key
-
-
-def _body_key(jaxpr: jcore.Jaxpr, index: fusion.Index) -> Hashable:
-    """A body's structure (`terms.jaxpr_digest` in-process) and its constants' values, which a call's static
-    arguments read (an epsilon, a mask)."""
-    held = tuple(_digest(index.consts[var]) if var in index.consts else None for var in jaxpr.constvars)
-    return terms.jaxpr_digest(jaxpr, in_process=True), held
+"""Recognitions by an already keyed body's structure, its families and the context it was weighed in,
+positioned (`_positioned`) and held with the facts its probes read. Recognition never keys an entire
+body on its own: unrelated nested calls can dominate hashing even for a body with no candidates."""
 
 
 def _positions(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, int]:

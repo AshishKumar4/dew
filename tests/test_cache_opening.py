@@ -13,7 +13,8 @@ from test_mixers import COMPRESSED, KIND_FIELDS, tiny
 
 from dew.inference.banks import HeldBanks
 from dew.nn.backbones.causal_transformer import LayerKind
-from dew.nn.backbones.decoder_stack import Loop, stacked_rows
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.layer_names import stacked_rows
 from dew.registry import mixers
 
 ROWS, PROMPT = 2, 4
@@ -127,11 +128,11 @@ period of attention and a delta net, which the stage's run holds by position of 
 
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize("case", STAGED)
-def test_a_stage_local_stores_cache_opens_a_layer_at_a_time_as_its_decode_opens_and_writes_it(case):
+def test_a_stage_local_stores_cache_opens_as_its_scan_reads_it_as_its_decode_opens_and_writes_it(case):
     """A scanned stack's one-stage state (`stage_sites`, `StackView.stage_form`), its runs stacked by stage
-    under `stages` and its layers' own scopes empty, opens its cache a layer at a time as its decode over
-    none opens it (the stack reads the store off its stages, `off_stages`) and as its prefill and step
-    leave it: each layer's spec read where its stage's run holds it, a periodic run's at its position."""
+    under `stages` and its layers' own scopes empty, opens its cache as its scan reads it, each run under its
+    name, as its decode over none opens it and as its prefill and step leave it (row 14219): each layer's
+    spec read where its stage's run holds it, a periodic run's at its position."""
     kind = "gated_delta_net" if case == "hybrid" else case
     fields, overrides = KINDS[kind]
     layer = {"mixer": mixers.build(kind, **fields), **overrides}
@@ -145,8 +146,19 @@ def test_a_stage_local_stores_cache_opens_a_layer_at_a_time_as_its_decode_opens_
     assert "stages" in held and not any(f"layers_{index}" in held for index in range(4)), list(held)
     cache = jax.eval_shape(lambda store: scanned.apply(store, ROWS, method="init_cache", mutable=["cache"]),
                            staged)[1]["cache"]
-    assert {f"layers_{index}" for index in range(4)} <= set(cache), list(cache)
+    assert set(site.view.bank_names()) <= set(cache), list(cache)
     assert_opens_as_it_decodes(scanned, staged)
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_loops_block_opens_its_cache_as_its_scan_reads_it_after_its_preludes_layer():
+    """A scanned looped stack over weights held a layer at a time, a prelude layer of its own before its
+    block's run, opens its block's cache as the scan reads it, under the run's name, as its decode over none
+    opens it after opening the prelude's layer, and as its prefill and step leave it (row 14219): the
+    block's opening reads what the cache holds of its own runs, not the prelude's entry."""
+    model = tiny(num_layers=6, max_seq_len=16, loop=Loop(2, layers=(1, 4)))
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, PROMPT), jnp.int32)))
+    assert_opens_as_it_decodes(model, variables)
 
 
 @pytest.mark.parametrize("kind", ["attention", "mla", "recurrent"])

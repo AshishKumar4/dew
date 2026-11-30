@@ -64,6 +64,7 @@ class Kernels:
     paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None
     qkv: Literal['apart', 'joined'] | None = None
     rms_norm: Literal['pallas', 'xla'] | None = None
+    router: Literal['fused', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
     short_conv: Literal['mosaic_gpu', 'xla'] | None = None
     sparse_attention: Literal['template', 'xla'] | None = None

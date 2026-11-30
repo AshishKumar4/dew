@@ -22,6 +22,7 @@ splits back into its members each in the collection it was in.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypeGuard
@@ -32,7 +33,7 @@ import numpy as np
 from flax import linen as nn
 from flax.core import FrozenDict, freeze, unfreeze
 from flax.traverse_util import flatten_dict, unflatten_dict
-from jax.sharding import make_single_device_sharding
+from jax.sharding import NamedSharding, PartitionSpec, is_single_device_sharding, make_single_device_sharding
 
 from dew.batch import FROZEN, PACKED_FROZEN, Variables, merge, select, thaw, under
 from dew.nn.protocols import Adapted, ProjectionGroup, Serving
@@ -126,27 +127,46 @@ def _quantization(model: nn.Module | Serving) -> Quantization | None:
     return layer._dew_quantization if isinstance(layer, QuantizedClass) else None
 
 
-def _selected_alike(spec: Quantization | None, group: ProjectionGroup) -> bool:
+def _selected_alike(spec: Quantization | None, group: ProjectionGroup,
+                    sites: Sequence[tuple[str, ...]]) -> bool:
     """Whether `spec`'s rules select a group's packed site and its members alike (one rule, or none, for
-    all of them), so the group computes the same packed or apart; any group where nothing quantizes."""
+    all of them) at each of its `sites`, the module paths its layers run it at (`_declared_sites`), so the
+    group computes the same packed or apart; any group where nothing quantizes."""
     if spec is None:
         return True
-    return len({spec.rule_for((*group.path, name)) for name in (*group.members, group.packed)}) == 1
+    return all(len({spec.rule_for((*site, name)) for name in (*group.members, group.packed)}) == 1
+               for site in sites)
 
 
-def _projection_groups(model: nn.Module, variables: dict) -> tuple[ProjectionGroup, ...]:
-    """`projection_groups` over a tree of plain dicts, which reading costs no copy."""
+def _projection_groups(model: nn.Module, variables: dict, *, banks: bool = False
+                       ) -> tuple[ProjectionGroup, ...]:
+    """`projection_groups` over a tree of plain dicts, which reading costs no copy; with `banks`, of the runs
+    it holds stacked by stage alone, no other group's values read."""
     if not _declares(model):
         return ()
     spec = _quantization(model)
-    return tuple(group for group in _declared(model, variables)
-                 if _concatenates(variables, group) and _selected_alike(spec, group))
+    return tuple(group for group, sites in _declared_sites(model, variables)
+                 if (not banks or 'stages' in group.path) and _concatenates(variables, group)
+                 and _selected_alike(spec, group, sites))
 
 
 def _declared(model: Serving, variables: Variables) -> tuple[ProjectionGroup, ...]:
+    """`model.inference_projection_groups` over `variables` (`_declared_sites`), each group where
+    `variables` hold it."""
+    return tuple(group for group, _ in _declared_sites(model, variables))
+
+
+def _declared_sites(model: Serving, variables: Variables
+                    ) -> tuple[tuple[ProjectionGroup, tuple[tuple[str, ...], ...]], ...]:
     """`model.inference_projection_groups` over `variables`, once per model and tree shape: the
     groups read which parameters the layers hold, never their values (`Serving`), and binding a
-    model to find them took 50 ms of each generate call on a 28-layer decoder."""
+    model to find them took 50 ms of each generate call on a 28-layer decoder. Each group comes beside
+    the module paths its layers run it at, which a quantization's rules select by (`_selected_alike`):
+    its own path for a store held a layer at a time; for a store that holds its runs stacked on one
+    stage (`layer_names.scanned_store`) the group declared over its layers is held at the path its run's
+    bank holds it (`layer_names.held_at`), once a run, beside each of the run's layers' paths: packed
+    there, every layer of the run is packed at once, so each must pack alike. A run whose layers hold the
+    group on their own entries is read there; one split between the bank and the layers declares none."""
     leaves, structure = jax.tree.flatten(variables)
     return _declared_over(model, (structure, tuple(
         (np.shape(leaf), leaf.dtype if isinstance(leaf, (jax.Array, np.ndarray)) else jnp.result_type(leaf))
@@ -158,10 +178,39 @@ _Signature = tuple[jax.tree_util.PyTreeDef, tuple[tuple[tuple[int, ...], np.dtyp
 
 
 @functools.lru_cache(maxsize=32)
-def _declared_over(model: Serving, signature: _Signature) -> tuple[ProjectionGroup, ...]:
+def _declared_over(model: Serving, signature: _Signature
+                   ) -> tuple[tuple[ProjectionGroup, tuple[tuple[str, ...], ...]], ...]:
+    from dew.nn.backbones.layer_names import held_at, stored_layers
+
     structure, shapes = signature
-    return tuple(model.inference_projection_groups(jax.tree.unflatten(
-        structure, [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in shapes])))
+    tree = jax.tree.unflatten(structure, [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in shapes])
+    held = held_at(model, tree)
+    if held is None:
+        return tuple((group, (group.path,)) for group in model.inference_projection_groups(tree))
+    layered = jax.eval_shape(lambda tree: stored_layers(model, tree), tree)
+    groups = model.inference_projection_groups(layered)
+
+    def holds(path: tuple[str, ...], group: ProjectionGroup) -> bool:
+        return any(member in _node(tree, collection, path) for collection in ("params", QUANTIZATION)
+                   for member in group.members)
+
+    # Where a run holds each layer's group: in its bank, on the layer's own entry, or split between them (a
+    # one-stage fit's trained kernels in the bank beside its frozen biases on the layer, or the reverse). A
+    # group packs where every one of its run's layers holds it whole in one place; a split one packs
+    # nowhere, where it packed a member's fields apart from the rest, which a biased layer reads with no bias.
+    places: dict[tuple[tuple[str, ...], str], set[str]] = {}
+    for group in groups:
+        if held(group.path) != group.path:
+            banked, local = holds(held(group.path), group), holds(group.path, group)
+            places.setdefault((held(group.path), group.packed), set()).add(
+                "split" if banked and local else "local" if local else "bank")
+    sites: dict[ProjectionGroup, list[tuple[str, ...]]] = {}
+    for group in groups:
+        place = places.get((held(group.path), group.packed), {"local"})
+        if len(place) == 1 and place != {"split"}:
+            path = held(group.path) if place == {"bank"} else group.path
+            sites.setdefault(dataclasses.replace(group, path=path), []).append(group.path)
+    return tuple((group, tuple(paths)) for group, paths in sites.items())
 
 
 def pack_projections(variables: Variables, groups: Sequence[ProjectionGroup]) -> Variables:
@@ -195,35 +244,81 @@ def _concatenated(leaves: Sequence[_Array]) -> _Array:
     return jnp.concatenate(leaves, axis=-1)
 
 
-def _handed_over(leaves: Sequence[_Array]) -> _Array:
-    """`leaves`, members their caller gives up, concatenated on their last axis through the host:
-    each process reads its devices' shards of every member (one read for each distinct shard),
-    frees the members' device buffers, and places each packed shard on its device, in the members'
-    memory space. The devices never hold a member and the packed leaf at once, and the packed shard
-    takes the space its members freed, where concatenating on the device left the allocator holding
-    0.15 GiB the arrays did not on an A100 for Qwen3-0.6B (IG818-routes-ab-2). The members share one
-    placement that leaves their last axis whole (`_placed_alike`), so each packed shard is its
-    members' shards side by side. Host leaves concatenate on the host."""
-    first = leaves[0]
-    if not isinstance(first, jax.Array):
-        return _concatenated(leaves)
-    sharding = first.sharding
-    shards = [{shard.device: shard for shard in leaf.addressable_shards}
-              for leaf in leaves if isinstance(leaf, jax.Array)]
+def _through_host(leaves: Sequence[jax.Array], joined: Callable[[list[np.ndarray]], np.ndarray],
+                  shape: tuple[int, ...], sharding: jax.sharding.Sharding) -> jax.Array:
+    """`leaves`, device arrays their caller gives up, placed alike, joined through the host into one leaf of
+    `shape` at `sharding`: each process reads its devices' shards of every leaf (one read for each distinct
+    shard), frees the leaves' device buffers, and places each device's joined shard (`joined` of the
+    leaves' shards there) on it, in the leaves' memory space. The devices never hold a leaf and the joined
+    one at once, and the joined shard takes the space its leaves freed, where joining on the device left
+    the allocator holding 0.15 GiB the arrays did not on an A100 for Qwen3-0.6B (IG818-routes-ab-2).
+    `sharding` holds each device's joined shard where the leaves' shards were."""
+    shards = [{shard.device: shard for shard in leaf.addressable_shards} for leaf in leaves]
     read: dict[tuple[tuple[int | None, ...], ...], np.ndarray] = {}
     placed = {}
     for device, shard in shards[0].items():
         index = tuple((part.start, part.stop, part.step) for part in shard.index)
         if index not in read:
-            read[index] = np.concatenate([np.asarray(member[device].data) for member in shards], axis=-1)
+            read[index] = joined([np.asarray(member[device].data) for member in shards])
         placed[device] = read[index]
     for leaf in leaves:
-        if isinstance(leaf, jax.Array):
-            leaf.delete()
-    shape = (*first.shape[:-1], sum(np.shape(leaf)[-1] for leaf in leaves))
+        leaf.delete()
     return jax.make_array_from_single_device_arrays(shape, sharding, [
-        jax.device_put(columns, make_single_device_sharding(device, memory_kind=sharding.memory_kind))
-        for device, columns in placed.items()], dtype=first.dtype)
+        jax.device_put(part, make_single_device_sharding(device, memory_kind=sharding.memory_kind))
+        for device, part in placed.items()], dtype=leaves[0].dtype)
+
+
+def _handed_over(leaves: Sequence[_Array]) -> _Array:
+    """`leaves`, members their caller gives up, concatenated on their last axis through the host
+    (`_through_host`), the packed leaf at their placement: they share one that leaves their last axis
+    whole (`_placed_alike`), so each packed shard is its members' shards side by side. Host leaves, and a
+    group of host and device members, concatenate on the host (`_concatenated`)."""
+    arrays = [leaf for leaf in leaves if isinstance(leaf, jax.Array)]
+    if len(arrays) != len(leaves):
+        return _concatenated(leaves)
+    first = arrays[0]
+    return _through_host(arrays, functools.partial(np.concatenate, axis=-1),
+                         (*first.shape[:-1], sum(leaf.shape[-1] for leaf in arrays)), first.sharding)
+
+
+def _handed_rows(rows: Sequence, shape: tuple[int, ...]):
+    """A run's rows (`StackView.stage_form`'s order) stacked into one leaf whose leading `shape` they fill,
+    each row a device array its caller gives up (an owned load's layer, a quantization's new row): through
+    the host (`_through_host`), each row freed as the stacked leaf is placed, so the devices hold one copy
+    of the run throughout, at the rows' placement past the stack. A bank's rows read as they are read
+    (`StoredRow`), all of them in its order, are that bank, which another tree holds; some of them stack
+    on its devices, and host rows on the host (`layer_names.stacked_rows`). Rows placed apart are refused,
+    as a trainer refuses them: a scan reads a run's layers alike."""
+    from dew.nn.backbones.layer_names import StoredRow, stacked_rows
+
+    first = rows[0]
+    if all(isinstance(row, StoredRow) for row in rows):
+        bank = first.bank
+        if (all(row.bank is bank for row in rows) and tuple(np.shape(bank)[:len(shape)]) == shape
+                and [row.index for row in rows] == list(np.ndindex(*shape))):
+            return bank
+        return stacked_rows([jnp.asarray(row) for row in rows], shape)
+    if not all(isinstance(row, jax.Array) for row in rows):
+        return stacked_rows(rows, shape)
+    sharding = first.sharding
+    apart = next((row.sharding for row in rows if row.sharding != sharding), None)
+    if apart is not None:
+        raise ValueError(f"a run's layers are placed apart ({sharding} and {apart}), and its scan reads them "
+                         "stacked as one; place a run's layers alike")
+    return _through_host(list(rows), lambda parts: np.stack(parts).reshape((*shape, *parts[0].shape)),
+                         (*shape, *first.shape), _leading_whole(sharding, len(shape)))
+
+
+def _leading_whole(sharding: jax.sharding.Sharding, count: int) -> jax.sharding.Sharding:
+    """`sharding` with `count` leading dimensions it leaves whole before its own: a run's stacked leaf's
+    placement from its rows' (`_handed_rows`)."""
+    if is_single_device_sharding(sharding):
+        return sharding
+    if isinstance(sharding, NamedSharding):
+        return NamedSharding(sharding.mesh, PartitionSpec(*(None,) * count, *sharding.spec),
+                             memory_kind=sharding.memory_kind)
+    raise TypeError(f"a run's rows placed by {type(sharding).__name__} stack under no stated placement; "
+                    "place them on a mesh (NamedSharding) or one device")
 
 
 def _joined(variables: Variables, groups: Sequence[ProjectionGroup],
@@ -268,50 +363,119 @@ def _packed_leaf(leaves: Sequence[_Array | jax.ShapeDtypeStruct],
     return join(arrays)
 
 
-def pending(model: nn.Module, variables: Variables) -> tuple[ProjectionGroup, ...]:
+def pending(model: nn.Module, variables: Variables, *, banks: bool = False) -> tuple[ProjectionGroup, ...]:
     """The groups `model` reads packed that `variables` hold unpacked and can pack
     (`projection_groups`), compared on these concrete values: what a generation over a borrowed
-    tree, a live objective's, packs inside its compiled call (`packed_in_call`). A stage-local run's
-    store, which the call cuts onto its layers first (`stored_layers`), is compared as that cut, by
-    its shapes alone: the call lays the packed leaves out."""
-    from dew.nn.backbones.layer_names import stage_count, stored_layers
-
+    tree, a live objective's, packs inside its compiled call (`packed_in_call`), in the form that call
+    packs it in (`_unstaged`): a store stacked over a pipeline's stages, which the call cuts onto its
+    layers first, compared as that cut, by its shapes alone (the call lays the packed leaves out); a
+    store held as one stage's scan reads it, at its runs' banks (`layer_names.held_at`). With `banks`,
+    the groups of its runs' banks alone (`packed_owned`'s)."""
     variables = unfreeze(dict(variables))
-    if stage_count(variables) > 1:
-        variables = unfreeze(dict(jax.eval_shape(lambda tree: stored_layers(model, tree), variables)))
-    return tuple(group for group in _projection_groups(model, variables)
+    if _cut(variables):
+        variables = unfreeze(dict(jax.eval_shape(functools.partial(_unstaged, model), variables)))
+    return tuple(group for group in _projection_groups(model, variables, banks=banks)
                  if group.packed not in _node(variables, "params", group.path))
 
 
-def packed_in_call(variables: Variables, groups: Sequence[ProjectionGroup]) -> Variables:
-    """`variables` with `groups` (`pending`'s) packed inside a compiled call, before its decode
-    loop: once per call, from the weights it is handed, the packed copy freed when it returns, so
-    a live objective's generation reads its current state packed without holding a second copy.
-    The packed tree is held as written (`optimization_barrier`), so the loop reads packed kernels,
-    not a concatenation XLA could fuse into the products inside it."""
-    return jax.lax.optimization_barrier(_joined(variables, groups)) if groups else variables
+def _cut(variables: Variables) -> bool:
+    """Whether a generation cuts `variables` onto their stored layers before it packs and reads them
+    (`_unstaged`): a store stacked over a pipeline's stages, which no mesh of the call pipelines. A store
+    held as one stage's scan reads it is read where it lies."""
+    from dew.nn.backbones.layer_names import stage_count
+
+    return stage_count(variables) > 1
 
 
-def packed_owned(model: nn.Module, variables: Variables) -> Variables:
+def _unstaged(model: nn.Module, variables: Variables) -> Variables:
+    """`variables` as a generation packs and reads them (`pending`, `packed_in_call`): cut onto their
+    stored layers where it cuts them (`_cut`, `stored_layers`), else as they are."""
+    from dew.nn.backbones.layer_names import stored_layers
+
+    return stored_layers(model, variables) if _cut(variables) else variables
+
+
+def packed_in_call(model: nn.Module, variables: Variables,
+                   groups: Sequence[ProjectionGroup]) -> Variables:
+    """`variables` with `groups` (`pending`'s over them) packed inside a compiled call, before its decode
+    loop, in the form `pending` compared them in (`_unstaged`): once per call, from the weights it is
+    handed, the packed copy freed when it returns, so a live objective's generation reads its current
+    state packed without holding a second copy. The packed tree is held as written
+    (`optimization_barrier`), so the loop reads packed kernels, not a concatenation XLA could fuse into
+    the products inside it."""
+    if not groups:
+        return variables
+    return jax.lax.optimization_barrier(_joined(_unstaged(model, variables), groups))
+
+
+def packed_owned(model: nn.Module, variables: Variables, *, banks: bool = False) -> Variables:
     """`variables`, a tree its caller owns and gives up (a source's or a saved run's placed
     weights), with its groups packed one at a time through the host (`_handed_over`): each packed
     kernel and bias placed where its members were (`_placed_alike`), the members' buffers freed
     first, so the devices hold one copy of the weights throughout. A host tree packs on the host,
-    and a tree split for training packs as its whole tree does (`_frozen_packed`)."""
+    and a tree split for training packs as its whole tree does (`_frozen_packed`). With `banks`, the
+    tree's caller owns the banks of the runs it holds stacked by stage alone (`layer_names.scanned_store`'s,
+    a decode's resident store, `dew.inference.tasks.resident`), whose groups pack, every layer of a run at
+    once; a layer held apart keeps the arrays it borrows, which a call packs (`pending`). A text task's
+    load stacks its runs after (`staged_owned`)."""
     whole = thaw(variables)
-    groups = pending(model, whole)
+    groups = pending(model, whole, banks=banks)
     frozen, flags = _frozen_packed(_frozen_leaves(variables), whole, groups)
     return _held_apart(_joined(whole, groups, _handed_over), frozen, {**_flags(variables), **flags})
+
+
+def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None) -> Variables:
+    """`variables`, a tree its caller owns and gives up, with each run `model`'s scan on one stage reads
+    stacked by stage as that scan reads it in place (`layer_names.scanned_store`), through the host
+    (`_handed_rows`): each run's rows freed as its bank is placed, so the devices hold one copy of the
+    weights throughout and no call stacks a run again (row 14219: a decode over a store held a layer at a
+    time stacked every run into its bank each step). A bank's rows read as they are read (`StoredRow`),
+    which a quantization leaves as stored, are that bank again; one no run stacks is read where its bank
+    lies (`layer_names.materialized`). A leaf of `borrowed` (the tree a quantization reads, which its
+    task keeps) is never given up: a run holding one stacks where it lies (`layer_names.stacked_rows`). A
+    tree split for training (`dew.batch.freeze`) stays on its layers, its frozen members and their flags
+    held by a layer's paths; a task reads its tree whole (`thaw`) and stacks that."""
+    from dew.nn.backbones.layer_names import materialized, scanned_store, stacked_rows
+
+    if training_split(variables):
+        return materialized(variables)
+    kept = frozenset() if borrowed is None else frozenset(map(id, jax.tree.leaves(borrowed)))
+
+    def stack(rows: Sequence, shape: tuple[int, ...]):
+        borrows = any(id(row) in kept for row in rows)
+        return stacked_rows(rows, shape) if borrows else _handed_rows(rows, shape)
+
+    return materialized(scanned_store(model, variables, stack=stack))
+
+
+def training_split(variables: Variables) -> bool:
+    """Whether `variables` are a tree split for training (`dew.batch.freeze`, `PACKED_FROZEN`'s flags): its
+    frozen members and their flags held by a layer's paths, which a run's bank would not keep, so it stays
+    on its layers (`staged_owned`, `dew.inference.tasks.resident`). Read off its collections, as `thaw` reads
+    it, no flag's value fetched."""
+    return bool(variables.get(FROZEN)) or bool(variables.get(PACKED_FROZEN))
 
 
 def _held_packed(model: nn.Module, variables: Variables) -> tuple[ProjectionGroup, ...]:
     """The groups `model` declares (`Serving`) that `variables` hold packed: what the tree stores,
     whatever a quantization would now let `projection_groups` pack anew. An adapted model's tree
     holds none (`_declares`)."""
+    return tuple(group for group, _ in _held_sites(model, variables))
+
+
+def holds_packed(model: nn.Module, variables: Variables) -> bool:
+    """Whether `variables` hold a group `model` declares packed (`_held_packed`), read off their structure
+    and shapes alone."""
+    return bool(_held_sites(model, variables))
+
+
+def _held_sites(model: nn.Module, variables: Variables
+                ) -> tuple[tuple[ProjectionGroup, tuple[tuple[str, ...], ...]], ...]:
+    """`_held_packed`'s groups, each beside the module paths its layers run it at (`_declared_sites`)."""
     if not _declares(model):
         return ()
     variables = unfreeze(dict(variables))
-    return tuple(group for group in _declared(model, variables)
+    return tuple((group, sites) for group, sites in _declared_sites(model, variables)
                  if group.packed in _node(variables, "params", group.path))
 
 
@@ -365,12 +529,12 @@ def unpacked(model: nn.Module, variables: Variables) -> Variables:
     spec = _quantization(model)
     whole = thaw(variables)
 
-    def splits(group: ProjectionGroup) -> bool:
+    def splits(group: ProjectionGroup, sites: Sequence[tuple[str, ...]]) -> bool:
         stored = _node(whole, "params", group.path)[group.packed].values()
         plain = all(isinstance(leaf, (jax.Array, np.ndarray)) for leaf in stored)
-        return plain or spec is None or spec.weight_only or _selected_alike(spec, group)
+        return plain or spec is None or spec.weight_only or _selected_alike(spec, group, sites)
 
-    groups = tuple(group for group in _held_packed(model, whole) if splits(group))
+    groups = tuple(group for group, sites in _held_sites(model, whole) if splits(group, sites))
     if not groups:
         return variables
     # A packed leaf an export reads as a bank's row (`stored_layers`), or decodes as it reads it
@@ -384,6 +548,18 @@ def unpacked(model: nn.Module, variables: Variables) -> Variables:
     split = _held_apart(_split(whole, groups, parts), _frozen_split(variables, groups),
                         _flags(variables, groups))
     return freeze(split) if isinstance(variables, FrozenDict) else split
+
+
+def model_tree(model: nn.Module, variables: Variables) -> Variables:
+    """`variables` as the model's own tree, a trainer's split of it kept: each layer's weights under its own
+    name (`layer_names.stored_layers`) and each group held packed split into its members (`unpacked`). What a
+    reader by the model's own names reads of a loaded task's store, which holds each run its decode scans
+    stacked by stage and its groups packed (`staged_owned`, `packed_owned`, row 14219): an adapter's
+    bindings and base (`dew.lora`), a check of the weights a load holds (train 1536: a task's store read by
+    its layers' names after theme 96 stacked it). A tree held so already is itself."""
+    from dew.nn.backbones.layer_names import stored_layers
+
+    return unpacked(model, stored_layers(model, variables))
 
 
 def inference_projections(model: nn.Module, variables: Variables) -> Variables:
