@@ -40,6 +40,21 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> dict:
     return {var: layout.layout if isinstance(layout, _Default) else layout for var, layout in found.items()}
 
 
+def indexed(jaxpr, elementwise: frozenset) -> frozenset:
+    """The arrays of a kernel's body (`jaxpr`, its nested bodies' too) its threads' places and constants alone
+    decide: an `iota`'s, a scalar's or a constant's broadcast, and the `elementwise` operations over those and
+    scalars (a causal mask's coordinates and its comparisons with a row's bound), which ptxas holds as each
+    register's constant beside a thread's few lane terms, no array of registers (`emission._words`)."""
+    held: set = set()
+    for equation in programs.equations(jaxpr):
+        primitive = equation.primitive
+        operands = [atom for atom in equation.invars if isinstance(atom, jax_core.Var)]
+        scalar = all(not getattr(atom.aval, "shape", ()) or atom in held for atom in operands)
+        if primitive is lax.iota_p or (primitive in (lax.broadcast_in_dim_p, *elementwise) and scalar):
+            held.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
+    return frozenset(held)
+
+
 def _stated(jaxpr) -> dict:
     """Each value an inlined Mosaic GPU body (`inline_mgpu`) takes as an operand of a layout its arguments
     state, that layout (its own, a load's that feeds it directly), through every nested body
