@@ -182,13 +182,18 @@ def rewritten_program(closed: jcore.Jaxpr, *, saturation: Saturation) -> jcore.J
         fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
-class _Scope(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class _Scope:
     """Pass-scoped keys computed once outside `shard_map` contexts (`_passed`, `_within`)."""
 
     deriving: Hashable
     kernels_key: Hashable
     fusion_base: tuple[Hashable, Hashable] | None
-    structural_safe: bool
+
+    @functools.cached_property
+    def structural_safe(self) -> bool:
+        """Walk the context only if a body actually tries cross-trace reuse."""
+        return not _holds_retained_object(self.fusion_base)
 
 
 def _holds_retained_object(value) -> bool:
@@ -224,7 +229,7 @@ def _scope_for(accurate: bool, saturation: Saturation, kernels: bool) -> _Scope:
     """Compute derivation and kernel-choice keys once for the current trace and mesh context."""
     deriving = _deriving(accurate, saturation)
     if not kernels:
-        return _Scope(deriving, None, None, structural_safe=True)
+        return _Scope(deriving, None, None)
     from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS
     from dew._devices import deterministic_ops_requested
 
@@ -234,7 +239,7 @@ def _scope_for(accurate: bool, saturation: Saturation, kernels: bool) -> _Scope:
     kernels_key = (base[0], generation.backend(), generation.assumption(), KERNEL_CHOICES.value,
                    KERNEL_PINS.value, generation.draws(), deterministic_ops_requested(),
                    fusion.LOWERED_AS_REWRITTEN.get(), FORWARD_MODE_ATTENTION.value)
-    return _Scope(deriving, kernels_key, base, structural_safe=not _holds_retained_object(base))
+    return _Scope(deriving, kernels_key, base)
 
 
 def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels: bool) -> jcore.Jaxpr:

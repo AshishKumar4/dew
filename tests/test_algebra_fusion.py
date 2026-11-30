@@ -859,7 +859,7 @@ def test_a_failed_store_read_does_not_let_a_new_price_replace_the_file(tmp_path)
 
 
 def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes():
-    from dew.algebra import fusion
+    from dew.algebra import fusion, terms
 
     def projection(x, weight):
         return jax.lax.dot_general(x, weight, (((1,), (0,)), ((), ())),
@@ -882,6 +882,8 @@ def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes():
             first, regions, ranges = lower(body, "mosaic")
             declined, again, proofs = lower(second_rung, "xla")
             assert first and not declined and again is regions and proofs is ranges
+            key = terms.body_key(body)
+            assert key is not None and terms.body_key(second_rung) is key
             other = jax.make_jaxpr(lambda x, w: projection(x, w))(*args)
             (region,) = fusion.regions(fusion.Index(other))
             assert region.outputs == tuple(other.outvars) and region.outputs != regions[0].outputs

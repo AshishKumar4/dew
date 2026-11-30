@@ -822,6 +822,12 @@ def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     cached = _BODY_KEYS.get(inner) or _IN_PROCESS_DIGESTS.get(inner)
     if cached is not None:
         return cached
+    from dew.algebra.fusion import fit_body_owner
+
+    owner = fit_body_owner(inner)
+    if owner is not inner and (cached := _BODY_KEYS.get(owner) or _IN_PROCESS_DIGESTS.get(owner)) is not None:
+        return cached
+    inner = owner
     sub = _SubKey(*_body_digest(inner, in_process=True, reject_device=False))
     _IN_PROCESS_DIGESTS[inner] = sub
     return sub
@@ -831,10 +837,16 @@ def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | 
     if jaxpr.consts or jaxpr.constvars:
         return None
     inner = jaxpr.jaxpr
-    if cached_only:
-        return _BODY_KEYS.get(inner)
     if inner in _BODY_KEYS:
         return _BODY_KEYS[inner]
+    from dew.algebra.fusion import fit_body_owner
+
+    owner = fit_body_owner(inner)
+    if cached_only:
+        return _BODY_KEYS.get(owner)
+    if owner is not inner and owner in _BODY_KEYS:
+        return _BODY_KEYS[owner]
+    inner = owner
     try:
         made: _SubKey | None = _SubKey(*_body_digest(inner, in_process=True, reject_device=True))
     except _Unshareable:
@@ -967,15 +979,18 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
     primitive_keys: dict[int, Hashable] = {}
     binders: dict[jcore.Var, bytes] = {}
     descriptors: dict[bytes, int] = {}
+    encodings = None
+    if in_process:
+        from dew.algebra.fusion import fit_aval_encodings
+
+        encodings = fit_aval_encodings()
 
     def feed(part: Hashable) -> None:
         hasher.update(repr(part).encode())
         hasher.update(b"\0")
 
-    def descriptor(key: Hashable) -> int:
-        # First use is by the exact encoding, not by object equality: equal user-defined values
-        # may have different reprs. Persistent digests still write all descriptors at every use.
-        encoded = repr(key).encode()
+    def descriptor(encoded: bytes) -> int:
+        # Ordinals follow the exact encoding, not equality of an arbitrary parameter.
         ordinal = descriptors.get(encoded)
         if ordinal is None:
             ordinal = len(descriptors)
@@ -998,12 +1013,21 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
         identity = id(given)
         if (ready := plain_types.get(identity)) is not None:
             return ready
-        before = len(opaques)
-        key = _collect_opaque((_abstract_key(given), _extended_dtype(given.dtype)), opaques)
-        if len(opaques) == before:
-            plain_types[identity] = ordinal = descriptor(key)
+        shape = _abstract_key(given)
+        extended = _extended_dtype(given.dtype)
+        shared = encodings if extended is None else None
+        if shared is not None and (encoded := shared.get(id(shape))) is not None:
+            plain_types[identity] = ordinal = descriptor(encoded[1])
             return ordinal
-        return key
+        before = len(opaques)
+        key = _collect_opaque((shape, extended), opaques)
+        if len(opaques) != before:
+            return key
+        spelled = repr(key).encode()
+        if shared is not None:
+            shared[id(shape)] = shape, spelled
+        plain_types[identity] = ordinal = descriptor(spelled)
+        return ordinal
 
     def feed_atom(atom) -> None:
         if isinstance(atom, jcore.Literal):
