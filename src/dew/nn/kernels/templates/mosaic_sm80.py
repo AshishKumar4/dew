@@ -182,13 +182,18 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
         rows, threads = shape[0], pipeline.consumers
         granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
         # A block too short to share by rows (a 32-deep step's [32, n] block among two consumers) shared by
-        # whole swizzled rows of its columns instead, each consumer every row of its columns.
-        unit = swizzling.swizzle_columns(destination.dtype, swizzling.SWIZZLE_BYTES)
-        by_columns = len(shape) > 1 and rows % (threads * granule) != 0 and shape[-1] % (threads * unit) == 0
+        # whole swizzled rows of its columns instead, each consumer every row of its columns, where its slot
+        # is tiled at a swizzle each share's copy tiles (`swizzling.copy_tiles`): a plain slot's subview is
+        # no tile, its copy's linear offsets overlapping its neighbour's (the review of K01-97).
+        swizzle = swizzling.swizzle_of(destination)
+        unit = swizzling.swizzle_columns(destination.dtype, swizzle) if swizzle else 0
+        by_columns = (len(shape) > 1 and rows % (threads * granule) != 0 and unit
+                      and shape[-1] % (threads * unit) == 0
+                      and swizzling.copy_tiles((rows, shape[-1] // threads), destination.dtype, swizzle))
         if rows % (threads * granule) and not by_columns:
             raise NotImplementedError(f"a block of {rows} rows splits into no {threads} shares of whole "
-                                      f"{granule}-row chunks, nor its {shape[-1]} columns into whole "
-                                      f"{unit}-column swizzles")
+                                      f"{granule}-row chunks, nor its {shape[-1]} columns into tiled "
+                                      f"shares at its {swizzle}-byte swizzle")
         part = (shape[-1] if by_columns else rows) // threads
         thread = lax.axis_index("wg")
         for share in range(threads):
