@@ -259,6 +259,11 @@ class DPMSolverSDE:
         # add and multiply rounded alone as a step's are (`dew.sampling.walks`), so a state made eagerly and
         # one made within a program start the walk at one value.
         start = jnp.min(process.rates(jnp.asarray(times)[:1], like=x)[1])
+        if jnp.shape(times)[0] == 1:
+            # A grid of one point takes no step, so nothing reads where its walk stands: no descent (train
+            # 1534's F8: a one-step image task drew the whole bridge for a state its walk ignores).
+            still = jnp.zeros(x.shape, jnp.float32)
+            return _Walked(root, start, still, still)
         with rounding_alone():
             (value,), (slope,) = _path(_bridge(root, schedule), (start,), x.shape, self.depth)
         return _Walked(root, start, value, slope)

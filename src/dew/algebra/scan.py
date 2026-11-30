@@ -2090,9 +2090,7 @@ def _broadcast_to(tangent, like):
     """`tangent` over `like`'s shape, varying over the manual mesh axes `like` varies over
     (`sharding.varying_like`), and placed as `like` is where an Explicit axis places it: a tangent formed
     from fewer operands than its primal, `_summed_to`'s dual."""
-    tangent = sharding.varying_like(jnp.broadcast_to(tangent, like.shape), like)
-    placed = sharding.explicit_placement(jax.typeof(like))
-    return tangent if placed is None else jax.sharding.reshard(tangent, placed)
+    return sharding.placed_like(sharding.varying_like(jnp.broadcast_to(tangent, like.shape), like), like)
 
 
 def _summed_to(cotangent, like):
