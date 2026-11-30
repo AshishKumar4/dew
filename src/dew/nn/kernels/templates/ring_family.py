@@ -4,7 +4,6 @@ toolkit (its `Family`, walk, loads and stores)."""
 
 import dataclasses
 import functools
-import operator
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -16,7 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import across, after_walk, handoffs, persistent, resources, stores, swizzling
+from dew.nn.kernels.templates import after_walk, handoffs, persistent, resources, stores, swizzling
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.mosaic import (
     Family,
@@ -463,26 +462,24 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             return
         plgpu.inline_mgpu()(_fenced)()
 
-    def fixed_up(self, summed, partials, ready, program, first, gathered, store,
-                 combine=operator.add, firsts=None, slot=None, exchange: Exchange | None = None) -> None:
-        """`Family.fixed_up`, a tile's fp32 partial moved in bulk where its consumer holds `exchange` buffers
-        (a balanced tail's, `stores.Exchange`): each program's partial written to its slot a chunk of
-        `EXCHANGED_COLUMNS` at a time through shared memory by TMA, every write landed and its proxy fenced
-        before it arrives (`across.arrived`), and the last arriver reading each partial's chunk back by TMA,
-        the next one's load in flight while it combines the one before, the partials combined in the
-        programs' order as `Family.fixed_up` combines them, the same sum. A thread's registers' loads and
-        stores of a 128 x 256 partial (`ST.E.64`, `LD.E.64`) queued on its load-store unit: a GH200's tail
-        fixup stalled on it 270 of 370 samples, about 30,000 clocks after its walk (M-NG-87-88-90b)."""
-        if exchange is None:
-            return super().fixed_up(summed, partials, ready, program, first, gathered, store, combine=combine,
-                                    firsts=firsts, slot=slot)
+    def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
+                       interpret: bool, exchange: Exchange | None) -> tuple[Callable, Callable] | None:
+        """`Family.moved_partials`: a tile's fp32 partial moved in bulk where its consumer holds `exchange`
+        buffers (a balanced tail's, `stores.Exchange`) and whole chunks of `EXCHANGED_COLUMNS` cover it:
+        each program's partial written to its slot a chunk at a time through shared memory by TMA, every
+        write landed and its proxy fenced before it arrives, and the last arriver reading each partial's
+        chunk back by TMA, the next one's load in flight while it combines the one before, in the programs'
+        order. A thread's registers' loads and stores of a 128 x 256 partial (`ST.E.64`, `LD.E.64`) queued on
+        its load-store unit: a GH200's tail fixup stalled on it 270 of 370 samples, about 30,000 clocks after
+        its walk (M-NG-87-88-90b)."""
+        if exchange is None or summed.shape[-1] % EXCHANGED_COLUMNS:
+            return None
         smem, barriers, base = exchange
-        interpret = ready is None
-        opening = partials if firsts is None else firsts
-        opened = first if slot is None else slot
         chunks = column_chunks(summed, EXCHANGED_COLUMNS)
 
         def left(refs, at) -> None:
+            # The buffers are its output staging's bytes: its last tile's stores from them read first.
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
             for index, (column, chunk) in enumerate(chunks):
                 if index >= 2:
                     # The buffer's copy before last has read it.
@@ -494,7 +491,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             plgpu.wait_smem_to_gmem(0)
             self.visible(interpret)
 
-        def combined() -> None:
+        def merged() -> None:
+            # The other programs' writes, landed before their release, seen by this one's TMA reads.
+            self.visible(interpret)
             # The partials' chunk `source` (0 the first program's, from its slot; then each later program's)
             # loaded into buffer `buffer`, a chunk's sources the programs' order.
             count = gathered - first
@@ -526,29 +525,10 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
                 issue(0, 0)
                 pl.when(count > 1)(lambda issue=issue: issue(1, 1))
-                running = read(0)
-                parts.append(lax.fori_loop(1, count, step, running))
+                parts.append(lax.fori_loop(1, count, step, read(0)))
             store(parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
 
-        if interpret:
-            pl.when(program != first)(lambda: left(partials, program))
-            pl.when(program == first)(lambda: left(opening, opened))
-            pl.when(program == first)(combined)
-            return None
-        pl.when(gathered - first == 1)(lambda: store(summed))
-
-        @pl.when(gathered - first > 1)
-        def _():
-            pl.when(program != first)(lambda: left(partials, program))
-            pl.when(program == first)(lambda: left(opening, opened))
-            last = across.arrived(ready.at[gathered - 1], gathered - first)
-
-            @pl.when(last == 1)
-            def _():
-                # The other programs' writes, landed before their release, seen by this one's TMA reads.
-                self.visible(interpret)
-                combined()
-        return None
+        return left, merged
 
     def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
         if interpret:
