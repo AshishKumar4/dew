@@ -116,6 +116,14 @@ def walk(forms, values, chunks: range, state, axes: dict = OPERANDS, size: int =
         prepared = forms.prepare(chunk, transition=transition)
         return forms.step(state, prepared)[0], forms.mapped(prepared, state)
 
+    if isinstance(state, scan.Walk) and state.across is None and "e" in values:
+        # The first two-sided chunk installs the optional value-decay carry from a one-sided start.
+        first = jax.tree.map(lambda value: value[0], stacked)
+        state, head = one(state, first)
+        if len(chunks) == 1:
+            return head[None], state
+        state, tail = jax.lax.scan(one, state, jax.tree.map(lambda value: value[1:], stacked))
+        return jnp.concatenate((head[None], tail)), state
     state, outputs = jax.lax.scan(one, state, stacked)
     return outputs, state
 
