@@ -269,7 +269,8 @@ def exchanged_staging(staging, consumers: int, rows: int):
     threads' loads and stores)."""
     chunks = plgpu.SMEM((consumers, 2, rows, EXCHANGED_COLUMNS), jnp.float32,
                         transforms=swizzling.swizzle_transforms(jnp.float32, 128))
-    held = math.prod(staging.shape[1:]) * jnp.dtype(staging.dtype).itemsize
+    # A packed dtype's bytes as its allocator counts them (two 4-bit elements a byte, the review of K01-96).
+    held = math.prod(staging.shape[1:]) * jax.dtypes.itemsize_bits(staging.dtype) // 8
     if staging.shape[0] != consumers or held != 2 * rows * EXCHANGED_COLUMNS * 4:
         return None
     return plgpu.RefUnion(staging, chunks)
