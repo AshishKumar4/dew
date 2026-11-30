@@ -28,6 +28,7 @@ from jax.extend.mlir import ir
 
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
+    axes,
     bodies,
     emission,
     handoffs,
@@ -162,8 +163,7 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
     `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked."""
     for name, (shape, _) in pipeline.blocks.items():
         ref, index_map = sources[name]
-        source = ref.at[tuple(pl.ds(index * size, size) for index, size in zip(index_map(trip), shape,
-                                                                               strict=True))]
+        source = axes.blocked(ref, shape, index_map(trip))
         destination = slots[name].at[slot]
         if interpret:
             def copied(source=source, destination=destination):
