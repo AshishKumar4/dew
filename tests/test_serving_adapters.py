@@ -86,11 +86,11 @@ def test_a_server_over_an_adapter_set_draws_each_request_under_its_own_adapter(t
 
     from arm_arithmetic import widened
 
-    from dew.interop.pretrained import Pretrained
+    from dew.interop.pretrained import PretrainedDecoder
     from dew.lora import AdapterSet, LoRA
 
     fixtures = Path(__file__).resolve().parent / "fixtures"
-    decoder = Pretrained.load(fixtures / "hf" / "llama-tiny", dtype="float32")
+    decoder = PretrainedDecoder.load(fixtures / "hf" / "llama-tiny", dtype="float32")
     fixture = LoRA.load(decoder.model, decoder.variables, fixtures / "lora" / "llama-tiny" / "adapter",
                         layouts=decoder.layouts)
     drawn = LoRA(rank=2, modules=("q_proj",)).apply(decoder.model, decoder.variables, key=0,
