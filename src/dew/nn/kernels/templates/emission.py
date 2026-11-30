@@ -41,7 +41,7 @@ from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation, launches
-from dew.nn.kernels.templates import inline_work, provenance, resources
+from dew.nn.kernels.templates import inline_work, provenance, report, resources
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -2013,7 +2013,7 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
 
 def _counted_once(kernel, stated: Stated) -> "Launched":
     """A kernel equation's count (`_launched`), once a process for what it reads (`_count_key`): every later
-    trace of the same body (a planner's candidates, a step traced again past a refusal or for its compile)
+    trace of the same kernel (a planner's candidates, a step traced again past a refusal or for its compile)
     reads it (`_COUNTED`), a trace counting it meanwhile on another thread (a replay's) waited for rather than
     counted again; a count within a count (an emitter tracing a launch) counted on its own, waiting on none,
     so no thread waits on the count it is taking. A kernel `_count_key` cannot key counted afresh."""
@@ -2049,25 +2049,28 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
 
 
 def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> Hashable | None:
-    """What a kernel equation's count reads (`_launched`): its body by its structure (`terms.parameter_key`:
-    its equations, parameters, literals and constants, an object no structure states by its identity), the
-    launch's buffers its operands view (`_buffers`, whole and aliased), its grid, cluster, threads and their
-    axis, its special functions' forms (`_effective_forms`), the platform, the architecture and the target it
-    counts for (`generation.lowering_platform`, `lowering_capability`, `gpu_target`, `interpreted_target`),
-    whether it interprets, and its launch's statement; None where a statement holds a traced value."""
-    # The one walker of a program's structure (deferred: dew.algebra imports egglog, which `import dew.config`
-    # does not need).
-    from dew.algebra import terms
-
+    """What a kernel equation's count reads (`_launched`): its kernel by the name `report.named` gave it in
+    this process (`report.named_here`: its launch's identity, the config its emission reads and its form,
+    the one name a kernel's module goes by, which the lowering cache and Mosaic's compile key it by too and
+    `report.kernel_bodies` refuses two bodies of), the launch's buffers its operands view (`_buffers`, whole
+    and aliased), its grid, cluster, threads and their axis, its special functions' forms (`_effective_forms`),
+    the platform, the architecture and the target it counts for (`generation.lowering_platform`,
+    `lowering_capability`, `gpu_target`, `interpreted_target`), whether it interprets, and its launch's
+    statement; None for a kernel no launch named here (a body's structure, which would name every kernel, is
+    an object no fresh trace shares: keyed on it, a delta-scanned plan's 182 counts all missed and took 27 s
+    more) or a statement holding a traced value."""
+    if kernel.primitive is mpmd.mpmd_map_p:
+        (mesh,) = kernel.params["meshes"]
+        name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
+    else:
+        name, threads = kernel.params["name"], None
+    if not isinstance(name, str) or not report.named_here(name):
+        return None
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
         # A statement a trace holds (a ragged walk's steps) is its trace's own.
         return None
-    threads = None
-    if kernel.primitive is mpmd.mpmd_map_p:
-        (mesh,) = kernel.params["meshes"]
-        threads = (mesh.num_threads, mesh.thread_name)
-    return (kernel.primitive.name, terms.parameter_key(_body(kernel)), tuple(buffers.items()), _grid(kernel),
-            tuple(_cluster(kernel).items()), threads,
+    return (name, kernel.primitive.name, tuple(var.aval for var in _body(kernel).invars),
+            tuple(buffers.items()), _grid(kernel), tuple(_cluster(kernel).items()), threads,
             next((kind for kind, table in _FORMS_BY_KIND.items() if forms is table), None),
             generation.lowering_platform(), generation.lowering_capability(),
             generation.gpu_target().generation, generation.interpreted_target().generation,
