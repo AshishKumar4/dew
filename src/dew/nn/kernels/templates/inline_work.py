@@ -157,17 +157,6 @@ def _origin(origin: int, element: jnp.dtype) -> int:
     return origin // element.itemsize
 
 
-@functools.lru_cache(maxsize=256)
-def strided_layout(shape: tuple[int, ...], dtype: DTypeLike) -> fragmented_array.WGStridedFragLayout | None:
-    """The layout Mosaic GPU loads an array of `shape` and `dtype` in where no cast of it states one (a
-    load's, `WGStridedFragLayout.from_shaped_type`: each thread its widest vector of 64 bits or less, a
-    warp's threads adjacent); None where none holds it (its elements no multiple of a warpgroup's
-    threads)."""
-    with jax_mlir.make_ir_context(), ir.Location.unknown():
-        return fragmented_array.WGStridedFragLayout.from_shaped_type(
-            ir.MemRefType.get(list(shape), mgpu_utils.dtype_to_ir_type(jnp.dtype(dtype))))
-
-
 def _capability() -> tuple[int, int]:
     """The CUDA capability a count reads code for: the GPU the trace runs for, else the interpreted target's
     (`generation.interpreted_target`); `Uncounted` where neither is a CUDA GPU."""

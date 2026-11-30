@@ -35,11 +35,10 @@ from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition
-from jax.experimental.mosaic.gpu.mma import MMALayouts
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import inline_work, resources
+from dew.nn.kernels.templates import inline_work, provenance, resources
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -259,7 +258,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
               for at, var in enumerate(body.invars)]
     kernel = forms in _KERNEL_FORMS.values()
     shared = _Shared(forms, _Arrivals(), layouts(body) if kernel else {}, issued, cluster,
-                     congruent=congruences(body) if kernel else {})
+                     congruent=provenance.congruences(body) if kernel else {})
     # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
     places: list[dict[Hashable, int]] = [
         {**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
@@ -418,6 +417,10 @@ them. An fp32 sqrt and rsqrt issue one MUFU each an element on sm80, sm90 and sm
 and an FSETP scaling a subnormal: Mosaic GPU's `sqrt.approx.f32` a MUFU.SQRT and `rsqrt.approx.f32` a
 MUFU.RSQ, and XLA's `sqrt.rn.f32` a MUFU.RSQ refined on the FMA pipe (ptxas 13.0's SASS, probes FS-SQRT2 and
 FS-SQRT4, 2026-11-16), as an exp's MUFU.EX2 is one beside its scaling FMUL."""
+
+_ELEMENTWISE = _OPERATIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.select_n_p,
+                                                   lax.integer_pow_p}
+"""The operations whose output an array's one layout its operands' holds (`provenance.layouts`)."""
 
 MOSAIC_DIVISION = Work(exponentials=1, operations=7)
 """An fp32 division in a Mosaic GPU kernel, an element: `div.full.f32`, with or without `approx_math`, its
@@ -678,12 +681,12 @@ def _view(ref: state_types.AbstractRef, transforms, residue: Callable) -> _View 
             return None
         kept = []
         for index, stride in zip(transform.indices, strides, strict=True):
-            start = index.start if isinstance(index, indexing.Slice) else index
+            start = index.start if isinstance(index, pl.Slice) else index
             held = (int(start), 0) if isinstance(start, int | np.integer) else residue(start)
             if held is None:
                 held = (0, 1)
             offset, step = offset + held[0] * stride, math.gcd(step, held[1] * stride)
-            if isinstance(index, indexing.Slice):
+            if isinstance(index, pl.Slice):
                 kept.append((index.size, stride * index.stride))
         shape, strides = tuple(size for size, _ in kept), tuple(each for _, each in kept)
     itemsize = jnp.dtype(inner.dtype).itemsize
@@ -1305,7 +1308,9 @@ class _Counting:
         """An index's residues (`congruences`), `held` its atom and the value the count holds of it: the
         value where held, else its provenance's."""
         atom, value = held
-        if value is not None and np.ndim(value) == 0:
+        # A value the count holds concretely: an integer, not a placeholder of its own (a trip's `_Place`).
+        if isinstance(value, int | np.integer) or (isinstance(value, np.ndarray) and value.ndim == 0
+                                                   and np.issubdtype(value.dtype, np.integer)):
             return int(value), 0
         return self.shared.congruent.get(atom) if isinstance(atom, jax_core.Var) else None
 
@@ -1662,10 +1667,11 @@ def _inlined(params: Mapping, invars: Sequence, values: Sequence, warp: int | No
         avals.append(functools.reduce(lambda aval, transform: transform.transform_type(aval),
                                       transforms or (), variable.aval))
         # A device buffer of words (a semaphore's are an extended dtype's, no view's).
-        aval = variable.aval
-        device = (isinstance(aval, state_types.AbstractRef) and aval.memory_space not in (gpu_core.SMEM,
-                                                                                         gpu_core.TMEM)
-                  and not jnp.issubdtype(aval.inner_aval.dtype, jax.dtypes.extended))
+        aval, device = variable.aval, False
+        if isinstance(aval, state_types.AbstractRef) and aval.memory_space not in (gpu_core.SMEM, gpu_core.TMEM):
+            inner = aval.inner_aval
+            device = isinstance(inner, jax_core.ShapedArray) and not jnp.issubdtype(inner.dtype,
+                                                                                    jax.dtypes.extended)
         view = _view(variable.aval, held, residue) if device else None
         views.append(None if not device else (None, frozenset({0})) if view is None
                      else (view.strides, view.origins))
@@ -1763,254 +1769,9 @@ def _software_division(operands: tuple, target: generation.GpuTarget, forms: str
 
 
 def layouts(jaxpr) -> dict:
-    """Each array value of a Mosaic GPU kernel's body (`jaxpr`, its nested bodies' too) whose register layout
-    its provenance names, as Mosaic GPU's layout inference assigns it (row 12889): a warpgroup product's
-    accumulator (WGMMA's, `wgmma_accumulator_deref`; mma.sync's, `mma`'s by its split), a stated layout
-    (`layout_cast`, an inlined body's return types), a load's (`_Layouts.leaf`), an elementwise op's
-    operands' one layout, a reduction's its operand's reduced (`TiledLayout.reduce`), through scoped
-    bodies, calls, a conditional's agreeing arms, a loop's carries its trips keep or, entering with none,
-    yield (`_carried`) and any call's program (`programs.called`). A value of any other provenance is not
-    among them: its layout is inference's choice from its uses, which no rule here reads."""
-    found: dict = {}
-    _propagated(jaxpr, [None] * len(jaxpr.invars), found, _LAYOUTS)
-    return found
-
-
-def congruences(jaxpr) -> dict:
-    """Each integer scalar of a kernel's body (`jaxpr`, its nested bodies' too) by the residues it may take,
-    `(offset, step)`: every value it holds is `offset` plus a multiple of `step` (a constant's step 0; a
-    program's row start `program_id * 64` steps by 64), through sums, differences, products and casts, a
-    loop's carries over every trip (a `fori_loop`'s counter steps by 1); a value of any other provenance is
-    not among them. A view's origin within an L2 sector reads its starts' (`_origins`)."""
-    found: dict = {}
-    _propagated(jaxpr, [None] * len(jaxpr.invars), found, _CONGRUENCES)
-    return found
-
-
-class _Facts:
-    """What `_propagated` holds of a body's values: a value's fact as its equation gives it (`leaf`; a
-    literal's, `literal`), two visits' facts joined (`join`: a body's two calls', a conditional's arms'),
-    and a loop's carries over its trips (`carried`, given a trip's yields of its carries' facts)."""
-
-    def literal(self, atom) -> object:
-        del atom
-        return None
-
-    def leaf(self, equation, given: list, hint) -> list:
-        raise NotImplementedError
-
-    def join(self, before, after):
-        return before if before == after else None
-
-    def carried(self, trip: Callable[[list], list], entering: list) -> list:
-        raise NotImplementedError
-
-
-class _Layouts(_Facts):
-    """A value's register layout (`layouts`)."""
-
-    def leaf(self, equation, given: list, hint) -> list:
-        primitive, params, outs = equation.primitive, equation.params, equation.outvars
-        unknown = [None] * len(outs)
-        if primitive is gpu_core.layout_cast_p:
-            # As its lowering reads it (`new_layout.to_mgpu()`).
-            return [params["new_layout"].to_mgpu()]
-        if primitive is gpu.wgmma_accumulator_deref_p:
-            return [fragments.WGMMA_LAYOUT]
-        if primitive is gpu.inline_mgpu_p:
-            # An inlined body's results in the layouts its return types state (`plgpu.ShapeDtypeStruct`'s).
-            return [returned.layout.to_mgpu() for returned in params["flat_ret_ty"]]
-        if primitive in (state.get_p, gpu.load_p) and outs[0].aval.shape:
-            # A load's (Lane semantics' `_get_lowering_rule`): the layout a cast of it right after states
-            # (`hint`), else an untiled tile's WGMMA layout, else the strided one an array of its shape
-            # takes (`WGStridedFragLayout.from_shaped_type`).
-            transforms = params["tree"].unflatten(equation.invars[1:])
-            if hint is not None:
-                return [hint]
-            if any(isinstance(each, gpu_core.UntilingTransform) for each in transforms):
-                return [fragments.WGMMA_LAYOUT]
-            if all(isinstance(each, indexing.NDIndexer) for each in transforms):
-                return [inline_work.strided_layout(tuple(outs[0].aval.shape), outs[0].aval.dtype)]
-            return unknown
-        if primitive is gpu.mma_p:
-            m, n = outs[0].aval.shape
-            held = params.get("m_warps")
-            split = (MMALayouts(outs[0].aval.dtype, m_warps=held) if held is not None
-                     else MMALayouts.for_shape(outs[0].aval.dtype, m, n))
-            return [split.acc]
-        if primitive in _REDUCTIONS:
-            layout, shape = given[0], tuple(equation.invars[0].aval.shape)
-            if not isinstance(layout, fragments.TiledLayout):
-                return unknown
-            untiled = len(shape) - len(layout.base_tile_shape)
-            axes = tuple(params["axes"])
-            if any(axis < untiled for axis in axes) or len(axes) == len(shape):
-                # A reduction to a scalar holds no tiled layout.
-                return unknown
-            return [layout.reduce(tuple(axis - untiled for axis in axes))]
-        if primitive in _OPERATIONS or primitive in SPECIAL_FUNCTIONS or primitive in (
-                lax.convert_element_type_p, lax.select_n_p, lax.integer_pow_p):
-            shape = tuple(getattr(outs[0].aval, "shape", ()))
-            held = {layout for layout, atom in zip(given, equation.invars, strict=True)
-                    if layout is not None and tuple(getattr(atom.aval, "shape", ())) == shape}
-            return [next(iter(held))] if len(held) == 1 else unknown
-        return unknown
-
-    def carried(self, trip: Callable[[list], list], entering: list) -> list:
-        return _carried(trip, entering)
-
-
-class _Congruences(_Facts):
-    """An integer scalar's residues, `(offset, step)` (`congruences`)."""
-
-    def literal(self, atom) -> tuple[int, int] | None:
-        value = np.asarray(atom.val)
-        return (int(value), 0) if value.ndim == 0 and np.issubdtype(value.dtype, np.integer) else None
-
-    def leaf(self, equation, given: list, hint) -> list:
-        del hint
-        primitive, outs = equation.primitive, equation.outvars
-        if (len(outs) != 1 or getattr(outs[0].aval, "shape", None) != () or None in given
-                or not jnp.issubdtype(outs[0].aval.dtype, jnp.integer)):
-            return [None] * len(outs)
-        if primitive is lax.add_p or primitive is lax.sub_p:
-            (a, s), (b, t) = given
-            return [(a + b if primitive is lax.add_p else a - b, math.gcd(s, t))]
-        if primitive is lax.mul_p:
-            (a, s), (b, t) = given
-            return [(a * b, math.gcd(a * t, b * s, s * t))]
-        if primitive is lax.neg_p:
-            (a, s), = given
-            return [(-a, s)]
-        if primitive is lax.convert_element_type_p:
-            return [given[0]]
-        return [None] * len(outs)
-
-    def join(self, before, after):
-        if before is None or after is None:
-            return None
-        return before[0], math.gcd(before[1], after[1], abs(before[0] - after[0]))
-
-    def carried(self, trip: Callable[[list], list], entering: list) -> list:
-        # Each pass joins a trip's yields into its carries, whose steps only shrink (to 1) or are lost, so
-        # passes stop.
-        carried = list(entering)
-        while True:
-            held = [self.join(before, after) for before, after in zip(carried, trip(carried), strict=True)]
-            if held == carried:
-                return carried
-            carried = held
-
-
-_LAYOUTS, _CONGRUENCES = _Layouts(), _Congruences()
-
-
-def _propagated(jaxpr, given: Sequence, found: Mapping, facts: _Facts) -> list:
-    """The facts of `jaxpr`'s outputs (`facts`': a layout, a residue), its inputs' `given` (its constants'
-    none), each value's noted in `found` (a value two visits hold apart, a body's two calls', joined)."""
-    known: dict = {}
-
-    def note(var, fact) -> None:
-        if isinstance(var, jax_core.DropVar):
-            return
-        found[var] = fact if var not in found else facts.join(found[var], fact)
-        if fact is not None:
-            known[var] = fact
-
-    def of(atom):
-        return facts.literal(atom) if isinstance(atom, jax_core.Literal) else known.get(atom)
-
-    for var, fact in [*zip(jaxpr.invars, given, strict=True), *((var, None) for var in jaxpr.constvars)]:
-        note(var, fact)
-    for at, equation in enumerate(jaxpr.eqns):
-        # A layout cast of its first output right after it hints its layout (the lowering's lookahead).
-        following = jaxpr.eqns[at + 1] if at + 1 < len(jaxpr.eqns) else None
-        hint = (following.params["new_layout"].to_mgpu() if following is not None
-                and following.primitive is gpu_core.layout_cast_p and following.invars == equation.outvars[:1]
-                else None)
-        for var, fact in zip(equation.outvars, _nested(equation, [of(atom) for atom in equation.invars],
-                                                       found, facts, hint), strict=True):
-            note(var, fact)
-    return [of(atom) for atom in jaxpr.outvars]
-
-
-def _nested(equation, given: list, found: Mapping, facts: _Facts, hint) -> list:
-    """`equation`'s outputs' facts (`_propagated`'s), its operands' `given`: through the bodies it runs,
-    else its own (`facts.leaf`)."""
-    primitive, params, outs = equation.primitive, equation.params, equation.outvars
-    unknown = [None] * len(outs)
-    if primitive is pallas.run_scoped_p:
-        # Its body's leading inputs its operands (`pallas.run_scoped`), the rest the refs it allocates.
-        body = params["jaxpr"]
-        return _propagated(body, [*given, *[None] * (len(body.invars) - len(given))], found, facts)
-    if primitive is mpmd.mpmd_map_p:
-        # A warp mesh's or a kernel's regions, each its own body over its refs.
-        for region in params["jaxprs"]:
-            _propagated(region, [None] * len(region.invars), found, facts)
-        return unknown
-    if primitive is lax.cond_p:
-        arms = [_propagated(branch.jaxpr, given[1:], found, facts) for branch in params["branches"]]
-        return [functools.reduce(facts.join, column) for column in zip(*arms, strict=True)]
-    if primitive is lax.while_p:
-        consts = params["cond_nconsts"] + params["body_nconsts"]
-        body_consts = given[params["cond_nconsts"]:consts]
-        body = params["body_jaxpr"].jaxpr
-        return _looped(lambda carried, into: _propagated(body, [*body_consts, *carried], into, facts),
-                       list(given[consts:]), found, facts, None)
-    if primitive is lax.scan_p:
-        consts, carried, xs = map(list, params["ft_in"].update(given).unpack())
-        body = params["jaxpr"].jaxpr
-        unroll = params["unroll"]
-        # A scan its lowering unrolls whole runs its body once a trip, no loop between them.
-        whole = unroll is True or (not isinstance(unroll, bool) and unroll >= params["length"])
-        kept = _looped(lambda held, into: _propagated(body, [*consts, *held, *([None] * len(xs))], into,
-                                                      facts)[:len(held)],
-                       carried, found, facts, params["length"] if whole else None)
-        return kept + [None] * (len(outs) - len(kept))
-    if (inner := programs.called(equation)) is not None:
-        # A call (a jit's, a custom rule's, a custom batching's): its program on its operands one for one.
-        return _propagated(inner, given, found, facts)
-    return facts.leaf(equation, given, hint)
-
-
-def _looped(trip: Callable[[list, Mapping], list], entering: list, found: Mapping, facts: _Facts,
-            trips: int | None) -> list:
-    """A loop's carries' facts, `trip` one trip's yields given its carries' and where it notes its values':
-    over `trips` trips one after another where its lowering unrolls it whole, each noted in `found`; else at
-    the carries its trips agree on (`facts.carried`), searched over trips noting into a scratch layer over
-    `found`, then the body noted once at them, so no value of a trial's carries stands."""
-    if trips is not None:
-        carried = entering
-        for _ in range(trips):
-            carried = trip(carried, found)
-        return carried
-    converged = facts.carried(lambda carried: trip(carried, collections.ChainMap({}, found)), entering)
-    trip(converged, found)
-    return converged
-
-
-def _carried(trip: Callable[[list], list], entering: list) -> list:
-    """The layouts a loop's carries hold (`while_p`'s, `scan_p`'s), `trip` a trip's yields of its carries'
-    layouts and `entering` theirs as the loop starts: a carry entering with none its provenance names (a
-    splat's, a zero `broadcast_in_dim`'s, which Mosaic GPU lays out as its trips yield it: an accumulator a
-    walk's products fill) takes the layout its trip yields, once; a carry its trip yields in another layout
-    than it holds holds none. Each pass adopts or drops a carry's layout, never both twice, so passes stop
-    by twice the carries' count (row 14289: an mma.sync walk's dQ tile, an unrolled scan's carry from zeros,
-    held no layout)."""
-    carried, adopted = list(entering), [layout is not None for layout in entering]
-    while True:
-        out = trip(carried)
-        held = []
-        for at, (before, after) in enumerate(zip(carried, out, strict=True)):
-            if before is None and not adopted[at] and after is not None:
-                adopted[at] = True
-                held.append(after)
-            else:
-                held.append(before if before == after else None)
-                adopted[at] = adopted[at] or before is not None
-        if held == carried:
-            return carried
-        carried = held
+    """Each array value of a Mosaic GPU kernel's body whose register layout its provenance names
+    (`provenance.layouts`), its elementwise operations and reductions the count's."""
+    return provenance.layouts(jaxpr, _ELEMENTWISE, _REDUCTIONS)
 
 
 _REDUCTION_PARAMS = ("axes", "accumulator_ilp", "out_sharding")

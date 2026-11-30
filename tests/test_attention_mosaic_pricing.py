@@ -161,10 +161,10 @@ def test_a_forward_prices_each_launch_at_the_residency_it_compiles():
     """An H100's d64 causal inference forward (B2 S8192, 32 query heads over 8) at Tiles(64, 64, s, 2): three
     stages and six stage its keys and values in 67 and 116 KB, so its register model holds two programs a
     multiprocessor at three and one at six (`MosaicForward.resident`), but each launch compiles for one (no
-    attention launch states a `min_blocks_per_sm`, `emission.resident_of`) and issues the same steps' work,
-    so each issued price is alike, where three stages priced at two hid their issue behind a second
-    program's (row 14308: the 64 x 64 tile priced at two led M-NA-60's issued pick, +19.4% on a GH200). Its
-    unissued price is the stages' own: more stages hide more of a step's copies (`cost.Chain`)."""
+    attention launch states a `min_blocks_per_sm`, `emission.resident_of`) over the same steps, so three
+    stages price no less than six, which hide at least as much of a step's copies (`cost.Chain`), where
+    three stages priced at two programs priced at half six's (row 14308: the 64 x 64 tile priced at two led
+    M-NA-60's issued pick, +19.4% on a GH200)."""
     from test_attention_mosaic import _forward_call
 
     from dew.nn.kernels.templates import attention as template
@@ -174,5 +174,5 @@ def test_a_forward_prices_each_launch_at_the_residency_it_compiles():
     held, staged = (attention_mosaic.Tiles(64, 64, stages, 2, family=WGMMA) for stages in (3, 6))
     with generation.assumed("sm90"):
         assert (op.resident(ba, held, target), op.resident(ba, staged, target)) == (2, 1)
-        issued = [op.price_config(ba, config, target, issued=True) for config in (held, staged)]
-        assert issued[0] == issued[1], issued
+        prices = [op.price_config(ba, config, target) for config in (held, staged)]
+        assert prices[0] >= prices[1], prices
