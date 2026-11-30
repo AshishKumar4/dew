@@ -29,6 +29,7 @@ from reference_error import (
     as_given,
     assert_as_exact,
     equations,
+    seeds_for,
     widened,
     without_ynn,
 )
@@ -1234,11 +1235,15 @@ def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_
     def draw(seed):
         return (np.random.default_rng([0x5EA, seed]).integers(0, VOCAB, size=(BATCH, 17)).astype(np.int32),)
 
+    piped = stepped(model, variables, MeshSpec(stage=2, sequence=2), 4)
+    plain = stepped(model, variables, MeshSpec())
+    truth = stepped(twin, wide, MeshSpec(), devices=jax.devices("cpu")[:1])
+    label = "delta nets piped over the sequence"
     with nn.logical_axis_rules((("activation_heads", "stage"), *DEFAULT_RULES)):
-        assert_as_exact(stepped(model, variables, MeshSpec(stage=2, sequence=2), 4),
-                        stepped(model, variables, MeshSpec()), draw, "delta nets piped over the sequence",
-                        seeds=FEWEST_SEEDS,
-                        truth_fn=stepped(twin, wide, MeshSpec(), devices=jax.devices("cpu")[:1]))
+        # The draws its paired verdict needs, sized as it judges them (`seeds_for`): the fewest a site takes
+        # left it Inconclusive under jax 0.12.1's schedule of the pipeline.
+        seeds = seeds_for(plain, draw, label, truth_fn=truth, dew_fn=piped)
+        assert_as_exact(piped, plain, draw, label, seeds=seeds, truth_fn=truth)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
