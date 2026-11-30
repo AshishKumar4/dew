@@ -4,7 +4,6 @@ their training shapes."""
 
 import dataclasses
 import functools
-import importlib
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -53,8 +52,14 @@ def _pinned(launch, tiles, *args, compensated: bool = False, terms: bool = False
     if terms:
         *args, pairs, after = args
         kwargs["terms"] = (pairs, after)
+    entry = next(vars(module)[launch.NAME] for module in _ENTRIES if launch.NAME in vars(module))
     with tuning.pinned({type(launch): tiles}):
-        return getattr(importlib.import_module(type(launch).__module__), launch.NAME)(*args, **kwargs)
+        return entry(*args, **kwargs)
+
+
+_ENTRIES = (fla_gdn, recurrence)
+"""The modules naming each launch's entry by its `NAME`: the rule's own launches fla_gdn's, its decay prefix
+recurrence's (`cumulated`, whose launch lives where a kernel launches, `chunked_launch`)."""
 
 
 def _case_call(launch, tiles, shape, dtype, *, reverse=False):
@@ -103,7 +108,7 @@ def kernel_cases(target: str, dtypes: tuple[str, ...] = ("bfloat16", "float32"))
     with generation.assumed(target):
         wide = chunked_launch._wide()
     for dtype in dtypes:
-        launches = [*vars(fla_gdn).values(), *vars(recurrence).values()]
+        launches = [*vars(fla_gdn).values(), *vars(chunked_launch).values()]
         for launch in (x for x in launches if isinstance(x, chunked_launch._Launch)):
             for shape_name, shape in COMPILED_SHAPES.items():
                 if shape["width"] > fla_gdn.WIDEST and dtype == "float32":
