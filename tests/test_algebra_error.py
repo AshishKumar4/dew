@@ -333,11 +333,15 @@ def test_the_compensated_derivation_retains_both_products_rounding_residuals():
     np.testing.assert_array_equal(gradient, (b, a, -d, -c))
 
 
-def test_a_compensated_product_reduction_keeps_its_rounding_residual_and_both_gradients():
+@pytest.mark.parametrize("boundary", ["plain", "product", "reduction"])
+def test_a_compensated_product_reduction_keeps_its_rounding_residual_and_both_gradients(boundary):
     from dew.algebra.error import Candidate, compensated
 
+    multiply = jax.jit(jnp.multiply) if boundary == "product" else jnp.multiply
+    reduce_sum = jax.jit(jnp.sum) if boundary == "reduction" else jnp.sum
+
     def dot_as_sum(x, y):
-        return jnp.sum(x * y)
+        return reduce_sum(multiply(x, y))
 
     def draw(seed):
         bit = 2.0 ** -(13 + seed % 4)
@@ -355,6 +359,51 @@ def test_a_compensated_product_reduction_keeps_its_rounding_residual_and_both_gr
     admits = gate(dot_as_sum, draw)
     assert admits(derived.function, dot_as_sum)
     assert not admits(dot_as_sum, derived.function)
+
+
+def test_the_compensated_sum_and_its_direct_reader_share_one_add_cotangent():
+    from dew.algebra.error import Candidate, compensated
+
+    def added(a, b):
+        z = a + b
+        return jnp.sum(z), z
+
+    a, b = np.float32(1), np.asarray([1, 3], np.float32)
+    operands = (jax.ShapeDtypeStruct((), a.dtype), jax.ShapeDtypeStruct(b.shape, b.dtype))
+    tree = jax.tree.structure(jax.eval_shape(added, *operands))
+    derived = compensated(Candidate("written", 0.0, added), operands, tree)
+    assert derived is not None
+
+    def adjoint(a, b):
+        _, pull = jax.vjp(derived.function, a, b)
+        scale = 2 ** 24
+        return pull((jnp.float32(scale), jnp.asarray([-scale, 1 - scale], jnp.float32)))
+
+    da, db = jax.jit(adjoint)(a, b)
+    np.testing.assert_equal(np.asarray(da), np.float32(1))
+    np.testing.assert_array_equal(db, [0, 1])
+
+
+def test_a_compensated_float64_product_does_not_transpose_the_split_rescale():
+    from dew.algebra.error import Candidate, compensated
+
+    def dot_as_sum(x, y):
+        return jnp.sum(x * y)
+
+    with jax.enable_x64():
+        scalar = jax.ShapeDtypeStruct((), jnp.float64)
+        operands = (jax.ShapeDtypeStruct((1,), jnp.float64),) * 2
+        derived = compensated(Candidate("written", 0.0, dot_as_sum), operands, jax.tree.structure(scalar))
+        assert derived is not None
+
+        def adjoint(x, y):
+            value, pull = jax.vjp(derived.function, x, y)
+            return value, pull(jnp.float64(2.0 ** 1023))[0]
+
+        x, y = np.asarray([2.0 ** 1023]), np.asarray([0.25])
+        value, dx = jax.jit(adjoint)(x, y)
+        np.testing.assert_equal(np.asarray(value), 2.0 ** 1021)
+        np.testing.assert_array_equal(dx, [2.0 ** 1021])
 
 
 def test_a_compensated_float64_product_preserves_the_low_bits_of_a_literal():
