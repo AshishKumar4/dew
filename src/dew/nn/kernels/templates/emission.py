@@ -1906,9 +1906,9 @@ def launched_kernels(jaxpr: jax_core.Jaxpr) -> list[tuple[jax_core.JaxprEqn, Lau
     """A traced program's native launches in sequence, through the calls it makes (`_expanded`), each with
     its costed launch (`Launched`: its work and warps as its emission counted them): the one discovery a
     planner prices a program's launches by (attention's `price_config`s, each by `cost.launch_seconds`).
-    None where any
-    launch's work its emission does not count, or a launch lies under a loop or a branch, whose trips or
-    taken arm no sequence states (the review of lane/toolkit 61dd3c7d2): its price unknown, never 0."""
+    None where any launch's work its emission does not count, or a launch lies under a loop or a branch,
+    whose trips or taken arm no sequence states (the review of lane/toolkit 61dd3c7d2): its price unknown,
+    never 0."""
     found = []
     for equation in jaxpr.eqns:
         if equation.primitive in programs.NATIVE_KERNELS:
