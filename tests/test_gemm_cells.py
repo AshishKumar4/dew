@@ -212,10 +212,13 @@ def test_a_two_turn_walk_stores_its_tiles_under_the_next_tiles_products():
     tiles = tiling.Tiles(128, 128, 64, 6, 1, warpgroups=1, family="tcgen05")
 
     def walk_of(rows: int, extent: int, stored: int) -> "pricing.SplitWalk":
-        walk = pricing.split_walk(tiles, groups=1, rows=rows, depth=extent, width=extent, itemsizes=(2, 2),
-                                  stored=stored, multiprocessors=b200.multiprocessors,
-                                  step_seconds=pricing.step_seconds(tiles, b200, (2, 2), issued=jnp.bfloat16),
-                                  bandwidth=b200.memory_rate, launch_seconds=b200.launch_seconds, target=b200)
+        family = pricing.family_of(tiles, jnp.bfloat16, b200)
+        walk = pricing.gmm_walk(tiles, family, rows=extent, called=extent, width=extent, depth=rows,
+                                groups=None).priced(
+            operand_bytes=rows * extent * 4, held=extent, width=extent, stored=stored, itemsizes=(2, 2),
+            multiprocessors=b200.multiprocessors,
+            step_seconds=pricing.step_seconds(tiles, b200, (2, 2), issued=jnp.bfloat16),
+            bandwidth=b200.memory_rate, launch_seconds=b200.launch_seconds, target=b200)
         assert walk is not None and walk.turns == 2
         return walk
 

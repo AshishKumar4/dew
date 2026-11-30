@@ -18,7 +18,7 @@ from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.gemm import pricing, row_tiles, sides_extended, tiling
 from dew.nn.kernels.templates.gemm.boundaries import step_origin
-from dew.nn.kernels.templates.gemm.mosaic_gpu import walked_tiles
+from dew.nn.kernels.templates.gemm.pricing import walked_tiles
 
 TABLE_CASES = [([120, 8], 64, None), ([3, 200, 1, 0, 57], 128, None), ([0, 0, 13], 256, None),
                ([64, 64], 64, None), ([7] * 9, 128, None), ([0, 1, 0, 0, 1, 1, 0, 5], 64, None),
@@ -130,7 +130,7 @@ def test_a_groups_steps_from_its_own_first_row_walk_fewer_neighbouring_rows():
     (`row_tiles.group_blocks` at `boundaries.step_origin`'s 8) cover its rows, fewer than 8 of the group
     before it in its first step and fewer than a step past its end in its last, and walk about half the
     neighbouring rows the block grid's steps did (M-FS-22: 12.3% more tensor work than uniform, row 3614),
-    within the count the launch states (`mosaic_gpu.walked_tiles`, the block grid's most)."""
+    within the count the launch states (`pricing.walked_tiles`, the block grid's most)."""
     rows, groups, step = 131072, 256, 64
     raw = np.random.default_rng(0).gamma(1 / 0.6 ** 2, 1.0, groups)
     sizes = np.floor(raw / raw.sum() * rows).astype(int)

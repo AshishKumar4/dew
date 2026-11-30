@@ -521,7 +521,7 @@ def test_a_grouped_products_depth_split_sums_as_its_walk_apart():
 
 def test_a_hoppers_moe_decode_splits_its_experts_depth():
     """A MoE decode step on an H100 (Qwen3-30B-A3B's down projection: 768 deep, 2048 wide, row 3622):
-    unpinned `derived` returns legal tiles across decode and prefill row counts, and `pricing.split_count`
+    unpinned `derived` returns legal tiles across decode and prefill row counts, and `pricing.best_splits`
     splits underfilled expert walks while keeping a full-wave prefill unsplit."""
     launch = grouped_matmul.MosaicGmm()
 
@@ -540,21 +540,20 @@ def test_a_hoppers_moe_decode_splits_its_experts_depth():
         _, _, _ = derived(8)
         _, t_pre, _ = derived(8192)
         one_prog = tiling.Tiles(64, 256, 64, 4, 1, warpgroups=1, programs=1, family="wgmma")
-        assert pricing.split_count(one_prog, **launch._contraction(b4, one_prog, sm90)) > 1
+        assert pricing.best_splits(launch._priced(b4, one_prog, sm90), one_prog.stages) > 1
         assert t_pre.splits == 1 and t4.splits >= 1
 
 
 def test_hopper_decode_derives_two_resident_programs_per_sm_and_compiles():
     """Hopper 1-consumer decode (`rows < 64`, DeepSeek-V3 / Qwen3-30B-A3B 1-token MoE down & dense M=16,
     rows 3622, 483): unpinned public `derived` returns legal tiles across decode, dense and prefill calls,
-    both explicit 1- and 2-resident schedules are legal and price cleanly via `walk_seconds`, and explicit
+    both explicit 1- and 2-resident schedules are legal and price cleanly via `_walk_seconds`, and explicit
     1-/2-resident Hopper decode schedules compile spill-free on `sm90`."""
     import functools
 
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels
 
-    from dew.nn.kernels.templates.gemm import pricing
 
     launch = grouped_matmul.MosaicGmm()
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -572,13 +571,13 @@ def test_hopper_decode_derives_two_resident_programs_per_sm_and_compiles():
         for ba in (moe_ba, qwen_ba, dense_ba, prefill_ba):
             tile = launch.derived(ba, sm90)
             assert tile is not None and launch.legal(ba, tile, sm90), tile
-        # Explicit 1-resident and 2-resident schedules both legal and priced by walk_seconds.
+        # Explicit 1-resident and 2-resident schedules both legal and priced by their walks.
         one_res = tiling.Tiles(64, 256, 64, 4, 1, warpgroups=1, programs=1, family="wgmma")
         two_res = tiling.Tiles(64, 128, 64, 3, 1, warpgroups=1, programs=2, family="wgmma")
         for ba in (moe_ba, qwen_ba, dense_ba):
             for sched in (one_res, two_res):
                 assert launch.legal(ba, sched, sm90), sched
-                assert np.isfinite(pricing.walk_seconds(sched, launch._contraction(ba, sched, sm90)))
+                assert np.isfinite(launch._walk_seconds(ba, sched, sm90))
         if generation.compile_only_gpus("sm90"):
             cases = [
                 KernelCase("sm90_decode_moe_1prog", lambda: launch.lowering(moe_ba, one_res)),
