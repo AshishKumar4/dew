@@ -146,10 +146,12 @@ def scale_of(ranked: np.ndarray) -> np.ndarray:
     return np.maximum(finite.max(axis=-1), np.finfo(np.float32).tiny)
 
 
-def top_margin(values: np.ndarray, kept: int) -> np.ndarray:
+def top_margin(values: np.ndarray, kept: int, *, relative: bool = True) -> np.ndarray:
     """Each row's gap between its `kept`-th largest value and the next, over its size (`scale_of`): how
     far a top-`kept` selection over the row's last axis is from flipping. Infinite where the row
-    holds no more than `kept` finite values, which decide nothing, the whole axis among them."""
+    holds no more than `kept` finite values, which decide nothing, the whole axis among them. Not
+    `relative`, the gap as it is, for a site that states its margin in the values' own units (a router's
+    float64 softmax scores, tests/router_matrix.py)."""
     ranked = -np.sort(-values, axis=-1)
     if ranked.shape[-1] <= kept:
         # A selection of the whole axis (a Router taking every expert or every group) has no cutoff.
@@ -157,7 +159,7 @@ def top_margin(values: np.ndarray, kept: int) -> np.ndarray:
     chosen, next_best = ranked[..., kept - 1], ranked[..., kept]
     with np.errstate(invalid="ignore"):
         gap = chosen - next_best
-    return np.where(np.isfinite(next_best), gap / scale_of(ranked), np.inf)
+    return np.where(np.isfinite(next_best), gap / scale_of(ranked) if relative else gap, np.inf)
 
 
 def indexer_margins(scores: np.ndarray, agreements: np.ndarray, candidates: np.ndarray, budget: int, *,

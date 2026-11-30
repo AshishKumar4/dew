@@ -107,7 +107,7 @@ def _drawn(case: dict[str, str]):
         while len(tokens) < np.prod(TOKENS):
             token = rng.standard_normal(FEATURES).astype(np.float32)
             scores = softmax(token.astype(np.float64) @ weight.astype(np.float64))
-            if selection_margins.top_margin(scores, top_k) >= selection_margins.MARGIN:
+            if selection_margins.top_margin(scores, top_k, relative=False) >= selection_margins.MARGIN:
                 tokens.append(token)
         drawn = (rng.standard_normal((*TOKENS, experts)), rng.standard_normal((*TOKENS, experts)),
                  rng.standard_normal((FEATURES, experts)))
