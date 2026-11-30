@@ -48,7 +48,6 @@ from dew.nn.kernels.templates.cost import (
     by_buffer,
     followed,
     issued as issue_slots,
-    launch_seconds,
     most,
     multiplied,
     repeated,
