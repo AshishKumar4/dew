@@ -30,8 +30,7 @@ from dew.nn import derivatives, norms
 from dew.nn.kernels import chunked_launch, generation
 from dew.nn.kernels.templates import base, bundles, cost, mosaic, report, resources, sass
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward
-from dew.nn.precision import at_least_fp32
-from dew.nn.residuals import Residual, recurrence_output
+from dew.nn.residuals import Residual
 
 
 def _widths(ba: tokamax.BoundArguments, family: mosaic.Family, *, training: bool = True
@@ -101,7 +100,7 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
     walks: its landing tiles theirs. Reads the keys erase along (`reads`, `chunk_forward.forward`'s) are
     planned with the solve and the weights' backward that stream them. An epilogue's gated norm (`normed`, its
     `gate` and `weight` shapes, `chunk_forward.forward`'s) is planned in the output launch, a forward without
-    a gradient's alone (a training call's norm follows its launches, `mosaic_rule`)."""
+    a gradient's alone (a training call's norm follows its launches, `trained_form`)."""
     found: list[mainloop.Launch] = []
 
     def run(q, k, v, g, beta, h0, starts, skip, forked, reads, gate, weight):
@@ -115,8 +114,6 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
                 keeps=backward or training_forward, forked=forked, reads=reads, normed=normed, gate=gate,
                 weight=weight)
             if backward:
-                # The output's cotangent the norm's gradient leaves, the read-back output's type.
-                out = out[1] if normed is not None else out
                 mainloop_backward.gradients(q, k, v, g, beta, h0, out, final, tiles=tiles, starts=starts,
                                             max_segments=max_segments, family=family, inverse=inverse,
                                             kept=kept, delta=delta, rounded=rounded, apart=apart,
@@ -155,8 +152,7 @@ def backward_holds(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: 
                    delta: bool = True, rounded: bool = False, apart: int = 0, values_gated: bool = False,
                    unit_pairs: bool = False, decay_bound: float | None = None, wide: bool = False,
                    ranged: bool = False, skip=None,
-                   forked: chunk_forward.ForkedTable | None = None, reads=None,
-                   normed: norms.OutputNorm | None = None, gate=None, weight=None) -> bool:
+                   forked: chunk_forward.ForkedTable | None = None, reads=None) -> bool:
     """Whether the launches a fast backward runs (`mainloop_backward.gradients`'s and the forward it takes,
     `chunk_forward.kept_forward`'s, its output fp32 where `wide`) hold on `family`'s bundle at `tiles` on
     `target`, planned there and within
@@ -166,13 +162,12 @@ def backward_holds(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: 
     planned afresh at each of a Qwen3.5-4B-width step's 168 traces of its GDN layers, it took 11.37 s of its
     182.9 s compile_ahead on sm90, its 425 plans 13.34 s (cProfile, armada job 20261105140541-69454bb5 at
     base/kernels 384436fbe8, row 4260)."""
-    *shapes, skip, reads, gate, weight = (None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype)
-                                          for x in (q, k, v, g, beta, h0, starts, skip, reads, gate, weight))
+    *shapes, skip, reads = (None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype)
+                            for x in (q, k, v, g, beta, h0, starts, skip, reads))
     both = _planned(tuple(shapes), tiles, family, target, max_segments, delta, backward=True,
                     rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                    decay_bound=decay_bound, wide=wide,
-                    ranged=ranged, skip=skip, forked=_shaped(forked), reads=reads, normed=normed, gate=gate,
-                    weight=weight)
+                    decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip, forked=_shaped(forked),
+                    reads=reads)
     return holds(both, family, generation.shared_budget(target))
 
 PLANS_KEPT = 1024
@@ -253,20 +248,18 @@ _KEYED = ("starts", "firsts", "skip", "forked", "reads", "gate", "weight")
 """`mosaic_rule`'s operands past its first six, as `chunk_forward.kept_forward` takes them by name."""
 
 
-def _normed_pullback(normed: norms.OutputNorm | None, read, gate, weight, out_grad, dtype) -> tuple:
-    """The epilogue's gated norm's gradient at the output it `read` (`mosaic_rule`'s kept residual), `(the
-    output's, the gate's, the weight's)`: the layers' norm's own (`norms.output_normed`), the output's
-    the fast backward's cotangent; the cotangent as it came and none of the others without a norm or a
-    cotangent."""
-    if normed is None or out_grad is None:
-        return out_grad, None, None
-
-    def norm(out, gate, weight):
-        # In at least fp32, the template's own work dtype.
-        return norms.output_normed(normed, out, gate, weight, dtype, at_least_fp32(dtype))
-
-    _, pulled = jax.vjp(norm, read, gate, weight)
-    return pulled(out_grad.astype(dtype))
+def trained_form(delta: bool, rounded: bool, dtype, *, per_key: bool, wide: bool,
+                 normed: norms.OutputNorm | None) -> bool:
+    """Whether the template trains a call's form: the fast backward's (`mainloop_backward.fast_backward_form`)
+    with no gated norm in its output launch (`normed`). A training call's norm follows its launches
+    (`recurrence_chunk._normed`): fused, its forward kept the normed output for the out projection
+    and the output the norm read for the norm's gradient, two arrays a layer under a remat rung keeping the
+    recurrence's output, where the norm's gradient takes no other (the gate scales the normalized output
+    after the norm: at a gate of zero the output is zero and the gate's gradient is not); apart, the rung
+    keeps the norm's input and forms the norm again in XLA. Qwen3.5-4B's two-device step held 3.42 GiB more
+    a GPU (row 14433), the fusion sparing one norm pass a layer, about 0.1% of the step."""
+    return normed is None and mainloop_backward.fast_backward_form(delta, rounded, dtype, per_key=per_key,
+                                                                   wide=wide)
 
 
 def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
@@ -299,7 +292,8 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     its packed row at its documents' bound; the entry write is differentiated by JAX, the table's memories by
     the walks. The delta rule's keys erase along `reads` `[B, T, H, Dk]` where given
     (`recurrence.Hooks.erase` 'read', `chunk_forward.forward`'s), which take their gradient. A `normed`
-    call's output leaves through its gated norm in the output launch (`_normed_pullback`)."""
+    call's output leaves through its gated norm in the output launch, a forward without a gradient's alone
+    (`trained_form`)."""
 
     dtype = jnp.result_type(query, key, value)
     device, interpret = mainloop.issued(dtype)
@@ -326,10 +320,10 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     forms = {"max_segments": max_segments, "delta": delta, "wide": wide, "rounded": rounded, "apart": apart,
              "values_gated": values_gated, "unit_pairs": unit_pairs, "decay_bound": decay_bound}
     # The fast backward where its launches hold on the device (a derived launch spills nothing), else none.
-    fast = (mainloop_backward.fast_backward_form(delta, rounded, dtype, per_key=g.ndim == 4, wide=wide)
+    fast = (trained_form(delta, rounded, dtype, per_key=g.ndim == 4, wide=wide, normed=normed)
             and backward_holds(query, key, value, g, beta, state, tiles=tiles, family=issuing,
                                target=Mosaic.launched(), starts=starts, ranged=run["ranged"], skip=skip,
-                               forked=table, reads=reads, normed=normed, gate=gate, weight=weight, **forms))
+                               forked=table, reads=reads, **forms))
 
     # The launch tracing the forward (`report.launch_digest`), whose name the fast backward's kernels carry
     # too (`report.relaunched`): JAX traces the backward after that launch's scope ended.
@@ -346,23 +340,20 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
 
     def forward(*operands):
         if not fast:
-            return primal(*operands), (operands, (None, None, None))
+            return primal(*operands), (operands, (None, None))
         # The chunks' inverses kept for the fast backward, as fla's keeps its `A`, and the launches' memories,
         # weighted keys and corrected values, as the port keeps its memory, but where the block's remat rung
         # recomputes them (`recomputed`). Each is named as the port names its own, so a rung that saves names
         # keeps them rather than replaying the forward's launches for them (`residuals.DELTA_RESIDUALS`).
         out, final, (inverse, kept) = chunk_forward.kept_forward(
-            *operands[:6], scale=scale, normed=normed, **dict(zip(_KEYED, operands[6:], strict=True)),
-            **forms, **run)
-        out, read = out if normed is not None else (out, None)
+            *operands[:6], scale=scale, **dict(zip(_KEYED, operands[6:], strict=True)), **forms, **run)
         kept = None if recomputed else checkpoint_name(kept, Residual.DELTA_MEMORY)
-        return (out, final), (operands, (checkpoint_name(inverse, Residual.DELTA_INVERSE), kept,
-                                         None if read is None else recurrence_output(read)))
+        return (out, final), (operands, (checkpoint_name(inverse, Residual.DELTA_INVERSE), kept))
 
     def backward(saved, grads):
-        operands, (inverse, kept, read) = saved
+        operands, (inverse, kept) = saved
         out_grad, final_grad = grads
-        query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight = operands
+        query, key, value, g, beta, state, starts, firsts, skip, table, reads = operands[:11]
         if not fast:
             form = (f"{dtype.name}, {'the delta rule' if delta else 'no delta rule'}, a decay a "
                     f"{'head' if g.ndim == 3 else 'key dimension'}")
@@ -370,7 +361,6 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
                 f"the recurrence template's fast backward takes no gradient of this call ({form}, or its "
                 "launches past the device's at these tiles): the delta rule's selector gives a training call "
                 "it refuses the port or the portable math (`MOSAIC_SUPPORTS`' 'backward')")
-        out_grad, *sides = _normed_pullback(normed, read, gate, weight, out_grad, dtype)
         with report.relaunched(launch):
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, out_grad, final_grad, starts=starts, firsts=firsts,
@@ -382,7 +372,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
         # The skip's gradient formed in its dtype before the inputs' cotangents leave (row 6027).
         (grads, dh0, tabled_grads), dskip = derivatives.with_gradients_formed(
             (grads, dh0, tabled_grads), None if dskip is None else dskip.astype(skip.dtype))
-        return (*grads, None if state is None else dh0, None, None, dskip, tabled_grads, dreads, *sides)
+        return (*grads, None if state is None else dh0, None, None, dskip, tabled_grads, dreads, None, None)
 
     rule = derivatives.contracted("test_the_template_rule_holds_its_orders")(
         derivatives.declared_derivative(derivatives.KernelGlue(), primal, forward, backward))
@@ -506,14 +496,14 @@ class Mosaic(base.Template[mainloop.Tiles]):
         family = bundle(target, dtype)
         assert family is not None, f"no bundle of the mainloop claims {target.generation}"
         delta = arguments.get("delta", True)
-        fast = (backward or training_forward) and mainloop_backward.fast_backward_form(
+        # An epilogue's norm in the output launch, a forward without a gradient's (`trained_form`).
+        normed = arguments.get("normed")
+        fast = (backward or training_forward) and trained_form(
             delta, arguments.get("rounded", False), dtype, per_key=arguments["g"].ndim == 4,
-            wide=arguments.get("wide", False))
+            wide=arguments.get("wide", False), normed=normed)
         # The skip fused into the output and reverse walk where given (its tiles their registers'), and the
         # reads the keys erase along, streamed by the solve and the weights' backward.
         skip, reads = arguments.get("skip"), arguments.get("reads")
-        # An epilogue's norm in the output launch (`mosaic_rule`'s), its residual kept where it trains.
-        normed = arguments.get("normed")
         sides = {name: None if normed is None else jax.ShapeDtypeStruct(arguments[name].shape,
                                                                         arguments[name].dtype)
                  for name in ("gate", "weight")}
@@ -1037,20 +1027,18 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return tiles
 
     def trains(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
-        """Whether the call's gradient runs on `target`: its fast backward takes its form
-        (`mainloop_backward.fast_backward_form`: the delta rule with a decay a head or a key dimension, a bf16
-        call without it and a decay a head or none, its output's gradient bf16 where it is not rounded,
-        either in fp32 under the fast forms) and its launches
-        hold at the call's derived tiles (`_backward_holds`), the rule's gradient (`mosaic_rule`) refusing
-        every other call."""
+        """Whether the call's gradient runs on `target`: its fast backward takes its form (`trained_form`:
+        the delta rule with a decay a head or a key dimension, a bf16 call without it and a decay a head or
+        none, its output's gradient bf16 where it is not rounded, either in fp32 under the fast forms, no
+        gated norm in its output launch) and its launches hold at the call's derived tiles
+        (`_backward_holds`), the rule's gradient (`mosaic_rule`) refusing every other call."""
         if generation.backend() == "cpu" and bundle(target) is None:
             target = self.launch_target()
         arguments = ba.arguments
         dtype = jnp.result_type(*(arguments[name].dtype for name in ("query", "key", "value")))
-        forms = mainloop_backward.fast_backward_form(arguments.get("delta", True),
-                                                     arguments.get("rounded", False), dtype,
-                                                     per_key=arguments["g"].ndim == 4,
-                                                     wide=arguments.get("wide", False))
+        forms = trained_form(arguments.get("delta", True), arguments.get("rounded", False), dtype,
+                             per_key=arguments["g"].ndim == 4, wide=arguments.get("wide", False),
+                             normed=arguments.get("normed"))
         if not forms:
             return False
         fits = self.fits(ba, target)

@@ -1060,15 +1060,18 @@ def _squeezed(shape) -> tuple[int, ...]:
     return tuple(size for size in shape if size != 1)
 
 
-def _template_launches(policy) -> int:
-    """The recurrence template's Mosaic GPU calls in a bf16 gated delta net's forward and gradient,
-    lowered for an assumed H100 (whose training cell the template takes), the loss under the remat rung
-    `policy` (`decoder_block.RematPolicy`; None, none)."""
+GATED_DELTA_NET = (256, 1, 2, 128, 128)
+"""`_gated_delta_net`'s layer: 256 features, one key head and two value heads of 128."""
+
+
+def _gated_delta_net(policy):
+    """A bf16 gated delta net's loss, its variables and its input, the loss under the remat rung `policy`
+    (`decoder_block.RematPolicy`'s `save`; None, none)."""
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.linear import GatedDeltaNet
 
-    layer = GatedDeltaNet(256, 1, 2, 128, 128, dtype=jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((1, 128, 256), jnp.bfloat16)
+    layer = GatedDeltaNet(*GATED_DELTA_NET, dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((1, 128, GATED_DELTA_NET[0]), jnp.bfloat16)
     variables = jax.eval_shape(lambda: layer.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype)))
 
     def loss(variables, x):
@@ -1076,11 +1079,18 @@ def _template_launches(policy) -> int:
 
     if policy is not None:
         loss = jax.checkpoint(loss, policy=RematPolicy(save=policy).checkpoint_policy())
+    return loss, variables, x
+
+
+def _template_launches(policy) -> int:
+    """The recurrence template's launches in a bf16 gated delta net's forward and gradient
+    (`_gated_delta_net`), lowered for an assumed H100 (whose training cell the template takes), the loss
+    under the remat rung `policy`."""
+    loss, variables, x = _gated_delta_net(policy)
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
         lowered = jax.jit(jax.value_and_grad(loss)).trace(variables, x).lower(lowering_platforms=("cuda",))
-    return sum(name == "stablehlo.custom_call" and target.startswith("mosaic_gpu")
-               for name, target, *_ in _operations(lowered))
+    return len(_own_launches(lowered, ("recurrence",)))
 
 
 def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_the_templates_forward_once():
@@ -1093,6 +1103,26 @@ def test_a_remat_rung_keeping_the_delta_rules_residuals_runs_the_templates_forwa
 
     unrematted, saved, full = (_template_launches(policy) for policy in (None, DELTA_RULE_RESIDUALS, ()))
     assert unrematted == saved < full, (unrematted, saved, full)
+
+
+def test_a_remat_rung_keeping_a_gated_delta_nets_output_keeps_one_array_of_it():
+    """A gated delta net on the template under the rung that keeps its scan's output and its conv's beside
+    the projections (`minimal_with_scan_and_conv`) keeps one array of its output's size: the output its
+    gated norm reads, named as the recurrence's (`residuals.recurrence_output`), the norm formed again in
+    XLA for the out projection's pullback. With the norm in its training forward's output launch, the rung
+    kept the normed output beside it, and Qwen3.5-4B's two-device step held 3.42 GiB more a GPU (row 14433:
+    temporaries 27,406,687,488 -> 31,079,039,232 bytes, a second such array a layer and each layer's launch
+    output live to the step's peak)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+
+    loss, variables, x = _gated_delta_net(REMAT_POLICIES['minimal_with_scan_and_conv'].save)
+    _, _, heads, _, width = GATED_DELTA_NET
+    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+    with assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        # The pullback's residuals, its leaves, as the step keeps them for its backward.
+        kept = jax.tree.leaves(jax.eval_shape(lambda *operands: jax.vjp(loss, *operands)[1], variables, x))
+    shapes = [leaf.shape for leaf in kept]
+    assert shapes.count((*x.shape[:2], heads, width)) == 1, shapes
 
 
 def test_a_packed_recurrence_runs_on_each_devices_own_rows():

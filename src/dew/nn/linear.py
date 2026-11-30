@@ -441,8 +441,8 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     forked call's table (`forked` its `(loads, stores, held)`, `held` its given memories,
     `recurrence_chunk.Chunk.loads`) in a state at least fp32 (`state_dtype` widened); a cached one starts
     from the cache and leaves it as it was. The scan's output is named as a remat keeps it
-    (`residuals.recurrence_output`) unless `named` is False: a scan whose op names its own output, before and
-    after an epilogue it fuses (`recurrence_chunk.chunk`'s gated norm), the scan's output its normed one."""
+    (`residuals.recurrence_output`) unless `named` is False: a scan whose op names its own output, the
+    output its gated norm reads (`recurrence_chunk.chunk`'s epilogue), the scan's output its normed one."""
     batch = mixed.shape[0]
     held = conv_state = None
     if decode:
@@ -791,8 +791,8 @@ def split_delta_rule(mixed, g, beta, segments, starts, valid, taps, *, widths, p
     (`entering_memory`, its transfer at the same `chunk_size`), each run reading the slice's `valid` tokens
     (`Chunk.valid`), its output named as `held_scan`'s. Its `epilogue` (the gated norm's `output`, `z`,
     `weight` and `dtype`, `chunk_gated_delta_rule`'s), where given, the run from that memory takes, its
-    output normed and named by the op (`recurrence_chunk.chunk`); the slice's summary from zero reads the
-    final memory alone."""
+    output normed by the op, which names the output its norm reads (`recurrence_chunk.chunk`); the slice's
+    summary from zero reads the final memory alone."""
     query, key, value = (piece.reshape(*piece.shape[:2], -1, width) for piece, width in
                          zip(sequence_conv(mixed, taps, None, segments, valid, parts=parts, dtype=conv_dtype),
                              widths, strict=True))
