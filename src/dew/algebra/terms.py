@@ -629,6 +629,11 @@ _UNSIZED_DIGESTS: contextvars.ContextVar[dict[jcore.Jaxpr, tuple[str, tuple[Hash
 """The programs' digests within one `unsized` block, each program's once (a body two equations share)."""
 
 
+def keys_are_sized() -> bool:
+    """Whether a structural key states numerical mesh sizes in the current scope."""
+    return _SIZED.get()
+
+
 @contextlib.contextmanager
 def unsized() -> Iterator[None]:
     """Within the block, a structural key (`parameter_key`, `jaxpr_digest`, every program they reach) states a
