@@ -1638,7 +1638,7 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
 
             out_stage(lambda stage: write_chunks(None) if stage is None
                       else write_chunks(stage) if stage.shape[-1] == chunk
-                      else family.stored((mosaic.StagedWriter(write_chunks),), (out_view,), smem=stage))
+                      else family.stored((stores.StagedWriter(write_chunks),), (out_view,), smem=stage))
         else:
             # The hook as the launch traced it once (`BlockPlan.whole`), not traced a second time here.
             hook = hooks.output.fn

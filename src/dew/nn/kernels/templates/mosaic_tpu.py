@@ -34,6 +34,7 @@ from dew.nn.kernels.templates import (
     persistent,
     product,
     rings,
+    stores,
     swizzling,
 )
 from dew.nn.kernels.templates.cost import Stated
@@ -579,7 +580,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         del wait
         for part, view in zip(parts, views, strict=True):
-            if isinstance(part, mosaic.StagedWriter):
+            if isinstance(part, stores.StagedWriter):
                 part.write(smem)
             else:
                 smem[...] = part.astype(smem.dtype)
