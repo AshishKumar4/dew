@@ -579,6 +579,11 @@ _PRODUCTS = frozenset({gpu.wgmma_ref_p, gpu.tcgen05_mma_p})
 _COPIES = frozenset({gpu.copy_gmem_to_smem_p, gpu.copy_smem_to_gmem_p})
 """Copies between device and shared memory (`_copied`)."""
 
+_ALIASES = frozenset({pjit.reshard_p, jax_core.pvary_p, jax_core.reduced_vary_cast_p, lax.optimization_barrier_p})
+"""What hands back its operands' own registers, each output its operand's (a type cast along manual mesh axes, a
+reshard of a manual value, a barrier that orders and keeps its values): a live set holds one array for both
+(`_Counting.run`; row 14187: a forward's scores and their reshard read as two 64-register arrays)."""
+
 _CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p,
                        gpu.wgmma_accumulator_store_p, gpu.commit_smem_p})
 """Synchronization that moves and computes nothing whose lowering issues instructions its architecture states
@@ -1190,7 +1195,16 @@ class _Counting:
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
         # the lowering's CSE merges it (Mosaic GPU's `canonicalize,cse`).
         computed: dict = {}
+        # Each value an alias holds (`_ALIASES`) by the value whose registers it is.
+        rooted: dict = {}
         for at, equation in enumerate(equations):
+            if equation.primitive in _ALIASES:
+                # Its outputs its operands' own registers, held until the later of their last readers.
+                for variable, operand in zip(equation.outvars, equation.invars, strict=False):
+                    if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
+                        root = rooted.get(operand, operand)
+                        rooted[variable] = root
+                        last[root] = max(last.get(root, -1), last.get(variable, -1))
             computes = _computes(equation)
             if computes is not None and (first := computed.get(computes)) is not None:
                 held.update(zip(equation.outvars, (held.get(variable) for variable in first), strict=True))
@@ -1216,14 +1230,14 @@ class _Counting:
                 self.sites.pop()
                 self.around = around
             made = sum(words(variable) for variable in equation.outvars
-                       if not isinstance(variable, jax_core.DropVar))
+                       if not isinstance(variable, jax_core.DropVar) and variable not in rooted)
             # Its outputs in the registers of operands it reads for the last time where its lowering writes
             # them in place (`_in_place`), and the operand fragments its issuer loads ahead of a product
             # (`_ahead`), held beside it.
             self.peak = max(self.peak, around + holding + made - _in_place(equation, dying, words)
                             + _ahead(equation, words))
             holding += sum(words(variable) for variable in equation.outvars
-                           if last.get(variable, -1) > at)
+                           if last.get(variable, -1) > at and variable not in rooted)
             holding -= sum(words(atom) for atom in dying)
             held.update(zip(equation.outvars, outputs, strict=True))
             # A body it ran here states its outputs' provenance (a call's, a scope's, a branch's); else the
