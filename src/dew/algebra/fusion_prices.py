@@ -30,11 +30,11 @@ class _Unstated(Exception):
     """A price whose key or fact set is meaningful only in the process that traced it."""
 
 
-def kept(index: Index, region: Region, identity: tuple, context: tuple,
-         choose: Callable[[], RegionDecision]) -> RegionDecision:
+def priced(index: Index, region: Region, identity: tuple, context: tuple,
+           choose: Callable[[], RegionDecision]) -> RegionDecision:
     """Re-ask the facts of a sealed shape-only decision, or weigh it and keep those reads. The outer
     in-process hold observes the same reads whether the decision was traced or restored."""
-    if tuning.reads_picks():
+    if _cache.ALGEBRA.value.checked or tuning.reads_picks():
         return choose()
     target = generation.gpu_target()
     key = _key(index, region, identity, context, target) if generation.capability(target.generation) else None
