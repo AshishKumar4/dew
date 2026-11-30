@@ -196,13 +196,18 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                       lambda acc: family.products(acc, do_slot, values_t))
     if not family.operands_in_registers:
         rows = tuple(_read(row) for row in rows)
-        coords = _read(coords)
+        if not walk.scaled:
+            # Read ahead of the products; where its queries' power takes them into registers (`scaled`),
+            # after them: the documents' bounds and ids read ahead were held across S's issue beside its
+            # register operand, and Qwen3.5-4B's packed d256 backward spilled 68 bytes at 255 (row 12844).
+            coords = _read(coords)
     if masked is not None and _splits_scores(walk):
-        tile_coords = _read(coords)
+        # Read where its weights first read them (after S's product where they were not read ahead).
+        tile_coords = functools.cache(lambda: _read(coords))
         stages_weights = on_weights is not None or after_weights is not None
 
         def prepare_weights(s):
-            exps, w, sl, sn = _score_weights(walk, tile_coords, (), s, rows[0], rows[1], masked=masked)
+            exps, w, sl, sn = _score_weights(walk, tile_coords(), (), s, rows[0], rows[1], masked=masked)
             if on_weights is not None and not whole_operands:
                 on_weights(algebra.value_weights(exps, w, do_slot.dtype, walk.dropped))
             return w, sl, sn
@@ -229,7 +234,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             if after_weights is not None and not whole_operands:
                 after_weights()
         exponentials = weights
-        cotangents = _score_cotangents(tile_coords, weights, dp, rows[2], rows[3], seen)
+        cotangents = _score_cotangents(tile_coords(), weights, dp, rows[2], rows[3], seen)
         cotangents = gradient.pulled(cotangents, slopes, seen, ())[0]
     else:
         if walk.scaled:
