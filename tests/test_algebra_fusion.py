@@ -838,7 +838,8 @@ def test_fresh_processes_read_sealed_prices_and_repair_missing_or_rekeyed_entrie
     path.write_text(json.dumps(stored))
     assert _fresh_prices(tmp_path) == (1, cold)
     restored = json.loads(path.read_text())
-    assert next(entry for entry in restored["data"] if entry.get("priced") == normal["priced"])["choice"] == valid
+    repaired = next(entry for entry in restored["data"] if entry.get("priced") == normal["priced"])
+    assert repaired["choice"] == valid
 
 
 def test_a_fresh_process_still_selects_when_the_choice_store_cannot_be_written(tmp_path):
@@ -846,6 +847,14 @@ def test_a_fresh_process_still_selects_when_the_choice_store_cannot_be_written(t
     (tmp_path / "certified sm90.json.lock").mkdir()
     hits, _ = _fresh_prices(tmp_path)
     assert hits == 0 and not (tmp_path / "certified sm90.json").exists()
+
+def test_a_failed_store_read_does_not_let_a_new_price_replace_the_file(tmp_path):
+    # A self-link produces ELOOP even for a user who can bypass file mode bits and replace the directory entry.
+    path = tmp_path / "certified sm90.json"
+    path.symlink_to(path.name)
+    hits, _ = _fresh_prices(tmp_path)
+    assert hits == 0 and path.is_symlink()
+
 
 
 def _template_routes(trace) -> list:
