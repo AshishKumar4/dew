@@ -15,7 +15,7 @@ from dew.nn.kernels.templates import copies, mosaic, swizzling
 def step_origin(family: mosaic.Family, unit: int, block_k: int, *, whole: bool, sides: tuple = (),
                 sides_axes: tuple = ()) -> int:
     """The rows a kernel gradient group's first step starts at a multiple of (`row_tiles.group_blocks`), its
-    steps whole from there: its first row's own `unit` (`mosaic_gpu.row_unit`: a TMA copy's 8) where its
+    steps whole from there: its first row's own `unit` (`row_tiles.row_unit`: a TMA copy's 8) where its
     family's loads read zeros past an operand (`Family.bounded_loads`), so a step holds fewer than that of the
     group before it, its last step alone running past its end, and a multiple of 16 bytes of each side operand
     with rows (`sides`, by `sides_axes`), whose copies' first element starts there (a uint8 vector's 16 rows:

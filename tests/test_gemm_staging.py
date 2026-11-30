@@ -242,7 +242,7 @@ def test_a_pinned_one_column_chunk_of_a_transposed_output_is_refused_where_a_sha
     one stored column a 32-column block), pinned at 32-column chunks on an H100 (one stored column each, a
     contiguous run a 64-row share), is refused at its candidate over 136 rows, whose last share would run its
     rows into the next column, before its route is chosen; over 128 rows every share ends at the rows' end
-    and the pin is taken, as over 127, which the launch allocates as 128 (`mosaic_gpu.output_rows`; row
+    and the pin is taken, as over 127, which the launch allocates as 128 (`row_tiles.output_rows`; row
     14312: refused only at its lowering before)."""
     launch = grouped_matmul.MosaicGmm()
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)

@@ -46,7 +46,6 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     multicast,
     operand_streams,
     pair_takes,
-    row_unit,
     walk_cost,
     walked_shares,
 )
@@ -58,7 +57,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     tile_columns,
     tile_rows,
 )
-from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS
+from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
 
 SYRK = "dew_syrk"
@@ -130,7 +129,8 @@ def syrk_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, out_dtype, t
     staged = (side_smems, side_barriers, custom_staging)
     # Report normal output staging in `outputs` when persist allocates it or for resource planning on CpAsync.
     persist_outputs = () if _uses_custom_staging(family, interpret) else ((part, out_dtype),)
-    return Allocations(blocks=blocks, staged=staged, outputs=persist_outputs, shared=('matrix',))
+    return Allocations(blocks=blocks, staged=staged, outputs=persist_outputs, shared=('matrix',),
+                       copied=('rows',) if transpose else ())
 
 
 def _swizzled_columns_out(smem, dest, row_start, col_start, *, swizzle: int) -> None:

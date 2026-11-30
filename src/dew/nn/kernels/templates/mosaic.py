@@ -989,11 +989,13 @@ class Issuer[Accumulator](abc.ABC):
         bounds them (`resources.held_area`: a TPU core's VMEM); None where registers do."""
         return None
 
-    def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = ()) -> tuple:
+    def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = (), held: tuple = ()) -> tuple:
         """The `(shape, dtype)` stand-ins of the values it keeps in scratch memory beside a program's
-        allocations (`gemm.mosaic_gpu.Allocations.scope`), `summed` the outputs a launch sums its products
-        into in place (`Issuer.value_scratch`'s): none where they live in registers."""
-        del blocks, outputs, summed
+        allocations (`gemm.mosaic_gpu.Allocations.scope`): its operand `blocks` held once more, its `outputs`'
+        accumulators carried as values, `summed` the outputs a launch sums its products into in place, `held`
+        the accumulators a persistent launch holds in scratch memory itself (`Family.persist`'s
+        `accumulators`): none where they live in registers."""
+        del blocks, outputs, summed, held
         return ()
     issues_in_consumers: bool = True
     """Whether a walk's step runs in the consumer that issues its products, so it can prepare their operands
@@ -1765,7 +1767,7 @@ class Transport[Allocated, Opened](abc.ABC):
 
     copies_tiled_rows: bool = False
     """Whether its copies' rows start at whole tiles of its layout (a TPU core's DMAs: 8 sublanes of 32-bit
-    words), so a GEMM tiles from such rows and stores whole tiles of them (`gemm.mosaic_gpu.row_unit`)."""
+    words), so a GEMM tiles from such rows and stores whole tiles of them (`gemm.row_tiles.row_unit`)."""
 
     feeds_itself: bool = False
     """Whether its consumers issue their own rings' loads, no producer beside them (`ConsumerFed`): every
