@@ -71,3 +71,35 @@ def test_a_cluster_launch_takes_a_multi_wave_tail_where_a_receipt_timed_it_alone
             assert launch.balanced(bound, tile, gh200) is takes, width
     untimed = decided((9216, 2560, 8192))
     assert untimed is None, untimed
+
+
+def test_a_kernel_gradients_launch_states_its_timed_tail_at_the_width_it_was_called_at(monkeypatch):
+    """The launch a GH200's Qwen3.5-4B up-projection kernel gradient emits (`MosaicTgmm._fwd`) states the
+    tail its receipt timed, 60 partitions over its 30 tail tiles and the workspace they sum through, at its
+    9,216 columns, and none at 9,215, which runs aligned to 9,216: its statement is read from the call as
+    called, not as padded (train 1544's review F1)."""
+    from dew.nn.kernels.templates.gemm import mosaic_gpu
+
+    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
+    gh200 = generation.built_target("sm90", device_kind="NVIDIA GH200 480GB")
+    stated = []
+
+    def launched(tokens, cotangent, sizes, **options):
+        stated.append(options["balanced"])
+        return jnp.zeros((1, tokens.shape[1], cotangent.shape[1]), jnp.float32)
+
+    monkeypatch.setattr(mosaic_gpu, "tgmm", launched)
+    launch = grouped_matmul.MosaicTgmm()
+    with generation.assumed(gh200):
+        for width in (9216, 9215):
+            jax.eval_shape(lambda tokens, cotangent: launch._fwd(
+                tokens, cotangent, jnp.asarray([8192], jnp.int32), out_dtype="float32", interpret=False,
+                dense=True, config=tile), jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16),
+                jax.ShapeDtypeStruct((8192, width), jnp.bfloat16))
+    timed, untimed = stated
+    assert (timed.tiles, timed.partitions) == (30, 60), timed
+    family = pricing.family_of(tile, jnp.bfloat16, gh200)
+    # Its workspace: a slot each of its 66 pairs' programs and one each of its 30 tail tiles.
+    assert pricing.tail_workspace(tile, family, 132, timed) == (2, 66 + 30, 2, 64, 256), timed
+    assert untimed is False, untimed
+
