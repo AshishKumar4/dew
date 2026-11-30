@@ -550,16 +550,18 @@ def unpacked(model: nn.Module, variables: Variables) -> Variables:
     return freeze(split) if isinstance(variables, FrozenDict) else split
 
 
-def model_tree(model: nn.Module, variables: Variables) -> Variables:
+def model_tree(model: nn.Module, variables: Variables, *, banks: bool = False) -> Variables:
     """`variables` as the model's own tree, a trainer's split of it kept: each layer's weights under its own
     name (`layer_names.stored_layers`) and each group held packed split into its members (`unpacked`). What a
     reader by the model's own names reads of a loaded task's store, which holds each run its decode scans
     stacked by stage and its groups packed (`staged_owned`, `packed_owned`, row 14219): an adapter's
     bindings and base (`dew.lora`), a check of the weights a load holds (train 1536: a task's store read by
-    its layers' names after theme 96 stacked it). A tree held so already is itself."""
+    its layers' names after theme 96 stacked it), and, with `banks`, an export's tensors, a banked store's
+    runs read home a row at a time as they are written (`dew.interop.pretrained.Pretrained.export`). A tree
+    held so already is itself."""
     from dew.nn.backbones.layer_names import stored_layers
 
-    return unpacked(model, stored_layers(model, variables))
+    return unpacked(model, stored_layers(model, variables, banks=banks))
 
 
 def inference_projections(model: nn.Module, variables: Variables) -> Variables:
