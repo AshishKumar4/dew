@@ -1453,7 +1453,10 @@ def _given_tuple(given) -> tuple:
     return () if given is None else (given,) if isinstance(given, int | str) else tuple(given)
 
 
-def trace_context() -> Hashable:
+type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
+
+
+def trace_context() -> TraceContext:
     """What a trace reads of this thread's context beside its function and its arguments' types: the key a
     trace kept outside the compile point is held by (a step's candidates, `dew.training._candidates`; a
     fused region's written program, `dew.algebra.fusion`). What JAX keys a trace on (its configuration's
@@ -1518,7 +1521,7 @@ class PriceContext:
 _UNSET_CONTEXT = object()
 
 
-def price_context(*, _trace: Hashable | None = None) -> PriceContext | None:
+def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
     """Portable selector options and semantic placement, or None where any live state is unknown.
 
     The optional trace snapshot is the process price's already captured one. No refusal registry keys
@@ -1528,7 +1531,7 @@ def price_context(*, _trace: Hashable | None = None) -> PriceContext | None:
 
 
 @functools.lru_cache(maxsize=64)
-def _price_context_from(trace: Hashable) -> PriceContext | None:
+def _price_context_from(trace: TraceContext) -> PriceContext | None:
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import report
@@ -1549,9 +1552,10 @@ def _price_context_from(trace: Hashable) -> PriceContext | None:
         states = tuple((name, _price_state(value))
                        for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
-        return PriceContext(states, _price_state(mesh), _price_state(placement), _price_state(axes),
-                            assumed, selector, environ, deterministic)
-    except Unestablished:
+        return PriceContext(states, _price_state(mesh), tuple(map(_price_state, placement)),
+                            tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
+    except Unestablished as refused:
+        _log.debug("selector context is not portable: %s", refused)
         return None
 
 

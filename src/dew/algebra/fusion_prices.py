@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,6 +19,8 @@ from dew import _cache, _code, _facts
 from dew.algebra import terms
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import report
+
+_log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from dew.algebra.fusion import Index, Region, RegionDecision
@@ -39,6 +42,7 @@ def kept(index: Index, region: Region, identity: tuple, context: tuple,
         return choose()
     found = tuning.stored_choice(target.generation, key)
     if found is not None and (choice := _restored(found)) is not None:
+        _log.debug("read a sealed fusion price for %s", target.device_kind)
         return choice
     with _cache.recording() as reads:
         choice = choose()
@@ -66,7 +70,8 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
     try:
         # This is evaluated lazily by the store only when the installation is sealed.
         return report._sealed_key(stated)
-    except _Unstated:
+    except _Unstated as rejected:
+        _log.debug("fusion price not keyed: %s", rejected)
         return None
 
 
@@ -94,11 +99,11 @@ def _structure(index: Index, region: Region, identity: tuple) -> str:
     inputs, equations, outputs = identity
     portable = []
     primitives = stored._primitives()
-    for place, (signature, operands, results) in zip(region.replayed, equations, strict=True):
+    for place, (signature, operands, avals) in zip(region.replayed, equations, strict=True):
         equation = index.jaxpr.eqns[place]
         primitive = equation.primitive
-        if fusion._activation(equation, fusion._shape(equation.outvars[0])):
-            operator = ("gated epilogue", equation.params["kind"].name)
+        if (activation := fusion.activation_name(equation)) is not None:
+            operator = ("gated epilogue", activation)
         elif primitives.get(primitive.name) is primitive:
             # No bound call or dynamic parameter can run external code on a restored price.
             if any(not _plain_parameter(p) for p in equation.params.values()):
@@ -110,7 +115,7 @@ def _structure(index: Index, region: Region, identity: tuple) -> str:
                 operator = (primitive.name, signature[0][1], params)
         else:
             raise _Unstated
-        portable.append((operator, operands, results, place in region.prologue))
+        portable.append((operator, operands, avals, place in region.prologue))
     signature = (inputs, tuple(portable), outputs)
     pending = [signature]
     while pending:
@@ -132,7 +137,7 @@ def _plain_parameter(value) -> bool:
     if isinstance(value, (tuple, list, set, frozenset)):
         return all(map(_plain_parameter, value))
     if isinstance(value, Mapping):
-        return all(_plain_parameter(part) for item in value.items() for part in item)
+        return all(_plain_parameter(part) for entry in value.items() for part in entry)
     return (isinstance(value, _PLAIN) and not callable(value)
             or isinstance(value, type) and value.__module__ in ("builtins", "jax.numpy", "ml_dtypes", "numpy"))
 
@@ -179,9 +184,9 @@ def _reader(name: str, args: tuple) -> Callable | None:
 
     for reader, arg in ((report.refusals_of, str), (precision.wide_cpu_arithmetic, None),
                         (generation.cutlass_built, None), (generation.gpu_placed, None)):
-        if name == f"{reader.__module__}.{reader.__qualname__}":
-            if (arg is None and not args) or (arg is str and len(args) == 1 and type(args[0]) is str):
-                return reader
+        arity = (arg is None and not args) or (arg is str and len(args) == 1 and type(args[0]) is str)
+        if name == f"{reader.__module__}.{reader.__qualname__}" and arity:
+            return reader
     return None
 
 
@@ -192,7 +197,8 @@ def _storable(reads: _facts.Facts) -> tuple | None:
             if named or _reader(name, args) is None:
                 return None
             stored.append((name, args, _data(answer)))
-    except _Unstated:
+    except _Unstated as rejected:
+        _log.debug("fusion price facts not kept: %s", rejected)
         return None
     return tuple(sorted(stored))
 
@@ -213,7 +219,8 @@ def _restored(found) -> RegionDecision | None:
                 reader = _reader(name, args) if type(args) is tuple else None
                 if reader is None or _data(_facts.stated(reader(*args))) != expected:
                     return None
-        except (_Unstated, TypeError, ValueError):
+        except (_Unstated, TypeError, ValueError) as rejected:
+            _log.debug("stored fusion facts unreadable: %s", rejected)
             return None
     _facts.replay(checked)
     return RegionDecision(taken, launchable, launched, analysis)
