@@ -413,7 +413,7 @@ def test_a_brownian_walks_state_over_a_grid_of_one_point_draws_nothing():
     process = Process(schedule, DirectPredictionTransform())
     x, times = jnp.zeros((1, 2), jnp.float32), jnp.asarray([0.7 * schedule.T], jnp.float32)
     made = jax.make_jaxpr(lambda key: DPMSolverSDE().init(x, times, process, key=key))(jax.random.key(0))
-    # Every equation its program runs, those of the programs it calls among them (`reference_error.equations`).
+    # Every equation its program runs, its called programs' among them (`reference_error.equations`).
     drawn = [equation for equation in equations(made) if equation.primitive.name == "random_bits"]
     assert drawn == [], made
 
