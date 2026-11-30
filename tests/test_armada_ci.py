@@ -1890,7 +1890,7 @@ def test_a_reused_row_runs_again_only_when_what_its_test_process_runs_or_reads_c
     """A file's green row is kept across a change its tests never meet, the plan's own code (ci.py, which
     runs outside every test process), another test module, a change to a fixture it never opens (its
     openers' input alone), or a comment in a module its process runs (row 2730), the recorder's among them;
-    it runs again once what its test process runs or reads changes: a plugin's code loaded into it, a Python
+    it runs again once what its test process runs or reads changes: a plugin's or the recorder's code, a Python
     file added that can change what an import finds (a conftest.py, a top-level package under src/), or the
     process group it runs as."""
     (tmp_path / "tests/test_kept.py").write_text(
@@ -1911,11 +1911,11 @@ def test_a_reused_row_runs_again_only_when_what_its_test_process_runs_or_reads_c
     changes = [(None, "", 1), ("tools/armada/ci.py", "# the plan's own code\n", 1),
                ("tools/armada/executed.py", "# a plugin loaded into it, what it says alone\n", 1),
                ("tools/armada/followed.py", "# says\n", 1), ("tools/armada/lifetime.py", "# says\n", 1),
-               ("tools/armada/executed.py", "LOADED = 1\n", 2),
-               ("tests/fixtures/data.json", "{}\n", 2), ("tests/conftest.py", "VALUE = 1\n", 3),
-               ("src/package/__init__.py", "", 4), ("tests/more/test_added.py", "VALUE = 2\n", 4),
-               ("tools/armada/child_groups.py", "GROUP = 1\n", 5),
-               (str(owner), "LIFETIME = 1\n", 6)]
+               ("tools/armada/followed.py", "FOLLOWED = 1\n", 2), ("tools/armada/executed.py", "LOADED = 1\n", 3),
+               ("tests/fixtures/data.json", "{}\n", 3), ("tests/conftest.py", "VALUE = 1\n", 4),
+               ("src/package/__init__.py", "", 5), ("tests/more/test_added.py", "VALUE = 2\n", 5),
+               ("tools/armada/child_groups.py", "GROUP = 1\n", 6),
+               (str(owner), "LIFETIME = 1\n", 7)]
     for path, text, runs in changes:
         if path:
             (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
