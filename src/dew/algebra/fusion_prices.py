@@ -5,7 +5,6 @@ context or a fact the codec cannot re-ask is still weighed and shared in-process
 
 from __future__ import annotations
 
-import contextvars
 import dataclasses
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
@@ -32,7 +31,7 @@ def kept(index: Index, region: Region, identity: tuple, context: tuple,
     if tuning.reads_picks():
         return choose()
     target = generation.gpu_target()
-    key = _key(index, region, identity, context, target)
+    key = _key(index, region, identity, context, target) if generation.capability(target.generation) else None
     if key is None:
         return choose()
     found = tuning.stored_choice(target.generation, key)
@@ -40,21 +39,26 @@ def kept(index: Index, region: Region, identity: tuple, context: tuple,
         return choice
     with _cache.recording() as reads:
         choice = choose()
-    if (facts := _storable(reads)) is not None:
-        tuning.store_choice(target.generation, key, (tuple(choice), facts))
+    if (facts := _storable(reads)) is not None and choice.analysis is not None:
+        tuning.store_choice(target.generation, key, _record(choice, facts))
     return choice
 
 
 def _key(index: Index, region: Region, identity: tuple, context: tuple,
          target: generation.GpuTarget) -> str | None:
-    from dew.algebra.derive import ALGEBRA
+    from dew.nn.kernels.options import price_context
 
     def stated() -> tuple:
+        derived, (trace, _) = context
+        if (placed := price_context(_trace=trace)) is None:
+            raise _Unstated
+        abstract, priced_for, *numerics = derived
+        run = _data((abstract, _target(priced_for), numerics, placed))
         # The whole code seal covers the selector, the algebra and the target's measured tables.
-        return (_code.provenance_code(__name__, None), "fusion-region-price",
-                _structure(index, region, identity), _context(context), _target(target))
+        return (_code.provenance_code(__name__, None), "fusion-region-price", _structure(index, region, identity),
+                run, _target(target))
 
-    if ALGEBRA.value.checked or ALGEBRA.value.dev:
+    if _cache.ALGEBRA.value.checked or _cache.ALGEBRA.value.dev:
         return None
     try:
         # This is evaluated lazily by the store only when the installation is sealed.
@@ -122,34 +126,12 @@ def _target(target: generation.GpuTarget) -> str:
     from dew.nn.kernels.templates.cost import rates
 
     capacity = (target.generation, target.device_kind, target.multiprocessors, target.shared_limit,
-                target.memory, target.l2_bytes, target.clock_hz, target.loaded_clock_hz)
+                target.memory, target.l2_bytes, target.clock_hz, target.loaded_clock_hz,
+                target.triton_gemm_fusions, target.reference_workspace, target.compile_topology)
     timing = (target.launch_seconds, target.handoff_seconds, target.kernel_step_seconds, target.product_latency,
-              target.barrier_seconds, target.copy_latency)
+              target.barrier_seconds, target.copy_latency, target.fixed_seconds, target.step_seconds)
     throughput = tuple(rates(target, device=on_device)._asdict() for on_device in (False, True))
     return _data((capacity, timing, throughput))
-
-
-def _context(context: tuple) -> str:
-    """The process key's same live state, keeping only explicitly named non-default contexts. A
-    ContextVar's label is not an identity: an unrelated variable of the same name cannot stand for it."""
-    from dew.algebra import fusion
-    from dew.nn.kernels import options
-
-    derived, (trace, refusals) = context
-    traced, mesh, sharding, variables, axes, environ, deterministic = trace
-    permitted = {fusion.LOWERED_AS_REWRITTEN, options._COMPILED_WITH, options._PASSING,
-                 report._CERTIFYING, report._TARGETED, report._PULLED, report._FORM,
-                 report._FOR_DEVICES, report._KERNELS_READ}
-    stated = []
-    for variable, value in variables:
-        if (default := _DEFAULT.run(variable.get, _MISSING)) is value:
-            continue
-        if variable not in permitted:
-            raise _Unstated
-        stated.append((variable.name, value))
-    abstract, target, *numerics = derived
-    return _data((abstract, _target(target), numerics, traced, mesh, sharding, tuple(stated), axes, environ,
-                  deterministic, refusals))
 
 
 def _data(value) -> str:
@@ -176,13 +158,11 @@ def _data(value) -> str:
 
 
 def _reader(name: str, args: tuple) -> Callable | None:
-    """The stated readers of a GEMM region's choice. Runtime facts outside this list
-    it remain in-process rather than guessing how to re-ask a closure."""
+    """The facts the shape-only trace may save; an unknown reader remains process-local."""
     from dew.nn import precision
-    from dew.nn.kernels import options
 
     for reader, arg in ((report.refusals_of, str), (precision.wide_cpu_arithmetic, None),
-                        (options.rule_sets, None)):
+                        (generation.cutlass_built, None), (generation.gpu_placed, None)):
         if name == f"{reader.__module__}.{reader.__qualname__}":
             if (arg is None and not args) or (arg is str and len(args) == 1 and type(args[0]) is str):
                 return reader
@@ -201,33 +181,41 @@ def _storable(reads: _facts.Facts) -> tuple | None:
     return tuple(sorted(stored))
 
 
+def _record(decision: RegionDecision, reads: tuple) -> tuple:
+    analysis = decision.analysis
+    routes = tuple(None if route is None else (route.choice.value, route.kernel, route.preferred, route.refusal,
+                                               route.target, route.site, route.forced)
+                   for route in (analysis.epilogue, analysis.prologue, analysis.launch))
+    return (tuple(decision[:3]), dataclasses.replace(analysis, epilogue=None, prologue=None, launch=None),
+            routes, reads)
+
+
 def _restored(found) -> RegionDecision | None:
     from dew.algebra.fusion import RegionDecision
     from dew.nn.kernels.fused_gemm import Analysis
 
     match found:
-        case ((bool(taken), bool(launchable), bool(launched), None | Analysis() as analysis), tuple(reads)):
+        case ((bool(taken), bool(launchable), bool(launched)), Analysis() as analysis,
+              (epilogue, prologue, launch), tuple(reads)):
             pass
         case _:
             return None
-    for fact in reads:
-        match fact:
-            case (str(name), tuple(args), str(expected)):
-                if (reader := _reader(name, args)) is None:
-                    return None
-                try:
-                    if _data(_facts.stated(reader(*args))) != expected:
-                        return None
-                except _Unstated:
-                    return None
-            case _:
-                return None
-    if analysis is not None:
+
+    def route(data):
+        return None if data is None else generation.Route(generation.Choice(data[0]), *data[1:])
+
+    try:
+        analysis = dataclasses.replace(analysis, epilogue=route(epilogue), prologue=route(prologue),
+                                       launch=route(launch))
+    except (IndexError, TypeError, ValueError):
+        return None
+    with _cache.recording(alone=True) as checked:
         try:
-            routes = (None if route is None else dataclasses.replace(route, choice=generation.Choice(route.choice))
-                      for route in (analysis.epilogue, analysis.prologue, analysis.launch))
-            epilogue, prologue, launch = routes
-        except (AttributeError, TypeError, ValueError):
+            for name, args, expected in reads:
+                reader = _reader(name, args) if type(args) is tuple else None
+                if reader is None or _data(_facts.stated(reader(*args))) != expected:
+                    return None
+        except (_Unstated, TypeError, ValueError):
             return None
-        analysis = dataclasses.replace(analysis, epilogue=epilogue, prologue=prologue, launch=launch)
+    _facts.replay(checked)
     return RegionDecision(taken, launchable, launched, analysis)

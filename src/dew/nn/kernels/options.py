@@ -12,6 +12,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import enum
 import functools
 import hashlib
 import json
@@ -1493,6 +1494,89 @@ def trace_context() -> Hashable:
             stated(nn.get_logical_axis_rules()),
             tuple(sorted((name, value) for name, value in os.environ.items() if name.startswith("DEW_"))),
             deterministic_ops_requested())
+
+
+@dataclasses.dataclass(frozen=True)
+class PriceContext:
+    """Place and selector state a shape-only price can name across processes. Not an executable key."""
+
+    jax_states: tuple
+    mesh: tuple
+    placement: tuple
+    logical_axes: tuple
+    assumption: tuple | None
+    selector: tuple
+    environment: tuple
+    deterministic: bool
+
+
+_NO_CONTEXT = contextvars.Context()
+_UNSET_CONTEXT = object()
+
+
+def price_context(*, _trace: Hashable | None = None) -> PriceContext | None:
+    """Portable selector options and semantic placement, or None where any live state is unknown.
+
+    The optional trace snapshot is the process price's already captured one. No refusal registry keys
+    this state: a saved price re-asks the launch facts that its own trace read.
+    """
+    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import report
+
+    traced, mesh, placement, scoped, axes, environ, deterministic = trace_context() if _trace is None else _trace
+    # A name is not a ContextVar identity. Admit only the actual selector settings, never another
+    # library's variable of the same name or a live callback in one of the settings.
+    settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, report._CERTIFYING, report._TARGETED,
+                report._PULLED, report._FORM, report._FOR_DEVICES, report._KERNELS_READ)
+    if any(variable not in settings and _NO_CONTEXT.run(variable.get, _UNSET_CONTEXT) is not value
+           for variable, value in scoped):
+        return None
+    active = dict(scoped)
+    assumed = generation.assumption()
+    assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
+    try:
+        states = tuple((name, _price_state(value))
+                       for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
+        selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
+        return PriceContext(states, _price_state(mesh), _price_state(placement), _price_state(axes),
+                            assumed, selector, environ, deterministic)
+    except Unestablished:
+        return None
+
+
+def _price_state(value):
+    """Only typed selector data; an unknown extension value or a callable cannot name a store entry."""
+    if value is jax_config.config_ext.unset:
+        return ("jax unset",)
+    if value is None or type(value) in (bool, int, float, str):
+        return value
+    if isinstance(value, enum.Enum):
+        return type(value).__module__, type(value).__qualname__, value.name
+    if isinstance(value, jax_core.AxisEnv):
+        return ("axis environment", _price_state(value.axis_sizes), _price_state(value.spmd_axis_names),
+                _price_state(value.explicit_mesh_axis_names))
+    if isinstance(value, jax.sharding.Mesh):
+        devices = (() if value.empty else tuple((d.platform, d.device_kind, d.process_index, d.id)
+                                                for d in value.devices.flat))
+        return ("concrete mesh", _price_state(value.shape), _price_state(value.axis_types), devices)
+    if isinstance(value, AbstractMesh):
+        dev = value.abstract_device
+        device = None if dev is None else (dev.platform, dev.device_kind, dev.num_cores)
+        return ("abstract mesh", _price_state(value.shape), _price_state(value.axis_types), device)
+    if isinstance(value, Mapping):
+        entries = ((_price_state(k), _price_state(v)) for k, v in value.items())
+        return ("mapping", tuple(sorted(entries, key=repr)))
+    if isinstance(value, (tuple, list)):
+        return tuple(map(_price_state, value))
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted(map(_price_state, value), key=repr)))
+    if isinstance(value, np.dtype):
+        return "dtype", value.name
+    if not callable(value) and dataclasses.is_dataclass(value) and type(value).__module__.startswith("dew."):
+        return (type(value).__module__, type(value).__qualname__, tuple(
+            (field.name, _price_state(getattr(value, field.name))) for field in dataclasses.fields(value)))
+    raise Unestablished(f"cannot state {type(value).__qualname__} in a fusion price")
 
 
 def held_context() -> Hashable:

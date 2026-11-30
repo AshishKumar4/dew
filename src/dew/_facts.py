@@ -46,15 +46,16 @@ def stated(value) -> Hashable:
 
 
 @contextlib.contextmanager
-def recording() -> Iterator[Facts]:
+def recording(*, alone: bool = False) -> Iterator[Facts]:
     """Each fact read within the block (`traced_fact`), by its reader and question, with the answer it got
     (`stated`): what a trace kept for a later one read, which holds where each answers as it did (`still`).
-    Recordings nest; a read records into each open one."""
+    Reads reach every enclosing recording unless `alone` starts a new stack. Validation of a provisional
+    disk entry uses that scope and replays its reads only if the entry is accepted."""
     from dew import _cache
 
     _cache.untraced(_RECORDINGS)
     reads: Facts = {}
-    token = _RECORDINGS.set((*_RECORDINGS.get(), reads))
+    token = _RECORDINGS.set((reads,) if alone else (*_RECORDINGS.get(), reads))
     try:
         yield reads
     finally:
