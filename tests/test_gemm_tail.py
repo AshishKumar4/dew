@@ -78,6 +78,8 @@ def test_a_kernel_gradients_launch_states_its_timed_tail_at_the_width_it_was_cal
     its receipt timed at its 9,216 columns, its partials' workspace a slot each of its 66 pairs' programs and
     one each of its 30 tail tiles (`pricing.tail_workspace`), and none at 9,215, which runs aligned to 9,216:
     its statement is read from the call as called, not as padded (train 1544's review F1)."""
+    from jax.core import ShapedArray
+
     from dew.nn import programs
 
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
@@ -91,8 +93,9 @@ def test_a_kernel_gradients_launch_states_its_timed_tail_at_the_width_it_was_cal
                 tokens, cotangent, jnp.asarray([8192], jnp.int32), out_dtype="float32", interpret=False,
                 dense=True, config=tile))(jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16),
                                           jax.ShapeDtypeStruct((8192, width), jnp.bfloat16))
-        return {var.aval.shape for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
-                if getattr(var.aval, "ndim", 0) == 5 and var.aval.dtype == jnp.float32}
+        avals = (var.aval for eqn in programs.equations(program.jaxpr) for var in eqn.outvars)
+        return {aval.shape for aval in avals
+                if isinstance(aval, ShapedArray) and aval.ndim == 5 and aval.dtype == jnp.float32}
 
     assert workspaces(9216) == {(2, 66 + 30, 2, 64, 256)}
     assert workspaces(9215) == set()
