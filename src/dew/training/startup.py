@@ -208,9 +208,10 @@ def training_differs(training: JSON, now: dict[str, JSON], *, numerics: bool = T
         case dict():
             # A law or a phase's passes the checkpoint records binds a run that states none: a fixed-pass
             # resume would stop drawing, an unphased or a sampled one run other passes in the phase it lands
-            # in (row 14126; a checkpoint that records none, an older one's, any run resumes).
+            # in (row 14126; a checkpoint that records none, an older one's, or the passes of no phase, one
+            # of no step's, any run resumes).
             dropped = [f"training.{field}" for field in ("sampled_passes", "phase_passes")
-                       if field in training and field not in now]
+                       if training.get(field) and field not in now]
             # The passes of the phases its run trained alone, those the checkpoint records
             # (`PhasePasses.trained`): a resume may append phases, or change one its run has not trained, as
             # its data's position allows; one that changes or drops a phase its run trained computes another

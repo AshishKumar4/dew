@@ -107,11 +107,11 @@ def chunked(inner: recurrence.TTT, given: dict, operands, *, scale, dtype=None):
         # summed left to right lost the 1).
         prefixes = tuple(jax.lax.associative_scan(jnp.add, summed, axis=2) for summed in steps)
         states = tuple(held[:, :, None] + prefix for held, prefix in zip(entering, prefixes, strict=True))
-        # An absent token's readout zero, not its kept bias, before the LayerNorm reads it (a bias of 2^127
-        # overflowed its variance, NaN through the absent output's zero cotangent).
+        # An absent token's readout, its kept bias, zero before the LayerNorm reads it, and its output zero
+        # (`read_out`).
         readout = jnp.einsum('bhck,bhckv->bhcv', q, states[0]) + states[1][:, :, :, 0]
-        reads = jnp.where(real[..., None], readout, jnp.zeros((), readout.dtype))
-        return tuple(state[:, :, -1] for state in states), read_out(reads, q, weight, bias, inner.epsilon)
+        return tuple(state[:, :, -1] for state in states), read_out(readout, q, weight, bias, inner.epsilon,
+                                                                     real)
 
     keys, *rest = mini_batches(inner.mini_batch, k, q, v, eta, valid=valid)
     final, out = memory_chunks(mini_batch, states, (rest[0], keys, *rest[1:]))
