@@ -1957,19 +1957,10 @@ def compensated_difference(later, earlier):
     return (later[0] - earlier[0]) + (later[1] - earlier[1])
 
 
-def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
-                    residual: jax.Array | None = None) -> jax.Array:
-    """The sum of `values` over `axes`, rounded once: one XLA reduction whose accumulator is a
-    double-float `(hi, lo)` pair combined by `compensated_add`'s arithmetic, its plain sum carried beside
-    it for an infinity's fallback (`summed_total`), so it partitions as any reduction does, reads its
-    input once, and what the roundings dropped is added back at the end.
-
-    One plain reduction over a loss's every axis rounds as it goes; on 6144 JEPA squares it left the
-    sum one float32 step above the correctly rounded one, and the loss a float32 ulp from float64,
-    where numpy's float32 mean of the same squares was correctly rounded. A narrower float adds in
-    float32 and returns in its own dtype, as `jnp.sum` does; an integer sum is `jnp.sum`'s. A floating input
-    can already hold a low word of the same shape and type (`residual`). It enters the same reduction;
-    the tangent is the plain sum of both words' tangents (only the high word when there is no residual)."""
+def compensated_sum(values: jax.Array, axes: tuple[int, ...], *, residual: jax.Array | None = None) -> jax.Array:
+    """Sum over `axes` with a double-float pair and an infinity fallback in one reduction (`summed_total`).
+    Narrow floats add in float32; integers use `jnp.sum`. An existing floating low word (`residual`) of the
+    same shape and dtype enters the pair directly. The tangent is the plain sum of both words' tangents."""
     floating = jnp.issubdtype(values.dtype, jnp.floating)
     if residual is not None and (
         not floating or residual.shape != values.shape or residual.dtype != values.dtype
