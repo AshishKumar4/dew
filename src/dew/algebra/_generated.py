@@ -8,6 +8,8 @@ import jax
 import jax.numpy as jnp
 from jax.core import ShapedArray
 
+from dew.nn.derivatives import Protected, contracted, declared_tangent
+
 
 def case_of(operands: Sequence) -> tuple:
     """The flat, unplaced array ABI admitted by the generator."""
@@ -61,8 +63,7 @@ def call(forms: Forms, operands: tuple, policy: str, target: str):
     return outputs[0] if forms.single else outputs
 
 
-@jax.custom_jvp
-def added_words(left, right):
+def _added_words(left, right):
     """A rounded sum and its separate residual, whether its operands already hold low words or not."""
     from dew.nn import precision
 
@@ -71,7 +72,6 @@ def added_words(left, right):
     return precision.two_sum(left, right)
 
 
-@added_words.defjvp
 def _added_words_jvp(primals, tangents):
     words = added_words(*primals)
     left, right = tangents
@@ -81,17 +81,21 @@ def _added_words_jvp(primals, tangents):
     return words, (left + right, jnp.zeros_like(words[1]))
 
 
-@jax.custom_jvp
-def multiplied_words(left, right):
+def _multiplied_words(left, right):
     """A product's rounded value and its separate residual; its split is private to the forward."""
     from dew.nn import precision
 
     return precision.two_product(left, right, bit_split=True)
 
 
-@multiplied_words.defjvp
 def _multiplied_words_jvp(primals, tangents):
     left, right = primals
     dleft, dright = tangents
     words = multiplied_words(left, right)
     return words, (dleft * right + left * dright, jnp.zeros_like(words[1]))
+
+
+added_words = contracted("test_generated_compensated_words_hold_every_order")(
+    declared_tangent(Protected(), _added_words, _added_words_jvp))
+multiplied_words = contracted("test_generated_compensated_words_hold_every_order")(
+    declared_tangent(Protected(), _multiplied_words, _multiplied_words_jvp))
