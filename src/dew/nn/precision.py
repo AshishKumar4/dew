@@ -1961,12 +1961,7 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
                     residual: jax.Array | None = None) -> jax.Array:
     """One compensated reduction (`summed_total`), with an optional low word of the same shape and type.
     The tangent sums both words. Narrow floats add in float32; integers use `jnp.sum`."""
-    floating = jnp.issubdtype(values.dtype, jnp.floating)
-    if residual is not None and (
-        not floating or residual.shape != values.shape or residual.dtype != values.dtype
-    ):
-        raise ValueError("a compensated sum's residual must share the shape and floating dtype of its values")
-    if not floating:
+    if not jnp.issubdtype(values.dtype, jnp.floating):
         return jnp.sum(values, axes)
     return _compensated_sum(values, tuple(axes), residual)
 
