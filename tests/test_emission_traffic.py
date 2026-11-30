@@ -36,6 +36,16 @@ def _read(source, staged, barrier, times: int = 1):
         plgpu.barrier_wait(barrier)
 
 
+def _middle_walk(staged, trips) -> None:
+    """A walk of `trips` steps, each but its first and its last taking `staged`'s row's exponentials."""
+    def step(index, carry):
+        index = mosaic.step_index(index)
+        pl.when(~(index == 0) & (index + 1 < trips))(lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+        return carry
+
+    lax.fori_loop(0, trips, step, 0)
+
+
 def _stored(staged, out, times: int = 1):
     """`staged` stored to `out` `times` times, each store awaited."""
     for _ in range(times):
@@ -640,15 +650,7 @@ def test_a_walks_end_trips_count_as_many_as_each_program_walks():
     one-step program's walk priced it at -128 (row 14298)."""
     def body(row, out, staged, barrier):
         _read(row, staged, barrier)
-        trips = staged[0].astype(jnp.int32)
-
-        def step(index, carry):
-            index = mosaic.step_index(index)
-            pl.when(~(index == 0) & (index + 1 < trips))(
-                lambda: staged.__setitem__(..., jnp.exp(staged[...])))
-            return carry
-
-        lax.fori_loop(0, trips, step, 0)
+        _middle_walk(staged, staged[0].astype(jnp.int32))
         _stored(staged, out)
 
     kernel = _row_kernel(body)
@@ -667,18 +669,9 @@ def test_a_segments_ends_count_at_the_trips_its_own_share_walks(armed):
         _read(row, staged, barrier)
         trips = staged[0].astype(jnp.int32)
 
-        def walk(trips):
-            def step(index, carry):
-                index = mosaic.step_index(index)
-                pl.when(~(index == 0) & (index + 1 < trips))(
-                    lambda: staged.__setitem__(..., jnp.exp(staged[...])))
-                return carry
-
-            lax.fori_loop(0, trips, step, 0)
-
         def both(scale):
-            walk(trips)
-            walk(trips)
+            _middle_walk(staged, trips)
+            _middle_walk(staged, trips)
             staged[0] = staged[0] * scale
 
         if armed:
