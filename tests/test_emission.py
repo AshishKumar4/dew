@@ -749,8 +749,8 @@ def test_a_walks_control_primitives_issue_as_their_architecture_lowers_them(name
     assert role.fixed.control == products + 128 * (control.commit + control.wait + step), role
 
 
-@pytest.mark.parametrize("unroll", [1, 2, True])
-def test_a_rolled_scans_back_edges_issue_and_a_whole_unrolled_ones_none(unroll):
+@pytest.mark.parametrize(("unroll", "edges"), [(1, 8), (2, 4), (True, 0)])
+def test_a_rolled_scans_back_edges_issue_and_a_whole_unrolled_ones_none(unroll, edges):
     """A scan its lowering keeps a loop branches back once a rolled trip (`Control.trip`, Hopper's): eight
     trips one a rolled trip eight back edges, two a rolled trip four, unrolled whole none, every warp of its
     warpgroup each; its body's own work the same however it rolls (the review of K01-95: a scan's back
@@ -769,27 +769,30 @@ def test_a_rolled_scans_back_edges_issue_and_a_whole_unrolled_ones_none(unroll):
     with generation.assumed("sm90"):
         (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
         control = generation.lowering_architecture().control
-    edges = {1: 8, 2: 4, True: 0}[unroll]
     assert role.fixed.control == edges * control.trip * 128, role
 
 
-@pytest.mark.parametrize("barriered", [False, True])
-def test_a_barriered_value_holds_its_operands_registers_and_dies_at_its_last_reader(barriered):
+def test_a_barriered_value_holds_its_operands_registers_and_dies_at_its_last_reader():
     """A value an optimization barrier hands on is its operand's registers (`emission._ALIASES`), released at
-    the barrier's output's last reader: a tile loaded, barriered and stored, then another loaded and stored,
-    holds one tile at most, as the same walk unbarriered does (the review of K01-95: the operand, read last
-    by the barrier, held to the end beside the next tile)."""
-    def body(out_gmem, first, second):
-        del out_gmem
-        tile = first[...]
-        second[...] = lax.optimization_barrier(tile) if barriered else tile
-        first[...] = second[...] * 2.0
+    the barrier's output's last reader: a 64 x 128 fp32 tile loaded, barriered and stored, then another loaded
+    and stored, holds one tile at most, 64 registers a thread, as the same walk unbarriered does (the review of
+    K01-95: the operand, read last by the barrier, held to the end beside the next tile); a store's old value,
+    which no equation reads, none (row 14187: each store read as a second tile)."""
+    def live(barriered: bool) -> int:
+        def body(out_gmem, first, second):
+            del out_gmem
+            tile = first[...]
+            second[...] = lax.optimization_barrier(tile) if barriered else tile
+            first[...] = second[...] * 2.0
 
-    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)] * 2)
-    with generation.assumed("sm90"):
-        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
-    assert role.live == 64 * 128 // 128, role.live
+        kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                              scratch_types=[plgpu.SMEM((64, 128), jnp.float32)] * 2)
+        with generation.assumed("sm90"):
+            (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg",
+                                       forms=emission.APPROXIMATE_FORMS).roles
+        return role.live
+
+    assert live(barriered=True) == live(barriered=False) == 64 * 128 // 128
 
 
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():

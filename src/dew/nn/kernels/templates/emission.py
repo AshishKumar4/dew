@@ -1063,8 +1063,11 @@ class _Counting:
             finally:
                 self.sites.pop()
                 self.around = around
+            # Its outputs but aliases' and a store's old value no equation reads, whose load the lowering
+            # drops (a ref's `swap`: row 14187, every store read as a tile beside the one it stores).
             made = sum(words(variable) for variable in equation.outvars
-                       if not isinstance(variable, jax_core.DropVar) and variable not in root)
+                       if not isinstance(variable, jax_core.DropVar) and variable not in root
+                       and (equation.primitive is not state.swap_p or variable in last))
             # Its outputs in the registers of operands it reads for the last time where its lowering writes
             # them in place (`_in_place`).
             self.peak = max(self.peak, around + holding + made
