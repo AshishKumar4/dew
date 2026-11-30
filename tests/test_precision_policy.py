@@ -1566,6 +1566,18 @@ def test_a_wide_products_cotangent_widens_exactly(monkeypatch):
     np.testing.assert_array_equal(np.asarray(gradient), np.float32([[2.0 ** -22]]))
 
 
+def test_an_integer_compensated_sum_includes_a_supplied_residual():
+    from dew.nn.precision import compensated_sum
+
+    def summed(values, residual):
+        return compensated_sum(values, (0,), residual=residual)
+
+    with jax.enable_x64():
+        values = np.asarray([[1, 2 ** 31 - 1], [2, -2 ** 31]], np.int32)
+        residual = np.asarray([[2, 2 ** 31 - 1], [2, 3]], np.int32)
+        np.testing.assert_array_equal(jax.jit(summed)(values, residual), [7, 2 ** 31 + 1])
+
+
 def test_a_compensated_sum_over_axes_of_one_element_is_its_values():
     """`compensated_sum` over an axis of one element, alone or beside a longer one, and the compensated pair
     reduction under it (`summed_pairs`): the values themselves, both limbs of a pair as they are, with no
