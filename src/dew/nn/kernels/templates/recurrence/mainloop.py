@@ -2398,8 +2398,12 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
                 *((held.shape(call.heads * value_width),) if stores_corrected else ()),
                 jax.ShapeDtypeStruct((batch * call.heads * width, value_width), jnp.float32),
                 *table_stored(call, table, batch))
-    blocks = stream_blocks(**({"w": ((chunk, width), held)} if delta else {}), keys=((chunk, width), keys),
-                           values=((chunk, walked_width), values))
+    value_blocks = stream_blocks(values=((chunk, walked_width), values))
+    blocks = stream_blocks(**({"w": ((chunk, width), held)} if delta else {}), keys=((chunk, width), keys))
+    blocks.update(value_blocks)
+    # The producer copies the whole panel; each consumer reads bv columns at a bv-aligned offset.
+    swizzles = ({part: resources.widest_swizzle(dtype, bv) for part, (_, dtype) in value_blocks.items()}
+                if tiles.walkers > 1 else None)
     initials = stream_blocks(**{f"initial{i}": ((call.block, walked_width), initial)
                                 for i in range(width // call.block)})
     staging = (_write_staging(call, bv), column_sums_scratch(call))
@@ -2417,6 +2421,6 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
                          steps=steps, model=4 * chunk * width * walked_width * steps,
                          consumers=tiles.walkers, staging=staging,
                          held=table_held(_states_held(call, values, keys, bv), call, table, bv),
-                         once=initials, landing=landing, after=after,
+                         once=initials, landing=landing, after=after, swizzles=swizzles,
                          # Its last write's column sums an fp32 call's alone (`column_sums`).
                          reduces=held.parts > 1)

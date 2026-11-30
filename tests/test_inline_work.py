@@ -378,13 +378,12 @@ def test_an_atomic_store_of_a_striped_array_reads_its_lanes_places_through_its_s
 
 @pytest.mark.parametrize(("origin", "sectors"), [(0, 8), (8, 9)])
 def test_an_atomic_stores_requests_read_its_views_origin_in_a_sector(origin, sectors):
-    """Two adjacent fp32 words a lane (the strided layout a load of 256 takes), added a word a scalar
-    instruction: each warp instruction's lanes' words 8 bytes apart reach eight sectors from a sector's
-    start, nine from 8 bytes into one (a view's origin, `emission._view`; row 14289's review)."""
+    """One `.v2.f32` instruction per warp on sm90: each lane's adjacent pair covers eight bytes. A warp
+    covers eight sectors from a sector's start and nine from eight bytes into one (`emission._view`)."""
     with generation.assumed("sm90"):
         work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=2), (256,),
                                              jnp.float32, (256,), (1,), origin, ADD, optimized=False)
-    assert work.global_reductions == 2 * 4 * sectors
+    assert work == Work(pair_reductions=4 * sectors, device_bytes=256 * 4, control=128)
 
 
 def test_a_reduction_no_lane_takes_makes_no_request_whatever_its_address():
@@ -405,8 +404,8 @@ def test_a_reduction_no_lane_takes_makes_no_request_whatever_its_address():
 def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instruction(name, dtype, lane_bytes):
     """Mosaic GPU's atomic add of a 64 x 128 accumulator (a wgmma's on sm90, an mma.sync's on sm80) into a
     strided view of its buffer, read from the code the fork emits (`inline_work.atomic_store_work`): each
-    warp instruction reaches eight sectors, a row's four lanes' words half of one (M-NA-66r-gh200's eight a
-    instruction, its 35.7 GB's 2.23G requests). An sm90 fp32 add moves two words per lane in `.v2.f32`; an
+    warp instruction reaches eight sectors. An sm90 fp32 add moves two adjacent words per lane in
+    `.v2.f32`, filling each sector where the scalar reference (M-NA-66r-gh200) fills half.
     sm80 fp32 add moves a scalar and a bf16 add moves a pair in 32 bits. Each byte moves once, with one issue
     slot per lane per instruction (row 14289).
     """
@@ -417,7 +416,7 @@ def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instructi
                                              optimized=False)
     moved = 64 * 128 * jnp.dtype(dtype).itemsize
     lane_issues = moved // lane_bytes
-    requests = lane_issues // 32 * 8
+    requests = lane_issues // mgpu_utils.WARP_SIZE * 8
     reductions = {"pair_reductions" if lane_bytes == 8 else "global_reductions": requests}
     assert work == Work(device_bytes=moved, control=lane_issues, **reductions)
 
