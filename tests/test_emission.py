@@ -1932,10 +1932,10 @@ def test_an_atomic_add_counts_the_l2_requests_its_lanes_make_where_global_and_a_
 
 
 def test_a_loop_carry_from_zeros_holds_the_layout_its_trips_yield():
-    """A walk's accumulator carried from zeros through an unrolled loop of products (an mma.sync walk's dQ
-    tile, the scan its steps unroll into) holds the layout its trips add in, which Mosaic GPU lays the zeros
-    out as (`emission.layouts`), where it held none and its atomic adds were priced on no layout (row 14289);
-    a carry its trips yield in two layouts holds none."""
+    """A walk's accumulator carried from zeros through a loop of products (an mma.sync walk's dQ tile) holds
+    the layout its trips add in, which Mosaic GPU lays the zeros out as (`emission.layouts`), where it held
+    none and its atomic adds were priced on no layout (row 14289); a carry its trips yield in another
+    layout than it enters holds none, and so does what its body computes of it."""
     tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
 
     def walked(x, y):
@@ -1944,23 +1944,86 @@ def test_a_loop_carry_from_zeros_holds_the_layout_its_trips_yield():
             return (acc + plgpu.layout_cast(x, plgpu.Layout.WGMMA),
                     plgpu.layout_cast(other + y, plgpu.Layout.WGMMA_TRANSPOSED))
         return lax.fori_loop(0, 2, step, (jnp.zeros(tile.shape, tile.dtype), plgpu.layout_cast(
-            y, plgpu.Layout.WGMMA)), unroll=True)
+            y, plgpu.Layout.WGMMA)))
 
     traced = jax.make_jaxpr(walked)(tile, tile).jaxpr
     laid = emission.layouts(traced)
     acc, other = traced.outvars
     assert laid[acc] == plgpu.Layout.WGMMA.to_mgpu() and laid.get(other) is None
+    (loop,) = [equation for equation in traced.eqns if equation.primitive in (lax.scan_p, lax.while_p)]
+    body = (loop.params["jaxpr"] if loop.primitive is lax.scan_p else loop.params["body_jaxpr"]).jaxpr
+    *_, entered, entered_other = body.invars
+    # Its trials' carries noted nowhere: the body's own at the carries its trips agree on.
+    assert laid[entered] == plgpu.Layout.WGMMA.to_mgpu() and laid.get(entered_other) is None
+
+
+def test_a_scan_unrolled_whole_carries_each_trips_layouts_in_turn():
+    """A scan its lowering unrolls whole runs its body once a trip, no loop between, so its carries hold
+    each trip's layouts in turn (`_looped`): two trips shifting three strided carries along, the last
+    taking a one-word stride, leave the first as it entered and the other two at one word."""
+    row = jax.ShapeDtypeStruct((256,), jnp.float32)
+    narrow = plgpu.Layout.WG_STRIDED((256,), vec_size=1)
+
+    def shifted(a, b, c):
+        def trip(carry, _):
+            first, second, third = carry
+            return (second, third, plgpu.layout_cast(first + 1.0, narrow)), None
+
+        wide = plgpu.Layout.WG_STRIDED((256,), vec_size=2)
+        held = tuple(plgpu.layout_cast(each, wide) for each in (a, b, c))
+        return lax.scan(trip, held, None, length=2, unroll=True)[0]
+
+    traced = jax.make_jaxpr(shifted)(row, row, row).jaxpr
+    laid = emission.layouts(traced)
+    assert [laid.get(each) for each in traced.outvars] == [
+        plgpu.Layout.WG_STRIDED((256,), vec_size=2).to_mgpu(), narrow.to_mgpu(), narrow.to_mgpu()]
+
+
+@pytest.mark.parametrize(("start", "requests"), [(0, 64), (2, 72), (None, None)])
+def test_an_atomic_adds_requests_read_its_views_origin_in_a_sector(start, requests):
+    """A row of 256 fp32 words added atomically from the strided layout a load takes (two adjacent words a
+    lane, a scalar add each) into a view of a 1-D buffer: at its start, 64 requests, eight a warp's
+    instruction; two words in, 72, nine, its lanes' bytes reaching one sector more; at a start its program's
+    index sets (any word), unpriced, its requests its origin's (`emission._view`, row 14289)."""
+    row = jax.ShapeDtypeStruct((256,), jnp.float32)
+
+    def body(x_ref, o_ref):
+        at = lax.axis_index("programs") if start is None else start
+        plgpu.atomic_add(o_ref.at[pl.ds(at, 256)], x_ref[...])
+
+    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((512,), jnp.float32), grid=(1,),
+                          grid_names=("programs",))
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(row)
+    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                 if "cost_estimate" in equation.params]
+    with generation.assumed("sm90"):
+        if requests is None:
+            with pytest.raises(emission.Unpriced, match="origin"):
+                emission.work_of(kernel)
+            return
+        assert emission.work_of(kernel).global_reductions == requests
 
 
 def test_an_inlined_bodys_results_hold_the_layouts_its_return_types_state():
     """An inlined Mosaic GPU body's results (`plgpu.inline_mgpu`, a recurrence's striped exchange) hold the
-    layouts its return types state, so an atomic add of one is priced on its lanes (row 14289)."""
+    layouts its return types state, so an atomic add of one is priced on its lanes: a row of 256 fp32
+    words a word a lane, 32 requests, four a warp's instruction, where the strided layout a load takes
+    (two words a lane) makes 64 (row 14289)."""
+    row = jax.ShapeDtypeStruct((256,), jnp.float32)
     striped = plgpu.Layout.WG_STRIDED((256,), vec_size=1)
-    moved = plgpu.inline_mgpu(arg_types=(plgpu.Layout.WG_STRIDED((256,), vec_size=2),),
-                              return_type=plgpu.ShapeDtypeStruct((256,), jnp.float32, layout=striped))(
-        lambda ctx, x: x)
-    traced = jax.make_jaxpr(moved)(jax.ShapeDtypeStruct((256,), jnp.float32)).jaxpr
-    assert emission.layouts(traced)[traced.outvars[0]] == striped.to_mgpu()
+
+    def body(x_ref, o_ref):
+        moved = plgpu.inline_mgpu(arg_types=(striped,),
+                                  return_type=plgpu.ShapeDtypeStruct((256,), jnp.float32, layout=striped))(
+            lambda ctx, x: x)
+        plgpu.atomic_add(o_ref, moved(plgpu.layout_cast(x_ref[...], striped)))
+
+    launch = plgpu.kernel(body, out_type=row, grid=(1,), grid_names=("programs",))
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(row)
+    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                 if "cost_estimate" in equation.params]
+    with generation.assumed("sm90"):
+        assert emission.work_of(kernel).global_reductions == 32
 
 
 def test_a_tma_reduction_counts_its_bytes_at_l2s_reduction_input():
