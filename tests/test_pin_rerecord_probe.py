@@ -15,10 +15,21 @@ def test_rerecord_and_compare(monkeypatch, tmp_path):
                               'transformers @ git+https://github.com/huggingface/transformers@3a96649547593bacad4b65d43442ccdf15d0ae0f'],
                              capture_output=True, text=True)
     assert install.returncode == 0, install.stdout + install.stderr
-    tiny = tmp_path / 'inkling2-tiny'
+    tiny = tmp_path / 'tests' / 'fixtures' / 'inkling2-tiny'
     shutil.copytree(ink.TINY, tiny)
     env = {**os.environ, 'PYTHONPATH': os.pathsep.join(map(str, (package, repo/'src', repo/'tools', repo/'tests')))}
-    script = 'import sys; from pathlib import Path; import inkling2_fixture as rec; rec.TINY = Path(sys.argv[1]); rec.write_draft_recording()'
+    script = """
+import sys
+from functools import partial
+from pathlib import Path
+import inkling2_fixture as rec
+import recorded_references as records
+
+root = Path.cwd()
+rec.TINY = Path(sys.argv[1])
+records.save = partial(records.save, root=root)
+rec.write_draft_recording()
+"""
     subprocess.run([sys.executable, '-c', script, str(tiny)], env=env, cwd=tmp_path, check=True)
     recording = tiny / 'recorded_draft.npz'
     if 'ARMADA_ARTIFACTS' in os.environ:
