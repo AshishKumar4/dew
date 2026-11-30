@@ -54,16 +54,16 @@ class Stated:
     its sequences), the trips its data decides, which the count multiplies a step's work by; the bytes it
     reads and writes where it reads a part of a buffer (`bytes_accessed`: a laid recurrence's operand at the
     extent it reads), None where they are each buffer its body touches once, which its count finds
-    (`emission.Emitted.touched`; audit C3, row 14238: a statement of its arrays left a backward's row
+    (`emitted.Emitted.touched`; audit C3, row 14238: a statement of its arrays left a backward's row
     statistics unpriced); the most steps one of its programs walks (`longest`, its critical path) where its
     programs walk unequal shares (a causal walk's tiles), None where each walks their mean; the output tiles a
     persistent launch's programs visit together (`tiles`, `persistent.tiled`'s), each role's work a tile its
-    visit's (`emission.Role.tiled`), None where each program visits one; and the steps of `steps` whose
+    visit's (`emitted.Role.tiled`), None where each program visits one; and the steps of `steps` whose
     consumer's share issues its products (`issued`: a share past its group's rows issues none,
     `mosaic.Issuer.issued_unless`), the work under that predicate counted that many steps, the rest every
     step, None where every share issues (row 14227); and the share of `steps` each segment of a walking
     warpgroup's walk takes (`segments`, in the order its body walks them, each an equal run of its loops: a
-    causal walk's tiles it sees whole, then its masked ones, `emission.Emitted.stepped`), None where its
+    causal walk's tiles it sees whole, then its masked ones, `emitted.Emitted.stepped`), None where its
     loops step alike, their mean (row 14308: a causal forward's masked loop, a step in 32 of its walk, was
     counted as half of it)."""
 

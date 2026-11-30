@@ -1344,8 +1344,8 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) ->
     causal diagonal tile's masked part computed with the rest (on an H100, the tensor pipes' counts of a
     causal call at 2048 queries and 128-row tiles: 6.25% past its reached pairs, row 3948), and a common
     walk's every tile its program's holders read in a slice for each holder, one wholly past the keys too
-    (`algebra.Forward.walked_keys`). The work a consumer's step emits (`emission.Role.step`) times these is
-    its walks' (`cost.Stated.steps`, `emission.Emitted.issued`). Its longest program's (`cost.Stated.longest`,
+    (`algebra.Forward.walked_keys`). The work a consumer's step emits (`emitted.Role.step`) times these is
+    its walks' (`cost.Stated.steps`, `emitted.Emitted.issued`). Its longest program's (`cost.Stated.longest`,
     its span): each slice of a program's walk (`slice_of`, each of its holders' alike) as its producer
     streams it, the tiles any of them reads (`_streamed`), as the kernel slices and streams them: ten tiles
     in three slices walk 4, where their mean is 10/3 (row 8844), and a causal pair's second slices of tiles
