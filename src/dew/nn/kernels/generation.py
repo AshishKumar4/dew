@@ -23,7 +23,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew.nn.kernels.multiprocessor import Control, Multiprocessor
+from .multiprocessor import Control, Multiprocessor
 
 if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
