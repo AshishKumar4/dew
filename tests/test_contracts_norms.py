@@ -181,6 +181,25 @@ def test_the_precision_seams_hold_every_order(edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_generated_compensated_words_hold_every_order(edge):
+    from dew.algebra._generated import added_words, multiplied_words
+
+    def written(a, b, c, d):
+        return (a * b) + (c + d)
+
+    def compensated(a, b, c, d):
+        high, low = added_words(multiplied_words(a, b), added_words(c, d))
+        return high + low
+
+    shape = (2, 5)
+    values = tuple(normal_draw(2670 + i, shape, scale=EDGES[edge] ** 0.25)[0] for i in range(4))
+    directions = tuple(normal_draw(2680 + i, shape)[0] for i in range(4))
+    (cotangent,) = normal_draw(2690, shape)
+    assert_contract(compensated, values, directions, cotangent, f"generated compensated words {edge}",
+                    truth_fn=written, plain_fn=written)
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_straight_through_rounding_holds_every_order(edge):
     """`derivatives.straight_through` (a declared surrogate): its value the rounded operand's bit for bit, a
     negative zero kept, and every order finite wherever float64 is a normal float32 and the plain formula,
