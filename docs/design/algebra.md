@@ -211,7 +211,8 @@ glue is (§6.2), reorderings over its values held by the dominance rule alone (�
   - **linear scans** (dev time; §6.9), built as the derivation's own sets; **error-free transforms** (dev
     time; §6.9), applied by the compensated candidate's printer. TwoSum writes a sum or difference as
     a rounded word and residual, TwoProduct does the same for a float32 or float64 multiply read directly
-    by an elementwise sum or difference, and pair addition and compensated reductions carry those errors.
+    by an elementwise sum, difference, or sum reduction. A compensated reduction takes an existing residual
+    with its value into the same accumulator, before either word has to be rounded into the other.
     The transforms use the protected operations of `dew.nn.precision` and are admitted on the case's
     measured range by Check 1. Residuals are not alternate terms in the real-valued e-graph: there they
     are mathematically zero, so extraction would erase the rounding information.

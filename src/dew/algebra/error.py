@@ -111,9 +111,9 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
 
 
 def compensated(candidate: Candidate, operands: Sequence[jax.ShapeDtypeStruct], tree) -> Candidate | None:
-    """The dev-time error-free derivation (`printed.source`, §6.9): hold the additions, subtractions and
-    the products they read as pairs, and compensate sum reductions. Their residuals are protected
-    operations, not equalities over the reals, in which they would be extracted as zero. As with any
+    """The dev-time error-free derivation (`printed.source`, §6.9): keep additions, subtractions and the
+    products summed by them or by a reduction as pairs. The residuals go into protected operations,
+    not equalities over the reals, in which they would be extracted as zero. As with any
     stable candidate, the caller's gate checks the actual requested range, including overflow and
     underflow. Proposed after uncompensated forms at its written form's price (`Candidate.compensated`).
     Return None when there is no transform to apply, or the candidate cannot be printed."""

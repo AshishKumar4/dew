@@ -283,7 +283,7 @@ def held(function: Callable, closed: core.Jaxpr) -> None:
 
 def _body(printer: _Printer, jaxpr: jcore.Jaxpr) -> None:
     """Each equation of `jaxpr` printed in order, a call's body in its place (`INLINED`)."""
-    summands = ({atom for eq in jaxpr.eqns if _sum_pair(eq) for atom in eq.invars
+    summands = ({atom for eq in jaxpr.eqns if _sum_pair(eq) or _sum_reduction(eq) for atom in eq.invars
                  if isinstance(atom, jcore.Var)} if printer.compensated else set())
     for equation in jaxpr.eqns:
         primitive = equation.primitive
@@ -397,12 +397,16 @@ def _sum_pair(equation: jcore.JaxprEqn) -> bool:
             and all(_floating(var) for var in (*equation.invars, *equation.outvars)))
 
 
+def _sum_reduction(equation: jcore.JaxprEqn) -> bool:
+    return equation.primitive is lax.reduce_sum_p and _floating(equation.invars[0])
+
+
 def _eft(equation: jcore.JaxprEqn, summands: set[jcore.Var]) -> str | None:
     """The dev-time transform rules, keeping a residual as a separate word, not in a real e-class."""
     primitive = equation.primitive
     if _sum_pair(equation):
         return "sum"
-    if primitive is lax.reduce_sum_p and _floating(equation.invars[0]):
+    if _sum_reduction(equation):
         return "reduction"
     if (primitive is lax.mul_p and equation.outvars[0] in summands
             and equation.params.get("out_dtype") is None):
@@ -421,9 +425,11 @@ def _compensated(printer: _Printer, equation: jcore.JaxprEqn, transform: str) ->
     (out,) = equation.outvars
     printer.names[out] = printer.fresh()
     if transform == "reduction":
-        axes = tuple(equation.params["axes"])
-        printer.emit(printer.names[out], "precision.compensated_sum",
-                     [printer.atom(equation.invars[0]), _param(axes)])
+        (operand,) = equation.invars
+        args = [printer.atom(operand), _param(tuple(equation.params["axes"]))]
+        if isinstance(operand, jcore.Var) and (pair := printer.pairs.get(operand)) is not None:
+            args.append(f"residual={pair}[1]")
+        printer.emit(printer.names[out], "precision.compensated_sum", args)
         return
     left, right = equation.invars
     pair = printer.fresh("p")
