@@ -1440,6 +1440,10 @@ class _Counting:
         static = [*given[params["cond_nconsts"]:][:params["body_nconsts"]], *([False] * carry)]
         ranged = _ranged(params, held)
         consulted: set[str] = set()
+        # The initial carry its caller hands it (`handed`), the carry's own registers every trip: at the
+        # body's carry inputs.
+        handing = frozenset(at - params["cond_nconsts"] for at in self.handing)
+        self.handing = frozenset()
 
         def trip(at: str, parity: int, *, landing: bool = True) -> "_Counting":
             # A carried value is unknown past the first trip, but a range's counter and stop (`_ranged`); what
@@ -1452,6 +1456,7 @@ class _Counting:
             trial = _Counting(self.places, self.shared, loops=len(self.loops) + 1, lanes=self.lanes,
                               hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
                               issuing=self.issuing, around=self.around)
+            trial.handing = handing
             trial.run(body, inputs, static=static)
             if (control := self.shared.control) is not None:
                 # Its back edge, a trip's branch (`Control.trip`).
@@ -1592,7 +1597,10 @@ class _Counting:
         # none.
         static = [*given[:len(consts)], *([False] * (len(carried) + len(xs)))]
         self.loops.append(_Loop())
+        # The initial carry its caller hands it (`handed`), the carry's own registers every trip.
+        handing = self.handing
         for _ in range(length):
+            self.handing = handing
             carried = self.run(body, [*consts, *carried, *([None] * len(xs))], static=static)[:len(carried)]
         if (control := self.shared.control) is not None and not provenance.unrolled(params):
             # Its back edges, a trip's branch each of its rolled trips (`Control.trip`): `unroll` trips a
@@ -1644,19 +1652,24 @@ class _Counting:
                 *(jaxpr.invars[at] for at in handed)]
 
     def handed(self, equation, dying: set, owner: Callable, words: Callable) -> tuple[frozenset[int], int]:
-        """A call's operands it reads for the last time (`dying`, by their owners), its body's to free: it
-        runs in its caller once lowered (`expanded`), so each dies at its last reading inside, out of what its
-        caller holds around it (row 14187); their positions (`handing`) and their registers a thread. None
-        for another equation."""
-        if self.expanded(equation) is None:
+        """The operands an equation whose body runs in its caller's registers reads for the last time
+        (`dying`, by their owners), its body's to free, each dying at its last reading inside, out of what
+        its caller holds around it (row 14187): a call's (`expanded`), a scope's leading inputs
+        (`run_scoped`), a loop's initial carry (`while`, `scan`), whose registers its carry takes; their
+        positions (`handing`) and their registers a thread. None for another equation."""
+        scope = (equation.primitive is pallas.run_scoped_p
+                 and len(equation.params["jaxpr"].constvars) != len(equation.invars))
+        carries = _carried(equation)
+        if self.expanded(equation) is None and not scope and carries is None:
             return frozenset(), 0
         # Each dying owner handed once, at its first position: an operand and its alias (`x` and a barrier
         # of it) are one value's registers, which the body holds once (the review of K01-97).
         first: dict = {}
         for position, atom in enumerate(equation.invars):
-            if isinstance(atom, jax_core.Var) and owner(atom) in dying:
+            if ((carries is None or position in carries) and isinstance(atom, jax_core.Var)
+                    and owner(atom) in dying):
                 first.setdefault(owner(atom), position)
-        return frozenset(first.values()), sum(map(words, dying)) if first else 0
+        return frozenset(first.values()), sum(words(owner(equation.invars[at])) for at in first.values())
 
     def expansion(self, inner: jax_core.Jaxpr, constants: Sequence, taken: Sequence[int] | None, values: list,
                   given: list[bool]) -> list:
@@ -1811,6 +1824,18 @@ _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, 
             mpmd.mpmd_map_p: _Counting.warps}
 """The regions a kernel's body counts within it, each by its method: its outputs' concrete values, or none
 where it leaves them unknown."""
+
+
+def _carried(equation) -> range | None:
+    """A loop's operands its carry starts from (`while`'s after its condition's and body's constants;
+    `scan`'s after its constants, before its scanned inputs), None for another equation."""
+    params = equation.params
+    if equation.primitive is lax.while_p:
+        return range(params["cond_nconsts"] + params["body_nconsts"], len(equation.invars))
+    if equation.primitive is lax.scan_p:
+        consts, carried, _ = params["ft_in"].update(range(len(equation.invars))).unpack()
+        return range(len(consts), len(consts) + len(carried))
+    return None
 
 
 def _expanded(equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None] | None:
