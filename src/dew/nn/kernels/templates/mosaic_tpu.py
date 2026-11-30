@@ -114,14 +114,21 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         _one(consumers)
         return generation.shared_budget(generation.gpu_target()) // (VALUES * 4)
 
-    def value_scratch(self, blocks: dict, outputs: tuple) -> tuple:
+    def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = ()) -> tuple:
         """VMEM scratch stand-ins for operand `blocks` and fp32 `outputs` tiles (each live tile `VALUES`
         copies): a v5e refused 20.33 and 20.95 MiB at a 1024 x 512 x 2048 product and kernel gradient,
-        16.12 at a 256 x 512 x 4096 gradient, whose buffers alone counted 16.00, 16.00 and 13.0."""
+        16.12 at a 256 x 512 x 4096 gradient, whose buffers alone counted 16.00, 16.00 and 13.0. An output a
+        launch sums its products into in place (`summed`: a kernel gradient's fp32 tile, `tgmm`) holds one
+        fp32 value more: a compile-only v6e's scoped VMEM, bisected over its limit at seven tiles of the
+        Qwen3.5-4B down projection's kernel gradient and product (8192 x 9216 by 2560), held 19.8 bytes an
+        output element of a kernel gradient (its fp32 output twice, three values) against a product's 12.0
+        (its bf16 output twice, two values), so the derivation's 16 put a 1152 x 1280 x 512 gradient's
+        33.4 MiB at 29.6 and past a v6e's 32 MiB (row 14248, M-LF-5; probe/gemm-14248e). Every other
+        caller passes none, its scratch unchanged."""
         operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in blocks.values())
         values = tuple(jax.ShapeDtypeStruct(shape, jnp.float32)
                        for shape, _ in outputs for _ in range(VALUES))
-        return operands + values
+        return operands + values + tuple(jax.ShapeDtypeStruct(shape, jnp.float32) for shape, _ in summed)
     # A tile, a row and a column are values: the members the GPU's issuers lay out are plain reads.
     def zeros(self, shape: tuple[int, ...]) -> jax.Array:
         return jnp.zeros(shape, jnp.float32)
@@ -374,11 +381,13 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
-                pingpong: bool = False, chunks: tuple[int, int] | None = None) -> None:
+                pingpong: bool = False, chunks: tuple[int, int] | None = None,
+                once: dict | None = None) -> None:
         del producer  # no producer role of its own
         self.pingponged(pingpong)
         # A launch's tiles round-robin over its programs, each tile's outputs staged in VMEM and copied out
-        # before the next tile's walk.
+        # before the next tile's walk, its once streams folded into its walked ones as its plain walk folds
+        # them (`walked_once`), each step's block the tile's one block.
         del in_flight, unrolled, accumulators
         _one(consumers)
         program, programs = self.program_index(axis), pl.num_programs(_GRID_NAMES.get().index(axis))
@@ -409,11 +418,14 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
 
             def visit(turn, carry):
                 index = _unravel(program + turn * programs, tiles)
-                active, steps, views, tile = schedule(index)
+                active, steps, views, tile, once_views = persistent.Scheduled(*schedule(index))
+                opened, _, _ = self.walked_once(streams, views, once, once_views)
 
-                def walk(step, start, shapes, *, initial=None):
-                    return self.walk(self.opened(streams, views), ((step, 0, steps),), start, shapes,
-                                     interpret, initial=initial)
+                def walked(step, start, shapes, *, initial=None):
+                    return self.walk(opened, persistent.segmented(step, steps), start, shapes, interpret,
+                                     initial=initial)
+
+                walk = persistent.PersistentWalk(walked)
 
                 def run_tile(walk, *, active: bool):
                     finish(0, tile, issue(0, tile, walk, active=active), store, active=active)

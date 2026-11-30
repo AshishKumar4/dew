@@ -54,31 +54,39 @@ SEGMENT_CASES = [
 @functools.cache
 def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool,
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
-           among: bool = False):
+           among: bool = False, once: bool = False):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
     walk none), its streams one barrier pair between them where `joined` (`rings.joined`), each step's
-    source chosen between two arrays by its tile where `among` (`rings.Among`): each warpgroup's program and
-    the barriers' arrivals (`ring_protocol.programs`)."""
+    source chosen between two arrays by its tile where `among` (`rings.Among`), each active tile holding a
+    block of its own of a once stream where `once` (`Scheduled.once`, one deep, every step reading it): each
+    warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
     family = mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
 
     def body(x_gmem, out_gmem):
         def scope(*, streams):
+            walked_streams, held_streams = (streams["walked"], streams["once"]) if once else (streams, None)
+
             def schedule(index):
                 tile = index[0]
                 steps = tile_value(tile, tiles)
                 view = (x_gmem, lambda step: (tile_value(tile, starts) + step, 0))
                 source = rings.Among(lambda step: tile % 2, (view, view)) if among else view
                 views = dict.fromkeys(names, source)
-                return (steps > 0) | empty_active, steps, views, tile
+                held = {"o": (x_gmem, lambda step: (tile, 0))} if once else {}
+                return (steps > 0) | empty_active, steps, views, tile, held
 
             def issue(wg, tile, walk, *, active):
+                held = walk.once()
+
                 def step(index, slots, carry, accumulators):
                     for name in names:
                         slots[name][0, 0]
+                    for slot in held.values():
+                        slot[0, 0]
                     return carry, accumulators
 
                 walk(step, None, ())
@@ -86,13 +94,15 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
             def finish(*_, **__):
                 pass
 
-            family.persist(streams, (len(tiles),), schedule, issue, finish, consumers=consumers,
+            family.persist(walked_streams, (len(tiles),), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=(), interpret=False, in_flight=in_flight,
-                           unrolled=unrolled, pingpong=pingpong)
+                           unrolled=unrolled, pingpong=pingpong, once=held_streams)
 
-        family.scoped(scope, streams=family.streams(dict.fromkeys(streams, (BLOCK, jnp.bfloat16)), stages,
-                                                    1 if pingpong else consumers,
-                                                    joined=streams if joined else ()))
+        ringed = family.streams(dict.fromkeys(streams, (BLOCK, jnp.bfloat16)), stages,
+                                1 if pingpong else consumers, joined=streams if joined else ())
+        family.scoped(scope, streams={"walked": ringed,
+                                      "once": family.streams({"o": (BLOCK, jnp.bfloat16)}, 1, consumers)}
+                      if once else ringed)
 
     kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
                            grid_names=("programs",), consumers=consumers, interpret=False, name="ring_model")
@@ -201,6 +211,34 @@ def test_segments_of_one_walk_release_their_slots_before_the_producer_reuses_the
     for consumer in threads[:-1]:
         assert sum(event.kind == "read" for event in consumer) == total
         assert sum(event.kind == "arrive" for event in consumer) == total
+    assert explore(threads, arrivals) > 0
+
+
+ONCE_CASES = [case for case in ring_protocol.configurations(
+    stages=(1, 2), consumers=(1, 2), tiles=((3,), (2, 0, 3), (0, 2)), in_flight=(0, 1),
+    unrolled=BOUNDS["unrolled"], empty_active=(False, True))
+    if case["in_flight"] < case["stages"]]
+"""A persistent walk's once stream (row 14188): one active tile, an inactive one between two, a first tile
+inactive, each with its tiles of no steps inactive or active (a once block loaded and released, no step
+walked)."""
+
+
+@pytest.mark.parametrize("case", ONCE_CASES, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
+    f"-{'unrolled' if c['unrolled'] else 'stepped'}{'-empty-active' if c['empty_active'] else ''}"
+    for c in ONCE_CASES])
+def test_a_persistent_tiles_once_stream_holds_every_property_in_every_interleaving(case):
+    """The ring family's persistent walk with each active tile's once block (`Scheduled.once`) loaded into
+    its one-deep ring at the tile's turn before the tile's steps and released by every consumer after its
+    walk (row 14188): the producer loads each active tile's block once beside every step's, each consumer
+    reads it at each of its steps, and every interleaving holds each property (no deadlock, no aliased
+    parity, no early arrival, no read before its write lands, no overwrite before its read)."""
+    threads, arrivals = walked(**case, once=True)
+    active = sum(1 for count in case["tiles"] if count or case["empty_active"])
+    total = sum(case["tiles"])
+    assert sum(event.kind == "load" for event in threads[-1]) == total + active
+    for consumer in threads[:-1]:
+        assert sum(event.kind == "read" for event in consumer) == 2 * total
     assert explore(threads, arrivals) > 0
 
 

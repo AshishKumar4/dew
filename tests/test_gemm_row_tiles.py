@@ -2,6 +2,8 @@
 one-tile form (every routed row in one tile: a decode step's) and its packed form, read as `gmm` reads them
 (`row_tiles.GroupInfo.create`), and none reading past its operands' allocation."""
 
+from collections import Counter
+
 import jax.numpy as jnp
 import pytest
 
@@ -17,13 +19,13 @@ one-tile form) and prefills' (its packed form), groups empty, unaligned, and fil
 def _table_tiles(sizes, row_tile, first):
     """The tiles a grouped call's table gives (`row_tiles.grouped_table`), each slot read as `gmm` reads it
     (`row_tiles.GroupInfo.create`): its slots, and each tile that walks its group's rows `(group, first row,
-    first and past-last row walked, matrix)`."""
+    first and past-last row walked, matrix)`, as often as the table's slots walk it."""
     rows = -(-sum(sizes) // row_tiles.TMA_ROWS) * row_tiles.TMA_ROWS
     table = row_tiles.grouped_table(jnp.asarray(sizes, jnp.int32), rows, row_tile,
                                     None if first is None else jnp.int32(first))
     infos = [row_tiles.GroupInfo.create(table, row_tile, slot) for slot in range(table.shape[0])]
-    walked = {(int(info.group_id), int(info.block_start), int(info.actual_start), int(info.actual_end),
-               int(info.matrix)) for info in infos if int(info.actual_size) > 0}
+    walked = Counter((int(info.group_id), int(info.block_start), int(info.actual_start), int(info.actual_end),
+                      int(info.matrix)) for info in infos if int(info.actual_size) > 0)
     return rows, table.shape[0], infos, walked
 
 
@@ -32,18 +34,19 @@ def test_a_grouped_tables_tiles_are_each_groups_from_its_first_row(sizes, row_ti
     """A grouped call's tile table (`row_tiles.grouped_table`, in its one-tile or its packed form) gives each
     group of rows its tiles from its first row rounded down to 8, whole tiles after it, each over the
     group's rows within it at the group's matrix (a stack's from `first`), the rows past the routed ones a
-    last group's (its tiles store zeros, at the last matrix), and no other tile, over as many slots as the
-    walk takes (`cdiv(rows, row_tile)` plus the groups), as CUTLASS's grouped GEMM tiles each group (row
-    14177: the table now one masked sum a column, its tiles the same)."""
+    last group's (its tiles store zeros, at the last matrix), each once and no other tile (a tile walked
+    twice, a spare slot's copy of a live one, stores its rows twice), over as many slots as the walk takes
+    (`cdiv(rows, row_tile)` plus the groups), as CUTLASS's grouped GEMM tiles each group (row 14177: the
+    table now one masked sum a column, its tiles the same)."""
     rows, slots, _, walked = _table_tiles(sizes, row_tile, first)
-    expected, start = set(), 0
+    expected, start = Counter(), 0
     for group, size in enumerate([*sizes, rows - sum(sizes)]):
         if not size:
             continue
         row = start // row_tiles.TMA_ROWS * row_tiles.TMA_ROWS
         while row < start + size:
-            expected.add((group, row, max(start, row), min(start + size, row + row_tile),
-                          min(group, len(sizes) - 1) + (first or 0)))
+            expected[group, row, max(start, row), min(start + size, row + row_tile),
+                     min(group, len(sizes) - 1) + (first or 0)] += 1
             row += row_tile
         start += size
     assert slots == -(-rows // row_tile) + len(sizes)

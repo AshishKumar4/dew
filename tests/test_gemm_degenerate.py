@@ -498,3 +498,48 @@ def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices(depth,
         expected = np.zeros(stack.shape, np.float32)
         expected[1, :2] = np.asarray(want_matrices, np.float32)
         np.testing.assert_array_equal(np.asarray(d_stack, np.float32), expected, err_msg=gpu)
+
+
+def _launched(program) -> list[tuple[int, ...]]:
+    """Each Mosaic GPU launch of the traced `program` (a closed jaxpr), its sub-programs' included: the
+    programs its grid runs, each of its cluster's multiprocessors' (`mpmd_map`'s program mesh; a warp
+    mesh beside it runs within them)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+
+    return [(*mesh.grid, *mesh.cluster) for eqn in programs.equations(program.jaxpr)
+            if eqn.primitive.name == "mpmd_map" for mesh in eqn.params["meshes"]
+            if isinstance(mesh, plgpu.Mesh)]
+
+
+def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
+    """An H100's dense 32 x 768 -> 3072 product at 64 x 64 x 64 tiles, three programs a multiprocessor, bare
+    and through an epilogue: its walk's 48 tiles are fewer than the 396 programs its residency holds, so its
+    launch's grid is a program a tile, no more; its idle programs, resident beside the walking ones, ran it
+    in 21-40 us where 132 programs ran it in 9-11 (row 14225, M-NG-80c-gh200). A B200's 256 x 256 kernel
+    gradient at a pair's one tile launches that pair, a cluster of two (review of 5b2b5e3d48: counted in
+    tiles, not programs, it launched none)."""
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+
+    tiles = tiling.Tiles(64, 64, 64, 4, 1, warpgroups=1, family="wgmma", programs=3)
+    shaped = jax.ShapeDtypeStruct
+    for epilogue in (None, lambda tile: tile.astype(jnp.bfloat16).astype(jnp.float32)):
+        def product(x, w, epilogue=epilogue):
+            return mosaic_gpu.gmm(x, w, jnp.asarray([32], jnp.int32), tiles=tiles, transpose_rhs=False,
+                                  out_dtype=jnp.float32, multiprocessors=132 * tiles.programs, dense=True,
+                                  epilogue=epilogue)
+
+        with generation.assumed("sm90"):
+            program = jax.make_jaxpr(product)(shaped((32, 768), jnp.bfloat16),
+                                              shaped((1, 768, 3072), jnp.bfloat16))
+        assert _launched(program) == [(48,)]
+    paired = tiling.Tiles(128, 128, 64, 4, 1, cluster=2, family="tcgen05.pair")
+
+    def gradient(x, dy):
+        return mosaic_gpu.tgmm(x, dy, jnp.asarray([256], jnp.int32), tiles=paired, out_dtype=jnp.float32,
+                               multiprocessors=148, dense=True)
+
+    with generation.assumed("sm100"):
+        program = jax.make_jaxpr(gradient)(shaped((256, 256), jnp.bfloat16), shaped((256, 256), jnp.bfloat16))
+    assert _launched(program) == [(1, paired.cluster)]

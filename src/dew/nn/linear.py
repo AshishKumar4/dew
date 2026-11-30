@@ -1395,11 +1395,6 @@ class GatedDeltaNet(nn.Module):
         ported = S > 1 and kernel_routed(rows, keys, values, g, beta, **self.declared)
 
         gate = z.reshape(B, S, -1, self.head_v_dim)
-        if valid is not None:
-            # A padded token's output gate zero, as the chunked op's epilogue zeroes it (`Chunk.valid`): the
-            # norm the module runs where a caller watches it met an infinite one beside its zero cotangent as
-            # NaN in the shared weight's gradient (head review of train 1484's K-F3).
-            gate = jnp.where(valid[:, :, None, None], gate, jnp.zeros((), gate.dtype))
         # The chunked op forms the gates from their pre-activations and, where the layer has made its
         # parameters, gates and norms its output in its epilogue (`_chunk_hooks`), as the decode token does:
         # its gate, weight and output dtype, the sequence's either path's.
@@ -1465,6 +1460,12 @@ class GatedDeltaNet(nn.Module):
             return self.out_proj(out.astype(mixed.dtype))
 
         if not normed:
+            if valid is not None:
+                # A padded token's output gate zero, as the chunked op's epilogue zeroes it there
+                # (`Chunk.valid`, which takes the gate as given): an infinite one beside its zero cotangent
+                # was NaN in the shared weight's gradient (head review of train 1484's K-F3; train 1490's:
+                # masked once, here).
+                gate = jnp.where(valid[:, :, None, None], gate, jnp.zeros((), gate.dtype))
             # The scan read back in its projections' dtype, as Qwen3-Next's `.to(initial_dtype)` (the
             # query's); the norm scales, then the activation gates.
             out = self.norm(out.astype(mixed.dtype), gate)

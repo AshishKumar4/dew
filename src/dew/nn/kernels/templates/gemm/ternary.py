@@ -85,7 +85,8 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     def _spec(operand):
         return jax.ShapeDtypeStruct(jnp.shape(operand), jnp.result_type(operand))
 
-    bank_spec = jax.tree.map(grouped_spec, TernaryWeights(words, jnp.ones((), jnp.float32), weights.form))
+    bank_spec = jax.tree.unflatten(jax.tree.structure(weights),
+                                   [grouped_spec(words), jax.ShapeDtypeStruct((), jnp.float32)])
     bound = launch.bind(jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), bank_spec, _spec(sizes), (), (),
                         None, None, None, out_dtype="float32", trans_rhs=False, interpret=interpret_on_cpu,
                         dense=dense, exact_sums=False)

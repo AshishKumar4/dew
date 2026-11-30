@@ -59,7 +59,7 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
     def _spec(operand):
         return jax.ShapeDtypeStruct(jnp.shape(operand), jnp.result_type(operand))
 
-    bank_spec = jax.tree.map(grouped_spec, Bf16Window(words, meta, window.form))
+    bank_spec = jax.tree.unflatten(jax.tree.structure(window), [grouped_spec(words), grouped_spec(meta)])
     bound = launch.bind(_spec(rows), bank_spec, _spec(sizes), (), (), None, None, None, out_dtype="float32",
                         trans_rhs=False, interpret=interpret_on_cpu, dense=dense, exact_sums=False)
     with xla_products.interpreted_context(interpret_on_cpu):

@@ -63,7 +63,7 @@ from dew.nn.kernels.templates.attention import (
     kind_of,
     shared_place,
 )
-from dew.nn.kernels.templates.cost import Stated, stored
+from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.hooks import Side
 from dew.nn.programs import branches, called, equations, is_inlined_call, on_tile
 
@@ -1392,19 +1392,14 @@ def _chosen(condition: bool, chosen, otherwise):
     return chosen if condition else otherwise
 
 
-def stated(spec: algebra.Forward, batch: int, heads: int, *arrays, tile_walk: TileWalk) -> Stated | None:
+def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk) -> Stated | None:
     """A launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
-    (`emission.costed`): the steps its walk takes, every head's, and its longest program's (`walks`), and the
-    bytes of each of `arrays` once; None for a spans call, whose steps no launch knows (`reached`): its cost
-    counts as unsized, never as 0. The model's share of its work the launch declares apart (`modelled`)."""
+    (`emission.costed`): the steps its walk takes, every head's, and its longest program's (`walks`), its
+    bytes each buffer its body touches once, which its count finds (audit C3: a backward's row statistics);
+    None for a spans call, whose steps no launch knows (`reached`): its cost counts as unsized, never as 0.
+    The model's share of its work the launch declares apart (`modelled`)."""
     walked = walks(spec, tile_walk)
-    return None if walked is None else Stated(walked[0] * batch * heads, stored(*arrays), walked[1])
-
-
-def accumulated(*shapes: tuple[int, ...]) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """The fp32 gradients of `shapes` a backward launch adds into in place, which its statement counts
-    beside its declared outputs (`stated`, row 14206): its writes, though its call declares none of them."""
-    return tuple(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in shapes)
+    return None if walked is None else Stated(walked[0] * batch * heads, longest=walked[1])
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:

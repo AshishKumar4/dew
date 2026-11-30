@@ -98,15 +98,18 @@ JOINED = 'joined'
 matrix's into the one accumulator."""
 
 
-def walk_cost(shares: int, steps: int, *arrays, tiles: int) -> unit_cost.Stated:
+def walk_cost(shares: int, steps: int, *arrays, tiles: int, issued: int | None = None) -> unit_cost.Stated:
     """A GEMM launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`, kernel-templates.md §6: a kernel's work read from what it emits, row 14181): the
-    steps its walk issues, each of its `shares` (a consumer's share of a tile on a multiprocessor,
-    `walked_shares`) `steps` deep, the output tiles its programs visit together (`tiles`, each its finish's
-    work once, row 14189), and the bytes each of `arrays`, the operands it is called with and its outputs,
-    takes in memory once (`cost.stored`: a barrier or a semaphore none). The model's share of its work its
-    launch declares apart (`Family.kernel`'s `model_flops`)."""
-    return unit_cost.Stated(shares * steps, unit_cost.stored(*arrays), tiles=tiles)
+    steps its walk takes, each of its `shares` (a consumer's share of a tile on a multiprocessor,
+    `walked_shares`) `steps` deep, its loads and prologue every share's; the steps whose share issues its
+    products, `issued` of the shares (`_gmm_cost`: one past its group's rows issues none, `_idle`), every
+    share where None; the output tiles its programs visit together (`tiles`, each its finish's work once, row
+    14189); and the bytes each of `arrays`, the operands it is called with and its outputs, takes in memory
+    once (`cost.stored`: a barrier or a semaphore none). The model's share of its work its launch declares
+    apart (`Family.kernel`'s `model_flops`)."""
+    return unit_cost.Stated(shares * steps, unit_cost.stored(*arrays), tiles=tiles,
+                            issued=None if issued is None else issued * steps)
 
 
 def walked_shares(tiles: Tiles, walked: int) -> int:
@@ -134,7 +137,14 @@ def _gmm_cost(tiles: Tiles, extents: tuple[int, int | None], groups: int | None,
     its programs visit, its `grid`'s every slot, each slice of a split tile its own: a slot no group's rows
     reach finishes as a routed one does (a grouped walk's unrouted rows)."""
     walked = walked_tiles(extents[0], tiles.block_m * tiles.cluster, groups, extents[1]) * grid[1]
-    return walk_cost(walked_shares(tiles, walked), steps, *arrays, tiles=grid[0] * grid[1] * tiles.splits)
+    rows = extents[0] if extents[1] is None else extents[1]
+    # The shares that issue, where a predicate skips an idle one's products (`_idle`: a tile shared by
+    # consumers), a column of tiles each: the call's rows walked a share's `Tiles.share` rows at a time
+    # (`walked_tiles`: a grouped walk's one share more where a group past the first starts inside one, the
+    # most its groups take, row 14227); every scheduled share's elsewhere.
+    issued = None if tiles.sharing == 1 else walked_tiles(rows, tiles.share, groups, rows) * grid[1]
+    return walk_cost(walked_shares(tiles, walked), steps, *arrays, tiles=grid[0] * grid[1] * tiles.splits,
+                     issued=issued)
 
 
 def row_unit(family: mosaic.Family, dtype) -> int:
@@ -163,6 +173,9 @@ class Allocations:
     `mosaic.Family.streams`' `gathered`): their load barriers its family's own (`gathered.ring`'s 8-byte
     words at a 1024-byte alignment, which the planner counted as plain barriers: 976 bytes short of a B200's
     gathered input gradient's, row 5358, and of its gathered kernel gradients')."""
+    summed: bool = False
+    """Whether its launch sums its products into its outputs' tiles in place across its steps (`tgmm`'s), so
+    a core holding its values in scratch memory holds each once more (`Issuer.value_scratch`'s `summed`)."""
 
     def scope(self, family: mosaic.Family, tiles: "Tiles", steps: int | None = None,
               rewritten: bool = False, *, reduces: bool = False,
@@ -182,7 +195,7 @@ class Allocations:
                                  joined=operand_streams(rewritten))
         held, walks = family.lifetimes(streams, steps)
         # A core holding its values in scratch memory holds them beside (`mosaic.Issuer.value_scratch`).
-        values = family.value_scratch(self.blocks, self.outputs)
+        values = family.value_scratch(self.blocks, self.outputs, summed=self.outputs if self.summed else ())
         if walks:
             return resources.Scope(program=(*held, self.staged, persisted, values), walks=walks,
                                    after=tuple((buffer.shape, buffer.dtype) for buffer in staging),
@@ -303,7 +316,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     # (`tile_columns`), each stream's slot a multiprocessor's block.
     return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
                        (((tiles.share, tile_columns(tiles, family)), jnp.dtype(out_dtype)),),
-                       () if gathered[1] else ('ring_1',), () if interpret else _tgmm_rings(gathered))
+                       () if gathered[1] else ('ring_1',), () if interpret else _tgmm_rings(gathered),
+                       summed=True)
 
 
 def _stepped(family: mosaic.Family, axes_of: tuple, stepping: str) -> tuple[tuple, tuple, tuple]:
@@ -529,8 +543,13 @@ def launched(family: mosaic.Family, multiprocessors: int, walked: int,
     persistent walk's time on Mixtral-8x7B's down and DeepSeek-V3's gate input gradients, 0.80x and 0.90x
     on Mixtral's and Qwen3-30B-A3B's gate forwards, 0.88-0.95x on four grouped kernel gradients and 0.63x on
     Qwen3-32B's gate_up input gradient (a 51200-deep walk), and 0.99-1.03x on three shorter dense rows, the
-    outputs bitwise equal (NS-P8-WALK-a100, NS-P8-WALK2-a100)."""
-    return multiprocessors if tail is not None or not family.walks_scoped else max(walked, 1)
+    outputs bitwise equal (NS-P8-WALK-a100, NS-P8-WALK2-a100). A persistent walk of fewer tiles than its
+    residency holds programs launches a program a tile, no more: its idle programs, resident beside the
+    walking ones, ran a GH200's 32 x 768 -> 3072 product's 48 tiles at three programs a multiprocessor in
+    21-40 us where 132 programs ran them in 9-11 (row 14225, M-NG-80c-gh200)."""
+    if tail is not None:
+        return multiprocessors
+    return min(multiprocessors, max(walked, 1)) if not family.walks_scoped else max(walked, 1)
 
 
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',
@@ -1949,7 +1968,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles
     # A tile summed across programs adds their exact partials by IEEE adds (`Family.fixed_up`), as a split's.
     tail = _dense_tail(tiles, lhs.dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
                        balanced=balanced if dense else False, stored=jnp.dtype(out_dtype).itemsize)
-    walked = g * -(-m // tile_rows(tiles, family)) * (n // tile_columns(tiles, family))
+    # Its tiles' CTAs: a pair's tile (`tile_rows`, `tile_columns`) each of its cluster's multiprocessors'.
+    walked = g * -(-m // tile_rows(tiles, family)) * (n // tile_columns(tiles, family)) * tiles.cluster
     programs = launched(family, multiprocessors, walked, tail)
     return _tgmm_streamed(
         (lhs, rhs, *tables), (group_sizes, group_starts, group_ends, group_num_blocks, group_block_starts,
