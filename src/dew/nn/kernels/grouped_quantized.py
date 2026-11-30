@@ -23,7 +23,7 @@ from .templates.product import NVFP4, SCALE_DEPTH
 
 if TYPE_CHECKING:
     from .templates import mosaic
-    from .templates.gemm import mosaic_gpu
+    from .templates.gemm import allocations
 
 
 class _PackedMatrix(Protocol):
@@ -76,17 +76,18 @@ class MosaicPackedGmm(MosaicGmm):
         del ba
         return True
 
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> mosaic_gpu.Allocations:
-        from .templates.gemm import mosaic_gpu
+    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        from .templates.gemm import allocations
 
         dtype = ba.arguments['tokens'].dtype
         rows = ba.arguments['packed_rows']
         # An epilogue's side operands staged as any launch's (the tensor scale its finish reads, row 13743).
-        return mosaic_gpu.gmm_allocations(
+        return allocations.gmm_allocations(
             config, family, dtype=dtype, rhs_dtype=dtype if rows else jnp.uint32, transpose_rhs=True,
             prologue_axes=(), prologue_dtypes=(), epilogue_axes=ba.arguments['hooks'].epilogue_axes,
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
-            dtypes=(ba.arguments['out_dtype'],), packed=True, packed_rows=rows)
+            dtypes=(ba.arguments['out_dtype'],), packed=True, packed_rows=rows,
+            whole=self._whole(ba, config, family))
 
     def _legal(self, ba, config: tiling.Tiles, target) -> bool:
         return config.splits == 1 and super()._legal(ba, config, target)
@@ -198,15 +199,15 @@ class MosaicWordPackedGmm(MosaicPackedGmm):
     def _swapped_extra(self, kernel, formats: dict) -> dict:
         assert isinstance(kernel, (TernaryWeights, Bf16Window)), type(kernel)
         return {**self._formats(kernel), **formats}
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> mosaic_gpu.Allocations:
-        from .templates.gemm import mosaic_gpu
+    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        from .templates.gemm import allocations
         dtype, rows, hooks = ba.arguments['tokens'].dtype, ba.arguments['packed_rows'], ba.arguments['hooks']
-        return mosaic_gpu.gmm_allocations(
+        return allocations.gmm_allocations(
             config, family, dtype=dtype, rhs_dtype=dtype if rows else jnp.uint32, transpose_rhs=True,
             prologue_axes=(), prologue_dtypes=(), epilogue_axes=hooks.epilogue_axes,
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
             dtypes=_stored_dtypes(ba),
-            packed_format=self._desc(ba).name, packed_rows=rows)
+            packed_format=self._desc(ba).name, packed_rows=rows, whole=self._whole(ba, config, family))
     def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
         tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
         rows_b, stage = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(kernel.dtype).itemsize

@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     import tokamax
 
     from .templates import mosaic, resources
-    from .templates.gemm import mosaic_gpu, pricing
+    from .templates.gemm import allocations, pricing
 
 
 def _stored_dtypes(ba) -> tuple:
@@ -181,7 +181,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         unit = row_tiles.row_unit(pricing.family_of(config, dtype, target), dtype)  # its declared rows'
         stored = quantized.output_bytes(_stored_dtypes(ran), ran.arguments['hooks'].out_forms)
         return pricing.dense_tail(config, dtype, (-(-m // unit) * unit, n, k), itemsizes, target,
-                                  self._tail_programs(ran, config, target), dense=dense, stored=stored)
+                                  self._tail_programs(ran, config, target), dense=dense, stored=stored,
+                                  gradient=self.STAGED_ROWS,
+                                  plain=self.unstaged(ran) and not call.get('exact_sums'))
 
     def _holds(self, ba, config: tiling.Tiles, registers: int | None, target=None) -> bool:
         """Whether a consumer thread's `registers` hold at `config`, the call as it runs (`_ran`), as its
@@ -958,7 +960,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return hooks_lower(ba, dtype, target)
 
     def staged_bytes(self, ba, config: tiling.Tiles, target) -> int:
-        # The kernel's own allocations at `config` (`mosaic_gpu.Allocations`), counted as Mosaic's resource
+        # The kernel's own allocations at `config` (`allocations.Allocations`), counted as Mosaic's resource
         # estimate counts them (`resources.shared_bytes`): its streams' stages, its side operands' staging,
         # its outputs' staging as its family stages them, and every barrier (at a block's edge, a Hopper
         # tile's barriers alone took it 128 bytes past). A scoped walk and the output staged after it
@@ -992,7 +994,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return None if depth is None or ba.arguments.get('exact_sums') else -(-depth // config.block_k)
 
     @abc.abstractmethod
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> mosaic_gpu.Allocations:
+    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
         """The kernel's allocations at `config` for the call `ba`."""
 
     BLOCKS: ClassVar[dict[str, str]]
@@ -1051,11 +1053,11 @@ class MosaicGmm(_Mosaic):
 
         return row_tiles.output_rows(_rows_of(_GMMS, ba.args), config, family, self._operand_dtype(ba))
 
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> mosaic_gpu.Allocations:
-        from .templates.gemm import mosaic_gpu, quantized
+    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        from .templates.gemm import allocations, quantized
 
         hooks = ba.arguments['hooks']
-        return mosaic_gpu.gmm_allocations(
+        return allocations.gmm_allocations(
             config, family, dtype=ba.arguments['tokens'].dtype, rhs_dtype=ba.arguments['kernel'].dtype,
             transpose_rhs=ba.arguments['trans_rhs'], prologue_axes=hooks.prologue_axes,
             prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
@@ -1065,7 +1067,19 @@ class MosaicGmm(_Mosaic):
             forms=quantized.forms_of(hooks.out_forms, _stored_dtypes(ba)),
             paired=ba.arguments.get('paired') is not None, step_scaled=self.STEP_SCALED,
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
-            interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None)
+            interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
+            whole=self._whole(ba, config, family))
+
+    def _whole(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
+        """Whether every store the launch at `config` makes is a whole tile from its window's first row
+        (`allocations.stores_whole`), as `mosaic_gpu.gmm` decides it: a dense call's rows as it walks them
+        (`row_tiles.output_rows`) whole row tiles of its cluster's, none scattered."""
+        from .templates.gemm import allocations
+
+        rows = self._output_rows(ba, config, family)
+        return allocations.stores_whole(rows, config.block_m * config.cluster,
+                                        dense=bool(ba.arguments.get('dense')),
+                                        scattered=ba.arguments.get('scatter') is not None)
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A group's rows on average over the call's groups, which a stack read from its `first` matrix
@@ -1648,16 +1662,17 @@ class MosaicTgmm(_Mosaic):
         del ba, family
         return False
 
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> mosaic_gpu.Allocations:
-        from .templates.gemm import mosaic_gpu
+    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        from .templates.gemm import allocations
 
-        return mosaic_gpu.tgmm_allocations(
+        return allocations.tgmm_allocations(
             config, family, lhs_dtype=ba.arguments['tokens'].dtype,
             rhs_dtype=ba.arguments['cotangent'].dtype, prologue_axes=ba.arguments['hooks'].prologue_axes,
             prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
             out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR, step_scaled=self.K_MAJOR,
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
-            gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)))
+            gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
+            whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m))
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole
@@ -2041,11 +2056,10 @@ each its own."""
 def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]]:
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
     (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
-    (none lagging, `Timing.winner`, whichever receipt timed it), the A10's, L4's and TPU v5e's
-    (`BEHIND`), the A100's grouped forward (`M_EM_2`), products in one launch timed apart (`TOGETHER`), and
-    every product a receipt
-    timed (`grouped_cells.timings`, the one record its recognition reads too) where its winner is not its
-    kind's route."""
+    (none lagging, `Timing.winner`, whichever receipt timed it), the A10's and L4's (`BEHIND`), the A100's
+    grouped forward (`M_EM_2`), products in one launch timed apart (`TOGETHER`), and every product a receipt
+    timed (`grouped_cells.timings`, the one record its recognition reads too: a TPU v5e's among them) where
+    its winner is not its kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
     lagging = {}
     for timing in timings():

@@ -98,15 +98,33 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
             assert route == expected, (made, name)
 
 
-@pytest.mark.parametrize("generation_name", ["sm86", "sm89", "v5e"])
+@pytest.mark.parametrize("generation_name", ["sm86", "sm89"])
 def test_a_generation_whose_receipt_has_the_template_behind_at_every_kind_runs_xlas_dot(generation_name):
-    """A generation whose receipt has the template behind XLA's dot at every kind (`grouped_cells.BEHIND`: an
-    A10's and an L4's, and a TPU v5e's, 1.23-1.81x at each of Qwen3.5-4B's up, down and key products, row
-    10152) runs XLA's dot at every dense kind, timed product or not."""
+    """A generation whose receipt of the scoreboard's projections has the template behind XLA's dot at every
+    kind (`grouped_cells.BEHIND`: an A10's and an L4's) runs XLA's dot at every dense kind, timed product or
+    not, as a scoreboard's lagging kinds do."""
     made_by = grouped_cells.Made
     for made in (made_by.FORWARD, made_by.INPUT_GRADIENT, made_by.KERNEL_GRADIENT):
         for matrix in ((2560, 9216), (3 * 1024 + 64, 8 * 1024 + 64)):
             assert _route(_dense_case(generation_name, made, matrix, 8192)) == "xla", (made, matrix)
+
+
+def test_a_tpu_v5es_timed_products_run_xlas_dot_and_every_other_its_template():
+    """A TPU v5e's receipt timed Qwen3.5-4B's up, down and key products at 8,192 tokens, the template
+    1.23-1.81x XLA's dot at each (row 10152): those products are cells of their own declared XLA's dot, and a
+    product it did not time, of another matrix or of those over other rows, is no declared cell, its kernel
+    the op's order's, the template first where it takes the call (kernel-templates.md §7: a receipt is
+    evidence for the shapes it measured; train 1536's review F3, where the three had declared every v5e dense
+    product XLA's dot)."""
+    made_by = grouped_cells.Made
+    for made in (made_by.FORWARD, made_by.INPUT_GRADIENT, made_by.KERNEL_GRADIENT):
+        for matrix in grouped_cells.FOUR_B[:3]:
+            timed = _dense_case("v5e", made, matrix, 8192)
+            assert timed.cell in grouped_matmul.DECLARED and _route(timed) == "xla", (made, matrix)
+            others = (_dense_case("v5e", made, matrix, 4096), _dense_case("v5e", made, (4096, 4096), 8192))
+            for untimed in others:
+                assert untimed.cell not in grouped_matmul.DECLARED, (made, matrix, untimed.cell)
+    assert _route(_dense_case("v5e", made_by.FORWARD, (4096, 4096), 8192)) == "mosaic"
 
 
 def test_a_generation_no_receipt_timed_runs_the_template():

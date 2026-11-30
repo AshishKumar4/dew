@@ -189,3 +189,26 @@ def test_a_tpu_cores_kernel_gradient_refuses_an_output_off_its_layouts_tiles():
     with on_the_host(), pytest.raises(ValueError):
         mosaic_gpu.tgmm(x, dy, np.asarray([256], np.int32), tiles=tiles, out_dtype=jnp.bfloat16,
                         multiprocessors=1, interpret=True)
+
+
+def test_a_dense_tpu_forward_over_whole_row_tiles_stages_its_output_once():
+    """A TPU v6e's dense forward (Qwen3.5-4B's up projection) at a 1024 x 1024 x 512 tile states its output's
+    tile staged once where its rows are whole row tiles (8192), every store a whole tile from its window's
+    first row (`allocations.stores_whole`), and twice them one row tile short of whole (8192 - 16 rows), its
+    last store's window read back beside it (`mosaic_tpu.VmemRings.output_staging`): 2 MiB of its 12 (row
+    14327). That it compiles within what it states is `test_kernel_configs`'s TPU_STATED witness."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.templates.gemm import tiling
+
+    tile = tiling.Tiles(1024, 1024, 512, 2, 1, family="mxu")
+    launch, sizes = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed("v6e"):
+        target = generation.gpu_target()
+
+        def stated(rows: int) -> int:
+            bound = launch.bind(jax.ShapeDtypeStruct((rows, 2560), jnp.bfloat16),
+                                jax.ShapeDtypeStruct((1, 2560, 9216), jnp.bfloat16), sizes,
+                                out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+            return launch.staged_bytes(bound, tile, target)
+
+        assert stated(8192 - 16) - stated(8192) == tile.block_m * tile.block_n * 2

@@ -39,16 +39,8 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
-from dew.nn.kernels.templates.gemm.mosaic_gpu import (
-    APPROX_MATH,
-    MOVES,
-    Allocations,
-    multicast,
-    operand_streams,
-    pair_takes,
-    walk_cost,
-    walked_shares,
-)
+from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams
+from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, pair_takes, walk_cost, walked_shares
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
@@ -129,8 +121,8 @@ def syrk_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, out_dtype, t
     staged = (side_smems, side_barriers, custom_staging)
     # Report normal output staging in `outputs` when persist allocates it or for resource planning on CpAsync.
     persist_outputs = () if _uses_custom_staging(family, interpret) else ((part, out_dtype),)
-    return Allocations(blocks=blocks, staged=staged, outputs=persist_outputs, shared=('matrix',),
-                       copied=('rows',))
+    return Allocations(blocks=blocks, staged=staged, outputs=persist_outputs,
+                       accumulators=((part, jnp.float32),), shared=('matrix',), copied=('rows',))
 
 
 def _swizzled_columns_out(smem, dest, row_start, col_start, *, swizzle: int) -> None:
@@ -454,7 +446,6 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
     columns = tile_columns(tiles, family)
     tile_side = tile_rows(tiles, family)
     consumers, pair = tiles.warpgroups, tiles.cluster
-    part = (tiles.share, columns)
     side = m // tile_side
     tri = side * (side + 1) // 2
     total_tiles = g * tri
@@ -502,7 +493,7 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
                     right = slots['matrix'] if transpose else slots['matrix'].transpose((1, 0))
                     return carry, (family.products(accs[0], left, right),)
 
-                _, (acc,) = walk(step, None, (part,))
+                _, (acc,) = walk(step, None, allocations.held)
                 return (acc,)
 
             def finish(wg, tile, accs, store, *, active):
@@ -515,7 +506,7 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
             persist_outs = allocations.outputs if not family.budgets_registers else ()
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=persist_outs, interpret=bool(interpret),
-                           in_flight=family.in_flight, accumulators=(part,),
+                           in_flight=family.in_flight, accumulators=allocations.held,
                            producer=tiles.producers.of(SYRK))
 
         family.scoped(scope, *allocations.staged,
