@@ -23,13 +23,11 @@ from dew.nn.kernels.templates.mosaic import (
     Product,
     ahead_stages,
     ahead_streams,
-    chunked,
     commits,
     kernel,
     loaded,
     stepped,
     stepping,
-    stored,
 )
 from dew.nn.kernels.templates.rings import (
     JOINED,
@@ -46,15 +44,17 @@ from dew.nn.kernels.templates.rings import (
 )
 from dew.nn.kernels.templates.stores import (
     EXCHANGED_COLUMNS,
-    Exchange,
     Output,
+    PartialBuffers,
     Scattered,
     Stores,
+    chunked,
     column_chunks,
     exchange_barriers,
     exchanged_staging,
     output_staging,
     staged_chunks,
+    stored,
 )
 
 if TYPE_CHECKING:
@@ -324,7 +324,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         `divisor` tile columns a stored column, perhaps transposed), and stored by TMA, waiting only for a
         buffer's last store to read it before it writes it again (`stores.staged_chunks`,
         `stores.buffer_waits`); with its share of a balanced tail's exchange buffers where given
-        (`exchanges`: the consumers' fp32 chunks and barriers, `Stores.exchange`)."""
+        (`exchanges`: the consumers' fp32 chunks and barriers, `Stores.partials`)."""
         def store(output, value, ref, place, within=None):
             form = forms[output] if forms else None
             if form is None:
@@ -340,7 +340,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         if exchanges is None:
             return Stores(store)
         moved, barriers = exchanges
-        return Stores(store, Exchange(moved.at[index], barriers, 2 * index))
+        return Stores(store, PartialBuffers(moved.at[index], barriers, 2 * index))
 
     def _tile_walk(self, rings: dict[str, Ring], counter, scheduled: persistent.Scheduled, wg, *,
                    interpret: bool, in_flight: int, unrolled: bool,
@@ -478,15 +478,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         plgpu.inline_mgpu()(_fenced)()
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
-                       interpret: bool, exchange: Exchange | None) -> tuple[Callable, Callable] | None:
+                       interpret: bool, exchange: PartialBuffers | None) -> tuple[Callable, Callable] | None:
         """`Family.moved_partials`: a tile's fp32 partial moved in bulk where its consumer holds `exchange`
-        buffers (a balanced tail's, `stores.Exchange`) and whole chunks of `EXCHANGED_COLUMNS` cover it:
-        each program's partial written to its slot a chunk at a time through shared memory by TMA, every
-        write landed and its proxy fenced before it arrives, and the last arriver reading each partial's
-        chunk back by TMA, the next one's load in flight while it combines the one before, in the programs'
-        order. A thread's registers' loads and stores of a 128 x 256 partial (`ST.E.64`, `LD.E.64`) queued on
-        its load-store unit: a GH200's tail fixup stalled on it 270 of 370 samples, about 30,000 clocks after
-        its walk (M-NG-87-88-90b)."""
+        buffers (a balanced tail's, `stores.PartialBuffers`) and whole chunks of `EXCHANGED_COLUMNS` cover it:
+        each program's partial written to its slot a chunk at a time through shared memory by TMA, every write
+        landed and its proxy fenced before it arrives, and the last arriver reading each partial's chunk back
+        by TMA, the next one's load in flight while it combines the one before, in the programs' order. A
+        thread's registers' loads and stores of a 128 x 256 partial (`ST.E.64`, `LD.E.64`) queued on its
+        load-store unit: a GH200's tail fixup stalled on it 270 of 370 samples, about 30,000 clocks after its
+        walk (M-NG-87-88-90b)."""
         if exchange is None or summed.shape[-1] % EXCHANGED_COLUMNS:
             return None
         smem, barriers, base = exchange
