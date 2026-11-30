@@ -258,7 +258,8 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
               for at, var in enumerate(body.invars)]
     kernel = forms in _KERNEL_FORMS.values()
     shared = _Shared(forms, _Arrivals(), layouts(body) if kernel else {}, issued, cluster,
-                     congruent=provenance.congruences(body) if kernel else {})
+                     congruent=provenance.congruences(body) if kernel else {},
+                     indexed=provenance.indexed(body, _ELEMENTWISE) if kernel else frozenset())
     # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
     places: list[dict[Hashable, int]] = [
         {**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
@@ -371,6 +372,9 @@ class _Shared:
     cluster: Mapping[str, int] = MappingProxyType({})
     congruent: Mapping = MappingProxyType({})
     """Its integer scalars' residues (`congruences`): a store's origin within a sector (`_view`)."""
+    indexed: frozenset = frozenset()
+    """Its arrays its threads' places and constants alone decide (`provenance.indexed`): no registers'
+    array (`_words`)."""
     expansions: dict[int, tuple] = dataclasses.field(default_factory=dict)
     touched: set[int] = dataclasses.field(default_factory=set)
 
@@ -633,11 +637,15 @@ def _bytes(aval) -> int:
     return _elements(aval) * jnp.dtype(aval.dtype).itemsize
 
 
-def _words(variable, laid: Mapping, threads: int) -> int:
+def _words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset()) -> int:
     """The 32-bit registers a thread of `threads` holds `variable` in: a warpgroup accumulator's fp32 share;
-    an array's vector registers at its layout (`laid`), each its vector's words, else its elements spread
-    over the threads; a scalar's its words; a ref in memory, a barrier or a token none."""
+    an array its threads' places and constants alone decide (`indexed`) one, each register's value a
+    constant beside its lane's term; a predicate array a bit an element; an array's vector registers at its
+    layout (`laid`), each its vector's words, else its elements spread over the threads; a scalar's its
+    words; a ref in memory, a barrier or a token none."""
     aval = variable.aval
+    if variable in indexed:
+        return 1
     if isinstance(aval, gpu_core.WGMMAAbstractAccumulatorRef):
         return math.ceil(math.prod(aval.shape) * jnp.dtype(aval.dtype).itemsize / (4 * threads))
     if not isinstance(aval, jax_core.ShapedArray) or jnp.issubdtype(aval.dtype, jax.dtypes.extended):
@@ -645,6 +653,8 @@ def _words(variable, laid: Mapping, threads: int) -> int:
     itemsize = jnp.dtype(aval.dtype).itemsize
     if not aval.shape:
         return max(1, itemsize // 4)
+    if aval.dtype == jnp.bool_:
+        return math.ceil(math.prod(aval.shape) / (32 * threads))
     layout = laid.get(variable)
     if isinstance(layout, fragments.TiledLayout | fragments.WGStridedFragLayout):
         vectors = math.prod(layout.registers_shape(tuple(aval.shape)))
@@ -1068,11 +1078,12 @@ class _Counting:
                 if isinstance(atom, jax_core.Var)}
         last.update((atom, len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
         threads = inline_work.WARP if self.lanes is not None else resources.THREADS
+        words = functools.partial(_words, laid=self.shared.laid, threads=threads, indexed=self.shared.indexed)
         around = self.around
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates.
         allocated, self.allocated = self.allocated, 0
         own = jaxpr.invars[len(jaxpr.invars) - allocated:] if allocated else []
-        holding = sum(_words(variable, self.shared.laid, threads) for variable in own if variable in last)
+        holding = sum(words(variable) for variable in own if variable in last)
         self.peak = max(self.peak, around + holding)
         products: set = set()
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
@@ -1103,12 +1114,12 @@ class _Counting:
             finally:
                 self.sites.pop()
                 self.around = around
-            made = sum(_words(variable, self.shared.laid, threads) for variable in equation.outvars
+            made = sum(words(variable) for variable in equation.outvars
                        if not isinstance(variable, jax_core.DropVar))
             self.peak = max(self.peak, around + holding + made)
-            holding += sum(_words(variable, self.shared.laid, threads) for variable in equation.outvars
+            holding += sum(words(variable) for variable in equation.outvars
                            if last.get(variable, -1) > at)
-            holding -= sum(_words(atom, self.shared.laid, threads) for atom in dying)
+            holding -= sum(words(atom) for atom in dying)
             held.update(zip(equation.outvars, outputs, strict=True))
             # A body it ran here states its outputs' provenance (a call's, a scope's, a branch's); else the
             # operation's own (`_static`).
