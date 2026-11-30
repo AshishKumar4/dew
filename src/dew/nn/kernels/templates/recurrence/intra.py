@@ -271,9 +271,9 @@ def _prefix(g, taken, call: Call):
                          grid_names=("chunks", "heads", "blocks"), blocks=blocks, stages=1,
                          live=chunk_liveness(1), steps=steps, model=chunk * keys, held=held,
                          staging=_prefix_staging(chunk, keys, running=running), landing=landing,
-                         issues=False, swizzles=_plain_decays(running=running),
-                         # Persistent: its walk's prologue each tile's (`mosaic.Walk.persisted`).
-                         persistent=True)(g, taken)
+                         # A program a tile: persistent (its prologue each tile's, `mosaic.Walk.persisted`) it
+                         # took an A100's Kimi forward 113 -> 120 us and a GH200's no shorter (M-JS-330).
+                         issues=False, swizzles=_plain_decays(running=running))(g, taken)
 
 
 def _plain_decays(*, running: bool) -> dict[str, int] | None:
