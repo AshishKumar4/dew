@@ -270,6 +270,12 @@ def test_a_span_kept_from_an_earlier_search_is_shared_at_a_shorter_width():
     sources = {name: printed.formed(jax.make_jaxpr(run)(shape), borrow_shapes=True)[0]
                for name, run in programs.items()}
     factored = _component_sharing.shared(sources)
+
+    def emitted_bindings(bodies):
+        return sum(isinstance(statement, printed.Binding) for body in bodies.values()
+                   for statement in body.statements)
+
+    assert emitted_bindings(factored) < emitted_bindings(sources)
     rendered = "\n\n".join(body.render(key) for key, body in factored.items())
     value = np.linspace(-2.0, 2.0, shape.size, dtype=np.float32)
     for name, run in programs.items():
