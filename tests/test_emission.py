@@ -795,6 +795,83 @@ def test_a_barriered_value_holds_its_operands_registers_and_dies_at_its_last_rea
     assert live(barriered=True) == live(barriered=False) == 64 * 128 // 128
 
 
+@pytest.mark.parametrize("barriered", [False, True])
+def test_a_call_handed_an_operand_and_its_alias_holds_one_value(barriered):
+    """A tile passed to a call twice, as itself or beside a barrier of it, and read last there, is one
+    value's registers its body frees inside (`_Counting.handed`, each dying owner handed once): the call's
+    sum written in place of its first operand holds one 64 x 128 fp32 tile, 64 registers a thread, either
+    way (the review of K01-97, row 14431: both positions handed, the body began at two copies)."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = staged[...]
+        other = lax.optimization_barrier(tile) if barriered else tile
+        staged[...] = jax.jit(lambda left, right: left + right)(tile, other)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
+def test_a_call_reading_its_operands_alias_later_holds_it_until_then():
+    """A tile passed to a call as two names, the second read after a product of the first is formed: one
+    value live to its last reading under either name (`_Counting.owned`'s alias), so the product and the
+    tile are held together, 128 registers a thread at 64 x 128 fp32 (the review of K01-99: the value freed at
+    the first name's last read, the second name's reading priced at nothing)."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = staged[...]
+
+        def called(left, right):
+            doubled = left * 2.0
+            return doubled + right
+
+        staged[...] = jax.jit(called)(tile, tile)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 2 * 64 * 128 // 128, role.live
+
+
+def test_a_loops_constant_that_is_also_its_initial_carry_stays_its_callers():
+    """A tile both a loop's constant and its initial carry, read last at the loop: the loop's every trip reads
+    the constant, so its caller holds it through the loop beside the carry's own registers, 128 a thread at
+    64 x 128 fp32 (the review of K01-99: handed as the carry, the constant priced at nothing past the
+    first trip)."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = staged[...]
+        staged[...] = lax.fori_loop(0, 4, lambda index, carry: carry + tile, tile)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    # Two tiles, the constant's and the carry's, and the loop's scalar counters beside them.
+    tile = 64 * 128 // 128
+    assert 2 * tile <= role.live < 3 * tile, role.live
+
+
+def test_a_layout_cast_to_its_operands_own_layout_takes_its_registers():
+    """A tile cast to the layout it already holds (`plgpu.layout_cast` of a WGMMA-laid tile to WGMMA), read
+    no more, is held once: the cast is its operand (`_in_place`), 64 registers a thread for a 64 x 128 fp32
+    tile (row 14187: an sm80 d128 forward's fragments read twice); a relayout holds both, which the review
+    of K01-99 kept from the credit."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = plgpu.layout_cast(staged[...], plgpu.Layout.WGMMA)
+        staged[...] = plgpu.layout_cast(tile, plgpu.Layout.WGMMA) * 2.0
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
     """Two works side by side (`Work.__add__`, built past its `__init__`), every field of each drawn
     nonzero: each unit the two's sum, field by field as `dataclasses.fields(Work)` lists them, its span the
@@ -1968,18 +2045,25 @@ def test_a_serial_launch_adds_its_tensor_and_issue_seconds_under_a_longer_unit()
 def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     """A loaded tile ordered by an optimization barrier before its atomic add into global memory keeps the
     load's layout through the barrier (`provenance`: a barrier holds its operands as they are), so its add
-    makes the requests the unbarriered tile's does, 1,024 a 64 x 64 fp32 tile (Train 1536's review, F5:
-    unlaid past the barrier, an sm80 accumulator's sum raised `Unpriced`)."""
+    makes the requests the unbarriered tile's does, at whatever width its layout's reductions take (Train
+    1536's review, F5: unlaid past the barrier, an sm80 accumulator's sum raised `Unpriced`)."""
     tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
 
-    def body(x_ref, o_ref):
-        plgpu.atomic_add(o_ref, lax.optimization_barrier(x_ref[...]))
+    def work(barriered: bool):
+        def body(x_ref, o_ref):
+            value = x_ref[...]
+            plgpu.atomic_add(o_ref, lax.optimization_barrier(value) if barriered else value)
 
-    launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
-    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
-    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                 if "cost_estimate" in equation.params]
-    assert emission.work_of(kernel).global_reductions == 1024
+        launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
+        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
+        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel)
+
+    barriered, plain = work(barriered=True), work(barriered=False)
+    reductions = ("global_reductions", "pair_reductions", "quad_reductions")
+    assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
+    assert any(getattr(plain, name) for name in reductions)
 
 
 @pytest.mark.parametrize("memory", ["global", "shared"])
