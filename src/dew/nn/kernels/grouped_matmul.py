@@ -152,7 +152,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _tail(self, ba, config: tiling.Tiles, target) -> tuple[int | None, object]:
         """A consumer thread's registers at `config` and its balanced `Tail` plan (or None)."""
         ran, tile = self._ran(ba, config, target)
-        plan = None if config.splits > 1 or config.swapped else self._tail_plan(ran, tile, target)
+        plan = None if config.splits > 1 or config.swapped else self._tail_plan(ba, ran, tile, target)
         if plan is not None:
             merging = self._registers(ran, tile, merging=True, target=target)
             if self._holds(ran, tile, merging, target):
@@ -163,7 +163,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (self._programs(config, target) if self.STAGED_ROWS
                 else self._launched(config, bool(ba.arguments['interpret']), target))
 
-    def _tail_plan(self, ran, config: tiling.Tiles, target):
+    def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
+        """The balanced `Tail` of the call as it runs (`ran`, aligned to its tiles) at `config`, or None
+        (`pricing.dense_tail`): its grid and workspace from the aligned extents, a receipt's timed tail (a
+        kernel gradient's) matched on the call's own (`ba`'s: a width of 9,215 is no timed 9,216, train
+        1540's review F1)."""
         from .templates.gemm import pricing, quantized, row_tiles
 
         call = ran.arguments
@@ -180,9 +184,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         itemsizes = (jnp.dtype(tokens.dtype).itemsize, jnp.dtype(rhs.dtype).itemsize)
         unit = row_tiles.row_unit(pricing.family_of(config, dtype, target), dtype)  # its declared rows'
         stored = quantized.output_bytes(_stored_dtypes(ran), ran.arguments['hooks'].out_forms)
+        called_m, _, called_n = self._generated_extents(ba)
+        called = (called_m, called_n, ba.arguments['tokens'].shape[0]) if self.STAGED_ROWS else None
         return pricing.dense_tail(config, dtype, (-(-m // unit) * unit, n, k), itemsizes, target,
                                   self._tail_programs(ran, config, target), dense=dense, stored=stored,
-                                  gradient=self.STAGED_ROWS,
+                                  gradient=self.STAGED_ROWS, called=called,
                                   plain=self.unstaged(ran) and not call.get('exact_sums'))
 
     def _holds(self, ba, config: tiling.Tiles, registers: int | None, target=None) -> bool:
@@ -2011,8 +2017,8 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
     timed (`grouped_cells.timings`, the one record its recognition reads too: a TPU v5e's among them) where
     its winner is not its kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
-    lagging = {}
-    for timing in timings():
+    lagging, timed = {}, timings()
+    for timing in timed:
         if timing.winner == REFERENCE:
             lagging.setdefault((timing.generation, timing.made), timing)
     for board in SCOREBOARDS:
@@ -2034,7 +2040,7 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
                                            span=receipt.timed.span)] = (
                 {MOSAIC.name: MOSAIC, APART.name: PRODUCTS_APART}[receipt.winner], receipt.evidence)
     routes = {TEMPLATE: MOSAIC, REFERENCE: XLA}
-    for timing in timings():
+    for timing in timed:
         kind = XLA if (timing.generation, Kind(dense=True, made=timing.made)) in cells else MOSAIC
         if routes[timing.winner] is not kind:
             cells[timing.generation, Kind(dense=True, made=timing.made, matrix=timing.matrix,

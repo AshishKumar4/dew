@@ -22,7 +22,6 @@ from dew.nn.kernels.templates import (
     cost as unit_cost,
     mosaic,
     outputs,
-    report,
     resources,
     rings,
     tail as tail_of,
@@ -35,7 +34,6 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     MOVES,
     _oriented,
     _walked_products,
-    pair_takes,
     walk_cost,
     walked_shares,
 )
@@ -43,7 +41,6 @@ from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
     family_of,
-    granular_tile,
     tile_columns,
     tile_rows,
 )
@@ -404,29 +401,17 @@ class MosaicLinearCE(TilesTemplate):
 
     def candidate(self, ba, config: Tiles, target) -> bool:
         x, weight = ba.arguments["x"], ba.arguments["weight"]
-        if (not supports_dtype(x.dtype) or jnp.dtype(x.dtype) != jnp.dtype(weight.dtype)
-                or report.refused(self, ba, config, target)):
-            return False
-        groups = bundles.groups(target.generation, x.dtype, stated=True, tpu=generation.tpu(target))
-        family = next((b for group in groups for b in group if b.name == config.family), None)
-        if family is None or config.cluster > family.cluster or not pair_takes(config, family):
-            return False
-        if (config.splits != 1 or config.pingpong or config.swapped
-                or (family.pairs_product and ba.arguments["interpret"])):
-            return False
-        return granular_tile(
-            family, config, x.dtype, target=target,
-            stream_blocks=lambda: linear_ce_allocations(
-                config, family, dtype=x.dtype, transpose_rhs=ba.arguments["transpose_rhs"],
-                has_bias=ba.arguments["bias"] is not None,
-                interpret=ba.arguments["interpret"]).blocks)
+        return (supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
+                and self._plain_family(ba, config, target, lambda family: linear_ce_allocations(
+                    config, family, dtype=x.dtype, transpose_rhs=ba.arguments["transpose_rhs"],
+                    has_bias=ba.arguments["bias"] is not None, interpret=ba.arguments["interpret"]).blocks)
+                is not None)
 
     def derived(self, ba, target) -> Tiles | None:
         return derive_linear_ce(self._shape(ba), ba.arguments["x"].dtype, target,
                                 transpose_rhs=ba.arguments["transpose_rhs"],
                                 has_bias=ba.arguments["bias"] is not None,
-                                interpret=ba.arguments["interpret"],
-                                refused=lambda candidate: report.refused(self, ba, candidate, target), ba=ba)
+                                interpret=ba.arguments["interpret"], ba=ba)
 
     def _fwd(self, x: jax.Array, weight: jax.Array, targets: jax.Array, bias: jax.Array | None = None, *,
              transpose_rhs: bool = True, round_logits: bool = False,

@@ -219,27 +219,6 @@ def test_a_named_syrk_polynomial_refuses_split_coefficients():
     assert any(route.kernel == "mosaic" for route in seen), seen
 
 
-def test_syrk_measured_gate_admits_whole_tile_ampere_and_hopper_grams_and_polynomials():
-    """`M-NG-45-a100`, `M-NG-45b-gh200` and `M-NG-5` admit whole-tile `mma.sync`/`wgmma` symmetric Grams
-    (1.52-1.98x XLA) and polynomials (1.17-1.96x) while keeping ragged shapes and unmeasured `sm100` on
-    XLA."""
-    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    coeffs = jax.ShapeDtypeStruct((3,), jnp.float32)
-    for gpu in ("sm80", "sm90"):
-        with generation.assumed(gpu):
-            assert gemm._syrk_select(bf16((28, 2560, 4096)), transpose=False,
-                                     precision=None, out_dtype=jnp.bfloat16, interpret_on_cpu=False)
-            assert not gemm._syrk_select(bf16((4, 150, 200)), transpose=False,
-                                         precision=None, out_dtype=jnp.bfloat16, interpret_on_cpu=False)
-            assert gemm._syrk_select(bf16((28, 2560, 2560)), coeffs, transpose=False,
-                                     precision=None, out_dtype=jnp.bfloat16, interpret_on_cpu=False)
-            assert not gemm._syrk_select(bf16((4, 150, 150)), coeffs, transpose=False,
-                                         precision=None, out_dtype=jnp.bfloat16, interpret_on_cpu=False)
-    with generation.assumed("sm100"):
-        assert not gemm._syrk_select(bf16((28, 2560, 4096)), transpose=False,
-                                     precision=None, out_dtype=jnp.bfloat16, interpret_on_cpu=False)
-
-
 @INTERPRETS
 def test_syrk_cluster2_square_super_tile_holds_check_1():
     """Hopper `cluster=2` square super-tile (`128x256x64` -> `256x256` super-tile) SYRK holds check 1."""
@@ -567,7 +546,8 @@ def test_newton_schulz_reaches_mosaic_syrk_and_honors_dot_algorithm():
 def test_syrk_measured_gates_grams_and_polynomials_to_measured_bf16_cells():
     """`syrk.measured` admits whole-tile bf16 Gram and polynomial shapes filling at least one SM wave on
     measured generations (`sm80`, `sm90`) with no hardcoded shape table, refusing non-whole-tile,
-    underfilled, fp32 output, fp16 input, and unmeasured generations (rows 11941, 12163, 5972)."""
+    underfilled, fp32 output, fp16 input, and unmeasured generations, sm100's among them (rows 11941, 12163,
+    5972)."""
     from kernel_compile import lowered_for
 
     sm80, sm90 = generation.gpu_target("sm80"), generation.gpu_target("sm90")
@@ -585,7 +565,7 @@ def test_syrk_measured_gates_grams_and_polynomials_to_measured_bf16_cells():
                                   out_dtype=jnp.float32)
     assert not syrk.measured(sm80, (28, 2560, 4096), jnp.float16, transpose=False,
                                   out_dtype=jnp.float16)
-    for gen in ("sm86", "sm89", "sm120"):
+    for gen in ("sm86", "sm89", "sm120", "sm100"):
         assert not syrk.measured(generation.gpu_target(gen), (28, 2560, 4096), jnp.bfloat16,
                                  transpose=False, out_dtype=jnp.bfloat16)
 
