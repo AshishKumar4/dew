@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError
@@ -42,6 +43,7 @@ from .sessions import Call, Session, Snapshot, Status, Task, Transcript, finite_
 
 if TYPE_CHECKING:
     from dew.inference.serving import PagedKV, Server
+    from dew.inference.tasks import TextGeneration
 
     from .journal import EpisodeJournal, JournalRun
 
@@ -402,15 +404,21 @@ class EpisodeCollector:
     cache: PagedKV | None = None
     """The paged cache the cohort's turns are served over (`dew.inference.serving.PagedKV`, as
     `Server.from_task` takes it: one name for a served cache, Train 1208's review F3): its
-    `TextGeneration` policy, bound to the snapshot, becomes a `dew.inference.serving.Server` in process,
-    one a cohort, whose prefix cache keeps each row's history, so a turn whose context continues its row's
+    `TextGeneration` policy, bound to the snapshot, is served by a `dew.inference.serving.Server` in
+    process, whose prefix cache keeps each row's history, so a turn whose context continues its row's
     last reads that history's full pages from the cache and prefills only the rest (the history's tokens
     past its last full page among them, and, over a recurrent mixer, those past the last page its state is
     held at), a group's shared prompt once, and a row whose context does not continue its last prefills it
-    whole, saying so (a warning naming the row); its pages and states are the server's, released when the
-    cohort's collection returns. None draws each turn from the policy whole, as a cache of whole rows would:
-    a server's dense rows keep no history to read back. A served turn draws what the policy's draws: every
-    row's tokens and likelihoods, the key folded by its global row."""
+    whole, saying so (a warning naming the row); its pages, states and copy of the weights are released
+    when the cohort's collection returns (`Server.release`). One server serves the collector's cohorts,
+    each later one's snapshot reloaded into it (`Server.reload`), what it planned and compiled kept (a
+    server made a cohort was most of a served cohort's host time: row 14230). None draws each turn from
+    the policy whole, as a cache of whole rows would: a server's dense rows keep no history to read back.
+    A served turn draws what the policy's draws: every row's tokens and likelihoods, the key folded by its
+    global row."""
+    served: _CohortServer = field(default_factory=lambda: _CohortServer(), init=False, repr=False,
+                                  compare=False)
+    """The server `cache`'s cohorts share (`_ServedTurns.over`)."""
 
     def __post_init__(self) -> None:
         for name in ("max_prompt_tokens", "max_new_tokens", "max_turns"):
@@ -715,8 +723,6 @@ class EpisodeCollector:
                 # The journal records the policy the cohort draws under (`records.record_json`), the
                 # task's inherited controls among it: one it cannot record is refused before it opens.
                 to_record(sampling, Sampling)
-            if self.cache is not None:
-                policy = _ServedTurns.over(policy, self, sampling, rows=ids.size * samples)
             key_words = tuple(np.asarray(jax.random.key_data(snapshot.key)).tolist())
             # The policy the cohort draws under (`_effective`), by its components' identity, which every
             # process states alike (`policy_identity`), never its text, which a function's address enters,
@@ -729,9 +735,17 @@ class EpisodeCollector:
                          policy_identity(sampling) if stated else None, sampling.pad, sampling.stop,
                          snapshot.step, snapshot.updates, key_words, self.journal is not None)
             return ids, policy, sampling, repr(signature)
-        ids, policy, sampling, described = agreed("episode preparation", prepare)
-        described = agreed_same("episode cohort (task counts, budgets, sampling and clocks)",
-                                lambda: described)
+        try:
+            ids, policy, sampling, described = agreed("episode preparation", prepare)
+            described = agreed_same("episode cohort (task counts, budgets, sampling and clocks)",
+                                    lambda: described)
+            if self.cache is not None:
+                policy = _ServedTurns.over(policy, self, sampling, rows=ids.size * samples)
+        except BaseException:
+            # Every process meets a failed or differing preparation or server: none holds a server for a
+            # later cohort, which every process then makes alike.
+            self.served.dropped()
+            raise
         signature = np.frombuffer(hashlib.sha256(described.encode()).digest(), np.uint8)
         processes, rank = jax.process_count(), jax.process_index()
         binding_id = broadcast_from_process_zero(uuid4().hex if rank == 0 else None)
@@ -750,7 +764,11 @@ class EpisodeCollector:
         try:
             agree_process_phase(error, phase="episode resource release")
         except BaseException as failure:
+            # A cohort any process failed: its server, taken for it, held for no later one on any.
             self._failed(slots, failure, policy_step, binding_id)
+        else:
+            if isinstance(policy, _ServedTurns):
+                policy.released()
         records = tuple(slot.episode(policy_step, binding_id) for slot in slots)
 
         def record() -> None:
@@ -796,6 +814,45 @@ def session_of(episode: Episode, *, group: str) -> Session:
                    episode.reward, detail=episode.detail)
 
 
+class _CohortServer:
+    """The released server an episode collector's served cohorts share (`EpisodeCollector.cache`): made for
+    the first, each later cohort's snapshot reloaded into it, and released between them, held here only
+    while no cohort holds it, so a cohort serves on a server of its own; made again for a cohort it was not
+    made for (`made_for`: its slots, capacity and cache, its sampling, the trace states and XLA options it
+    serves under, and the snapshot's tree, each leaf's shape, dtype and placement), and held by no process
+    once a cohort fails on any, which may leave a request in it. The record is taken and published under a
+    lock: a host thread's cohort never takes a server another's comparison was made against."""
+
+    def __init__(self) -> None:
+        self._held: tuple[tuple, Server] | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def server(self) -> Server | None:
+        """The server held for a later cohort, released, or None."""
+        with self._lock:
+            return None if self._held is None else self._held[1]
+
+    def taken(self, made_for: tuple | None) -> Server | None:
+        """The server held for a cohort `made_for` alike, no longer held while that cohort runs; None where
+        none is, or the cohort's snapshot is served apart (`made_for` None)."""
+        with self._lock:
+            if made_for is None or self._held is None or self._held[0] != made_for:
+                return None
+            server, self._held = self._held[1], None
+            return server
+
+    def held(self, made_for: tuple, server: Server) -> None:
+        """Hold `server`, released (`Server.release`), for a later cohort `made_for` alike."""
+        with self._lock:
+            self._held = (made_for, server)
+
+    def dropped(self) -> None:
+        """Hold no server: a cohort failed on some process, which every process then makes alike."""
+        with self._lock:
+            self._held = None
+
+
 class _ServedTurns:
     """A cohort's turns served in process (`EpisodeCollector.cache`): its bound `TextGeneration` as a
     `dew.inference.serving.Server` over the paged cache, each turn a call of every row, row `i` folding the
@@ -804,8 +861,10 @@ class _ServedTurns:
     end, which it named as the turn finished (`PagedRows.finished`), and prefills the rest; a row whose
     context does not continue it is prefilled whole, the reset logged as a warning naming the row."""
 
-    def __init__(self, server: Server, sampling: Sampling, first: int) -> None:
+    def __init__(self, server: Server, sampling: Sampling, first: int, shared: _CohortServer,
+                 made_for: tuple | None) -> None:
         self.server, self.sampling, self.first = server, sampling, first
+        self.shared, self.made_for = shared, made_for
         self.histories: dict[int, np.ndarray] = {}
 
     @classmethod
@@ -813,11 +872,51 @@ class _ServedTurns:
              rows: int) -> _ServedTurns:
         """`policy`, a bound `TextGeneration`, served for a cohort of `rows` rows of this process under
         `sampling`, the policy the cohort draws under (`EpisodeCollector._effective`): a slot a row, each
-        holding the cohort's whole allowed context and draw, its pool's pages the cache's."""
+        holding the cohort's whole allowed context and draw, its pool's pages the cache's. Every process
+        checks the policy and takes the server it holds for the cohort, or none, in one agreed round
+        (`_taken`): a process refusing the policy stops every process there, where one refusing alone left
+        the others waiting at the agreement; where some hold a server and others none, every process is
+        refused and none holds one after (`episodes`)."""
+        from dew.inference.serving import Server
+
+        capacity = collector.max_prompt_tokens + collector.max_new_tokens
+        taken: list[tuple[TextGeneration, int, tuple | None, Server | None]] = []
+
+        def take() -> bool:
+            taken.append(cls._taken(policy, collector, sampling, rows, capacity))
+            return taken[0][3] is not None
+
+        agreed_same("episode cohort server", take)
+        [(task, slots, made_for, held)] = taken
+        if held is not None:
+            # The cohort's snapshot into the server the last cohort released (`Server.release`), borrowed: the
+            # cohort runs whole before its trainer's next update and releases the server after, so the
+            # trainer's tree is served where it lies, checked as any reload's, where laid out as the server
+            # holds it (a one-stage trainer's runs stacked by stage); a tree a layer at a time has its runs
+            # stacked into the server's banks (`Server.reload`), its other leaves borrowed.
+            agreed("episode cohort server reload",
+                   lambda: held.reload(task.variables, task.progress, borrowed=True))
+            server = held
+        else:
+            server = agreed("episode cohort server", lambda: Server.from_task(
+                task, slots=slots, capacity=capacity, cache=collector.cache))
+        # A pool's rows fold by their global row, this process's from its rank's first on.
+        first = jax.process_index() * rows if server.pooled else 0
+        return cls(server, sampling, first, collector.served, made_for)
+
+    @staticmethod
+    def _taken(policy: EpisodeInference, collector: EpisodeCollector, sampling: Sampling, rows: int,
+               capacity: int) -> tuple[TextGeneration, int, tuple | None, Server | None]:
+        """`policy` checked and under `sampling` (the task the cohort serves), its slots, what a server made
+        for it over `capacity` tokens a slot is made for, and the server `collector` holds made so
+        (`_CohortServer.taken`), no longer held."""
         from dataclasses import replace
 
-        from dew.inference.serving import Server, row_groups
+        from dew import _cache
+        from dew.inference.serving import row_groups
         from dew.inference.tasks import TextGeneration
+        from dew.nn.kernels.options import compiler_options
+        from dew.nn.projections import holds_packed
 
         if not isinstance(policy, TextGeneration):
             raise TypeError(f"a served cohort serves a TextGeneration policy, not a {type(policy).__name__}")
@@ -834,11 +933,36 @@ class _ServedTurns:
         processes = 1 if mesh is None else len({device.process_index for device in mesh.devices.flat})
         groups = row_groups(mesh)
         slots = -(-rows * processes // groups) * groups
-        server = Server.from_task(task, slots=slots, capacity=collector.max_prompt_tokens
-                                  + collector.max_new_tokens, cache=collector.cache)
-        # A pool's rows fold by their global row, this process's from its rank's first on.
-        first = jax.process_index() * rows if server.pooled else 0
-        return cls(server, sampling, first)
+        # What a server made for the snapshot is made for: its slots, its capacity and cache, the task it
+        # serves but for its weights, every field `Server.from_task` builds from (the model with its static
+        # settings, the processor, the sampling, the lengths; `reload` takes weights alone, so a policy whose
+        # `bind` hands its snapshot to another model over a tree of the same shapes was served by the model
+        # before it: train 1536's review, F2), the trace states its programs are traced and its host leaves
+        # placed under (`_cache.trace_states`: the kernel choices, the PRNG its rows' keys are drawn by, the
+        # default device among them) and the XLA options they compile with (`options.compiler_options`), and
+        # the snapshot's tree, each leaf's shape, dtype and placement, which choose its mesh, rows and
+        # storage; a snapshot holding a projection group packed (a loaded task's) is served by a server of
+        # its own, which `reload`, taking a tree as it is stored, does not take.
+        leaves, structure = jax.tree.flatten(task.variables)
+        # The settings `Server.from_task` builds from, the model and processor by themselves (`_cache.Same`):
+        # neither states an equality of its own to compare by (a processor's lookup arrays among its fields),
+        # and a policy's `bind` keeps them; a subclass's fields of its own the server reads none of.
+        served = (_cache.Same(task.model), _cache.Same(task.processor), sampling, task.max_new_tokens,
+                  task.max_length, task.n, task.prefix)
+        made_for = (None if holds_packed(task.model, task.variables) else
+                    (slots, capacity, collector.cache, served, _cache.trace_states(), compiler_options(),
+                     structure,
+                     tuple((np.shape(leaf), jnp.result_type(leaf), getattr(leaf, "sharding", None))
+                           for leaf in leaves)))
+        return task, slots, made_for, collector.served.taken(made_for)
+
+    def released(self) -> None:
+        """The cohort's collection returned on every process, its requests drained: the server's cache,
+        states and weights released (`Server.release`, which every process the server spans takes together)
+        and held for the next cohort to reload, where it can be shared."""
+        if self.made_for is not None:
+            self.server.release()
+            self.shared.held(self.made_for, self.server)
 
     def bind(self, variables: Variables, /, progress: Progress | None = None) -> EpisodeInference:
         raise TypeError("a served cohort is bound to its snapshot when it is made; bind the policy instead")

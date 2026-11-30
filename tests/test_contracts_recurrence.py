@@ -13,6 +13,7 @@ import pytest
 from contract_support import (
     EDGES,
     FORWARD_ORDERS,
+    INTERPRETED_REMAT,
     ORDER_SETS,
     REVERSE_ONLY,
     assert_contract,
@@ -157,12 +158,6 @@ def precedent_chunked(query, key, value, g, beta, *, chunk_size: int, starts=Non
             k[:, :, index] * jnp.exp(last[..., None] - decay[:, :, index])[..., None], -1, -2) @ corrected
     out = jnp.stack(outputs, axis=2).reshape(batch, heads, chunks * chunk_size, -1)[:, :, :length]
     return jnp.moveaxis(out, 1, 2)
-
-
-INTERPRETED_REMAT = ("jvp of grad, remat", "second jvp, remat") if INTERPRETED else ()
-"""The orders a kernel Mosaic GPU's interpreter runs takes on no CPU: JAX's checkpoint takes no ordered
-effect, which the interpreter's callbacks carry (`NotImplementedError: Effects not supported in AD of
-checkpoint`); a GPU's kernel carries none."""
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))

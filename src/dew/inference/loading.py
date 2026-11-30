@@ -180,7 +180,7 @@ def _from_source(source: str, *, mesh: MeshSpec | Mesh | None, layout: Layout | 
                  revision: str | None, options: SourceOptions, precision: Numerics | str | None) -> SavedTask:
     from dew.distributed.placement import MeshSpec as DefaultMesh
     from dew.interop import Pretrained, PretrainedPipeline
-    from dew.nn.projections import packed_owned
+    from dew.nn.projections import packed_owned, staged_owned
 
     storage = "auto" if param_dtype is None else param_dtype
     placement = DefaultMesh() if mesh is None else mesh
@@ -195,10 +195,12 @@ def _from_source(source: str, *, mesh: MeshSpec | Mesh | None, layout: Layout | 
               Pretrained.load(source, revision=revision, dtype=dtype, param_dtype=storage, mesh=placement,
                               layout=layout, **options.keywords()))
     if not isinstance(loaded, PretrainedPipeline):
-        # The task owns the weights it loaded: their projections pack once, where they were placed.
+        # The task owns the weights it loaded: their projections pack once, where they were placed, and
+        # their runs stack as its decode's scan reads them (`staged_owned`).
         # (Public bundle.pipeline borrows weights; packing here may relinquish the unpacked device
         # buffers without invalidating a caller's tree.)
-        loaded = replace(loaded, variables=packed_owned(loaded.model, loaded.variables))
+        loaded = replace(loaded, variables=staged_owned(loaded.model, packed_owned(loaded.model,
+                                                                                    loaded.variables)))
     return loaded.pipeline()
 
 

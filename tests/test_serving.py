@@ -344,8 +344,14 @@ def test_a_task_places_loaded_weights_on_the_default_device_as_its_compute_reads
     assert {leaf.devices().pop() for leaf in jax.tree.leaves(placed)} == {jax.devices()[1]}
     # Committed there, so a call made outside the context runs on them rather than moving them.
     assert all(leaf.committed for leaf in jax.tree.leaves(placed))
+    from dew.nn.backbones.layer_names import stored_layers
+    from dew.nn.projections import unpacked
+
     cast = decoding_storage(bound.model, bound.variables)
-    for leaf, host in zip(jax.tree.leaves(placed), jax.tree.leaves(cast), strict=True):
+    # Each run held as its scan reads it with its projections packed in its bank (`resident`), read back as
+    # the model's own tree on its layers.
+    layered = stored_layers(bound.model, unpacked(bound.model, placed))
+    for leaf, host in zip(jax.tree.leaves(layered), jax.tree.leaves(cast), strict=True):
         assert leaf.dtype == host.dtype
         np.testing.assert_array_equal(np.asarray(leaf), host)
     assert jnp.dtype(jnp.bfloat16) in {leaf.dtype for leaf in jax.tree.leaves(placed)}
@@ -1398,6 +1404,25 @@ def test_a_pooled_servers_host_tier_reads_each_processs_prefix_back_from_its_own
     assert [report["shared"] for report in reports] == [8, 8]
 
 
+@pytest.mark.distributed
+def test_a_pooled_server_releases_only_with_no_request_on_any_process(tmp_path):
+    """One server over a mesh that spans two processes, a request queued on the first alone: a release every
+    process asks for is refused on both, where the second, holding none, released alone and its next step,
+    which the first's request takes the pool through, read the buffers it discarded (train 1531's review);
+    settled by the pool's run, the server releases on both, reloads the weights it served and serves the
+    request again as it served it."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    worker = Path(__file__).with_name("serving_worker.py")
+    reports = run_pool("pooled_release", tmp_path / "pool", 2, script=worker, devices=1, fsdp_size=2,
+                       timeout=300)
+    assert [report["refused"] for report in reports] == [True, True]
+    assert len(reports[0]["drawn"]) == 1 and reports[0]["again"] == reports[0]["drawn"]
+    assert reports[1]["drawn"] == reports[1]["again"] == []
+
+
 @pytest.mark.parametrize("chunk", [None, 16], ids=["whole", "in-pieces-past-the-prompt"])
 def test_prompts_seated_together_share_the_pages_the_first_writes_in_that_step(chunk):
     """Three prompts submitted at once whose first two pages agree, over a prefix cache of pages of four
@@ -2377,13 +2402,16 @@ def test_a_cache_config_beside_an_offloaded_cache_configures_nothing():
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("weights", ["host", "resident"])
 @pytest.mark.parametrize("kv_cache", [KVCache(page_size=16), KVCache()], ids=["paged", "dense"])
-def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache):
-    """An offloaded cache's decode step over scanned layers whose banks lie in host memory (read a layer at
-    a time) compiles for an A100 (`compile_programs`): its first and last layers read and
-    write their keys, values and weights at a constant index of a host bank, which XLA:GPU takes where each
-    copy keeps the bank's axis in host memory and reshapes in device memory (`dew.nn.host_memory`), the one
-    owner of that movement for the stack and the cache alike."""
+def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache, weights):
+    """An offloaded cache's decode step over scanned layers compiles for an A100 (`compile_programs`),
+    whether the layers' banks lie in host memory (read a layer at a time) or in device memory, held as the
+    scan reads them (`layer_names.scanned_store`, a task's resident store, whose cache the scan carries,
+    `decoder_stack._scanned_run`): each layer reads and writes its keys and values at its index of a host
+    bank, which XLA:GPU takes where each copy keeps the bank's axis in host memory and reshapes in device
+    memory (`dew.nn.host_memory`), the one owner of that movement for the stack and the cache alike."""
+    from dew.nn.backbones.layer_names import scanned_store
     from dew.nn.kv_cache import offloaded
     from dew.training.ahead import compile_programs
 
@@ -2394,13 +2422,17 @@ def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache):
 
     def decoded(*arguments):
         params = jax.tree.unflatten(tree, arguments[:-1])
-        # Its layers' banks in host memory, as a held-banks server keeps them, read a layer at a time.
-        variables = {"params": {name: jax.device_put(held, jax.memory.Space.Host)
-                                if name.startswith("layers_") else held for name, held in params.items()}}
+        # Its layers' banks in host memory, as a held-banks server keeps them, read a layer at a time; or
+        # its runs stacked in device memory, as a task's resident store holds them.
+        variables = ({"params": {name: jax.device_put(held, jax.memory.Space.Host)
+                                 if name.startswith("layers_") else held for name, held in params.items()}}
+                     if weights == "host" else scanned_store(model, {"params": params}))
         _, made = model.apply(variables, 2, method=CausalTransformer.init_cache, mutable=["cache"])
         cache = offloaded(made["cache"], model.kv_cache)
-        logits, _ = model.apply({**variables, "cache": cache}, arguments[-1], decode=True, mutable=["cache"])
-        return logits
+        # The step's cache returned beside its logits, so its writes back where the bank lies stay live.
+        logits, written = model.apply({**variables, "cache": cache}, arguments[-1], decode=True,
+                                      mutable=["cache"])
+        return logits, written["cache"]
 
     shapes = [jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for leaf in leaves]
     compile_programs({"decode": (decoded, [*shapes, jax.ShapeDtypeStruct((2, 4), jnp.int32)])}, "sm80")
