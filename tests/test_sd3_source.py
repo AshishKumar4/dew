@@ -22,7 +22,14 @@ from arm_forms import dew_path
 from flax import linen as nn
 from interop_support import extract_fixture, scaled_gap as relative_gap
 from model_support import attending
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, torch_with_gradients, with_gradients
+from reference_error import (
+    FEWEST_SEEDS,
+    as_given,
+    assert_as_exact,
+    assert_fp32_reduction_bound,
+    torch_with_gradients,
+    with_gradients,
+)
 
 from dew.diffusion.schedules.source import SourceSchedule
 from dew.interop.diffusion import component_tensors, sd3_fields, translate_sd3_weights
@@ -284,10 +291,10 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
     one value a draw, which the gate's draws leave undecided once the two
     programs' sums round apart (JAX 0.12.1's pin: pooled 1.150, its interval
     [0.757, 1.834] over 40 draws). The loss each program reduces is held apart,
-    within float32's bound of its own output's products summed exactly (a sum
-    of n of them off by at most n u / (1 - n u) of their magnitudes' sum,
-    Higham's): a reduction across the split that dropped or repeated a shard's
-    part is caught where no count of draws would resolve the ratio.
+    within two fp32 reductions' bound of its own output's products summed
+    exactly (`assert_fp32_reduction_bound`): a reduction across the split that
+    dropped or repeated a shard's part is caught where no count of draws would
+    resolve the ratio.
     """
     from dew.training import Layout, MeshSpec
 
@@ -347,15 +354,12 @@ def test_native_sd3_agrees_across_a_sequence_sharded_mesh(source):
 
     assert_as_exact(split, dew_path(whole), draw, "SD3 on a sequence-sharded mesh", seeds=FEWEST_SEEDS,
                     truth_fn=truth)
-    rounding = float(np.finfo(np.float32).eps) / 2
     for seed in range(4):
         context, probe = draw(seed)
         for run in runs:
             value, output, _ = run(context, probe)
             products = np.asarray(output, np.float64) * np.asarray(probe, np.float64)
-            terms = products.size + 1
-            bound = terms * rounding / (1 - terms * rounding) * np.abs(products).sum()
-            assert abs(float(value) - products.sum()) <= bound, (seed, float(value), products.sum(), bound)
+            assert_fp32_reduction_bound(value, products.sum(), np.abs(products).sum(), products.size + 1)
 
 
 # The tiny pipeline the reference tool saves and walks: two CLIP towers, a T5

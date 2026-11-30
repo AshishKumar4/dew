@@ -1225,7 +1225,9 @@ def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.
         out = joined(*primals)
         return out, generation.symbolic_tangent(apart, primals, tangents, out)
 
-    return declared_tangent(Protected(), joined, tangent, symbolic_zeros=True)
+    # The contraction's own contract: every order of the chunked delta rule's reads meets this tangent.
+    return contracted("test_the_chunked_delta_rule_holds_every_order")(
+        declared_tangent(Protected(), joined, tangent, symbolic_zeros=True))
 
 
 def _pairing_role(left) -> str:
