@@ -766,25 +766,26 @@ def test_a_ratios_own_sum_transposes_to_its_cotangent_repeated():
     assert (np.asarray(value).tolist(), np.asarray(gradient).tolist()) == ([15.0], [[1.0] * 3] * 2)
 
 
+@jax.jit
+def merged_outputs_and_state(output, total, anchor):
+    units = windows.Units(scale=1.0)
+    return (means.merged_output(output, total, anchor, units=units, axis=0),
+            means.merged_state(output, total, anchor, units=units, axis=0)[0])
+
+
 @pytest.mark.parametrize("states", [7, 8, 9, 17, 33])
-@pytest.mark.parametrize("case", list(CANCELLING_PAIRS := {
-    "a pair past 2^127": 2.0 ** 127 * (1 + 2.0 ** -23), "the largest pair": float(np.finfo(np.float32).max)}))
-def test_states_cancelling_across_a_long_row_merge_to_their_truth(case, states):
+def test_states_cancelling_across_a_long_row_merge_to_their_truth(states):
     """A row of many states, all but three of no mass, whose two largest outputs cancel exactly at its first
     and middle states beside a least normal at its last: the merged output and the merged state's are the
     least normal, bit for bit, however the law reads the row's states (`means._streamed`, a chunk at a
     time: the pair and the least normal in different chunks, where a merge of chunks' landed merges lost
     the least normal to the first chunk's landing, the decode merge's design question)."""
-    big = CANCELLING_PAIRS[case]
-    outputs, totals = np.zeros((states, 1), np.float32), np.zeros(states, np.float32)
-    for place, value in ((0, big), (states // 2, -big), (states - 1, 3 * LEAST)):
-        outputs[place, 0], totals[place] = value, 1.0
-    anchors = np.zeros(states, np.float32)
-    units = windows.Units(scale=1.0)
-    merged = jax.jit(lambda o, w, m: means.merged_output(o, w, m, units=units, axis=0))
-    state = jax.jit(lambda o, w, m: means.merged_state(o, w, m, units=units, axis=0)[0])
-    merged, state = merged(outputs, totals, anchors), state(outputs, totals, anchors)
-    assert [float(np.asarray(merged)[0]), float(np.asarray(state)[0])] == [LEAST, LEAST]
+    for big in (2.0 ** 127 * (1 + 2.0 ** -23), LARGEST):
+        outputs, totals = np.zeros((states, 1), np.float32), np.zeros(states, np.float32)
+        for place, value in ((0, big), (states // 2, -big), (states - 1, 3 * LEAST)):
+            outputs[place, 0], totals[place] = value, 1.0
+        found = merged_outputs_and_state(outputs, totals, np.zeros(states, np.float32))
+        np.testing.assert_array_equal(np.asarray(found), [[LEAST], [LEAST]], err_msg=f"{big=}, {states=}")
 
 
 CANCELLING = {
@@ -795,22 +796,19 @@ CANCELLING = {
 """Each pair of outputs that cancel exactly beside three least normals (the cancelling states' cells)."""
 
 
-@pytest.mark.parametrize("case", list(CANCELLING))
-@pytest.mark.parametrize("order", list(itertools.permutations(range(3))), ids=str)
-def test_states_cancelling_beside_a_least_normal_merge_to_their_truth(case, order):
+def test_states_cancelling_beside_a_least_normal_merge_to_their_truth():
     """States of equal mass whose two largest outputs cancel exactly beside one of three least normals
     (attention's slices near fp32's largest, row 6909's class), in every order: the merged output and the
     merged state's are the least normal, the remaining output over the total mass, bit for bit, as fp32's
     plain merge keeps it (a sum placed beneath the pair's magnitudes flushed the least-normal output, and the
     merge came to 0: attention's check 1 at the law's 513aad8eb, which this sweep's contract cells passed)."""
-    big = CANCELLING[case]
-    outputs = np.asarray([[big], [-big], [3 * LEAST]], np.float32)[list(order)]
     totals, anchors = np.ones(3, np.float32), np.zeros(3, np.float32)
-    units = windows.Units(scale=1.0)
-    merged = jax.jit(lambda o, w, m: means.merged_output(o, w, m, units=units, axis=0))
-    state = jax.jit(lambda o, w, m: means.merged_state(o, w, m, units=units, axis=0)[0])
-    merged, state = merged(outputs, totals, anchors), state(outputs, totals, anchors)
-    assert [float(np.asarray(merged)[0]), float(np.asarray(state)[0])] == [LEAST, LEAST]
+    for case, big in CANCELLING.items():
+        for order in itertools.permutations(range(3)):
+            outputs = np.asarray([[big], [-big], [3 * LEAST]], np.float32)[list(order)]
+            found = merged_outputs_and_state(outputs, totals, anchors)
+            np.testing.assert_array_equal(np.asarray(found), [[LEAST], [LEAST]],
+                                          err_msg=f"{case}: {order}")
 
 
 @pytest.mark.parametrize("geometry", MERGE_GEOMETRIES)

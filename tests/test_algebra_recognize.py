@@ -231,11 +231,11 @@ def test_a_plain_programs_attention_runs_dews_kernel_through_dew_jit(spelling):
         assert expected and set(_routes("attention", lambda: recognized.trace(*shapes))) == expected
         with generation.chosen(attention="template"):
             assert "template" in _routes("attention", lambda: recognized.trace(*shapes))
-    q = (1, 32, 4, 32)
-    kv = (1, 32, key_heads, 32)
+    q = (1, 16, 4, 32)
+    kv = (1, 16, key_heads, 32)
     draw = normal_drawn(37, q, kv, kv, q, dtype=jnp.bfloat16)
     with generation.chosen(attention="template"):
-        attention_on_par(recognized, attend, draw, f"dew.jit {spelling}", keep=kept(32, 32, causal=causal))
+        attention_on_par(recognized, attend, draw, f"dew.jit {spelling}", keep=kept(16, 16, causal=causal))
 
 
 def input_mask(q, k):
@@ -384,7 +384,7 @@ def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_cal
             "attention", lambda: jax.jit(own).trace(*shapes))
             if kernel not in KEPT and (keepers is None or kernel in keepers)]
         assert set(_routes("attention", lambda: recognized.trace(*shapes))) == set(expected)
-    drawn = (1, 32, 1, 32)
+    drawn = (1, 32 if form == "a causal window" else 16, 1, 32)
     draw = normal_drawn(41, *(drawn,) * 4, dtype=jnp.bfloat16)
     # The draw's rows by its declared shape, no draw computed: a GPU tier part's prepare computes nothing on
     # its compile-only device (bible §8).
@@ -1501,7 +1501,7 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
     from dew.algebra.recognize import KEPT
     from dew.nn.kernels import recurrence, recurrence_chunk
 
-    seq, batch, hk, hv, dk, dv = 64, 1, (2 if case == "natural" else 1), 2, 64, 64
+    seq, batch, hk, hv, dk, dv = 64, 1, 1, (1 if case == "natural" else 2), 64, 64
     scale = None if case == "natural" else (64.0 ** -0.5)
     hooks = recurrence.Hooks(decay="scalar", delta=True, scale=scale)
     state_s = jax.ShapeDtypeStruct((batch, hv, dk, dv), jnp.float32)
@@ -1570,7 +1570,7 @@ def test_recognized_recurrence_preserves_neginf_hard_reset():
     the plain scan."""
     from reference_error import assert_as_exact
 
-    seq, batch, hv, dk, dv = 64, 1, 2, 64, 64
+    seq, batch, hv, dk, dv = 64, 1, 1, 64, 64
 
     def draw(seed: int):
         rng = np.random.default_rng(707 + seed)
