@@ -460,8 +460,9 @@ def test_an_nvfp4_products_cotangent_past_bf16s_largest_keeps_its_input_gradient
     np.testing.assert_array_equal(np.asarray(d_rows, np.float32), np.asarray(expected, np.float32))
 
 
-GROUPS = jnp.asarray([3, 0, 5], jnp.int32)
-"""A grouped product's sizes: eight rows, an empty middle expert."""
+GROUPS = np.asarray([3, 0, 5], np.int32)
+"""A grouped product's sizes: eight rows, an empty middle expert. Kept on the host so the GPU model
+flow can import this module while its default device is compile-only."""
 
 
 def masked_grouped_product(rows, matrices):
@@ -482,7 +483,7 @@ def test_a_portable_grouped_projection_holds_every_order(edge):
     direction = normal_draw(1565, (8, 16), (3, 16, 4), scale=EDGES[edge])
     (cotangent,) = normal_draw(1566, (8, 4))
     def projected(rows, matrices):
-        return xla_products.portable_projection(rows, matrices, GROUPS, None, None)
+        return xla_products.portable_projection(rows, matrices, jnp.asarray(GROUPS), None, None)
 
     assert_contract(projected, primals, direction, cotangent, f"a portable grouped projection {edge}",
                     truth_fn=masked_grouped_product, plain_fn=masked_grouped_product)
