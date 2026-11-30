@@ -1749,7 +1749,8 @@ def _stored_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, va
 
 def _indexed_entries(entries: Sequence, key_field: str, value_field: str) -> dict[str, _records.JSON]:
     return {key: entry[value_field] for entry in entries
-            if isinstance(entry, dict) and isinstance(key := entry.get(key_field), str) and value_field in entry}
+            if isinstance(entry, dict) and isinstance(key := entry.get(key_field), str)
+            and value_field in entry}
 
 
 def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
@@ -1784,7 +1785,9 @@ _CHOICES: dict[str, dict[str, _records.JSON]] = {}
 """Each store's derived choices this process read from it or stored there (`stored_choice`), by its path
 and key, beside its certification verdicts (`_verdicts_path`)."""
 
-_CHOICE_BATCH: contextvars.ContextVar[dict[tuple[str, str], dict[str, _records.JSON]] | None] = _cache.untraced(
+type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
+
+_CHOICE_BATCH: contextvars.ContextVar[_ChoiceBatch | None] = _cache.untraced(
     contextvars.ContextVar("stored_choice_batch", default=None))
 
 
@@ -1794,7 +1797,7 @@ def storing_choices() -> Iterator[None]:
     if _CHOICE_BATCH.get() is not None:
         yield
         return
-    pending: dict[tuple[str, str], dict[str, _records.JSON]] = {}
+    pending: _ChoiceBatch = {}
     token = _CHOICE_BATCH.set(pending)
     try:
         yield
