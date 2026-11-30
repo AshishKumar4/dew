@@ -388,8 +388,10 @@ class _Walk:
             if not called:
                 raise ValueError("a walk's body with a prefetch calls its boundary: the next step does not "
                                  "wait for its slots")
-        # Every consumer has read the slot before any refills it, and before the slots leave scope.
-        self.meet()
+        if not self.lead or self.own:
+            # Every consumer has read the slot before any refills it: past the body where the next fill
+            # comes before the next meeting (a fetch after the body, or a one-slot walk's own fetch first).
+            self.meet()
         if not self.lead:
             self.fetched(index, ahead, fill_slot)
         return (self.wrapped(trip), self.wrapped(ahead), carried, self.following(slot),
@@ -431,9 +433,16 @@ class _Walk:
                                                                next_wait=in_flight), state)
             state = lax.fori_loop(steady, self.trips, functools.partial(self.step, body, wait=0, next_wait=0),
                                   state)
-        # No copy outlives the walk's scope: every group its fills committed retired as the scope ends.
+        # No copy outlives the walk's scope: every group its fills committed retired as the scope ends, and
+        # every consumer's reads of its slots done before any reuses their memory. A step fetching ahead of
+        # its body needs no meeting past it: its slot is refilled a step later, past the next meeting (its
+        # wait's, or its boundary's), which no consumer reaches before its reads of the slot (CUTLASS's one
+        # barrier a step; a meeting at every step's end took a third of an A100 two-consumer GEMM's barrier
+        # stalls, M-NG-98).
         if not self.interpret:
             plgpu.wait_gmem_to_smem(0)
+        if self.lead and not self.own:
+            self.meet()
         return state[2]
 
 
