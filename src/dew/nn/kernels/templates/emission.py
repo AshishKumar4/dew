@@ -13,6 +13,7 @@ instruction a kernel emits."""
 
 import collections
 import concurrent.futures
+import contextvars
 import dataclasses
 import functools
 import itertools
@@ -40,7 +41,7 @@ from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation, launches
-from dew.nn.kernels.templates import inline_work, provenance, report, resources
+from dew.nn.kernels.templates import inline_work, provenance, resources
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -2012,12 +2013,14 @@ def _filled(jaxpr: jax_core.Jaxpr, stated: Stated) -> jax_core.Jaxpr:
 
 def _counted_once(kernel, stated: Stated) -> "Launched":
     """A kernel equation's count (`_launched`), once a process for what it reads (`_count_key`): every later
-    trace of the kernel (a planner's candidates, a step traced again past a refusal or for its compile) reads
-    it (`_COUNTED`), a trace counting it meanwhile on another thread (a replay's) waited for rather than
-    counted again. A kernel `_count_key` names none of counted afresh."""
-    key = _count_key(kernel, stated)
-    if key is None:
-        return _launched(kernel, stated)
+    trace of the same body (a planner's candidates, a step traced again past a refusal or for its compile)
+    reads it (`_COUNTED`), a trace counting it meanwhile on another thread (a replay's) waited for rather than
+    counted again; a count within a count (an emitter tracing a launch) counted on its own, waiting on none,
+    so no thread waits on the count it is taking. A kernel `_count_key` cannot key counted afresh."""
+    forms, buffers = _effective_forms(kernel), _buffers(kernel)
+    key = _count_key(kernel, stated, forms, buffers)
+    if key is None or _COUNTING_HERE.get():
+        return _launched(kernel, stated, forms, buffers)
     with _COUNTING:
         if (found := _COUNTED.get(key)) is not None:
             _COUNTED.move_to_end(key)
@@ -2028,12 +2031,14 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
     if not owned:
         # Another trace's count of it, or none where that count raised: then its own, which raises alike.
         found = counting.result()
-        return _launched(kernel, stated) if found is None else found
+        return _launched(kernel, stated, forms, buffers) if found is None else found
     settled: Launched | None = None
+    token = _COUNTING_HERE.set(True)
     try:
-        settled = _launched(kernel, stated)
+        settled = _launched(kernel, stated, forms, buffers)
         return settled
     finally:
+        _COUNTING_HERE.reset(token)
         with _COUNTING:
             del _IN_FLIGHT[key]
             if settled is not None:
@@ -2043,30 +2048,40 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
         counting.set_result(settled)
 
 
-def _count_key(kernel, stated: Stated) -> Hashable | None:
-    """What a kernel equation's count reads (`_launched`), None where it cannot be named: its kernel by the
-    name `report.named` gave it in this process (the digest of its launch's identity, the config its emission
-    reads and its form, which its body is traced from: `report.named_here`), its body's operands and the
-    launch's buffers they view (`_buffers`, whole and aliased), its grid, cluster, threads and their axis'
-    name, its special functions' forms, the platform and the architecture it lowers for, the target an
-    interpreted body counts for, and its launch's statement; a kernel no launch named, or a statement holding
-    a traced value, none."""
-    if kernel.primitive is mpmd.mpmd_map_p:
-        (mesh,) = kernel.params["meshes"]
-        name, threads = mesh.kernel_name, (mesh.num_threads, mesh.thread_name)
-    else:
-        name, threads = kernel.params["name"], None
-    if not isinstance(name, str) or not report.named_here(name):
-        return None
+def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> Hashable | None:
+    """What a kernel equation's count reads (`_launched`): its body by its structure (`terms.parameter_key`:
+    its equations, parameters, literals and constants, an object no structure states by its identity), the
+    launch's buffers its operands view (`_buffers`, whole and aliased), its grid, cluster, threads and their
+    axis, its special functions' forms (`_effective_forms`), the platform, the architecture and the target it
+    counts for (`generation.lowering_platform`, `lowering_capability`, `gpu_target`, `interpreted_target`),
+    whether it interprets, and its launch's statement; None where a statement holds a traced value."""
+    # The one walker of a program's structure (deferred: dew.algebra imports egglog, which `import dew.config`
+    # does not need).
+    from dew.algebra import terms
+
     if any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(dataclasses.astuple(stated))):
         # A statement a trace holds (a ragged walk's steps) is its trace's own.
         return None
-    forms = forms_of(kernel.params["compiler_params"])
-    return (name, kernel.primitive.name, tuple(var.aval for var in _body(kernel).invars),
-            tuple(sorted(_buffers(kernel).items())), _grid(kernel), tuple(_cluster(kernel).items()), threads,
+    threads = None
+    if kernel.primitive is mpmd.mpmd_map_p:
+        (mesh,) = kernel.params["meshes"]
+        threads = (mesh.num_threads, mesh.thread_name)
+    return (kernel.primitive.name, terms.parameter_key(_body(kernel)), tuple(buffers.items()), _grid(kernel),
+            tuple(_cluster(kernel).items()), threads,
             next((kind for kind, table in _FORMS_BY_KIND.items() if forms is table), None),
             generation.lowering_platform(), generation.lowering_capability(),
-            generation.interpreted_target().generation, launches.interpreting(), stated)
+            generation.gpu_target().generation, generation.interpreted_target().generation,
+            launches.interpreting(), stated)
+
+
+def _effective_forms(kernel) -> Mapping | None:
+    """The special functions' forms a kernel's count reads (`forms_of` its compiler parameters): a Mosaic GPU
+    kernel stating no compiler parameters its defaults' (accurate forms)."""
+    forms = forms_of(kernel.params["compiler_params"])
+    if forms is None and kernel.primitive is mpmd.mpmd_map_p and isinstance(
+            kernel.params["meshes"][0], gpu_core.Mesh | gpu_core.WarpMesh):
+        return ACCURATE_FORMS
+    return forms
 
 
 def launch_programs(kernel) -> int:
@@ -2120,16 +2135,12 @@ def launch_work(kernel, stated: Stated) -> Work:
     (`Work.l2_bytes`), its span the steps its longest program walks (`Stated.longest`, else their mean), its
     walks' control where it states it (`Stated.control`), and one kernel. Its cost estimate's (`_estimate`)
     and a step's price (`work_of`, `attention_decode.priced_step`) alike."""
-    return _launched(kernel, stated)[0]
+    return _counted_once(kernel, stated)[0]
 
 
-def _launched(kernel, stated: Stated) -> "Launched":
-    """`launch_work`'s work, and the warps a program's issue spreads over (`warps_of`)."""
-    forms = forms_of(kernel.params["compiler_params"])
-    if forms is None and kernel.primitive is mpmd.mpmd_map_p and isinstance(
-            kernel.params["meshes"][0], gpu_core.Mesh | gpu_core.WarpMesh):
-        # A Mosaic GPU kernel stating no compiler parameters compiles with their defaults (accurate forms).
-        forms = ACCURATE_FORMS
+def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> "Launched":
+    """`launch_work`'s work, and the warps a program's issue spreads over (`warps_of`), its special functions'
+    `forms` (`_effective_forms`) and the launch's `buffers` its body views (`_buffers`)."""
     body = _body(kernel)
     # The share of its walk's steps whose consumer's share issues its products, each where it states none.
     share = 1.0 if stated.issued is None or not stated.steps else stated.issued / stated.steps
@@ -2150,7 +2161,6 @@ def _launched(kernel, stated: Stated) -> "Launched":
     # CTA's.
     walked = stated.steps / (programs * counted.ctas) if stated.longest is None else stated.longest
     # Its buffers its body touches, each once, an output aliased to an input the input's.
-    buffers = _buffers(kernel)
     touched = {buffers[at][0]: buffers[at][1] for at in counted.touched if at in buffers}
     # Its compulsory bytes: those it states (a buffer it reads a part of, a laid recurrence's), else each
     # buffer its body touches whole, once (audit C3, row 14238: a backward stating its arrays left the row
@@ -2228,6 +2238,8 @@ plan's 868 s and 109 took 59 s of a step-memory case's 213 s, ub9-prof3 at 29c42
 _COUNTED_MOST = 4096
 _COUNTING = threading.Lock()
 """`_COUNTED`'s and `_IN_FLIGHT`'s guard: traces on several threads read and fill them."""
+_COUNTING_HERE: contextvars.ContextVar[bool] = contextvars.ContextVar("counting_here", default=False)
+"""Whether a count is being taken in this context (`_counted_once`): a count within it waits on none."""
 _IN_FLIGHT: "dict[Hashable, concurrent.futures.Future]" = {}
 """Each count a trace is taking (`_counted_once`), by its key, the count it settles to (None where it
 raised), which another trace of the kernel meanwhile waits for."""
