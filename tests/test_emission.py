@@ -429,7 +429,7 @@ def test_a_kernel_its_launch_names_is_counted_once_however_often_it_traces(named
         o_ref[...] = jnp.exp(x_ref[...])
 
     launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
-                          name="counted_once__l0000005556" if named else None)
+                          kernel_name="counted_once__l0000005556" if named else None)
     counted = emission.costed(launch, Stated(steps=1, bytes_accessed=0))
     traces = [jax.make_jaxpr(counted)(_ROW).jaxpr for _ in range(3)]
     kernels = [next(equation for equation in programs.equations(traced) if "cost_estimate" in equation.params)
