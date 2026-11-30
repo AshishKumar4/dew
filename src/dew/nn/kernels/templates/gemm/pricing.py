@@ -452,7 +452,7 @@ def granular_tile(family: mosaic.Family, config: "Tiles", dtype, *, target,
     if (config.warpgroups > min(family.consumers, CONSUMERS)
             or config.programs > max_programs(family, config.warpgroups, target) or config.stages < 2
             or config.block_m % (family.role_rows * config.sharing)
-            or config.block_n % family.column_unit(dtype)
+            or config.block_n % family.staged_column_unit(dtype)
             or config.block_k not in (steps or family.depths(dtype))
             or family.accumulator_rows not in (None, config.share)):
         return False

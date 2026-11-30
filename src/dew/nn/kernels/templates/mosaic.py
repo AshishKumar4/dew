@@ -2292,6 +2292,12 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """The columns a tile's width steps by for operands of `dtype`: the swizzle a block's rows are
         staged in, or the row its stores lay over a role's threads."""
 
+    def staged_column_unit(self, dtype) -> int:
+        """The columns a tile's width may step by for operands of `dtype` where its derivation offers it a
+        narrower width than its step (`column_unit`): the narrowest block its streams stage whole; its step
+        unless the family stages narrower."""
+        return self.column_unit(dtype)
+
     @abc.abstractmethod
     def depths(self, dtype) -> tuple[int, ...]:
         """The depths a step may take for operands of `dtype`, widest first: the swizzles its products
