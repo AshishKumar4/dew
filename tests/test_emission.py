@@ -423,8 +423,8 @@ def test_a_kernel_its_launch_names_is_counted_once_however_often_it_traces(named
                               kernel_name="counted_once__l0000005556" if named else None)
         return jax.make_jaxpr(emission.costed(launch, Stated(steps=1, bytes_accessed=0)))(_ROW).jaxpr
 
-    kernels = [next(equation for equation in programs.equations(traced()) if "cost_estimate" in equation.params)
-               for _ in range(3)]
+    kernels = [next(equation for equation in programs.equations(traced())
+                    if "cost_estimate" in equation.params) for _ in range(3)]
     works = [emission.work_of(kernel) for kernel in kernels]
     assert len({id(emission._body(kernel)) for kernel in kernels}) == 3
     assert all(work == works[0] for work in works)
