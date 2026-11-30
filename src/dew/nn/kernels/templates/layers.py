@@ -104,7 +104,7 @@ def flattened(jaxpr: jcore.Jaxpr) -> Flat:
     every value a fresh variable of its own (`programs.inlined`: one helper called twice two producers, not
     one), and each platform choice its default branch (a `cond` whose `branches_platforms` name one), each
     equation marked with the boundaries it was within (`Flat.within`). A native kernel's body
-    (`programs.opaque`) and a protected span stay leaves (`_opened`, `programs.flattened`'s policy)."""
+    (`programs.opaque`), a protected span and JAX's softmax stay leaves (`_opened`)."""
     body, within, crossings = programs.flattened(jaxpr, _opened)
     return Flat(body, within, dict(enumerate(crossings)))
 
@@ -112,8 +112,13 @@ def flattened(jaxpr: jcore.Jaxpr) -> Flat:
 def _opened(equation: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, tuple, list, Crossing] | None:
     """The body `flattened` runs `equation` as, its constants, the operands it reads and the boundary it
     crosses: a call's program (`programs.called`) or a platform choice's default branch, its index dropped;
-    None for any other, a protected span's or a native kernel's among them."""
+    None where the equation stays a leaf."""
+    from dew.algebra import forms
     from dew.nn import derivatives
+
+    # Inlining the builtin softmax loses the call origin that lets recognition normalize its maximum.
+    if forms.softmax_primal(equation) is not None:
+        return None
 
     platforms = equation.params.get("branches_platforms") if equation.primitive is jax.lax.cond_p else None
     if platforms is not None and None in platforms:
