@@ -162,9 +162,10 @@ def test_a_forward_prices_each_launch_at_the_residency_it_compiles():
     stages and six stage its keys and values in 67 and 116 KB, so its register model holds two programs a
     multiprocessor at three and one at six (`MosaicForward.resident`), but each launch compiles for one (no
     attention launch states a `min_blocks_per_sm`, `emission.resident_of`) and issues the same steps' work,
-    so each issued price is alike, where three stages priced at two hid their issue behind a second
-    program's (row 14308: the 64 x 64 tile priced at two led M-NA-60's issued pick, +19.4% on a GH200). Its
-    unissued price is the stages' own: more stages hide more of a step's copies (`cost.Chain`)."""
+    so each issued price is alike but for its ring's slot arithmetic over more stages (22 ns of 2.3 ms),
+    where three stages priced at two hid their issue behind a second program's (row 14308: the 64 x 64 tile
+    priced at two led M-NA-60's issued pick, +19.4% on a GH200). Its unissued price is the stages' own: more
+    stages hide more of a step's copies, a walk's copies priced through its stages (`cost.Chain`)."""
     from test_attention_mosaic import _forward_call
 
     from dew.nn.kernels.templates import attention as template
@@ -175,4 +176,4 @@ def test_a_forward_prices_each_launch_at_the_residency_it_compiles():
     with generation.assumed("sm90"):
         assert (op.resident(ba, held, target), op.resident(ba, staged, target)) == (2, 1)
         issued = [op.price_config(ba, config, target, issued=True) for config in (held, staged)]
-        assert issued[0] == issued[1], issued
+        assert issued[0] == pytest.approx(issued[1], rel=1e-3), issued
