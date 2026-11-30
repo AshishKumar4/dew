@@ -56,7 +56,13 @@ os.environ["JAX_PLATFORMS"] = "cpu"
 
 import numpy as np
 import torch
-from diffusers_reference_helpers import fed_noise as fed_noise, scheduler_module, step_noise as step_noise
+from diffusers_reference_helpers import (
+    fed_noise as fed_noise,
+    kept_apart,
+    reads_draws,
+    scheduler_module,
+    step_noise as step_noise,
+)
 from float64_schedulers import ORACLES as SCHEDULER_ORACLES
 from scheduler_cases import Case as Stepping, calls
 
@@ -460,17 +466,14 @@ def trajectory(case: Case, inputs: Mapping[str, np.ndarray], dtype: torch.dtype,
             "grad": grad.numpy()}
 
 
-def reads_draws(case: Case) -> bool:
-    """Whether `case`'s float32 walk reads its per-step draws: from one seed's inputs, its latents and VJP
-    under the draws Dew's solver makes and under zeros differ."""
+def drawing_case(case: Case) -> bool:
+    """Whether `case`'s float32 walk from one seed's inputs reads its per-step draws (`reads_draws`)."""
     sys.path.insert(0, str(FIXTURES.parents[1]))
     from diffusion_support import SCHEDULER_SHAPE, scheduler_draw
 
     inputs = scheduler_draw(0, scale=np.float32(initial_scale(case)))
-    noises = step_noise(SCHEDULER_SHAPE, len(case.grid) - 1, np.float64)
-    drawn = trajectory(case, inputs, torch.float32, noises)
-    still = trajectory(case, inputs, torch.float32, [np.zeros_like(noise) for noise in noises])
-    return any(not np.array_equal(drawn[name], still[name]) for name in drawn)
+    return reads_draws(lambda noises: trajectory(case, inputs, torch.float32, noises),
+                       step_noise(SCHEDULER_SHAPE, len(case.grid) - 1, np.float64))
 
 
 def seeds(family: str, drawing: bool = False) -> Path:
@@ -479,7 +482,7 @@ def seeds(family: str, drawing: bool = False) -> Path:
     `scheduler_draw`), the float32 walk from it and its float64 twin, each fed the draws Dew's solver
     makes at its key 0, the count confirmed paired with Dew's own walk (tests/test_samplers.py's
     `diffusers_walked`); with each case's grid (`<case>.grid`) and the deviation x_T was drawn at
-    (`<case>.scale`). With `drawing`, only the cases whose walk reads those draws (`reads_draws`) are
+    (`<case>.scale`). With `drawing`, only the cases whose walk reads those draws (`drawing_case`) are
     recorded again, every other case kept as the family's recording holds it: what a change of JAX's normal
     draws moves (JAX 0.12.1's accurate erf_inv). Returns the file written."""
     import functools
@@ -502,9 +505,8 @@ def seeds(family: str, drawing: bool = False) -> Path:
     if drawing:
         from reference_error import recording
 
-        named = {name: case for name, case in named.items() if reads_draws(case)}
-        arrays = {key: value for key, value in recording(SEEDS / f"{family}.npz").items()
-                  if key != "provenance" and not any(key.startswith(f"{name}.") for name in named)}
+        named = {name: case for name, case in named.items() if drawing_case(case)}
+        arrays = kept_apart(recording(SEEDS / f"{family}.npz"), named)
     for name, case in named.items():
         grid, scale = np.asarray(case.grid, np.float32), np.float32(initial_scale(case))
         noises = step_noise(SCHEDULER_SHAPE, len(case.grid) - 1, np.float64)
