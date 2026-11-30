@@ -621,9 +621,9 @@ def _merged(partials, combine, *, exchanged: bool = False):
         if not exchanged:
             fixed_up()
             return
-        smem, barriers = stores.exchange_staging(plgpu.SMEM((1, 2, block[0], 64), jnp.bfloat16), 1, block[0])
-        swizzling.run_scoped(lambda union, held: fixed_up(stores.Exchange(union[1].at[0], held, 0)), smem,
-                             barriers, collective_axes="wg")
+        union = stores.exchanged_staging(plgpu.SMEM((1, 2, block[0], 64), jnp.bfloat16), 1, block[0])
+        swizzling.run_scoped(lambda chunks, held: fixed_up(stores.Exchange(chunks[1].at[0], held, 0)), union,
+                             stores.exchange_barriers(1), collective_axes="wg")
 
     out = (jax.ShapeDtypeStruct(block, jnp.float32), jax.ShapeDtypeStruct(partials.shape, jnp.float32))
     return family.kernel(body, out_type=out, grid=(slices,), grid_names=("programs",), consumers=1,

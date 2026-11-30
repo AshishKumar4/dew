@@ -2156,13 +2156,14 @@ class Transport[Allocated, Opened](abc.ABC):
         return [plgpu.SMEM(shape, dtype) for shape, dtype in refuse_staging(self, chunks, outputs)]
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False) -> tuple[tuple, int]:
+                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
         """What `persist` scopes in shared memory besides its outputs' staging, which a template's
         allocations count (`resources.Scope`): its barriers (with `rewrites`, each rewritten ring's slots'
         publish barriers, by its slot count: `persist`'s `prepared`; with `pingpong`, its consumers' turns,
         `meeting`'s), and its address words (`resources.Scope.addresses`); none else where its accumulators
-        live in registers."""
-        del rewrites
+        live in registers, nor where its partials move as its threads' loads and stores (`exchanged`:
+        `RingFamily`'s bulk exchange scopes its barriers)."""
+        del rewrites, exchanged
         self.pingponged(pingpong)
         return ((self.meeting(consumers),) if pingpong else ()), 0
 

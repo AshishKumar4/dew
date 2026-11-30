@@ -480,7 +480,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            in_flight=family.in_flight, unrolled=_unrolled(prologue, packed_rows, exact_sums),
                            **_summed(family, tiles, exact_sums, allocations.held),
                            producer=tiles.producers.of(GMM), whole=allocations.whole,
-                           exchanged=tail is not None,
+                           exchanged=allocations.exchanged,
                            **({'pingpong': True} if tiles.pingpong else {}),
                            chunks=tiles.stated(allocations.outputs, family),
                            **_prologue_rewrite(rewritten, family, prologue, (prologue_axes, prologue_gmems),
@@ -2010,7 +2010,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                            in_flight=family.in_flight, unrolled=unrolled,
                            producer=tiles.producers.of(TGMM),
                            chunks=tiles.stated(allocations.outputs, family), whole=allocations.whole,
-                           exchanged=tail is not None, **_summed(family, tiles, exact_sums, allocations.held),
+                           exchanged=allocations.exchanged,
+                           **_summed(family, tiles, exact_sums, allocations.held),
                            **stage_rewrite(rewritten, family, starts_gmem, ends_gmem, block_k))
 
         family.scoped(scope, *allocations.staged,
