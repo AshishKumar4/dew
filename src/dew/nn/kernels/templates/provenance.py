@@ -42,19 +42,15 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> dict:
 
 def _stated(jaxpr) -> dict:
     """Each value an inlined Mosaic GPU body (`inline_mgpu`) takes as an operand of a layout its arguments
-    state, that layout (its own, a load's that feeds it directly), through every nested body."""
+    state, that layout (its own, a load's that feeds it directly), through every nested body
+    (`programs.equations`)."""
     stated: dict = {}
-    for equation in jaxpr.eqns:
+    for equation in programs.equations(jaxpr):
         if equation.primitive is gpu.inline_mgpu_p:
             for atom, kind in zip(equation.invars, equation.params["flat_arg_types"], strict=False):
                 if isinstance(atom, jax_core.Var) and isinstance(kind, gpu_core.Layout
                                                                  | gpu_core.ParameterizedLayout):
                     stated[atom] = kind.to_mgpu()
-        for value in equation.params.values():
-            for each in value if isinstance(value, list | tuple) else (value,):
-                inner = each.jaxpr if isinstance(each, jax_core.ClosedJaxpr) else each
-                if isinstance(inner, jax_core.Jaxpr):
-                    stated.update(_stated(inner))
     return stated
 
 
