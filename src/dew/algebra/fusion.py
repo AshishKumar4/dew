@@ -225,6 +225,9 @@ def _graph(body: jcore.Jaxpr) -> _Graph:
     return _Graph(producer, readers, escaping)
 
 
+type _Ranges = tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]
+
+
 class _BodyAnalysis:
     """Facts about exact binders and equations, not the program's constant values or decisions."""
 
@@ -233,7 +236,7 @@ class _BodyAnalysis:
         self.barriers: frozenset[int] | None = None
         self.entrywise: frozenset[int] | None = None
         self.products: tuple[Region, ...] | None = None
-        self.ranges: tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]] | None = None
+        self.ranges: _Ranges | None = None
         self.anchors: dict[jcore.Primitive, tuple[int, ...]] = {}
         self.structures: dict[tuple, tuple] = {}
         self.walks: dict[tuple[str, jcore.Var, int], dict[jcore.Var, int]] = {}
@@ -276,7 +279,7 @@ def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:
     return _BodyAnalysis() if scope is None else scope.of(jaxpr.jaxpr)
 
 
-def proven_ranges(jaxpr: jcore.Jaxpr) -> tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]:
+def proven_ranges(jaxpr: jcore.Jaxpr) -> _Ranges:
     """Range proofs with all body constants treated as formal inputs, never read from a rung's values."""
     from dew.algebra import terms
 
