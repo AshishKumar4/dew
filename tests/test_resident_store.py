@@ -2,8 +2,9 @@
 layers a scanned stack reads stacked there as its one-stage scan reads it, stacked by stage, before it is
 placed, and one a task owns on the devices (a load's) at its load, through the host, and the cache its
 holders open so, which each step reads and writes where they lie (row 14219), drawing what the stack run
-unrolled draws over the same store; a store a task borrows on the devices is read where it lies, no second
-copy of it made, as are the weights a released server's reload borrows."""
+unrolled draws over the same store; a store a task borrows on the devices a layer at a time has its runs
+stacked once beside the caller's arrays (row 14305), and the weights a released server's reload borrows are
+read where they lie."""
 
 import jax
 import jax.numpy as jnp
@@ -288,16 +289,24 @@ def test_a_run_banked_beside_its_layers_rows_draws_what_its_layers_draw():
         assert_same_draws(rows(prompt, budget, key=index), layered(prompt, budget, key=index))
 
 
-def test_a_borrowed_store_on_the_devices_is_read_where_it_lies():
-    """A task over weights already on the devices (a trainer's, borrowed) reads them where they lie, its
-    resident store their own arrays, and its scan draws what the stack run unrolled draws over them: no
-    second copy of a run's weights is made beside them, which a model over half a device's memory would
-    not hold (train 1527's review: every scanned run was stacked into a cached copy of its own)."""
+def test_a_borrowed_store_on_the_devices_stacks_each_run_once_beside_its_callers_arrays():
+    """A task over weights a jitted init left on the devices a layer at a time (borrowed) stacks each run its
+    scan reads once, where its rows lie, into banks of its own (`tasks.resident`): every array its caller
+    holds stays whole, the leaves outside its runs read where they lie, and no decode step stacks a run of
+    its weights or states again, where each step had concatenated every run into a bank and dropped it (row
+    14305, M-IG-32: the step 3.26 times the unrolled one's at Qwen3-30B-A3B's layers); its scan draws what
+    the stack run unrolled draws over the same store."""
+    from dew.nn.backbones.layer_names import stacked_by_stage
     from dew.nn.kernels import generation
 
     bound = hybrid_task(periodic_hybrid_model)
-    assert {id(leaf) for leaf in jax.tree.leaves(bound.placed)} == {
-        id(leaf) for leaf in jax.tree.leaves(bound.variables)}
+    given = jax.tree.leaves(bound.variables)
+    placed = bound.placed
+    outside = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(placed)
+               if "stages" not in jax.tree_util.keystr(path)]
+    assert stacked_by_stage(placed["params"]) and not any(leaf.is_deleted() for leaf in given)
+    assert outside and {id(leaf) for leaf in outside} <= {id(leaf) for leaf in given}
+    assert not (stacked := stacked_runs(bound.model, bound.variables, 4, held=placed)), stacked
     scanned = [bound(prompt, budget, key=index)
                for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
     with generation.chosen(layer_scan="plain"):
