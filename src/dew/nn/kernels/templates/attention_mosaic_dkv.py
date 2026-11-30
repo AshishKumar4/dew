@@ -368,7 +368,7 @@ class _PlacedDq:
                 first += columns
             return
         ordinal = slots.n // placed.TURNS
-        written = [piece for half in halves for _, piece in mosaic.column_chunks(half, stage.shape[-1])]
+        written = [piece for half in halves for _, piece in stores.column_chunks(half, stage.shape[-1])]
         for index, piece in enumerate(written):
             turn = self._turn(ordinal, index)
             before = rings.Turn.of(turn.counter - REDUCED, REDUCED)
