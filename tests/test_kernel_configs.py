@@ -833,7 +833,7 @@ def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
             families = launch._families(ba, target)
             if not families or not families[0].stores_chunks:
                 continue
-            width = launch._aligned_extents(ba, families[0], target, whole_tiles=True)[1]["width"]
+            width = launch._aligned_extents(ba, families[0], target, config=None)[1]["width"]
             if any(width * jnp.dtype(dtype).itemsize % copies.SHARED_ALIGNMENT
                    for dtype in grouped_matmul._stored_dtypes(ba)):
                 found.add(form)

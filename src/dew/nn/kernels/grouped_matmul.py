@@ -550,14 +550,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                  operands: Callable | None = None) -> tiling.Tiles | None:
         """The derivation's tile of `ba` on `target` (`derivation.derived`), each candidate also one `admits`
         takes where given (a swapped call's own rule, `MosaicGmm._left_fits`), on the call padded to whole
-        tiles (`_aligned`'s `whole_tiles`): the tile a launch runs whether its depth and width are padded or
+        tiles (`_aligned` given no tile): the tile a launch runs whether its depth and width are padded or
         run partial (`_partial_axes`); its tiles priced by `operands` where given (a swapped binding's by
         the call's own swapped walk: `MosaicGmm._tile`), else `ba`'s (`_priced_operands`)."""
         from .templates.gemm import derivation, hooks, quantized
 
         # A compile's refusals are the call's own (`report.refuse_launch` of its bound arguments), read so
         # beside the padded call's sizing and legality (row 12972: a gathered depth of 511, padded to 512).
-        call, ba = ba, self._aligned(ba, target, whole_tiles=True)
+        call, ba = ba, self._aligned(ba, target, config=None)
         rows, depth, width = self._generated_extents(ba)
         # A call storing an output a form reduces stages each output a block of the form's at a time
         # (`quantized.formed`), each tile planned and taken so.
@@ -762,7 +762,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 quantized.outputs((config.share, columns), stored,
                                   quantized.forms_of(staged.arguments['hooks'].out_forms, stored)),
                 family.specialized(config.share, columns),
-                first=None if self._stores_group_rows(staged, family) else 0) is not None:
+                first=None if self._stores_group_rows(staged, family) else 0,
+                extent=self._output_rows(staged)) is not None:
             return False
         if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(
                 hooks.out_forms, config, dense=bool(ba.arguments.get('dense')))):
@@ -777,6 +778,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return all((extent is None or self.extents(config)[axis] <= extent)
                    and self.extents(config)[axis] % family.vector_unit(dtype) == 0
                    for axis, dtype in vectors)
+
+    def _output_rows(self, ba) -> int | None:
+        """The rows of the call's outputs a tile's transposed output stores its shares over
+        (`Tiles.staging_refusal`'s `extent`): a product's (`MosaicGmm`); None where its outputs take no
+        transposed form."""
+        del ba
+        return None
 
     @property
     def _scaled(self) -> bool:
@@ -813,34 +821,37 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _ran(self, ba, config: tiling.Tiles, target) -> tuple:
         """The call and tile a launch at `config` runs, which its legality, registers and launch read: the
         call as it runs it (`_aligned`) by default."""
-        return self._aligned(ba, target), config
+        return self._aligned(ba, target, config=config), config
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a depth split's runs do (`mosaic_gpu.gmm`)."""
         return self.bind(*ba.args, **{**ba.kwargs, 'out_dtype': 'float32'})
 
-    def _aligned(self, ba, target, *, whole_tiles: bool = False, config: tiling.Tiles | None = None):
-        """The call as the launch runs it: its depth and width each padded with zeros to
+    def _aligned(self, ba, target, *, config: tiling.Tiles | None):
+        """The call as a launch at `config` runs it: its depth and width each padded with zeros to
         whole units of its family's tiles where they are not (its depth to the least step,
         `Family.depths`, or a tile's rows where the depth is a tile's; its width to whole column units,
         `Family.column_unit`), the output sliced back; the call itself where they are. A width of 100
         columns, which no tile divides, so runs on 128, the template's where Triton's masked tiles ran it.
         An axis `config` runs with its last step or column tile partial (`_partial_axes`: TMA's bounded
-        loads, row 5299) is not padded. `whole_tiles` pads every axis for derivation (`_derived`)."""
+        loads, row 5299) is not padded; given no tile (`config` None, the call the derivation reads,
+        `_derived`), every axis is (row 14315: one keyword every caller states, no default a caller
+        forgetting its tile falls to)."""
         layouts = self._families(ba, target)
         if not layouts:
             return ba
-        extents, grown = self._aligned_extents(ba, layouts[0], target, whole_tiles=whole_tiles, config=config)
+        extents, grown = self._aligned_extents(ba, layouts[0], target, config=config)
         if grown == extents:
             return ba
         padded = {name: _grown(value, dims, grown) for name, value, dims in self._padded_dims(ba)}
         return type(ba)(ba.op, {**ba.arguments, **padded})
 
-    def _aligned_extents(self, ba, family: mosaic.Family, target, *, whole_tiles: bool = False,
-                         config: tiling.Tiles | None = None) -> tuple[dict[str, int], dict[str, int]]:
+    def _aligned_extents(self, ba, family: mosaic.Family, target, *, config: tiling.Tiles | None
+                         ) -> tuple[dict[str, int], dict[str, int]]:
         """The call's depth and width (`_padded_extents`) and the extents `_aligned` pads to (also used
         to size split partials in `MosaicGmm._slice_bytes`): in whole units of `family`'s tiles unless
-        the actual `config` can run the last step or column tile partial (`_partial_axes`).
+        `config` runs the last step or column tile partial (`_partial_axes`); every axis whole given no
+        tile (`_aligned`'s).
         Chained products' depths run as bound."""
         extents, whole = self._whole_extents(ba, family)
         if ba.arguments.get('chained'):
@@ -848,7 +859,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             # padded nor partial, so selection and the launch judge the same operands (c3b97e20f F3: a first
             # depth of 80 padded to 128 was derived on, and refused as bound).
             whole = {**whole, 'depth': extents['depth']}
-        if whole == extents or whole_tiles or config is None:
+        if whole == extents or config is None:
             return extents, whole
         depth_partial, width_partial = self._partial_axes(ba, family, target, config)
         partial = {'depth': depth_partial, 'width': width_partial}
@@ -983,6 +994,9 @@ class MosaicGmm(_Mosaic):
     def output_sides(self, ba) -> tuple[int, int]:
         return _product_sides(ba)
 
+    def _output_rows(self, ba) -> int:
+        return _rows_of(_GMMS, ba.args)
+
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> mosaic_gpu.Allocations:
         from .templates.gemm import mosaic_gpu, quantized
 
@@ -1101,13 +1115,13 @@ class MosaicGmm(_Mosaic):
             return step
         return math.lcm(step, family.vector_unit(jnp.float32), self._vector_units(ba, family)[2])
 
-    def _aligned(self, ba, target, *, whole_tiles: bool = False, config: tiling.Tiles | None = None):
+    def _aligned(self, ba, target, *, config: tiling.Tiles | None):
         # A prologue never sees the depth's padding: its result zeroed past the call's depth by a side vector
         # over the depth (`mosaic_gpu.depth_masked`), bound with the padded call so its planner, its register
         # model and its kernel stage the vector alike.
         from .templates.gemm import mosaic_gpu
 
-        aligned = super()._aligned(ba, target, whole_tiles=whole_tiles, config=config)
+        aligned = super()._aligned(ba, target, config=config)
         hooks = aligned.arguments['hooks']
         depth = self._padded_extents(ba).get('depth')
         padded = self._padded_extents(aligned).get('depth')
@@ -1691,11 +1705,11 @@ class MosaicTgmm(_Mosaic):
 
     def _contraction(self, ba, tile: tiling.Tiles, target) -> dict:
         """The call's contraction as the split prices it at `tile` (`pricing.split_walk`'s facts): the call
-        as the launch runs it (`_aligned`), its depth and width padded to whole tiles (a 100-wide gradient's
-        128 columns)."""
+        as a launch at `tile` runs it (`_aligned`), its depth and width padded to whole tiles (a 100-wide
+        gradient's 128 columns)."""
         from .templates.gemm import pricing
 
-        ba = self._aligned(ba, target)
+        ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
         tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']
         itemsizes = (tokens.dtype.itemsize, cotangent.dtype.itemsize)
@@ -1716,7 +1730,7 @@ class MosaicTgmm(_Mosaic):
 
     def _ran(self, ba, config: tiling.Tiles, target) -> tuple:
         """The call and tile a launch at `config` runs (`_aligned`): a split one's fp32 partials, unsplit."""
-        ba = self._aligned(ba, target)
+        ba = self._aligned(ba, target, config=config)
         if config.splits == 1:
             return ba, config
         return self._partials(ba), dataclasses.replace(config, splits=1)
@@ -1793,7 +1807,8 @@ class MosaicTgmm(_Mosaic):
         depth, width = tokens.shape[1], cotangent.shape[1]
         call = (bound := self._aligned(self.bind(
             tokens, cotangent, sizes, prologue_operands, gather, out_dtype=out_dtype, interpret=interpret,
-            hooks=hooks, exact_sums=exact_sums, dense=dense, whole_steps=whole_steps), target)).arguments
+            hooks=hooks, exact_sums=exact_sums, dense=dense, whole_steps=whole_steps), target,
+            config=config)).arguments
         out = mosaic_gpu.tgmm(call['tokens'], call['cotangent'], sizes, tiles=config, out_dtype=out_dtype,
                               multiprocessors=self._programs(config, target),
                               interpret=INTERPRETED if interpret else False, prologue=hooks.before(),
