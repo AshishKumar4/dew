@@ -70,10 +70,12 @@ def _fenced(ctx) -> None:
 
 
 def _staged_swizzle(shape: tuple, dtype) -> int | None:
-    """A block's swizzle where its rows are no whole widest swizzles (160 bf16 columns: 320 bytes), the
-    widest its columns take (`swizzling.swizzle_for`: 64 bytes there); inference's own (None, the widest)
-    otherwise."""
-    if shape[-1] % swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES) == 0:
+    """A block's swizzle where its rows are wider than the widest swizzle but no whole number of them (160
+    bf16 columns: 320 bytes), the widest its columns take (`swizzling.swizzle_for`: 64 bytes there);
+    inference's own (None) for every block it staged before, a row of whole widest swizzles or one narrower
+    than one."""
+    widest = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES)
+    if shape[-1] <= widest or shape[-1] % widest == 0:
         return None
     return swizzling.swizzle_for(dtype, shape[-1])
 
