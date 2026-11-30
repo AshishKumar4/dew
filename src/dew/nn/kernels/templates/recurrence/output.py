@@ -225,14 +225,13 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: boo
                         *_normed_phases(chunk, bv, normed)))
 
 
-def _normed_step(normed: Normed, family, out, index, carry, *, steps: int, bv: int, columns, place: tuple,
-                 refs: tuple, rows, landing) -> tuple:
+def _normed_step(normed: Normed, family, out, index, carry, *, steps: int, bv: int, place: tuple, refs: tuple,
+                 rows) -> tuple:
     """The epilogue's step (`Normed`): the value block's output `out` read back and its hook's statistic of
     it (and its block of the sides) summed into each row's sums (`carry`'s first), the block held for the
     walk's read (`_normed_read`): carried itself where the row is one block, else in the rows' own shared
     tile (`rows`, a head's whole value rows, staged apart from every store's landing). Returns the carry
     the next step takes."""
-    del columns, landing
     read = out.astype(normed.read)
     wide = read.astype(jnp.float32)
     sides = _sides(normed, family, refs, place, index, bv, normed.reads)
@@ -294,8 +293,7 @@ def _output_walk(normed: Normed | None, family, views: dict, produced, *, prolog
 
         return mosaic.Walk(views, step, steps=steps, prologue=prologue)
     norm = normed
-    epilogue = {"steps": steps, "bv": bv, "refs": refs, "rows": rows, "columns": columns, "place": place,
-                "landing": landing}
+    epilogue = {"steps": steps, "bv": bv, "refs": refs, "rows": rows, "place": place}
 
     def normed_step(index, slots, carry, accumulators, loaded=None):
         out = produced(index, slots, loaded)
@@ -303,7 +301,8 @@ def _output_walk(normed: Normed | None, family, views: dict, produced, *, prolog
 
     carry = (family.as_row(family.zeros((chunk,))), *((family.zeros((chunk, bv)),) if steps == 1 else ()))
     return mosaic.Walk(views, normed_step, steps=steps, prologue=prologue, carry=carry,
-                       read=lambda carry, sums: _normed_read(norm, family, carry, **epilogue))
+                       read=lambda carry, sums: _normed_read(norm, family, carry, columns=columns,
+                                                             landing=landing, **epilogue))
 
 
 def _columns(span, first: int, bv: int, block):
@@ -324,17 +323,12 @@ def _output_refs(refs, normed: Normed | None) -> tuple:
     return skip_ref, (out_ref, *side_refs)
 
 
-def _normed_layout(normed: Normed | None, chunk: int, bv: int, value_width: int, staging: tuple,
-                   landing: dict, out_type, sides: tuple) -> tuple:
-    """`output_launch`'s staging, landing, output type and inputs past its own with its epilogue's
-    (`normed`): the head's whole value rows read back across the steps a staged tile of their own (more than
-    one block); its `sides` its inputs. A row of one block is carried, no tile staged for it."""
-    if normed is None:
-        return staging, landing, out_type, ()
-    assert len(sides) == len(normed.axes), "an epilogue reads each of its hook's sides"
-    if bv < value_width:
-        staging = (*staging, swizzling.staged((value_width // bv, chunk, bv), jnp.dtype(normed.read)))
-    return staging, landing, out_type, sides
+def _normed_staging(normed: Normed | None, chunk: int, bv: int, value_width: int, staging: tuple) -> tuple:
+    """`output_launch`'s staging with its epilogue's (`normed`): the head's whole value rows read back across
+    the steps a staged tile of their own where a row is more than one block (a row of one block carried)."""
+    if normed is None or bv == value_width:
+        return staging
+    return (*staging, swizzling.staged((value_width // bv, chunk, bv), jnp.dtype(normed.read)))
 
 
 @building(lambda launch: ("recurrence_output",))
@@ -347,7 +341,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     `algebra.key_decayed_output`). Where the write gate takes the keys' side (`Call.gated_keys`) the scores'
     columns take `beta` `[HV, R]` before they are rounded, and a `skip` `[HV]` adds `D v` from the values the
     step holds (there the corrected ones). A `normed` call's rows leave through its row hook, its `sides`
-    laid over the output's `[R, HV * Dv]` as their axes say (`_normed_step`, `_normed_layout`). The memories
+    laid over the output's `[R, HV * Dv]` as their axes say (`_normed_step`, `_normed_staging`). The memories
     `h` are read as `Call.entered` gives them: a limbed call's leading limb alone."""
     chunk = call.chunk
     assert skip is None or call.gated_keys, "a skip reads the values a call whose keys take the gate holds"
@@ -436,8 +430,8 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     # memory and local products: the model's.
     scored = 0 if call.per_key else 2 * chunk * chunk * width
     model = scored + 2 * chunk * (width + chunk) * value_width
-    staging, landing, out_type, sides = _normed_layout(
-        normed, chunk, bv, value_width, staging, {"out": ((chunk, bv), out_dtype)}, out_type, sides)
+    staging = _normed_staging(normed, chunk, bv, value_width, staging)
+    landing = {"out": ((chunk, bv), out_dtype)}
     swizzle = None if call.per_key else _output_swizzle(call, bv, staging, landing, normed=normed is not None)
     keys = None if swizzle is None else {f"keys{p}": swizzle for p in range(call.given.parts)}
     # Its kernel named `recurrence_output` as the profiles and the gate know it (`launch_kernel` names a
