@@ -1636,12 +1636,12 @@ def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.Bound
 
 def _stored(path: str) -> list:
     """The entries of the store at `path`, as JSON; none where it is missing or no store."""
-    if not os.path.exists(path):
-        return []
     try:
         with open(path) as file:
             return list(json.load(file)["data"])
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+    except FileNotFoundError:
+        return []
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
         _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s", path, error)
         return []
 
@@ -1724,15 +1724,16 @@ def _stored_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, va
     names another compilation cache reads that one's) and decode it."""
     path = _verdicts_path(target)
     batch = _CHOICE_BATCH.get() if sealed else None
-    found = None if batch is None else batch.get((target, path), {}).get(key)
-    if found is None:
-        with _LOADING:
-            if path not in cache:
-                cache[path] = _indexed_entries(_stored(path), key_field, value_field)
-            found = cache[path].get(key)
-    if found is None:
-        return None
+    queued = None if batch is None else batch.get((target, path))
+    found = None if queued is None else queued.get(key)
     try:
+        if found is None:
+            with _LOADING:
+                if path not in cache:
+                    cache[path] = _indexed_entries(_stored(path), key_field, value_field)
+                found = cache[path].get(key)
+        if found is None:
+            return None
         if sealed:
             match found:
                 case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
@@ -1740,7 +1741,7 @@ def _stored_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, va
                 case _:
                     raise Unreadable("the sealed choice does not match its key and payload")
         return decoded(found)
-    except (Unreadable, RecursionError) as unread:
+    except (OSError, Unreadable, RecursionError) as unread:
         _log.warning("a %s stored for %s is not this checkout's, so its launch runs again: %s",
                      label, target, unread)
         return None

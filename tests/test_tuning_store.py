@@ -827,15 +827,16 @@ def test_a_stored_route_choice_keeps_its_string_enum_type():
 
 def test_nested_choice_writes_share_one_store_batch(tmp_path):
     path = tmp_path / "certified sm90.json"
-    with tuning.verdicts_kept_in(tmp_path), tuning.storing_choices():
-        tuning.store_choice("sm90", "first", (32, 64))
+    with tuning.verdicts_kept_in(tmp_path):
         with tuning.storing_choices():
-            tuning.store_choice("sm90", "second", (64, 64))
-        assert tuning.stored_choice("sm90", "first") == (32, 64)
-        assert not path.exists()
+            tuning.store_choice("sm90", "first", (32, 64))
+            with tuning.storing_choices():
+                tuning.store_choice("sm90", "second", (64, 64))
+            assert tuning.stored_choice("sm90", "first") == (32, 64)
+            assert not path.exists()
+        assert tuning.stored_choice("sm90", "second") == (64, 64)
     entries = json.loads(path.read_text())["data"]
     assert {entry["priced"] for entry in entries} == {"first", "second"}
-    assert tuning.stored_choice("sm90", "second") == (64, 64)
 
 
 def test_a_module_level_hook_round_trips_and_any_other_callable_is_refused():

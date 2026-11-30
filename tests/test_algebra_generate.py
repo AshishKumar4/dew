@@ -275,7 +275,9 @@ def test_a_span_kept_from_an_earlier_search_is_shared_at_a_shorter_width():
         return sum(isinstance(statement, printed.Binding) for body in bodies.values()
                    for statement in body.statements)
 
-    assert emitted_bindings(factored) < emitted_bindings(sources)
+    separate = (_component_sharing.shared({name: body for name, body in sources.items() if name.startswith(kind)})
+                for kind in ("eight", "twenty"))
+    assert emitted_bindings(factored) < sum(map(emitted_bindings, separate))
     rendered = "\n\n".join(body.render(key) for key, body in factored.items())
     value = np.linspace(-2.0, 2.0, shape.size, dtype=np.float32)
     for name, run in programs.items():
