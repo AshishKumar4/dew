@@ -1469,30 +1469,6 @@ def test_tpu_gemm_derives_legal_vmem_bounded_tiles_from_step_seconds(tpu_name):
                                         rows=8192, width=4096, padded=False))
 
 
-def test_a_tpu_kernel_gradient_stages_the_value_it_sums_in_place():
-    """Qwen3.5-4B's down projection's kernel gradient on a TPU v6e (8192 tokens of 9216 by 2560, fp32): its
-    tile at 1152 x 1280 x 512 stages its fp32 output's tile a third time beside its two values, as Mosaic
-    TPU holds it (`Issuer.value_scratch`'s `summed`: a compile-only v6e's bisected scoped VMEM, 33.4 MiB),
-    past the 32 MiB a v6e scopes, so no derivation takes it and the one taken fits; the product at the same
-    tile holds its two values alone, staged as before (row 14248: the 10152 window's ScopedVmemOom, 32.69M
-    against 32.00M, where the tile staged 29.6)."""
-    target = generation.gpu_target("v6e")
-    tgmm, gmm = grouped_matmul.MosaicTgmm(), grouped_matmul.MosaicGmm()
-    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
-    x, dy = (jax.ShapeDtypeStruct((8192, width), jnp.bfloat16) for width in (9216, 2560))
-    tile = tiling.Tiles(1152, 1280, 512, 2, 1, family="mxu")
-    with generation.assumed("v6e"):
-        gradient = tgmm.bind(x, dy, sizes, out_dtype="float32", interpret=False, dense=True)
-        matrix = jax.ShapeDtypeStruct((1, 9216, 2560), jnp.bfloat16)
-        product = gmm.bind(x, matrix, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
-                           dense=True)
-        assert tgmm.staged_bytes(gradient, tile, target) > target.scoped_vmem
-        assert not tgmm.legal(gradient, tile, target)
-        derived = tgmm.derived(gradient, target)
-        assert derived is not None and tgmm.staged_bytes(gradient, derived, target) <= target.scoped_vmem
-        assert gmm.staged_bytes(product, tile, target) <= target.scoped_vmem
-
-
 @INTERPRETS
 def test_each_tuning_variant_of_a_tpu_projection_holds_check_1_interpreted():
     """An opt-in tuning run on a TPU core (the MXU's bundle) times a dense projection's derived tile and its

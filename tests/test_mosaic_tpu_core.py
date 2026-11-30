@@ -2,6 +2,7 @@
 adds into one ref in turn, its plans within its scoped VMEM and the GEMM template's kernel bodies on its
 bundle, interpreted on the host's CPU and lowered for a TPU v5e on any host."""
 
+import dataclasses
 import functools
 
 import jax
@@ -98,9 +99,10 @@ def test_a_tpu_cores_programs_add_into_an_in_place_ref_in_turn():
 
 def _gemm_on_a_tpu_core():
     """The GEMM template's kernel bodies on a TPU core's bundle (`mosaic_tpu.MXU`), each `(call, operands,
-    expected)` at small integers, so each product is exact in fp32: a dense forward with a bias epilogue,
-    the grouped forward (three groups, one empty, rows past the routed ones zero) with its matrices stored
-    as they come and transposed, and the grouped kernel gradient."""
+    expected)` at small integers, so each product is exact in fp32: a dense forward with a bias epilogue, its
+    tiles whole and its last partial (256 rows over 384, stored through a window read back), the grouped
+    forward (three groups, one empty, rows past the routed ones zero) with its matrices stored as they come
+    and transposed, and the grouped kernel gradient."""
     from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 
     rows, depth, width = 384, 512, 256
@@ -120,6 +122,9 @@ def _gemm_on_a_tpu_core():
                                          epilogue=lambda acc, b: acc + b[None, :], epilogue_operands=(bias,),
                                          epilogue_axes=(("columns",),)),
                        (x, w[:1], None), xf @ wf[0] + np.asarray(bias)[None, :]),
+        "dense partial": (functools.partial(mosaic_gpu.gmm, tiles=dataclasses.replace(tiles, block_m=256),
+                                            transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=1,
+                                            dense=True), (x, w[:1], None), xf @ wf[0]),
         "grouped": (functools.partial(grouped, transpose_rhs=False), (x, w, sizes), routed),
         "grouped transposed": (functools.partial(grouped, transpose_rhs=True),
                                (x, np.swapaxes(w, 1, 2), sizes), routed),
@@ -158,7 +163,8 @@ def test_a_tpu_launch_plans_one_program_within_its_cores_scoped_vmem():
         assert resources.plan([launch(target.scoped_vmem, signalled=True)], family, target) is None
 
 
-@pytest.mark.parametrize("case", ["dense bias", "grouped", "grouped transposed", "kernel gradient"])
+@pytest.mark.parametrize("case", ["dense bias", "dense partial", "grouped", "grouped transposed",
+                                  "kernel gradient"])
 def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
     """Interpreted on any host, each of the GEMM template's kernel bodies on a TPU core's bundle gives its
     product exactly, and it lowers for a TPU v5e, its devices abstract. Interpreted on the host's CPU
@@ -169,3 +175,17 @@ def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
     abstract = [None if each is None else jax.ShapeDtypeStruct(each.shape, each.dtype) for each in operands]
     with on_a_v5e():
         jax.jit(call).trace(*abstract).lower(lowering_platforms=("tpu",))
+
+
+def test_a_tpu_cores_kernel_gradient_refuses_an_output_off_its_layouts_tiles():
+    """A kernel gradient on a TPU core's bundle whose bf16 output's 136 rows are no whole 16-row tiles of its
+    layout is refused as it traces: its last tile's window, shifted back to the output's end, would start off
+    them and its merge read the wrong rows (theme 40's review). A launch's outputs are whole tiles of it
+    (`MosaicTgmm`'s depth padded to whole tiles, `gemm.row_tiles.output_rows`)."""
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+
+    x, dy = jnp.zeros((256, 136), jnp.bfloat16), jnp.zeros((256, 128), jnp.bfloat16)
+    tiles = tiling.Tiles(128, 128, 128, 2, 1, family="mxu")
+    with on_the_host(), pytest.raises(ValueError):
+        mosaic_gpu.tgmm(x, dy, np.asarray([256], np.int32), tiles=tiles, out_dtype=jnp.bfloat16,
+                        multiprocessors=1, interpret=True)

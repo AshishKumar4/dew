@@ -79,9 +79,7 @@ def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
     from dew.nn import sharding
     from dew.nn.kernels.generation import linear_map
 
-    moving = sharding.varying_like(d_logits, probability)
-    placed = sharding.explicit_placement(jax.typeof(probability))
-    moving = moving if placed is None else jax.sharding.reshard(moving, placed)
+    moving = sharding.placed_like(sharding.varying_like(d_logits, probability), probability)
     return linear_map(_softmax_moved, _softmax_moved, probability, moving)
 
 

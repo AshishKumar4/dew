@@ -9,12 +9,11 @@ import functools
 import json
 from pathlib import Path
 
-import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from diffusion_support import SourceOracle, relative_gap, source_final, source_walked, walk
+from diffusion_support import SourceOracle, ZeroEndpoint, relative_gap, source_final, source_walked, walk
 from float64_replay import float64_replay
 from reference_error import (
     as_given,
@@ -23,6 +22,7 @@ from reference_error import (
     assert_computes_the_oracle,
     declared_seeds,
     distance,
+    equations,
     indexed_recording,
     recording,
     without_ynn,
@@ -352,13 +352,16 @@ def test_a_brownian_walk_over_a_repeated_level_stays_put_there():
 
 
 
-def test_a_brownian_walks_derivative_in_its_first_time_reads_its_paths_slope():
+@pytest.mark.parametrize("share", [0.7, 1.0], ids=["inside", "top"])
+def test_a_brownian_walks_derivative_in_its_first_time_reads_its_paths_slope(share):
     """A `DPMSolverSDE` walk over a traced grid, its state made over the grid's values (`initial=`), moves
     with its first time as its path does there: one step from x_T = 0 under a clean prediction of zero is the
     path's increment over the step, normalized and scaled by its ancestral noise, (W(e) - W(s)) /
     sqrt(s - e) up(s, e) (the step's middle reads a zero prediction), whose derivative in s reads W's slope,
     the finest cell's of a bridge two levels deep, s inside one (the review of train 1529's fix-forwards:
-    the start's value, made from the grid's values, moved with no time)."""
+    the start's value, made from the grid's values, moved with no time) or at the bridge's top, where a walk
+    from the schedule's first time starts and a descent's clip to the interval splits its slope in half
+    (train 1534's F4: the slope its state held there was the whole, twice the path's)."""
     from dew.diffusion.schedules.common import ancestral_step
     from dew.sampling.solvers.brownian import _Brownian, _brownian_walk
 
@@ -367,11 +370,11 @@ def test_a_brownian_walks_derivative_in_its_first_time_reads_its_paths_slope():
         process = Process(schedule, DirectPredictionTransform())
         solver = DPMSolverSDE(depth=2, seed=3)
         x = jnp.zeros((1, 2), jnp.float64)
-        first, last = (jnp.asarray(share * schedule.T, jnp.float64) for share in (0.7, 0.4))
+        first, last = (jnp.asarray(at * schedule.T, jnp.float64) for at in (share, 0.4))
         initial = solver.init(x, np.asarray([first, last]), process, key=jax.random.key(0))
 
         def walked(start):
-            return sample(process.denoiser(Still(), {}, {}), x, solver=solver, key=jax.random.key(0),
+            return sample(process.denoiser(ZeroEndpoint(), {}, {}), x, solver=solver, key=jax.random.key(0),
                           times=jnp.stack([start, last]), initial=initial, final_denoise=False)
 
         def stepped(start):
@@ -386,6 +389,35 @@ def test_a_brownian_walks_derivative_in_its_first_time_reads_its_paths_slope():
                                roundings=64)
 
 
+def test_a_brownian_paths_slope_is_the_derivative_a_descent_to_its_point_reads():
+    """The slope a walk holds where it stands (`_path`) is the path's derivative a descent to that point
+    reads (`_brownian_walk`, its clip to the bridge's interval differentiated as JAX differentiates it):
+    inside the bridge, at its two ends, where the clip splits it in half, and past them, where the path holds
+    its end's value (train 1534's F4: at the ends the whole slope, twice the descent's). Over [0.5, 4.5] two
+    levels deep a cell is one wide, so each form is its cell's difference times an exact power of two."""
+    from dew.sampling.solvers.brownian import _Brownian, _brownian_walk, _path
+
+    bridge = _Brownian(jax.random.PRNGKey(3), jnp.float32(0.5), jnp.float32(4.5))
+    for point in (0.5, 1.75, 4.5, 5.0):
+        at = jnp.float32(point)
+        (_,), (slope,) = _path(bridge, (at,), (1, 2), 2)
+        _, descended = jax.jvp(lambda at: _brownian_walk(bridge, at, (1, 2), 2), (at,), (jnp.ones_like(at),))
+        np.testing.assert_array_equal(np.asarray(slope), np.asarray(descended), err_msg=f"at {point}")
+
+
+def test_a_brownian_walks_state_over_a_grid_of_one_point_draws_nothing():
+    """A `DPMSolverSDE` walk over a grid of one point takes no step, so its state (`init`), a one-step image
+    task's made as a program of its own, draws none of its bridge: no random bits in its program, where it
+    drew the whole bridge's descent for a state its walk ignores (train 1534's F8)."""
+    schedule = KarrasVENoiseScheduler(sigma_min=0.5, sigma_max=4.5, rho=1.0)
+    process = Process(schedule, DirectPredictionTransform())
+    x, times = jnp.zeros((1, 2), jnp.float32), jnp.asarray([0.7 * schedule.T], jnp.float32)
+    made = jax.make_jaxpr(lambda key: DPMSolverSDE().init(x, times, process, key=key))(jax.random.key(0))
+    # Every equation its program runs, its called programs' among them (`reference_error.equations`).
+    drawn = [equation for equation in equations(made) if equation.primitive.name == "random_bits"]
+    assert drawn == [], made
+
+
 def test_a_brownian_walk_over_a_narrow_interval_draws_finite_samples():
     """A float32 `DPMSolverSDE` walk between sigmas of 2^-110 and 2^-109, its bridge 24 levels deep, draws
     finite samples: the path's slope where the walk stands is its finest cell's, of a Brownian difference's
@@ -395,17 +427,9 @@ def test_a_brownian_walk_over_a_narrow_interval_draws_finite_samples():
     schedule = KarrasVENoiseScheduler(sigma_min=2.0 ** -110, sigma_max=2.0 ** -109, rho=1.0)
     process = Process(schedule, DirectPredictionTransform())
     times = jnp.asarray([0.7 * schedule.T, 0.4 * schedule.T], jnp.float32)
-    walked = sample(process.denoiser(Still(), {}, {}), jnp.zeros((1, 2), jnp.float32),
+    walked = sample(process.denoiser(ZeroEndpoint(), {}, {}), jnp.zeros((1, 2), jnp.float32),
                     solver=DPMSolverSDE(seed=3), key=jax.random.key(0), times=times, final_denoise=False)
     assert np.all(np.isfinite(np.asarray(walked))), walked
-
-
-class Still(nn.Module):
-    """A model predicting zero, whatever it is handed: a walk's steps are its noise's alone."""
-
-    @nn.compact
-    def __call__(self, x, temb):
-        return jnp.zeros_like(x)
 
 
 BROWNIAN_SEEDS = 8
