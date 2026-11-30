@@ -921,14 +921,15 @@ def test_an_accumulator_a_scope_returns_as_it_was_given_is_held_once():
 
             def scope(acc):
                 def step(index, carry):
-                    held = pl.run_scoped(lambda _: acc, plgpu.SMEM((8,), jnp.float32)) if scoped else acc
+                    held = (swizzling.run_scoped(lambda _: acc, plgpu.SMEM((8,), jnp.float32)) if scoped
+                            else acc)
                     plgpu.wgmma(held, a, b)
                     plgpu.wgmma_wait(0)
                     return carry
 
                 lax.fori_loop(0, lax.axis_index("wg") + 2, step, 0)
 
-            pl.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
+            swizzling.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
 
         kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
             plgpu.SMEM((64, 64), jnp.bfloat16, transforms=_SWIZZLED),
