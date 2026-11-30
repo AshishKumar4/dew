@@ -655,6 +655,63 @@ def test_a_walks_end_trips_count_as_many_as_each_program_walks():
     assert [emission.launch_work(kernel, Stated(steps=steps)).exponentials for steps in (4, 1)] == [256, 0]
 
 
+def test_a_segments_ends_count_at_the_trips_its_own_share_walks():
+    """A walk of two segments, a loop each, whose every step but its first and its last takes a row's
+    exponentials: stated two steps a program, a step each segment (`Stated.segments`), each loop's one trip
+    takes none, where both loops' first and last trips' corrections at the walk's two steps priced -256
+    (Train 1536's review, F3); at eight steps, four a segment, each loop's middle two, 512."""
+    def body(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def walk(trips):
+            def step(index, carry):
+                index = mosaic.step_index(index)
+                pl.when(~(index == 0) & (index + 1 < trips))(
+                    lambda: staged.__setitem__(..., jnp.exp(staged[...])))
+                return carry
+
+            lax.fori_loop(0, trips, step, 0)
+
+        walk(trips)
+        walk(trips)
+        _stored(staged, out)
+
+    kernel = _row_kernel(body)
+    assert [emission.launch_work(kernel, Stated(steps=steps, segments=(0.5, 0.5))).exponentials
+            for steps in (2, 8)] == [0, 512]
+
+
+def test_a_data_decided_arms_of_as_many_walk_loops_keep_their_segments():
+    """Under a conditional its data decides, arms each walking two loops (a causal walk's whole tiles, then
+    its masked ones) walk them loop by loop, so a launch stating its walk's two segments takes each at its
+    share: one exponential a row a step in the first and two in the second, at shares of three quarters and
+    a quarter, 1.25 rows a step (Train 1536's review, F4: folded to one walk, its two segments refused)."""
+    def armed(row, out, staged, barrier):
+        _read(row, staged, barrier)
+        trips = staged[0].astype(jnp.int32)
+
+        def walked(times):
+            def step(index, carry):
+                mosaic.step_index(index)
+                for _ in range(times):
+                    staged[...] = jnp.exp(staged[...])
+                return carry
+
+            lax.fori_loop(0, trips, step, 0)
+
+        def both(scale):
+            walked(1)
+            walked(2)
+            staged[0] = staged[0] * scale
+
+        lax.cond(staged[1] > 0, functools.partial(both, 2.0), functools.partial(both, 3.0))
+        _stored(staged, out)
+
+    work = emission.launch_work(_row_kernel(armed), Stated(steps=4, segments=(0.75, 0.25)))
+    assert work.exponentials == 4 * 1.25 * 128
+
+
 def test_a_walks_ends_ride_with_their_own_work_where_its_trips_are_not_its_steps():
     """A walk's end work where its trips are not each a step (a last trip marking none, its exponentials
     there alone, its trips one past its steps): a walk of one marked step, two trips, takes its last trip's
