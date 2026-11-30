@@ -448,7 +448,11 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
             lowered = lowered_for(fn, args, generation, expected)
     except Exception as error:  # A case that does not lower is its own failure.
         if "Expected slice start" in str(error):
-            raise
+            import traceback
+            lines = traceback.extract_tb(error.__traceback__)
+            origin = " > ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+                                for frame in lines if "/src/dew/" in frame.filename or "mosaic_gpu" in frame.filename)
+            raise ValueError(f"{error}\n{origin}") from None
         # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a Triton kernel does.
         refused = MOSAIC_REFUSED.search(str(error))
         if refused is None:
