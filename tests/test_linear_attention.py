@@ -31,7 +31,8 @@ from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, wi
 from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation, recurrence as kernel
-from dew.nn.kernels.recurrence_chunk import CHUNK_SIZE, Tiles, chunk_gated_delta_rule, fla_rule, xla_mainloop
+from dew.nn.kernels.recurrence import CHUNK_SIZE
+from dew.nn.kernels.recurrence_chunk import Tiles, chunk_gated_delta_rule, fla_rule, xla_mainloop
 from dew.nn.linear import (
     GatedDeltaNet,
     _masked_conv1d,
