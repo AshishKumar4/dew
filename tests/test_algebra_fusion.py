@@ -868,6 +868,8 @@ def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes():
     args = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
     body = jax.make_jaxpr(projection)(*args)
     second_rung = body.replace(jaxpr=body.jaxpr)
+    known = terms.body_key(body)
+    assert known is not None
 
     def lower(traced, route):
         index = fusion.Index(traced)
@@ -879,18 +881,17 @@ def test_a_fit_shares_typed_analysis_but_reconsiders_each_rungs_routes():
 
     with generation.assumed("sm90"):
         with fusion.fit_analysis():
+            assert terms.body_key(body) is terms.body_key(second_rung) is known
             first, regions, ranges = lower(body, "mosaic")
             declined, again, proofs = lower(second_rung, "xla")
             assert first and not declined and again is regions and proofs is ranges
-            key = terms.body_key(body)
-            assert key is not None and terms.body_key(second_rung) is key
             other = jax.make_jaxpr(lambda x, w: projection(x, w))(*args)
             (region,) = fusion.regions(fusion.Index(other))
             assert region.outputs == tuple(other.outvars) and region.outputs != regions[0].outputs
 
             transient = body.jaxpr.replace()
             gone = weakref.ref(transient)
-            fusion.regions(fusion.Index(body.replace(jaxpr=transient)))
+            fusion.regions(fusion.Index(transient))
             del transient
             assert gone() is None
         with fusion.fit_analysis():
