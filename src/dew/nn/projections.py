@@ -138,13 +138,16 @@ def _selected_alike(spec: Quantization | None, group: ProjectionGroup,
                for site in sites)
 
 
-def _projection_groups(model: nn.Module, variables: dict) -> tuple[ProjectionGroup, ...]:
-    """`projection_groups` over a tree of plain dicts, which reading costs no copy."""
+def _projection_groups(model: nn.Module, variables: dict, *, banks: bool = False
+                       ) -> tuple[ProjectionGroup, ...]:
+    """`projection_groups` over a tree of plain dicts, which reading costs no copy; with `banks`, of the runs
+    it holds stacked by stage alone, no other group's values read."""
     if not _declares(model):
         return ()
     spec = _quantization(model)
     return tuple(group for group, sites in _declared_sites(model, variables)
-                 if _concatenates(variables, group) and _selected_alike(spec, group, sites))
+                 if (not banks or 'stages' in group.path) and _concatenates(variables, group)
+                 and _selected_alike(spec, group, sites))
 
 
 def _declared(model: Serving, variables: Variables) -> tuple[ProjectionGroup, ...]:
@@ -360,17 +363,18 @@ def _packed_leaf(leaves: Sequence[_Array | jax.ShapeDtypeStruct],
     return join(arrays)
 
 
-def pending(model: nn.Module, variables: Variables) -> tuple[ProjectionGroup, ...]:
+def pending(model: nn.Module, variables: Variables, *, banks: bool = False) -> tuple[ProjectionGroup, ...]:
     """The groups `model` reads packed that `variables` hold unpacked and can pack
     (`projection_groups`), compared on these concrete values: what a generation over a borrowed
     tree, a live objective's, packs inside its compiled call (`packed_in_call`), in the form that call
     packs it in (`_unstaged`): a store stacked over a pipeline's stages, which the call cuts onto its
     layers first, compared as that cut, by its shapes alone (the call lays the packed leaves out); a
-    store held as one stage's scan reads it, at its runs' banks (`layer_names.held_at`)."""
+    store held as one stage's scan reads it, at its runs' banks (`layer_names.held_at`). With `banks`,
+    the groups of its runs' banks alone (`packed_owned`'s)."""
     variables = unfreeze(dict(variables))
     if _cut(variables):
         variables = unfreeze(dict(jax.eval_shape(functools.partial(_unstaged, model), variables)))
-    return tuple(group for group in _projection_groups(model, variables)
+    return tuple(group for group in _projection_groups(model, variables, banks=banks)
                  if group.packed not in _node(variables, "params", group.path))
 
 
@@ -415,7 +419,7 @@ def packed_owned(model: nn.Module, variables: Variables, *, banks: bool = False)
     once; a layer held apart keeps the arrays it borrows, which a call packs (`pending`). A text task's
     load stacks its runs after (`staged_owned`)."""
     whole = thaw(variables)
-    groups = tuple(group for group in pending(model, whole) if not banks or 'stages' in group.path)
+    groups = pending(model, whole, banks=banks)
     frozen, flags = _frozen_packed(_frozen_leaves(variables), whole, groups)
     return _held_apart(_joined(whole, groups, _handed_over), frozen, {**_flags(variables), **flags})
 
@@ -433,7 +437,7 @@ def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables 
     held by a layer's paths; a task reads its tree whole (`thaw`) and stacks that."""
     from dew.nn.backbones.layer_names import materialized, scanned_store, stacked_rows
 
-    if _frozen_leaves(variables) or _flagged(variables):
+    if training_split(variables):
         return materialized(variables)
     kept = frozenset() if borrowed is None else frozenset(map(id, jax.tree.leaves(borrowed)))
 
@@ -442,6 +446,13 @@ def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables 
         return stacked_rows(rows, shape) if borrows else _handed_rows(rows, shape)
 
     return materialized(scanned_store(model, variables, stack=stack))
+
+
+def training_split(variables: Variables) -> bool:
+    """Whether `variables` are a tree split for training (`dew.batch.freeze`, `PACKED_FROZEN`'s flags): its
+    frozen members and their flags held by a layer's paths, which a run's bank would not keep, so it stays
+    on its layers (`staged_owned`, `dew.inference.tasks.resident`)."""
+    return bool(_frozen_leaves(variables) or _flagged(variables))
 
 
 def _held_packed(model: nn.Module, variables: Variables) -> tuple[ProjectionGroup, ...]:
