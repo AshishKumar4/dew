@@ -44,7 +44,8 @@ from dew.nn.dense import Dense, watched_or_owned
 from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .kernels import recurrence
-from .kernels.recurrence_chunk import CHUNK_SIZE, Chunk, chunk, chunk_gated_delta_rule, kernel_routed
+from .kernels.recurrence import CHUNK_SIZE
+from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
 from .kv_cache import Opened, compute_dtype
 from .linear import (
     DepthwiseConv1d,

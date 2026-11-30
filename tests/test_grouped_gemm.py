@@ -27,6 +27,7 @@ from reference_error import assert_as_exact, equations, with_gradients
 
 from dew.nn.kernels import (
     gemm,
+    gemm_route,
     generation,
     grouped_cutlass,
     grouped_launch,
@@ -595,8 +596,8 @@ def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain
                for d, m in zip(cotangents, (first, second), strict=True))
     for generation_name in ("sm90", "sm80"):
         with generation.assumed(generation_name):
-            assert gemm._keeps_launch(cotangents[1], second, sizes, gemm._added, (prior,), (jnp.bfloat16,),
-                                      (jnp.bfloat16,), options), generation_name
+            assert gemm_route._keeps_launch(cotangents[1], second, sizes, gemm._added, (prior,),
+                                            (jnp.bfloat16,), (jnp.bfloat16,), options), generation_name
         # Interpreted on the host's CPU, whatever GPU it has (row 7130).
         with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
               jax.default_device(jax.devices("cpu")[0])):

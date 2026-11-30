@@ -658,7 +658,7 @@ def _chained_overflow(dtype=jnp.bfloat16) -> tuple:
 def _chained_gradient(interpret: bool = False) -> Callable:
     """The rows' gradient through three projections side by side (`gemm.gemm`'s `beside`), the template
     named: a function of the rows, the query's, key's and value's matrices and their cotangents, its input
-    gradient's products one chained call where a launch takes it (`gemm._one_launch`, `_chained_taken`),
+    gradient's products one chained call where a launch takes it (`gemm_route._one_launch`, `_chained_taken`),
     interpreted where `interpret` asks on a CPU."""
     def chained(x, wq, wk, wv, dq, dk, dv):
         def projected(x):
@@ -685,8 +685,8 @@ def _chained_taken() -> Iterator[None]:
     """Within the block, the launches its gradient arms bind recorded (`tuning.seen`: where a GPU tier's
     prepare traces them in its target's scope, and where its run replays the records of the programs it
     prepared, `truths_ahead.CompiledTruths.ran`), their input gradient's products one chained call
-    (`gemm._one_launch`), not the products apart, on leaving it (base review d0bc7dee6 F2; 68e1f210f F1: a
-    trace before the prepare's scope saw no GPU generation)."""
+    (`gemm_route._one_launch`), not the products apart, on leaving it (base review d0bc7dee6 F2; 68e1f210f
+    F1: a trace before the prepare's scope saw no GPU generation)."""
     from dew.nn.kernels import tuning
 
     with tuning.seen() as launches:
@@ -730,7 +730,7 @@ def _chained_draw(case: str):
 
 def a_chained_input_gradient_holds_check_1(case: str, interpret: bool = False) -> None:
     """Three projections side by side (`gemm.gemm`'s `beside`), their input gradient one launch over their
-    joined depths (`gemm._one_launch`, the template named), on par from float64 with the plain program's
+    joined depths (`gemm_route._one_launch`, the template named), on par from float64 with the plain program's
     (each projection apart, its cotangent through its matrix, their products added in its reverse pass's
     order: XLA's), over `CHAINED_CASES`' draws (check 1; base review c3b97e20f F7): on this GPU (the GEMM
     flows' Hopper and Blackwell cells), or interpreted (`interpret`). The chained launch's contract is a
@@ -872,8 +872,8 @@ def test_a_ping_pong_chained_launch_flags_its_tiles():
 
 
 def _chained_bound(depths: tuple, *, groups: int = 2, features: int = FEATURES, rows: int = 256):
-    """A grouped bf16 input gradient's chained call (`gemm._one_launch`'s chained binding) of products of
-    `depths`, in walk order: each its cotangent `[rows, depth]` by its matrix `[groups, features, depth]`,
+    """A grouped bf16 input gradient's chained call (`gemm_route._one_launch`'s chained binding) of products
+    of `depths`, in walk order: each its cotangent `[rows, depth]` by its matrix `[groups, features, depth]`,
     transposed."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     first, *rest = depths
