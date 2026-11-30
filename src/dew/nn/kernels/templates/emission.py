@@ -406,8 +406,9 @@ _ALIASES = frozenset({pjit.reshard_p, jax_core.pvary_p, jax_core.reduced_vary_ca
 a reshard of a manual value, a barrier that orders and keeps its values): a live set holds one array for
 both (`_Counting.run`; row 14187: a forward's scores and their reshard read as two 64-register arrays)."""
 
-_CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.wgmma_wait_p,
-                       gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p, gpu.commit_smem_p})
+_CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p,
+                       gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p,
+                       gpu.commit_smem_p})
 """Synchronization that moves and computes nothing whose lowering issues instructions its architecture states
 (`Control`, `_Counting.controlled`): its waits, arrivals, product waits and accumulator reads and stores, and
 fences of shared memory."""
@@ -979,6 +980,10 @@ class _Counting:
                      + params["dst_transforms_treedef"].num_leaves)
             named = _slot(equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
             self.slots.setdefault(barrier(2), set()).add(named)
+        elif primitive is gpu.barrier_arrive_and_wait_p:
+            # A named hardware barrier's rendezvous (`plgpu.CtaBarrier`): every arriving warpgroup's work
+            # before it, one barrier in the chain.
+            self.add(Work(chains=(Chain(barriers=1),)))
         elif primitive is gpu.barrier_wait_p:
             landed = self.landing.pop(barrier(0), None)
             waited = _slot(equation.invars[1:1 + equation.params["transforms_treedef"].num_leaves])
@@ -1274,6 +1279,8 @@ class _Counting:
         if primitive is gpu.barrier_wait_p:
             issued = control.wait + (control.turn if self.picked(equation.invars[1:]) else 0.0)
         elif primitive is gpu.barrier_arrive_p:
+            issued = control.arrival
+        elif primitive is gpu.barrier_arrive_and_wait_p:
             issued = control.arrival
         elif primitive in (gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p):
             issued = control.retire
