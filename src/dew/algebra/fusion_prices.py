@@ -65,8 +65,6 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
         return (_code.provenance_code(__name__, None), "fusion-region-price", _tokamax_code(),
                 _structure(index, region, identity), run, _target(target))
 
-    if _cache.ALGEBRA.value.checked:
-        return None
     try:
         # This is evaluated lazily by the store only when the installation is sealed.
         return report._sealed_key(stated)
@@ -172,7 +170,8 @@ def _data(value) -> str:
         elif isinstance(part, (list, tuple, set, frozenset)):
             pending.extend(part)
         elif dataclasses.is_dataclass(part) and not isinstance(part, type):
-            pending.extend(getattr(part, field.name) for field in dataclasses.fields(part) if hasattr(part, field.name))
+            fields = (field.name for field in dataclasses.fields(part))
+            pending.extend(getattr(part, name) for name in fields if hasattr(part, name))
     if (key := terms.plain_key(value)) is None:
         raise _Unstated
     return repr(key)

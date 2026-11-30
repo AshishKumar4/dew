@@ -1453,7 +1453,7 @@ def _given_tuple(given) -> tuple:
     return () if given is None else (given,) if isinstance(given, int | str) else tuple(given)
 
 
-type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
+type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, Hashable, tuple, bool]
 
 
 def trace_context() -> TraceContext:
@@ -1553,7 +1553,7 @@ def _price_context_from(trace: TraceContext) -> PriceContext | None:
                        for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
-                            tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
+                            _price_state(axes), assumed, selector, environ, deterministic)
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
         return None
@@ -1607,7 +1607,8 @@ def _price_mesh(mesh: jax.sharding.Mesh) -> tuple:
 
 
 def _price_device(device) -> tuple:
-    return ("device", device.platform, device.device_kind, device.process_index, device.id, deviceless(device))
+    location = device.platform, device.device_kind, device.process_index, device.id
+    return "device", *location, deviceless(device)
 
 
 def held_context() -> Hashable:
