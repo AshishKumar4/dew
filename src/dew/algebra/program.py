@@ -361,7 +361,7 @@ read first."""
 
 
 def structure_of(invars: Sequence[jcore.Var], eqns: Sequence[jcore.JaxprEqn],
-                 outvars: Sequence) -> Hashable:
+                 outvars: Sequence) -> tuple:
     """Structural key over `(invars, eqns, outvars)` without allocating a synthetic `Jaxpr`."""
     position = {var: index for index, var in enumerate(invars)}
 
