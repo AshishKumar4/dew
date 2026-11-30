@@ -20,6 +20,14 @@ import tier_wire
 
 # The lane's environment, before JAX reads it.
 os.environ.update(lane_environment.configured(os.environ))
+# Probe: record every step HLO pass before JAX initializes its backend.
+_probe_artifacts = os.environ.get("ARMADA_ARTIFACTS", ".")
+os.environ.pop("DEW_XLA_CACHE_URL", None)
+os.environ["DEW_TEST_NO_CACHE"] = "1"
+os.environ["XLA_FLAGS"] = (os.environ.get("XLA_FLAGS", "") + f" --xla_dump_to={_probe_artifacts}/xla"
+                           " --xla_dump_hlo_as_text --xla_dump_hlo_pass_re=.*"
+                           " --xla_dump_hlo_module_re=.*step.*").strip()
+
 import hypothesis
 import jax
 import pytest
