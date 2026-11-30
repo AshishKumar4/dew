@@ -175,10 +175,17 @@ fusions does not say whether this held. The census (`CENSUS`) compiles without i
 
 
 def switched_off() -> dict:
-    """WITHOUT_YNN and WITHOUT_FUSION, or none under the census (`CENSUS`), read when the gate compiles."""
+    """WITHOUT_YNN and WITHOUT_FUSION, or none under the census (`CENSUS`), read when the gate compiles: each
+    but an option the run's own XLA_FLAGS names (`dew._devices.run_flag`, which Dew's policy setting there,
+    `import dew`'s, is none of), as Dew's compile seam takes it (`options.compiler_options`), so an arm the
+    gate compiles and an arm of Dew's own programs (`dew_programs`) compile with the same options."""
+    from dew._devices import run_flag
     from dew.nn.kernels.options import merged
 
-    return {} if os.environ.get(CENSUS) else merged(WITHOUT_YNN, WITHOUT_FUSION)
+    if os.environ.get(CENSUS):
+        return {}
+    switch = merged(WITHOUT_YNN, WITHOUT_FUSION)
+    return {name: value for name, value in switch.items() if run_flag(name) is None}
 
 
 def without_ynn(fn, **jit_options):
@@ -209,17 +216,6 @@ def _run_as_is(compiled, own: Mapping | None):
     caller's `own` options kept for its twin as written (`with_own_options`)."""
     compiled.without_ynn = True
     return with_own_options(compiled, own)
-
-
-def fusions_kept(fn):
-    """`fn`, a Dew arm compiled as the switch compiled a paired arm before WITHOUT_FUSION joined it: on the
-    CPU lane without YNNPACK's fusions alone (WITHOUT_YNN), XLA:CPU's instruction fusion kept, and run as it
-    is (`without_ynn`'s mark). A stopgap for a site whose paired arms part further unfused, taken where the
-    site names the row that finds which program parts them; the switch holds every other site."""
-    from dew.nn.kernels.generation import placed_platform
-
-    options = WITHOUT_YNN if placed_platform() == "cpu" and not os.environ.get(CENSUS) else {}
-    return _run_as_is(jax.jit(fn, compiler_options=options or None), options)
 
 
 _OWN_OPTIONS: "weakref.WeakKeyDictionary[Callable, dict]" = weakref.WeakKeyDictionary()

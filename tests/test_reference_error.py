@@ -705,18 +705,24 @@ def test_an_arm_of_dew_programs_compiles_them_as_the_gate_compiles_its_other_arm
 
     mine, _ = _arms(programs, written)
     np.testing.assert_array_equal(mine(np.ones(3, np.float32)), 2 * np.ones(3, np.float32))
-    # The switch's options but those the run's own XLA flags set (`import dew` names YNNPACK's routes).
-    from dew._devices import xla_flag
+    # The switch's options, as the gate's other arm takes them (`switched_off`): `import dew`'s policy
+    # setting of YNNPACK's routes in XLA_FLAGS is no flag of the run's own (`dew._devices.run_flag`), so
+    # the seam keeps the switch's YNNPACK off whole, as the other arm's compile does.
+    from dew._devices import run_flag
 
-    held = {name: value for name, value in switched_off().items() if xla_flag(name) is None}
-    expected = held if jax.default_backend() == "cpu" else {}
+    expected = switched_off() if jax.default_backend() == "cpu" else {}
     assert seen == [expected] and options.compiler_options() == {}
+    if expected and run_flag("xla_cpu_experimental_ynn_fusion_type") is None:
+        assert expected["xla_cpu_experimental_ynn_fusion_type"] == "", expected
     mine, _ = _arms(programs, as_given(lambda x: np.asarray(x) * 2))
     mine(np.ones(3, np.float32))
     assert seen[-1] == {}
-    # A run naming no flag for the option takes the seam's; one naming it keeps its own.
+    # A run naming no flag for the option takes the seam's, as one holding Dew's policy setting does; one
+    # naming its own keeps it.
     monkeypatch.setenv("XLA_FLAGS", "")
     with options.compiled_with({"xla_cpu_experimental_ynn_fusion_type": ""}):
+        assert options.compiler_options() == {"xla_cpu_experimental_ynn_fusion_type": ""}
+        monkeypatch.setenv("XLA_FLAGS", "--xla_cpu_experimental_ynn_fusion_type=-individual_dot")
         assert options.compiler_options() == {"xla_cpu_experimental_ynn_fusion_type": ""}
         monkeypatch.setenv("XLA_FLAGS", "--xla_cpu_experimental_ynn_fusion_type=dot")
         assert options.compiler_options() == {}

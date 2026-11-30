@@ -32,7 +32,7 @@ from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
-from dew._devices import xla_flag
+from dew._devices import run_flag
 from dew._facts import Facts, stated, traced_fact
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import route_marks, withdrawn
@@ -74,10 +74,11 @@ def compiler_options() -> dict[str, Option]:
     """The XLA options a program Dew compiles takes beyond its target's (`report.targeted`, where a GEMM's
     backend is chosen from the program's own dots and the device it compiles for), for its
     `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, each but those the run's
-    XLA_FLAGS sets itself. JAX takes compiler options on a program's outermost jit alone, so a module's
-    own jitted method runs under the options of the program that calls it. It reads no device: a process
-    may form a program's options before it joins its peers (`jax.distributed.initialize`)."""
-    return merged(*({name: value for name, value in opened.items() if xla_flag(name) is None}
+    XLA_FLAGS sets itself (`run_flag`: Dew's own policy setting there none of them). JAX takes compiler
+    options on a program's outermost jit alone, so a module's own jitted method runs under the options of
+    the program that calls it. It reads no device: a process may form a program's options before it joins
+    its peers (`jax.distributed.initialize`)."""
+    return merged(*({name: value for name, value in opened.items() if run_flag(name) is None}
                      for opened in _COMPILED_WITH.get()))
 
 
