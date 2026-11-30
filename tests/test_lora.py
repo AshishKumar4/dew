@@ -38,7 +38,7 @@ from interop_support import (
     tiny_pipeline,
     transformers_arms,
 )
-from model_support import assert_forwards_alike, attending, flat_tree, unrolled
+from model_support import assert_forwards_alike, attending, compiled_apply, flat_tree, unrolled
 from reference_error import as_given, assert_as_exact, dew_programs, indexed_recording, recording, widened
 from run_kinds import stated
 from safetensors.numpy import load_file
