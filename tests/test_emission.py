@@ -407,6 +407,44 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
     assert compiles.count == 0, compiles.programs
 
 
+@pytest.mark.parametrize("named", [True, False], ids=["launch-named", "unnamed"])
+def test_a_kernel_its_launch_names_is_counted_once_a_target_however_often_it_traces(named):
+    """A kernel a launch names (`report.named` within its `launching`: its launch's digest in its name)
+    traced again, its launch built afresh as a program traced again builds it (a planner's next candidate, a
+    step retraced), reads the count its first trace made: its work the one count's (row 5556: a
+    delta-scanned plan counted the same launches 176 times, 60 s of its 868 s); counted for another
+    architecture, a count of its own. One no launch names (a test's, a tool's) is counted at each trace, its
+    works equal and apart."""
+    from dew.nn.kernels.templates import attention, report
+    from dew.nn.kernels.templates.attention_mosaic import MosaicForward, Tiles
+
+    name = None
+    if named:
+        op = MosaicForward()
+        q = jax.ShapeDtypeStruct((1, 16, 1, 16), jnp.bfloat16)
+        starts = jax.ShapeDtypeStruct((1, 16), jnp.int32)
+        bound = op.bind(q, q, q, starts, starts, None, None, (), (), None, residuals=attention.Kept.NONE,
+                        interpret=True)
+        with generation.assumed("sm90"), report.launching(op, bound, Tiles(16, 16, 2, 1, family="wgmma")):
+            name = report.named("counted_once")
+
+    def body(x_ref, o_ref):
+        o_ref[...] = jnp.exp(x_ref[...])
+
+    def work(target: str):
+        launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", kernel_name=name)
+        with generation.assumed(target):
+            traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=1, bytes_accessed=0)))(_ROW).jaxpr
+        (kernel,) = [equation for equation in programs.equations(traced)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel)
+
+    works = [work("sm90") for _ in range(3)]
+    assert all(each == works[0] for each in works)
+    assert len({id(each) for each in works}) == (1 if named else 3)
+    assert work("sm80") is not works[0]
+
+
 def test_a_launchs_cost_folds_a_bodys_64_bit_arithmetic_at_its_width():
     """A kernel whose body alone traces under x64 (its own `jax.enable_x64`), its warpgroup's index widened to
     int64 and 2**31 added: its launch's cost (`emission.costed`, folded outside that scope) folds the sum at
