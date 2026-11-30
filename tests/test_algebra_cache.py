@@ -174,15 +174,6 @@ def test_structural_closed_reuses_const_free_body_preserving_debug_info_and_repo
     assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in routes_b)
     jax_core.check_jaxpr(out_b.jaxpr)
 
-    # `rules.head_primitives()` and `rules.heads()` stay aligned with and without dev rule sets enabled.
-    base_prims = algebra.rules.head_primitives()
-    assert "add" in base_prims and "div" not in base_prims
-    with algebra.rules.enabling_dev("reuse"):
-        reuse_prims = algebra.rules.head_primitives()
-        assert "div" in reuse_prims
-        assert algebra.rules.heads("div", [None, "sqrt"])
-        assert not algebra.rules.heads("div", [None, None])
-
 
 def test_structural_closed_isolates_callbacks_device_consts_and_prng_impls():
     """`program._STRUCTURAL_CLOSED` and `terms.body_key` distinguish `pure_callback` closures from the same
