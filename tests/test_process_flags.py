@@ -395,3 +395,35 @@ def test_a_runs_flags_join_a_flags_file_xla_flags_names_and_xla_reads_both(tmp_p
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().splitlines()[-1] == "2"
     assert any(dumped.iterdir())
+
+
+UNBUDGETED_BY_IMPORT = """
+import json, os
+import dew
+from dew._devices import backend_option
+print(json.dumps([backend_option("xla_cpu_max_fusion_operands"), backend_option("-nvptx-prec-divf32"),
+                  os.environ.get("XLA_FLAGS", "")]))
+"""
+"""A fresh process importing Dew under the XLA_FLAGS and platforms it is given, then telling the CPU fusion
+operand budget and the GPU division XLA's backend options hold."""
+
+
+@pytest.mark.parametrize(("given", "platforms", "budget"), [
+    ("", "cpu", "0"), ("--xla_backend_extra_options=xla_cpu_max_fusion_operands=96", "cpu", "96"),
+    ("--xla_backend_extra_options=-nvptx-prec-divf32=1", "cpu", "0"), ("", "tpu,cpu", None)],
+    ids=["unnamed", "named-by-the-run", "another-option-named", "tpu"])
+def test_importing_dew_leaves_xla_cpus_fusions_unbudgeted_unless_the_run_names_one(given, platforms, budget):
+    """`import dew` holds XLA:CPU's loop fusions to no operand budget (`dew._devices.unbudget_cpu_fusion`): an
+    operand cap outside multi-output fusion split the sampler walk into 582 fusions recomputing their inputs
+    (train 1544). A budget the run names is kept, another backend option the run names leaves it to Dew (XLA
+    merges them all into one map), and a TPU's process gets none, its libtpu reading XLA_FLAGS too; the GPU
+    division the run named stays the run's."""
+    env = {**os.environ, "XLA_FLAGS": given, "JAX_PLATFORMS": platforms,
+           "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
+    done = subprocess.run([sys.executable, "-c", UNBUDGETED_BY_IMPORT], capture_output=True, text=True,
+                          env=env, cwd=ROOT, check=False)
+    assert done.returncode == 0, done.stderr
+    held, divided, flags = json.loads(done.stdout.strip().splitlines()[-1])
+    assert held == budget, flags
+    if "-nvptx-prec-divf32=1" in given:
+        assert divided == "1", flags
