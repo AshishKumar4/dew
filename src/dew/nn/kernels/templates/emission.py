@@ -119,6 +119,11 @@ class Emitted:
         """A tile's work, every warpgroup's (`Role.tiled`)."""
         return sum((role.tiled for role in self.roles), Work())
 
+    @property
+    def live(self) -> tuple[int, ...]:
+        """Each warpgroup's most registers a thread holds its values in at once (`Role.live`)."""
+        return tuple(role.live for role in self.roles)
+
     @functools.cached_property
     def ends(self) -> Work:
         """Its walks' first and last trips' work past two steady ones', every warpgroup's (`Role.ends`)."""
@@ -212,6 +217,10 @@ class Role:
     only: Work = dataclasses.field(default_factory=Work)
     """Its walks' one trip's work past a steady trip's (a range of one, `_ENDS`), a program's that walks one
     trip (`Emitted.ended`)."""
+    live: int = 0
+    """The most 32-bit registers a thread of it holds its body's values in at once (`_Counting.run`): its
+    arrays' at their layouts' registers, its warpgroup accumulators' (`_words`); none of what ptxas adds
+    (addresses, indices, temporaries)."""
     trips: tuple[float, float] | None = None
     """How its walks' trips follow from the steps a program walks, `(offset, per)`: `(steps - offset) / per`
     trips, its steady trip marking `per` steps and its first and last together `2 per + offset` (a walk of a
@@ -262,7 +271,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
             counting = _Counting(place, shared)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, counting.ends,
-                              counting.only, counting.trips))
+                              counting.only, counting.peak, counting.trips))
         return roles
 
     roles = counted()
@@ -621,6 +630,28 @@ def _bytes(aval) -> int:
     return _elements(aval) * jnp.dtype(aval.dtype).itemsize
 
 
+def _words(variable, laid: Mapping, threads: int) -> int:
+    """The 32-bit registers a thread of `threads` holds `variable` in: a warpgroup accumulator's fp32 share;
+    an array's vector registers at its layout (`laid`), each its vector's words, else its elements spread
+    over the threads; a scalar's its words; a ref in memory, a barrier or a token none."""
+    aval = variable.aval
+    if isinstance(aval, gpu_core.WGMMAAbstractAccumulatorRef):
+        return math.ceil(math.prod(aval.shape) * jnp.dtype(aval.dtype).itemsize / (4 * threads))
+    if not isinstance(aval, jax_core.ShapedArray) or jnp.issubdtype(aval.dtype, jax.dtypes.extended):
+        return 0
+    itemsize = jnp.dtype(aval.dtype).itemsize
+    if not aval.shape:
+        return max(1, itemsize // 4)
+    layout = laid.get(variable)
+    if isinstance(layout, fragments.TiledLayout | fragments.WGStridedFragLayout):
+        vectors = math.prod(layout.registers_shape(tuple(aval.shape)))
+        length = layout.vector_length if isinstance(layout, fragments.TiledLayout) else layout.vec_size
+        return vectors * math.ceil(length * itemsize / 4)
+    if isinstance(layout, fragments.WGSplatFragLayout):
+        return max(1, itemsize // 4)
+    return math.ceil(math.prod(aval.shape) * itemsize / (4 * threads))
+
+
 class _View(NamedTuple):
     """A view of a device buffer as a store into it lays out its elements: its `shape` and element
     `strides`, and the byte offsets within an L2 sector its origin may take (`origins`)."""
@@ -899,8 +930,12 @@ class _Counting:
 
     def __init__(self, places: Mapping[Hashable, int], shared: _Shared, *, loops: int = 0,
                  lanes: int | None = None, hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
-                 guaranteed: bool = True, issuing: bool | None = None):
+                 guaranteed: bool = True, issuing: bool | None = None, around: int = 0, pinned: int = 0):
         self.places, self.shared = places, shared
+        # The registers a thread holds around the equation being counted, its enclosing bodies' values that
+        # live past it (`run`), and the most it held at once (`peak`); a loop trip's body's first `pinned`
+        # inputs (its constants) held through the whole body, every trip reading them again.
+        self.around, self.peak, self.pinned = around, around, pinned
         # Whether its consumer's share issues its products, where an arm of a conditional on it holds it
         # (`cond`, `_ISSUED`): a predicate of the same share within the arm its known value (`marked`).
         self.issuing = issuing
@@ -1022,16 +1057,32 @@ class _Counting:
         live = collections.Counter(atom for atoms in (*(equation.invars for equation in equations),
                                                       jaxpr.outvars)
                                    for atom in atoms if isinstance(atom, jax_core.Var))
+        # Each variable's last reader (the outputs' after every equation), and the registers a thread holds
+        # its live values in: its inputs (a loop trip's constants to the end) and constants it reads, each
+        # equation's outputs from it to their last reader.
+        last = {atom: at for at, equation in enumerate(equations) for atom in equation.invars
+                if isinstance(atom, jax_core.Var)}
+        last.update((atom, len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
+        pinned, self.pinned = self.pinned, 0
+        last.update((variable, len(equations)) for variable in jaxpr.invars[:pinned])
+        threads = inline_work.WARP if self.lanes is not None else resources.THREADS
+        around = self.around
+        holding = sum(_words(variable, self.shared.laid, threads)
+                      for variable in {*jaxpr.invars, *jaxpr.constvars} if variable in last)
+        self.peak = max(self.peak, around + holding)
         products: set = set()
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
         # the lowering's CSE merges it (Mosaic GPU's `canonicalize,cse`).
         computed: dict = {}
-        for equation in equations:
+        for at, equation in enumerate(equations):
             computes = _computes(equation)
             if computes is not None and (first := computed.get(computes)) is not None:
                 held.update(zip(equation.outvars, (held.get(variable) for variable in first), strict=True))
                 for variable, original in zip(equation.outvars, first, strict=True):
                     (self.static.add if original in self.static else self.static.discard)(variable)
+                # Its outputs the first's registers, held until the later of their last readers.
+                for variable, original in zip(equation.outvars, first, strict=True):
+                    last[original] = max(last.get(original, -1), last.get(variable, -1))
                 continue
             if computes is not None:
                 computed[computes] = equation.outvars
@@ -1039,10 +1090,22 @@ class _Counting:
             given = [isinstance(atom, jax_core.Literal) or atom in self.static for atom in equation.invars]
             self.returned = None
             self.sites.append(id(equation))
+            # Its operands that die here a body it runs holds as its own inputs; what else lives here, around
+            # it (an operand that lives past it counted twice while the body reads it: a bound above).
+            operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
+            dying = {atom for atom in operands if last.get(atom) == at and atom not in jaxpr.invars[:pinned]}
+            self.around = around + holding - sum(_words(atom, self.shared.laid, threads) for atom in dying)
             try:
                 outputs = self.moved(equation, values, live) or self.equation(equation, values, given)
             finally:
                 self.sites.pop()
+                self.around = around
+            made = sum(_words(variable, self.shared.laid, threads) for variable in equation.outvars
+                       if not isinstance(variable, jax_core.DropVar))
+            self.peak = max(self.peak, around + holding + made)
+            holding += sum(_words(variable, self.shared.laid, threads) for variable in equation.outvars
+                           if last.get(variable, -1) > at)
+            holding -= sum(_words(atom, self.shared.laid, threads) for atom in dying)
             held.update(zip(equation.outvars, outputs, strict=True))
             # A body it ran here states its outputs' provenance (a call's, a scope's, a branch's); else the
             # operation's own (`_static`).
@@ -1333,8 +1396,9 @@ class _Counting:
                 inputs[len(consts) + bound] = stop
             trial = _Counting(self.places, self.shared, loops=len(self.loops) + 1, lanes=self.lanes,
                               hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
-                              issuing=self.issuing)
+                              issuing=self.issuing, around=self.around, pinned=len(consts))
             trial.run(body, inputs, static=static)
+            self.peak = max(self.peak, trial.peak)
             if landing:
                 self.shared.arrivals.left(trial.landing)
             return trial
@@ -1440,8 +1504,9 @@ class _Counting:
             counted = _Counting({**self.places, name: warp}, self.shared, loops=len(self.loops),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
-                                guaranteed=self.guaranteed, issuing=self.issuing)
+                                guaranteed=self.guaranteed, issuing=self.issuing, around=self.around)
             counted.run(inner, barriers)
+            self.peak = max(self.peak, counted.peak)
             if self.loops:
                 self.shared.arrivals.left(counted.landing)
             self.fixed = self.fixed + counted.fixed
@@ -1471,6 +1536,8 @@ class _Counting:
         static = [*given[:len(consts)], *([False] * (len(carried) + len(xs)))]
         self.loops.append(_Loop())
         for _ in range(length):
+            # Its constants held through each trip, every trip reading them again.
+            self.pinned = len(consts)
             carried = self.run(body, [*consts, *carried, *([None] * len(xs))], static=static)[:len(carried)]
         self.ended(self.loops.pop(), walks=False)
         return [*carried, *([None] * (len(body.outvars) - len(carried)))]
@@ -1544,8 +1611,9 @@ class _Counting:
             # An arm of a share's issue holds whether it issues (the idle arm first).
             trial = _Counting(self.places, self.shared, loops=len(self.loops), lanes=self.lanes,
                               hoisted=self.hoisted if self.loops else {}, sites=self.sites, guaranteed=False,
-                              issuing=bool(arm) if index is _ISSUED else self.issuing)
+                              issuing=bool(arm) if index is _ISSUED else self.issuing, around=self.around)
             trial.run(branch, operands, static=given[1:])
+            self.peak = max(self.peak, trial.peak)
             if self.loops:
                 self.shared.arrivals.left(trial.landing)
             trials.append(trial)
@@ -2350,7 +2418,7 @@ def _launched(kernel, stated: Stated) -> "Launched":
     # beside what its body issues.
     return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing),
                                         control=work.control + (stated.control or 0.0)),
-                    _warps(counted) if mosaic else 0.0)
+                    _warps(counted) if mosaic else 0.0, counted.live)
 
 
 def _warps(counted: Emitted) -> float:
@@ -2379,11 +2447,13 @@ def _estimate(work: Work) -> pl.CostEstimate:
 
 
 class Launched(NamedTuple):
-    """A costed launch as its emission counted it once: its work (`launch_work`) and the warps its programs
-    issue over (`_warps`)."""
+    """A costed launch as its emission counted it once: its work (`launch_work`), the warps its programs
+    issue over (`_warps`) and its warpgroups' live registers (`live`)."""
 
     work: Work
     warps: float
+    live: tuple[int, ...] = ()
+    """Each warpgroup's most registers a thread holds its values in at once (`Emitted.live`)."""
 
 
 _LAUNCHED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, Launched]" = weakref.WeakKeyDictionary()
