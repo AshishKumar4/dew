@@ -1545,11 +1545,11 @@ class MosaicGmm(_Mosaic):
         the call's, their depths whole steps each (`legal`)."""
         target = generation.gpu_target()
         width = kernel.shape[1] if trans_rhs else kernel.shape[2]
-        call = (bound := self._aligned(self.bind(
-            tokens, kernel, sizes, prologue_operands, epilogue_operands, paired, first, gather, scatter,
-            joined, tuple(beside or ()), tuple(chained), out_dtype=out_dtype, trans_rhs=trans_rhs,
-            interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense), target,
-            config=config)).arguments
+        bound = self.bind(tokens, kernel, sizes, prologue_operands, epilogue_operands, paired, first, gather,
+                          scatter, joined, tuple(beside or ()), tuple(chained), out_dtype=out_dtype,
+                          trans_rhs=trans_rhs, interpret=interpret, hooks=hooks, exact_sums=exact_sums,
+                          dense=dense)
+        call = self._aligned(bound, target, config=config).arguments  # `_stated` reads `bound`, as `legal`.
         tokens, kernel, paired, hooks = call['tokens'], call['kernel'], call.get('paired'), call['hooks']
         joined = call.get('joined')
         prologue_operands, epilogue_operands = call['prologue_operands'], call.get('epilogue_operands', ())
@@ -1838,10 +1838,12 @@ class MosaicTgmm(_Mosaic):
 
         target = generation.gpu_target()
         depth, width = tokens.shape[1], cotangent.shape[1]
-        call = (bound := self._aligned(self.bind(
-            tokens, cotangent, sizes, prologue_operands, gather, out_dtype=out_dtype, interpret=interpret,
-            hooks=hooks, exact_sums=exact_sums, dense=dense, whole_steps=whole_steps), target,
-            config=config)).arguments
+        # Its launch's statement read from the call as bound (`_stated` aligns it as the planner does): a
+        # receipt's timed tail matches the call's own extents, not its padded ones (train 1544's F1).
+        bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, out_dtype=out_dtype,
+                          interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense,
+                          whole_steps=whole_steps)
+        call = self._aligned(bound, target, config=config).arguments
         out = mosaic_gpu.tgmm(call['tokens'], call['cotangent'], sizes, tiles=config, out_dtype=out_dtype,
                               multiprocessors=self._programs(config, target),
                               interpret=INTERPRETED if interpret else False, prologue=hooks.before(),
