@@ -1002,14 +1002,31 @@ class OuterProgram:
         key, dynamic, named = self.key_of(args, kwargs)
         if (together := _TOGETHER.get()) is not None:
             return self._together(together, (key, refusals), args, kwargs)
+        return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
+
+    def resolved(self, *args, **kwargs) -> tuple[jax.stages.Compiled, tuple, dict]:
+        """The executable a call with these arguments runs and the operands it runs it on, its dynamic
+        arguments (`key_of`): what an ordinary call takes (`_resolved`), so a caller that runs it on its own
+        (`invoked`; a TPU timer, `dew.telemetry.benchmark`) runs the program a call would, one a compile
+        within `collecting` kept among them (row 14273: fetched by its key alone, it compiled again)."""
+        from dew.nn.kernels.templates import report
+
+        refusals = report.refusal_snapshot()
+        key, dynamic, named = self.key_of(args, kwargs)
+        return self._resolved(key, args, kwargs, refusals), dynamic, named
+
+    def _resolved(self, key: Hashable, args: tuple, kwargs: dict, refusals: tuple) -> jax.stages.Compiled:
+        """The executable a call under `key` runs: the one kept under it, else one a compile within
+        `collecting` kept for a call alike in its abstract signature (`_shaped_for`), else compiled
+        (`_kept_for`); the facts its trace read replayed, which no trace of this call reads (`_settle`), its
+        executable read once, so what its `running` blocks admit is what runs, a guided replacement past it
+        (`guided`)."""
         kept = _holding(self._kept.get(key, ()), refusals)
         if kept is None:
             kept = (self._shaped_for(key, args, kwargs, refusals)
                     or self._kept_for(key, args, kwargs, refusals))
-        # The facts its trace read, which no trace of this call reads (`_settle`); its executable read once,
-        # so what its `running` blocks admit is what runs, a guided replacement past it (`guided`).
         _facts.replay(kept.reads)
-        return self.invoked(kept.executable, args, kwargs, *dynamic, **named)
+        return kept.executable
 
     def _shaped_for(self, key: Hashable, args: tuple, kwargs: dict, refusals: tuple) -> _Kept | None:
         """What a compile within `collecting` kept for a call alike in its abstract signature (`_Shapes`),
@@ -1074,16 +1091,10 @@ class OuterProgram:
         return f"{named.__module__}.{named.__qualname__}"
 
     def executable(self, *args, **kwargs) -> jax.stages.Compiled:
-        """The executable a call with these arguments runs, compiled at the first: called with the dynamic
-        arguments alone, as a caller that calls it every step does, building no dispatch key, each call
-        within the contexts of the `running` blocks it runs in (`ran`)."""
-        from dew.nn.kernels.templates import report
-
-        refusals = report.refusal_snapshot()
-        key, _, _ = self.key_of(args, kwargs)
-        kept = _holding(self._kept.get(key, ()), refusals) or self._kept_for(key, args, kwargs, refusals)
-        _facts.replay(kept.reads)
-        return kept.executable
+        """The executable a call with these arguments runs (`resolved`), compiled at the first: called with
+        the dynamic arguments alone, as a caller that calls it every step does, building no dispatch key,
+        each call within the contexts of the `running` blocks it runs in (`ran`)."""
+        return self.resolved(*args, **kwargs)[0]
 
     def invoked(self, executable: jax.stages.Compiled, args: tuple, kwargs: dict, /, *dynamic, **named):
         """Call `executable`, fetched for these arguments (`executable`), on `dynamic` and `named` inside

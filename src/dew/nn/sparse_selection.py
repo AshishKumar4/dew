@@ -311,12 +311,8 @@ def _template_forward(absorbed, query_rot, latent, rot, indices, *, scale: float
 
     in_specs, out_spec = _template_specs(absorbed.shape)
     explicit = explicit_placement(jax.typeof(absorbed))
-    operands = (absorbed, query_rot, latent, rot, indices)
-    if explicit is not None:
-        operands = tuple(
-            jax.sharding.reshard(x, jax.sharding.NamedSharding(explicit.mesh, spec))
-            for x, spec in zip(operands, in_specs, strict=True))
-    out = manual_map(local, in_specs, out_spec)(*operands)
+    # Its operands placed as the map's specs by the map (`manual_map`), its output restored to the call's.
+    out = manual_map(local, in_specs, out_spec)(absorbed, query_rot, latent, rot, indices)
     if explicit is not None and explicit.spec != out_spec:
         out = jax.sharding.reshard(out, explicit)
     return out, ()

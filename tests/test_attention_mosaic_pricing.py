@@ -34,7 +34,7 @@ CELLS = {
     # launches' dQ ptxas refused at 248 registers and 696 bytes of stack.
     ("sm90", "a certified step"): ((1, 1600, 4, 2), 128),
     # An RTX 3090, which states no rate of the fused launch's dQ adds
-    # (`Architecture.global_reduction_bytes_per_clock`).
+    # (`Architecture.global_reduction_requests_per_clock`).
     ("sm86", "Llama 3.2 1B"): ((2, 4096, 32, 8), 64),
 }
 """Each cell's call (rows, tokens, query heads, key heads) and head width."""
@@ -155,3 +155,24 @@ def test_a_portable_choice_reads_no_parts_l2():
     assert server.l2_rate is not None and workstation.l2_rate is None
     for target in (server, workstation):
         assert cost.rates(attention_mosaic_derivation._priced(target), device=True).l2 == math.inf
+
+
+def test_a_forward_prices_each_launch_at_the_residency_it_compiles():
+    """An H100's d64 causal inference forward (B2 S8192, 32 query heads over 8) at Tiles(64, 64, s, 2): three
+    stages and six stage its keys and values in 67 and 116 KB, so its register model holds two programs a
+    multiprocessor at three and one at six (`MosaicForward.resident`), but each launch compiles for one (no
+    attention launch states a `min_blocks_per_sm`, `emission.resident_of`) over the same steps, so three
+    stages price no less than six, which hide at least as much of a step's copies (`cost.Chain`), where
+    three stages priced at two programs priced at half six's (row 14308: the 64 x 64 tile priced at two led
+    M-NA-60's issued pick, +19.4% on a GH200)."""
+    from test_attention_mosaic import _forward_call
+
+    from dew.nn.kernels.templates import attention as template
+
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    op, ba = _forward_call((2, 8192, 32, 8), 64, 64, template.Kept.NONE)
+    held, staged = (attention_mosaic.Tiles(64, 64, stages, 2, family=WGMMA) for stages in (3, 6))
+    with generation.assumed("sm90"):
+        assert (op.resident(ba, held, target), op.resident(ba, staged, target)) == (2, 1)
+        prices = [op.price_config(ba, config, target) for config in (held, staged)]
+        assert prices[0] >= prices[1], prices

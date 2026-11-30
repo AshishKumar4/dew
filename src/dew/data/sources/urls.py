@@ -13,12 +13,12 @@ import time
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 from urllib.parse import urljoin, urlsplit
 
-import aiohttp
-from fsspec.asyn import get_loop, sync
-from fsspec.implementations.http import HTTPFileSystem
+if TYPE_CHECKING:
+    import aiohttp
+    from fsspec.implementations.http import HTTPFileSystem
 
 _log = logging.getLogger(__name__)
 
@@ -39,6 +39,9 @@ filesystem whose aiohttp session lives on the other, whose futures that loop nev
 
 def _filesystem(loop: asyncio.AbstractEventLoop) -> HTTPFileSystem:
     """The HTTP filesystem whose session lives on `loop`, in this process (`_FILESYSTEMS`)."""
+    import aiohttp
+    from fsspec.implementations.http import HTTPFileSystem
+
     key = (os.getpid(), id(loop))
     held = _FILESYSTEMS.get(key)
     if held is None:
@@ -106,6 +109,8 @@ def bounded_read(url: str, limit: int, timeout: float, *, web_only: bool = False
         # fsspec's own IO loop, where the loop's filesystem keeps its session for every fetch on it
         # (`_filesystem`); the fetch's deadline is the only one (aiohttp's defaults bound each hop
         # otherwise).
+        from fsspec.asyn import get_loop, sync
+
         loop = get_loop()
         http = _filesystem(loop)
         status, payload, ftp = sync(loop, _get, sync(loop, http.set_session), url, limit, timeout)
@@ -169,6 +174,8 @@ class Fetch:
         self.__post_init__()
 
     def __call__(self, record: Mapping[str, object]):
+        import aiohttp
+
         from dew.data.pipeline import Rejected
 
         if self.field not in record:

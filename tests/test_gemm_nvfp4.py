@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from generation_support import INTERPRETS, lowers
+from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import Mesh
 from low_precision_support import nvfp4
 
@@ -947,6 +947,23 @@ def test_gemm_quantize_epilogue_lowers_inline_ptx(gpu):
             lowering_platforms=("cuda",))
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("minifloat", [bits.E4M3, bits.E5M2, formats.MxFp8], ids=["e4m3", "e5m2", "mxfp8"])
+def test_a_quantize_epilogue_compiles_for_an_a100(minifloat):
+    """`quantized.gemm_quantized` compiles for a compile-only A100 (Mosaic GPU through the plugin's LLVM
+    NVPTX code generation and ptxas, on this CPU) with its FP8 and MXFP8 epilogues: its codes and scales cross
+    the launch as their bytes and are viewed as their float8 dtypes past it, where a kernel storing them as
+    float8 died compiling (SIGSEGV in the plugin's `GpuModuleToAssemblyPass`, main's A100 tier and
+    M-NG-82b-a100, row 14235); the bytes are what the GPU cells (tests/test_gpu_gemm.py's encode cells)
+    read."""
+    from kernel_compile import lowered_for
+
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    with generation.chosen(grouped_matmul="mosaic"):
+        product = functools.partial(quantized.gemm_quantized, minifloat=minifloat)
+        lowered_for(product, (x, x), "sm80").compile()
+
+
 def _columned_case(rows: int, *, grouped: bool):
     """Rows of a call and an NVFP4 matrix (or a bank of two experts with its group sizes) whose tensor scale
     is one a column (`NvFp4.columned`)."""
@@ -1092,18 +1109,37 @@ def test_a_packed_nvfp4_prefill_finishing_its_scale_lowers_for_cuda(gpu):
 
 
 def test_packed_rows_supported_reads_bundle_fragment_name():
-    """`packed.rows_supported` checks `family.name` prefix in `bits.NVFP4_BFLOAT16.fragments` and
-    `hooks._epilogue_layout` reads the issuing GPU bundle's `family.layout` directly (row 12038)."""
+    """`packed.rows_supported` checks `family.name` prefix in `bits.NVFP4_BFLOAT16.fragments` (row 12038)."""
     from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.gemm import hooks, packed
+    from dew.nn.kernels.templates.gemm import packed
 
     sm90_bundles = bundles.groups("sm90", jnp.bfloat16, stated=True)[0]
-    sm80_bundle = bundles.of("sm80", jnp.bfloat16)
     assert all(packed.rows_supported(family) for family in sm90_bundles)
-    assert not packed.rows_supported(sm80_bundle)
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("sm90")) == sm90_bundles[0].layout
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("sm80")) == sm80_bundle.layout
-    assert hooks._epilogue_layout(jnp.bfloat16, generation.gpu_target("v5e")) is None
+    assert not packed.rows_supported(bundles.of("sm80", jnp.bfloat16))
+
+
+def test_a_hooks_admission_traces_its_epilogue_in_its_issuing_bundles_layout():
+    """A hook asked whether a launch takes it (`hooks.hook_lowers`) is traced in the accumulator register
+    layout its launch's issuing bundle holds it in (`quantized.epilogue_register_layout`, which an encoding
+    epilogue lowers by): an H100's wgmma bundle's, an A100's mma.sync bundle's, and a TPU core's none (row
+    12038; Train 1529's review, K-F2: the bundle resolved once)."""
+    from dew.nn.kernels.templates import bundles
+    from dew.nn.kernels.templates.gemm import hooks, quantized
+
+    seen = {}
+
+    def recording(name):
+        def hook(acc):
+            seen[name] = quantized.epilogue_register_layout()
+            return acc
+
+        return hook
+
+    tile = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    for name in ("sm90", "sm80", "v5e"):
+        assert hooks.hook_lowers(recording(name), (tile,), generation.gpu_target(name))
+    assert seen == {"sm90": bundles.groups("sm90", jnp.bfloat16, stated=True)[0][0].layout,
+                    "sm80": bundles.of("sm80", jnp.bfloat16).layout, "v5e": None}
 
 def test_e8m0_bit_form_is_exact():
     """`E8M0_SCALE_FORM` is exact on every byte under high-byte noise, and `MxFp8.decoded` handles subnormal
@@ -1207,7 +1243,8 @@ def test_every_route_codes_a_blocks_scale_alike_at_its_edges():
 
     def epilogue(acc, scale):
         codes, scales = quantized._nvfp4_quantize_epilogue(acc, jnp.broadcast_to(scale, (acc.shape[0],)))
-        return formats.NvFp4Block.encoded(codes, scales[..., ::16], scale)
+        return formats.NvFp4Block.encoded(
+            codes, jax.lax.bitcast_convert_type(scales[..., ::16], jnp.float8_e4m3fn), scale)
 
     def coded(acc, scale):
         return formats.NvFp4Block.quantized(acc, scale)

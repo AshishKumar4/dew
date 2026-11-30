@@ -140,14 +140,17 @@ class Tiles:
             raise ValueError(f"{self}: {refusal}")
         return self.staging
 
-    def staging_refusal(self, dtypes, family, *, first: int | None = 0) -> str | None:
+    def staging_refusal(self, dtypes, family, *, first: int | None = 0, extent: int | None = None
+                        ) -> str | None:
         """Why the output staging this tile states (`staging`) holds no chunk of the call's outputs of
         `dtypes` (or `stores.Output`s, a packed one's chunk its own, `stores.staging_refusal`'s `packed`) on
         `family` (its issuer as the tile specializes it), None where it does or states none: a
         chunk slices its accumulator in whole slices of the issuer's (`mosaic.Issuer.sliced_columns`: two row
         warps of mma.sync tile 16 columns), and divides the tile and
         the issuer's pieces in whole TMA rows of each dtype (`stores.staging_refusal`, the one owner of
-        those), stored from `first` (None: a group's row, known only as it runs)."""
+        those), stored from `first` (None: a group's row, known only as it runs), into an output of `extent`
+        rows where known (a stated chunk of one column of a transposed output, `stores.into_next_column`,
+        row 14312)."""
         if self.staging is None and first is not None:
             return None
         unit = family.sliced_columns
@@ -162,8 +165,8 @@ class Tiles:
                    else stores.Output.of(((0, columns), each)) for each in dtypes]
         return next((refusal for output in outputs if (refusal := stores.staging_refusal(
             columns, (output.dtype,), self.staging, piece=piece,
-            packed=(output,) if output.divisor > 1 or output.transposed else (), first=first)) is not None),
-            None)
+            packed=(output,) if output.divisor > 1 or output.transposed else (), first=first,
+            extent=extent)) is not None), None)
 
 
 CONSUMERS = 2

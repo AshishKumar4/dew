@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, here, interprets, lowers
+from map_judge import marked_seeds
 from reference_error import (
     FEWEST_SEEDS,
     ahead_arm,
@@ -152,27 +153,21 @@ def test_a_rate_past_float32s_range_scans_as_the_recurrence_interpreted(case):
                     truth_fn=exact)
 
 
-CANCELLING_SEEDS = 192
-"""The decaying skip-cancelling site's seeds (the large-input gates' test): at 40 its ratio's interval was
-wider than check 1 resolves on a GH200 and an A100 (pooled 1.283 in [0.758, 2.321], the main tiers at
-448d44837 sm90 and 638cc3cb2 a100), at 192 green (M-JS-306 on a GH200; rows 10579, 10701)."""
+LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling", "subnormal step",
+                "decaying skip cancelling")
+"""The large-input gates' cases (`large_input_gates_keep_dx_finite`), each its draws' own stream."""
 
 
-@pytest.mark.parametrize("case", ("normal step", "zero step", "skip cancelling",
-                                  "subnormal skip cancelling", "subnormal step",
-                                  "decaying skip cancelling"))
-def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(case):
+def large_input_gates_keep_dx_finite(case: str, seeds: int):
     """Large `B` across four states on a selector-supported shape (`length=32`, `states=4`) through the
     public `recurrence_chunk.selective_scan` route (`mosaic_gpu`) with normal (`2^-4`), zero (`0.0`),
     skip-cancelling (`dt = 1`, `D = -2^127`, `A = 0` or `-3`), subnormal skip-cancelling (`dt = 2^-110`,
     `D = -2^-10`, `B = (2^100, 2^71)`), or subnormal (`dt = 2^-130`, `B = (2^120, 0)`) steps: its output,
     final state and every input's gradient on par from float64 with an independent range-safe reference
-    (check 1; rows 8722, 9072, 9089, base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7 F1)."""
-    cases = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling", "subnormal step",
-             "decaying skip cancelling")
-
+    over `seeds` draws (check 1; rows 8722, 9072, 9089, base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7
+    F1)."""
     def draw(seed):
-        rng = np.random.default_rng([8722, seed, cases.index(case)])
+        rng = np.random.default_rng([8722, seed, LARGE_INPUTS.index(case)])
         length, channels, states = 32, 128, 4
         x = np.zeros((1, length, channels), np.float32)
         a = np.full((channels, states), -3.0 if case == "decaying skip cancelling" else 0.0, np.float32)
@@ -223,9 +218,23 @@ def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(
         return jax.tree.map(lambda arr: arr.astype(jnp.float32), out)
     reference = range_safe if case in ("subnormal skip cancelling", "subnormal step") else exact
     assert_as_exact(jax.jit(with_gradients(routed)), reference, draw,
-                    f"the selective template at large B, {case}",
-                    seeds=CANCELLING_SEEDS if case == "decaying skip cancelling" else FEWEST_SEEDS,
-                    truth_fn=exact)
+                    f"the selective template at large B, {case}", seeds=seeds, truth_fn=exact)
+
+
+@pytest.mark.parametrize("case", LARGE_INPUTS[:-1])
+def test_large_input_gates_with_normal_or_zero_steps_keep_dx_finite_interpreted(case):
+    """`large_input_gates_keep_dx_finite` over check 1's fewest draws."""
+    large_input_gates_keep_dx_finite(case, FEWEST_SEEDS)
+
+
+@pytest.mark.check1_shards(seeds=192, per_task=48)
+def test_a_decaying_skip_cancelling_large_input_keeps_dx_finite_interpreted(request):
+    """`large_input_gates_keep_dx_finite` with `A = -3` decaying the skip-cancelling state, over the draws its
+    mark declares (`map_judge.marked_seeds`): at 40 its ratio's interval was wider than check 1 resolves on a
+    GH200 and an A100 (pooled 1.283 in [0.758, 2.321], the main tiers at 448d44837 sm90 and 638cc3cb2 a100),
+    at 192 green (M-JS-306 on a GH200; rows 10579, 10701), in map tasks of 48 (whole, a CI task's 126 s past
+    its group's 120, row 13748)."""
+    large_input_gates_keep_dx_finite("decaying skip cancelling", marked_seeds(request))
 
 
 def taken_scan(dtype, **options):

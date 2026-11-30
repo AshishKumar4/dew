@@ -9,7 +9,8 @@ from jax.sharding import Mesh
 from test_attention_mosaic import WGMMA, _pinned
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic
+from dew.nn.kernels.templates import attention as template, attention_algebra, attention_mosaic, product
+from dew.nn.kernels.templates.attention_mosaic_program import TileWalk, stated
 
 pytestmark = pytest.mark.kernel
 
@@ -130,3 +131,59 @@ def test_a_common_walk_states_every_tile_each_holder_walks():
     with _pinned(backward=attention_mosaic.BackwardTiles(block, block, 2, 2, fused=True, family="wgmma.fed")):
         assert _counted(backward, query, key, key, query, residuals) == (
             2 * rows * heads * pairs * 4 * width, 2 * rows * heads * walked * 5 * width)
+
+
+@pytest.mark.parametrize(("queries", "consumers", "whole"),
+                         [(256, 1, 6 / 10), (192, 1, 3 / 10), (256, 2, 6 / 10)],
+                         ids=["causal", "padded-queries", "paired"])
+def test_a_segmented_causal_walk_states_the_share_of_its_steps_it_sees_whole(queries, consumers, whole):
+    """A causal forward whose query blocks walk the key tiles they see whole in a loop apart from their
+    masked ones (`_Program.segmented`) states each segment's share of its steps (`cost.Stated.segments`, row
+    14308): 256 queries over 256 keys at 64 by 64 walk 1, 2, 3 and 4 tiles a block, 0, 1, 2 and 3 of them
+    whole, alike two consumers a program; 192 queries padded to 256, whose last block holds padding rows,
+    walk the same tiles and see none of that block's whole. An unsegmented walk states none."""
+    spec = attention_algebra.Forward("causal", 256, ids=False, scale=0.125,
+                                     queries=None if queries == 256 else queries)
+    walk = TileWalk((256, 256), (64, 64), consumers)
+    assert stated(spec, 2, 4, tile_walk=walk, segmented=True).segments == (whole, 1 - whole)
+    assert stated(spec, 2, 4, tile_walk=walk).segments is None
+
+
+@pytest.mark.parametrize(("consumers", "splits", "streamed"), [(1, 1, 10), (2, 1, 6), (2, 2, 8)],
+                         ids=["one-consumer", "paired", "paired-split"])
+def test_a_walks_control_is_its_consumers_steps_and_its_producers_streamed_tiles(consumers, splits, streamed):
+    """A launch's walks' control at its family's measured rate (`Stated.control`, row 14308: a consumer's
+    warp's instructions a step and a producer's a tile it streams, every warp of each warpgroup): a causal
+    call of 256 queries over 256 keys at 64 by 64 tiles walks 1, 2, 3 and 4 tiles a query block, 10 consumer
+    steps a head however its programs hold them, and its producer streams each program's slices' unions
+    (`_streamed`): a block's own alone (10), a pair's 2 and 4 (6), and a pair's walk split in two its halves'
+    1 and 2, then 2 and 3 (8), where charged a consumer's share of its steps it was 5 a pair's."""
+    spec = attention_algebra.Forward("causal", 256, ids=False, scale=0.125)
+    walk = TileWalk((256, 256), (64, 64), consumers, splits=splits)
+    counted = stated(spec, 2, 4, tile_walk=walk, control=(79.0, 73.5))
+    assert (counted.steps, counted.control) == (2 * 4 * 10, 128 * 2 * 4 * (79.0 * 10 + 73.5 * streamed))
+
+
+def test_an_fp32_forwards_launch_states_its_logical_calls_walk_and_model():
+    """An fp32 forward's launch (at the default precision, which alone takes its parts) walks its operands'
+    bf16 parts stacked along the batch (`MosaicForward.parts`), its grid the logical batch's and each step
+    issuing every pair of parts' products (`product.terms`): at one tile it states its logical call's
+    steps, the bf16 call's six times over in hardware work, and the model's FLOPs of its logical call, the
+    bf16 call's, where counted at the stacked batch both were its parts' count times as many."""
+    rows, heads, kv_heads, width, tokens = 1, 4, 2, 64, 256
+    spans = template.spans(tokens, tokens, rows, causal=True)
+
+    def forward(query, key, value):
+        return attention_mosaic.forward(query, key, value, spans)
+
+    def counted(dtype):
+        query = jax.ShapeDtypeStruct((rows, tokens, heads, width), dtype)
+        key = jax.ShapeDtypeStruct((rows, tokens, kv_heads, width), dtype)
+        pinned = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+        with jax.default_matmul_precision("default"), _pinned(pinned):
+            return _counted(forward, query, key, key)
+
+    (model, hardware), (model_fp32, hardware_fp32) = counted(jnp.bfloat16), counted(jnp.float32)
+    parts = product.bf16_part_count(accurate=True)
+    assert model == model_fp32 == 2 * rows * heads * (tokens * (tokens + 1) // 2) * 2 * width
+    assert hardware_fp32 == len(product.terms(parts, parts)) * hardware

@@ -386,7 +386,11 @@ def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> l
                 with device_time() as device:
                     measured = [device.seconds(compiled, *given_args) for _ in range(warmup + repeats)]
                 row[part] = 1e3 * statistics.fmean(measured[warmup:])
-            except jax.errors.JaxRuntimeError as error:
+            except (jax.errors.JaxRuntimeError, ValueError) as error:
+                # A TPU's out-of-memory a ValueError of the runtime's status (OpusLittleFish-2's v5e run of
+                # 11-29), the shape's row failed, not the process: any other ValueError a defect raised.
+                if isinstance(error, ValueError) and not str(error).startswith('RESOURCE_EXHAUSTED'):
+                    raise
                 row[part], row['error'] = None, _failure(error)
             row[part.replace('_ms', '_peak_mb')] = _jax_peak()
     return rows
