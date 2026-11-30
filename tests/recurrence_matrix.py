@@ -108,7 +108,8 @@ UPSTREAMS = {"fla": _fla, "mamba_ssm": _mamba}
 """Each upstream library a form's family has a release of (`FORM_RELEASES`), run on a cell's stacked draws in
 its GPU tier reference interpreter."""
 
-RECORDED = {"fla": Path(__file__).resolve().parent / "fixtures" / "fla" / "matrix_seeded.npz"}
+RECORDED = {"fla": Path(__file__).resolve().parent / "fixtures" / "fla" / "matrix_seeded.npz",
+            "mamba_ssm": Path(__file__).resolve().parent / "fixtures" / "mamba2" / "matrix_seeded.npz"}
 """Each upstream's recording of the cells a host without its GPU tier reference judges (a CPU lane's
 interpreted cells; tools/matrix_reference.py), the same upstream at its pinned release as a live run's."""
 

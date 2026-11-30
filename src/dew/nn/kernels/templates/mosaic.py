@@ -1996,11 +1996,12 @@ class Transport[Allocated, Opened](abc.ABC):
         """`allocated` beside a walk's `once` streams, walked as they are (`walked_once`)."""
         raise NotImplementedError(f"{self.name} walks no once streams")
 
-    def taken_once(self, held: dict, views: dict, wg) -> dict:
-        """Consumer `wg`'s slots of the once streams its walk holds apart (`walked_once`'s), acquired before
-        its first step: loaded by the producer (`run`'s)."""
+    def taken_once(self, held: dict, views: Mapping, wg, epoch=0) -> dict:
+        """Consumer `wg`'s slots of the once streams its walk holds apart (`walked_once`'s) at turn `epoch`
+        (a plain walk's one, 0; a persistent tile's, the active tiles before it: `RingFamily._tile_once`),
+        acquired before its first step: loaded by the producer (`run`'s, `rings.loads`)."""
         del views, wg
-        return {name: ring.acquire(ring.turn(0)) for name, ring in held.items()}
+        return {name: ring.acquire(ring.turn(epoch)) for name, ring in held.items()}
 
     @abc.abstractmethod
     def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None) -> None:

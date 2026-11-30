@@ -464,6 +464,51 @@ def live(equations: Sequence[jcore.JaxprEqn], outvars: Sequence) -> list[jcore.J
     return kept[::-1]
 
 
+def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None
+              ) -> tuple[jcore.Jaxpr, tuple[tuple[int, ...], ...], tuple]:
+    """`jaxpr` with each call `opened` opens run in its caller, its calls' too, each value of a body its own
+    (`inlined`: one helper called twice two producers, not one), each equation's frames (the opened calls it
+    was within, by number, outermost first) and each frame's tag. `opened(equation)` gives the body an
+    equation runs as, its constants, the operands it reads and its frame's tag, None for a leaf; where None,
+    every call (`called`), as XLA runs it and a kernel's body reads it (`fused_gemm._inlined`), whose work a
+    reader counts across what the calls held apart (a product added outside the call that made it, one
+    multiply-add). `templates.layers.flattened` opens its own."""
+    opening = _called_opening if opened is None else opened
+    equations: list[jcore.JaxprEqn] = []
+    within: list[tuple[int, ...]] = []
+    tags: list = []
+    # Each opened call's results by what made them, one map for every level: inlined, every value is its own.
+    renamed: dict[jcore.Var, jcore.Var | jcore.Literal] = {}
+
+    def value(atom):
+        while isinstance(atom, jcore.Var) and atom in renamed:
+            atom = renamed[atom]
+        return atom
+
+    def walk(body: Sequence[jcore.JaxprEqn], frames: tuple[int, ...]) -> None:
+        for equation in body:
+            equation = equation.replace(invars=[value(atom) for atom in equation.invars])
+            if (opens := opening(equation)) is None:
+                equations.append(equation)
+                within.append(frames)
+                continue
+            inner, consts, operands, tag = opens
+            tags.append(tag)
+            made, returned = inlined(inner, operands, consts)
+            walk(made, (*frames, len(tags) - 1))
+            renamed.update(zip(equation.outvars, returned, strict=True))
+
+    walk(jaxpr.eqns, ())
+    flat = jaxpr.replace(eqns=equations, outvars=[value(atom) for atom in jaxpr.outvars])
+    return flat, tuple(within), tuple(tags)
+
+
+def _called_opening(equation: jcore.JaxprEqn) -> tuple | None:
+    """`flattened`'s default opening: every call (`called`), its program's constants its own, no tag."""
+    inner = called(equation)
+    return None if inner is None else (inner, tuple(inner.consts), list(equation.invars), None)
+
+
 def inlined(body: jcore.Jaxpr, operands: Sequence[jcore.Var | jcore.Literal],
             consts: Sequence = ()) -> tuple[list[jcore.JaxprEqn], list[jcore.Var | jcore.Literal]]:
     """`body`'s equations, each value its own fresh variable, read over `operands` and its constants over

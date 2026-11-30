@@ -169,12 +169,17 @@ def worker_env(env: dict, clock: str, tree: Path) -> dict:
     buffers, which CUPTI does not read whole (`benchmark.Ungraphed`), unless the arm's own env names them; the
     flag goes after the XLA flags the worker would inherit, whose last occurrence holds. A file of flags
     XLA_FLAGS names is read as the worker reads it, from its tree (`xla_flags.located`)."""
-    ungraphed = instrument().UNGRAPHED_FLAG
-    named = xla_flags.located(env.get("XLA_FLAGS", ""), tree)
-    if clock != "device" or xla_flags.flag(named, ungraphed[2:-1]) is not None:
+    if clock != "device":
         return env
-    flags = xla_flags.located(env.get("XLA_FLAGS", os.environ.get("XLA_FLAGS", "")), tree)
-    return {**env, "XLA_FLAGS": xla_flags.appended(flags, ungraphed)}
+    ungraphed = instrument().UNGRAPHED_FLAG
+    # The flags the worker inherits, the arm's where it names any (an empty value its own), read once (a file
+    # of them, `xla_flags.inline`): its check and its worker's env read the one state of that file.
+    owned = "XLA_FLAGS" in env
+    flags = xla_flags.inline(xla_flags.located(env["XLA_FLAGS"] if owned else os.environ.get("XLA_FLAGS", ""),
+                                               tree))
+    if not (owned and xla_flags.flag(flags, ungraphed[2:-1]) is not None):
+        flags = xla_flags.appended(flags, ungraphed)
+    return {**env, "XLA_FLAGS": flags}
 
 
 class Process:

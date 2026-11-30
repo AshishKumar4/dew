@@ -2611,7 +2611,7 @@
 "tests/test_loop_early_exit.py::test_a_stopping_loop_runs_under_a_capture_of_every_method"
 ],
 "tests/test_loop_phases_decision.py": [
-"tests/test_loop_phases_decision.py::test_a_decision_run_whose_passes_grow_by_phase_resumes_as_one",
+"tests/test_loop_phases_decision.py::test_a_configured_run_saved_before_its_first_step_resumes_under_other_counts",
 "tests/test_loop_phases_decision.py::test_a_decision_runs_first_phase_is_a_one_pass_runs_over_its_first_source",
 "tests/test_loop_phases_decision.py::test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed",
 "tests/test_loop_phases_decision.py::test_a_phased_run_with_a_theta_per_pass_keeps_its_rows_through_its_phases_and_resumes",

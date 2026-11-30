@@ -99,7 +99,8 @@ class Flow:
     parameters alone, and its truths read each bank's exact matrix (`exact_banks`)."""
     chosen: Mapping[str, Mapping[str, str]] = dataclasses.field(default_factory=dict)
     """Each program's kernels its Dew arm names (`generation.chosen`), by its kind: a kernel a user names
-    where its selector takes another at the flow's shapes."""
+    where its selector takes another at the flow's shapes, or the reference path for a choice another flow
+    holds on the GPU's kernels at the same widths (`REFERENCE_ATTENTION`)."""
     seeds: Mapping[str, int] = dataclasses.field(default_factory=lambda: {"train": 8, "decode": 8})
     """Each kind's declared count (`KINDS`), as a qualification run sizes it on the GPUs
     (`reference_error._qualified`, row 6198): the larger of an A100's and a GH200's (DC-SIZE2-A100 and
@@ -425,6 +426,13 @@ GPT_OSS_PACKED = {**GPT_OSS, "intermediate_size": 256}
 """`GPT_OSS` with its experts 256 wide, so each bank's depth is whole 256s and its width whole 64s, which the
 packed GEMM's NVFP4 mainloop takes (`dew.nn.kernels.gemm.NVFP4`'s `packed`)."""
 
+REFERENCE_ATTENTION = {"attention": "reference", "decode": "reference"}
+"""The kernels a flow's Dew arm names (`Flow.chosen`) where another flow holds its attention at the same
+widths on the GPU's own kernels: the packed experts' flow, at `GPT_OSS`'s attention, which the sinks flows
+hold on the template and the decode kernel: its programs compile its own route alone, and its check 1 judges
+its packed experts against the same attention. On the template's attention its prepare took 405 s of its CI
+task's 490 s, its Dew arm's training 183 s and decode 119 s to its reference arm's 29 and 37 (row 14319)."""
+
 MLA = {**DENSE, "head_dim": 64, "kv_lora_rank": 128, "qk_nope_head_dim": 64, "qk_rope_head_dim": 64,
        "qk_head_dim": 128, "v_head_dim": 64, "first_k_dense_replace": 2}
 """DeepSeek-V2's latent attention, its value heads narrower than its query heads, every layer's MLP dense (its
@@ -475,10 +483,11 @@ FLOWS = (
     Flow("sinks, a user's", "gpt-oss-tiny", GPT_OSS, "bfloat16",
          {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, lane=False,
          seeds={"train": 128, "decode": 8}),
-    # Its training named onto the packed GEMM, which its selector takes at a decode step's rows alone.
+    # Its training named onto the packed GEMM, which its selector takes at a decode step's rows alone; its
+    # attention on the reference path (`REFERENCE_ATTENTION`).
     Flow("experts packed NVFP4", "gpt-oss-tiny", GPT_OSS_PACKED, "bfloat16",
          {"train": {"nvfp4": EVERY}, "decode": {"nvfp4": NATIVE}}, packed=True,
-         chosen={"train": {"nvfp4": "packed"}}),
+         chosen={"train": {"nvfp4": "packed", **REFERENCE_ATTENTION}, "decode": REFERENCE_ATTENTION}),
     Flow("latent attention, the lane's", "deepseek-v2-tiny", MLA, "bfloat16",
          {"train": TEMPLATE, "decode": {}}),
     Flow("latent attention, a user's", "deepseek-v2-tiny", MLA, "bfloat16",

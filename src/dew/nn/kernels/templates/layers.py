@@ -101,36 +101,9 @@ def flattened(jaxpr: jcore.Jaxpr) -> Flat:
     every value a fresh variable of its own (`programs.inlined`: one helper called twice two producers, not
     one), and each platform choice its default branch (a `cond` whose `branches_platforms` name one), each
     equation marked with the boundaries it was within (`Flat.within`). A native kernel's body
-    (`programs.opaque`) and a protected span stay leaves."""
-    equations: list[jcore.JaxprEqn] = []
-    within: list[tuple[int, ...]] = []
-    crossings: dict[int, Crossing] = {}
-    # Each opened call's results by what made them, one map for every level: inlined, every value is its own.
-    renamed: dict[jcore.Var, jcore.Var | jcore.Literal] = {}
-
-    def value(atom):
-        while isinstance(atom, jcore.Var) and atom in renamed:
-            atom = renamed[atom]
-        return atom
-
-    def walk(body: Sequence[jcore.JaxprEqn], frames: tuple[int, ...]) -> None:
-        for equation in body:
-            equation = equation.replace(invars=[value(atom) for atom in equation.invars])
-            opened = _opened(equation)
-            if opened is None:
-                equations.append(equation)
-                within.append(frames)
-                continue
-            inner, consts, operands, crossing = opened
-            frame = len(crossings)
-            crossings[frame] = crossing
-            made, returned = programs.inlined(inner, operands, consts)
-            walk(made, (*frames, frame))
-            renamed.update(zip(equation.outvars, returned, strict=True))
-
-    walk(jaxpr.eqns, ())
-    outvars = [value(atom) for atom in jaxpr.outvars]
-    return Flat(jaxpr.replace(eqns=equations, outvars=outvars), tuple(within), crossings)
+    (`programs.opaque`) and a protected span stay leaves (`_opened`, `programs.flattened`'s policy)."""
+    body, within, crossings = programs.flattened(jaxpr, _opened)
+    return Flat(body, within, dict(enumerate(crossings)))
 
 
 def _opened(equation: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, tuple, list, Crossing] | None:

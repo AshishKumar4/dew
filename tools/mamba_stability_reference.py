@@ -14,7 +14,6 @@ past `fetched_fixtures.IN_GIT` its pin beside the store's copy, uploaded by `fet
 """
 
 import os
-import subprocess
 import sys
 import time
 
@@ -77,22 +76,17 @@ def recorded(name: str) -> dict:
     return record_case(name, answer.draw, evaluate, store_inputs=False, summary=True)
 
 
-MAMBA_RELEASE = ("import importlib.metadata as m, torch\n"
-                 "print(m.version('mamba_ssm'), torch.cuda.get_device_name())")
-"""The torch side's mamba_ssm release (its installed version) and its device, a line."""
-
-
 def main() -> None:
     """The recording of each named site (every site where none is named), saved as `mamba_sites.RECORDED`."""
     from fetched_fixtures import save
     from mamba_sites import RECORDED, sites
     from recorded_references import provenance
     from recurrence_matrix import tier_release
+    from ssd_support import mamba_release
 
     python, *names = sys.argv[1:]
     os.environ["DEW_MAMBA_PYTHON"] = python
-    version, device = subprocess.run([python, "-c", MAMBA_RELEASE], check=True, capture_output=True,
-                                     text=True).stdout.split(maxsplit=1)
+    version, device = mamba_release(python)
     # The release a replay holds the recording to, checked before any GPU time is spent.
     if version != tier_release("mamba_ssm"):
         raise SystemExit(f"{python} serves mamba_ssm {version}; the tier's reference is "

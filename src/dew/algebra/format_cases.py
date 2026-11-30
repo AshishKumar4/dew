@@ -105,8 +105,14 @@ GEMM_PARTIAL_SCALE = declare(__name__, "gemm_partial_scale", ComponentForm(
         float32_cases(*[((m, n), (m,), (n,)) for m, n in ((32, 128), (64, 128))]), draw=_gemm_scale_draw)))
 
 
+def _fp8_epilogue(acc):
+    # Its codes cross a launch as their bytes (`quantized.encode_tile`), E4M3 past it, as the recipe reads.
+    rounded, codes, scales = quantized.blockwise_fp8_epilogue()(acc)
+    return rounded, jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn), scales
+
+
 FP8_EPILOGUE = declare(__name__, "fp8_epilogue", ComponentForm(
-    quantized.blockwise_fp8_epilogue(), _fp8_epilogue_truth,
+    _fp8_epilogue, _fp8_epilogue_truth,
     dataclasses.replace(float32_cases(((32, 128),), ((64, 256),)), draw=_fp8_epilogue_draw)))
 
 
@@ -134,8 +140,8 @@ def _mx_scale_draw(seed, operands):
 
 
 def _mxfp8_epilogue(acc):
-    codes, scales = quantized.quantize_mxfp8_epilogue()(acc)
-    return jax.lax.bitcast_convert_type(codes, jnp.uint8), jax.lax.bitcast_convert_type(scales, jnp.uint8)
+    # Its codes and scales as a launch stores them, their bytes (`quantized.encode_tile`).
+    return quantized.quantize_mxfp8_epilogue()(acc)
 
 
 def _mxfp8_epilogue_truth(acc):

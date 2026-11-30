@@ -8,7 +8,7 @@ import itertools
 import math
 import re
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -20,6 +20,7 @@ from jax._src.state import types as state_types
 from jax.experimental.mosaic.gpu import fragmented_array, utils as mgpu_utils
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, func
+from jax.typing import DTypeLike
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates.cost import Work, most, repeated
@@ -83,25 +84,80 @@ class Uncounted(ValueError):
 
 
 def body_work(fn: Callable, avals: Sequence, arg_types: Sequence, values: Sequence = (),
-              warp: int | None = None) -> Work:
+              warp: int | None = None, strides: Sequence = ()) -> Work:
     """What `fn`, an `inline_mgpu` body taking operands of `avals` as `arg_types` states them, issues a
     warpgroup (its `warp`'s 32 lanes where a warp's role runs it, `plgpu.warp_map`'s): the body emitted for
     the target the trace runs for (`generation.gpu_target`), each integer scalar operand whose value the
     count holds (`values`, None where unknown: a block's start along its launch's axis) a constant of it, so
-    the lanes its predicates take are read; once a body, target, operands, their layouts, values and warp
-    (`_held`). Raises `Uncounted` where its code holds what no rule counts."""
+    the lanes its predicates take are read; each device buffer operand's view at its element `strides` (`()`
+    where no rule reads them, its places unread; None row-major); its reductions' requests the most any
+    displacement of their common term makes (`_reduced`: its scalars and views may displace it). Once a body,
+    target, operands, their layouts, values, strides and warp (`_held`). Raises `Uncounted` where its code
+    holds what no rule counts."""
     known = tuple(_scalar(aval, value) for aval, value in itertools.zip_longest(avals, values))
+    held = tuple(itertools.islice(itertools.chain(strides, itertools.repeat(None)), len(avals)))
+    capability = _capability()
+    key = (capability, tuple(map(str, avals)), tuple(map(str, arg_types)), known, warp, held)
+    found = _held.get(fn, {})
+    if key not in found:
+        found[key] = _counted(fn, avals, arg_types, known, capability, warp, held)
+        _held[fn] = found
+    return found[key]
+
+
+def atomic_store_work(layout: fragmented_array.FragmentedLayout, shape: tuple[int, ...], dtype: DTypeLike,
+                      view: tuple[int, ...], strides: tuple[int, ...], origin: int,
+                      atomic: gpu_primitives.AtomicOpType, *, optimized: bool,
+                      warp: int | None = None) -> Work:
+    """What Mosaic GPU's atomic update of a register array into device memory issues a warpgroup
+    (`atomic_store_p`, either semantics' lowering: `FragmentedArray.store_untiled(atomic=...)`), read from the
+    code the pinned fork emits for it as an inline body's is (`body_work`): an array of `shape` and `dtype`
+    in `layout` updated by `atomic` into a view of shape `view` and element `strides` (its device buffer's
+    slice) whose origin lies `origin` bytes into an L2 sector, on its `warp`'s lanes where a warp's role
+    runs it; so its reductions' L2 requests are its lanes' places' and its width's as the fork vectorizes
+    it (`_reduced`). Once a layout, shape, dtype, view, origin, update and warp for the capability the trace
+    runs for. Raises `Uncounted` where the store emits what no rule counts."""
+    return _atomic_store(_capability(), layout, tuple(shape), jnp.dtype(dtype).name, tuple(view),
+                         tuple(strides), origin, atomic, optimized, warp)
+
+
+@functools.lru_cache(maxsize=256)
+def _atomic_store(capability: tuple, layout: fragmented_array.FragmentedLayout, shape: tuple[int, ...],
+                  dtype: str, view: tuple[int, ...], strides: tuple[int, ...], origin: int,
+                  atomic: gpu_primitives.AtomicOpType, optimized: bool, warp: int | None) -> Work:
+    element = jnp.dtype(dtype)
+
+    def types() -> list[ir.Type]:
+        strided = ir.StridedLayoutAttr.get(ir.ShapedType.get_dynamic_stride_or_offset(), list(strides))
+        return [ir.MemRefType.get(list(view), mgpu_utils.dtype_to_ir_type(element), layout=strided),
+                mgpu_utils.dtype_to_ir_type(element)]
+
+    def build(arguments: list) -> None:
+        ref, scalar = arguments
+        array = fragmented_array.FragmentedArray.splat(scalar, shape, layout,
+                                                       is_signed=mgpu_utils.is_signed(element))
+        array.store_untiled(ref, optimized=optimized, atomic=atomic.value)
+
+    return _walked(capability, types, build, warp, {0: _origin(origin, element)})
+
+
+def _origin(origin: int, element: jnp.dtype) -> int:
+    """A view's origin `origin` bytes into a sector, in its `element`s."""
+    if origin % element.itemsize:
+        raise Uncounted(f"a view's origin {origin} bytes into a sector, between two of its {element} "
+                        "elements")
+    return origin // element.itemsize
+
+
+def _capability() -> tuple[int, int]:
+    """The CUDA capability a count reads code for: the GPU the trace runs for, else the interpreted target's
+    (`generation.interpreted_target`); `Uncounted` where neither is a CUDA GPU."""
     capability = (generation.capability(generation.gpu_target().generation)
                   or generation.capability(generation.interpreted_target().generation))
     if capability is None:
         raise Uncounted("an inline Mosaic GPU body counted for no CUDA capability, its process's nor the "
                         "interpreted target's")
-    key = (capability, tuple(map(str, avals)), tuple(map(str, arg_types)), known, warp)
-    found = _held.get(fn, {})
-    if key not in found:
-        found[key] = _counted(fn, avals, arg_types, known, capability, warp)
-        _held[fn] = found
-    return found[key]
+    return capability
 
 
 def _scalar(aval, value) -> int | None:
@@ -139,7 +195,26 @@ COPIED = "// dew.copied"
 
 
 def _counted(fn: Callable, avals: Sequence, arg_types: Sequence, known: Sequence, capability: tuple,
-             warp: int | None) -> Work:
+             warp: int | None, strides: Sequence) -> Work:
+    def types() -> list[ir.Type]:
+        return [_stand_in_type(aval, kind, each)
+                for aval, kind, each in zip(avals, arg_types, strides, strict=True)]
+
+    def build(arguments: list) -> None:
+        held = [argument if value is None else arith.constant(argument.type, value)
+                for argument, value in zip(arguments, known, strict=True)]
+        fn(_Launch(), *(_stand_in(aval, kind, argument)
+                        for aval, kind, argument in zip(avals, arg_types, held, strict=True)))
+
+    return _walked(capability, types, build, warp)
+
+
+def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callable[[list], None],
+            warp: int | None, origins: Mapping[int, int] | None = None) -> Work:
+    """The code `build` emits into a scratch module's function of `types`' arguments for `capability`
+    (Mosaic GPU's dialect registered, the module's architecture its), walked over a warpgroup's lanes, or
+    `warp`'s alone where a warp's role runs it (`_Lanes`); each device buffer argument at `origins` (its
+    place among them) a view whose first element lies that many elements past a sector's start."""
     with jax_mlir.make_ir_context() as context, ir.Location.unknown():
         from jaxlib.mosaic.python import mosaic_gpu as dialect
 
@@ -148,25 +223,29 @@ def _counted(fn: Callable, avals: Sequence, arg_types: Sequence, known: Sequence
         i32 = ir.IntegerType.get_signless(32)
         module.operation.attributes["mosaic_gpu.arch_major"] = ir.IntegerAttr.get(i32, capability[0])
         module.operation.attributes["mosaic_gpu.arch_minor"] = ir.IntegerAttr.get(i32, capability[1])
-        types = [_stand_in_type(aval, kind) for aval, kind in zip(avals, arg_types, strict=True)]
         with ir.InsertionPoint(module.body):
-            function = func.FuncOp("body", ir.FunctionType.get(types, []))
+            function = func.FuncOp("body", ir.FunctionType.get(types(), []))
             block = function.add_entry_block()
-            launch = _Launch()
             with ir.InsertionPoint(block):
-                arguments = [argument if value is None else arith.constant(argument.type, value)
-                             for argument, value in zip(block.arguments, known, strict=True)]
-                fn(launch, *(_stand_in(aval, kind, argument)
-                             for aval, kind, argument in zip(avals, arg_types, arguments, strict=True)))
+                build(list(block.arguments))
                 func.ReturnOp([])
         active = np.ones(LANES, dtype=bool)
         if warp is not None:
             # A warp's role runs it on its own 32 lanes.
             active = np.arange(LANES) // WARP == warp % (LANES // WARP)
-        return _Lanes().region(function.operation.regions[0], active)
+        lanes = _Lanes(aligned=origins is not None)
+        for at, elements in (origins or {}).items():
+            if elements:
+                # Its place every lane's, its own: what reads it reads its lanes (`relative`).
+                lanes.varying.add(block.arguments[at])
+                lanes.relative[block.arguments[at]] = np.full(LANES, elements, dtype=np.int64)
+        return lanes.region(function.operation.regions[0], active)
 
 
-def _stand_in_type(aval, kind) -> ir.Type:
+def _stand_in_type(aval, kind, strides: tuple[int, ...] | None = None) -> ir.Type:
+    """An operand's type as the body takes it: a ref's memref, a device buffer's view at its element
+    `strides` (each dynamic where `()`, its places unread; row-major where None), else its scalar's or its
+    array's element."""
     if isinstance(kind, gpu_primitives.RefType):
         # The memref its body takes: the ref's view with its type's own transforms (a tile's tiling and
         # swizzle) applied, the layout it lies in.
@@ -179,7 +258,12 @@ def _stand_in_type(aval, kind) -> ir.Type:
         # A semaphore's words its i32 counters (an extended dtype, Mosaic GPU's `SemaphoreRef`).
         element = (ir.IntegerType.get_signless(32) if jnp.issubdtype(inner.dtype, jax.dtypes.extended)
                    else mgpu_utils.dtype_to_ir_type(inner.dtype))
-        return ir.MemRefType.get(inner.shape, element, memory_space=mgpu_utils.smem() if shared else None)
+        row_major = tuple(math.prod(inner.shape[axis + 1:]) for axis in range(len(inner.shape)))
+        if strides is None or shared or tuple(strides) == row_major:
+            return ir.MemRefType.get(inner.shape, element, memory_space=mgpu_utils.smem() if shared else None)
+        dynamic = ir.ShapedType.get_dynamic_stride_or_offset()
+        layout = ir.StridedLayoutAttr.get(dynamic, list(strides) or [dynamic] * len(inner.shape))
+        return ir.MemRefType.get(inner.shape, element, layout=layout)
     return mgpu_utils.dtype_to_ir_type(aval.dtype)
 
 
@@ -206,6 +290,11 @@ class _Lanes:
     # lane holds alike where its arithmetic states them (an address: a base pointer plus a lane's column).
     varying: set = dataclasses.field(default_factory=set)
     relative: dict = dataclasses.field(default_factory=dict)
+    # Whether its addresses' term every lane holds alike is a whole number of sectors (Mosaic GPU's own
+    # store into a view whose origin the count seeds, `atomic_store_work`); else, an inline body's, whose
+    # scalars and views may displace them, a reduction's requests are the most any displacement makes
+    # (`_reduced`).
+    aligned: bool = False
 
     def region(self, region, active: np.ndarray) -> Work:
         work = Work()
@@ -302,7 +391,13 @@ class _Lanes:
         # What an earlier trip of a loop held of it is no longer known (`walked`'s trips).
         for held in (self.values, self.partial, self.relative):
             held.pop(produced, None)
-        if isinstance(produced.type, ir.VectorType | ir.MemRefType):
+        if isinstance(produced.type, ir.VectorType):
+            return
+        if isinstance(produced.type, ir.MemRefType):
+            # A view's elements from its buffer's start, up to a uniform term (`relative_of`: a slice's at
+            # its lanes' indices, a fold's), which its pointer's arithmetic reads (`utils.memref_ptr`).
+            if (relative := self.relative_of(name, op)) is not None:
+                self.relative[produced] = relative
             return
         if name == "arith.constant":
             attribute = op.attributes["value"]
@@ -360,8 +455,23 @@ class _Lanes:
                     held = self.values.get(op.operands[constant])
                     if held is not None and np.all(held == held[0]) and offsets[other] is not None:
                         return offsets[other] * held[0]
-            case "arith.extsi" | "arith.extui" | "arith.index_cast" | "arith.index_castui" | "arith.trunci":
+            case ("arith.extsi" | "arith.extui" | "arith.index_cast" | "arith.index_castui" | "arith.trunci"
+                  | "llvm.addrspacecast" | "llvm.ptrtoint" | "llvm.inttoptr" | "memref.collapse_shape"
+                  | "memref.expand_shape" | "memref.cast" | "builtin.unrealized_conversion_cast"):
+                # A cast moves no lane's place: an integer's width, a pointer's address space (a store's
+                # generic pointer into a global one, `FragmentedArray`'s atomic stores) or its integer, a
+                # view's shape, a view as its descriptor (`utils.memref_ptr`).
                 return offsets[0]
+            case "llvm.extractvalue" if offsets[0] is not None:
+                # A view's descriptor (`utils.memref_ptr`'s): its offset, its third field, its elements from
+                # its buffer's start; its two pointers its buffer's, every lane's alike. Its sizes and strides
+                # are read nowhere here.
+                position = list(ir.DenseI64ArrayAttr(op.attributes["position"]))
+                if position == [2]:
+                    return offsets[0]
+                return np.zeros(LANES, dtype=np.int64) if position in ([0], [1]) else None
+            case "memref.subview" if offsets[0] is not None:
+                return _sliced(op, offsets)
             case "llvm.getelementptr" if all(each is not None for each in offsets):
                 index = op.operands[1] if len(op.operands) > 1 else None
                 return _element_offsets(op, offsets, index is None or index in self.values
@@ -399,13 +509,14 @@ class _Lanes:
             outputs = sum(each.startswith("=") for each in
                           ir.StringAttr(op.attributes["constraints"]).value.split(","))
 
-            def operand(at: int) -> tuple[np.ndarray | None, tuple[np.ndarray, np.ndarray]]:
+            def operand(at: int) -> tuple[np.ndarray | None, tuple[np.ndarray, np.ndarray],
+                                          np.ndarray | None]:
                 if at < outputs:
                     raise Uncounted(f"a PTX guard or operand on the block's output ${at}")
                 value = op.operands[at - outputs]
-                return self.read(value), self.bounds(value)
+                return self.read(value), self.bounds(value), self.offsets(value)
 
-            return _assembly(ir.StringAttr(op.attributes["asm_string"]).value, active, operand)
+            return _assembly(ir.StringAttr(op.attributes["asm_string"]).value, active, operand, self.aligned)
         if name == "nvvm.cp.async.shared.global":
             # Each active lane's copy of `size` bytes from device into shared memory.
             copied = ir.IntegerAttr(op.attributes["size"]).value * moving
@@ -444,7 +555,7 @@ _PTX_INTEGER = ("lop3.", "shf.", "prmt.", "and.", "or.", "xor.", "not.", "shl.",
 _PTX_MULTIPLY = ("mul.", "mad.")
 
 
-def _assembly(text: str, active: np.ndarray, operand: Callable) -> Work:
+def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = False) -> Work:
     """Inline PTX's work, an instruction at a time: float arithmetic on the fp32 lanes (a packed pair's, `x2`,
     two an instruction), special functions on their units, integer arithmetic and bit manipulation on the
     integer units (a multiply on the FMA pipe; a compare's setp and a select's selp each an issue, ISETP and
@@ -474,6 +585,16 @@ def _assembly(text: str, active: np.ndarray, operand: Callable) -> Work:
         if word.startswith("$") and word[1:].isdigit():
             return operand(int(word[1:]))[1]
         return predicates.get(word, unknown)
+
+    def places_of(word: str) -> np.ndarray | None:
+        # An address operand's (`[$N]`, `[$N+imm]`) lanes' bytes up to a term every lane holds alike; None for
+        # a register the block sets or an operand whose lanes' places the walk does not hold.
+        found = re.fullmatch(r"\[\$(\d+)(?:\s*\+\s*(-?\w+))?\],?", word)
+        if found is None:
+            return None
+        places = operand(int(found.group(1)))[2]
+        shift = 0 if found.group(2) is None else _ptx_integer(found.group(2))
+        return None if places is None or shift is None else places + shift
 
     # The three-way add being formed (`IADD3`): its register, its operands so far, whether an add issued it,
     # and the lanes its immediate's move issues it on where no add does.
@@ -536,6 +657,10 @@ def _assembly(text: str, active: np.ndarray, operand: Callable) -> Work:
             continue
         if guard is not None and words[0].startswith(("ld.", "st.", "atom.", "red.", "cp.async.")):
             raise Uncounted(f"a memory instruction under a guard of unknown lanes ({guard}): {words[0]}")
+        if words[0].startswith(("atom.", "red.")) and ".global" in words[0]:
+            address = next((word for word in words[1:] if word.startswith("[")), "")
+            work = work + _reduced(words[0], places_of(address), running, issued, aligned)
+            continue
         work = work + _instruction(words, issued, moving)
     return work + closed(adding)
 
@@ -592,23 +717,59 @@ def _instruction(words: list[str], issued: float, moving: float) -> Work:
         sizes = [int(word.strip(",")) for word in words[1:] if word.strip(",").isdigit()]
         copied = (sizes[0] if sizes else 16) * moving
         return Work(device_bytes=copied, shared_bytes=copied)
-    elif mnemonic.startswith(("atom.", "red.")) and ".global" in mnemonic:
-        # Its word read and written, an atomic's and a reduction's alike, at its type's bytes.
-        moved = _ptx_bytes(mnemonic) * 2 * moving
-        return Work(device_bytes=moved)
     elif mnemonic.startswith(("ld.", "st.")):
         moved = _ptx_bytes(mnemonic) * moving
         return Work(shared_bytes=moved) if ".shared" in mnemonic else Work(device_bytes=moved)
     raise Uncounted(f"no rule counts the PTX instruction {mnemonic}")
 
 
+SECTOR = 32
+"""The bytes of an L2 sector: the unit its reduction input takes a request's data in (`_reduced`)."""
+
+
+def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issued: float,
+             aligned: bool = False) -> Work:
+    """A reduction into global memory (`red.global`, `atom.global`), one instruction of its issuing warps: its
+    L2 requests, a warp's distinct 32-byte sectors (`SECTOR`) its `running` lanes' bytes from `places` reach
+    (a lane's place up to a term every lane holds alike, which the count takes as a whole number of sectors:
+    a buffer's base, a tile's origin at whole rows), by its width a lane (`Work.global_reductions` where a
+    lane reduces a 32-bit word or less, a scalar's or a packed pair's; `Work.pair_reductions` two words,
+    `.v2`; `Work.quad_reductions` four or more, `.v4`); its lanes' bytes once, an `atom`'s returned too
+    (`Work.device_bytes`); and its issue slots, which no unit's rate prices (`Work.control`). Raises
+    `Uncounted` where no lane's place is read (a register the block sets): its requests are the places'
+    alone. M-NA-66r-gh200's scalar adds of a wgmma accumulator's layout, two lanes' adjacent columns half a
+    sector each, made 2.23G sectors of requests for its 35.7 GB, eight a warp's instruction, as this counts
+    them, and M-NA-68p-gh200's `.v2.f32` adds eight a warp's instruction, whole sectors (row 14289)."""
+    if not running.any():
+        # Issued, its guard keeping every lane: no request, whatever its address.
+        return Work(control=issued)
+    if places is None:
+        raise Uncounted(f"a reduction into global memory whose lanes' places the count does not read: "
+                        f"{mnemonic}")
+    width = _ptx_bytes(mnemonic)
+    lanes, at = running.reshape(-1, WARP), places.reshape(-1, WARP)
+    # A lane's bytes reach the sectors of its first byte and its last, a sector apart at most (`width`, at
+    # most a `.v4`'s 16 bytes, aligned to itself); where their common term is unproven, its places displaced
+    # by each term that keeps them aligned to their width (PTX's rule for an atomic's address) within a
+    # sector, the most requests any displacement makes (a bound).
+    held = [warp[taken] for warp, taken in zip(at, lanes, strict=True)]
+    first = -int(places[running][0]) % width
+    shifts = (0,) if aligned else range(first, first + SECTOR, width)
+    requests = max(sum(len(np.union1d((starts + shift) // SECTOR, (starts + shift + width - 1) // SECTOR))
+                       for starts in held if starts.size)
+                   for shift in shifts)
+    moved = width * float(running.sum()) * (2 if mnemonic.startswith("atom.") else 1)
+    field = "global_reductions" if width <= 4 else "pair_reductions" if width <= 8 else "quad_reductions"
+    return dataclasses.replace(Work(device_bytes=moved, control=issued), **{field: float(requests)})
+
+
 def _ptx_bytes(mnemonic: str) -> int:
-    """A PTX memory instruction's bytes a lane: its type's (`.u32`, `.f16`, `.b64`, `.b128`, a packed pair's
-    `.f16x2` or `.bf16x2`) times its vector's count (`.v2`, `.v4`); refused where it states no type."""
-    found = re.search(r"\.(?:[usbf](8|16|32|64|128)|b?f16x2)\b", mnemonic)
+    """A PTX memory instruction's bytes a lane: its type's (`.u32`, `.f16`, `.bf16`, `.b64`, `.b128`, a packed
+    pair's `.f16x2` or `.bf16x2`) times its vector's count (`.v2`, `.v4`); refused where it states no type."""
+    found = re.search(r"\.(?:[usbf](8|16|32|64|128)|bf(16)|b?f16x2)\b", mnemonic)
     if found is None:
         raise Uncounted(f"a PTX memory instruction of no type the count reads: {mnemonic}")
-    bits = int(found.group(1)) if found.group(1) else 32  # a packed pair of 16-bit floats
+    bits = int(found.group(1) or found.group(2) or 32)  # a packed pair of 16-bit floats' 32
     vector = re.search(r"\.v(2|4|8)\b", mnemonic)
     return bits // 8 * (int(vector.group(1)) if vector else 1)
 
@@ -792,23 +953,44 @@ def _is_float(value_type: ir.Type) -> bool:
 def _element_offsets(op, offsets: list, known: bool) -> np.ndarray | None:
     """An `llvm.getelementptr`'s address in bytes up to a uniform term, its base's (`offsets[0]`) plus its
     one index's, read signed at its width as LLVM reads it, times its element's stride (a dynamic index
-    `offsets[1]`, a constant one a uniform term), so each index of a chain of them keeps its lanes; None for
-    several indices (a struct's or array's walk), an element whose stride is no rule's (`_stride`), or a
-    narrow index its lanes hold apart known only up to a uniform term (not `known`: its wrap at its width
-    depends on that term; an index every lane holds alike moves no lane from another)."""
+    `offsets[1]`, a constant one its value, every lane alike), so each index of a chain of them keeps its
+    lanes and their places within a sector (a reduction's requests, `_reduced`); None for several indices (a
+    struct's or array's walk), an element whose stride is no rule's (`_stride`), or a narrow index its lanes
+    hold apart known only up to a uniform term (not `known`: its wrap at its width depends on that term; an
+    index every lane holds alike moves no lane from another). A constant index of an element no rule
+    strides is a uniform term."""
     indices = ir.DenseI32ArrayAttr(op.attributes["rawConstantIndices"])
     if len(indices) != 1:
         return None
     base = offsets[0]
-    if len(offsets) == 1:
-        return base
     stride = _stride(ir.TypeAttr(op.attributes["elem_type"]).value)
+    if len(offsets) == 1:
+        # Its index a constant: LLVM's constant indices, its operands the base alone.
+        return base if stride is None else base + indices[0] * stride
     index_type = op.operands[1].type
     narrow = isinstance(index_type, ir.IntegerType) and index_type.width < 64
     if stride is None or (narrow and not known):
         return None
     return base + (_at_width(offsets[1], index_type.width, signed=True).astype(np.int64) if narrow
                    else offsets[1]) * stride
+
+
+def _sliced(op, offsets: list) -> np.ndarray | None:
+    """A `memref.subview`'s elements from its buffer's start up to a uniform term: its source's (`offsets[0]`)
+    plus each of its offsets, a constant or an operand's lanes (`offsets` after the source, its dynamic
+    offsets first), times its source's stride along it; None where a stride the source's type states none
+    of, or an offset no lane's place is read of."""
+    dynamic = ir.ShapedType.get_dynamic_stride_or_offset()
+    strides, _ = ir.MemRefType(op.operands[0].type).get_strides_and_offset()
+    static = list(ir.DenseI64ArrayAttr(op.attributes["static_offsets"]))
+    given = iter(offsets[1:])
+    total = offsets[0]
+    for offset, stride in zip(static, strides, strict=True):
+        lanes = next(given) if offset == dynamic else np.full(LANES, offset, dtype=np.int64)
+        if lanes is None or stride == dynamic:
+            return None
+        total = total + lanes * stride
+    return total
 
 
 def _stride(element: ir.Type) -> int | None:
