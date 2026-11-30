@@ -1863,7 +1863,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
                          # training call that forms both: one name, its two modules were read as one, the
                          # one that spilled (8 bytes at every stage depth on a B200) unseen by the gate.
                          name=None if call.delta else "recurrence_decayed_keys",
-                         # A key block's walk a program a tile; a decay a head's one step a tile, persistent.
+                         # A key block's walk a program a tile: persistent, it stated 1.5x its model's FLOPs.
                          persistent=not call.per_key,
                          swizzles=_weighted_swizzles(call, keyed))(*inputs)
 

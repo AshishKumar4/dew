@@ -5,7 +5,7 @@ for its accumulator, row 1376), and the widths its cotangents arrive in (a joine
 import jax
 import jax.numpy as jnp
 
-from dew.nn.programs import called
+from dew.nn.programs import called, computed
 
 
 def lossless_cast(source, target) -> bool:
@@ -64,24 +64,49 @@ def passes_cotangent(vjp: tuple, at: int, dtypes: tuple, narrow) -> bool:
     `narrow` holds, or a value rounded to such a dtype and only widened since (a nonlinear epilogue's
     cotangent of a bf16 rounding of its accumulator: the rounding's transpose rounds it to bf16, its
     widening back holds it), read from the VJP's own program, its result traced back through conversions
-    alone."""
+    and calls (`converted_from`: a fused consumer's declared derivative transposes inside its call,
+    `fused_gemm._declared`, row 14270)."""
     closed, cotangents = vjp
-    var = closed.jaxpr.outvars[at]
-    producers = {out: equation for equation in closed.jaxpr.eqns for out in equation.outvars}
+    chain = converted_from(closed.jaxpr, closed.jaxpr.outvars[at])
     narrow = jnp.dtype(narrow)
 
     def held(dtype) -> bool:
         return lossless_cast(dtype, narrow)
 
-    widened = True  # every conversion between `var` and the result widens, exactly
-    while var in producers and producers[var].primitive is jax.lax.convert_element_type_p:
-        if widened and held(var.aval.dtype):
+    widened = True  # every conversion between a value of the chain and the result widens, exactly
+    for value, source in zip(chain, (*chain[1:], None), strict=True):
+        if widened and held(value.aval.dtype):
             return True
-        source = producers[var].invars[0]
-        widened = widened and lossless_cast(source.aval.dtype, var.aval.dtype)
-        var = source
-    if widened and held(var.aval.dtype):
-        return True
-    if var not in cotangents:
+        if source is not None:
+            widened = widened and lossless_cast(source.aval.dtype, value.aval.dtype)
+    if chain[-1] not in cotangents:
         return False
-    return held(dtypes[cotangents.index(var)])
+    # Its cotangent held only where every conversion since widened it exactly, the stored output's cast to
+    # the epilogue's own output dtype (`gemm._pulled`'s, ahead of the VJP) among them: an fp16 cotangent
+    # rounded to bf16 on its way (65504 to 65536) is no longer one fp16 holds.
+    stored = dtypes[cotangents.index(chain[-1])]
+    return widened and lossless_cast(stored, chain[-1].aval.dtype) and held(stored)
+
+
+def converted_from(jaxpr, var) -> list:
+    """`var`, then each value it is converted from (a conversion's operand) or passed out of a call as
+    (`called`: a call's result is its program's, an operand of the call its program's parameter), back to a
+    value `jaxpr` takes or computes otherwise: the chain a value's dtypes run through to it."""
+    chain = [var]
+    producers = {out: equation for equation in jaxpr.eqns for out in equation.outvars}
+    while computed(var) and var in producers:
+        equation = producers[var]
+        if equation.primitive is jax.lax.convert_element_type_p:
+            var = equation.invars[0]
+            chain.append(var)
+            continue
+        body = called(equation)
+        if body is None:
+            break
+        inner = converted_from(body, body.outvars[equation.outvars.index(var)])
+        chain.extend(inner)
+        if inner[-1] not in body.invars:
+            break
+        var = equation.invars[body.invars.index(inner[-1])]
+        chain.append(var)
+    return chain

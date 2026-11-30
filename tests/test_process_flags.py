@@ -4,8 +4,10 @@ its backend opened is refused (`dew.training.prepare_process`), not appended to 
 with them before is warned they are unproven where jaxlib had loaded, and one whose flags already hold is
 prepared again as often as its run asks (row 1901)."""
 
+import dataclasses
 import json
 import os
+import pickle
 import subprocess
 import sys
 from pathlib import Path
@@ -307,13 +309,22 @@ def test_a_process_that_may_open_more_than_one_gpu_graphs_nothing_unless_its_run
 def test_a_quoted_dump_path_naming_a_flag_is_no_flag_of_a_programs_target(tmp_path):
     """A dump path quoted in XLA_FLAGS that names a flag is no flag (dew._xla_flags, as XLA reads it): it
     states nothing of what a program computes (`computation_flags`), whose target a path naming
-    --xla_gpu_deterministic_ops refused compatible artifacts by, and a run given `dumps` drops the dump flag
-    whole, its quoted path with it."""
-    from dew.training.ahead import computation_flags, dumps
+    --xla_gpu_deterministic_ops refused compatible artifacts by, nor does text past the flags (a flags file's
+    comment, which refused them by its words); and a run given `dumps` drops the dump flag whole, its quoted
+    path with it."""
+    from dew.training.ahead import BuildTarget, computation_flags, dumps
 
     quoted = '--xla_dump_to="/logs/a --xla_gpu_deterministic_ops b"'
     assert computation_flags(f"{quoted} --xla_allow_excess_precision=false") == (
         "--xla_allow_excess_precision=false",)
+    # A flags file's comment past its flags, which XLA reads none of, states nothing of the target either,
+    # and programs an earlier Dew saved with one in their target load here (`held`) as saved, unpickled.
+    flagged = tmp_path / "xla.flags"
+    flagged.write_text("--xla_allow_excess_precision=false\n# the lane's rounding\n")
+    assert computation_flags(str(flagged)) == ("--xla_allow_excess_precision=false",)
+    here = BuildTarget.of(jax.devices("cpu"))
+    saved = dataclasses.replace(here, flags=(*here.flags, "# the lane's rounding\n"))
+    pickle.loads(pickle.dumps(saved)).held(jax.devices("cpu"))
     assert computation_flags(quoted) == computation_flags("")
     given = dumps(tmp_path / "dumps", {"XLA_FLAGS": f"{quoted} --xla_allow_excess_precision=false"})
     xla = tmp_path / "dumps" / "xla"
