@@ -1193,8 +1193,9 @@ def test_a_biased_short_convolution_reads_its_padded_slots_as_its_source_does(tm
                   if "conv_state" in jax.tree_util.keystr(path)] for tree in (cache, stepped)]
     assert histories[0]
     for before, after in zip(*histories, strict=True):
-        np.testing.assert_array_equal(after[1], before[1])
-        assert not np.array_equal(after[0], before[0])
+        # A scanned run stacks the layer repeats before the row, tap and channel axes.
+        np.testing.assert_array_equal(after[..., 1, :, :], before[..., 1, :, :])
+        assert np.all(np.any(after[..., 0, :, :] != before[..., 0, :, :], axis=(-2, -1)))
     held = np.concatenate([token, token], axis=1)
     continued, _ = loaded.model.apply({**loaded.variables, **cache}, held, attention_mask=np.array(
         [[False, True], [False, True]]), decode=True, mutable=["cache"])

@@ -496,6 +496,47 @@ def test_a_resume_under_another_effective_precision_is_refused_before_its_record
         assert int(run(3).train(Regression(), data, name="ambient").step) == 3
 
 
+class StaleRevision(ValueError):
+    """`RevisionedRun`'s refusal of a resume across its data's revisions."""
+
+
+@dataclasses.dataclass(frozen=True)
+class RevisionedRun(RunConfig):
+    """An outside project's run (docs/key-concepts.md: a `RunConfig` subclass `dew train` runs) whose data an
+    outside store keeps by revision, outside Dew's record: its own resume check refuses a resume across
+    revisions (`check_resume` overridden, its base's check kept), the revision read here (`moved`)."""
+
+    moved: ClassVar[list[bool]] = [False]
+
+    def check_resume(self, saved: Mapping[str, object], *, numerics_stated: bool = False) -> None:
+        super().check_resume(saved, numerics_stated=numerics_stated)
+        if self.moved[0]:
+            raise StaleRevision("the run's data moved to another revision since it was saved")
+
+
+def test_a_configured_resume_runs_its_runs_own_resume_check_before_its_record_is_replaced(tmp_path,
+                                                                                       monkeypatch):
+    """A configured run of a `RunConfig` subclass overriding `check_resume` is resumed through that
+    override: refused where it refuses, before the run's record is replaced, and resumed where it admits
+    (train 1534's F5: the resume's admission called the base's own check, and the override never ran)."""
+    from affine_run import dataset
+
+    data = dataset()
+
+    def run(steps: int) -> RevisionedRun:
+        return RevisionedRun(trainer=TrainerConfig(steps=steps, checkpoint_dir=str(tmp_path), eval_every=None,
+                                                   checkpoint_every=None))
+
+    assert int(run(1).train(Regression(), data, name="revisioned").step) == 1
+    record = (tmp_path / "revisioned" / RUN_FILE).read_bytes()
+    monkeypatch.setattr(RevisionedRun, "moved", [True])
+    with pytest.raises(StaleRevision):
+        run(2).train(Regression(), data, name="revisioned")
+    assert (tmp_path / "revisioned" / RUN_FILE).read_bytes() == record
+    monkeypatch.setattr(RevisionedRun, "moved", [False])
+    assert int(run(2).train(Regression(), data, name="revisioned").step) == 2
+
+
 class Tagged(Counting):
     """A stream whose saved position carries `tag` beside its count, each restored one's tag kept in
     `restored`, and `on_restore` taken at the first restore."""

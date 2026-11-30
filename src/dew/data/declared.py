@@ -8,10 +8,7 @@ import os
 from collections.abc import Mapping
 from typing import BinaryIO
 
-from fsspec.implementations.http import HTTPFileSystem
 from fsspec.spec import AbstractFileSystem
-from gcsfs import GCSFileSystem
-from s3fs import S3FileSystem
 
 from dew._records import integer, text
 from dew.data.storage import (
@@ -22,6 +19,7 @@ from dew.data.storage import (
     backing,
     content_version,
     in_memory,
+    is_filesystem,
     local,
     matching,
     object_info,
@@ -80,9 +78,9 @@ def stored_kind(fs: AbstractFileSystem) -> str | None:
     """The version a remote store `fs` holds an object at and a read of it can be held to (`STORED`),
     none for a store with none such."""
     fs = backing(fs)
-    if isinstance(fs, S3FileSystem | HTTPFileSystem):
+    if is_filesystem(fs, "s3") or is_filesystem(fs, "http"):
         return STORED["s3"]
-    return STORED["gs"] if isinstance(fs, GCSFileSystem) else None
+    return STORED["gs"] if is_filesystem(fs, "gs") else None
 
 
 def mirrored(store: Store, size: int | None = None, digest: str | None = None) -> io.BufferedReader:
@@ -292,7 +290,7 @@ def ranged(store: Store, start: int, end: int, stored: Mapping[str, str]) -> byt
     version = None if kind is None else stored.get(kind)
     if version is None:
         raise ValueError(f"{store.url} names no version its store holds it at: {dict(stored)}")
-    if isinstance(fs, HTTPFileSystem):
+    if is_filesystem(fs, "http"):
         from aiohttp import ClientResponseError
 
         try:
@@ -305,7 +303,7 @@ def ranged(store: Store, start: int, end: int, stored: Mapping[str, str]) -> byt
                 raise Replaced(f"{store.url} is no longer the object published at ETag "
                                f"{version}") from error
             raise
-    if isinstance(fs, S3FileSystem):
+    if is_filesystem(fs, "s3"):
         from botocore.exceptions import ClientError
         from fsspec.asyn import sync
 
@@ -329,7 +327,7 @@ def ranged(store: Store, start: int, end: int, stored: Mapping[str, str]) -> byt
                 return await read.read()
 
         return sync(loop, body)
-    assert isinstance(fs, GCSFileSystem), "the stores STORED names"
+    assert is_filesystem(fs, "gs"), "the stores STORED names"
     try:
         return fs.cat_file(path, start=start, end=end, generation=version, concurrency=1)
     except FileNotFoundError as error:

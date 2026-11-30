@@ -1069,7 +1069,8 @@ def test_a_search_weighs_the_product_regions_the_pass_weighs():
     attention region the pass writes as Dew's attention call (`recognize.ATTENTION`), the projection of its
     output's rows is one, and each one's decision holds the analysis it was priced by
     (`RegionDecision.analysis`, its product's launch routed)."""
-    from dew.algebra import fusion, recognize
+    from dew.algebra import fusion
+    from dew.nn.kernels.templates import layers
 
     shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((2, 128, 2, 64), jnp.bfloat16),) * 2,
@@ -1077,13 +1078,17 @@ def test_a_search_weighs_the_product_regions_the_pass_weighs():
     program = jax.make_jaxpr(attended_then_projected)(*shapes).jaxpr
     index = fusion.Index(program)
     with generation.assumed("sm90"):
-        (attention,) = recognize.recognized(program, index, recognize.ATTENTION)
-        weighed = fusion.eligible(index)
+        weighed, (attention,) = fusion.eligible(index)
         decisions = [fusion.decided(index, region) for region in weighed]
+        planned = layers.plan(program)
     (projected,) = weighed
     assert set(program.outvars) <= set(projected.outputs)
     assert not set(attention.places) & set(projected.places)
     assert all(made.analysis is not None and made.analysis.launch is not None for made in decisions)
+    ((family, places),) = planned.recognized
+    assert family == "attention or recurrence" and places
+    (projection,) = planned.search
+    assert projection.product not in places
 
 
 def chosen_by_platform(x, w):

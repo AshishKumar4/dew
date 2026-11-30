@@ -19,7 +19,7 @@ from egglog import EGraph
 from reference_error import assert_as_exact, assert_computes_the_oracle, equations
 from test_algebra import cheaper_spliced, count_above, rows, traces_cheaper, two_sums
 
-from dew import algebra
+from dew import algebra, jit
 from dew.algebra import cost, program, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options
@@ -543,14 +543,56 @@ def test_a_clamped_divider_reuses_its_held_negative_power_only_in_range(broadcas
         return a, np.where(z < 0, np.float32(0.5), np.float32(2))
 
     with algebra.rules.enabling_dev("reuse"):
-        rewritten = algebra.rewritten(layer)
-        traced = jax.make_jaxpr(rewritten)(*draw(0))
+        rewritten = jit(layer)
+        traced = rewritten.trace(*draw(0)).jaxpr
         ops = [eq.primitive for eq in equations(traced.jaxpr)]
         assert ops.count(jax.lax.div_p) == (0 if floored else 1)
         assert ops.count(jax.lax.integer_pow_p) == 1
         if floored:
-            assert_as_exact(jax.jit(rewritten), jax.jit(layer), draw,
+            assert_as_exact(rewritten, jax.jit(layer), draw,
                             "clamped dividend with a held reciprocal", seeds=8)
+
+
+@pytest.mark.parametrize("floored", [False, True])
+def test_a_selected_divisor_reuses_a_live_reciprocal_only_with_a_strict_floor(floored):
+    def layer(a, pick):
+        # Including zero in the domain proves only a nonzero floor, not the rule's strict one.
+        divisor = jax.lax.select(pick, jnp.full_like(a, 4), jnp.full_like(a, int(floored)))
+        return a / divisor, jax.lax.integer_pow(divisor, -1)
+
+    def draw(seed):
+        a, z = rows(seed, (16, 32), (16, 32))
+        return a, z > 0
+
+    with algebra.rules.enabling_dev("reuse"):
+        rewritten = jit(layer)
+        probe = rewritten.trace(*draw(0)).jaxpr
+        assert any(eqn.primitive is jax.lax.div_p for eqn in equations(probe.jaxpr)) is not floored
+        if floored:
+            assert_as_exact(rewritten, jax.jit(layer), draw,
+                            "a divisor selected from nonzero values", seeds=8)
+
+
+def test_as_traced_reciprocal_reuse_does_not_merge_large_cotangents_before_scaling():
+    def layer(a, z):
+        one, four = map(jnp.float32, (1, 4))
+        divisor = -jax.lax.clamp(one, z, four)
+        return jax.lax.div(a, divisor), jax.lax.integer_pow(divisor, -1)
+
+    a, z, cotangent = map(jnp.float32, (1, 2, 2.0 ** 127))
+    with algebra.rules.enabling_dev("reuse"):
+        compiled = jit(layer).trace(a, z).jaxpr
+        assert not any(eqn.primitive is jax.lax.div_p for eqn in equations(compiled))
+        _, pull = jax.vjp(algebra.rewritten(layer), a, z)
+        _, dz = pull((cotangent, cotangent))
+    np.testing.assert_array_equal(dz, np.float32(2.0 ** 126))
+
+
+def test_opt_in_reuse_opens_no_window_for_divisions_without_a_reciprocal():
+    shape = jax.ShapeDtypeStruct((8,), jnp.float32)
+    written = jax.make_jaxpr(lambda a, b, c: (a / b, a / c))(shape, shape, shape)
+    with algebra.rules.enabling_dev("reuse"):
+        assert not program._windows(written, post_ad=True)
 
 
 def test_a_scaled_matrix_contraction_starts_its_rewrite_window():
@@ -1248,8 +1290,8 @@ def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
     tile copies, each at the part's measured latency (M-FS-19's receipt, `GH200_LATENCIES`, independent of
     the part's own record): a recurrence chunk step waiting on four products of 128 columns and two round
     trips costs their sum, where its span alone priced one reduction (row 4123: a states launch's chunk step
-    measured 13 times one), and one waiting on a 32 KiB tile copied cold through a ring of one stage the
-    copy's fixed seconds and its slope's (the review of pricing-5 146aadb571f, row 12371)."""
+    measured 13 times one), and one waiting on a 32 KiB tile copied cold, waited whole, the copy's fixed
+    seconds and its slope's (the review of pricing-5 146aadb571f, row 12371)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     (fixed, per_column), barrier = GH200_LATENCIES["product"], GH200_LATENCIES["barrier"]
     chain = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2)
@@ -1260,7 +1302,8 @@ def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
     assert_computes_the_oracle(np.float64(chained), np.float64(expected), "the chain's seconds", roundings=8)
     assert chained > 4 * spanned
     copied, per_byte = GH200_LATENCIES["copy"]
-    cold = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2, copies=1, copy_bytes=32768)
+    cold = kernel_cost.Chain(span=1, products=4, columns=4 * 128, barriers=2, whole_copies=1,
+                             whole_copy_bytes=32768)
     waited = kernel_cost.walked(kernel_cost.Work(flops=1.0, chains=(cold,)), target)
     assert_computes_the_oracle(np.float64(waited), np.float64(expected + copied + 32768 * per_byte),
                                "the cold copy's seconds", roundings=8)
@@ -1275,6 +1318,34 @@ def test_a_priced_path_waits_beside_a_staged_copy_none_of_it_hidden():
     priced = kernel_cost.Chain(seconds=2e-6).then(kernel_cost.Chain(copies=1, copy_bytes=32768, stages=3))
     waited = kernel_cost.chained(kernel_cost.Work(chains=(priced,)), target)
     assert waited == (1 * copied + 32768 * per_byte + 0.0) / 3 + 2e-6
+
+
+@pytest.mark.parametrize("products", [2, 0], ids=["events-bound", "ring-bound"])
+def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_copies(products):
+    """A path waiting on one tile copied with no ring ahead (a program's queries copied before its walk,
+    `Chain.whole_copies`) then on a walk's 256 copies through a ring of three stages waits the first copy
+    whole and the ring's copies past what its stages hide, the order of the two alike, whether its events or
+    its ring's copies bound it; a ring's copies at one stage, which read such a path's ring as one stage, are
+    refused (row 14308: a GH200 forward's 64-key tiles priced 5.64 ms where they ran 1.66); and copies waited
+    whole fewer than none (a walk's end trips' correction) wait none, as a ring's do."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    copied, per_byte = target.copy_latency
+    (fixed, per_column), barrier = target.product_latency, target.barrier_seconds
+    once = kernel_cost.Chain(whole_copies=1, whole_copy_bytes=8192)
+    step = kernel_cost.Chain(products=products, columns=128 * products, barriers=1, copies=1, copy_bytes=8192,
+                             stages=3)
+    whole = copied + 8192 * per_byte
+    events = 256 * (products * fixed + 128 * products * per_column + barrier)
+    bounds = (whole + events, (256 * whole + whole + events) / 3)
+    assert (bounds[0] > bounds[1]) == (products > 0)
+    for path in (once.then(step.times(256)), step.times(256).then(once)):
+        assert (path.stages, path.whole_copies, path.copies) == (3, 1, 256)
+        assert_computes_the_oracle(np.float64(kernel_cost.chained(kernel_cost.Work(chains=(path,)), target)),
+                                   np.float64(max(bounds)), "the path's seconds", roundings=8)
+    with pytest.raises(ValueError):
+        kernel_cost.Chain(copies=1, copy_bytes=8192)
+    corrected = kernel_cost.Chain(barriers=1, whole_copies=-1, whole_copy_bytes=-8192)
+    assert kernel_cost.chained(kernel_cost.Work(chains=(corrected,)), target) == barrier
 
 
 def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():
@@ -1978,7 +2049,7 @@ def test_reuse_pulls_sibling_rsqrt_into_division_windows_and_drops_sqrt(case):
     with algebra.rules.enabling_dev("reuse"):
         x0, z0 = rows(0, (16, 32), (16, 32))
         before = jax.make_jaxpr(fn)(x0, z0)
-        after = jax.make_jaxpr(algebra.rewritten(fn))(x0, z0)
+        after = jit(fn).trace(x0, z0).jaxpr
         before_eqs, after_eqs = list(equations(before.jaxpr)), list(equations(after.jaxpr))
         assert any(eq.primitive is jax.lax.sqrt_p for eq in before_eqs)
         assert not any(eq.primitive is jax.lax.sqrt_p for eq in after_eqs)
@@ -1986,7 +2057,7 @@ def test_reuse_pulls_sibling_rsqrt_into_division_windows_and_drops_sqrt(case):
         divs_before = sum(eq.primitive is jax.lax.div_p for eq in before_eqs)
         divs_after = sum(eq.primitive is jax.lax.div_p for eq in after_eqs)
         assert divs_after == divs_before - 1
-        assert_as_exact(jax.jit(algebra.rewritten(fn)), jax.jit(fn),
+        assert_as_exact(jit(fn), jax.jit(fn),
                         lambda seed: rows(seed, (16, 32), (16, 32)), f"reuse {case}", seeds=8)
 
 
@@ -1995,8 +2066,7 @@ def test_reuse_refuses_unfloored_root_rewrites_reduce_sum_and_keys_jit_context()
     `reduce_sum` divisor rewrites both `a / sqrt(y)[:, None]` (dropping `sqrt_p` and one `div_p`) and direct
     reciprocal reuse `b + a / y[:, None]` with sibling `1 / y` (leaving only the one shared reciprocal
     `div_p` and matching float64 Check 1), `enabling_dev` refuses accuracy-measured `bounded` sets (`stable`),
-    and one `jax.jit(rewritten(fn))` callable traces separately across off -> on -> off
-    `enabling_dev("reuse")` transitions."""
+    and one Dew jit traces separately across off -> on -> off scope transitions."""
     def unfloored(a, v):
         pos = jnp.abs(v)
         return jnp.tanh(a) / jnp.sqrt(pos)[:, None], jax.lax.rsqrt(pos)
@@ -2019,27 +2089,27 @@ def test_reuse_refuses_unfloored_root_rewrites_reduce_sum_and_keys_jit_context()
     a0, b0, z0 = rows(0, (8, 16), (8, 16), (8, 16))
     v0 = np.full((8,), 2.0, np.float32)
     with algebra.rules.enabling_dev("reuse"):
-        after_unfloored = jax.make_jaxpr(algebra.rewritten(unfloored))(a0, v0)
+        after_unfloored = jit(unfloored).trace(a0, v0).jaxpr
         assert any(eq.primitive is jax.lax.sqrt_p for eq in equations(after_unfloored.jaxpr))
 
         before_rs = list(equations(jax.make_jaxpr(reduce_sum_root)(a0, z0).jaxpr))
-        after_rs = list(equations(jax.make_jaxpr(algebra.rewritten(reduce_sum_root))(a0, z0).jaxpr))
+        after_rs = list(equations(jit(reduce_sum_root).trace(a0, z0).jaxpr))
         assert any(eq.primitive is jax.lax.sqrt_p for eq in before_rs)
         assert not any(eq.primitive is jax.lax.sqrt_p for eq in after_rs)
         assert sum(eq.primitive is jax.lax.rsqrt_p for eq in after_rs) == 1
         assert (sum(eq.primitive is jax.lax.div_p for eq in after_rs)
                 == sum(eq.primitive is jax.lax.div_p for eq in before_rs) - 1)
-        assert_as_exact(jax.jit(algebra.rewritten(reduce_sum_root)), jax.jit(reduce_sum_root),
+        assert_as_exact(jit(reduce_sum_root), jax.jit(reduce_sum_root),
                         lambda seed: rows(seed, (8, 16), (8, 16)), "reuse reduce_sum root", seeds=8)
 
         before_sm = list(equations(jax.make_jaxpr(softmax_like)(a0, b0, z0).jaxpr))
-        after_sm = list(equations(jax.make_jaxpr(algebra.rewritten(softmax_like))(a0, b0, z0).jaxpr))
+        after_sm = list(equations(jit(softmax_like).trace(a0, b0, z0).jaxpr))
         assert sum(eq.primitive is jax.lax.div_p for eq in before_sm) == 2
         assert sum(eq.primitive is jax.lax.div_p for eq in after_sm) == 1
-        assert_as_exact(jax.jit(algebra.rewritten(softmax_like)), jax.jit(softmax_like),
+        assert_as_exact(jit(softmax_like), jax.jit(softmax_like),
                         lambda seed: rows(seed, (8, 16), (8, 16), (8, 16)), "reuse reduce_sum", seeds=8)
     # One jitted callable must trace separately across off -> on -> off scope transitions.
-    jitted = jax.jit(algebra.rewritten(gated))
+    jitted = jit(gated)
     off_before = equations(jitted.trace(a0, z0).jaxpr.jaxpr)
     assert any(eq.primitive is jax.lax.sqrt_p for eq in off_before)
     with algebra.rules.enabling_dev("reuse"):
@@ -2098,7 +2168,7 @@ def test_shared_divisor_fanout_stays_bounded_and_proven_matches_region_on_chaine
     xs0 = tuple(np.ones((8, 16), np.float32) for _ in range(120))
     with algebra.rules.enabling_dev("reuse"):
         closed_fan = jax.make_jaxpr(fanout)(xs0, z0)
-        wins = program._windows(closed_fan.jaxpr)
+        wins = program._windows(closed_fan.jaxpr, post_ad=True)
     assert wins and all(len(win.eqns) <= program.CLUSTER for win, _ in wins)
 
     def chained_bcast(x):

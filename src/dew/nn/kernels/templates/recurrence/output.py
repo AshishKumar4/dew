@@ -460,9 +460,9 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
                          held=_output_held(call, bv, swizzle, normed=normed is not None), staging=staging,
                          landing=landing,
                          # A 16-bit call's takes no reduction (an A100's asked for its tiles' 49152 bytes
-                         # alone), but its epilogue's rows' sums of squares. A launch with an epilogue a
-                         # program a tile, its rows normalized past its walk (`mosaic.Walk.read`), which a
-                         # persistent tile's walk takes none of.
-                         persistent=normed is None, reduces=held.parts > 1 or normed is not None,
+                         # alone), but its epilogue's rows' sums of squares. Persistent, an epilogue's rows
+                         # normalized past each tile's walk (`mosaic.Walk.read`, which a persistent tile's
+                         # plan runs after its last step, `Walk.persisted`).
+                         persistent=True, reduces=held.parts > 1 or normed is not None,
                          swizzles=keys, read={2: memories.shape(value_width)})(
         *inputs, beta, *(() if skip is None else (skip.astype(jnp.float32),)), *sides)

@@ -263,7 +263,7 @@ def gated(due: jax.Array, finite: jax.Array | None = None) -> Iterator[None]:
 PERIOD_NORMS = "layers_0"
 """Where a run of a repeated period holds its norms (`NORMS`): under its period's first position, the key
 its other collections hold that position's layers under, so a reader of a stage-local state's first layer
-reads it as one of them (`CausalTransformer.first_layer_shapes`)."""
+reads it as one of them (`CausalTransformer.layer_shapes`)."""
 
 
 def norms_of(tree) -> dict[str, jax.Array]:

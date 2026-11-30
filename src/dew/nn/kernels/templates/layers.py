@@ -25,13 +25,16 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax.extend import core as jcore
 
 from dew.nn import programs
+
+if TYPE_CHECKING:
+    from dew.algebra import fusion
 
 
 class Case(NamedTuple):
@@ -222,31 +225,34 @@ def plan(jaxpr: jcore.Jaxpr) -> Plan:
     from dew.algebra import fusion, program, recognize
     from dew.nn.kernels import generation
 
+    def weighed(path, body):
+        index = fusion.Index(body)
+        products, _ = fusion.eligible(index)
+        name = "step" + "".join(f"/{name}@{place}.{number}" for name, place, number in path)
+        return _weighed_body(index, products, name)
+
     # The bodies the pass weighs on the platform the step lowers for: a platform choice's branch it runs.
-    today = tuple(found for each in program.fused_bodies(jaxpr, lambda path, body: _weighed_body(
-        body, "step" + "".join(f"/{name}@{place}.{number}" for name, place, number in path)),
-        platform=generation.lowering_platform()) for found in each)
+    today = tuple(found for each in program.fused_bodies(jaxpr, weighed,
+                  platform=generation.lowering_platform()) for found in each)
     flat = flattened(jaxpr)
-    search = _weighed_body(flat.body, "flattened", flat)
     index = fusion.Index(flat.body)
-    families = (("attention or recurrence", (*recognize.ATTENTION, *recognize.RECURRENCES)),
-                ("norm", recognize.NORMS))
-    recognized = tuple((family, tuple(written.places)) for family, kinds in families
-                       for written in recognize.recognized(flat.body, index, kinds))
+    products, front = fusion.eligible(index)
+    search = _weighed_body(index, products, "flattened", flat)
+    norms = recognize.recognized(flat.body, index, recognize.NORMS)
+    recognized = (*(("attention or recurrence", tuple(written.places)) for written in front),
+                  *(("norm", tuple(written.places)) for written in norms))
     return Plan(today, search, recognized)
 
 
-def _weighed_body(body: jcore.Jaxpr, path: str, flat: Flat | None = None) -> tuple[Weighed, ...]:
-    """Each product region of `body` the pass weighs (`fusion.eligible`: recognized attention and recurrence
-    calls set aside) and its variants of fewer stages (`fusion.fewer`, in the pass's order), each weighed as
-    the pass decides it over the body's one `fusion.Index` (`_weighed`), the crossings of each its flattened
-    layer's (`flat`, of every place it replays, a shared prologue's among them; none in a body the pass
-    weighs), the variant the pass selects (`fusion.taken`) and where its growth stopped (`_stops`)."""
+def _weighed_body(index: fusion.Index, products: tuple[fusion.Region, ...], path: str,
+                  flat: Flat | None = None) -> tuple[Weighed, ...]:
+    """Price the products not claimed by attention or recurrence and their variants in `fusion.fewer`'s
+    order, recording selection, flattened boundary crossings and where each region stopped growing."""
     from dew.algebra import fusion
 
-    index = fusion.Index(body)
+    body = index.jaxpr
     found = []
-    for region in fusion.eligible(index):
+    for region in products:
         variants = (region, *fusion.fewer(index, region))
         product = next(place for place in region.places if fusion.product_form(body.eqns[place]) is not None)
         taken = fusion.taken(index, region)

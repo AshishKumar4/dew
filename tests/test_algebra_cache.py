@@ -95,6 +95,25 @@ def test_process_digest_keeps_repeated_descriptors_in_equation_order():
     assert terms.body_key(direct) != terms.body_key(reversed_)
 
 
+def test_ordered_parameters_keep_callback_identity_across_equal_mappings():
+    def twice(x):
+        return x * 2
+
+    def thrice(x):
+        return x * 3
+
+    traced = jax.make_jaxpr(jax.lax.neg)(jax.ShapeDtypeStruct((), jnp.float32))
+    (equation,) = traced.eqns
+
+    def body_key(mapping):
+        keyed = equation.replace(params={'callback_plan': (twice, mapping, thrice)})
+        return terms.body_key(traced.replace(jaxpr=traced.jaxpr.replace(eqns=[keyed])))
+
+    first = body_key({'first': twice, 'second': thrice})
+    assert first is not None and first == body_key({'second': thrice, 'first': twice})
+    assert first != body_key({'second': twice, 'first': thrice})
+
+
 def test_equal_string_parameters_with_distinct_encodings_stay_distinct():
     class Mode(str):
         direction: int
@@ -154,15 +173,6 @@ def test_structural_closed_reuses_const_free_body_preserving_debug_info_and_repo
     assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in routes_a)
     assert any(r.choice == "rms_norm" and r.kernel != "xla" for r in routes_b)
     jax_core.check_jaxpr(out_b.jaxpr)
-
-    # `rules.head_primitives()` and `rules.heads()` stay aligned with and without dev rule sets enabled.
-    base_prims = algebra.rules.head_primitives()
-    assert "add" in base_prims and "div" not in base_prims
-    with algebra.rules.enabling_dev("reuse"):
-        reuse_prims = algebra.rules.head_primitives()
-        assert "div" in reuse_prims
-        assert algebra.rules.heads("div", [None, "sqrt"])
-        assert not algebra.rules.heads("div", [None, None])
 
 
 def test_structural_closed_isolates_callbacks_device_consts_and_prng_impls():

@@ -423,7 +423,12 @@ on an A100 (pooled ratio 1.25 in [0.74, 2.01])."""
 
 GPT_OSS_PACKED = {**GPT_OSS, "intermediate_size": 256}
 """`GPT_OSS` with its experts 256 wide, so each bank's depth is whole 256s and its width whole 64s, which the
-packed GEMM's NVFP4 mainloop takes (`dew.nn.kernels.gemm.NVFP4`'s `packed`)."""
+packed GEMM's NVFP4 mainloop takes (`dew.nn.kernels.gemm.NVFP4`'s `packed`): a user's sinks flow, its experts
+packed as a packed GPT-OSS load holds them, beside the template's attention, in one flow. Its attention, the
+template's at the sinks flows' widths, was its prepare's cost (sm90, compile-only: its Dew arm's training
+182 s and decode 107 s, the lane's unpacked sinks flow's 178 and 102), so a flow of its own beside the sinks
+flows compiled that attention twice (row 14319's 405 s of a 490 s task) and one on the reference path held
+no packed expert beside the template's attention (row 14329)."""
 
 MLA = {**DENSE, "head_dim": 64, "kv_lora_rank": 128, "qk_nope_head_dim": 64, "qk_rope_head_dim": 64,
        "qk_head_dim": 128, "v_head_dim": 64, "first_k_dense_replace": 2}
@@ -472,13 +477,11 @@ FLOWS = (
          {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, lane=False),
     Flow("sinks, the lane's", "gpt-oss-tiny", GPT_OSS, "bfloat16",
          {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, seeds={"train": 128, "decode": 8}),
-    Flow("sinks, a user's", "gpt-oss-tiny", GPT_OSS, "bfloat16",
-         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, lane=False,
-         seeds={"train": 128, "decode": 8}),
-    # Its training named onto the packed GEMM, which its selector takes at a decode step's rows alone.
-    Flow("experts packed NVFP4", "gpt-oss-tiny", GPT_OSS_PACKED, "bfloat16",
-         {"train": {"nvfp4": EVERY}, "decode": {"nvfp4": NATIVE}}, packed=True,
-         chosen={"train": {"nvfp4": "packed"}}),
+    # Its experts packed NVFP4 banks (`GPT_OSS_PACKED`), its training named onto the packed GEMM, which its
+    # selector takes at a decode step's rows alone.
+    Flow("sinks, a user's", "gpt-oss-tiny", GPT_OSS_PACKED, "bfloat16",
+         {"train": {**TEMPLATE, "nvfp4": EVERY}, "decode": {**TEMPLATE, "decode": NATIVE, "nvfp4": NATIVE}},
+         lane=False, packed=True, chosen={"train": {"nvfp4": "packed"}}, seeds={"train": 128, "decode": 8}),
     Flow("latent attention, the lane's", "deepseek-v2-tiny", MLA, "bfloat16",
          {"train": TEMPLATE, "decode": {}}),
     Flow("latent attention, a user's", "deepseek-v2-tiny", MLA, "bfloat16",
@@ -659,6 +662,11 @@ def held_routes(flow: ModelFlow, found: Mapping[str, list], target: str) -> None
     generic = generic_kernels()
     native = claimed(flow, found)
     for kind, choices in flow.native.items():
+        if forced := sorted(choice for choice in choices
+                            if flow.chosen.get(kind, {}).get(choice) in generic.get(choice, ())):
+            # A route the flow is for that its own Dew arm names onto the reference path: no GPU's kernel
+            # would ever take it, so `claimed` reads no claim and the flow held nothing (train 1537's review).
+            raise Unreached(f"{flow.name}: its {kind} is for {forced} and names them onto the reference path")
         taken = {}
         for route in found[kind]:
             taken.setdefault(str(route.choice), set()).add(route.kernel)

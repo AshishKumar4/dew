@@ -55,6 +55,7 @@ class Kernels:
     linear_ce: Literal['mosaic', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None
     # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
+    memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
     merge: Literal['mosaic', 'triton'] | None = dataclasses.field(default=None, kw_only=True)
     mxfp8: Literal['mosaic', 'xla'] | None = None
     narrow_copies: Literal['off', 'on'] | None = None
@@ -63,6 +64,7 @@ class Kernels:
     paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None
     qkv: Literal['apart', 'joined'] | None = None
     rms_norm: Literal['pallas', 'xla'] | None = None
+    router: Literal['fused', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
     short_conv: Literal['mosaic_gpu', 'xla'] | None = None
     sparse_attention: Literal['template', 'xla'] | None = None

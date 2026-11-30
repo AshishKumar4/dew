@@ -27,6 +27,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import drawn_on_the_host, on_float64_device, widened
 from float64_terms import float64_signed_sums
+from generation_support import interprets
 
 LEAST = float(np.finfo(np.float32).tiny)
 """Float32's least normal value: a held position's truth is at least it (testing.md's derivative
@@ -182,6 +183,13 @@ REVERSE_ONLY = (*FORWARD_ORDERS, "grad of grad")
 """The orders a reverse-only derivative over kernels with none of their own does not run (`jax.custom_vjp`):
 every order through a forward derivative, and reverse over reverse, its backward kernels' own derivative
 (a fused attention kernel's, ledger 2654, which `forward_mode_attention` serves forward)."""
+
+
+INTERPRETED_REMAT = ("jvp of grad, remat", "second jvp, remat") if interprets() else ()
+"""The orders a kernel Mosaic GPU's interpreter runs takes on no CPU: JAX's checkpoint takes no ordered
+effect, which the interpreter's callbacks carry (`NotImplementedError: Effects not supported in AD of
+checkpoint`); a GPU's kernel carries none, and a GPU tier part's prepare states its kernels as the node's GPU
+runs them (`generation_support.interprets`)."""
 
 
 ORDER_SETS = {"first orders": ("primal", "jvp", "vjp"), "jvp of grad": ("jvp of grad",),

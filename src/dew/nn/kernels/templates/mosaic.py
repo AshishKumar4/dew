@@ -2004,11 +2004,12 @@ class Transport[Allocated, Opened](abc.ABC):
         """`allocated` beside a walk's `once` streams, walked as they are (`walked_once`)."""
         raise NotImplementedError(f"{self.name} walks no once streams")
 
-    def taken_once(self, held: dict, views: dict, wg) -> dict:
-        """Consumer `wg`'s slots of the once streams its walk holds apart (`walked_once`'s), acquired before
-        its first step: loaded by the producer (`run`'s)."""
+    def taken_once(self, held: dict, views: Mapping, wg, epoch=0) -> dict:
+        """Consumer `wg`'s slots of the once streams its walk holds apart (`walked_once`'s) at turn `epoch`
+        (a plain walk's one, 0; a persistent tile's, the active tiles before it: `RingFamily._tile_once`),
+        acquired before its first step: loaded by the producer (`run`'s, `rings.loads`)."""
         del views, wg
-        return {name: ring.acquire(ring.turn(0)) for name, ring in held.items()}
+        return {name: ring.acquire(ring.turn(epoch)) for name, ring in held.items()}
 
     @abc.abstractmethod
     def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None) -> None:
@@ -2257,6 +2258,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
 
     consumers: int
     """The compute roles a program may take (sm90 two warpgroups, sm80 one)."""
+
+    step_control: tuple[float, float] | None = None
+    """The instructions a consumer's warp issues a step of the attention forward's walk and a producer's warp
+    a tile it streams, beside its body's arithmetic and products: its loop's control, its ring's waits and
+    arrivals, its products' fences, descriptors and waits, as its lowering emits them, measured from that
+    launch's executed SASS (`attention_mosaic_program.stated`'s `control`, `cost.Work.control`); None where
+    unmeasured, its walks' control unpriced. Another template's walk (a GEMM's, a recurrence's) its own,
+    unmeasured."""
 
     @property
     def shared_consumers(self) -> int:
