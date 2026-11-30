@@ -544,13 +544,16 @@ def _in_place(equation, dying: set, words: Callable) -> int:
     lowering writes in place: an element-wise operation's output an operand's of its shape, a register at a
     time as Mosaic GPU's fragmented arrays compute it (each register read before its own is written, so a
     chain of them holds one array, row 14187: a forward's scaled logits and their centred copy, 128
-    registers a thread each at 64 x 256, read as both held); a warpgroup accumulator's read its ref's own
-    registers (`wgmma_accumulator_deref`: the fragments its products wrote, handed back)."""
+    registers a thread each at 64 x 256, read as both held); a layout cast's of an operand of its shape
+    (`layout_cast`, a no-op where the operand already holds the layout, as an mma.sync fragment's load
+    does: an sm80 d128 forward's 64 x 64 key slice read as two 64-register arrays, 369 against ptxas's
+    209-240); a warpgroup accumulator's read its ref's own registers (`wgmma_accumulator_deref`: the
+    fragments its products wrote, handed back)."""
     primitive = equation.primitive
     last = [atom for atom in equation.invars if isinstance(atom, jax_core.Var) and atom in dying]
     if primitive is gpu.wgmma_accumulator_deref_p:
         return sum(map(words, last))
-    if primitive not in _ELEMENTWISE or len(equation.outvars) != 1:
+    if primitive not in _IN_PLACE or len(equation.outvars) != 1:
         return 0
     shape = getattr(equation.outvars[0].aval, "shape", ())
     if not shape:
@@ -1640,9 +1643,13 @@ class _Counting:
         for another equation."""
         if self.expanded(equation) is None:
             return frozenset(), 0
-        handing = frozenset(position for position, atom in enumerate(equation.invars)
-                            if isinstance(atom, jax_core.Var) and owner(atom) in dying)
-        return handing, sum(map(words, dying)) if handing else 0
+        # Each dying owner handed once, at its first position: an operand and its alias (`x` and a barrier
+        # of it) are one value's registers, which the body holds once (the review of K01-97).
+        first: dict = {}
+        for position, atom in enumerate(equation.invars):
+            if isinstance(atom, jax_core.Var) and owner(atom) in dying:
+                first.setdefault(owner(atom), position)
+        return frozenset(first.values()), sum(map(words, dying)) if first else 0
 
     def expansion(self, inner: jax_core.Jaxpr, constants: Sequence, taken: Sequence[int] | None, values: list,
                   given: list[bool]) -> list:
@@ -1949,6 +1956,9 @@ def _operated(primitive, inputs: Sequence, outputs: Sequence) -> Work:
         return Work(integer_multiply_adds=count)
     return Work(integer_operations=count)
 
+
+_IN_PLACE = _ELEMENTWISE | {gpu_core.layout_cast_p}
+"""What writes its output in an operand's registers where it reads that operand last (`_in_place`)."""
 
 _ARITHMETIC = _OPERATIONS | _REDUCTIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.atan2_p}
 """The primitives a kernel body's count prices by `operation_work`: its elementwise arithmetic, a product
