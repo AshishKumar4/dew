@@ -1162,6 +1162,8 @@ def _scaled_contract(subscripts: str, scale: float | np.floating, scale_dtype: n
         moving = tuple(tangents[index] for index in live)
 
         def applied(held, directions):
+            if len(axes) == len(live) == 2:
+                return _joint_tangent(subscripts, scale, scale_dtype)(held, directions)
             return sum(rule(*(direction if at == index else part for at, part in enumerate(held)))
                        for index, direction in zip(live, directions, strict=True))
 
@@ -1186,6 +1188,44 @@ def _scaled_contract(subscripts: str, scale: float | np.floating, scale_dtype: n
         return rule(*varied_alike(operands))
 
     return contraction
+
+
+@functools.cache
+def _joint_tangent(subscripts: str, scale: float | np.floating, scale_dtype: np.dtype | None) -> Callable:
+    """The tangent of a two-operand `_scaled_contract` moving at both, at its operands `held` along their
+    `directions`: one contraction of its two terms (each a direction in its operand's place, the other operand
+    held) laid side by side along a label of their own, so their products sum once, where each term's own
+    contraction rounded apart and their sum cancelled (a replay's read of its state where both its reader and
+    the state move: Mamba-3's chunked forward mode 1.54 to 1.56 times its token recurrence's error under the
+    gate's unfused compile, the 0.12.1 pin). The side-by-side contraction is `_scaled_contract`'s own, so its
+    scalar meets the first operand before its products. Its own derivative is its terms' taken apart
+    (`generation.symbolic_tangent`), so a held operand's zero direction never meets an infinite factor."""
+    from dew.nn.kernels import generation
+
+    inputs, output = subscripts.split("->")
+    axes = inputs.split(",")
+    label = next(tag for tag in "klmnopqrstuvwxyz" if tag not in subscripts)
+    beside = _scaled_contract(",".join(axis + label for axis in axes) + "->" + output, scale, scale_dtype)
+    rule = _scaled_contract(subscripts, scale, scale_dtype)
+
+    def terms(held, directions):
+        return [[direction if at == index else part for at, part in enumerate(held)]
+                for index, direction in enumerate(directions)]
+
+    def apart(held, directions):
+        return sum(rule(*term) for term in terms(held, directions))
+
+    def joined(held, directions):
+        laid = terms(held, directions)
+        # Concatenated, not stacked: under vmap an Explicit split of one term's batch reaches the other's.
+        return beside(*(jnp.concatenate([term[at][..., None] for term in laid], axis=-1)
+                        for at in range(len(axes))))
+
+    def tangent(primals, tangents):
+        out = joined(*primals)
+        return out, generation.symbolic_tangent(apart, primals, tangents, out)
+
+    return declared_tangent(Protected(), joined, tangent, symbolic_zeros=True)
 
 
 def _pairing_role(left) -> str:
