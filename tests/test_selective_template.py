@@ -118,16 +118,18 @@ def scanned(fn, starts):
 
 
 def held_to(portable_arm, draws, starts, label: str, template_arm):
-    """A site's reference (check 1): on a GPU mamba_ssm's own selective scan run live (`mamba_selective_side`,
+    """A site's reference (check 1) and the draw its check takes, `(reference, draw)`: on a GPU mamba_ssm's
+    own selective scan run live (`mamba_selective_side`,
     a packed row's documents each a call from a zero state), the upstream the template ports, whose decay is
     `exp2f` under `--use_fast_math`, the hardware's `ex2.approx`, as an unforked call's decay lowers there
     (`selective.Scan.approx_math`, row 14282); the template's distance from float64 against the portable
     scan's reported beside the verdict, judged by nothing (testing.md, a port held to its upstream), in its
     run alone, as a GPU tier's prepare runs no program (`against_the_portable_math`). Off a GPU the portable
     scan: a lane is held to the tightest reference its own arithmetic can meet, and the interpreted
-    template's `exp` is the portable scan's own."""
+    template's `exp` is the portable scan's own; there `draws` itself, on a GPU `draws` through the live
+    arm (`upstream_support.upstream_arm`)."""
     if INTERPRETED:
-        return portable_arm
+        return portable_arm, draws
     if not tier_wire.preparing() and (distance := against_the_portable_math(
             label, template_arm, portable_arm, draws, portable_arm, FEWEST_SEEDS)) is not None:
         print(f"{label}: its distance from float64 against the portable scan's (reported, not judged): "
@@ -267,8 +269,9 @@ def the_template_is_as_exact_as_its_reference(case: str, packed: bool, dtype=jnp
     starts = draw(dtype, 0, *shape, packed)[1]
     label = f"the selective template, {case}{', packed' if packed else ''}"
     templated = jax.jit(with_gradients(scanned(template, starts)))
-    reference = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label, templated)
-    assert_as_exact(run_to_run(templated, ATOMIC), reference, draws, label, seeds=FEWEST_SEEDS,
+    reference, drawn = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label,
+                               templated)
+    assert_as_exact(run_to_run(templated, ATOMIC), reference, drawn, label, seeds=FEWEST_SEEDS,
                     truth_fn=jax.jit(with_gradients(scanned(portable, starts))))
 
 
@@ -359,8 +362,9 @@ def the_template_holds_its_hardest_regime(regime: str):
     starts = regime_draw(regime, jnp.float32, 0, *shape)[1]
     label = f"the selective template under {regime}"
     templated = jax.jit(with_gradients(scanned(template, starts)))
-    reference = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label, templated)
-    assert_as_exact(run_to_run(templated, ATOMIC), reference, draws, label, seeds=FEWEST_SEEDS,
+    reference, drawn = held_to(jax.jit(with_gradients(scanned(portable, starts))), draws, starts, label,
+                               templated)
+    assert_as_exact(run_to_run(templated, ATOMIC), reference, drawn, label, seeds=FEWEST_SEEDS,
                     truth_fn=jax.jit(with_gradients(scanned(portable, starts))))
 
 
@@ -597,9 +601,9 @@ def test_the_selective_scan_through_its_dispatch_is_as_exact_as_its_reference(fo
     label = (f"the selective scan's dispatch, the template named, under the {forms} forms, C in "
              f"{jnp.dtype(c_dtype).name}")
     templated = jax.jit(with_gradients(dispatched(forms, named=True, c_dtype=c_dtype)))
-    assert_as_exact(run_to_run(templated, ATOMIC),
-                    held_to(jax.jit(with_gradients(reference)), draws, None, label, templated), draws, label,
-                    seeds=FEWEST_SEEDS, truth_fn=jax.jit(with_gradients(reference)))
+    held, drawn = held_to(jax.jit(with_gradients(reference)), draws, None, label, templated)
+    assert_as_exact(run_to_run(templated, ATOMIC), held, drawn, label, seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(with_gradients(reference)))
 
 
 @pytest.mark.parametrize("states", [2, 6])
