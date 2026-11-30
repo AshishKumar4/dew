@@ -361,7 +361,12 @@ class Architecture:
     requests. Its counters beside them, observations rather than a measured ceiling: lg_throttle 38-51% of
     the kernel's not-issued samples, 90-95% of those at the adds, L2's atomic input 26-33% busy. None where
     unmeasured, where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of
-    them is never cheaper); a vector lane's requests (`Work.vector_reductions`) no part states (row 14289)."""
+    them is never cheaper); four words a lane's requests (`Work.quad_reductions`) no part states (row
+    14289)."""
+    pair_reduction_requests_per_clock: float | None = None
+    """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where each
+    lane reduces two 32-bit words (`.v2.f32`, `Work.pair_reductions`), fitted to whole kernels as
+    `global_reduction_requests_per_clock` is; None where unmeasured."""
     l2_reduction_bytes_per_clock: float | None = None
     """The bytes a multiprocessor's TMA reductions reduce into global memory a clock (`Work.bulk_reductions`):
     whole sectors at L2's reduction input, its peak. None where unmeasured (a part with no TMA, or one no
@@ -479,6 +484,11 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        # Ampere's is (M-NA-66r-gh200: attention_dkv_shared at width 256, bound by its
                        # load-store unit's throttle, not by L2).
                        global_reduction_requests_per_clock=2.23e9 / (33.2e-3 * 132 * 1.83e9),
+                       # The same kernel's adds two words a lane (`red.global.add.v2.f32`, fork post5): one
+                       # request a sector, whole sectors, eight a warp's instruction, 1.116G of them over
+                       # 35.76M cycles on each of its 132 multiprocessors, 0.236 a clock (M-NA-68p-gh200, ncu
+                       # at 1.83 GHz, lg_throttle its first stall).
+                       pair_reduction_requests_per_clock=1.1157e9 / (35.76e6 * 132),
                        # TMA reductions: L2's reduction input at its peak, whole 32-byte sectors, 163.6 a
                        # nanosecond at 1.824 GHz over 132 multiprocessors (M-NA-67-gh200, ncu
                        # lts__t_sectors_srcunit_tex_op_red); a whole kernel's TMA reduce ran 44% of it.

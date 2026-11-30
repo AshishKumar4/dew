@@ -692,12 +692,13 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
     L2 requests, a warp's distinct 32-byte sectors (`SECTOR`) its `running` lanes' bytes from `places` reach
     (a lane's place up to a term every lane holds alike, which the count takes as a whole number of sectors:
     a buffer's base, a tile's origin at whole rows), by its width a lane (`Work.global_reductions` where a
-    lane reduces a 32-bit word or less, a scalar's or a packed pair's; `Work.vector_reductions` where it
-    reduces a vector, `.v2`, `.v4`); its lanes' bytes once, an `atom`'s returned too (`Work.device_bytes`);
-    and its issue slots, which no unit's rate prices (`Work.control`). Raises `Uncounted` where no lane's
-    place is read (a register the block sets): its requests are the places' alone. M-NA-66r-gh200's scalar
-    adds of a wgmma accumulator's layout, two lanes' adjacent columns half a sector each, made 2.23G sectors
-    of requests for its 35.7 GB, eight a warp's instruction, as this counts them (row 14289)."""
+    lane reduces a 32-bit word or less, a scalar's or a packed pair's; `Work.pair_reductions` two words,
+    `.v2`; `Work.quad_reductions` four or more, `.v4`); its lanes' bytes once, an `atom`'s returned too
+    (`Work.device_bytes`); and its issue slots, which no unit's rate prices (`Work.control`). Raises
+    `Uncounted` where no lane's place is read (a register the block sets): its requests are the places'
+    alone. M-NA-66r-gh200's scalar adds of a wgmma accumulator's layout, two lanes' adjacent columns half a
+    sector each, made 2.23G sectors of requests for its 35.7 GB, eight a warp's instruction, as this counts
+    them, and M-NA-68p-gh200's `.v2.f32` adds eight a warp's instruction, whole sectors (row 14289)."""
     if places is None:
         raise Uncounted(f"a reduction into global memory whose lanes' places the count does not read: "
                         f"{mnemonic}")
@@ -708,7 +709,7 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
     requests = sum(len(np.union1d(starts // SECTOR, (starts + width - 1) // SECTOR))
                    for starts in (warp[held] for warp, held in zip(at, lanes, strict=True)) if starts.size)
     moved = width * float(running.sum()) * (2 if mnemonic.startswith("atom.") else 1)
-    field = "global_reductions" if width <= 4 else "vector_reductions"
+    field = "global_reductions" if width <= 4 else "pair_reductions" if width <= 8 else "quad_reductions"
     return dataclasses.replace(Work(device_bytes=moved, control=issued), **{field: float(requests)})
 
 

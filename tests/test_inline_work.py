@@ -334,16 +334,18 @@ def test_a_reductions_requests_are_the_sectors_each_warps_lanes_reach(step, requ
         global_reductions=requests, device_bytes=4 * 128, control=128)
 
 
-def test_a_vector_reductions_requests_are_counted_apart_and_priced_on_no_gpu():
-    """A reduction of a vector a lane (`red.global.add.v2.f32`, PTX's sm_90 `.vec_32_bit`) counts its
-    requests as a scalar one does, apart (`Work.vector_reductions`), at a rate no GPU states, so its work is
-    unpriced on every part where a scalar one's is priced (row 14289: M-NA-66's vector arm reads it)."""
-    vector = _counted(_reducing("red.global.add.v2.f32 [$0], {$1, $2};", 8, words=2))
-    assert vector == Work(vector_reductions=8 * 4, device_bytes=8 * 128, control=128)
-    scalar = _counted(_reducing("red.global.add.f32 [$0], $1;", 8))
-    for name in ("sm80", "sm90"):
-        at = cost.rates(generation.gpu_target(name), device=False)
-        assert any(cost.units(vector, at)[1]) and not any(cost.units(scalar, at)[1])
+def test_a_vector_reductions_requests_are_counted_by_its_lanes_words_and_priced_where_measured():
+    """A reduction of a vector a lane counts its requests as a scalar one does, by its words a lane: two
+    (`red.global.add.v2.f32`, PTX's sm_90 `.vec_32_bit`) at a pair's rate, which a GH200 states
+    (M-NA-68p-gh200) and an A100 does not, four (`.v4.f32`) at none any part states, its work unpriced
+    (row 14289)."""
+    pair = _counted(_reducing("red.global.add.v2.f32 [$0], {$1, $2};", 8, words=2))
+    assert pair == Work(pair_reductions=8 * 4, device_bytes=8 * 128, control=128)
+    quad = _counted(_reducing("red.global.add.v4.f32 [$0], {$1, $2, $3, $4};", 16, words=4))
+    assert quad == Work(quad_reductions=16 * 4, device_bytes=16 * 128, control=128)
+    hopper, ampere = (cost.rates(generation.gpu_target(name), device=False) for name in ("sm90", "sm80"))
+    assert not any(cost.units(pair, hopper)[1]) and any(cost.units(pair, ampere)[1])
+    assert all(any(cost.units(quad, at)[1]) for at in (hopper, ampere))
 
 
 def test_a_reduction_whose_lanes_places_no_rule_reads_is_unpriced():
