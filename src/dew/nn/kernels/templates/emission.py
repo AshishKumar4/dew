@@ -1519,8 +1519,10 @@ class _Counting:
                                                                                    strict=True)]
         body, consts = params["body_jaxpr"], held[params["cond_nconsts"]:][:params["body_nconsts"]]
         carry = len(body.invars) - len(consts)
-        # Its constants keep their provenance in every trip; a carried value is none past the first.
-        static = [*given[params["cond_nconsts"]:][:params["body_nconsts"]], *([False] * carry)]
+        # Its constants the same at every trip, so what they alone decide its lowering hoists out of it (LLVM's
+        # loop-invariant code motion: a ragged tile's row bounds, a held operand's descriptor, `_static`,
+        # `picked`); a carried value is none past the first.
+        static = [*([True] * len(consts)), *([False] * carry)]
         ranged = _ranged(params, held)
         consulted: set[str] = set()
 
@@ -1672,9 +1674,9 @@ class _Counting:
         params = equation.params
         body, length = params["jaxpr"], params["length"]
         consts, carried, xs = map(list, params["ft_in"].update(values).unpack())
-        # Its constants keep their provenance; its carry, which the count holds concretely trip by trip, has
-        # none.
-        static = [*given[:len(consts)], *([False] * (len(carried) + len(xs)))]
+        # Its constants the same at every trip, what they alone decide hoisted out of it (`loop`'s); its carry,
+        # which the count holds concretely trip by trip, none.
+        static = [*([True] * len(consts)), *([False] * (len(carried) + len(xs)))]
         self.loops.append(_Loop())
         for _ in range(length):
             carried = self.run(body, [*consts, *carried, *([None] * len(xs))], static=static)[:len(carried)]
@@ -2042,9 +2044,10 @@ def _emitted_equations(jaxpr: jax_core.Jaxpr) -> tuple:
 
 
 def _static(equation, given: Sequence[bool]) -> bool:
-    """Whether `equation`'s outputs are of the program's constants alone: an iota's (a tile's row and column
-    indices), and what a pure operation (`_PURE`) computes of static operands (`given`: literals, and values
-    so computed), the masks a tile's indices make among them; a call's, a scope's or a branch's outputs are
+    """Whether `equation`'s outputs are of the program's constants alone, or of the loop it lies in's
+    (its trips' constants, `_Counting.loop`): an iota's (a tile's row and column indices), and what a pure
+    operation (`_PURE`) computes of static operands (`given`: literals, a loop's constants and values so
+    computed), the masks a tile's indices make among them; a call's, a scope's or a branch's outputs are
     as the body the count runs states them (`_Counting.run`). The GPU's
     compile folds such a value or computes it once outside every loop, so it issues nothing a step: the
     recurrence solve's masks, priced at 6.1M integer operations a GH200 program (FS-4123-INT3, its launch
