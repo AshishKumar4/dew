@@ -1168,6 +1168,7 @@ def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaite
     it (an epilogue's): the kernel's copy precedes the work between them, its barrier's wait follows it, so
     the load's latency runs under that work (M-NG-48d: a GH200's gated down dX spent 65% of its samples
     awaiting side loads issued after its walk); interpreted, the awaited tile is its view's."""
+    from jax.experimental import pallas as pl
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn import programs as program_walk
@@ -1182,8 +1183,8 @@ def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaite
             awaited()
             out_gmem[...] = plgpu.load(staged, optimized=False) + plgpu.load(scratch, optimized=False)
 
-        swizzling.run_scoped(scoped, plgpu.SMEM((64, 128), jnp.float32), plgpu.Barrier(num_barriers=1),
-                             plgpu.SMEM((64, 128), jnp.float32))
+        pl.run_scoped(scoped, plgpu.SMEM((64, 128), jnp.float32), plgpu.Barrier(num_barriers=1),
+                      plgpu.SMEM((64, 128), jnp.float32))
 
     out = jax.ShapeDtypeStruct((64, 128), jnp.float32)
     launch = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg", interpret=True)
