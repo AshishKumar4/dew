@@ -749,10 +749,12 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
     width = _ptx_bytes(mnemonic)
     lanes, at = running.reshape(-1, WARP), places.reshape(-1, WARP)
     # A lane's bytes reach the sectors of its first byte and its last, a sector apart at most (`width`, at
-    # most a `.v4`'s 16 bytes, aligned to itself); its places displaced by each whole number of its words in
-    # a sector where their common term is unproven, the most requests any displacement makes (a bound).
-    shifts = (0,) if aligned else range(0, SECTOR, width)
+    # most a `.v4`'s 16 bytes, aligned to itself); where their common term is unproven, its places displaced
+    # by each term that keeps them aligned to their width (PTX's rule for an atomic's address) within a
+    # sector, the most requests any displacement makes (a bound).
     held = [warp[taken] for warp, taken in zip(at, lanes, strict=True)]
+    first = -int(places[running][0]) % width
+    shifts = (0,) if aligned else range(first, first + SECTOR, width)
     requests = max(sum(len(np.union1d((starts + shift) // SECTOR, (starts + shift + width - 1) // SECTOR))
                        for starts in held if starts.size)
                    for shift in shifts)
