@@ -13,6 +13,7 @@ read them alike.
 """
 
 import dataclasses
+import functools
 from collections.abc import Mapping
 from typing import ClassVar, NamedTuple
 
@@ -23,8 +24,9 @@ from jax.experimental import pallas as pl
 
 from dew.batch import document_firsts
 from dew.nn.aligned import aligned_sum
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.tables import Column, column, packed, unpacked
+from dew.nn.precision import compensated_add
 from dew.nn.sharding import rows_like
 
 
@@ -669,3 +671,82 @@ class ForkedChunks:
         # error each document alone takes from float64 summed after (armada, 11-11).
         weighed = jnp.where((self.taken >= 0)[:, None], weight, 0)
         return entry_write(jnp.moveaxis(key, 1, 2), jnp.moveaxis(value, 1, 2), weighed[..., None, None])
+
+
+def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, scale: float | None,
+                   reverse: bool):
+    """fla's `chunk_local_cumsum_scalar_kernel` (fla/ops/utils/cumsum.py:33-73) for one chunk of one
+    head, of each column of a gate per key dimension (fla's vector kernel, :90-133) too: forward, fla's
+    inclusive cumulative sum over its tokens and its `scale`, in float64 and rounded once to fp32 (fla's
+    fp32 sum and its fp32 scaling put Kimi delta attention's final memory 1.9 times fla's recorded torch's
+    distance from float64, 1.8 with this, SE-dbg-kda-stage-1a95620b8); every kernel takes the difference
+    of two positions as a range's exponent. With a second output (`rest`), the float64 sum's remainder
+    below its fp32 rounding, so a range's exponent is the his' difference and the los' (`algebra.apart`):
+    a steep step's rounding otherwise loses the mild steps after it. `reverse`, the decay's gradient,
+    sums from the end compensated, each running sum a `(hi, lo)` pair (`compensated_add`) taken token
+    by token and stored rounded once."""
+    start, count = _chunk_of(chunk_ref, chunk, aligned)
+    if not reverse:
+        @pl.when(count > 0)
+        def _():
+            tokens = read_rows(_rows(s_ref, start, chunk), count)
+            with jax.enable_x64():
+                total = jnp.cumsum(tokens.astype(jnp.float64), axis=0)
+                total = total if scale is None else total * scale
+                rounded = total.astype(jnp.float32)
+                remainder = (total - rounded.astype(jnp.float64)).astype(jnp.float32)
+            write_rows(_rows(o_ref, start, chunk), count, rounded)
+            for lo_ref in rest:
+                write_rows(_rows(lo_ref, start, chunk), count, remainder)
+        return
+
+    def step(i, total):
+        row = start + count - 1 - i
+        token = _rows(s_ref, row, 1)[...].astype(jnp.float32)
+        if scale is not None:
+            token = token * scale
+        total = compensated_add(total, (token, jnp.zeros_like(token)))
+        _rows(o_ref, row, 1)[...] = total[0] + total[1]
+        return total
+
+    zero = jnp.zeros((1, *s_ref.shape[1:]), jnp.float32)
+    jax.lax.fori_loop(0, count, step, (zero, zero))
+
+
+@dataclasses.dataclass(frozen=True)
+class ChunkLocalCumsum(_Launch):
+    """`recurrence.cumulated`'s launch (tuning.KernelOp), fla's `chunk_local_cumsum`."""
+
+    revision: int = 2
+
+    NAME = "cumulated"
+    KEYS, VALUES = None, None
+    PICKS = _picks(Tiles(0, 0, 2, 1))
+
+    def _fwd(self, g: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
+             scale: float | None, reverse: bool, interpret: bool, config: Tiles,
+             compensated: bool = False, return_residuals: bool = False):
+        from jax.experimental.pallas import triton as plgpu
+
+        spans = Sequences(chunk_spans, sequence_spans)
+        warps, stages = config.warps, config.stages
+        batch, length, heads, *columns = (int(size) for size in g.shape)
+        aligned = _aligned(spans, batch, length, chunk)
+        # A decay per key dimension in 64-column blocks, fla's vector kernel's BS.
+        blocks = [min(64, width) for width in columns]
+        tiles = [width // block for width, block in zip(columns, blocks, strict=True)]
+        spec = pl.BlockSpec((batch * length, None, *blocks), lambda i_t, h, *i_k: (0, h, *i_k))
+        outputs = 1 + compensated
+        out = launches.pallas_call(
+            functools.partial(_cumsum_kernel, chunk=chunk, aligned=aligned, scale=scale, reverse=reverse),
+            grid=(spans.chunks.shape[0], heads, *tiles),
+            in_specs=[_CHUNK, spec], out_specs=[spec] * outputs,
+            out_shape=[jax.ShapeDtypeStruct((batch * length, heads, *columns), jnp.float32)] * outputs,
+            compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages),
+            interpret=interpret, name="recurrence_cumulated",
+        )(spans.chunks, *_flat(g))
+        out = tuple(part.reshape(g.shape) for part in out)
+        return (out if compensated else out[0]), None
+
+
+CHUNK_LOCAL_CUMSUM = ChunkLocalCumsum()

@@ -283,7 +283,7 @@ def select[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple
 def decided[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple[str, ...] = ()) -> Route:
     """`select`'s route for `case`, reported nowhere (`generation.routed`): what a caller asking which kernel
     a call would run holds, publishing it where that dispatch runs (`generation.published`;
-    `gemm._one_launch`'s, the products of one launch), raising as `select` does."""
+    `gemm_route._one_launch`'s, the products of one launch), raising as `select` does."""
     from . import generation
 
     kernel, preferred, refusal, insisted = _decided(op, case, named, preference)
