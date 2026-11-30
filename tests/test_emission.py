@@ -1,7 +1,6 @@
 """A launch's work counted from its kernel's emission (`templates.emission`, row 5895): a step of its walk
 counted from its body, as each warpgroup runs it."""
 
-import collections
 import contextlib
 import dataclasses
 import math
@@ -423,7 +422,6 @@ def test_a_kernel_its_launch_names_is_counted_once_however_often_it_traces(named
         return counting(kernel, stated)
 
     monkeypatch.setattr(emission, "_launched", launched)
-    monkeypatch.setattr(emission, "_COUNTED", collections.OrderedDict())
 
     def body(x_ref, o_ref):
         o_ref[...] = jnp.exp(x_ref[...])
