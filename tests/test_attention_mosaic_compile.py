@@ -2272,3 +2272,34 @@ def test_a_g4s_fused_backward_over_padded_tiles_lowers(call, without_determinist
     taken = [entry.config for entry in found if isinstance(entry.op, attention_mosaic.MosaicBackward)]
     assert taken == [tiles], taken
 
+
+@COMPILES_ON_CPU
+def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on_an_h100():
+    """Qwen3.5-4B's training attention backward on an H100 (row 12844): width 256, 16 query heads over 4,
+    causal, its 4096 tokens packed as four documents (segment ids), derived and compiled by ptxas for a
+    compile-only H100: its one launch of shared keys (`attention_dkv_shared`), spilling nothing, where its
+    documents' bounds and ids, read ahead of S's product beside its register operand, spilled 68 bytes at
+    255 and it stepped down to a launch of dQ and one of dK and dV, each in two column halves (2xH100 4x12288:
+    its backward 6.4 times its forward)."""
+    import numpy as np
+
+    tokens, width = 4096, 256
+    ids = np.repeat(np.arange(1, 5, dtype=np.int32), tokens // 4)[None]
+    spans = template.spans(tokens, tokens, 1, causal=True, segment_ids=jnp.asarray(ids))
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+
+    def step(query, key, value, dout):
+        _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
+                                                 residuals=template.Kept.SPLIT)
+        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
+                                         accurate=False)
+
+    with generation.assumed("sm90"):
+        found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
+                                       "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    assert any(kernel.get("kernel") == "attention_dkv_shared" for result in found
+               for kernel in result.get("kernels", ()))
+
