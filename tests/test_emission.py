@@ -704,8 +704,8 @@ def test_a_launch_stating_its_walks_segments_takes_each_segments_loops_at_its_sh
         emission.emitted(jaxpr, 2, "wg", segments=(0.5, 0.25, 0.25))
 
 
-@pytest.mark.parametrize("name", ["sm90", "sm80"])
-def test_a_walks_control_primitives_issue_as_their_architecture_lowers_them(name):
+@pytest.mark.parametrize(("name", "measured"), [("sm90", True), ("sm80", False)])
+def test_a_walks_control_primitives_issue_as_their_architecture_lowers_them(name, measured):
     """Each control primitive a walk issues takes the instructions a warp its architecture's lowering emits
     (`Architecture.control`, row 14322: a GH200's executed SASS read primitive by primitive), every warp of
     its warpgroup each: a step's wait on the ring slot its counter picks with that slot's turn, its product's
@@ -740,12 +740,56 @@ def test_a_walks_control_primitives_issue_as_their_architecture_lowers_them(name
         (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
         control = generation.lowering_architecture().control
     products = 128 * 4
+    assert (control is not None) == measured
     if control is None:
         assert role.fixed.control == products, role
         return
     step = (control.wait + control.turn + control.product + 2 * (control.descriptor + 3 * control.advance)
             + control.retire + control.arrival + control.trip)
     assert role.fixed.control == products + 128 * (control.commit + control.wait + step), role
+
+
+@pytest.mark.parametrize("unroll", [1, 2, True])
+def test_a_rolled_scans_back_edges_issue_and_a_whole_unrolled_ones_none(unroll):
+    """A scan its lowering keeps a loop branches back once a rolled trip (`Control.trip`, Hopper's): eight
+    trips one a rolled trip eight back edges, two a rolled trip four, unrolled whole none, every warp of its
+    warpgroup each; its body's own work the same however it rolls (the review of K01-95: a scan's back
+    edges went uncounted)."""
+    def body(out_gmem, staged):
+        del out_gmem
+
+        def step(index, carry):
+            staged[...] = staged[...] + 1.0
+            return carry
+
+        lax.fori_loop(0, 8, step, 0, unroll=unroll)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+        control = generation.lowering_architecture().control
+    edges = {1: 8, 2: 4, True: 0}[unroll]
+    assert role.fixed.control == edges * control.trip * 128, role
+
+
+@pytest.mark.parametrize("barriered", [False, True])
+def test_a_barriered_value_holds_its_operands_registers_and_dies_at_its_last_reader(barriered):
+    """A value an optimization barrier hands on is its operand's registers (`emission._ALIASES`), released at
+    the barrier's output's last reader: a tile loaded, barriered and stored, then another loaded and stored,
+    holds one tile at most, as the same walk unbarriered does (the review of K01-95: the operand, read last
+    by the barrier, held to the end beside the next tile)."""
+    def body(out_gmem, first, second):
+        del out_gmem
+        tile = first[...]
+        second[...] = lax.optimization_barrier(tile) if barriered else tile
+        first[...] = second[...] * 2.0
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)] * 2)
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
 
 
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
@@ -1912,6 +1956,22 @@ def test_a_serial_launch_adds_its_tensor_and_issue_seconds_under_a_longer_unit()
     shared = (shared_bytes / programs) / at.shared
     bound = Work(flops=flops, shuffles=shuffles, shared_bytes=shared_bytes, kernels=1.0)
     assert price(bound, serial=True) == price(bound) == shared + launch
+
+
+def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
+    """A loaded tile ordered by an optimization barrier before its atomic add into global memory keeps the
+    load's layout through the barrier (`provenance`: a barrier holds its operands as they are), so its add
+    makes the requests the unbarriered tile's does, 1,024 a 64 x 64 fp32 tile (Train 1536's review, F5:
+    unlaid past the barrier, an sm80 accumulator's sum raised `Unpriced`)."""
+    tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+
+    def body(x_ref, o_ref):
+        plgpu.atomic_add(o_ref, lax.optimization_barrier(x_ref[...]))
+
+    launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
+    (kernel,) = [equation for equation in programs.equations(traced.jaxpr) if "cost_estimate" in equation.params]
+    assert emission.work_of(kernel).global_reductions == 1024
 
 
 @pytest.mark.parametrize("memory", ["global", "shared"])
