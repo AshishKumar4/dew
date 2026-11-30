@@ -1161,3 +1161,34 @@ def test_a_tile_whose_columns_are_no_whole_widest_swizzles_stages_and_compiles()
     serialized = [(kernel["kernel"], code) for kernel in record["kernels"] for code in kernel["losses"]
                   if code in assembled.SERIALIZED]
     assert serialized == [], serialized
+
+
+def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaited():
+    """A side tile's TMA copy issued by `Family.loading` before a walk and awaited where the caller awaits
+    it (an epilogue's): the kernel's copy precedes the work between them, its barrier's wait follows it, so
+    the load's latency runs under that work (M-NG-48d: a GH200's gated down dX spent 65% of its samples
+    awaiting side loads issued after its walk); interpreted, the awaited tile is its view's."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs as program_walk
+
+    family = mosaic_sm90.FED
+    side = jnp.arange(64 * 128, dtype=jnp.float32).reshape(64, 128)
+
+    def body(side_gmem, out_gmem):
+        def scoped(staged, barrier, scratch):
+            awaited = family.loading([(side_gmem, staged, barrier.at[0])])
+            scratch[...] = jnp.zeros(scratch.shape, scratch.dtype) + 1.0
+            awaited()
+            out_gmem[...] = plgpu.load(staged, optimized=False) + plgpu.load(scratch, optimized=False)
+
+        swizzling.run_scoped(scoped, plgpu.SMEM((64, 128), jnp.float32), plgpu.Barrier(num_barriers=1),
+                             plgpu.SMEM((64, 128), jnp.float32))
+
+    out = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    launch = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg", interpret=True)
+    traced = jax.make_jaxpr(launch)(side).jaxpr
+    order = [equation.primitive.name for equation in program_walk.equations(traced)
+             if equation.primitive.name in ("copy_gmem_to_smem", "swap", "barrier_wait")]
+    assert order.index("copy_gmem_to_smem") < order.index("swap") < order.index("barrier_wait"), order
+    np.testing.assert_array_equal(np.asarray(launch(side)), np.asarray(side) + 1.0)

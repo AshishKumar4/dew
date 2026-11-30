@@ -549,10 +549,27 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             raise NotImplementedError("a TPU walk passes no steps between others")
 
     def loaded(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None) -> None:
-        # Each copied whole into its VMEM ref, at its semaphore, and awaited.
+        self.loading(copies, issued=issued, axes=axes)()
+
+    def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
+                ) -> Callable[[], None]:
+        # Each copied whole into its VMEM ref: started at its semaphore here and awaited where the caller
+        # awaits (`Family.loading`), one without a semaphore copied at once.
         del issued, axes
+        started = []
         for view, ref, semaphore in copies:
-            pltpu.sync_copy(view, ref) if semaphore is None else _awaited(view, ref, semaphore)
+            if semaphore is None:
+                pltpu.sync_copy(view, ref)
+            else:
+                copy = pltpu.make_async_copy(view, ref, semaphore)
+                copy.start()
+                started.append(copy)
+
+        def awaited() -> None:
+            for copy in started:
+                copy.wait()
+
+        return awaited
 
     def load_barriers(self, count: int):
         return pltpu.SemaphoreType.DMA((count,))
@@ -696,10 +713,3 @@ def _unravel(flat, extents: tuple[int, ...]) -> tuple:
         index.append(flat % extent)
         flat = flat // extent
     return tuple(reversed(index))
-
-
-def _awaited(view, ref, semaphore) -> None:
-    """`view` copied into `ref` at `semaphore`, and awaited."""
-    copy = pltpu.make_async_copy(view, ref, semaphore)
-    copy.start()
-    copy.wait()

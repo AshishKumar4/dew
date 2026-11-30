@@ -88,6 +88,10 @@ def cluster_index(cluster: int) -> jax.Array | int:
     return lax.axis_index(CLUSTER) if cluster > 1 else 0
 
 
+def _nothing() -> None:
+    """An await with nothing in flight (`Family.loading`'s, where its copies completed at their issue)."""
+
+
 def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
            interpret, family: str, compiled: plgpu.CompilerParams, name: str | None = None,
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
@@ -347,19 +351,6 @@ HOOK_COLUMNS = 64
 """The columns of a register accumulator an epilogue's hook takes at a time (`Issuer.hook_columns`): whole
 tiles of every family's accumulator layout (WGMMA's 8 columns, mma.sync's 8 a warp along them) and a wide
 gated product's gate and up runs a pair (`templates.gemm.wide.UNIT`)."""
-
-
-def loaded(copies, issued: jax.Array | bool = True) -> None:
-    """Each `(view, ref, barrier)` copied whole into shared memory, every copy issued before any is
-    awaited: issued where `issued` (a role loading `ref` for every role that shares it), awaited by every
-    caller."""
-    @pl.when(issued)
-    def _():
-        for view, ref, barrier in copies:
-            plgpu.copy_gmem_to_smem(view, ref, barrier)
-
-    for _, _, barrier in copies:
-        plgpu.barrier_wait(barrier)
 
 
 _COMMITTED = _cache.untraced(contextvars.ContextVar("committed", default=0))
@@ -2057,6 +2048,16 @@ class Transport[Allocated, Opened](abc.ABC):
         each copy's launch axes as its tile holds them (`templates.axes.held`), say which of the
         accumulator's axes a vector follows, where a family stages its loads through registers in the
         accumulator's layouts (`mosaic_sm80.Mma`); a vector whose axes go unstated follows its columns."""
+
+    def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
+                ) -> Callable[[], None]:
+        """`loaded`'s copies issued here and awaited where the caller calls what this returns: a tile's side
+        operands issued before its walk and awaited in its epilogue, their latency under its products
+        (M-NG-48d: a GH200's gated down dX spent 65% of its samples awaiting side loads issued after its
+        walk). A family whose copies hold no completion apart from their issue (loads through registers)
+        loads them here, its await nothing."""
+        self.loaded(copies, issued=issued, axes=axes)
+        return _nothing
 
     def load_barriers(self, count: int) -> pallas_core.ScratchShape:
         """The scoped allocation of `count` whole loads' completions (`loaded`'s barriers), which a program's
