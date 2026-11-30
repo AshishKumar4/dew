@@ -171,7 +171,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         allocated = {name: gathered_rows.ring(shape, dtype, stages, consumers=consumers) if name in gathered
                      else ring(shape, dtype, stages, consumers=consumers, multicast=name in multicast,
-                               swizzle=(swizzles or {}).get(name, _staged_swizzle(shape, dtype)),
+                               swizzle=(swizzles or {}).get(name),
                                copies=(copies or {}).get(name, 1))
                      for name, (shape, dtype) in blocks.items()}
         # The streams `joined` names, one barrier pair between them (`rings.joined`), in the place of its
