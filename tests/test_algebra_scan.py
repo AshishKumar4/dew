@@ -2143,6 +2143,29 @@ def test_decayed_products_take_explicit_partial_sums_wide_and_transpose_to_both_
 
 
 @pytest.mark.mesh
+@pytest.mark.parametrize(('per_shard', 'scale', 'expect'), [
+    (2.0 ** 126, 2.0 ** -127, 1),
+    (0.5, 2.0 ** -127, 2.0 ** -127),
+])
+def test_an_explicit_partial_sum_keeps_a_subnormal_scale_and_result(per_shard, scale, expect):
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2,), ('rows',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+
+    def scaled_sum(x, y, scale):
+        partial = jnp.einsum('r,r->', x, y, out_sharding=P(unreduced={'rows'}))
+        return scan._decayed_terms(((0, 1),), np.float32(0), partial, scale)
+
+    with jax.set_mesh(mesh):
+        split, whole = NamedSharding(mesh, P('rows')), NamedSharding(mesh, P())
+        x = jax.device_put(np.full(2, per_shard, np.float32), split)
+        y = jax.device_put(np.ones(2, np.float32), split)
+        scale = jax.device_put(np.float32(scale), whole)
+        value = jax.jit(scaled_sum)(x, y, scale)
+    np.testing.assert_array_equal(np.asarray(value).view(np.uint32), np.float32(expect).view(np.uint32))
+
+
+@pytest.mark.mesh
 def test_a_log_linear_read_across_chunks_and_its_pullback_on_an_explicit_mesh():
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
