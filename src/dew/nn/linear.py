@@ -1351,7 +1351,6 @@ class GatedDeltaNet(nn.Module):
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
         from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
-
         decode, attention_metadata = call.decode, call.metadata
         B, S, _ = x.shape
         tokens = coordinates_of(attention_metadata, B, S)
