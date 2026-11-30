@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.1.post5/691163b02cf95362/simple/
+--extra-index-url https://pypi.dewml.dev/staging/0.12.1.post6/3be00396f89e44ea/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -2688,8 +2688,8 @@ jaraco-functools==4.6.0 \
     # via
     #   cheroot
     #   keyring
-jax==0.12.1.post5 \
-    --hash=sha256:da08f23f073c1f60a8141924e5d07064ab4feffb4b6b638a2ad1fbeb3eef5185
+jax==0.12.1.post6 \
+    --hash=sha256:89f040384270ff3202d14144e4afbe08243ee57d59971ef7b7645e3feea8aa3f
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
