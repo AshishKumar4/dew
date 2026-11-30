@@ -21,7 +21,6 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
-from dew.nn.derivatives import KernelGlue, contracted, declared_derivative
 from dew.nn.kernels import generation, launches, selection
 
 ROWS = 32
@@ -113,7 +112,8 @@ HEAD: selection.Op[HeadCase] = selection.Op(generation.Choice.HEAD, (
                                            f"{_program(case.rows)[1:3]}", HEAD_ROW, kind='handoff'),
         selection.Requirement('per_shard', lambda case: not case.automatic,
                               lambda case: f"the mesh's {', '.join(case.automatic)} automatic: a kernel "
-                                           "reads its operands whole", generation.INHERENT, kind='handoff'))),
+                                           "reads its operands whole", generation.INHERENT, kind='handoff')),
+        reverse_only=True),
     selection.Kernel('xla', (), generic=True)))
 """A vocabulary head's selector (`precision.head_product`'s fp32 branch over a table stored as bf16): the
 launch (`product`) where named (`generation.chosen(head='pallas')`), past its measured requirement no receipt
@@ -138,33 +138,16 @@ def routed(subscripts: str, states: jax.Array, table: jax.Array, asked) -> jax.A
 def product(states: jax.Array, table: jax.Array, *, subscripts: str, reference,
             interpret: bool = False) -> jax.Array:
     """`reference(states, table)`'s logits from the launch (`launched`), its leading axes the states', and
-    its derivative `reference`'s: today's XLA expression of the head, so the launch changes no gradient."""
+    its derivatives `reference`'s in forward and reverse mode alike (`attention.forward_differentiable`: the
+    launch defines none of its own, `HEAD`'s kernel `reverse_only`; reverse mode the transposed JVP): today's
+    XLA expression of the head, so the launch changes no derivative of any order."""
+    from dew.nn.attention import forward_differentiable
+
     leading = states.shape[:-1]
     flat = states.reshape(-1, states.shape[-1])
-    out = _differentiable(flat, table, subscripts, reference, interpret)
+    value = functools.partial(launched, vocab_major=VOCAB_MAJOR[subscripts], interpret=interpret)
+    out = forward_differentiable(value, reference, flat, table)
     return out.reshape(*leading, out.shape[-1])
-
-
-def _value(states, table, subscripts, reference, interpret):
-    del reference
-    return launched(states, table, vocab_major=VOCAB_MAJOR[subscripts], interpret=interpret)
-
-
-def _forward(states, table, subscripts, reference, interpret):
-    # The value through the rule itself, so a derivative of the forward is the rule's too (every reverse
-    # order: a launch has no derivative of its own).
-    return _differentiable(states, table, subscripts, reference, interpret), (states, table)
-
-
-def _backward(subscripts, reference, interpret, residuals, cotangent):
-    del subscripts, interpret
-    _, pulled = jax.vjp(reference, *residuals)
-    return pulled(cotangent)
-
-
-# The launch's derivative glue (`derivatives.KernelGlue`): its reference expression's own derivative.
-_differentiable = contracted("test_a_vocabulary_heads_launch_holds_every_reverse_order")(
-    declared_derivative(KernelGlue(), _value, _forward, _backward, nondiff_argnums=(2, 3, 4)))
 
 
 def launched(states: jax.Array, table: jax.Array, *, vocab_major: bool, interpret: bool) -> jax.Array:
