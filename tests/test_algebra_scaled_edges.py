@@ -122,8 +122,8 @@ def _orders(fn, direction):
         return jax.jvp(fn, (moved,), (direction,))
 
     def orders(moved):
-        (_, first), (_, second) = jax.jvp(along, (moved,), (direction,))
-        return fn(moved), first, second
+        (value, first), (_, second) = jax.jvp(along, (moved,), (direction,))
+        return value, first, second
 
     return orders
 
