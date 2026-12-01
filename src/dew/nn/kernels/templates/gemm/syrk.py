@@ -27,25 +27,15 @@ from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, vector as mgpu_vector
 
 from dew.nn.kernels import generation, grouped_launch, tuning
-from dew.nn.kernels.templates import (
-    bundles,
-    cost as unit_cost,
-    mosaic,
-    report,
-    resources,
-    rings,
-    stores,
-    swizzling,
-)
+from dew.nn.kernels.templates import bundles, cost as unit_cost, mosaic, resources, rings, stores, swizzling
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams
-from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, pair_takes, walk_cost, walked_shares
+from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, walk_cost, walked_shares
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
     family_of,
-    granular_tile,
     tile_columns,
     tile_rows,
 )
@@ -642,23 +632,12 @@ class MosaicSyrk(TilesTemplate):
     def candidate(self, ba, config: Tiles, target) -> bool:
         x = ba.arguments["x"]
         out_dtype = ba.arguments["out_dtype"]
-        if not supports_out_dtype(out_dtype) or report.refused(self, ba, config, target):
+        if not supports_out_dtype(out_dtype):
             return False
-        groups = bundles.groups(target.generation, x.dtype, stated=True, tpu=generation.tpu(target))
-        family = next((b for group in groups for b in group if b.name == config.family), None)
-        if family is None or config.cluster > family.cluster or not pair_takes(config, family):
-            return False
-        if (not square_super_tile(config, family) or config.splits != 1 or config.pingpong
-                or config.swapped or (family.pairs_product and ba.arguments["interpret"])):
-            return False
-
-        def blocks():
-            return syrk_allocations(
-                config, family, dtype=x.dtype, out_dtype=out_dtype, transpose=ba.arguments["transpose"],
-                polynomial=ba.arguments["poly_coeffs"] is not None,
-                interpret=ba.arguments["interpret"]).blocks
-
-        if not granular_tile(family, config, x.dtype, target=target, stream_blocks=blocks):
+        family = self._plain_family(ba, config, target, lambda family: syrk_allocations(
+            config, family, dtype=x.dtype, out_dtype=out_dtype, transpose=ba.arguments["transpose"],
+            polynomial=ba.arguments["poly_coeffs"] is not None, interpret=ba.arguments["interpret"]).blocks)
+        if family is None or not square_super_tile(config, family):
             return False
         specialized = family.specialized(config.share, tile_columns(config, family))
         return not (ba.arguments["transpose"] and specialized.operands_in_registers
@@ -668,8 +647,7 @@ class MosaicSyrk(TilesTemplate):
         return derive_syrk(self._shape(ba), ba.arguments["x"].dtype, ba.arguments["out_dtype"], target,
                            transpose=ba.arguments["transpose"],
                            polynomial=ba.arguments["poly_coeffs"] is not None,
-                           interpret=ba.arguments["interpret"],
-                           refused=lambda candidate: report.refused(self, ba, candidate, target), ba=ba)
+                           interpret=ba.arguments["interpret"], ba=ba)
 
     def _fwd(self, x: jax.Array, poly_coeffs: jax.Array | None = None, *, transpose: bool = False,
              out_dtype: str = "bfloat16", interpret: bool = False, config: Tiles,
