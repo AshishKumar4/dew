@@ -196,7 +196,9 @@ def rms_statistics(x: jax.Array, epsilon: float, *, axis=-1, keepdims: bool = Tr
     by the reciprocal count, as XLA's mean does. Callers own when the inverse, normalized values and
     learned scale round. The count's reciprocal is a Python float, where `jnp.reciprocal` of the count's
     array is an integer power, which a Pallas Triton kernel cannot lower on a folded constant."""
-    square = jnp.square(x.astype(at_least_fp32(x.dtype)))
+    wide = x.astype(at_least_fp32(x.dtype))
+    # A multiply carries the caller's mark; otherwise keep square's own JVP.
+    square = wide * wide if _MARKING.get() else jnp.square(wide)
     if count is None:
         mean = jnp.mean(square, axis=axis, keepdims=keepdims)
         return mean, jax.lax.rsqrt(mean + epsilon)
