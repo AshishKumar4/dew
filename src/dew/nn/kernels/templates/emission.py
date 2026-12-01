@@ -42,7 +42,7 @@ from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation, launches, multiprocessor
-from dew.nn.kernels.templates import inline_work, provenance, ranges, report, resources
+from dew.nn.kernels.templates import inline_work, liveness, provenance, ranges, report, resources
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -222,7 +222,7 @@ class _Shared:
     """Its integer scalars' residues (`congruences`): a store's origin within a sector (`_view`)."""
     indexed: frozenset = frozenset()
     """Its arrays its threads' places and constants alone decide (`provenance.indexed`): no registers'
-    array (`_words`)."""
+    array (`liveness.words`)."""
     control: multiprocessor.Control | None = None
     """Its control primitives' instructions a warp as its kernel's architecture lowers them
     (`Architecture.control`, `_Counting.controlled`); None where unmeasured, or for no Mosaic GPU kernel."""
@@ -491,47 +491,6 @@ def _bytes(aval) -> int:
     return _elements(aval) * jnp.dtype(aval.dtype).itemsize
 
 
-def _words(variable, laid: Mapping, threads: int, indexed: frozenset = frozenset()) -> int:
-    """The 32-bit registers a thread of `threads` holds `variable` in: a warpgroup accumulator's fp32 share;
-    an array its threads' places and constants alone decide (`indexed`) one, each register's value a
-    constant beside its lane's term; a predicate array a bit an element; an array's vector registers at its
-    layout (`laid`), each its vector's words, else its elements spread over the threads; a scalar's its
-    words; a ref in memory, a barrier or a token none."""
-    aval = variable.aval
-    if variable in indexed:
-        return 1
-    if isinstance(aval, gpu_core.WGMMAAbstractAccumulatorRef):
-        return math.ceil(math.prod(aval.shape) * jnp.dtype(aval.dtype).itemsize / (4 * threads))
-    if not isinstance(aval, jax_core.ShapedArray) or jnp.issubdtype(aval.dtype, jax.dtypes.extended):
-        return 0
-    itemsize = jnp.dtype(aval.dtype).itemsize
-    if not aval.shape:
-        return max(1, itemsize // 4)
-    if aval.dtype == jnp.bool_:
-        return math.ceil(math.prod(aval.shape) / (32 * threads))
-    layout = laid.get(variable)
-    # A layout its shape does not take (a 16-row decode tile read as WGMMA's 64-row one) is not the one its
-    # lowering infers: its elements spread over the threads, below.
-    shape = tuple(aval.shape)
-    if isinstance(layout, fragments.TiledLayout | fragments.WGStridedFragLayout) and _lays(layout, shape):
-        vectors = math.prod(layout.registers_shape(shape))
-        length = layout.vector_length if isinstance(layout, fragments.TiledLayout) else layout.vec_size
-        return vectors * math.ceil(length * itemsize / 4)
-    if isinstance(layout, fragments.WGSplatFragLayout):
-        return max(1, itemsize // 4)
-    return math.ceil(math.prod(aval.shape) * itemsize / (4 * threads))
-
-
-def _lays(layout: fragments.TiledLayout | fragments.WGStridedFragLayout, shape: tuple[int, ...]) -> bool:
-    """Whether `layout` lays out an array of `shape` in registers: a tiled layout whose first tile divides its
-    trailing dimensions (`Tiling.tile_shape`'s rule), a strided one of that shape."""
-    if isinstance(layout, fragments.WGStridedFragLayout):
-        return tuple(layout.shape) == shape
-    first = layout.tiling.tiles[0]
-    return len(shape) >= len(first) and all(dim % tile == 0 for dim, tile in zip(shape[-len(first):], first,
-                                                                                  strict=True))
-
-
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
     """The registers `equation`'s outputs take of operands it reads for the last time (`dying`), which its
     lowering writes in place: an element-wise operation's output an operand's of its shape, a register at a
@@ -553,7 +512,7 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
         accumulator = equation.invars[0]
         return words(accumulator) if accumulator in last else 0
     if primitive is lax.slice_p:
-        return words(equation.outvars[0]) if equation.invars[0] in last else 0
+        return words(equation.outvars[0]) if liveness.viewed(equation) and equation.invars[0] in last else 0
     if primitive is gpu_core.layout_cast_p:
         # A cast to the layout its operand already holds is the operand (`to_layout` returns its fragments);
         # a relayout (a transposition's shuffles) holds both while it moves them.
@@ -961,10 +920,10 @@ class _Counting:
                                                       jaxpr.outvars)
                                    for atom in atoms if isinstance(atom, jax_core.Var))
         # Each value whose registers another's are (`root`: an alias's output its operand's, `_ALIASES`, and a
-        # scope's or a call's that its body returns as it was given, `_passed`; a reduction repeating an
-        # earlier one's outputs the earlier one's, as the lowering's CSE merges them, `_computes`), resolved
-        # before any lifetime is read, so a value lives to the last reader of any name it goes by and is
-        # released once.
+        # scope's or a call's that its body returns as it was given, `liveness.passed`; a reduction repeating
+        # an earlier one's outputs the earlier one's, as the lowering's CSE merges them, `_computes`),
+        # resolved before any lifetime is read, so a value lives to the last reader of any name it goes by and
+        # is released once.
         # Its inputs its caller's operands, held there through it (`around`), but the refs it allocates and
         # those its caller hands it (`owned`), one value where the caller hands one value at several names.
         allocated, self.allocated = self.allocated, 0
@@ -981,7 +940,7 @@ class _Counting:
         last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
                 for atom in equation.invars if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
-        words = functools.partial(_words, laid=self.shared.laid, threads=self.threads,
+        words = functools.partial(liveness.words, laid=self.shared.laid, threads=self.threads,
                                   indexed=self.shared.indexed)
         around = self.around
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
@@ -990,7 +949,7 @@ class _Counting:
         holding = sum(map(words, kept))
         self.peak = max(self.peak, around + holding)
         products: set = set()
-        views: dict = {}
+        views = liveness.Views()
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
         # the lowering's CSE merges it (Mosaic GPU's `canonicalize,cse`).
         computed: dict = {}
@@ -1010,11 +969,10 @@ class _Counting:
             # Everything live here, its operands among them, held around a body it runs.
             operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
             dying = {owner(atom) for atom in operands if last.get(owner(atom)) == at} & kept
-            # A slice of an operand that lives on is tiles of its registers (`FragmentedArray.__getitem__`),
-            # none of its own until that operand dies (row 14187: a dQ and its 32-column slices).
-            if equation.primitive is lax.slice_p and (of := owner(equation.invars[0])) not in dying:
-                views[equation.outvars[0]] = of
-            self.handing, handed_words = self.handed(equation, dying, owner, words)
+            views.taken(equation, owner, dying)
+            # A value its views outlive held here, none of it handed to a body or written over in place.
+            freed = dying - views.backing(dying, last, at)
+            self.handing, handed_words = self.handed(equation, freed, owner, words)
             self.around = around + holding - handed_words
             try:
                 outputs = self.moved(equation, values, live) or self.equation(equation, values, given)
@@ -1024,17 +982,17 @@ class _Counting:
             # Its outputs but aliases' and a store's old value no equation reads, whose load the lowering
             # drops (a ref's `swap`: row 14187, every store read as a tile beside the one it stores).
             made = sum(words(variable) for variable in equation.outvars
-                       if not isinstance(variable, jax_core.DropVar) and variable not in root | views.keys()
+                       if not isinstance(variable, jax_core.DropVar) and variable not in root
+                       and variable not in views
                        and (equation.primitive is not state.swap_p or variable in last))
             # Its outputs in the registers of operands it reads for the last time where its lowering writes
             # them in place (`_in_place`).
             self.peak = max(self.peak, around + holding + made - handed_words
-                            - _in_place(equation, {atom for atom in operands if owner(atom) in dying}, words,
+                            - _in_place(equation, {atom for atom in operands if owner(atom) in freed}, words,
                                         self.shared.laid))
             made_here = {variable for variable in equation.outvars
-                         if last.get(variable, -1) > at and variable not in root | views.keys()}
-            # The slices read on past their operand's last reading, each now its own registers.
-            made_here |= {view for view, of in views.items() if of in dying and last.get(view, -1) > at}
+                         if last.get(variable, -1) > at and variable not in root and variable not in views}
+            made_here |= views.released(dying, last, at)
             holding += sum(map(words, made_here)) - sum(map(words, dying))
             kept = (kept | made_here) - dying
             held.update(zip(equation.outvars, outputs, strict=True))
@@ -1342,7 +1300,7 @@ class _Counting:
         """A scope (`run_scoped`): its operands the refs its body closes over, its constants where it holds
         them so, else its leading inputs; the rest of its inputs the refs it allocates."""
         body = equation.params["jaxpr"]
-        if values and len(body.constvars) == len(values):
+        if liveness.captured_as_constants(equation):
             self.allocated = len(body.invars)
             # Its operands its constants: those its caller hands it (`handed`) are its constants to free.
             self.handed_constants, self.handing = self.handing, ()
@@ -1775,8 +1733,9 @@ where it leaves them unknown."""
 def _rooted(equations: Sequence, root: dict) -> set[int]:
     """`root` (each value by the value whose registers it is, `_Counting.run`'s) taking `equations`' aliases'
     outputs (`_ALIASES`: each its operand's), the outputs a scope or a call returns as its operands
-    (`_passed`) and the outputs of a reduction repeating an earlier one's (the earlier's, as the lowering's
-    CSE merges them, `_computes`); the positions of those repeats, which read nothing of their own."""
+    (`liveness.passed`) and the outputs of a reduction repeating an earlier one's (the earlier's, as the
+    lowering's CSE merges them, `_computes`); the positions of those repeats, which read nothing of their
+    own."""
     first_computed: dict = {}
     merged: set[int] = set()
     for at, equation in enumerate(equations):
@@ -1784,7 +1743,7 @@ def _rooted(equations: Sequence, root: dict) -> set[int]:
             for variable, operand in zip(equation.outvars, equation.invars, strict=False):
                 if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
                     root[variable] = root.get(operand, operand)
-        for variable, operand in _passed(equation):
+        for variable, operand in liveness.passed(equation):
             root[variable] = root.get(operand, operand)
         computes = _computes(equation)
         first = None if computes is None else first_computed.setdefault(computes, equation.outvars)
@@ -1793,27 +1752,6 @@ def _rooted(equations: Sequence, root: dict) -> set[int]:
             root.update((variable, root.get(original, original))
                         for variable, original in zip(equation.outvars, first, strict=True))
     return merged
-
-
-def _passed(equation) -> list[tuple[jax_core.Var, jax_core.Var]]:
-    """Each output of a scope (`run_scoped`) or a call (`programs.called`) that its body returns as one of the
-    operands it takes, beside that operand: the operand's own registers, as a call's result that is its
-    program's own parameter is its operand's buffer (row 14187: a fused backward's dV accumulator returned
-    through its scores' scope, read as a second accumulator, an sm90 d128 dK/dV 278 registers a thread
-    against ptxas's 240)."""
-    if equation.primitive is pallas.run_scoped_p:
-        body = equation.params["jaxpr"]
-        # Its operands its body's constants where it holds them so, else its leading inputs (`scoped`).
-        inputs = (body.constvars if equation.invars and len(body.constvars) == len(equation.invars)
-                  else body.invars[:len(equation.invars)])
-    elif (body := programs.called(equation)) is not None:
-        inputs = body.invars
-    else:
-        return []
-    operands = dict(zip(inputs, equation.invars, strict=True))
-    return [(variable, operand) for variable, returned in zip(equation.outvars, body.outvars, strict=True)
-            if isinstance(returned, jax_core.Var) and not isinstance(variable, jax_core.DropVar)
-            and isinstance(operand := operands.get(returned), jax_core.Var)]
 
 
 def _carried(equation) -> range | None:
