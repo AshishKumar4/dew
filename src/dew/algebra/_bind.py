@@ -17,13 +17,14 @@ from egglog.declarations import (
     is_callable_decl_constructor,
 )
 from egglog.egraph import Action, to_runtime_expr
-from egglog.egraph_state import _collect_explicit_backend_names, span
+from egglog.egraph_state import _collect_explicit_backend_names
 from egglog.runtime import RuntimeClass, RuntimeExpr, RuntimeFunction
 
 from dew.algebra.terms import Term, declarations
 
 _TERM_DECLS = declarations(Term)
 _TERM_TYPE = to_runtime_expr(Term.leaf(i64(0))).__egg_typed_expr__.tp
+_SPAN = bindings.RustSpan("dew.algebra._bind", 0, 0)
 
 
 def callable_ref(callable_obj) -> Hashable | None:
@@ -70,7 +71,7 @@ def _reserve_name(occupied: set[str], name: str) -> None:
 def _occupied_names(graph: EGraph, pending: Iterable[ActionLike]) -> set[str]:
     """Symbol names registered on `graph` or declared/bound by `pending` actions in the current batch."""
     occupied: set[str] = set()
-    for output in graph._egraph.run_program(bindings.PrintSize(span(), None)):
+    for output in graph._egraph.run_program(bindings.PrintSize(_SPAN, None)):
         if isinstance(output, bindings.PrintAllFunctionsSize):
             for fn_name, _ in output.sizes:
                 _reserve_name(occupied, fn_name)
@@ -83,6 +84,15 @@ def _occupied_names(graph: EGraph, pending: Iterable[ActionLike]) -> set[str]:
             for backend_name in _collect_explicit_backend_names(entry.__egg_decls__):
                 _reserve_name(occupied, backend_name)
     return occupied
+
+
+def _is_bound(egraph: bindings.EGraph, normalized: str) -> bool:
+    """Whether `normalized` (`$name`) is already bound as a global symbol in `egraph`."""
+    try:
+        egraph.eval_expr(bindings.Var(_SPAN, normalized))
+    except bindings.EggSmolError:
+        return False
+    return True
 
 
 def _as_term(decls: Declarations, te: TypedExprDecl) -> Term:
@@ -99,6 +109,7 @@ class Binder:
     `egg_fn` introduced by pending batch actions. Only constructor calls are bound."""
 
     def __init__(self, graph: EGraph, pending: Iterable[ActionLike] = ()) -> None:
+        self._egraph = graph._egraph
         self._occupied = _occupied_names(graph, pending)
         self._next = 0
         self.actions: list[Action] = []
@@ -108,7 +119,9 @@ class Binder:
         while True:
             name = f"_t{self._next}"
             self._next += 1
-            if name not in self._occupied and f"${name}" not in self._occupied:
+            normalized = f"${name}"
+            if (name not in self._occupied and normalized not in self._occupied
+                    and not _is_bound(self._egraph, normalized)):
                 _reserve_name(self._occupied, name)
                 return name
 
