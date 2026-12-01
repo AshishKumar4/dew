@@ -225,7 +225,10 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
             assert different.op.taken(different.arguments) != wide
         assert tuning._settle([measured, rebuilt], measurer=None) == 0
         assert tuning._effective(rebuilt) == wide
-        needed = measured.arguments.op.staged_bytes(measured.arguments, wide, target)
+        op = measured.op
+        if not isinstance(op, attention_mosaic.MosaicForward):
+            raise TypeError(op)
+        needed = op.staged_bytes(measured.arguments, wide, target)
         constrained = dataclasses.replace(target, shared_limit=needed - 1)
 
     with (generation.assumed(constrained),
@@ -278,14 +281,17 @@ def test_a_nested_record_keeps_only_evidence_but_its_measuring_run_can_replay():
 
     target = generation.gpu_target("sm90")
     with generation.assumed(target), tuning.reading(), tuning_evidence.measuring(target):
-        with jax.threefry_partitionable(True), tuning.seen() as found:
+        with jax.threefry_partitionable(new_val=True), tuning.seen() as found:
             _, record = fusion.recorded(lambda: jax.make_jaxpr(run)(q, k, v, gate))
             record.replay()
         call = next(c for c in found if isinstance(c.op, attention_mosaic.MosaicForward) and not c.op.scaled)
         digest = call.admission.programs[call.config]
-        graph = tuning_evidence.replay(digest)
-        with jax.threefry_partitionable(False):
-            value = jax.jit(jcore.jaxpr_as_fun(graph))(q, k, v, spans.start, spans.end, gate)[0]
+        graphs = {config: tuning_evidence.replay(digest) for config, digest in call.admission.programs.items()}
+        with jax.threefry_partitionable(new_val=False):
+            def executed(config):
+                return jax.jit(jcore.jaxpr_as_fun(graphs[config]))(q, k, v, spans.start, spans.end, gate)[0]
+            compiled = tuning._candidate_compiles(call.op, call.keyed, [call], executed)
+            value = compiled[call.config].result()
         np.testing.assert_array_equal(np.asarray(value), np.full(q.shape, 0.5))
     assert tuning_evidence.replay(digest) is None
 
