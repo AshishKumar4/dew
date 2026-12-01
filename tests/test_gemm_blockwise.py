@@ -122,6 +122,26 @@ def test_equal_shares_blockwise_reference_and_truth_hold_check_1_on_this_cpu():
     assert taken == {"xla"}, taken
 
 
+@pytest.mark.parametrize("cell", RECEIPT_CELLS.values(), ids=RECEIPT_CELLS)
+def test_the_receipt_reference_fits_without_another_expert_bank(cell):
+    """At both routed extents, the sm90 reference still calls cuBLASLt's FP8 GEMM and its temporaries fit
+    beside the result in less than a second expert bank (the old reference requested 3.68 and 3.96 GiB)."""
+    from generation_support import CUBLAS
+    from kernel_compile import lowered_for
+    from truths_ahead import library_call, library_checked
+
+    rows, depth, width, groups, per = cell
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.uint8),
+              jax.ShapeDtypeStruct((groups, width, depth), jnp.uint8),
+              jax.ShapeDtypeStruct((depth // 128, rows), jnp.float32),
+              jax.ShapeDtypeStruct((groups, depth // 128, width // per), jnp.float32))
+    program = lowered_for(cublaslt_shares, shapes, "sm90").compile(compiler_options=CUBLAS)
+    library_checked(program, library_call(blockwise_matrix.cublaslt_arm(cublaslt_shares)), str(cell))
+    # No bank-sized transpose or copy. Allow the full result, a single expert's codes and cuBLAS workspace.
+    workspace = generation.gpu_target("sm90").reference_workspace
+    assert program.memory_analysis().temp_size_in_bytes <= rows * width * 4 + width * depth + workspace
+
+
 def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
                          arm=blockwise_matrix.cublaslt_arm) -> set[str]:
     """Check 1 of the unnamed blockwise FP8 product of `cell` (a `grouped_cells.Blockwise` record): its rows
@@ -167,11 +187,6 @@ def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
         return gemm.blockwise_fp8_product(read(x), read(w), sizes, row_scales, column_scales,
                                           out_dtype=jnp.float32)
 
-    def reference(x, w, row_scales, column_scales):
-        # The arm's function by name, not through its module, whose state (`reference_error.COMPILED`, a
-        # ContextVar) no fingerprint of the arm reads: its prepare took it (train 1450's review).
-        return cublaslt_shares(groups, jnp.float32)(read(x), read(w), row_scales, column_scales)
-
     def truth(x, w, row_scales, column_scales):
         wide = jnp.float64
 
@@ -187,7 +202,7 @@ def _shares_hold_check_1(cell: grouped_cells.Blockwise, label: str, *,
             rows, width)
 
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(unnamed), arm(reference), draw, label, seeds=blockwise_matrix.SEEDS,
+        assert_as_exact(jax.jit(unnamed), arm(cublaslt_shares), draw, label, seeds=blockwise_matrix.SEEDS,
                         truth_fn=jax.jit(truth))
     return {route.kernel for route in routes if route.choice == "blockwise_fp8"}
 
