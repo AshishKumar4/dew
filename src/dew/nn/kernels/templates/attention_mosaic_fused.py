@@ -33,6 +33,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _Spans,
     _streamed,
     _views_of,
+    bounding_keys,
     dq_shared,
     head_first,
     head_flat,
@@ -69,6 +70,9 @@ class FusedStaging:
     streamed: int
     typed: bool
     allocations: tuple[list, dict, list]
+    shared: bool
+    """Whether its consumers share dQ by its columns (`dq_shared`'s admission of the call), which its
+    allocations' layout holds and its launch's refs, steps and walk follow."""
 
 
 def dq_summed(family: mosaic.Family, consumers: int) -> bool:
@@ -183,7 +187,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
                                           streamed=streamed, typed=True, anchored=anchored, buffers=buffers)
         if fits(typed_allocs):
             typed, allocs = True, typed_allocs
-    return FusedStaging(buffers=buffers, streamed=streamed, typed=typed, allocations=allocs)
+    return FusedStaging(buffers=buffers, streamed=streamed, typed=typed, allocations=allocs, shared=shared)
 
 
 def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
@@ -364,13 +368,12 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
             masked=masked,
             on_weights=lambda narrowed: family.staged(narrowed, staged.at[0]),
             after_weights=lambda: family.looped_products(dv_acc, staged.at[0].transpose((1, 0)), do_slot))
-        share.claim()
+        # Split, its consumers' dQ their own (`_Backward.overlapped`: a step sharing dQ holds its scores
+        # unsplit), no exchange.
         family.staged(part, cotangents)
-        share.publish()
         _, dq = family.product_with(
             share.tile, share.keys, dq_shape,
             lambda: family.looped_products(dk_acc, cotangents.transpose((1, 0)), q_slot))
-        share.release()
         add_dq(q_first, dq)
         return carry, (dk_acc, dv_acc)
     narrowed, part = _tile_scores(walk, (q_slot, do_slot), resident, rows_of(slots, q_first), coords,
@@ -471,15 +474,20 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     program, consumers = walk.program, walk.consumers
     family = program.family
     summed = dq_summed(family, consumers)
-    # The call's keys where they bound its steps (`dq_shared`'s admission), a spans call's none.
-    bounding = None if walk.spec.form == "spans" else walk.spec.keys
-    shared = dq_shared(family, program.tiles, width, query.dtype, keys=bounding)
-    # A step of consumers sharing dQ holds its scores unsplit (`_Backward.overlapped`).
-    walk = dataclasses.replace(walk, overlapped=not shared)
-    columns = width // consumers if shared else width
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
     pair = consumers * block_k
     q_steps = queries // block_q
+    stages = min(program.tiles.stages, q_steps)
+    # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
+    reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
+    plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
+                         grouped=heads != kv_heads, rounded=walk.rounded, anchored=walk.dropped,
+                         keys=bounding_keys(walk.spec.form, walk.spec.keys))
+    stats_streamed, typed, shared = plan.streamed, plan.typed, plan.shared
+    scoped, rings, after = plan.allocations
+    # A step of consumers sharing dQ holds its scores unsplit (`_Backward.overlapped`).
+    walk = dataclasses.replace(walk, overlapped=not shared)
+    columns = width // consumers if shared else width
     grouped, group = heads != kv_heads, heads // kv_heads
     leaves, treedef = jax.tree.flatten((spans, drop))
     kv_shape = ((batch, kv_heads, keys_padded, width) if head_first(family, jnp.float32)
@@ -500,8 +508,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
                  **statistics}
         streams = family.opened(streams, views)
         pair_first = family.program_index("k_tiles") * pair
-        streamed = _streamed([program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
-                              for index in range(consumers)])
+        reaches = [program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
+                   for index in range(consumers)]
+        streamed = _read_envelope(reaches) if shared else _streamed(reaches)
         kv_views = functools.partial(_kv_views, family, (k_ref, v_ref), (row, key_head), pair_first,
                                      (block_k, width))
 
@@ -547,14 +556,6 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
             family.stream(streams, views, *streamed)
 
         family.scheduled(consumers, consumer, producer)
-
-    stages = min(program.tiles.stages, q_steps)
-    # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
-    reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
-    plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
-                         grouped=grouped, rounded=walk.rounded, anchored=walk.dropped, keys=bounding)
-    stats_streamed, typed = plan.streamed, plan.typed
-    scoped, rings, after = plan.allocations
 
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after))
@@ -623,6 +624,19 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,
                              2 * width + 2 * value.shape[-1]))
     return launch, dq_shape
+
+
+def _read_envelope(reaches: list) -> tuple:
+    """The tiles a program whose consumers share dQ streams and each of them walks (`dq_shared`): those any
+    consumer's keys' readers read (`[lo, hi)` each), a reach of none (a spans block map's `[0, 0)` for a block
+    no query reads) taking no part, so no consumer walks a tile only an empty reach spans; none where every
+    reach is empty."""
+    seen = [lo < hi for lo, hi in reaches]
+    last = functools.reduce(jnp.maximum, [jnp.where(read, hi, 0) for read, (_, hi) in zip(seen, reaches,
+                                                                                           strict=True)])
+    first = functools.reduce(jnp.minimum, [jnp.where(read, lo, last) for read, (lo, _) in zip(seen, reaches,
+                                                                                              strict=True)])
+    return first, last
 
 
 def _out_refs(refs: Sequence, groups) -> tuple:

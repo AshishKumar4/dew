@@ -2276,8 +2276,9 @@ def test_a_d128_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_a
     (`attention_mosaic_program.dq_shared`) where its keys fill its key pairs, at an even and an odd count of
     query steps; where they do not (a pair half padding keys, a full call's partial key tile), its steps
     bounded by the call's keys, the parent's unshared launch, the shared one's measured implementation
-    spilling there (24 bytes over 1,600 keys, Train 1561's #4998); each launch spilling nothing, every
-    warpgroup MMA's product read."""
+    spilling there (24 bytes over 1,600 keys, Train 1561's #4998); the derived config compiled as derived
+    (pinned, so no build steps it down) on every build the gate judges, its fused launch spilling nothing,
+    every warpgroup MMA's product read."""
     from dew.nn.kernels.templates.attention_mosaic_program import bundle_of, dq_shared
 
     h100, width = generation.gpu_target("sm90"), 128
@@ -2300,11 +2301,15 @@ def test_a_d128_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_a
         return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
                                          accurate=False)
 
-    with generation.assumed("sm90"):
+    with generation.assumed("sm90"), _pinned(backward=config):
         found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
                                        "sm90")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
+    # Its one fused launch on each build, where it derived one.
+    for run in runs(found) if config.fused else ():
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_fused" in carried, (run["build"], carried)
 
 
 @COMPILES_ON_CPU

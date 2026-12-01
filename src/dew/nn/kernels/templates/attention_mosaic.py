@@ -107,6 +107,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     backward_bundle,
     backward_family,
     backward_layouts,
+    bounding_keys,
     bundle,
     bundle_of,
     extents,
@@ -1716,7 +1717,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     def bounding_keys(self) -> int | None:
         """The call's keys where they bound its steps (a full or causal call's, `algebra.seen`), None for a
         spans call's: the fused launch's admission of its consumers sharing dQ (`dq_shared`)."""
-        return None if self.form == "spans" else self.keys
+        return bounding_keys(self.form, self.keys)
 
     def _spec(self, queries: int, keys: int, *, ids: bool, initial: bool,
               config: BackwardTiles) -> algebra.Forward:

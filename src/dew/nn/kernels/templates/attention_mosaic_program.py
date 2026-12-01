@@ -1080,6 +1080,12 @@ def staged_parts(dtype) -> int:
     return 2 if jnp.dtype(dtype) == jnp.dtype(jnp.float16) else 1
 
 
+def bounding_keys(form: str, keys: int) -> int | None:
+    """A call's `keys` where they bound its steps by their count (`algebra.seen`: a full or causal call's),
+    None for a spans call's, bounded by its intervals."""
+    return None if form == "spans" else keys
+
+
 def bounded_by_keys(config: "Tiles | BackwardTiles", keys: int | None) -> bool:
     """Whether a launch's steps at `config` are bounded by the call's `keys` (`algebra.seen`'s bound, a
     full or causal call's; None a spans call's, bounded by its intervals): a tile reaches past them, or its
