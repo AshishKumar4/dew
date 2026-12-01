@@ -29,6 +29,7 @@ from dew.nn.kernels.selection import Unlowerable
 
 if TYPE_CHECKING:
     from dew.checkpoints._payloads import _StepFacts
+    from dew.interop.weights import Storage
 
 
 def _is_profiles(node) -> bool:
@@ -422,18 +423,20 @@ def _held_apart(state_tree: dict, frozen: Mapping[str, Mapping[str, str]]) -> di
     return held
 
 
-def parameter_dtype(param_dtype: jax.typing.DTypeLike | None) -> np.dtype | None:
-    """The dtype a read of a run's variables holds its parameters in (`param_dtype`, resolved), None for
-    their stored ones; refused where this process would hold it narrower (a float64 with x64 off), which every
-    read (`Checkpoints.materialized`, a host read, `Checkpoints.placed`) states alike."""
-    from dew.registry import resolve_dtype
+def parameter_storage(param_dtype) -> Storage | None:
+    """The storage a read of a run's variables holds its parameters in (`param_dtype`, a dtype or a
+    `dew.interop.weights.Storage`, `Storage.asked`), None for their stored ones; refused where this process
+    would hold the dtype asked narrower (a float64 with x64 off), which every read
+    (`Checkpoints.materialized`, a host read, `Checkpoints.placed`) states alike."""
+    from dew.interop.weights import Storage
 
-    target = resolve_dtype(param_dtype)
-    if target is not None and jax.dtypes.canonicalize_dtype(target) != np.dtype(target):
-        raise ValueError(f"param_dtype {np.dtype(target).name} is wider than this process holds "
+    storage = Storage.asked(param_dtype)
+    target = None if storage is None or storage.param_dtype is None else np.dtype(storage.param_dtype)
+    if target is not None and jax.dtypes.canonicalize_dtype(target) != target:
+        raise ValueError(f"param_dtype {target.name} is wider than this process holds "
                          f"(jax_enable_x64 is off, so it restores as "
                          f"{jax.dtypes.canonicalize_dtype(target).name}): enable x64 or ask for that")
-    return None if target is None else np.dtype(target)
+    return storage
 
 
 def parameter_paths(variables, parameter_roots: tuple[tuple[str, ...], ...]) -> set[jax.tree_util.KeyPath]:

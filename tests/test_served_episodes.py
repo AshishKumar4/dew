@@ -395,7 +395,8 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_
             np.testing.assert_array_equal(again[name], expected, err_msg=f"{label} {name}")
 
 
-@pytest.mark.parametrize("bound", ["another model", "other numerics", "other kernel pins", "the run's end"])
+@pytest.mark.parametrize("bound", ["another model", "other numerics", "other kernel pins",
+                                   "the same arrays split for training", "the run's end"])
 def test_a_cohort_whose_policy_binds_its_snapshot_otherwise_is_served_as_it_is_bound(bound):
     """A policy whose `bind` hands a cohort's snapshot to another model over a tree of the same shapes (its
     logits scaled otherwise), to the same model under other numerics or kernel pins (`InItsForm`), or at the
@@ -403,7 +404,10 @@ def test_a_cohort_whose_policy_binds_its_snapshot_otherwise_is_served_as_it_is_b
     made for it, as a fresh collector's policy bound so draws, every action and likelihood: the server a
     cohort before was made for the policy before, which a reload of the weights alone keeps, and a reload
     refuses another kind of progress (train 1536's review, F2; train 1539's, F1: a bind changing only
-    numerics or pins reused it; row 14638: one changing the progress's kind was reloaded, and refused)."""
+    numerics or pins reused it; row 14638: one changing the progress's kind was reloaded, and refused); and
+    a snapshot handed as the same arrays split for training, which a server serves where they lie, by a
+    server of its own, not the one that stacked a tree of them (Sol's second review of row 14338's head)."""
+    from dew.batch import freeze
     from dew.nn.precision import Numerics
     from dew.nn.progress import END
 
@@ -411,12 +415,16 @@ def test_a_cohort_whose_policy_binds_its_snapshot_otherwise_is_served_as_it_is_b
     changed = {"another model": {"model": replace(model, logits_scaling=2.0)},
                "other numerics": {"precision": Numerics(forms="accurate")},
                "other kernel pins": {"kernels": (("layer_scan", "plain"),)},
+               "the same arrays split for training": {},
                "the run's end": {"progress": END}}[bound]
+    split = bound == "the same arrays split for training"
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     rebinding = {"on": False}
 
     class Rebinding(TextGeneration):
         def bind(self, variables, progress=None):
+            if rebinding["on"] and split:
+                variables = freeze(variables, lambda path: not any(key.startswith("layers_") for key in path))
             held = super().bind(variables, progress)
             return replace(held, **changed) if rebinding["on"] else held
 

@@ -1507,10 +1507,14 @@ def test_saved_sampling_policy_survives_a_disabled_preview_budget(tmp_path):
 def test_saved_decoder_compute_and_storage_overrides_generate_from_the_same_weights(
     tmp_path, compute, storage
 ):
+    """A saved decoder loaded at another compute dtype or parameter storage places its weights as that load
+    decodes from them, its one device copy (`placed`, `decoding_storage`: fp32 storage under bf16 compute
+    read as bf16, row 14338), and generates what its saved weights at that compute generate."""
     import jax.numpy as jnp
 
     from dew.batch import FROZEN
     from dew.inference import TextGeneration
+    from dew.interop.weights import decoding_storage
 
     objective, state = make_lm_run(tmp_path)
     baseline = dew.pipeline(str(tmp_path))
@@ -1536,7 +1540,8 @@ def test_saved_decoder_compute_and_storage_overrides_generate_from_the_same_weig
     expected = dataclasses.replace(baseline, model=baseline.model.clone(dtype=target), variables=params)
     actual = dew.pipeline(str(tmp_path), dtype=compute, param_dtype=storage)
     assert isinstance(actual, TextGeneration)
-    for reference, restored in zip(jax.tree.leaves(params), jax.tree.leaves(actual.variables), strict=True):
+    held = decoding_storage(expected.model, params)
+    for reference, restored in zip(jax.tree.leaves(held), jax.tree.leaves(actual.placed), strict=True):
         assert restored.dtype == reference.dtype
         np.testing.assert_array_equal(restored, reference)
     wanted = expected([[1, 2]], 2, key=7).host()

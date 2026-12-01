@@ -10,29 +10,32 @@ import jax
 import numpy as np
 
 from dew.batch import PARAMETER_ROOTS, Variables
-from dew.checkpoints._state_trees import _held_apart, _item_metadata, parameter_dtype, parameter_paths
-from dew.nn import sharding
+from dew.checkpoints._state_trees import _held_apart, _item_metadata, parameter_paths, parameter_storage
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
+    from dew.distributed.host import HostPlacement
+    from dew.interop.weights import Storage
 
 
 def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, Variables],
-                   unread: tuple[tuple[str, ...], ...], *, param_dtype: jax.typing.DTypeLike | None,
+                   unread: tuple[tuple[str, ...], ...], *,
+                   param_dtype: jax.typing.DTypeLike | Storage | None,
                    parameter_roots: tuple[tuple[str, ...], ...]) -> Variables:
     """The variables `template` names at persistent `step` (`variables`' `on_host`, `template` its stored
     shapes, `unread` left out of it), each leaf read by Orbax straight into a NumPy array, no JAX device
     holding it on the way: the step's own leaves as its files hold them, an average stored as byte planes
     turned back into the one it holds (`Checkpoints._host_restored`), and the part of each collection the
     step records in the store that `template` names (`Checkpoints._with_frozen`). Each floating leaf under
-    `parameter_roots` is cast on the host from its stored dtype to `param_dtype` where one is given, every
-    other leaf held in the dtype this process holds it in, as the placed read's (`parameter_dtype`); a
+    `parameter_roots` is cast on the host from its stored dtype to the storage `param_dtype` names where one
+    is given (`dew.interop.weights.Storage`, as the placed read types it), every other leaf held in the
+    dtype this process holds it in; a
     CPU-owned run's banks are spread over their layers' rows once cast, as the placed read selects its
     parameters by the stored banks' paths."""
     from dew.batch import FROZEN, merge, without
     from dew.inference.banks import spread
 
-    target = parameter_dtype(param_dtype)
+    storage = parameter_storage(param_dtype)
     snapshot = checkpoints._step_metadata(step, local=False)
     metadata = dict(_item_metadata(snapshot))
     frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
@@ -45,42 +48,43 @@ def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, V
     # Each tree the template asks, one whose every leaf the store holds or `unread` names among them.
     restored = checkpoints._with_frozen({name: restored.get(name, {}) for name in template}, frozen, held,
                                         on_host=True)
-    cast = set() if target is None else parameter_paths(template["variables"], parameter_roots)
+    cast = set() if storage is None else parameter_paths(template["variables"], parameter_roots)
     restored = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: leaf.astype(target if path[1:] in cast
-                                       else jax.dtypes.canonicalize_dtype(leaf.dtype), copy=False), restored)
+        lambda path, leaf: leaf.astype(jax.dtypes.canonicalize_dtype(
+            storage.leaf(path[1:], np.dtype(leaf.dtype)) if storage is not None and path[1:] in cast
+            else leaf.dtype), copy=False),
+        restored)
     restored = {name: {**tree, FROZEN: spread(tree[FROZEN])} if FROZEN in tree else tree
                 for name, tree in restored.items()}
     params = restored.pop("variables")
     return merge(params, restored["ema"]) if "ema" in restored else params
 
 
-def placed(checkpoints: Checkpoints, step: int | str | None, tree: Variables, *, mesh=None, layout=None,
-           param_dtype: jax.typing.DTypeLike | None = None,
-           parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS) -> Variables:
-    """`tree`, host arrays of `step`'s variables (`variables(on_host=True)`'s), placed onto `layout`
-    over `mesh` as `variables` places a read of them, under the run's boxed axes the step records
-    (`_boxed`): each floating leaf under `parameter_roots` cast to `param_dtype` on the host where one
-    is given (`parameter_dtype`), then each process putting its own shards of it on its devices
-    (`place_leaf`), no other device holding it on the way. A run that reads its weights once onto the host
-    places a narrow copy of them from those values."""
-    from dew.distributed.host import place_leaf
-    from dew.distributed.placement import (
-        Layout as DefaultLayout,
-        MeshSpec as DefaultMesh,
-        device_mesh as resolve_mesh,
-    )
+def placement(checkpoints: Checkpoints, step: int | str | None, *, mesh=None, layout=None) -> HostPlacement:
+    """Where `variables` places `step`'s variables (`dew.distributed.host.HostPlacement`): onto `layout`
+    over `mesh`, else the one a default `MeshSpec` builds, under the run's boxed axes the step records
+    (`_boxed`), read off the step once."""
+    from dew.distributed.host import HostPlacement
+    from dew.distributed.placement import MeshSpec as DefaultMesh, device_mesh as resolve_mesh
 
-    target = parameter_dtype(param_dtype)
-    step = checkpoints.pinned(step)
-    device_mesh = resolve_mesh(DefaultMesh() if mesh is None else mesh)
-    chosen_layout = DefaultLayout() if layout is None else layout
+    return HostPlacement(resolve_mesh(DefaultMesh() if mesh is None else mesh), layout,
+                         checkpoints._boxed(checkpoints.pinned(step)))
+
+
+def placed(checkpoints: Checkpoints, step: int | str | None, tree: Variables, *, mesh=None, layout=None,
+           param_dtype: jax.typing.DTypeLike | Storage | None = None,
+           parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS) -> Variables:
+    """`tree`, host arrays of `step`'s variables (`variables(on_host=True)`'s), placed where `variables`
+    places a read of them (`placement`): the placement chosen and checked for each leaf at the dtype it is
+    placed in, before any leaf moves; then each floating leaf under `parameter_roots` cast on the host to
+    the storage `param_dtype` names where one is given (`dew.interop.weights.Storage`) as it is placed, a
+    leaf at a time, `tree` kept as it is, each process putting its own shards of it on its devices, no
+    other device holding it on the way."""
+    storage = parameter_storage(param_dtype)
     held = jax.tree.map(np.asarray, dict(tree))
-    cast = set() if target is None else parameter_paths(held, parameter_roots)
-    held = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: leaf.astype(target, copy=False) if path in cast else leaf, held)
-    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), held)
-    with sharding.boxed(checkpoints._boxed(step)):
-        placement = chosen_layout.shardings(device_mesh, shapes)
-        chosen_layout.check(shapes, placement, device_mesh)
-    return jax.tree.map(place_leaf, held, placement)
+    cast = set() if storage is None else parameter_paths(held, parameter_roots)
+
+    def dtype(path, stored: np.dtype) -> np.dtype:
+        return storage.leaf(path, stored) if storage is not None and path in cast else stored
+
+    return placement(checkpoints, step, mesh=mesh, layout=layout).place(held, dtypes=dtype, in_place=True)

@@ -43,6 +43,7 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
+from flax.core import unfreeze
 
 from dew.batch import (
     BLOCKS_FIELD,
@@ -837,8 +838,10 @@ class InContextDecoder(DecoderHooks):
 
     def _read(self) -> Variables:
         """The variables `model` reads, its decode cache apart, its frozen leaves among its parameters
-        (`thaw`), as its training forward reads them."""
-        return thaw({name: tree for name, tree in self.variables.items() if name != "cache"})
+        (`thaw`), in plain dicts, as its training forward reads them: a task's frozen tree
+        (`dew.inference.tasks.TextGeneration.placed`) read so too, so the level its chain starts from
+        (`_start`, built from the parameters) and what the run carried (`CARRIED`) map as one structure."""
+        return thaw({name: unfreeze(dict(tree)) for name, tree in self.variables.items() if name != "cache"})
 
     def _decode_chain(self, rows: int) -> _Chain:
         """The training scan's chain over `rows` rows (`adapted_scores`'s) at `model`'s variables, a

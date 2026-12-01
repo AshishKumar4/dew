@@ -1,5 +1,6 @@
 """Python training saves the model/task declaration with its own checkpoint."""
 import inspect
+from pathlib import Path
 
 import flax.linen
 import grain.python as grain
@@ -23,7 +24,8 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.projections import unpacked
 from dew.objectives.lm import LMObjective
 from dew.registry import ModelConfig, from_record, to_record
-from dew.training import Trainer
+from dew.state import TrainState
+from dew.training import Keep, Trainer
 
 
 def model():
@@ -120,6 +122,305 @@ def test_an_adapted_run_records_its_base_and_adapter_and_loads_what_it_trained(t
     tokens = jnp.arange(1, 9)[None, :]
     np.testing.assert_array_equal(np.asarray(task.model.apply(task.variables, tokens)),
                                   np.asarray(objective.model.apply(state.variables, tokens)))
+
+
+def fitted(model: CausalTransformer, directory: Path, *, steps: int = 1,
+           keep: Keep | None = None) -> TrainState:
+    """`model` fitted to `steps` by plain LM training on token rows, resumed from the run in `directory` where
+    one is there, each step's checkpoint saved there, kept as `keep` keeps them, the steps it no longer keeps
+    deleted by its return (`Checkpoints.close`; `wait` leaves their deletion running)."""
+    objective = LMObjective(model, seq_len=8, ema_decay=None)
+    rows = [{'text': np.arange(9, dtype=np.int32)} for _ in range(8)]
+    data = compile(Pipeline(Memory(grain.MapDataset.source(rows))).repeat().batch(8), read="indexed",
+                   loading=Loading(workers=0))
+    checkpoints = Checkpoints(str(directory)) if keep is None else Checkpoints(str(directory), keep=keep)
+    state = Trainer(objective, optax.sgd(1.0), key=0, checkpoints=checkpoints).fit(
+        data, steps=steps, checkpoint_every=1)
+    checkpoints.close()
+    return state
+
+
+WIDE = {'vocab_size': 16, 'emb_features': 16, 'num_layers': 2, 'num_heads': 2, 'mlp_features': 32,
+        'max_seq_len': 16, 'dtype': 'bfloat16'}
+"""A bf16 decoder, which a fit stores in fp32: a run saved wider than it decodes."""
+
+
+@attending("xla")
+def test_a_run_stored_wider_than_it_decodes_keeps_its_saved_weights_on_the_host_beside_one_device_copy(
+        tmp_path):
+    """A bf16 run whose parameters are stored in fp32, loaded as a task, holds its saved weights on the host
+    as its `variables`, each the trained fp32 weight, and one copy on the devices, the one its generations
+    read (`placed`), each the trained weight at the storage its decoding reads (`decoding_storage`), which
+    computes what the trained model computes at that storage (row 14338, F4: the task held fp32 banks on the
+    devices and a bf16 copy beside them; its first fix's review: the task's `variables` were the rounded
+    copy, which an adapter froze as its base). An adapter applied to the task's weights binds the saved
+    fp32 ones."""
+    from dew.batch import thaw
+    from dew.inference import TextGeneration
+    from dew.interop.weights import decoding_storage
+    from dew.lora import LoRA
+    from dew.nn.projections import model_tree
+
+    wide = CausalTransformer(**WIDE)
+    state = fitted(wide, tmp_path / 'run')
+    task = TextGeneration.from_run(str(tmp_path / 'run'), ema=False)
+    trained = jax.device_get(state.variables)
+    saved = model_tree(task.model, task.variables)
+    assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(task.variables))
+    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(task.placed))
+    for held, expected in ((saved, trained), (jax.device_get(model_tree(task.model, task.placed)),
+                                              decoding_storage(wide, trained))):
+        expected = dict(jax.tree_util.tree_leaves_with_path(expected))
+        leaves = jax.tree_util.tree_leaves_with_path(held)
+        assert {path for path, _ in leaves} == set(expected)
+        for path, leaf in leaves:
+            assert leaf.dtype == expected[path].dtype, jax.tree_util.keystr(path)
+            np.testing.assert_array_equal(leaf, expected[path], err_msg=jax.tree_util.keystr(path))
+    tokens = jnp.arange(1, 9)[None, :]
+    np.testing.assert_array_equal(np.asarray(task.model.apply(task.placed, tokens)),
+                                  np.asarray(wide.apply(decoding_storage(wide, state.variables), tokens)))
+    kernel = next(path for path, leaf in jax.tree_util.tree_leaves_with_path(saved["params"])
+                  if path[-1] == jax.tree_util.DictKey("kernel") and np.ndim(leaf) == 2)
+    adapter = LoRA(rank=2, modules=(kernel[-2].key,)).apply(task.model, task.variables, key=0)
+    base = dict(jax.tree_util.tree_leaves_with_path(thaw(adapter.variables)["params"]))
+    for path, leaf in jax.tree_util.tree_leaves_with_path(trained["params"]):
+        if path in base:
+            assert base[path].dtype == leaf.dtype, jax.tree_util.keystr(path)
+            np.testing.assert_array_equal(base[path], leaf, err_msg=jax.tree_util.keystr(path))
+    assert kernel in base
+
+
+@attending("xla")
+def test_a_loaded_task_over_another_cache_serves_from_its_one_device_copy(tmp_path):
+    """A bf16 run stored in fp32, loaded as a task, then copied over its model with its cache offloaded to the
+    host (as a harness's request asking an offloaded cache copies it, `generation_config.source_cache`),
+    serves from the same device copy and holds the same saved weights: the copy places nothing anew (Sol's
+    second review of row 14338's head, P1: it placed the host weights again on the default device beside
+    the load's sharded copy)."""
+    import dataclasses
+
+    from dew.inference import TextGeneration
+
+    fitted(CausalTransformer(**WIDE), tmp_path / 'run')
+    task = TextGeneration.from_run(str(tmp_path / 'run'), ema=False)
+    model = task.model
+    offloaded = dataclasses.replace(task, model=model.with_kv_cache(
+        dataclasses.replace(model.kv_cache, offloaded=True)))
+    assert offloaded.variables is task.variables
+    assert offloaded.placed is task.placed
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=2)
+def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tmp_path):
+    """A bf16 run stored in fp32, loaded as a task on a mesh that splits its weights, then held over another
+    model: over the model at other logits' scaling, which decodes from the same storage, it serves from the
+    load's device copy itself; over the model computing in fp32, which decodes from another, from a copy
+    placed anew at fp32 from the saved weights, split on the load's mesh and layout as the load's copy is
+    (train 1565's review, F1: the copy over another model was placed from the saved weights on the default
+    device)."""
+    import dataclasses
+
+    from dew.inference import TextGeneration
+    from dew.training import Layout, MeshSpec
+
+    fitted(CausalTransformer(**WIDE), tmp_path / 'run')
+    task = TextGeneration.from_run(str(tmp_path / 'run'), ema=False, mesh=MeshSpec(fsdp=2),
+                                   layout=Layout(min_shard=1))
+    loaded = dict(jax.tree_util.tree_leaves_with_path(task.placed))
+    assert any(not leaf.sharding.is_fully_replicated for leaf in loaded.values())
+    scaled = dataclasses.replace(task, model=task.model.clone(logits_scaling=0.5))
+    assert scaled.variables is task.variables and scaled.placed is task.placed
+    wide = dataclasses.replace(task, model=task.model.clone(dtype="float32"))
+    saved = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(
+        TextGeneration(wide.model, task.variables).placed)))
+    recast = dict(jax.tree_util.tree_leaves_with_path(wide.placed))
+    assert recast.keys() == loaded.keys() == saved.keys()
+    for path, leaf in recast.items():
+        assert leaf.dtype == saved[path].dtype, jax.tree_util.keystr(path)
+        np.testing.assert_array_equal(np.asarray(leaf), saved[path], err_msg=jax.tree_util.keystr(path))
+        assert leaf.sharding.is_equivalent_to(loaded[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
+
+
+THIRDS = {**WIDE, 'emb_features': 24, 'mlp_features': 48, 'max_seq_len': 64}
+"""A bf16 decoder whose widths three devices split, stored in fp32 by its fit, as long as a server's slot."""
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=3)
+def test_a_loaded_task_recast_after_its_step_is_pruned_serves_on_its_loads_mesh(tmp_path):
+    """A bf16 run stored in fp32, loaded as a task over three devices that split its weights, its step then
+    pruned by its run's next one (`Keep(latest=1)`), then held over the model computing in fp32: it names
+    the load's mesh before it places anything, and a server built from it, before its device copy was
+    read, serves a copy placed anew at fp32 from the saved weights it holds, on that mesh, each leaf placed
+    as the load's copy is (train 1569's review of #5037: the copy was placed by reopening the pruned step,
+    and the task named no mesh until it was)."""
+    import dataclasses
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.training import Layout, MeshSpec
+
+    model = CausalTransformer(**THIRDS)
+    fitted(model, tmp_path / 'run', keep=Keep(latest=1))
+    mesh = MeshSpec(fsdp=3).build(jax.devices()[:3])
+    task = TextGeneration.from_run(str(tmp_path / 'run'), ema=False, mesh=mesh,
+                                   layout=Layout(min_shard=1, tolerance=1.0))
+    loaded = dict(jax.tree_util.tree_leaves_with_path(task.placed))
+    assert any(not leaf.sharding.is_fully_replicated for leaf in loaded.values())
+    state = fitted(model, tmp_path / 'run', steps=2, keep=Keep(latest=1))
+    with Checkpoints(str(tmp_path / 'run')) as kept:
+        assert [held.step for held in kept.kept()] == [int(state.step)]
+    recast = dataclasses.replace(task, model=task.model.clone(dtype="float32"))
+    assert recast.mesh == mesh
+    server = Server.from_task(recast, slots=3, capacity=64, admission=3)
+    weights = jax.tree.leaves(server.variables)
+    floating = {leaf.dtype for leaf in weights if jnp.issubdtype(leaf.dtype, jnp.floating)}
+    assert floating == {jnp.dtype("float32")}
+    assert all(leaf.sharding.device_set == set(mesh.devices.flat) for leaf in weights)
+    expected = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(
+        TextGeneration(recast.model, task.variables).placed)))
+    served = dict(jax.tree_util.tree_leaves_with_path(recast.placed))
+    assert served.keys() == loaded.keys() == expected.keys()
+    for path, leaf in served.items():
+        assert leaf.dtype == expected[path].dtype, jax.tree_util.keystr(path)
+        np.testing.assert_array_equal(np.asarray(leaf), expected[path], err_msg=jax.tree_util.keystr(path))
+        assert leaf.sharding.is_equivalent_to(loaded[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=2)
+def test_a_run_read_at_a_float8_storage_places_each_parameter_rounded_to_it(tmp_path):
+    """A run read at a float8 parameter storage given as a dtype (`jnp.float8_e4m3fn`, a storage no config
+    names), placed on a mesh: read straight onto its placement and placed from its saved weights read onto
+    the host (`Checkpoints.placed`, each leaf cast as it is placed), each floating parameter is the trained
+    one rounded to that storage, its head's bias at fp32 as `checkpoint_dtype` holds it, each other leaf as
+    stored, both reads alike, leaf for leaf and placement for placement (train 1565's review, F2: a storage
+    given as a dtype was refused for naming none)."""
+    from dew.inference.tasks import SavedRun
+    from dew.training import Layout, MeshSpec
+
+    biased = CausalTransformer(vocab_size=16, emb_features=16, num_layers=2, num_heads=2, mlp_features=32,
+                               max_seq_len=16, head_bias=True)
+    state = fitted(biased, tmp_path / 'run')
+    run = SavedRun.pinned(str(tmp_path / 'run'))
+    placement = {"mesh": MeshSpec(fsdp=2), "layout": Layout(min_shard=1)}
+    read = run.variables(ema=False, param_dtype=jnp.float8_e4m3fn, **placement)
+    with Checkpoints(str(tmp_path / 'run')) as checkpoints:
+        placed = checkpoints.placed(run.step, run.variables(ema=False, on_host=True),
+                                    param_dtype=jnp.float8_e4m3fn, **placement)
+    trained = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(state.variables)))
+    held = dict(jax.tree_util.tree_leaves_with_path(read))
+    assert held.keys() == trained.keys()
+    rounded = [path for path in held if held[path].dtype == jnp.float8_e4m3fn]
+    assert rounded and any(jax.tree_util.keystr(path).endswith("['head_bias']") for path in held)
+    for path, leaf in held.items():
+        expected = trained[path]
+        if jax.tree_util.keystr(path).endswith("['head_bias']"):
+            assert leaf.dtype == jnp.float32
+        elif path in rounded:
+            expected = expected.astype(jnp.float8_e4m3fn)
+        else:
+            assert leaf.dtype == expected.dtype, jax.tree_util.keystr(path)
+        np.testing.assert_array_equal(np.asarray(leaf), expected, err_msg=jax.tree_util.keystr(path))
+    for path, leaf in jax.tree_util.tree_leaves_with_path(placed):
+        assert leaf.dtype == held[path].dtype, jax.tree_util.keystr(path)
+        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(held[path]),
+                                      err_msg=jax.tree_util.keystr(path))
+        assert leaf.sharding.is_equivalent_to(held[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
+
+
+def quantized_parts(task) -> dict[str, jax.Array]:
+    """The leaves a quantization wrote of `task`'s weights, each a quantized array's part (its codes and its
+    scales), by their paths."""
+    leaves = jax.tree_util.tree_leaves_with_path(task.variables)
+    return {jax.tree_util.keystr(path): leaf for path, leaf in leaves
+            if any(isinstance(key, jax.tree_util.GetAttrKey) for key in path)}
+
+
+def assert_quantized_alike(actual, expected) -> None:
+    """`actual`'s quantized parts are `expected`'s, value for value, each placed as `expected`'s is."""
+    held, wanted = quantized_parts(actual), quantized_parts(expected)
+    assert wanted and held.keys() == wanted.keys()
+    for path, values in wanted.items():
+        np.testing.assert_array_equal(np.asarray(held[path]), np.asarray(values), err_msg=path)
+        assert held[path].sharding.is_equivalent_to(values.sharding, values.ndim), path
+
+
+@attending("xla")
+@pytest.mark.parametrize("placement", [
+    pytest.param({}, id="default device"),
+    pytest.param({"mesh": "tensor"}, id="heads split on a mesh", marks=pytest.mark.mesh(devices=2))])
+def test_a_run_stored_wider_than_it_decodes_quantizes_from_its_saved_weights(placement, tmp_path):
+    """A bf16 run stored in fp32, loaded as a task, quantizes from its saved fp32 weights, each kernel and
+    scale as a task over those weights, loaded alike, quantizes it, and each placed where that task's is:
+    on the default device, and on a mesh that splits each attention projection's heads, which keeps its
+    group unpacked on the devices (the first fix's review: its host reader packed the group the devices
+    held apart, and the quantization found no kernel by the packed name)."""
+    pytest.importorskip("qwix")
+    from dew.inference import TextGeneration
+    from dew.inference.tasks import SavedRun
+    from dew.nn.projections import packed_owned, staged_owned
+    from dew.quantization import Quantization
+    from dew.training import Layout, MeshSpec
+
+    wide = CausalTransformer(**WIDE)
+    fitted(wide, tmp_path / 'run')
+    placed = {"mesh": MeshSpec(tensor=2), "layout": Layout(min_shard=1)} if placement else {}
+    task = TextGeneration.from_run(str(tmp_path / 'run'), ema=False, **placed)
+    saved = SavedRun.pinned(str(tmp_path / 'run')).variables(ema=False, **placed)
+    assert {leaf.dtype for leaf in jax.tree.leaves(saved)} == {jnp.dtype(jnp.float32)}
+    spec = Quantization(dtype="int8", weight_only=True)
+    expected = TextGeneration(wide, staged_owned(wide, packed_owned(wide, saved))).quantized(spec)
+    assert_quantized_alike(task.quantized(spec), expected)
+
+
+@attending("xla")
+def test_a_loaded_task_quantizes_from_its_saved_weights_after_its_step_is_pruned(tmp_path):
+    """A bf16 run stored in fp32, loaded as a task, quantizes from the saved weights it holds once its
+    run's retention has removed the step it loaded (the first fix's review: the task read them again from
+    that step, which its run's next step pruned under `Keep(latest=1)`)."""
+    pytest.importorskip("qwix")
+    from dew.inference import TextGeneration
+    from dew.inference.tasks import SavedRun
+    from dew.nn.projections import packed_owned, staged_owned
+    from dew.quantization import Quantization
+
+    wide = CausalTransformer(**WIDE)
+    fitted(wide, tmp_path / 'run', keep=Keep(latest=1))
+    task = TextGeneration.from_run(str(tmp_path / 'run'), ema=False)
+    saved = SavedRun.pinned(str(tmp_path / 'run')).variables(ema=False)
+    state = fitted(wide, tmp_path / 'run', steps=2, keep=Keep(latest=1))
+    with Checkpoints(str(tmp_path / 'run')) as kept:
+        assert [held.step for held in kept.kept()] == [int(state.step)]
+    spec = Quantization(dtype="int8", weight_only=True)
+    expected = TextGeneration(wide, staged_owned(wide, packed_owned(wide, saved))).quantized(spec)
+    assert_quantized_alike(task.quantized(spec), expected)
+
+
+@attending("xla")
+def test_a_run_loaded_at_a_narrower_storage_keeps_its_head_bias_wide(tmp_path):
+    """A run loaded at a parameter storage narrower than fp32 holds its head's bias at fp32, as a source's
+    load does (`checkpoint_dtype`), its other parameters at the storage asked: the restore types each leaf
+    by that one rule (`dew.interop.weights.Storage`), where it read every parameter at the storage asked."""
+    from dew.inference import TextGeneration
+    from dew.nn.projections import model_tree
+
+    biased = CausalTransformer(vocab_size=16, emb_features=16, num_layers=2, num_heads=2, mlp_features=32,
+                               max_seq_len=16, head_bias=True)
+    state = fitted(biased, tmp_path / 'run')
+    task = TextGeneration.from_run(str(tmp_path / 'run'), ema=False, param_dtype="bfloat16")
+    trained = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(state.variables)))
+    held = dict(jax.tree_util.tree_leaves_with_path(
+        jax.device_get(model_tree(task.model, task.variables)["params"])))
+    biases = [path for path in held if jax.tree_util.keystr(path).endswith("['head_bias']")]
+    assert biases
+    for path, leaf in held.items():
+        if path in biases:
+            assert leaf.dtype == jnp.float32
+            np.testing.assert_array_equal(leaf, trained[(jax.tree_util.DictKey("params"), *path)])
+        else:
+            assert leaf.dtype == jnp.bfloat16, jax.tree_util.keystr(path)
 
 
 @attending("xla")
@@ -244,7 +545,6 @@ def test_a_hub_run_loads_as_its_task_at_the_requested_snapshot(tmp_path, monkeyp
     from dew.inference import BlockGeneration, MaskedGeneration, TextGeneration
     from dew.nn.diffusion_gemma import DiffusionGemma
     from dew.objectives.diffusion import BlockDiffusionObjective, MaskedDiffusionObjective
-    from dew.state import TrainState
 
     if kind == "text":
         objective, task_type = LMObjective(model(), 8, ema_decay=None), TextGeneration
