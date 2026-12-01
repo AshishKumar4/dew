@@ -84,7 +84,7 @@ from dew.nn import programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 
-from . import generation
+from . import generation, tuning_evidence
 from .templates import assembled, report
 from .templates.hooks import FieldHook
 
@@ -684,11 +684,13 @@ class KernelOp(tokamax.Op):
             return moded(*args, **kwargs)
         ba = self.bind(*args, **kwargs)
         config = self.config
-        collected = keyed = None
+        collected = keyed = admission = None
         if config is None:
             collected = _cache.KERNEL_SEEN.value
             keyed = self.keyed(ba) if collected is not None else None
-            config = self.taken(ba)
+            if keyed is not None and reads_picks() and self.candidate_dependent():
+                admission = tuning_evidence.admission(self, _live_bucket(self, keyed), ba)
+            config = self.taken(ba, keyed=keyed, admission=admission)
             if config is None:
                 raise self.exhausted(ba)
         else:
@@ -702,7 +704,6 @@ class KernelOp(tokamax.Op):
             if collected is not None and keyed is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it, which `tune` joins to the calls a run may make.
-                admission = (_admission(self, keyed, ba, measure=collected.measure) if reads_picks() else None)
                 collected.found.append(Observed(self, keyed, config, ba, report.launch_digest(),
                                                 Placement.current(), admission))
             awaiting = report.awaiting()
@@ -749,7 +750,8 @@ class KernelOp(tokamax.Op):
         return report.Exhausted(f"no config of {type(self).__name__} holds this call: none fits, or "
                                 f"certification refused each that did (report.misses names them)")
 
-    def taken(self, ba: tokamax.BoundArguments) -> Hashable | None:
+    def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
+              admission: tuning_evidence.Admission | None = None) -> Hashable | None:
         """The config a call of `ba` takes: a pin, a tuned pick the call's shapes take, else its derived
         config as certification holds it (`_certified`); None where certification refuses every config the
         derivation offers, which a template's eligibility reads (`Template.holds`) so its route takes another
@@ -760,7 +762,7 @@ class KernelOp(tokamax.Op):
             if not self.pinnable(ba, pin):
                 raise Unpinnable(type(self).__name__, pin, self.unpinnable(ba, pin))
             return pin
-        pick = _pick(self, self.keyed(ba)) if _READING.get() else None
+        pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission) if _READING.get() else None
         # A pick measured at another shape of its key the launch's own shapes cannot take is not taken.
         if pick is None or not self.pinnable(ba, pick.fastest_config):
             derived = self.remaining(ba)
@@ -1264,81 +1266,7 @@ def program(function: Callable, *arguments: jax.ShapeDtypeStruct) -> str:
     # equal hook of another call would take this one's program.
     with programs.meshless():
         closed = jax.make_jaxpr(lambda *values: traced(*values))(*arguments)
-    return _program_digest(closed)
-
-
-def _program_digest(closed) -> str:
-    """The structural fingerprint of a program that is already traced, with its captured constants."""
-    digest = hashlib.sha256()
-
-    def update(*parts) -> None:
-        digest.update(repr(parts).encode())
-
-    def read(parameter) -> Hashable:
-        # A parameter as the algebra pass keys it, an object no structural key reads by its type alone: the
-        # same in every process (`terms.opaque`).
-        return opaque(parameter_key(parameter))
-
-    def constants(values) -> None:
-        for constant in values:
-            if isinstance(constant, jax.core.Tracer):
-                update("traced", constant.shape, str(constant.dtype))
-            else:
-                value = _host(constant)
-                update("constant", str(_held_dtype(constant)), value.shape, str(value.dtype))
-                digest.update(np.ascontiguousarray(value).tobytes())
-
-    def walk(jaxpr: jax_core.Jaxpr) -> None:
-        names: dict[jax_core.Var, int] = {}
-
-        def bound(var: jax_core.Var) -> int:
-            return names.setdefault(var, len(names))
-
-        def atom(value) -> Hashable:
-            if isinstance(value, jax_core.Literal):
-                return "literal", str(value.aval), read(value.val)
-            return bound(value)
-
-        update("inputs", *((bound(var), str(var.aval)) for var in (*jaxpr.constvars, *jaxpr.invars)))
-        for equation in jaxpr.eqns:
-            context = equation.ctx
-            update(equation.primitive.name, tuple(atom(value) for value in equation.invars),
-                   tuple((bound(var), str(var.aval)) for var in equation.outvars),
-                   # The configuration an equation evaluates and lowers under (a key's bits' construction).
-                   read((context.compute_type, context.threefry_partitionable, context.xla_metadata)),
-                   read((str(context.cur_layout_mode), context.remove_size_one_mesh_axis)))
-            for name, parameter in sorted(equation.params.items()):
-                for inner in parameter if isinstance(parameter, (tuple, list)) else (parameter,):
-                    # A Jaxpr carries its own constants on JAX 0.12 (ClosedJaxpr is its alias).
-                    if isinstance(inner, jax_core.Jaxpr):
-                        update("nested", name)
-                        constants(inner.consts)
-                        walk(inner)
-                    else:
-                        update(name, read(inner))
-        update("outputs", *(atom(value) for value in jaxpr.outvars))
-
-    constants(closed.consts)
-    walk(closed.jaxpr)
-    return "traced:" + digest.hexdigest()[:16]
-
-
-def _host(value) -> np.ndarray:
-    """An array constant's values on the host, as `program` reads them: a typed random key by its key data
-    (its dtype names its implementation; no key converts to NumPy itself), extracted on this host
-    (`programs.on_host`), whatever mesh the launch's trace holds."""
-    if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
-        with programs.on_host():
-            return np.asarray(jax.random.key_data(value))
-    return np.asarray(value)
-
-
-def _held_dtype(value) -> np.dtype:
-    """The dtype an array constant takes in a program (a NumPy array's canonical one: float64 is float32
-    without x64), read without making an array of it."""
-    if isinstance(value, jax.Array):
-        return value.dtype
-    return jax.dtypes.canonicalize_dtype(np.asarray(value).dtype)
+    return tuning_evidence.fingerprint(closed)
 
 
 def _identity(op: tokamax.Op) -> tokamax.Op:
@@ -1388,44 +1316,8 @@ def _live_bucket(op: KernelOp, keyed: tokamax.BoundArguments) -> tokamax.BoundAr
     return tokamax.BoundArguments(op, keyed.arguments) if keyed.op is not op else keyed
 
 
-class _Admission(NamedTuple):
-    """A tile-sensitive call's eligible programs at its bucket, observed in the live trace. Only an
-    opt-in measuring trace holds executable jaxprs, for replay without re-running its Python hooks."""
-    programs: dict[Hashable, str]
-    derived: Hashable
-    graphs: dict[Hashable, jax_core.Jaxpr]
-
-
-def _candidate_program(op, bucket, config):
-    configured = op.replace(config=config)
-    specs, fill = programs.holes((bucket.args, bucket.kwargs), lambda x: isinstance(x, jax.ShapeDtypeStruct))
-
-    def run(*arrays):
-        args, kwargs = fill(list(arrays))
-        return configured(*args, **kwargs)
-
-    with _cache.KERNEL_SEEN(None):
-        # Trace the complete configured launch, including rewalks, deferred hooks and pulled products,
-        # not merely the hook's nominal tile or the name carried by its kernel.
-        return jax.make_jaxpr(report.reversed_run(run) if op.pulled else run)(*specs)
-
-
-def _admission(op, keyed, own, *, measure: bool) -> _Admission | None:
-    if not op.candidate_dependent():
-        return None
-    bucket = _live_bucket(op, keyed)
-    digests, graphs = {}, {}
-    for config in bucket.autotuning_configs:
-        if op.pinnable(own, config):
-            closed = _candidate_program(op, bucket, config)
-            digests[config] = _program_digest(closed)
-            if (measure and not any(isinstance(x, jax.core.Tracer) for x in closed.consts)
-                    and _timeable(op, bucket, config)):
-                graphs[config] = closed
-    return _Admission(digests, bucket.heuristics_config, graphs)
-
-
-def _pick(op: KernelOp, keyed: tokamax.BoundArguments) -> Timings | None:
+def _pick(op: KernelOp, keyed: tokamax.BoundArguments, admission: tuning_evidence.Admission | None = None
+          ) -> Timings | None:
     """Look up the persisted key, admitting its pick only in the live call's space at those shapes."""
     stored = keyed.cached_autotuning_data
     if not isinstance(stored, Timings):
@@ -1433,11 +1325,17 @@ def _pick(op: KernelOp, keyed: tokamax.BoundArguments) -> Timings | None:
     bucket = _live_bucket(op, keyed)
     if not op.candidate_dependent():
         return stored if stored.fastest_config in bucket.autotuning_configs else None
-    ordered = sorted(stored.prune_errors().items(), key=lambda item: item[1].median_evaluation_time_ms)
+    ordered = sorted(stored.prune_errors().items(), key=lambda timed: timed[1].median_evaluation_time_ms)
     for config, timing in ordered:
         digest = timing.metadata.get("program")
-        if digest is not None and config in bucket.autotuning_configs and (
-                digest == _program_digest(_candidate_program(op, bucket, config))):
+        if digest is None:
+            continue
+        if admission is not None:
+            matches = admission.programs.get(config) == digest
+        else:
+            matches = (config in bucket.autotuning_configs and
+                       digest == tuning_evidence.fingerprint(tuning_evidence.candidate(op, bucket, config)))
+        if matches:
             return Timings({config: timing})
     return None
 
@@ -1536,7 +1434,7 @@ def _measurable(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observ
 def _timeable_at(call: Observed, config: Hashable) -> bool:
     """`_timeable` of `call`'s keyed launch at its placement."""
     if call.admission is not None:
-        return config in call.admission.graphs
+        return tuning_evidence.replay(call.admission.programs[config]) is not None
     with _placed_in(call.placed):
         return _timeable(call.op, _live_bucket(call.op, call.keyed), config)
 
@@ -1568,7 +1466,10 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         # none of).
         timed = report.reversed_run(run) if op.pulled else run
         if admission is not None:
-            timed = jax_core.jaxpr_as_fun(admission.graphs[config])
+            graph = tuning_evidence.replay(admission.programs[config])
+            if graph is None:
+                raise RuntimeError("a candidate measurement needs its captured program")
+            timed = jax_core.jaxpr_as_fun(graph)
 
         def launched(arrays):
             return timed(*arrays)
@@ -1598,6 +1499,13 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
             for config, future in futures.items():
                 try:
                     executable, lowering, compiling = future.result()
+                    # Judge the actual replay executable, not a certification at a different shape or
+                    # a queued verdict from the enclosing capture. Never time a spilling candidate.
+                    if admission is not None and jax.default_backend() == "gpu":
+                        refused = [b.kernel for b in assembled.binaries(executable) if b.refused]
+                        if refused:
+                            timings[config] = ValueError(f"candidate binaries refused: {refused}")
+                            continue
                     runs = [device.behind(executable, flush, arrays) for _ in range(REPEATS)]
                 except jax.errors.JaxRuntimeError as error:
                     if not _resource_exhausted(error):
@@ -1612,8 +1520,8 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                 read[config] = runs, lowering, compiling
     except CuptiHeld as error:
         return Timings(dict.fromkeys(configs, error))
-    programs = {} if admission is None else admission.programs
-    return Timings({**timings, **_benchmarks(read, programs)})
+    evidence = {} if admission is None else admission.programs
+    return Timings({**timings, **_benchmarks(read, evidence)})
 
 
 def _benchmarks(read: Mapping, programs: Mapping) -> dict[Hashable, tokamax.BenchmarkData]:
@@ -1622,7 +1530,8 @@ def _benchmarks(read: Mapping, programs: Mapping) -> dict[Hashable, tokamax.Benc
     return {config: tokamax.BenchmarkData(compile_time_ms=compiling, lower_time_ms=lowering,
                                           metadata={"kernels": sorted({kernel.name for run in runs
                                                                        for kernel in run}),
-                                                    **({"program": programs[config]} if config in programs else {})},
+                                                    **({"program": programs[config]}
+                                                       if config in programs else {})},
                                           evaluation_times_ms=tuple(sum(kernel.milliseconds for kernel in run)
                                                                     for run in runs))
             for config, (runs, lowering, compiling) in read.items()}
@@ -1922,7 +1831,7 @@ class Observed(NamedTuple):
     arguments: tokamax.BoundArguments
     digest: str | None
     placed: Placement
-    admission: _Admission | None = None
+    admission: tuning_evidence.Admission | None = None
 
     @property
     def launch(self) -> Launch:
@@ -1988,9 +1897,7 @@ class Seen(list[Observed]):
         for observed in self:
             shaped = tokamax.BoundArguments(observed.arguments.op, {
                 name: shapes(value) for name, value in observed.arguments.arguments.items()})
-            admission = observed.admission
-            kept.append(observed._replace(arguments=shaped, admission=None if admission is None else
-                                          admission._replace(graphs={})))
+            kept.append(observed._replace(arguments=shaped))
         return kept
 
 
@@ -1998,18 +1905,17 @@ class _Seen:
     """The launches a lowering traced under `seen` (`Seen`); hashed by identity, as
     `dew._cache.KERNEL_SEEN` keys on it."""
 
-    def __init__(self, measure: bool) -> None:
+    def __init__(self) -> None:
         self.found = Seen()
-        self.measure = measure
 
 
 @contextlib.contextmanager
-def seen(*, measure: bool = False) -> Iterator[Seen]:
+def seen() -> Iterator[Seen]:
     """Each kernel launch traced within whose config is read from picks, as it
     was observed (`Observed`: its op, keyed arguments, the config it took and
     where), recorded as it traces: a fresh collection each time, so a trace
     cached before traces again."""
-    collected = _Seen(measure)
+    collected = _Seen()
     with _cache.KERNEL_SEEN(collected):
         yield collected.found
 
@@ -2065,16 +1971,17 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> 
     is."""
     if not (generation.triton_runs() or _on_its_tpu()):
         return Tuned(lower(), None)
-    with reading():
+    measurer = _measurer(measure) if jax.process_index() == 0 else None
+    with reading(), tuning_evidence.measuring(None if measurer is None else measurer.target):
         tunes = _cache.KERNEL_TUNES.get_global()
-        with seen(measure=measure) as found:
+        with seen() as found:
             lowered = lower()
         reached = reach(found, lowered)
         # Every process the same reach before any returns or raises: one settles only beside its peers.
         _agreed_reach(reached)
         if measure and not reached.launches and reached.foreign:
             raise Untunable(reached.foreign)
-        _settle(reached.observed, measurer=_measurer(measure))
+        _settle(reached.observed, measurer=measurer)
         if _cache.KERNEL_TUNES.get_global() != tunes:
             # A config changed: the program lowered again, its reach its own.
             with seen() as found:
@@ -2208,8 +2115,8 @@ def _call_signature(observed: Observed) -> str:
                  for name, value in observed.keyed.arguments.items()}
     signature = _launch_json(tokamax.BoundArguments(observed.keyed.op, arguments))
     if observed.admission is not None:
-        signature["programs"] = sorted((json.dumps(encoded(c), sort_keys=True), digest)
-                                       for c, digest in observed.admission.programs.items())
+        signature["programs"] = {json.dumps(encoded(c), sort_keys=True): digest
+                                 for c, digest in observed.admission.programs.items()}
     return json.dumps(signature, sort_keys=True)
 
 
@@ -2228,7 +2135,8 @@ def _usable(timings: Timings, calls: Sequence[Observed]) -> Timings | None:
     there (`KernelOp.taken`), its config another than its peers'."""
     ran = timings.prune_errors()
     held = Timings({config: ran[config] for config in _takes(calls, list(ran))
-                    if all(call.admission is None or ran[config].metadata.get("program") == call.admission.programs[config]
+                    if all(call.admission is None or ran[config].metadata.get("program")
+                           == call.admission.programs[config]
                            for call in calls)})
     return held.prune() if held else None
 

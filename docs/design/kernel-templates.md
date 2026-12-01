@@ -207,6 +207,8 @@ A hook is a traced JAX callable plus typed parameters (HEAD, QUERY, KEY, TILE, R
 
 **A hook is read at one tile, not at each launch's (row 14179, open).** A launch calls its hook at its own tile, so two hooks whose programs agree at the fixed tile and differ at a launch's (one branching on its tile's extent) share that launch's certification, refusals, derivation, picks and kernel names. The program's compile stays the authority on acceptance (`report.kept`), so the harm is a needless refusal or a slower pick; no hook in the tree reads its tile's extent. Reading each hook at the tile its kernel calls it, process-independently and without a trace of its own, waits on the templates' hook calls passing through one call site.
 
+The lookup key alone does not authorize a timing for a Mosaic attention forward with an output hook. Opt-in tuning records the configured program at the candidate's actual tiles and precision in the timing metadata. A live call may reuse the timing only if the tile is legal there and the program matches. Records without that evidence remain readable, not usable for this call. This does not change the fixed-tile certification or derivation identities above.
+
 **Load contract per kind.** On sm90, loads belong to the producer warpgroup:
 - KEY and TILE ride the K stream's ring;
 - QUERY and OUTPUT load once per query tile;
