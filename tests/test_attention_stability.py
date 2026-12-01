@@ -944,12 +944,14 @@ def _hooks(query, extra) -> template.Hooks | None:
 
 
 def _cast(family: Family, draw: Callable[[int], tuple]) -> Callable[[int], tuple]:
-    """`draw` with its operands rounded to the family's dtype, the sinks fp32."""
+    """`draw` with its operands rounded to the family's dtype, the sinks fp32, on the host as its draws are
+    (`_normal`: a GPU tier prepare's compile-only GPU computes nothing)."""
     def cast(seed: int):
         query, key, value, extra, dout = draw(seed)
-        operands = (jnp.asarray(x, jnp.dtype(family.dtype)) for x in (query, key, value, dout))
-        query, key, value, dout = operands
-        return query, key, value, jax.tree.map(jnp.asarray, extra), dout
+        with ahead_on_the_host(wherever=True):
+            dtype = jnp.dtype(family.dtype)
+            query, key, value, dout = (jnp.asarray(x, dtype) for x in (query, key, value, dout))
+            return query, key, value, jax.tree.map(jnp.asarray, extra), dout
 
     return cast
 
