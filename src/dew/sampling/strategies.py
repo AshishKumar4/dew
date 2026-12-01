@@ -578,9 +578,11 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         worst = jnp.where(done.flag, jnp.min(done.score, axis=1, keepdims=True), DEAD)
         extending = carry.extending & jnp.any(live[:, :1] / jnp.power(reach, penalty) > worst,
                                 axis=-1, keepdims=True)
-        # The reparented rows' state is the step's own (row 14174, `_sample_rows`).
-        with donated_state():
-            state = ops.advance(state, selected, real)
+        # The reparented rows' state written apart: their gather made it a buffer of its own, so the next
+        # state takes the buffer the loop carries, which the gather has read; stepped in place on the gathered
+        # rows, the loop copied them back into its carry each step (row 14271). A scanned run's bank, whose
+        # layers' slices the scan writes into the gathered bank, still is.
+        state = ops.advance(state, selected, real)
         drawn = gather_positions(grown, forward).reshape(prompts * width, budget)
         scored = gather_positions(traced, forward).reshape(prompts * width, budget)
         # The three are None together, where the search asks for no boundaries.
