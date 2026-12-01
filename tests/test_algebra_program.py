@@ -2207,7 +2207,7 @@ def test_let_bound_stated_preserves_facts_order_precedence_and_symbols():
         assert terms.key(roots[0]) in second
         graph.check(eq(held_slot()).to(terms.Term.leaf(i64(0))))
         expected_bundle = terms.Term.bundle(Vec[terms.Term](terms.Term.leaf(i64(0))))
-        assert terms.key(graph.extract(slot_bundle)) == terms.key(expected_bundle)
+        graph.check(eq(slot_bundle).to(expected_bundle))
         assert graph.lookup_function_value(algebra.rules.shape(roots[0])) is not None
     # On an empty graph, caller actions win first-wins merges over region facts and pending explicit
     # `egg_fn` names are reserved before binder let names are allocated.

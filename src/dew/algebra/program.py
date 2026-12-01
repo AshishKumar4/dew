@@ -918,9 +918,9 @@ def graphed(region: terms.Region, graph: EGraph) -> tuple[terms.Term, list[terms
     term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along one axis, which
     literals are powers of two or one, the primitives a stable rule writes): its roots bundled and the roots,
     the facts saturated."""
-    roots = region.roots()
+    roots: list[terms.Term] = region.roots()
     bound = stated(graph, region)
-    bound_roots = [bound.get(terms.key(root), root) for root in roots]
+    bound_roots = [bound[named] if (named := terms.key(root)) in bound else root for root in roots]
     bundle = terms.Term.bundle(Vec[terms.Term](*bound_roots) if bound_roots else Vec[terms.Term].empty())
     graph.register(bundle)
     graph.run(rules.FACTS.saturate())

@@ -17,7 +17,7 @@ from egglog.declarations import (
     is_callable_decl_constructor,
 )
 from egglog.egraph import Action, to_runtime_expr
-from egglog.egraph_state import _collect_explicit_backend_names
+from egglog.egraph_state import _collect_explicit_backend_names, span
 from egglog.runtime import RuntimeClass, RuntimeExpr, RuntimeFunction
 
 from dew.algebra.terms import Term, declarations
@@ -69,15 +69,13 @@ def _reserve_name(occupied: set[str], name: str) -> None:
 
 def _occupied_names(graph: EGraph, pending: Iterable[ActionLike]) -> set[str]:
     """Symbol names registered on `graph` or declared/bound by `pending` actions in the current batch."""
-    state = graph._state
-    occupied: set[str] = set(state.pending_let_names)
-    occupied.update(state.egg_fn_to_callable_refs)
-    occupied.update(state.egg_sort_to_type_ref)
-    occupied.update(state.cost_table_names.values())
-    occupied.update(state._explicit_backend_names)
-    for decl, egg_expr in state.expr_to_egg_cache.items():
-        if isinstance(decl, LetRefDecl) and isinstance(egg_expr, bindings.Var):
-            _reserve_name(occupied, egg_expr.name)
+    occupied: set[str] = set()
+    for output in graph._egraph.run_program(bindings.PrintSize(span(), None)):
+        if isinstance(output, bindings.PrintAllFunctionsSize):
+            for fn_name, _ in output.sizes:
+                _reserve_name(occupied, fn_name)
+    for backend_name in _collect_explicit_backend_names(graph.__egg_decls__):
+        _reserve_name(occupied, backend_name)
     for entry in pending:
         if isinstance(entry, Action) and isinstance(entry.action, LetDecl):
             _reserve_name(occupied, entry.action.name)
