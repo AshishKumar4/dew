@@ -85,8 +85,14 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     def _spec(operand):
         return jax.ShapeDtypeStruct(jnp.shape(operand), jnp.result_type(operand))
 
-    bank_spec = jax.tree.unflatten(jax.tree.structure(weights),
-                                   [grouped_spec(words), jax.ShapeDtypeStruct((), jnp.float32)])
+    # The bank planned and run alike: the call's own static fields (its form, its format) over its leaves, its
+    # tree's structure alone held (a rule closing over the bank's words would fingerprint them on the host).
+    structure = jax.tree.structure(weights)
+
+    def bank(words, scale):
+        return jax.tree.unflatten(structure, [words, scale])
+
+    bank_spec = bank(grouped_spec(words), jax.ShapeDtypeStruct((), jnp.float32))
     bound = launch.bind(jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), bank_spec, _spec(sizes), (), (),
                         None, None, None, out_dtype="float32", trans_rhs=False, interpret=interpret_on_cpu,
                         dense=dense, exact_sums=False)
@@ -101,8 +107,7 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     codes = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), group_sizes)
     if mosaic:
         one = jnp.ones((), jnp.float32)
-        rules = gemm._packed_weight_rules(launch, lambda w: TernaryWeights(w, one, weights.form),
-                                          interpret_on_cpu, dense=dense)
+        rules = gemm._packed_weight_rules(launch, lambda w: bank(w, one), interpret_on_cpu, dense=dense)
         product = contracted("test_a_ternary_weight_product_holds_every_order")(
             generation.linear_tangent(*rules, live_cotangents=True, kind=KernelGlue()))
         operands = (words, sizes)
