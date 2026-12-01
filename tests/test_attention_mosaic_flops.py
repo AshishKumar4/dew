@@ -172,3 +172,42 @@ def test_an_fp32_forwards_launch_states_its_logical_calls_walk_and_model():
     parts = product.bf16_part_count(accurate=True)
     assert model == model_fp32 == 2 * rows * heads * (tokens * (tokens + 1) // 2) * 2 * width
     assert hardware_fp32 == len(product.terms(parts, parts)) * hardware
+
+
+@pytest.mark.parametrize(("generation_name", "pinned", "added"), [
+    ("sm100", "placed", 1),
+    ("sm90", attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA), 2)],
+    ids=["b200-placed", "h100"])
+def test_a_fused_backwards_reduced_dq_grows_with_the_tiles_its_walk_takes(generation_name, pinned, added):
+    """The fused backward's dQ added by TMA reductions: its launch's reduced bytes (`Work.bulk_reductions`,
+    counted from its kernel's emission) one fp32 tile of 64 queries a walked step a key block of 128 (a
+    B200's placed walk's one block a program, its reducer warps' adds; an H100's two consumers each its own
+    64 keys'), over a full call of 256 and of 512 tokens, four heads 64 wide (each its own
+    keys, so dK and dV are stored, not added): the bytes grow with the tiles the walk takes (row 14303: the
+    placed reducer's loop counted its adds once a program, whatever its walk took)."""
+    from test_attention_placed import KEYS_TILES
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import emission
+
+    config = KEYS_TILES["fused"] if pinned == "placed" else pinned
+    width, heads = 64, 4
+
+    def reduced(tokens: int) -> float:
+        spans = template.spans(tokens, tokens, 1)
+        query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
+        with generation.assumed(generation_name), _pinned(backward=config):
+            residuals = tuple(jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
+                q, k, v, spans, residuals=template.Kept.SPLIT), query, query, query)[1:])
+            traced = jax.make_jaxpr(lambda q, d, r: attention_mosaic.backward(
+                q, q, q, spans, None, d, residuals=r, accurate=False))(query, query, residuals)
+        works = [work for equation in programs.equations(traced.jaxpr)
+                 if equation.primitive in programs.NATIVE_KERNELS
+                 and (work := emission.work_of(equation)) is not None]
+        assert works
+        return sum(work.bulk_reductions for work in works)
+
+    for tokens in (256, 512):
+        blocks, steps = heads * tokens // 128, tokens // 64
+        assert reduced(tokens) == blocks * steps * added * 64 * width * 4, tokens
+

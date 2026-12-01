@@ -53,6 +53,7 @@ import test_decode_attention as decode
 import test_kernels as kernels
 import test_local_attention as local
 import test_merged
+from generation_support import here
 from gpu_flow import (
     BF16_PRODUCTS,
     Cell,
@@ -148,7 +149,9 @@ def test_the_attention_kernels_run_on_this_gpu(part):
                                         ("a key bias", (1, 2048), 8),
                                         ("a tile of the logits over grouped heads", (2048, 2048), 2))),
         Cell("a dropping route call on a GPU runs finite",
-             dropout.a_dropping_route_call_on_a_gpu_runs_finite),
+             dropout.a_dropping_route_call_on_a_gpu_runs_finite,
+             at_run="no check-1 site: one route call run and its output's finiteness asserted, which a "
+                    "prepare's compile-only GPU cannot run"),
         *(Cell(f"a decode step's sinks take their gradient and tangent through the dispatch: {name}",
                functools.partial(
                    decode.a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch, softcap))
@@ -274,9 +277,15 @@ def mosaic_cells() -> list[Cell]:
         *cells_of(mosaic.the_forward_runs_back_to_back_at_128_key_tiles_on_a_b200, "sm100",
                   fault=lambda: "row 5671's wedge: a consumer's tensor-core barrier committed again before "
                                 "a lagging warp saw its phase"),
-        *cells_of(_mma_sync_fused_32x32_backward_is_on_par_on_an_a100, "sm80",
-                  fault=lambda: "row 5272 / 11964: 32x32 mma.sync fused backward native qualification at "
-                                "width 128"),
+        # Its kernels chosen as an A100's (plain mma.sync): on an A100 its prepare compiles them; run
+        # natively on a newer GPU, whose prepare compiles for its own generation's bundles (no plain
+        # mma.sync among them), its run compiles them.
+        *(cell if here() == cell.generation else dataclasses.replace(
+            cell, at_run=f"the A100 path run natively on {here()}: its kernels chosen as sm80, compiled for "
+                         "this device at its run")
+          for cell in cells_of(_mma_sync_fused_32x32_backward_is_on_par_on_an_a100, "sm80",
+                               fault=lambda: "row 5272 / 11964: 32x32 mma.sync fused backward native "
+                                             "qualification at width 128")),
         *cells_of(_flash_inference_forward_is_on_par_on_an_a100, "sm80",
                   fault=lambda: "rows 13288 / 13319: FlashAttention-2's forward, flash_inference's "
                                 "undifferentiated arm, native at the A100 cell's shape"),
@@ -323,7 +332,7 @@ def _flash_inference_forward_is_on_par_on_an_a100():
     matrix's cell (attention_kernels_matrix)."""
     import tier_wire
     from attention_matrix import SEEDS
-    from attention_oracle import attention_terms, kept
+    from attention_oracle import kept, traced_attention_terms
     from reference_error import assert_as_exact, equations
 
     from dew.nn.attention import scaled_dot_product_attention
@@ -342,7 +351,8 @@ def _flash_inference_forward_is_on_par_on_an_a100():
                   for stream in streams[1:]))
 
     def terms(query, key, value):
-        return attention_terms(query, key, value, np.zeros(np.shape(query)), keep)[0]
+        # A program (`traced_attention_terms`), which a GPU tier's prepare compiles ahead.
+        return traced_attention_terms(query, key, value, jnp.zeros_like(query), keep)[0]
 
     if not tier_wire.preparing():
         # The call's launch, traced at the draw's shapes alone, in the GPU's run: a prepare's compile-only

@@ -1054,6 +1054,10 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
                   "block_k": config.block_k,
                   "accurate": self.accurate, "interpret": interpret}
         spans = start, end, query_ids, key_ids, score_params
+        # The spans' block map at the tiles, one for both launches: the dQ launch's key blocks a query
+        # block, the dK/dV launch's query blocks a key block.
+        shared["blocks"] = block_map(KeySpans(start, end, query_ids, key_ids, key.shape[1]), config.block_q,
+                                     config.block_k)
         sums = (others, own, others_total, forward_total) if self.split else None
         dq_out = _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index,
                             anchor_value, shift, sums, *spans, warps=config.dq_warps,
@@ -1180,17 +1184,16 @@ def _per_row(query: jax.Array, param: jax.Array) -> outputs.Output:
                           *(outputs.axis(param, index) for index in range(2, param.ndim)))
 
 
-def _geometry(query, key, value, start, end, query_ids, key_ids, block_q: int, block_k: int):
-    """A backward launch's sizes (rows, padded queries, query heads, widths, padded keys, a key head's
-    group) and the spans' block map at its tiles."""
+def _geometry(query, key, value):
+    """A backward launch's sizes: rows, padded queries, query heads, widths, padded keys, a key head's
+    group."""
     batch, queries, heads, width = query.shape
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
-    blocks = block_map(KeySpans(start, end, query_ids, key_ids, keys), block_q, block_k)
-    return batch, queries, heads, width, keys, value_width, heads // kv_heads, blocks
+    return batch, queries, heads, width, keys, value_width, heads // kv_heads
 
 
 def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
-               sums, start, end, query_ids, key_ids, score_params, *, score_mod,
+               sums, start, end, query_ids, key_ids, score_params, *, blocks, score_mod,
                score_kinds: tuple[Kind, ...], scale: float, prescale: float, grad_scale: float,
                how: algebra.Recompute, block_q: int, block_k: int, warps: int, stages: int, accurate: bool,
                interpret: bool) -> tuple[jax.Array, ...]:
@@ -1207,8 +1210,7 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
     partials) and query (`[B, H, Qp]`) parameters."""
     from jax.experimental.pallas import triton as plgpu
 
-    batch, queries, heads, width, keys, value_width, group, blocks = _geometry(
-        query, key, value, start, end, query_ids, key_ids, block_q, block_k)
+    batch, queries, heads, width, keys, value_width, group = _geometry(query, key, value)
     bounds = jnp.stack([blocks.lo, blocks.hi], axis=-1).astype(jnp.int32)
     ids = query_ids is not None
     per_query = pl.BlockSpec((None, block_q), lambda i, b, h: (b, i))
@@ -1261,7 +1263,7 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, start, end, query_ids,
-                key_ids, score_params, *, score_mod, score_kinds: tuple[Kind, ...], scale: float,
+                key_ids, score_params, *, blocks, score_mod, score_kinds: tuple[Kind, ...], scale: float,
                 prescale: float, grad_scale: float, how: algebra.Recompute, block_q: int, block_k: int,
                 warps: int, stages: int, accurate: bool, interpret: bool) -> tuple[jax.Array, ...]:
     """The backward's dK/dV launch over padded operands: a program per key block and query head walks the
@@ -1272,8 +1274,7 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     (`[B, H, Qp, Kp]`) parameters."""
     from jax.experimental.pallas import triton as plgpu
 
-    batch, queries, heads, width, keys, value_width, group, blocks = _geometry(
-        query, key, value, start, end, query_ids, key_ids, block_q, block_k)
+    batch, queries, heads, width, keys, value_width, group = _geometry(query, key, value)
     ranges = jnp.stack([blocks.q_lo, blocks.q_hi], axis=-1).astype(jnp.int32)
     ids = query_ids is not None
     whole_queries = pl.BlockSpec((None, queries), lambda j, b, h: (b, 0))

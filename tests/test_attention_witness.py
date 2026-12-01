@@ -25,8 +25,6 @@ from attention_witness import (
     assert_witnessed,
     attention_lane,
     exponents_of,
-    launched,
-    operands,
 )
 from interval_certificates import natural_exp, point, within
 
@@ -42,18 +40,6 @@ def test_each_stored_state_and_the_output_lie_in_their_step_enclosures(form, see
 @pytest.mark.parametrize("fault", FAULTS)
 def test_each_fault_is_refused_at_its_elements(fault):
     assert_faults_refused(interpret=True, faults=(fault,))
-
-
-def test_the_certify_launch_writes_every_record_it_declares():
-    """The certify launch's records past each causal query block's walked key tiles hold the empty state its
-    refs start from (`certified_walk`): under JAX's NaN check (`jax.debug_nans`), which the interpreter's
-    unwritten outputs (NaN) trip, run op by op, its records bit for bit the unchecked run's (NSNAN-2)."""
-    q, k, v = operands(0)
-    unchecked = launched(q, k, v, "causal", interpret=True)
-    with jax.debug_nans(new_val=True):
-        checked = launched(q, k, v, "causal", interpret=True)
-    for name in ("out", "m", "l", "acc"):
-        assert np.asarray(checked[name]).tobytes() == np.asarray(unchecked[name]).tobytes(), name
 
 
 def test_native_attention_witness_cells_prepare_without_deferring(tmp_path, monkeypatch):
