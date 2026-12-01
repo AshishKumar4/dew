@@ -758,14 +758,22 @@ def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Wr
             # elements (a square's transpose's copy back).
             or state(viewed(instructions[put.operand_ids[0]])) != element):
         return None
-    # The row each step writes, its other starts clamped to 0 as it is whole: the counter itself, never one
-    # passed through another op (a bitcast to a signed type of its width takes a large count negative).
-    index = outside(instructions[put.operand_ids[2]])
+    # The row each step writes, its other starts clamped to 0 as it is whole: the counter itself, or a copy
+    # of it (XLA:GPU's scan writes its forward's stacks at a copy of the counter: a 4B start's 26.7 GiB of
+    # them read in no rung's scope, every remat priced to free nothing), never one passed through another op
+    # (a bitcast to a signed type of its width takes a large count negative).
+    def counted(instruction):
+        instruction = outside(instruction)
+        while instruction.opcode == "copy":
+            instruction = outside(instructions[instruction.operand_ids[0]])
+        return instruction
+
+    index = counted(instructions[put.operand_ids[2]])
     if index.opcode == "subtract":
-        last = outside(instructions[index.operand_ids[0]])
+        last = counted(instructions[index.operand_ids[0]])
         if last.opcode != "constant" or _scalar(last) != rows - 1:
             return None
-        index = outside(instructions[index.operand_ids[1]])
+        index = counted(instructions[index.operand_ids[1]])
     if state(index) != counter:
         return None
     initial = instructions[loop.operand_ids[0]]

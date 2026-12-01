@@ -520,6 +520,18 @@ def test_a_stack_defined_at_its_loop_is_named_by_the_row_its_body_writes(outside
     assert live[("hidden",)] == "jit(f)/jvp(g)/dew_rung/hidden"
 
 
+def test_a_stack_written_at_a_copy_of_its_counter_is_named_by_the_row_its_body_writes():
+    """A scan's stack its body writes at a copy of the loop's counter, as XLA:GPU's scan writes its forward's
+    stacks, is named and scoped by the row it writes, as one written at the counter itself is (a 4B start's
+    26.7 GiB of them read unnamed, outside every rung's scope, so no remat was priced to free them)."""
+    text = _LOOP.replace("STEPS", "4")
+    written = "  written = f32[4,2]{1,0} fusion(stack, hidden, i)"
+    assert written in text
+    copied = "  copied = s32[] copy(i)\n" + written.replace("hidden, i)", "hidden, copied)")
+    text = text.replace(written, copied)
+    assert _defined_at_loop(text, (0,)) == {("hidden",): "jit(f)/jvp(g)/dew_rung/hidden"}
+
+
 def test_a_stack_written_from_a_kept_call_is_named_by_its_nearest_name_and_made_by_its_scoped_producer():
     """A scan's stack the loop defines, its row a call XLA kept returning a call that names it ("outer")
     around a producer naming it otherwise ("inner"), is named by the nearest name, and made by the first op
