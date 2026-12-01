@@ -100,17 +100,14 @@ class Emitted:
 
     def ended(self, unit: Callable[[Work], float], steps: float, programs: int) -> float:
         """Its `programs`' walks' end trips in `unit` (`Role.endings`), each program walking a walking
-        warpgroup's share of `steps` (its proven steps', `Role.proven`, else an equal one), each loop its
-        segment's share of them, its trips as the loop marks them (`Ending.trips`): a program of two trips
-        or more its first and last trips' (`ends`), of one its one trip's (`only`), of none none; at a
-        share between, the programs of the counts about it in proportion (row 14298: both ends'
-        corrections taken from a program's one step, a walk of one trip a program priced below its one
-        trip's work, below none)."""
+        warpgroup's equal share of `steps` (`read`'s), each loop its segment's share of them, its trips as
+        the loop marks them (`Ending.trips`): a program of two trips or more its first and last trips'
+        (`ends`), of one its one trip's (`only`), of none none; at a share between, the programs of the
+        counts about it in proportion (row 14298: both ends' corrections taken from a program's one step, a
+        walk of one trip a program priced below its one trip's work, below none)."""
         if not (self.walking and programs):
             return 0.0
-        walking = [role for role, step in zip(self.roles, self.stepped, strict=True) if step is not None]
-        counts = [role.proven for role in walking if role.proven is not None]
-        total = sum(counts) if len(counts) == len(walking) else 0
+        each = steps / (programs * self.walking)
 
         def corrected(role: Role, ending: "Ending | Choice") -> float:
             if isinstance(ending, Choice):
@@ -120,9 +117,6 @@ class Emitted:
                         - ending.combined(held))
             # A loop's steps a program: its segment's share of its walk's (a causal walk's masked tiles, one
             # trip a program where its whole ones walk many: Train 1536's review, F3), else the walk's.
-            # Its role's steps a program: its proven share of `steps` (`Role.proven`), else an equal one.
-            each = steps / programs * (role.proven / total if total and role.proven is not None
-                                       else 1 / self.walking)
             walked, segments = each, self.segments
             loops = len(role.walks) // len(segments) if segments else 0
             if segments and loops and ending.walk is not None:
@@ -150,21 +144,27 @@ class Emitted:
                 + of(self.tiled) * tiles)
 
     def _walked(self, of: Callable[[Work], float], steps: float, programs: int) -> float:
-        """A launch's walks' reads in `of`, its walking warpgroups' `steps` together (`cost.Stated`): each
-        warpgroup's reads a step its own steps' times, the steps its count proves a program of it walks
-        (`Role.proven`), its share of `steps` where it proves every one's; else the proven steps' reads
-        and the rest of `steps` at the least a step any other reads, the least any split of them reads
-        (Train 1536's review, F1: an equal split read a 512-byte row one role copied, one step of four,
-        twice)."""
-        stepped = [(role, step) for role, step in zip(self.roles, self.stepped, strict=True)
-                   if step is not None]
-        known = [(of(step), role.proven) for role, step in stepped if role.proven is not None]
-        rest = [of(step) for role, step in stepped if role.proven is None]
+        """A launch's walks' reads in `of`, its walking warpgroups' `steps` together (`cost.Stated`): a
+        warpgroup whose every walk its count proves a program walks (`Role.proven`) reads each walk's reads
+        a step at that walk's steps; where every walking warpgroup's are proven, their reads at their share of
+        `steps`; else the rest of `steps` at the least a step any other warpgroup reads (`stepped`, its
+        loops' mean), the least any split of them reads (Train 1536's review, F1: an equal split read a
+        512-byte row one role copied, one step of four, twice)."""
+        known, rest = [], []
+        for role, step in zip(self.roles, self.stepped, strict=True):
+            counts = [count for count in role.proven if count is not None]
+            if step is None:
+                continue
+            if role.proven and len(counts) == len(role.walks):
+                known.append((sum(of(walk) * count for walk, count in zip(role.walks, counts, strict=True)),
+                              sum(counts)))
+            else:
+                rest.append(of(step))
         proven = sum(count for _, count in known)
-        if stepped and not rest and proven > 0:
-            return steps * sum(read * count for read, count in known) / proven
+        if known and not rest and proven > 0:
+            return steps * sum(read for read, _ in known) / proven
         left = max(0.0, steps - proven * programs)
-        return sum(read * count for read, count in known) * programs + (min(rest) * left if rest else 0.0)
+        return sum(read for read, _ in known) * programs + (min(rest) * left if rest else 0.0)
 
     def paths(self, steps: float, tiles: float = 1) -> tuple[Chain, ...]:
         """A program's dependent paths: each warpgroup's work outside its walks followed by a tile's work
@@ -255,9 +255,10 @@ class Role:
     streamed: Work = dataclasses.field(default_factory=Work)
     """One step of the stream it loads its consumers' rings by (`derivatives.Streamed` marks, a producer's
     `rings.streamed`), its loads' reads and control a step (`Emitted.streams`)."""
-    proven: float | None = None
-    """The steps a program of it walks, where its count proves them (`emission._proven`: every walk a range
-    of concrete bounds stepped by one, each trip marking alike); None where it does not."""
+    proven: tuple[float | None, ...] = ()
+    """The steps a program of it walks each of its walks (`walks`, alike in order) where its count proves
+    them (`emission._proven`: a range of concrete bounds from zero stepped by one, every trip marking the
+    same steps exactly), None where it does not (`Emitted._walked`)."""
 
     @property
     def ends(self) -> Work:
