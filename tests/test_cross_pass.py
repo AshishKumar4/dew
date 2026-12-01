@@ -640,7 +640,9 @@ def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes(w
     memory past its arguments grows from three passes to seven by no more than a message-free loop's growth
     plus the added passes' saved banks, rather than holding deferred fp32 merge intermediates or un-summed
     bank cotangents live across its passes (row 11713); so too where the step watches its MLPs. Each a cell
-    of its own (row 11902: their six compiles in one cell took 360 s)."""
+    of its own (row 11902: their six compiles in one cell took 360 s), its loop two layers of a block each,
+    two blocks as four layers of two are, each pass's body half theirs to compile (row 13685: four layers'
+    four compiles took 400 s a cell on armada)."""
     from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH, STEP_LAYOUT
     from token_support import token_rows
 
@@ -653,14 +655,14 @@ def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes(w
     from dew.training.inspection import Inspection
 
     devices = 2
-    spec = CrossPass(block_size=2, rank=64)
+    spec = CrossPass(block_size=1, rank=64)
 
     def live_past_args(steps: int, messages: CrossPass | None, inspection=None) -> int:
         model = CausalTransformer(
-            vocab_size=512, emb_features=MIXER_WIDTH, num_layers=4, num_heads=8, head_dim=MIXER_HEAD,
+            vocab_size=512, emb_features=MIXER_WIDTH, num_layers=2, num_heads=8, head_dim=MIXER_HEAD,
             mlp_features=4 * MIXER_WIDTH, max_seq_len=MIXER_LENGTH, dtype="bfloat16",
             remat=REMAT_POLICIES["full"],
-            loop=Loop(steps, step_norm=False, layers=(0, 4), exit_gate=True, messages=messages))
+            loop=Loop(steps, step_norm=False, layers=(0, 2), exit_gate=True, messages=messages))
         trainer = Trainer(LMObjective(model, MIXER_LENGTH, exit_entropy=0.1),
                           OptimConfig(optimizer=AdamW(), lr=1e-3).build(None),
                           key=jax.random.key(0),
