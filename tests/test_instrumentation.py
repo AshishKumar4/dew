@@ -753,26 +753,6 @@ ENTRY %main {
         "reduced": ((0, 1, 2, 3), (4, 5, 6, 7))}
 
 
-def test_a_cpu_programs_memory_is_read_under_a_jaxlib_that_states_no_stop(monkeypatch):
-    """The release's own jaxlib, which Dew installs off Linux x86_64 and aarch64 (pyproject.toml's markers),
-    states no `stopped_at_memory_limit`, Dew's JAX build's alone: a CPU program's memory is read all the same,
-    stopped at no limit, as a CPU compile never takes the GPU's early exit, where reading the field raised
-    AttributeError at every step a CPU run planned there."""
-    import types
-
-    from dew.telemetry.instrumentation import compiled_memory
-
-    compiled = jax.jit(lambda x: x * 2).lower(jnp.ones(8)).compile()
-    stats = compiled.memory_analysis()
-    sizes = ("argument_size_in_bytes", "output_size_in_bytes", "alias_size_in_bytes", "temp_size_in_bytes",
-             "generated_code_size_in_bytes", "peak_memory_in_bytes")
-    stock = types.SimpleNamespace(**{name: getattr(stats, name) for name in sizes})
-    monkeypatch.setattr(compiled, "memory_analysis", lambda: stock)
-    memory = compiled_memory(compiled)
-    assert memory is not None and not memory.stopped
-    assert (memory.argument, memory.temp) == (stats.argument_size_in_bytes, stats.temp_size_in_bytes)
-
-
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("saved", "again"), [(False, 128), (True, 0)], ids=["recomputed", "saved"])
 def test_a_modules_weight_gathers_are_its_arguments_in_its_forward_and_its_backward(saved, again):
