@@ -1695,9 +1695,10 @@ class FitSearch[LossT, EffectsT]:
         return None, jumped
 
     def tiled(self, candidate: Candidate | None) -> Tiled | None:
-        """What a head tiled holds as priced off `candidate`'s schedule: by the product its head took as it
-        traced (`Candidate.head_product`); None, its tile priced by none, where the objective tiles no head
-        or the trace stated no one product (no table, two, or none observed)."""
+        """What a head tiled holds at the split `candidate`'s step was lowered at: by the product its head
+        took as it traced (`Candidate.head_product`); None, its tile priced by none, where the objective tiles
+        no head, no step was lowered there, or its trace stated no one product (no table, two, or none
+        observed)."""
         if (not isinstance(self.objective, HeadedObjective) or candidate is None
                 or candidate.head_product is None):
             return None
@@ -1954,12 +1955,13 @@ class FitSearch[LossT, EffectsT]:
         # Each place and split read as fitting, by the quote that clears its shortfall most: what it frees,
         # the split the start missed at whose profile priced it, and what the start was short by there.
         quotes: dict[tuple[int, int], tuple[int, int, int]] = {}
+        # A tile priced by the product the head takes at the split it is priced for, as that split's step
+        # traced (trains 1580 and 1582: one product kept for the search, then the profile's own split's,
+        # priced a finer split's tile by another's); none where that split's trace states none.
+        tiled_at = {finer: self.tiled(self.lowered.get((finer, begun))) for finer in candidates}
         for split, profile in profiles.items():
             short = self.shortfall_at(begun, split)
             candidate = self.lowered.get((split, begun))
-            # A tile priced by the product the head took in this profile's own trace (train 1580: one
-            # product kept for the search priced every split's profile by whichever traced last).
-            tiled = self.tiled(candidate)
             # The copies' bank is no temporary, which the shortfall's units scale (`MemoryMiss.shortfall`).
             bank = (0 if candidate is None or candidate.prepared.compute is None
                     else placed_bytes(candidate.prepared.compute) // self.factor)
@@ -1968,7 +1970,7 @@ class FitSearch[LossT, EffectsT]:
                      if finer >= split and finer % split == 0]
             for at, place in enumerate(places):
                 for index, ratio in finer:
-                    frees = priced(place, start, profile, bank, tiled, ratio)
+                    frees = priced(place, start, profile, bank, tiled_at[candidates[index]], ratio)
                     held = quotes.get((at, index))
                     if (short is not None and frees is not None and frees >= short
                             and (held is None or frees - short > held[0] - held[2])):
