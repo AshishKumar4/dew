@@ -103,7 +103,8 @@ DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_R
 the delta rule's three."""
 
 
-RECOMPUTED: contextvars.ContextVar[tuple[str, ...] | None] = contextvars.ContextVar("recomputed", default=None)
+RECOMPUTED: contextvars.ContextVar[tuple[str, ...] | None] = contextvars.ContextVar(
+    "recomputed", default=None)
 """The residuals a decoder block's remat rung has the layers that compute them recompute, the block
 keeping every other (`dew.nn.backbones.decoder_block.RematPolicy.recompute`): a delta rule traced
 inside recomputes its memory in its backward where this names 'delta_memory'
