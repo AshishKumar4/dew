@@ -54,9 +54,12 @@ def rendered(value: JSON, policy: Render, specials: Specials, values: Values | N
     """`value` as a segment writes it: `question`, a question layout's text (`render`) without the
     marker's text; `compact`, a joint row's sorted compact JSON; `entry`, a release's entry (a string
     stripped, any other value indented JSON, None nothing); `state`, a release's state (a string as
-    it is, any other value indented JSON, None nothing). `values` first (`Values`): an empty value as
-    its substitute, a list of more entries than it indexes as one indexed line each, each entry
-    written by `policy`."""
+    it is, any other value indented JSON, None nothing); and as fastino GLiDE's prompt writes them:
+    `json`, its state (a string as it is, any other value JSON, `render`); `plain`, an option's description
+    (`json`'s, None and the empty string nothing); `fields`, its instructions (an object a `key: value`
+    line each, a value not a string as JSON, None nothing, any other value as `render` writes it); `text`,
+    a score's level (Python's `str` of it). `values` first (`Values`): an empty value as its substitute, a
+    list of more entries than it indexes as one indexed line each, each entry written by `policy`."""
     if values is not None and values.empty is not None and empty_value(value):
         return values.empty
     if values is not None and values.positions is not None:
@@ -69,6 +72,20 @@ def rendered(value: JSON, policy: Render, specials: Specials, values: Values | N
         return render(value).replace(specials.marker_text, " ")
     if policy == "compact":
         return compact(value)
+    if policy == "json":
+        return render(value)
+    if policy == "text":
+        return str(value)
+    if policy == "plain":
+        return "" if value is None or value == "" else render(value)
+    if policy == "fields":
+        match value:
+            case dict():
+                return "\n".join(f"{key}: {render(entry)}" for key, entry in value.items())
+            case None:
+                return ""
+            case _:
+                return render(value)
     match value:
         case None:
             return ""
