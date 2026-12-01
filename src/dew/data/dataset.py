@@ -13,6 +13,7 @@ per-share state and refuse changed topology before a reader opens.
 
 from __future__ import annotations
 
+import abc
 import base64
 import bisect
 import contextlib
@@ -29,7 +30,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, runtime_checkable
 
 import grain.python as pygrain
 import jax
@@ -1028,6 +1029,31 @@ class Checkpointable(Protocol):
     def set_state(self, state: Position) -> None: ...
 
 
+class Cursored(abc.ABC):
+    """A Dew stream whose place after a batch is typed (`cursor`), taken by a prefetch after every batch and
+    encoded where a checkpoint stores it (`dew._position.stored`; encoded every batch, 0.4 of a read's 1 ms):
+    its `get_state` that encoding, unless a subclass's own writes another (`typed`)."""
+
+    @abc.abstractmethod
+    def cursor(self) -> _position.Cursor:
+        """Where the stream stands after its last batch, typed."""
+
+    def get_state(self) -> bytes:
+        return _position.encoded(self.cursor())
+
+
+def typed(stream: Checkpointable | GlobalReader | None) -> TypeGuard[Cursored]:
+    """Whether `stream`'s position is its cursor's encoding (`Cursored`), so its cursor stands for it."""
+    return isinstance(stream, Cursored) and type(stream).get_state is Cursored.get_state
+
+
+def _place(stream: Checkpointable | GlobalReader) -> _position.Global:
+    """The global place `stream` stands at: its cursor where it stands for it (`typed`), else its state's."""
+    if typed(stream) and isinstance(place := stream.cursor(), _position.Global):
+        return place
+    return _position.read(_global_position(stream.get_state()))
+
+
 def restore_parent(parent: pygrain.DatasetIterator, state: Mapping[str, object], key: str,
                    what: str) -> None:
     """Set `parent`, the stream a wrapper reads, to the position the wrapper's own `state` saved for it
@@ -1406,7 +1432,7 @@ def stacked(rows: Sequence[Batch], stack: Callable[[Sequence[Batch]], Batch]) ->
         ) from failed
 
 
-class GlobalStream:
+class GlobalStream(Cursored):
     """Reads a training stream whose saved position is one global record count.
 
     The stream is an endless shuffled order over the whole corpus, and each
@@ -1456,6 +1482,7 @@ class GlobalStream:
         self._reads: pygrain.DatasetIterator[Batch] | None = None
         self._loading = loading
         self._plan = plan
+        self._plan_record = plan.record()  # Made once, every place's (`cursor`), which none changes.
         self._resume: DataResume = resume
         self.manifest_changes: tuple[str, ...] = ()
         self.stop_seconds = loading.stop_seconds
@@ -1474,14 +1501,9 @@ class GlobalStream:
             self._published(self._reads.get_state())
         return batch
 
-    def get_state(self) -> bytes:
-        return _position.encode(
-            _position.Global(
-                records=self._records,
-                order=self._order,
-                plan=self._plan.record(),
-            )
-        )
+    def cursor(self) -> _position.Global:
+        return _position.Global(records=self._records, order=self._order, plan=self._plan_record)
+
 
     @property
     def records(self) -> int:
@@ -1605,7 +1627,7 @@ def phase_at(ends: Sequence[int | None], at: int) -> int:
     return next((index for index, end in enumerate(ends) if end is None or at < end), len(ends))
 
 
-class PhasedStream:
+class PhasedStream(Cursored):
     """Reads one global order per phase, switching at step boundaries.
 
     Each phase opens a `GlobalReader`, such as a compiled global order, and
@@ -1733,7 +1755,8 @@ class PhasedStream:
             )
         return {**batch, PHASE: Phase(phase)}
 
-    def get_state(self) -> bytes:
+
+    def cursor(self) -> _position.Global:
         # The phase of the last record read: at a boundary nothing of the next
         # phase is read yet, so the finished one is still current and a
         # resume may change what follows it or extend it. A phase the token
@@ -1743,21 +1766,16 @@ class PhasedStream:
             phase = phase_at(self._ends, self._records)
         else:
             phase = phase_at(self._ends, self._records - 1) if self._records else 0
-        plans = [
-            _position.read(_global_position(self._stream(index).get_state())).plan
-            for index in range(phase + 1)
-        ]
+        plans = [_place(self._stream(index)).plan for index in range(phase + 1)]
         completed = tuple((self._stream(index).order, self._start(index + 1)) for index in range(phase))
-        return _position.encode(
-            _position.Global(
-                records=self._records,
-                order=self._stream(phase).order,
-                completed=completed,
-                plan={"phases": plans} if any(plan is not None for plan in plans) else None,
-                tokens=() if self._tokens is None else tuple(int(end) for end in self._tokens[:phase]
-                                                             if end is not None),
-                origin=self._shift(phase),
-            )
+        return _position.Global(
+            records=self._records,
+            order=self._stream(phase).order,
+            completed=completed,
+            plan={"phases": plans} if any(plan is not None for plan in plans) else None,
+            tokens=() if self._tokens is None else tuple(int(end) for end in self._tokens[:phase]
+                                                         if end is not None),
+            origin=self._shift(phase),
         )
 
     def set_state(self, state: bytes) -> None:
@@ -2250,7 +2268,7 @@ def _joined(kept: Batch, new: Batch) -> Batch:
     return jax.tree.map(join, kept, new, is_leaf=lambda column: isinstance(column, list))
 
 
-class RampedStream(Forwarding):
+class RampedStream(Forwarding, Cursored):
     """Grows a training stream's step over the run's first records.
 
     It wraps a stream whose position is a global record count (a
@@ -2364,17 +2382,16 @@ class RampedStream(Forwarding):
             raise TypeError(f"an elastic read's position is bytes, not {type(state).__name__}")
         return state
 
-    def get_state(self) -> bytes:
+    get_state = Cursored.get_state  # Its cursor's, not `Forwarding`'s source's.
+
+    def cursor(self) -> _position.Cursor:
         if self._elastic:
             if self._mark is None or not self._held or not rows_of(self._held):
                 # Every record read is handed over: the read resumes where it stands.
-                return _position.encode_ramped(_position.Ramped(self._elastic_state(), self._skip,
-                                                                self._records))
-            return _position.encode_ramped(_position.Ramped(self._mark, self._records - self._marked,
-                                                            self._records))
-        place = _position.read(_global_position(self._source.get_state()))
+                return _position.Ramped(self._elastic_state(), self._skip, self._records)
+            return _position.Ramped(self._mark, self._records - self._marked, self._records)
         # The source's own count lags the ramp's where a restart opened it at its start (`origin`).
-        return _position.encode(dataclasses.replace(place, records=self._records, origin=self._origin))
+        return dataclasses.replace(_place(self._source), records=self._records, origin=self._origin)
 
     def set_state(self, state: bytes) -> None:
         self._held, self._mark = None, None

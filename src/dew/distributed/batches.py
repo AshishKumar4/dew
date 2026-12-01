@@ -25,10 +25,20 @@ from flax import linen as nn
 from jax.experimental import multihost_utils
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
+from dew import _position
 from dew._cleanup import attempted
 from dew._coordination import agreed, broadcast_from_process_zero, from_every_process, stop_at_exit
 from dew.batch import Batch
-from dew.data.dataset import Budgeted, Checkpointable, Closeable, DataPartition, Stoppable, row_field
+from dew.data.dataset import (
+    Budgeted,
+    Checkpointable,
+    Closeable,
+    DataPartition,
+    Position,
+    Stoppable,
+    row_field,
+    typed,
+)
 from dew.distributed.placement import Placement, allocated_bytes, placeable, placed_shapes
 from dew.mesh import SEQUENCE_AXIS, batch_axes
 from dew.nn.inputs import filled_validity
@@ -313,11 +323,15 @@ def restore_position(source: Checkpointable, saved: bytes) -> None:
     source.set_state(saved if isinstance(source.get_state(), bytes) else json.loads(saved))
 
 
-def _read_one(iterator: Iterator, source: Checkpointable | None) -> tuple[Batch, object]:
-    """The next batch `iterator` gives and its source's position after it (None where it states none)."""
+def _read_one(iterator: Iterator, source: Checkpointable | None
+              ) -> tuple[Batch, _position.Cursor | Position | None]:
+    """The next batch `iterator` gives and its source's position after it (None where it states none),
+    typed where the source keeps a cursor (`Cursored`), which a checkpoint alone encodes."""
     with region("data.read"):
         batch = next(iterator)
     with region("data.position"):
+        if typed(source):
+            return batch, source.cursor()
         return batch, source.get_state() if source is not None else None
 
 
@@ -361,7 +375,7 @@ class DevicePrefetchIterator:
                  source_state: bytes | None = None, *, prepare: Callable[[Batch], Batch] | None = None,
                  reads: Mapping[Signature, tuple[bool, ...]] | None = None,
                  restore: Callable[[Checkpointable, bytes], None] = restore_position,
-                 primed: tuple[Batch, object] | None = None):
+                 primed: tuple[Batch, Position | None] | None = None):
         if depth <= 0:
             raise ValueError("prefetch depth must be positive")
         self._iterator: Iterator | None = iter(iterator)
@@ -370,7 +384,7 @@ class DevicePrefetchIterator:
         self._mesh: Mesh | None = mesh
         # The placed batches waiting for the consumer, at most `depth`; `_ready` wakes whoever waits on
         # them, on an enqueue, a dequeue, a stop and the worker's end, so neither side polls.
-        self._queued: collections.deque[tuple[Batch, bytes | None]] = collections.deque()
+        self._queued: collections.deque[tuple[Batch, _position.Place]] = collections.deque()
         self._depth = depth
         self._ready = threading.Condition()
         self._stop = threading.Event()
@@ -382,7 +396,9 @@ class DevicePrefetchIterator:
         self._handover = threading.Lock()
         self._error: BaseException | None = None
         self._cleanup_error: BaseException | None = None
-        self.source_state = source_state
+        self.place = source_state
+        """The source's position after the last batch handed out, as its source states it: typed where it
+        keeps a cursor (`Cursored`), which a checkpoint encodes as it stores it (`source_state`)."""
         # The source's first batch, read already where the run started (an objective reading its input's
         # shape off it), with the source's position after it: the worker hands it on as its first, so the
         # run reads it once (training.md, the batch contract).
@@ -450,6 +466,12 @@ class DevicePrefetchIterator:
             if isinstance(source, Stoppable):
                 source.request_stop()
 
+    @property
+    def source_state(self):
+        """The source's position after the last batch handed out as a checkpoint stores it (`place`
+        encoded, `dew._position.encoded`, where its source keeps a cursor)."""
+        return _position.stored(self.place)
+
     def _prefetch(self):
         """Read, place and enqueue batches until the source drains or a stop.
 
@@ -478,7 +500,9 @@ class DevicePrefetchIterator:
                 primed = None
                 if self._stop.is_set():
                     break
-                state = read if read is None or isinstance(read, bytes) else json.dumps(read).encode()
+                # Grain's state as the bytes a checkpoint stores; Dew's own typed (`Cursored`), encoded there.
+                state = (read if read is None or isinstance(read, (bytes, _position.Global, _position.Ramped))
+                         else json.dumps(read).encode())
                 if self._prepare is not None:
                     with region("data.place"), nn.logical_axis_rules(self._rules):
                         batch = self._prepare(batch)
@@ -663,7 +687,7 @@ class DevicePrefetchIterator:
             if self._queued:
                 batch, position = self._queued.popleft()
                 self._notify()
-                self.source_state = position
+                self.place = position
                 return batch
         self._raise_ended()
         raise StopIteration

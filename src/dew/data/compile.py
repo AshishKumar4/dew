@@ -817,6 +817,7 @@ def compile(
     if isinstance(train.source, Phases) and examples is None:
         phased = _compile_phases(
             train,
+            train.source,
             validation=validation,
             host=host,
             objective=objective,
@@ -1596,6 +1597,7 @@ def _measured_phase(measured: tuple[_TrainingMeasured, ...] | None, index: int, 
 
 def _compile_phases(
     train: Pipeline,
+    source: Phases,
     *,
     validation: Pipeline | None,
     host: tuple[HostStep, ...],
@@ -1612,12 +1614,9 @@ def _compile_phases(
     widths: Mapping[str, object] | None = None,
     measured: tuple[_TrainingMeasured, ...] | None = None,
 ) -> Loader:
-    """`train`'s phases, each compiled on its own, every phase and the validation binding the run's
-    `widths` (`run_widths`), measured over every phase and held chain, one program for them all, a phase
-    binding its measure among `measured` where it may (`_measured_phase`)."""
-    if not isinstance(train.source, Phases):
-        raise TypeError("phased compilation needs a Phases source")
-    source: Phases = train.source
+    """`train`'s phases (`source`, its source), each compiled on its own, every phase and the validation
+    binding the run's `widths` (`run_widths`), measured over every phase and held chain, one program for them
+    all, a phase binding its measure among `measured` where it may (`_measured_phase`)."""
     # In one global order, each corpus by the key it continues by (`_order_keys`).
     ordered = _order_keys(source)
 

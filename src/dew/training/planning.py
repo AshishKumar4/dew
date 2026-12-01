@@ -1928,7 +1928,7 @@ class FitSearch[LossT, EffectsT]:
                             and (held is None or frees - short > held[0] - held[2])):
                         quotes[(at, index)] = (frees, split, short)
         fitting = sorted([at, index] for at, index in quotes)
-        read = self.gather(sorted(fitting) if profiles else None)
+        read = self.gather(fitting if profiles else None)
         if any(verdict is None for verdict in read):
             self.jump = {"jumped": False, "why": "a process's start states no schedule"}
             return None

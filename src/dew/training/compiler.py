@@ -1064,6 +1064,12 @@ class StepCompiler[L, E]:
         where its devices held none or none was made."""
         return None if self._unplaced is None else self._unplaced.planned
 
+    def unplaced_validation(self, signature: Hashable) -> Validation | None:
+        """The state the held plan of a fresh run's first step (`unplaced`) holds between steps as the layout
+        validates it, where that plan was made over `signature` (`planned_over`); None else."""
+        held = self._unplaced
+        return held.compiled.validation if held is not None and held.signature == signature else None
+
     def planned_unplaced(self, stepping: Stepping, state: TrainState, batch: Batch,
                          unplaced: int, placed: Variables) -> Hashable:
         """A fresh run's first step planned and compiled over `state`, its shapes, before the `unplaced`
