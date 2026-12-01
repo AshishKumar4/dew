@@ -1009,6 +1009,14 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
         nodes = program.node_count(graph)
         graph.run(_stateful().saturate())
 
+        held: dict = {}
+
+        def reads_state(egraph: EGraph, value: Chunk) -> bool:
+            named = ("stateful", terms.key(value))
+            if named not in held:
+                held[named] = egraph.lookup_function_value(stateful(value)) is not None
+            return held[named]
+
         def marginal(egraph: EGraph, node) -> cost.Seconds:
             if terms.args_of(node, Chunk.solve) is not None:
                 return cost.Seconds(Work(), schedule, math.inf)
@@ -1016,9 +1024,9 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
             # state, which no equation of the program's language computes, so no carry split takes it
             # (`carry.split`): the `linear` identity's two solves are its form, the state's a product.
             substituted = terms.args_of(node, Chunk.substituted)
-            if substituted is not None and egraph.lookup_function_value(stateful(substituted[1])) is not None:
+            if substituted is not None and reads_state(egraph, substituted[1]):
                 return cost.Seconds(Work(), schedule, math.inf)
-            return cost.Seconds(_work(node, extents, lambda child: _shape_of(egraph, child), precision),
+            return cost.Seconds(_work(node, extents, lambda child: _shape_of(egraph, child, held), precision),
                                 schedule)
 
         model = DagCostModel(marginal_cost=marginal, identity=cost.Seconds(Work(), schedule))
@@ -1027,18 +1035,24 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
         # prices its steps past every other form's work), read by its projections.
         parts = terms.args_of(extracted, Chunk.pair)
         outputs, state = parts if parts is not None else (extracted.outputs(), extracted.state())
-        shape_of = functools.partial(_shape_of, graph)
+        shape_of = functools.partial(_shape_of, graph, held=held)
         price = cost.Seconds(_priced((outputs, state), extents, shape_of, precision), schedule)
         kernel_report.record_rewrite(program.reported(graph, sized, saturated, began, price.value,
                                                       nodes=nodes))
     return Form(outputs, state, price, extents.apart, extents.across, extents.before, extents.erased)
 
 
-def _shape_of(graph: EGraph, value: Chunk) -> tuple[int, int]:
-    """A value's shape from the e-graph's facts (`rows_of`, `columns_of`)."""
+def _shape_of(graph: EGraph, value: Chunk, held: dict | None = None) -> tuple[int, int]:
+    """A value's shape from the e-graph's facts (`rows_of`, `columns_of`), kept in `held` where given."""
+    named = ("shape", terms.key(value))
+    if held is not None and named in held:
+        return held[named]
     rows, columns = (graph.lookup_function_value(fact(value)) for fact in (rows_of, columns_of))
-    return (terms.integer(rows) if rows is not None else 0,
-            terms.integer(columns) if columns is not None else 0)
+    found = (terms.integer(rows) if rows is not None else 0,
+             terms.integer(columns) if columns is not None else 0)
+    if held is not None:
+        held[named] = found
+    return found
 
 
 def _priced(roots: tuple[Chunk, ...], extents: Extents, shape_of, precision: jax.lax.PrecisionLike) -> Work:

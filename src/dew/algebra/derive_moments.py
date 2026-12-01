@@ -1543,10 +1543,13 @@ def moment_decoupled(slot) -> list:
 
 
 def register_moment_resources(graph: EGraph, region: terms.Region, reductions: tuple[Term, ...],
-                              walked) -> None:
+                              walked, bound=None) -> None:
     """Register synthetic ops (`comp_gt`, `comp_ge`, `logic_and`, `logic_or`, `min_op`, `abs_op`),
     per-reduction literals (`zero_of`, `one_of`, `half_of`, `quarter_max_of`, `max_of`, `ratio_floor_of`),
     and broadcast/reduction layouts (`filled`, `unreduced`, `reduce_min_on`, `reduce_max_on`) in one batch."""
+    def ref(term: Term) -> Term:
+        return term if bound is None else bound.get(terms.key(term), term)
+
     facts: list = []
     for primitive, params, setter in (
         (jax.lax.gt_p, {}, comp_gt), (jax.lax.ge_p, {}, comp_ge),
@@ -1580,13 +1583,14 @@ def register_moment_resources(graph: EGraph, region: terms.Region, reductions: t
                     literal = Term.literal(i64(table[dtype]))
                     region.shaped(literal, ())
                     facts.append(set_(rules.shape(literal)).to(Vec[i64]()))
-            facts.extend((set_(zero_of(reduction)).to(i64(zeros[dtype])),
-                          set_(one_of(reduction)).to(i64(ones[dtype])),
-                          set_(half_of(reduction)).to(i64(halfs[dtype])),
-                          set_(quarter_max_of(reduction)).to(i64(qmaxs[dtype])),
-                          set_(max_of(reduction)).to(i64(fmaxs[dtype])),
-                          set_(sqrt_max_of(reduction)).to(i64(sqmaxs[dtype])),
-                          set_(ratio_floor_of(reduction)).to(i64(rflrs[dtype]))))
+            handle = ref(reduction)
+            facts.extend((set_(zero_of(handle)).to(i64(zeros[dtype])),
+                          set_(one_of(handle)).to(i64(ones[dtype])),
+                          set_(half_of(handle)).to(i64(halfs[dtype])),
+                          set_(quarter_max_of(handle)).to(i64(qmaxs[dtype])),
+                          set_(max_of(handle)).to(i64(fmaxs[dtype])),
+                          set_(sqrt_max_of(handle)).to(i64(sqmaxs[dtype])),
+                          set_(ratio_floor_of(handle)).to(i64(rflrs[dtype]))))
         to = tuple(region.shape(reduction))
         if to not in done_fill:
             done_fill.add(to)
@@ -1597,7 +1601,7 @@ def register_moment_resources(graph: EGraph, region: terms.Region, reductions: t
     done_unreduced: set[tuple[tuple[int, ...], int]] = set()
     done_axes: set[int] = set()
     for term, extent in list(region.shapes):
-        axis_val = graph.lookup_function_value(walked(term))
+        axis_val = graph.lookup_function_value(walked(ref(term)))
         if axis_val is None:
             continue
         axis = terms.integer(axis_val)

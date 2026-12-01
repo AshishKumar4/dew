@@ -78,6 +78,19 @@ def dtype_of(graph: EGraph, term, held: dict | None = None) -> np.dtype | None:
     return found
 
 
+def param_dtype_of(graph: EGraph, parameter, held: dict | None = None) -> np.dtype | None:
+    """The stated result dtype of an equation's `parameter` (`rules.param_dtype`), kept in `held` where
+    given."""
+    named = ("param_dtype", key(parameter))
+    if held is not None and named in held:
+        return held[named]
+    known = graph.lookup_function_value(param_dtype(parameter))
+    found = None if known is None else jnp.dtype(text(known))
+    if held is not None:
+        held[named] = found
+    return found
+
+
 VALUE = jnp.dtype(jnp.float32)
 """The dtype a term's value is priced at where the e-graph holds none (a leaf's and a product's are their
 own): a vector lane's fp32, as `LANE_BYTES` keeps it."""
@@ -121,9 +134,9 @@ def _elementwise(graph: EGraph, primitive, params, operands, held: dict | None,
     if shapes is None:
         return Work()
     in_dtypes = [dtype_of(graph, operand, held) for operand in operands]
-    stated = None if parameter is None else graph.lookup_function_value(param_dtype(parameter))
+    stated = None if parameter is None else param_dtype_of(graph, parameter, held)
     if stated is not None:
-        out_dt = jnp.dtype(text(stated))
+        out_dt = stated
     elif predicate:
         out_dt = jnp.dtype(jnp.bool_)
     else:
@@ -178,7 +191,7 @@ def work(graph: EGraph, node, region: Region, held: dict | None = None,
     # decodes none.
     if (args := args_of(node, Term.leaf)) is not None:
         # The leaf's own shape from its region (a callback may read no table at a node it was not given).
-        leaf = key(Term.leaf(args[0]))
+        leaf = key(node)
         extent = region.extents.get(leaf)
         if extent is None:
             return Work()

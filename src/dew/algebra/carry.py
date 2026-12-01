@@ -162,12 +162,18 @@ def _carry_priced(region: terms.Region, schedule) -> DagCostModel[Priced]:
     the extractor hands the callback, which alone it may look up), its span the carry's loop's one iteration
     (spans on one path compose to their peak), parallel otherwise."""
     none = cost.Seconds(Work(), schedule)
+    held: dict = {}
+
+    def reads_state(graph: EGraph, operand: Term) -> bool:
+        named = ("reads", terms.key(operand))
+        if named not in held:
+            held[named] = graph.lookup_function_value(reads(operand)) is not None
+        return held[named]
 
     def marginal(graph: EGraph, node) -> Priced:
-        work = cost.work(graph, node, region, on=schedule.facts)
+        work = cost.work(graph, node, region, held, on=schedule.facts)
         operands = terms.args_of(node, terms.LANGUAGE_REFS) or ()
-        if any(isinstance(operand, Term) and graph.lookup_function_value(reads(operand)) is not None
-               for operand in operands):
+        if any(isinstance(operand, Term) and reads_state(graph, operand) for operand in operands):
             # The carry is a loop XLA lowers, a chunk an iteration: its work that reads the state is a step
             # of it, its span at least the loop's one iteration, priced at that loop's step (`Priced`).
             return Priced(cost.Seconds(dataclasses.replace(work, span=max(work.span, 1.0)), schedule), none)
@@ -209,9 +215,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     if any(output is None for output in outputs):
         raise Refused("a literal output of a carried function")
     roots = [term for term in outputs if term is not None]
-    sequential = Term.bundle(Vec[Term](*(roots[index] for index in carried)))
     emitted = [index for index in range(len(roots)) if index not in carried]
-    others = Term.bundle(Vec[Term](*(roots[index] for index in emitted)) if emitted else Vec[Term].empty())
     facts = seq(rules.FACTS.saturate(), CARRYING.saturate())
     admitted = (CARRIED,) if rules.admits(CARRIED) else ()
     schedule = cost.fused(cost.target())
@@ -219,12 +223,15 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     checked = ALGEBRA.value.checked
     # Its saturation's rule sets declared once a thread (`program.fresh_graph`).
     with program.fresh_graph(rules.FACTS, CARRYING, CARRIED.ruleset) as graph:
-        program.stated(graph, region)
+        bound = program.stated(graph, region)
         _products(graph, region)
-        graph.register(set_(reads(Term.leaf(i64(first)))).to(i64(1)))
-        graph.register(sequential, others)
-        # Its saturation recorded as a region's rewrite is (`program.reported`): the sets it admitted and
-        # fired.
+        state_leaf = Term.leaf(i64(first))
+        sequential = Term.bundle(Vec[Term](*(bound.get(terms.key(roots[index]), roots[index])
+                                             for index in carried)))
+        others = Term.bundle(Vec[Term](*(bound.get(terms.key(roots[index]), roots[index])
+                                         for index in emitted)) if emitted else Vec[Term].empty())
+        graph.register(set_(reads(bound.get(terms.key(state_leaf), state_leaf))).to(i64(1)),
+                       sequential, others)
         began, sized = time.perf_counter(), program.node_count(graph)
         saturated = program.saturate(graph, region, admitted, saturation, facts)
         carry_forms, carried_price = program.extracted(graph, sequential, _carry_priced(region, schedule),
