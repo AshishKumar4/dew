@@ -110,10 +110,11 @@ parameters alone (a server's donated cache), or those and its own loop's carry (
 prefill made it)."""
 
 
-def _steps(module, state: tuple[int, ...], *, holder: Holder) -> tuple[list[_Stepped], list[str]]:
+def _steps(module, state: tuple[int, ...], *, holder: Holder
+           ) -> tuple[list[_Stepped], list[tuple[str, tuple[int, ...]]]]:
     """`module`'s launches reading a recurrent state of `state`'s shape (a layer's, or a scanned run's bank of
     them, its trailing axes), each read back to the state its `holder` holds, and the program's copies of
-    one. Read back through views (a bitcast, a tuple's element), a loop body's
+    one, each by its name and shape. Read back through views (a bitcast, a tuple's element), a loop body's
     carry to the element its loop starts from (copy insertion states any copy that keeps a loop's buffer
     apart as a `copy`), what updated it in place (an aliasing launch, a slice of it written by a
     `dynamic-update-slice`, alone or a fusion's root, whose buffer XLA shares with its operand's or copies
@@ -204,23 +205,32 @@ def _steps(module, state: tuple[int, ...], *, holder: Holder) -> tuple[list[_Ste
                                if stated(op.computation, operand)))
                 for op in every if op.opcode == 'custom-call'
                 and any(stated(op.computation, operand) for operand in op.operands)]
-    return launches, [op.name for op in every if op.opcode == 'copy' and stated(op.computation, op.name)]
+    return launches, [(op.name, tuple(op.proto.shape.dimensions)) for op in every
+                      if op.opcode == 'copy' and stated(op.computation, op.name)]
 
 
 def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, steps: int, scanned: bool,
                            rows: int = ROWS, regrouped: bool = False) -> None:
     """`executable` holds `steps` launches reading a gated delta net's state (`STATE` over `rows` rows), none
-    of its layers' steps left to the portable math, each writing its state in place (`_steps`): an unrolled
-    layer's where its `holder` holds it; a scanned run's layer's on its slice of the run's bank, which the
-    cache holds as the scan reads it, no longer packed from the holder's states each call and cut apart after
-    (row 14219), the launch taking its layer's slice as its operand; a step over rows a search regroups
-    (`regrouped`) on the rows it gathered, writing its next state apart, into the buffer the loop carries.
-    The program copies no such state, but a scanned run's bank a search regroups, whose loop copies it
-    once a step (row 14271)."""
+    of its layers' steps left to the portable math (`_steps`). A scanned run's layer steps its slice of the
+    run's bank in place, which the cache holds as the scan reads it, no longer packed from the holder's
+    states each call and cut apart after (row 14219), the launch taking its layer's slice as its operand,
+    over rows a search regroups (`regrouped`) or not. An unrolled layer steps its state in place where its
+    `holder` holds it, or over rows a search regroups, on the rows it gathered, writing its next state apart
+    into the buffer the loop carries. The program copies no such state, but a scanned run's bank a search
+    regroups: its loop copies the whole bank, once a step a run (row 14271, open)."""
     (module,) = executable.runtime_executable().hlo_modules()
     launches, copies = _steps(module, (rows, *STATE[1:]), holder=holder)
-    stepped = regrouped or all(launch.in_place if scanned else launch.held for launch in launches)
-    assert len(launches) == steps and stepped and ((regrouped and scanned) or not copies), (launches, copies)
+    assert len(launches) == steps, (launches, copies)
+    if scanned:
+        assert all(launch.in_place for launch in launches), launches
+    elif not regrouped:
+        assert all(launch.held for launch in launches), launches
+    banks = [shape for _, shape in copies if len(shape) == len(STATE) + 1]
+    if scanned and regrouped:
+        assert len(copies) == len(banks) == steps, copies
+    else:
+        assert not copies, copies
 
 
 def _decode_module(target: str, delta_decode: str):
@@ -422,8 +432,10 @@ def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan, st
     its layer's slice of the run's bank, as the carry holds it: row 14219), and the program copies no such
     state, where a launch writing the next state apart had the loop's carry copy it back, 4 MiB a layer a step
     (row 14174). The loop's start is the state its prefill made, read once a request. A beam's step
-    (`Beam`) steps the rows it gathered from their parents in place, its seam's own, a prompt's `width`
-    beams each a row (`strategies._beam_search`)."""
+    (`Beam`, a prompt's `width` beams each a row: `strategies._beam_search`) steps the rows it gathered from
+    their parents: scanned, on its layer's slice of the run's bank in place, the loop copying the whole bank
+    once a step (row 14271, open); unrolled, each layer's next state written apart into the loop's carry,
+    copying none."""
     model = _hybrid(**PERIOD)
     mesh = _device('sm90')
     whole = NamedSharding(mesh, PartitionSpec())
