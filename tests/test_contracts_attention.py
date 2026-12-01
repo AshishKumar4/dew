@@ -263,13 +263,17 @@ def test_a_nudged_quotient_narrows_once_and_keeps_its_tangent():
     assert settled.astype(jnp.float16) == 1.0 and tangent == 1.0
 
 
+# The interpreter's remat orders apart: no CPU takes them (`INTERPRETED_REMAT`).
+@pytest.mark.parametrize("taken", [taken for taken, orders in ORDER_SETS.items()
+                                   if set(orders) - set(INTERPRETED_REMAT)])
 @pytest.mark.parametrize("edge", EDGES)
-def test_the_sparse_latent_kernel_holds_every_order(edge):
+def test_the_sparse_latent_kernel_holds_every_order(edge, taken):
     """`sparse_selection.templated_context` (the attention template's decode over each query's selected
     latents, its value, interpreted off a GPU), the blocked XLA path's derivatives through
     `generation.linear_tangent`: every order runs in the absorbed queries, the rope queries, the latents and
     the rope heads, finite wherever float64 is a normal float32 and the plain formula, each query's softmax
-    over its selected latents and rope heads, is; a slot naming no key reads nothing."""
+    over its selected latents and rope heads, is; a slot naming no key reads nothing. Each order set a case
+    of its own (`ORDER_SETS`; every order in one case at the normal edge took 136 to 152 s, row 14373)."""
     from dew.nn import sparse_selection
 
     shapes = ((1, 3, 2, 32), (1, 3, 2, 32), (1, 3, 32), (1, 3, 32))
@@ -298,8 +302,8 @@ def test_the_sparse_latent_kernel_holds_every_order(edge):
         return jnp.einsum("bqhk,bqkr->bqhr", jax.nn.softmax(logits, axis=-1), keys)
 
     with generation.assumed("sm80"):
-        assert_drawn_contract(sparse, inputs, EDGES[edge], f"the sparse latent kernel {edge}",
-                              truth_fn=plain, plain_fn=plain, without=INTERPRETED_REMAT, seeds=8)
+        assert_drawn_contract(sparse, inputs, EDGES[edge], f"the sparse latent kernel {edge} ({taken})",
+                              truth_fn=plain, plain_fn=plain, seeds=8, taking=ORDER_SETS[taken])
 
 
 @pytest.mark.parametrize("edge", EDGES)
