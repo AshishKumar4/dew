@@ -2293,6 +2293,7 @@ def test_a_fused_backward_over_an_odd_count_of_query_steps_reads_every_product_o
     assert not failed, "\n".join(failed)
 
 
+@COMPILES_ON_CPU
 def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on_an_h100():
     """Qwen3.5-4B's training attention backward on an H100 (row 12844): width 256, 16 query heads over 4,
     causal, its 4096 tokens packed as four documents (segment ids), derived and compiled by ptxas for a
