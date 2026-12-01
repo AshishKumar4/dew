@@ -1789,8 +1789,8 @@ class FitSearch[LossT, EffectsT]:
         rung read, the run's to restore."""
         self.at(origin)
         # The climb as the configured run reads it: one that set its own remat climbs its head alone, whatever
-        # remat a record then moved it to.
-        explicit = remat_stated(self.objective)
+        # remat a record then moved it to (`stated_remat`, the configured run's where its compiler states it).
+        explicit = remat_stated(self.objective) if self.stated_remat is None else self.stated_remat
         # Every process reads the same places: the count gathered, as the search gathers it.
         groups = (None, 1) if origin.ns_group is None and self.stacks_count() else (plan.ns_group,)
         start = dataclasses.replace(origin, ns_group=groups[0])
