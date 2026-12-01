@@ -2359,12 +2359,13 @@ def test_term_clamp_preserves_explicit_sharding():
 def test_core_and_full_derivation_rulesets_agree_on_non_moment_declarations():
     """A non-moment declaration (`_may_have_moments` false) derived on the core rulesets matches one derived
     on the full `WALKING`/`SHAPES`/`DECOUPLED` rulesets in extracted steps, merges, finishes, and floors."""
-    from dew.algebra import derive, program, rules
+    from dew.algebra import program, rules, terms
 
     decl = declared(attention)
     names = tuple(decl.operands)
     walked = {name: axes.index(decl.walked) for name, axes in decl.operands.items() if decl.walked in axes}
-    shapes = {"logits": ((8, 8), jnp.float32), "values": ((8, 4), jnp.float32)}
+    shapes = {"q": ((8, WIDTH), jnp.float32), "k": ((8, WIDTH), jnp.float32), "v": ((8, WIDTH), jnp.float32),
+              "rows": ((8,), jnp.int32), "keys": ((8,), jnp.int32)}
     admitted = rules.admitted(accurate=False)
     closed_core, region_core = derive._traced(decl, names, shapes)
     assert not derive._may_have_moments(region_core)

@@ -2179,7 +2179,7 @@ def test_let_bound_stated_preserves_facts_and_extracts_pure_terms_on_shared_dags
     closed = jax.make_jaxpr(diamond)(jax.ShapeDtypeStruct((4, 8), jnp.float32))
     region = terms.region(closed)
     schedule = cost.fused(cost.target())
-    with program.fresh_graph(rules.FACTS) as graph:
+    with program.fresh_graph(algebra.rules.FACTS) as graph:
         bundle, roots = program.graphed(region, graph)
         chosen, price = program.extracted(graph, bundle, cost.model(region, schedule), checked=True)
         assert len(chosen) == len(roots) == 1
@@ -2188,4 +2188,4 @@ def test_let_bound_stated_preserves_facts_and_extracts_pure_terms_on_shared_dags
         # A second `stated` call on the same e-graph must not collide on let names.
         second = program.stated(graph, region)
         assert terms.key(roots[0]) in second
-        assert graph.lookup_function_value(rules.shape(roots[0])) is not None
+        assert graph.lookup_function_value(algebra.rules.shape(roots[0])) is not None

@@ -164,17 +164,11 @@ def _carry_priced(region: terms.Region, schedule) -> DagCostModel[Priced]:
     none = cost.Seconds(Work(), schedule)
     held: dict = {}
 
-    def reads_state(graph: EGraph, operand: Term) -> bool:
-        named = ("reads", terms.key(operand))
-        if named not in held:
-            held[named] = graph.lookup_function_value(reads(operand)) is not None
-        return held[named]
-
     def marginal(graph: EGraph, node) -> Priced:
         work = cost.work(graph, node, region, held, on=schedule.facts)
         operands = terms.args_of(node, terms.LANGUAGE_REFS) or ()
-        if any(isinstance(operand, Term) and reads_state(graph, operand) for operand in operands):
-            # The carry is a loop XLA lowers, a chunk an iteration: its work that reads the state is a step
+        if any(isinstance(operand, Term) and cost.fact_holds(graph, reads, operand, "reads", held)
+               for operand in operands):
             # of it, its span at least the loop's one iteration, priced at that loop's step (`Priced`).
             return Priced(cost.Seconds(dataclasses.replace(work, span=max(work.span, 1.0)), schedule), none)
         return Priced(none, cost.Seconds(work, schedule))
