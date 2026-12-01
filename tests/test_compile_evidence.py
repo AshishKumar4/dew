@@ -99,8 +99,11 @@ def test_a_kept_body_of_another_form_is_remade_and_a_kept_refusal_stays_one(
     assert compile_evidence.evidence(refusal, assembled) == compile_evidence.Evidence(
         "ptxas error: out of resources", None, None) and len(made) == len(malformed)
 
-    def broken() -> compile_evidence.Evidence:
-        raise RuntimeError("ptxas could not be run")
+    class Unassembled(Exception):
+        """What the assembler raised."""
 
-    with pytest.raises(RuntimeError, match="ptxas could not be run"):
+    def broken() -> compile_evidence.Evidence:
+        raise Unassembled
+
+    with pytest.raises(Unassembled):
         compile_evidence.evidence(compile_evidence.PREFIX + "unmade", broken)
