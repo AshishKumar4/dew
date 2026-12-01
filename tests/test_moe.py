@@ -931,7 +931,6 @@ def test_checkpointed_expert_dispatch_reuses_only_the_requested_hidden():
     dy = rng.integers(-1, 2, size=x.shape).astype(jnp.bfloat16)
     args = (x, g, u, d, weights, ids.astype(np.int32))
     inputs = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args)
-    counts = {}
     truth = np.zeros_like(d, dtype=np.float64)
     for expert in range(e):
         tokens, slots = np.where(ids == expert)
@@ -942,7 +941,7 @@ def test_checkpointed_expert_dispatch_reuses_only_the_requested_hidden():
         stored = (gate * up).astype(jnp.bfloat16).astype(np.float64)
         truth[expert] = stored.T @ (dy[tokens].astype(np.float64) * weights[tokens, slots, None])
 
-    for keep in (False, True):
+    def replayed(keep):
         name = Residual.GATED_PRODUCT
         policy = RematPolicy(save=(name,) if keep else ())
         # An enclosing caller's opposite rung must not replace the one the layer requested.
@@ -967,11 +966,13 @@ def test_checkpointed_expert_dispatch_reuses_only_the_requested_hidden():
         assert 'dew_tgmm' in kernels, kernels
         replay = [k for k in kernels if k != 'dew_tgmm']
         dots = {'dot', 'ragged-dot'}
-        replay += [name for name, ins in hlo_instructions(program).items()
-                   if ins.op in dots or ins.fused & dots or custom_call_kind(ins.target) in ('gemm', 'grouped_gemm')]
-        counts[keep] = len(replay)
+        replay += [name for name, ins in hlo_instructions(program).items() if ins.op in dots
+                   or ins.fused & dots or custom_call_kind(ins.target) in ('gemm', 'grouped_gemm')]
         with generation.assumed('sm120', interpreted=True):
             (dw,) = after(*map(jnp.asarray, args))(jnp.asarray(dy))
         assert dw.dtype == jnp.float32
         np.testing.assert_array_equal(np.asarray(dw), truth.astype(np.float32))
+        return len(replay)
+
+    counts = {keep: replayed(keep) for keep in (False, True)}
     assert counts[False] > 0 and counts[True] == 0, counts
