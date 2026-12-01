@@ -148,12 +148,12 @@ def test_a_quantized_attention_holds_its_reverse_orders(edge):
 @pytest.mark.parametrize("edge", EDGES)
 def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
     """`kv_cache.gpu_paged` (the Pallas paged decode kernel's value), interpreted off a GPU, and
-    `kv_cache.template_paged` (the attention template's decode's, at its pages of 64 keys, on an H100 in
-    the GPU flow, tests/test_gpu_attention.py: Mosaic GPU's interpreter runs its kernel through ordered
+    `kv_cache.template_paged` (the attention template's decode's, at its pages of 64 keys, on an H100 in the
+    GPU flow, tests/test_gpu_attention_kernels.py: Mosaic GPU's interpreter runs its kernel through ordered
     callbacks, which no rematerialization differentiates), the gathered attention's derivatives through
-    `generation.linear_tangent`: every order runs in the query, the key and value pages and the sinks,
-    finite wherever float64 is a normal float32 and the plain formula, one query a row over its row's first
-    `lengths` keys gathered from its pages with the sinks in the softmax, is."""
+    `generation.linear_tangent`: every order runs in the query, the key and value pages and the sinks, finite
+    wherever float64 is a normal float32 and the plain formula, one query a row over its row's first `lengths`
+    keys gathered from its pages with the sinks in the softmax, is."""
     page = 16 if kernel == "gpu_paged" else 64
     # Made on the host: a GPU tier prepare's compile-only GPU computes nothing.
     with ahead_on_the_host(wherever=True):
@@ -195,8 +195,8 @@ def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
         weights = jax.nn.softmax(jnp.concatenate([logits, sunk], axis=-1), axis=-1)[..., :-1]
         return jnp.einsum("rhk,rkhd->rhd", weights, values)
 
-    # Declared seed count so prepared GPU-tier runs (`test_gpu_attention.py`'s `template_paged` cell) never
-    # call `seeds_for` under `COMPILED` (row 9656).
+    # Declared seed count so prepared GPU-tier runs (`test_gpu_attention_kernels.py`'s `template_paged` cell)
+    # never call `seeds_for` under `COMPILED` (row 9656).
     assert_drawn_contract(paged, inputs, EDGES[edge], f"the paged decode kernel {edge} {kernel}",
                           truth_fn=plain, plain_fn=plain, seeds=8)
 
