@@ -168,6 +168,20 @@ def part_digests(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
     return {name: hashlib.sha256(part).hexdigest()[:16] for name, part in parts}
 
 
+FIXTURE_PROBES = f"{followed.PROBED}tests/fixtures/fetched/"
+"""The probes whose answers a record keeps (`probe_answers`): a fetched fixture's, those alone."""
+
+
+def probe_answers(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
+    """Each fetched fixture's probe answer (`FIXTURE_PROBES`), in its order (`digests.probed`: "missing",
+    "directory", or "file" with its size and whether it executes), by its part's name: what a record keeps of
+    those probes beside their digests (`record`), so a later lookup that misses on one alone states what was
+    answered then and now (Main, 2026-12-01: a fixture probe's record answer could not be told from its
+    digest). Never a file's bytes, which a probe reads none of, and no other path's answer."""
+    return {name: part[len(name.encode()):].decode(errors="replace")
+            for name, part in parts if name.startswith(FIXTURE_PROBES)}
+
+
 UNRECORDED = "unrecorded"
 """What a row's lookup that missed names as changed where its last run kept no parts to compare (`changed_parts`):
 no input, so no part's sole change (ci.py's `reusable`)."""
@@ -183,6 +197,127 @@ def changed_parts(kept: Mapping[str, str] | None, now: Mapping[str, str]) -> lis
         return [UNRECORDED]
     return [name for name, found in now.items() if kept.get(name) != found] + [
         name for name in kept if name not in now]
+
+
+def tally_changes(rows_: Sequence[tuple[str, str]], changes: Mapping[tuple[str, str], list[list[str]]],
+                  weights: Mapping[tuple[str, str], float], changed: dict[str, float],
+                  alone: dict[str, float] | None) -> None:
+    """What changed since the last run of each of `rows_` (rows a plan did not keep), by the seconds of the
+    rows it reran (`weights`, one where none is given): every part that changed (`changes`, each row's first
+    class's, `changed_parts`) into `changed`, and the parts that alone changed into `alone`."""
+    for each in rows_:
+        if changes.get(each):
+            parts, weight = changes[each][0], weights.get(each, 1.0)
+            for part in parts:
+                changed[part] = changed.get(part, 0.0) + weight
+            # A change none can name (`UNRECORDED`) is no part's sole one.
+            if alone is not None and len(parts) == 1 and parts[0] != UNRECORDED:
+                alone[parts[0]] = alone.get(parts[0], 0.0) + weight
+
+
+PROBES_SAID = 3
+"""How many probe-only misses a plan states for each Python (`probe_misses`): bounded, a row each."""
+
+
+def probe_miss(changed: list[str], found: Mapping,
+               parts: Sequence[tuple[str, bytes]]) -> dict[str, str] | None:
+    """Where a row's lookup changed only a fetched fixture's probe (`changed`, `changed_parts`,
+    `FIXTURE_PROBES`): its part, the path it probes normalized, what it answers here and what its record
+    (`found`) kept answered (`probe_answers`; "not kept" by a record written before its answers were), and
+    its part's digest here and at the record; else None."""
+    if len(changed) != 1 or not changed[0].startswith(FIXTURE_PROBES):
+        return None
+    part = changed[0]
+    return {"part": part, "path": os.path.normpath(part.removeprefix(followed.PROBED)),
+            "here": probe_answers(parts).get(part, "not probed here"),
+            "then": (found.get("probes") or {}).get(part, "not kept"),
+            "digest here": part_digests(parts).get(part, ""),
+            "digest then": (found.get("parts") or {}).get(part, "")}
+
+
+def probe_misses(python: str, rows_: Sequence[tuple[str, str]],
+                 probes: Mapping[tuple[str, str], list[dict[str, str]]]) -> list[str]:
+    """A plan's statement of the first `PROBES_SAID` of `rows_` a fixture's probe alone reran (`probe_miss`,
+    their first class's), each a line ending its own: the answer behind each digest and the record schema it
+    was read in, so such a miss is attributed from data (Main, 2026-12-01)."""
+    said = [(each, probes[each][0]) for each in rows_ if probes.get(each)][:PROBES_SAID]
+    return [f"plan: {python}: a probe alone changed for {rows.row(python, name, group)}: {miss['part']} "
+            f"(path {miss['path']}) answers {miss['here']!r} here and answered {miss['then']!r} at its "
+            f"record; its part {miss['digest here']} here, {miss['digest then']} recorded "
+            f"({records.CACHE_PREFIX}/{python})\n" for (name, group), miss in said]
+
+
+def kept_token(name: str, group: str, at: str) -> str:
+    """The token of file `name`'s row in `group` ("" for the whole file), kept where `at` says
+    (`session.KEPT_AT`)."""
+    return f"{name}{session.GROUP_AT + group if group else ''}{session.KEPT_AT}{at}"
+
+
+KEPT_BYTES = 64 * 1024
+"""The most bytes of tokens and row names a kept task holds: its entry travels whole as one environment
+string (armada's ARMADA_ITEM) and its tokens as one argument (--tests), each of which Linux starts no process
+with past 131,071 bytes (MAX_ARG_STRLEN); half of that, for the entry's other fields (2026-10-31: main
+de315f9a05's kept rows were one task, whose 149,515-byte argument started none)."""
+
+
+def kept_tasks(python: str, found: Mapping[tuple[str, str], str],
+               target: float) -> list[list[tuple[str, str]]]:
+    """The rows `found` kept (`reusable`), in tasks of at most the target's lookups, a lookup a row in
+    seconds, so no kept task outlasts the rest of the run, and at most `KEPT_BYTES` of their tokens and
+    names."""
+    tasks: list[list[tuple[str, str]]] = []
+    held: list[tuple[str, str]] = []
+    size = 0
+    for name, group in sorted(found):
+        # Its token, its row's name, and the JSON quotes and separators around them.
+        token = kept_token(name, group, found[(name, group)])
+        cost = len(f"{token} {rows.row(python, name, group)}".encode()) + 6
+        if held and (len(held) >= max(int(target), 1) or size + cost > KEPT_BYTES):
+            tasks.append(held)
+            held, size = [], 0
+        held.append((name, group))
+        size += cost
+    return tasks + ([held] if held else [])
+
+
+def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
+    """A task's `tests`, each a file's name, or a kept row's token, its file's name with its group where
+    it has one and where its green run is kept (`session.KEPT_AT`): the files the task runs whole, those
+    kept among them, and each kept row's class and key by its file and group."""
+    names, kept = [], {}
+    for test in tests:
+        # Where its green run is kept follows the last mark: a row's group may hold one of its own (a process
+        # variant's, `varied`).
+        at_row, _, at = test.rpartition(session.KEPT_AT) if session.KEPT_AT in test else (test, "", "")
+        name, _, group = at_row.partition(session.GROUP_AT)
+        if not group:
+            names.append(name)
+        if at:
+            held, _, key = at.partition(":")
+            kept[(name, group)] = (held, key)
+    return names, kept
+
+
+LIMIT_ONLY = "limit-only"
+"""What a plan's lookup candidate's kept token names as its key (`limit_candidates`, `kept_token`): no key,
+as the task's own execution limits are not the planner's; the task recomputes the row's whole key on its own
+reading (ci.py's `reused`), and a candidate it does not find is stale, never run in the lookup task (ci.py's
+`afforded`), so it runs again as a row of its own, at its own size and deadline."""
+
+
+def limit_candidates(rows_: Sequence[tuple[str, str]], changes: Mapping[tuple[str, str], list[list[str]]],
+                     held: str) -> dict[tuple[str, str], str]:
+    """Of `rows_` a plan did not keep, those whose last run on these shared inputs on its first class `held`
+    was green on inputs whose only changed parts are execution limits (`followed.LIMITS`: "limit:cpu",
+    "limit:memory"), which the planner reads of its own host and a task of its own (`digests.contents`):
+    each with its kept token's place (`LIMIT_ONLY`), looked up in a kept task rather than run in one of its
+    own. A green run's parts are its provenance whole (a red run keeps none, `changed_parts`'
+    `UNRECORDED`); its row, its group's membership and its isolation are its key's other parts, unchanged;
+    a check-1 site's row is none (its map tasks are never reused)."""
+    limits = set(followed.LIMITS.values())
+    return {each: f"{held}:{LIMIT_ONLY}" for each in rows_
+            if changes.get(each) and changes[each][0] and set(changes[each][0]) <= limits
+            and not session.SITE.fullmatch(each[1])}
 
 
 SHARED_PARTS: dict[str, dict[str, str]] = {}
@@ -564,6 +699,8 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
         body = json.dumps({"key": key, "why": stated,
                            "depends": ran["depends"], "row": row_, "reads": ran["reads"],
                            "parts": None if parts is None else part_digests(parts),
+                           **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
+                              else {}),
                            "shared": SHARED_PARTS.get(common),
                            **({"read": read} if ran["depends"] is None and read is not None else {}),
                            "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],

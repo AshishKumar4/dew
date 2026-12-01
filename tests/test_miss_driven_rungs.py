@@ -172,6 +172,21 @@ def scripted_search(gather):
                      ns_group=None, base=None, resumed=None, gather=gather)
 
 
+@pytest.mark.parametrize("read", [[None], [[], []]], ids=["no schedule", "no common place"])
+def test_a_second_jump_that_reads_no_place_keeps_the_first_jumps_miss(read):
+    """A search whose first jump missed (its place, quote and miss recorded) and whose second reads no place,
+    some process stating no schedule or none every process reads as fitting (`read`, the processes'
+    rounds): its record keeps the first jump's whole under `missed`, as a second jump's does (train 1572 F3:
+    the second's record replaced the first's, its miss lost)."""
+    search = scripted_search(lambda mine: read)
+    first = {"jumped": True, "rung": search.current(), "split": 2, "priced_at": 2, "short": 10, "freed": 12,
+             "missed_by": 5}
+    search.jump = dict(first)
+    assert search.jumped(search.rung_now(), narrow=False, ns_group=None, candidates=[1, 2],
+                         begun=search.rung()) is None
+    assert search.jump["jumped"] is False and search.jump["missed"] == first, search.jump
+
+
 def test_a_jumped_rung_fitting_at_a_split_its_walk_passed_over_is_admitted_there():
     """A search whose start misses at every split, whose jump lands on the ladder's first place at split
     2, and whose place misses at 2 and, its forecast reading no split fitting, at 8: the place fits at 4,

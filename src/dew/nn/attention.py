@@ -102,7 +102,7 @@ from .sharding import SCORES, sequence_shards, varied_alike, varying_like
 from .visibility import window_sides
 
 AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "triton", "flash", "tpu", "template",
-                        "inference", "flash_inference"]
+                        "inference", "flash_inference", "cudnn_inference"]
 """Names which kernel an attention call runs.
 
 A run names it once for every attention layer it traces (`generation.chosen(attention=...)`, a run's

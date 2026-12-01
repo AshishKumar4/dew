@@ -51,6 +51,7 @@ from flax import linen as nn
 from flax.typing import Initializer
 from jax._src import ad_util, config as jax_config, core as jax_core
 from jax._src.lax import lax as lax_internal
+from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray
 
 from dew import _cache
@@ -71,6 +72,7 @@ from dew.mesh import (
 )
 from dew.nn.derivatives import formed_together_at
 from dew.nn.nested import staged
+from dew.nn.residuals import GATHERED_WEIGHTS
 
 if TYPE_CHECKING:
     from dew.nn.backbones.decoder_stack import DecoderBank, StackView
@@ -632,11 +634,13 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
 
 
 def _gathered_whole(operand: jax.Array, spec: jax.sharding.PartitionSpec) -> jax.Array:
-    """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits."""
+    """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits, the
+    gathered value named (`GATHERED_WEIGHTS`) for a plan that saves it rather than gather it again."""
+    gathered = operand
     for axis, entry in enumerate(spec):
         if names := mesh_axes(entry):
-            operand = jax.lax.all_gather(operand, names, axis=axis, tiled=True)
-    return operand
+            gathered = jax.lax.all_gather(gathered, names, axis=axis, tiled=True)
+    return operand if gathered is operand else checkpoint_name(gathered, GATHERED_WEIGHTS)
 
 
 def grouped_heads(shape: tuple[int, ...], groups: int) -> tuple[MeshAxes, MeshAxes]:
@@ -1375,6 +1379,66 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
     if ndim - stacked > len(axes):
         raise ValueError(f"{'/'.join(names)} has the axes {axes}, which cannot name its {ndim} dimensions")
     return (*(None,) * stacked, *axes[len(axes) - (ndim - stacked):])
+
+
+_STORED_AT: contextvars.ContextVar[Suffix] = contextvars.ContextVar("stored_at", default=())
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = contextvars.ContextVar(
+    "scanned_runs", default=())
+
+
+@contextlib.contextmanager
+def stored_at(*names: str) -> Iterator[None]:
+    """Within the block, a module applied apart from the tree it is stored in (a decision model's backbone
+    over its `backbone` subtree, a run's layer applied alone over its row) is stored at `names` under its
+    collections, past where an enclosing block's is: where a parameter it reads by its own scope's path is
+    stored (`stored_path`)."""
+    token = _STORED_AT.set((*_STORED_AT.get(), *names))
+    try:
+        yield
+    finally:
+        _STORED_AT.reset(token)
+
+
+@contextlib.contextmanager
+def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
+    """Within the block, the module at scope `path` is a decoder's scanned run (`dew.nn.backbones.
+    decoder_stack`) whose iterations each run the layers of one repeat of its `period`, its first repeat
+    the stored layers from `first`: a parameter read under it is stored at that layer
+    (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
+    read as one."""
+    token = _SCANNED_RUNS.set((*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period)))
+    try:
+        yield
+    finally:
+        _SCANNED_RUNS.reset(token)
+
+
+def stored_path(path) -> tuple:
+    """The stored path of the parameter a module reads by its own scope's `path` (`('params', *scope,
+    'kernel')`), as a tree's path (`DictKey`s): under the location the module applied apart is stored at
+    (`stored_at`), and inside a decoder's scanned run (`scanned_run`) where the store holds it: in the run's
+    bank, under the run's own name, where the store holds one, else at the stored layer its iteration's
+    position in the run's period names (the run's like layers declare their axes alike); any other path is
+    its own. Read only where a per-shard map takes its weight (`dew.nn.kernels.projections.
+    shard_placement`), whose declared axes are then read at that one stored path, a missing declaration
+    missing: a stored leaf's own placement reads its own path (`declared_axes`), and no parameter takes
+    another's declaration. Read at the module's own scope, the map asked for each weight on its widest
+    dimension and the partitioner resharded it, a scanned run's whole bank on each iteration."""
+    from dew.nn.backbones.layer_names import LAYERS, group_layers
+
+    names = parameter_path(path)
+    tail = (*_STORED_AT.get(), *names[1:])
+    held = _BOXED.get() or {}
+    for run, first, period in _SCANNED_RUNS.get():
+        if tail[:len(run)] != run or len(tail) == len(run) or (names[0], *tail) in held:
+            # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
+            continue
+        rest = tail[len(run):]
+        repeat = group_layers(rest[0]) if period > 1 else None
+        position = 0 if repeat is None else repeat.start
+        tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
+        break
+    return tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail))
 
 
 __all__ = ["ADAPTER_RANK", "RESIDUAL", "Link", "Schedule", "layers_of"]

@@ -11,13 +11,14 @@ import numpy as np
 from flax.traverse_util import flatten_dict
 
 from dew import _records
-from dew.batch import unboxed
+from dew.batch import FROZEN, unboxed
 from dew.interop.unread import Stored, equal, held, valued
 from dew.nn.sharding import abstract
 from dew.registry import dtype_name, resolve_dtype, storage_name
 
 if TYPE_CHECKING:
     from flax import linen as nn
+    from jax.typing import DTypeLike
 
     from dew.interop.streaming import LazyTree, SourceLeaf, WeightLayout
 
@@ -91,7 +92,7 @@ def declared_dtype(config: Mapping[str, object], tensors: Mapping[str, Stored]) 
                      "names (`dew.registry.DtypeName`) in the checkpoint")
 
 
-def checkpoint_dtype(stored: np.dtype, param_dtype: str = "float32", *,
+def checkpoint_dtype(stored: np.dtype, param_dtype: DTypeLike = "float32", *,
                      path: tuple[str, ...] = ()) -> np.dtype:
     """Floating payloads use parameter storage, or under `AUTO` keep the dtype
     each was stored in; integer and boolean state keeps its dtype. Constants
@@ -104,7 +105,7 @@ def checkpoint_dtype(stored: np.dtype, param_dtype: str = "float32", *,
     if path and path[0] == 'constants':
         param_dtype = 'float32'
     biased = bool(path) and path[0] == 'params' and path[-1] == 'head_bias'
-    if param_dtype == AUTO:
+    if str(param_dtype) == AUTO:
         floating = jnp.issubdtype(stored, jnp.floating)
         return np.promote_types(stored, np.float32) if biased and floating else stored
     dtype = resolve_dtype(param_dtype)
@@ -118,8 +119,50 @@ def checkpoint_dtype(stored: np.dtype, param_dtype: str = "float32", *,
     return np.dtype(dtype) if jnp.issubdtype(stored, jnp.floating) else stored
 
 
+@dataclasses.dataclass(frozen=True)
+class Storage:
+    """The dtype a load holds each floating parameter in, from the dtype it was stored in and its path:
+    at `param_dtype` by `checkpoint_dtype`'s rule, None keeping each as stored; then, where `decoding`
+    names a compute dtype, as decoding reads it (`decoding_storage`): one stored wider than `decoding`
+    narrowed to it, but for those `checkpoint_dtype` keeps in fp32. A frozen leaf takes its parameter's
+    path. A run's restore types its leaves by it (`dew.checkpoints.Checkpoints.materialized`), so a task's
+    load reads each leaf at the dtype it serves in and never holds the wider one on its devices (row
+    14338). Each is held as the dtype it resolves to, a name or a dtype alike (a float8 one a config names
+    none of among them): a record names its dtypes where it is written, not here."""
+
+    param_dtype: np.dtype | None = None
+    decoding: np.dtype | None = None
+
+    def __call__(self, stored: np.dtype, path: tuple[str, ...]) -> np.dtype:
+        # A frozen leaf (`dew.batch.freeze`) is read by the path `thaw` moves it to.
+        path = ("params", *path[1:]) if path[:1] == (FROZEN,) else path
+        held = np.dtype(stored if self.param_dtype is None else checkpoint_dtype(stored, self.param_dtype,
+                                                                                 path=path))
+        if self.decoding is None or held.itemsize <= jnp.dtype(self.decoding).itemsize:
+            return held
+        return checkpoint_dtype(held, self.decoding, path=path)
+
+    @classmethod
+    def asked(cls, param_dtype: DTypeLike | Storage | None) -> Storage | None:
+        """The storage a load's `param_dtype` asks: a dtype's by `checkpoint_dtype`'s rule, a storage
+        itself; None, each leaf as stored."""
+        return (param_dtype if isinstance(param_dtype, Storage)
+                else None if param_dtype is None else cls(np.dtype(resolve_dtype(param_dtype))))
+
+    def leaf(self, path: tuple[jax.tree_util.KeyEntry, ...], stored: np.dtype) -> np.dtype:
+        """The dtype the floating parameter at tree `path` (its collection first) is held in."""
+        return self(stored, tuple(jax.tree_util.keystr((key,), simple=True) for key in path))
+
+    @classmethod
+    def decoded(cls, model: nn.Module, param_dtype: np.dtype | None = None) -> Storage:
+        """The storage `model` decodes from, a load's at `param_dtype` read as `model` computes
+        (`decoding_storage`); a model that declares no compute dtype reads its weights as they are."""
+        compute = getattr(model, "dtype", None)
+        return cls(param_dtype, None if compute is None else np.dtype(resolve_dtype(compute)))
+
+
 def decoding_storage(model: nn.Module, variables: Mapping) -> Mapping:
-    """`variables` stored as decoding reads them: each floating parameter
+    """`variables` stored as decoding reads them (`Storage.decoded`): each floating parameter
     stored wider than `model`'s compute dtype cast to it, but for those
     `checkpoint_dtype` keeps in fp32, as a checkpoint loaded at that storage
     holds them, and as HF's `torch_dtype` and vLLM's `dtype` store a model.
@@ -128,17 +171,15 @@ def decoding_storage(model: nn.Module, variables: Mapping) -> Mapping:
     the storage its own `param_dtype` states. A caller casts before its
     program, not inside it, so the program is the one a load at that storage
     runs."""
-    compute = getattr(model, "dtype", None)
-    if compute is None:
+    storage = Storage.decoded(model)
+    if storage.decoding is None:
         return variables
 
     def stored(path: tuple[jax.tree_util.KeyEntry, ...], leaf):
-        names = tuple(jax.tree_util.keystr((key,), simple=True) for key in path)
         dtype = np.dtype(leaf.dtype)
-        if (names[0] != "params" or not jnp.issubdtype(dtype, jnp.floating)
-                or dtype.itemsize <= jnp.dtype(compute).itemsize):
+        if jax.tree_util.keystr(path[:1], simple=True) != "params" or not jnp.issubdtype(dtype, jnp.floating):
             return leaf
-        target = checkpoint_dtype(dtype, dtype_name(compute), path=names)
+        target = storage.leaf(path, dtype)
         return leaf if target == dtype else leaf.astype(target)
 
     return jax.tree_util.tree_map_with_path(stored, variables)

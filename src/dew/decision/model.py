@@ -21,6 +21,7 @@ from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, ModelInput
 from dew.nn.inspection import INSPECTED, QK, component, in_parts
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
 from dew.nn.protocols import EXIT_PASSES, EXITS, CountedCondition, Looped, TokenModel, VocabularyRows
+from dew.nn.sharding import stored_at
 from dew.nn.visibility import block_ends, block_starts
 from dew.nn.wrapping import HeadedModel
 from dew.objectives.base import joined
@@ -214,7 +215,8 @@ class DecisionModel(HeadedModel):
                                       **({} if loop_passes is None else {"loop_passes": loop_passes})}
 
         def applied(*args, **kwargs) -> tuple[jax.Array, Variables]:
-            with component("backbone"):
+            # Applied over its own subtree, the backbone's parameters stored under `backbone` (`stored_at`).
+            with component("backbone"), stored_at("backbone"):
                 out = self.backbone.apply(backbone, *args, mutable=list(opened) or False, **kwargs)
             return out if opened else (out, {})
         # The backbone's final states: its `hidden_states`, or a native encoder's own forward.
@@ -366,10 +368,12 @@ class DecisionModel(HeadedModel):
         head_sown: dict = {}
 
         def applied(*args, **kwargs) -> jax.Array:
-            if not opened:
-                return _array(self.head.apply(head, *args, **kwargs))
-            with component("head"):
-                out, held = self.head.apply(head, *args, mutable=list(opened), **kwargs)
+            # Applied over its own subtree, the head's parameters stored under `head` (`stored_at`).
+            with stored_at("head"):
+                if not opened:
+                    return _array(self.head.apply(head, *args, **kwargs))
+                with component("head"):
+                    out, held = self.head.apply(head, *args, mutable=list(opened), **kwargs)
             head_sown.update(held)
             return _array(out)
         # The questions' spans are pooled from the pass that holds them: the context's, where it holds

@@ -740,11 +740,11 @@ def test_a_verify_blocks_drafts_read_their_prefix_causally_interpreted(drafts):
 
 
 def a_verify_block_through_the_route_is_on_par(drafts: int) -> None:
-    """A GPU cell (tests/test_gpu_attention.py): a speculative verify block as the layer's cached call states
-    it (`CrossDocuments` of its drafts over each row's held keys, causal), through the attention template's
-    route, which runs a memory-bound inference call as the decode's work list (`attention_decode.serves`), 32
-    query heads over 8 key heads, rows of their own lengths over 4096 keys: on par with the reference path
-    over the same documents (check 1)."""
+    """A GPU cell (tests/test_gpu_attention_kernels.py): a speculative verify block as the layer's cached call
+    states it (`CrossDocuments` of its drafts over each row's held keys, causal), through the attention
+    template's route, which runs a memory-bound inference call as the decode's work list
+    (`attention_decode.serves`), 32 query heads over 8 key heads, rows of their own lengths over 4096 keys: on
+    par with the reference path over the same documents (check 1)."""
     from dew.nn.attention import scaled_dot_product_attention
     from dew.nn.documents import CrossDocuments
 
@@ -775,10 +775,10 @@ def served_small_pages() -> tuple[int, ...]:
 
 
 def a_paged_decode_step_of_small_pages_is_on_par(page: int) -> None:
-    """A GPU cell (tests/test_gpu_attention.py): a decode step over a paged pool of `page` keys a page, fewer
-    than its key tile holds, compiled on this GPU, its tiles' rows gathered through the table by the loading
-    warpgroup's cp.async copies (`gathered.Ring`, row 4772), 32 query heads over 8 key heads over 4096 keys
-    in a shuffled table: on par with the reference path over the pool gathered dense (check 1)."""
+    """A GPU cell (tests/test_gpu_attention_kernels.py): a decode step over a paged pool of `page` keys a
+    page, fewer than its key tile holds, compiled on this GPU, its tiles' rows gathered through the table by
+    the loading warpgroup's cp.async copies (`gathered.Ring`, row 4772), 32 query heads over 8 key heads over
+    4096 keys in a shuffled table: on par with the reference path over the pool gathered dense (check 1)."""
     keys, kv_heads = 4096, 8
     per_row = keys // page
     # Host constants and spans formed where its programs trace, so its GPU tier part's prepare computes

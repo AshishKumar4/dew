@@ -1149,8 +1149,9 @@ def test_a_cpu_call_whose_xla_scores_pass_its_devices_memory_holds_temporaries_l
 def _receipt_calls() -> list:
     """Each 16-bit receipt's calls (`attention_kernels.RECEIPTS`): one its receipts timed, built from the
     record's own geometry (its first (rows, tokens) pair or its shortest length, its first width, head
-    layout and mask), declared; and that call moved one axis past the record (a width, a length, a head
-    layout, a mask, a window, a row count or a dtype it did not time), none declaring it."""
+    layout and mask), declared; and that call moved one axis past the record (a width none of its kind's
+    receipts timed, a length, a head layout, a mask, a window, a row count or a dtype it did not time), none
+    declaring it."""
     from dew.nn import attention_kernels
 
     calls = []
@@ -1164,7 +1165,10 @@ def _receipt_calls() -> list:
                 "kv_heads": kv_heads, "causal": True if timed.causal is None else timed.causal,
                 "window": None, "dtype": jnp.bfloat16}
         calls.append(pytest.param(where, call, True, id=f"{where}-timed"))
-        past = {"width": {**call, "width": 2 * max(timed.widths) if max(timed.widths) < 256 else 32},
+        # A width none of its kind's receipts timed, where they part it by width (`CallKind.widths`).
+        widths = {width for _, each in attention_kernels.MEASURED[where, kind._replace(widths=None)]
+                  for width in each.widths}
+        past = {"width": {**call, "width": 2 * max(widths) if max(widths) < 256 else 32},
                 "longer": {**call, "rows": 1, "tokens": 2 * timed.longest},
                 # A head layout it did not time: at its group where it timed layouts exactly (8/2 for its
                 # 32/8), else one query head a key head.
@@ -1234,16 +1238,22 @@ def test_a_reference_call_of_any_leading_axes_runs(shape):
 
 def _launches(fn, *operands) -> set[str]:
     """The kernels `fn`'s program launches, by the launches themselves: FlashAttention's FFI targets
-    ('flash'), the template's Pallas launches ('template', `report.named`'s `attention_` kernels), and any
-    other native launch by its name."""
+    ('flash'), cuDNN's fused attention by its forward's primitives (`fused_attention_stablehlo`'s, 'cudnn'),
+    the template's Pallas launches ('template', `report.named`'s `attention_` kernels), and any other native
+    launch by its name."""
+    from jax._src.cudnn import fused_attention_stablehlo as cudnn_attention
     from reference_error import equations
 
     from dew.nn import programs
 
+    cudnn_forward = (cudnn_attention._dot_product_attention_fwd_p,
+                     cudnn_attention._dot_product_attention_fwd_p_wrapper)
     found = set()
     for equation in equations(jax.make_jaxpr(fn)(*operands).jaxpr, prune=programs.opaque):
         if equation.primitive.name == "ffi_call" and "flash" in str(equation.params.get("target_name")):
             found.add("flash")
+        elif equation.primitive in cudnn_forward:
+            found.add("cudnn")
         elif programs.opaque(equation):
             name = str(equation.params.get("name") or equation.params.get("name_and_src_info"))
             found.add("template" if name.startswith("attention_") else name)
@@ -1268,6 +1278,42 @@ def test_flash_inference_infers_on_flashattention_and_trains_on_the_template():
         trained = _launches(jax.grad(lambda *x: jnp.sum(call(*x).astype(jnp.float32)), argnums=(0, 1, 2)),
                             query, key, key)
     assert inferred == {"flash"} and trained == {"template"}, (inferred, trained)
+
+
+@pytest.mark.usefixtures("without_deterministic_ops")
+@pytest.mark.parametrize(("rows", "tokens", "width", "causal", "infers"), [
+    (1, 4096, 64, True, "flash"), (2, 8192, 256, False, "flash"), (1, 4096, 128, False, "cudnn"),
+    (2, 8192, 128, True, "cudnn")], ids=["1x4096-d64-causal", "2x8192-d256-full", "1x4096-d128-full",
+                                         "2x8192-d128-causal"])
+def test_an_rtx_pro_6000s_bf16_call_trains_on_the_template_and_infers_on_its_fastest_qualified_forward(
+        rows, tokens, width, causal, infers):
+    """A bf16 call an RTX PRO 6000's receipts timed (32 query heads over 8, M-NA-39b-g4's pairs), through the
+    default route, as a user's process runs it (no deterministic ops, which FlashAttention's backward
+    refuses): differentiated, the template's kernels alone, forward and derivatives, every reference's
+    training failing check 1 or not compiling there; undifferentiated, the fastest qualified forward alone,
+    FlashAttention-2's at widths 64 and 256 and cuDNN's at 128, where this host lowers it for the target, else
+    its program refused as it lowers, named (`selection.Unlowerable`). The cell sent the 1 x 4096 d64 causal
+    call's training to FlashAttention-2, took none of the others, and then sent every width's inference to
+    FlashAttention-2, cuDNN's measured faster at 128."""
+    from dew.nn import attention_kernels
+    from dew.nn.kernels import selection
+
+    query = jax.ShapeDtypeStruct((rows, tokens, 32, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((rows, tokens, 8, width), jnp.bfloat16)
+
+    def call(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=causal)
+
+    with generation.assumed("sm120"):
+        trained = _launches(jax.grad(lambda *x: jnp.sum(call(*x).astype(jnp.float32)), argnums=(0, 1, 2)),
+                            query, key, key)
+        if attention_kernels.unlowered(infers) is None:
+            assert _launches(call, query, key, key) == {infers}
+        else:
+            with pytest.raises(selection.Unlowerable) as refused:
+                jax.jit(call).trace(query, key, key).lower(lowering_platforms=("cuda",))
+            assert refused.value.kernel == infers
+    assert trained == {"template"}, trained
 
 
 def test_flash_inference_takes_a_call_under_deterministic_ops_that_flash_refuses(monkeypatch):

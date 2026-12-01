@@ -37,6 +37,16 @@ type Point = tuple[Hashable, int]
 
 
 @dataclass(frozen=True)
+class Starting:
+    """A point's key (`Chunk.points`) whose token is the first that starts at or after the point, so a token
+    across it stands before it, in what it closes: a block a token's first character stands in
+    (`dew.decision.layout.SegmentLayout.split`'s `each`). Any other point's token is the first that does
+    not end at or before it."""
+
+    key: Hashable
+
+
+@dataclass(frozen=True)
 class Chunk:
     """A piece of a row: `text`, or `ids` where it holds ids (a special token, media), with `marks`
     in its own characters or ids, and `points`, boundaries in them."""
@@ -118,7 +128,9 @@ def _whole(run: Sequence[Chunk], encoder: Encoder, offset: int, marks: dict[Hash
             if last <= first:
                 raise ValueError(f"mark {key!r} covers no token")
             marks[key] = (offset + first, offset + last)
-        points.update({key: offset + bisect.bisect_right(ends, at + point) for key, point in chunk.points})
+        points.update({key: offset + (bisect.bisect_left(starts, at + point) if isinstance(key, Starting)
+                                      else bisect.bisect_right(ends, at + point))
+                       for key, point in chunk.points})
         at += len(chunk.text)
     return ids
 

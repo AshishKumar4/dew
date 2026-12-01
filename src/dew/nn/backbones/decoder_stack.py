@@ -45,8 +45,16 @@ from ..inspection import counted, current_component, current_positions, watched_
 from ..kernels import generation
 from ..kv_cache import cache_at_layer, cache_from_layer
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
-from ..residuals import RESIDUALS
-from ..sharding import constrained, microbatched, microbatches, pipeline_stage, pipeline_stages
+from ..residuals import RESIDUALS, with_gathered
+from ..sharding import (
+    constrained,
+    microbatched,
+    microbatches,
+    pipeline_stage,
+    pipeline_stages,
+    scanned_run,
+    stored_at,
+)
 from .decoder_block import DecoderBlock, RematPolicy, scanned_remat
 from .layer_names import (
     array_rows,
@@ -581,10 +589,14 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 fetching=fetching, store=store, inputs=inputs):
             # A run reading a pass's bank scans as below: the in-backward run applies a layer on its weights
             # and the call's metadata alone (`_updated_in_backward`).
-            x = _updated_in_backward(run, x, attention_metadata=attention_metadata, remat=remat)
+            x = _updated_in_backward(run, x, attention_metadata=attention_metadata, remat=remat,
+                                     first=first, period=len(run.specs) if periodic else 1)
         else:
-            x = _scanned_run(run, x, step, store, inputs, count=count, periodic=periodic, fetching=fetching,
-                             train=train, decode=decode, remat=remat)
+            # The run's scope is the decoder's own, its iterations' parameters stored at its layers
+            # (`scanned_run`).
+            with scanned_run(run.path, first, len(run.specs) if periodic else 1):
+                x = _scanned_run(run, x, step, store, inputs, count=count, periodic=periodic,
+                                 fetching=fetching, train=train, decode=decode, remat=remat)
     return x
 
 
@@ -705,12 +717,14 @@ def _updates_in_backward(run: nn.Module, specs: Sequence[LayerSpec], *, train: b
 def _kept_without_a_rung(remat: RematPolicy | None) -> tuple[str, ...]:
     """Every named residual (`RESIDUALS`) a scanned run keeps where its block names no saving rung,
     dropping any `remat.recompute` asks the layers to recompute themselves, while recomputing the
-    elementwise values between them as XLA's fusions of a layer at a time do (row 4098)."""
+    elementwise values between them as XLA's fusions of a layer at a time do (row 4098), and the gathered
+    weights where the step's plan keeps them (`with_gathered`)."""
     recomputed = () if remat is None else remat.recompute
-    return tuple(name for name in RESIDUALS if name not in recomputed)
+    return with_gathered(name for name in RESIDUALS if name not in recomputed)
 
 
-def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematPolicy | None):
+def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematPolicy | None, first: int,
+                         period: int):
     """A scanned run as `dew.nn.in_backward.scanned_run` computes it: each layer the run's own module
     applied on its row of the run's weights, its dropout drawn from a key of its own split from the run's,
     under the layer's rung, or where it names none or recomputes named residuals itself every named residual
@@ -734,7 +748,9 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     def applied(weights_i, carry, own, metadata):
         key, constants_i = own
         rngs = None if key is None else {"dropout": key}
-        with scanned_remat():
+        # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
+        # layers (`scanned_run`, the layers from `first` of its `period`).
+        with scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path):
             return alone.apply({"params": weights_i, **constants_i}, carry, train=True, decode=False,
                                kv_store=None, per_layer_input=None, attention_metadata=metadata, rngs=rngs)
 

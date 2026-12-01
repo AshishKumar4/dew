@@ -22,10 +22,11 @@ class Checkpoints(directory: str, *, keep: int | Keep = 2, local_directory: str 
   .kept(self) -> list[Kept]
   .latest: property -> int | None
   .local_path: property -> str
-  .materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *, step: int, param_dtype: jax.typing.DTypeLike | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
+  .materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *, step: int, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
   .path(self, step: int) -> str
   .pinned(self, step: int | str | None = None) -> int
-  .placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
+  .placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
+  .placement(self, step: int | str | None, *, mesh=None, layout=None) -> HostPlacement
   .position(self, step: int, share: DataPartition) -> bytes | None
   .posthoc_ema(self, std: float, step: int | None = None) -> Variables
   .profile_metadata(self, step: int) -> tuple[int, tuple[float, ...]]
@@ -41,7 +42,7 @@ class Checkpoints(directory: str, *, keep: int | Keep = 2, local_directory: str 
   .source(self, step: int) -> str
   .stored(self, step: int | str | None = None) -> Variables
   .training(self, step: int) -> JSON
-  .variables(self, *, step: int | str | None = None, ema: bool | None = None, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',)), unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables
+  .variables(self, *, step: int | str | None = None, ema: bool | None = None, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',)), unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables
   .wait(self) -> None
   .window_size(self, step: int) -> int
   .would_keep(self, ranking: Ranking | Sequence[Ranking]) -> bool
@@ -372,7 +373,7 @@ def jit(function: Callable[P, R], **arguments: Unpack[JitArguments]) -> OuterPro
 module kernels  [dew.kernels]
   class KernelRefused(choice: str, kernel: str, first: Refusal, rest: Iterator[Refusal]) -> None  [dew.nn.kernels.selection]
     .refusals: property -> list[Refusal]
-  class Kernels(attention: Literal['cudnn', 'flash', 'flash_inference', 'inference', 'reference', 'template', 'tpu', 'triton', 'xla'] | None = None, attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None, blockwise_fp8: Literal['mosaic', 'xla'] | None = None, decode: Literal['cudnn', 'decode', 'reference', 'template', 'xla'] | None = None, delta_decode: Literal['fused', 'step', 'xla'] | None = None, delta_gates: Literal['apart', 'joined'] | None = None, diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None, gate_up: Literal['apart', 'joined'] | None = None, gated_delta_rule: Literal['fla', 'mosaic_gpu', 'xla'] | None = None, gated_mlp: Literal['apart', 'fused', 'wide'] | None = None, gemm_epilogue: Literal['fused', 'xla'] | None = None, gemm_prologue: Literal['fused', 'xla'] | None = None, grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'triton', 'xla'] | None = None, layer_scan: Literal['plain', 'scanned'] | None = None, linear_ce: Literal['mosaic', 'xla'] | None = None, low_rank: Literal['fused', 'xla'] | None = None, mxfp8: Literal['mosaic', 'xla'] | None = None, narrow_copies: Literal['off', 'on'] | None = None, nvfp4: Literal['packed', 'xla'] | None = None, nvfp4_block: Literal['mosaic', 'xla'] | None = None, paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None, qkv: Literal['apart', 'joined'] | None = None, rms_norm: Literal['pallas', 'xla'] | None = None, selective_scan: Literal['mosaic_gpu', 'xla'] | None = None, short_conv: Literal['mosaic_gpu', 'xla'] | None = None, sparse_attention: Literal['template', 'xla'] | None = None, ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None, swiglu: Literal['pallas', 'xla'] | None = None, syrk: Literal['mosaic', 'xla'] | None = None, wkv4: Literal['mosaic_gpu', 'xla'] | None = None, *, head: Literal['pallas', 'xla'] | None = None, memory_form: Literal['derived', 'form', 'general'] | None = None, merge: Literal['mosaic', 'triton'] | None = None, router: Literal['fused', 'xla'] | None = None) -> None  [dew.kernels]
+  class Kernels(attention: Literal['cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'inference', 'reference', 'template', 'tpu', 'triton', 'xla'] | None = None, attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None, blockwise_fp8: Literal['mosaic', 'xla'] | None = None, decode: Literal['cudnn', 'decode', 'reference', 'template', 'xla'] | None = None, delta_decode: Literal['fused', 'step', 'xla'] | None = None, delta_gates: Literal['apart', 'joined'] | None = None, diagonal_scan: Literal['mosaic_gpu', 'xla'] | None = None, gate_up: Literal['apart', 'joined'] | None = None, gated_delta_rule: Literal['fla', 'mosaic_gpu', 'xla'] | None = None, gated_mlp: Literal['apart', 'fused', 'wide'] | None = None, gemm_epilogue: Literal['fused', 'xla'] | None = None, gemm_prologue: Literal['fused', 'xla'] | None = None, grouped_matmul: Literal['apart', 'cutlass', 'mosaic', 'triton', 'xla'] | None = None, layer_scan: Literal['plain', 'scanned'] | None = None, linear_ce: Literal['mosaic', 'xla'] | None = None, low_rank: Literal['fused', 'xla'] | None = None, mxfp8: Literal['mosaic', 'xla'] | None = None, narrow_copies: Literal['off', 'on'] | None = None, nvfp4: Literal['packed', 'xla'] | None = None, nvfp4_block: Literal['mosaic', 'xla'] | None = None, paged_decode: Literal['gathered', 'template', 'tpu', 'triton'] | None = None, qkv: Literal['apart', 'joined'] | None = None, rms_norm: Literal['pallas', 'xla'] | None = None, selective_scan: Literal['mosaic_gpu', 'xla'] | None = None, short_conv: Literal['mosaic_gpu', 'xla'] | None = None, sparse_attention: Literal['template', 'xla'] | None = None, ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None, swiglu: Literal['pallas', 'xla'] | None = None, syrk: Literal['mosaic', 'xla'] | None = None, wkv4: Literal['mosaic_gpu', 'xla'] | None = None, *, head: Literal['pallas', 'xla'] | None = None, memory_form: Literal['derived', 'form', 'general'] | None = None, merge: Literal['mosaic', 'triton'] | None = None, router: Literal['fused', 'xla'] | None = None) -> None  [dew.kernels]
     .named(self) -> dict[str, str]
   choices = frozenset({'attention', 'attention_mainloop', 'blockwise_fp8', 'decode', 'delta_decode', 'delta_gates', 'diagonal_scan', 'gate_up', 'gated_delta_rule', 'gated_mlp', 'gemm_epilogue', 'gemm_prologue', 'grouped_matmul', 'head', 'layer_scan', 'linear_ce', 'low_rank', 'memory_form', 'merge', 'mxfp8', 'narrow_copies', 'nvfp4', 'nvfp4_block', 'paged_decode', 'qkv', 'rms_norm', 'router', 'selective_scan', 'short_conv', 'sparse_attention', 'ssd', 'swiglu', 'syrk', 'wkv4'})
   def use(kernels: dew.kernels.Kernels | None = None, /, **names: str) -> collections.abc.Iterator[None]  [dew.kernels]
@@ -745,6 +746,8 @@ dew.decision.layout.OptionLines
   marker: Literal['none', 'before', 'after'] = 'none'
   noul_first: Literal['true', 'false'] = 'true'
   values: dew.decision.layout.Values = Values(indexed=None, item='[{index}] {value}', start=0, empty=None, names='as_is')
+  alike: bool = False
+  unnamed: str | None = None
 dew.decision.layout.Reads
   table: tuple[tuple[str, str, How], ...]
 dew.decision.layout.RequestSummary
@@ -754,6 +757,7 @@ dew.decision.layout.RequestSummary
   options_join: str = ', '
   render: Render = 'entry'
   values: dew.decision.layout.Values = Values(indexed=None, item='[{index}] {value}', start=0, empty=None, names='as_is')
+  kinds: collections.abc.Mapping[str, str] | None = None
 dew.decision.layout.Schema
   stream: str = 'row'
 dew.decision.layout.Special
@@ -777,6 +781,7 @@ dew.decision.layout.Values
   start: int = 0
   empty: str | None = None
   names: Literal['as_is', 'words', 'lower'] = 'as_is'
+  positions: int | None = None
 dew.diffusion.discrete.MDLM
   mask_id: int
   eps: float = 0.001
@@ -893,7 +898,7 @@ dew.interop.source_options.SourceOptions
   step: int | str | None = None
   ema: bool | None = None
 dew.kernels.Kernels
-  attention: Literal['cudnn', 'flash', 'flash_inference', 'inference', 'reference', 'template', 'tpu', 'triton', 'xla'] | None = None
+  attention: Literal['cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'inference', 'reference', 'template', 'tpu', 'triton', 'xla'] | None = None
   attention_mainloop: Literal['mosaic', 'portable', 'triton'] | None = None
   blockwise_fp8: Literal['mosaic', 'xla'] | None = None
   decode: Literal['cudnn', 'decode', 'reference', 'template', 'xla'] | None = None

@@ -25,7 +25,7 @@ from jax.typing import DTypeLike
 from dew._records import JSON
 from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
-from dew.nn.residuals import Residual
+from dew.nn.residuals import GATHERED_WEIGHTS, Residual, keeps_gathered
 
 from .activations import gelu_exact_torch, gelu_tanh
 from .attention_blocks import NormalAttention, QKNorm
@@ -432,8 +432,20 @@ class RematLadder(nn.Module):
         return self if restored is None else self.clone(remat=restored)
 
 
+def _kept_with_gathered(policy):
+    """`policy` (None: nothing saved), and each layer's gathered weights beside it where the step traced
+    keeps them (`dew.nn.residuals.keeping_gathered`), read as the remat partitions its block."""
+    gathered = jax.checkpoint_policies.save_only_these_names(GATHERED_WEIGHTS)
+
+    def kept(prim, *args, **params) -> bool:
+        return ((keeps_gathered() and gathered(prim, *args, **params))
+                or (policy is not None and policy(prim, *args, **params)))
+    return kept
+
+
 def remat_block(block_cls, enabled: RematChoice, policy: str | None = 'dots'):
-    """Optionally rematerialize a block class under `saved_through_remat`.
+    """Optionally rematerialize a block class under `saved_through_remat`, each layer's gathered weights
+    saved beside it where the step keeps them (`_kept_with_gathered`).
 
     Blocks with complex intermediates (the S5 mixer) pass policy=None, since a
     saved residual goes through jax.lax.reduce_precision, which accepts only
@@ -448,7 +460,7 @@ def remat_block(block_cls, enabled: RematChoice, policy: str | None = 'dots'):
     return nn.remat(
         block_cls,
         static_argnums=tuple(i for i, name in enumerate(names) if name == 'train'),
-        policy=(saved_through_remat if policy == 'dots' else None),
+        policy=_kept_with_gathered(saved_through_remat if policy == 'dots' else None),
     )
 
 

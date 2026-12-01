@@ -51,6 +51,168 @@ def test_a_failed_lowering_raises_to_its_readers_and_the_next_asking_lowers_afre
     assert mine and again and afresh is not lowering
     lowerings.withdrawn(key)
 
+MIXED_SETTLE = """
+import concurrent.futures
+import contextvars
+import dataclasses
+import json
+import threading
+
+import jax
+import jax.numpy as jnp
+from jax.extend.core import Primitive
+from jax.interpreters import mlir
+
+from dew.nn.kernels import tuning
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.templates import lowerings, report
+
+# A launch whose certification's lowering (its replay, lowered for the certifying GPU) raises a ValueError,
+# the step's own lowering (the host's CPU) lowering it as the identity.
+unlowered = Primitive("unlowered_on_a_gpu")
+unlowered.def_impl(lambda x: x)
+unlowered.def_abstract_eval(lambda x: x)
+mlir.register_lowering(unlowered, mlir.lower_fun(lambda x: x, multiple_results=False))
+
+
+def refused(ctx, x):
+    raise ValueError("no GPU lowering of unlowered_on_a_gpu")
+
+
+mlir.register_lowering(unlowered, refused, platform="cuda")
+
+# A launch whose certification's first lowering for the GPU waits for `gate` once it is under way (`entered`),
+# so another caller holds its reservation while the block reads it; each such lowering counted.
+held_up = Primitive("held_up_on_a_gpu")
+held_up.def_impl(lambda x: x)
+held_up.def_abstract_eval(lambda x: x)
+mlir.register_lowering(held_up, mlir.lower_fun(lambda x: x, multiple_results=False))
+entered, gate, held_lowerings = threading.Event(), threading.Event(), []
+
+
+def waiting(ctx, x):
+    held_lowerings.append(threading.current_thread().name)
+    if len(held_lowerings) == 1:
+        entered.set()
+        gate.wait()
+    return [x]
+
+
+mlir.register_lowering(held_up, waiting, platform="cuda")
+
+
+@dataclasses.dataclass(frozen=True)
+class Failing(tuning.KernelOp):
+    name = "failing"
+    config_cls = int
+
+    def _fwd(self, x, w, *, config, return_residuals=False):
+        return unlowered.bind(x * w), None
+
+    def _get_heuristics_config(self, ba):
+        return 1
+
+    def _get_autotuning_configs(self, ba):
+        return {1}
+
+
+@dataclasses.dataclass(frozen=True)
+class Held(tuning.KernelOp):
+    name = "held"
+    config_cls = int
+
+    def _fwd(self, x, w, *, config, return_residuals=False):
+        return held_up.bind(x - w), None
+
+    def _get_heuristics_config(self, ba):
+        return 1
+
+    def _get_autotuning_configs(self, ba):
+        return {1}
+
+
+@dataclasses.dataclass(frozen=True)
+class Scaled(tuning.KernelOp):
+    name = "scaled"
+    config_cls = int
+
+    def _fwd(self, x, w, *, config, return_residuals=False):
+        return x * w + 1, None
+
+    def _get_heuristics_config(self, ba):
+        return 1
+
+    def _get_autotuning_configs(self, ba):
+        return {1}
+
+
+lowered = []
+jax.monitoring.register_event_duration_secs_listener(
+    lambda event, seconds, *, fun_name=None, **_: lowered.append(fun_name)
+    if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
+shapes = [jax.ShapeDtypeStruct((8, 16), jnp.float32)] * 2
+
+
+def aside(step):
+    with report.certifying_aside():
+        step.trace(*shapes).lower()
+
+
+def replays():
+    # The lowerings of Scaled's certification since the last asked, each its replay's.
+    count = sum("certified_Scaled_" in (name or "") for name in lowered)
+    lowered.clear()
+    return count
+
+
+# Another caller certifying `Held` in turn, its lowering under way (`entered`) and held at `gate`: the
+# block's capture of it reads that caller's reservation. Its trace reaching the failing launch first, the
+# block's settle drains it first, the others after: its failure raised to the block's caller, whose thread
+# records it.
+both = jax.jit(lambda x, w: Failing()(x, w).sum() + Held()(x, w).sum() + Scaled()(x, w).sum())
+held_alone = jax.jit(lambda x, w: Held()(x, w).sum())
+alone = jax.jit(lambda x, w: Scaled()(x, w).sum())
+with report.certifying(compile_only_gpus("sm90")[0]):
+    other = threading.Thread(target=contextvars.copy_context().run, name="other caller",
+                             args=(lambda: held_alone.trace(*shapes).lower(),))
+    other.start()
+    entered.wait()
+    (held_key,) = lowerings._UNDER_WAY
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        raised = pool.submit(contextvars.copy_context().run, aside, both).exception()
+    first = replays()
+    # A third caller asking for `Held` as a certification in turn does (`lowerings.reserved`): the other
+    # caller's lowering, still under way, or none, which would compile it again.
+    third, duplicate = lowerings.reserved(held_key)
+    if duplicate:
+        lowerings.withdrawn(held_key, third.future)
+    under_way = sorted(lowerings._UNDER_WAY) == [held_key]
+    gate.set()
+    other.join()
+    aside(alone)
+    second = replays()
+    certified = sorted(each.op for each in report.certifications())
+print(json.dumps({"raised": f"{type(raised).__name__}: {raised}", "first": first, "under_way": under_way,
+                  "duplicate": duplicate, "held": held_lowerings, "second": second, "certified": certified}))
+"""
+
+
+def test_a_settle_a_capture_fails_in_withdraws_the_captures_it_left(tmp_path):
+    """A block certifying aside whose trace reached a launch whose certification's lowering raises a
+    ValueError, then one another caller is lowering, then one it lowers itself (`MIXED_SETTLE`): the block's
+    settle raises the failure to its caller as it was raised and withdraws the capture it reserved and left
+    unkept, so a later block certifying it lowers it afresh, once, and certifies it (kernel audit P2 14640:
+    a normal trace leaves its block before its settle, the capture held with its replay's closure, a later
+    block reading it never lowered); the other caller's reservation it leaves, so a third caller reads that
+    lowering under way rather than compiling it again (Train 1572's review, F1), which lowers once."""
+    found = fresh(MIXED_SETTLE, platforms="cpu", cache_dir=tmp_path / "cache", flags=keeping_picks())
+    assert found["raised"] == "ValueError: no GPU lowering of unlowered_on_a_gpu", found
+    assert (found["first"], found["under_way"], found["duplicate"], found["second"]) == (1, True, False, 1), \
+        found
+    assert found["held"] == ["other caller"], found
+    assert found["certified"] == ["Held", "Scaled"], found
+
+
 CAPTURED_STEP = """
 import dataclasses
 import json

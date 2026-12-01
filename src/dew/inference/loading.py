@@ -30,10 +30,10 @@ from dew.objectives.base import SavedTask
 from dew.registry import dtype_name, import_trusted
 
 if TYPE_CHECKING:
+    import numpy as np
     from jax.sharding import Mesh
     from jax.tree_util import KeyPath
 
-    from dew.distributed.host import Leaf
     from dew.distributed.placement import Layout, MeshSpec
     from dew.inference.tasks import SavedRun
 
@@ -205,9 +205,11 @@ def _from_source(source: str, *, mesh: MeshSpec | Mesh | None, layout: Layout | 
 
 
 def place(variables: Variables, mesh: MeshSpec | Mesh | None, layout: Layout | None, *,
-          cast: Callable[[KeyPath, Leaf], Leaf] | None = None) -> Variables:
+          dtypes: Callable[[KeyPath, np.dtype], np.dtype] | None = None) -> Variables:
     """Place `variables` on `mesh`, a native mesh or the one a `MeshSpec`
-    describes, one leaf at a time, each as `cast(path, leaf)` makes it where given (`stream`).
+    describes, one leaf at a time, each host leaf cast to the dtype `dtypes(path, dtype)` gives where given
+    as it is placed, its placement chosen and checked at that dtype before any leaf moves
+    (`dew.distributed.host.HostPlacement`).
 
     The sharding is the one the trainer gives a train state's parameters under
     `layout`; `dew.distributed.host.stream` places the leaves, updating the
@@ -218,11 +220,8 @@ def place(variables: Variables, mesh: MeshSpec | Mesh | None, layout: Layout | N
     `dew.nn.sharding.drawn_axes`); a plain tree with neither is split over
     fsdp by its shapes alone, and a tensor or expert split needs the table.
     """
-    from dew.distributed.host import stream
-    from dew.distributed.placement import Layout as DefaultLayout, MeshSpec as DefaultMesh, device_mesh
+    from dew.distributed.host import HostPlacement
+    from dew.distributed.placement import MeshSpec as DefaultMesh, device_mesh
 
-    placed_on = device_mesh(DefaultMesh() if mesh is None else mesh)
-    chosen_layout = DefaultLayout() if layout is None else layout
-    shardings = chosen_layout.shardings(placed_on, variables)
-    chosen_layout.check(variables, shardings, placed_on)
-    return stream(variables, shardings, cast=cast)
+    placement = HostPlacement(device_mesh(DefaultMesh() if mesh is None else mesh), layout)
+    return placement.place(variables, dtypes=dtypes, in_place=True)

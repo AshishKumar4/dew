@@ -84,7 +84,7 @@ from dew._cleanup import attempted
 from dew._coordination import agreed, broadcast_from_process_zero, from_every_process, seen_by_every_process
 from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share, text
-from dew.batch import PARAMETER_ROOTS, Variables
+from dew.batch import PARAMETER_ROOTS, Variables, under_roots
 from dew.checkpoints import _host
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid
@@ -130,8 +130,7 @@ from dew.checkpoints._state_trees import (
     _with,
     _with_ema_deltas,
     ahead_done,
-    parameter_dtype,
-    parameter_paths,
+    parameter_storage,
 )
 from dew.checkpoints._step_records import counted_processes, gather_positions, read_position, step_record
 from dew.checkpoints.averaging import (
@@ -153,6 +152,8 @@ if TYPE_CHECKING:
 
     from dew.data.dataset import DataPartition
     from dew.data.text import Tokenizer
+    from dew.distributed.host import HostPlacement
+    from dew.interop.weights import Storage
     from dew.state import Accumulation, TrainState
 
 # One field of the train state as a checkpoint holds it: a scalar array, a
@@ -1913,7 +1914,7 @@ class Checkpoints:
         return table
 
     def variables(self, *, step: int | str | None = None, ema: bool | None = None,
-                  mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | None = None,
+                  mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None,
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
                   unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables:
         """Read the selected step's live or averaged variables onto the requested layout, or with
@@ -1978,7 +1979,7 @@ class Checkpoints:
         return jax.device_get(params) if on_host else params
 
     def placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None,
-               param_dtype: jax.typing.DTypeLike | None = None,
+               param_dtype: jax.typing.DTypeLike | Storage | None = None,
                parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS) -> Variables:
         """`tree`, host arrays of `step`'s variables (`variables(on_host=True)`'s), placed onto `layout`
         over `mesh` as `variables` places a read of them, under the run's boxed axes, each floating leaf
@@ -1986,26 +1987,35 @@ class Checkpoints:
         return _host.placed(self, step, tree, mesh=mesh, layout=layout, param_dtype=param_dtype,
                             parameter_roots=parameter_roots)
 
+    def placement(self, step: int | str | None, *, mesh=None, layout=None) -> HostPlacement:
+        """Where `placed` places `step`'s variables, read off the step once (`_host.placement`): a load
+        that holds its weights on the host places them again by it after the step is gone."""
+        return _host.placement(self, step, mesh=mesh, layout=layout)
+
     def materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *,
-                     step: int, param_dtype: jax.typing.DTypeLike | None = None,
+                     step: int, param_dtype: jax.typing.DTypeLike | Storage | None = None,
                      parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS) -> Variables:
         """The variables at `step` whose leaves `template` names (`stored`'s, under `"variables"`, and
         under `"ema"` the averaged ones, merged over them), restored onto `placement`'s shardings, no
-        other leaf read; the floating leaves under `parameter_roots` read as `param_dtype` where one is
-        given, the rest in their stored dtypes. Every load of a run's variables restores through it: a
-        whole run's onto its layout (`variables`) and a bank's rows onto theirs
-        (`dew.inference.banks.CheckpointBanks`)."""
+        other leaf read; the floating leaves under `parameter_roots` read in the storage `param_dtype`
+        names where one is given (`dew.interop.weights.Storage`: a dtype by `checkpoint_dtype`'s rule, a
+        head's bias kept fp32 at least as a source's load keeps it, or a task's decoding storage), the rest
+        in their stored dtypes. Every load of a run's variables restores through it: a whole run's onto its
+        layout (`variables`) and a bank's rows onto theirs (`dew.inference.banks.CheckpointBanks`)."""
         from dew.batch import merge
+        storage = parameter_storage(param_dtype)
 
-        target = parameter_dtype(param_dtype)
-        selected = set() if target is None else parameter_paths(template["variables"], parameter_roots)
-        # Each leaf in the dtype it is asked in, or else in the dtype this process holds its stored one in: a
-        # stored float64 a float32 where x64 is off.
-        typed = jax.tree_util.tree_map_with_path(
-            lambda path, leaf, sharding: jax.ShapeDtypeStruct(
-                leaf.shape, target if path[1:] in selected else jax.dtypes.canonicalize_dtype(
-                    leaf.dtype, allow_extended_dtype=True), sharding=sharding),
-            dict(template), dict(placement))
+        def stored_as(path: tuple, leaf: jax.ShapeDtypeStruct, sharding) -> jax.ShapeDtypeStruct:
+            # Each leaf in the dtype its storage holds it in, or else in the dtype this process holds its
+            # stored one in: a stored float64 a float32 where x64 is off.
+            if storage is None or not (jnp.issubdtype(leaf.dtype, jnp.floating)
+                                       and under_roots(path[1:], parameter_roots)):
+                return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.canonicalize_dtype(
+                    leaf.dtype, allow_extended_dtype=True), sharding=sharding)
+            return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.canonicalize_dtype(
+                storage.leaf(path[1:], np.dtype(leaf.dtype))), sharding=sharding)
+
+        typed = jax.tree_util.tree_map_with_path(stored_as, dict(template), dict(placement))
         values, _ = self.restore(typed, step=step)
         params = values.pop("variables")
         return merge(params, values["ema"]) if "ema" in values else params

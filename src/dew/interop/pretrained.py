@@ -151,16 +151,11 @@ def on_default_device(variables: Variables, *, cast: Callable[[KeyPath, Leaf], L
     completes before the next starts, and its host copy is released (a memory-mapped one's pages
     evicted, `dew.distributed.pages.evict`) once its device copy is written back in its place. A leaf is
     as `cast(path, leaf)` makes it where given, cast as it is placed."""
-    from dew.distributed.host import placed_leaves
-
-    def placed(path: KeyPath, leaf: Leaf) -> Leaf:
-        if not isinstance(leaf, (np.ndarray, np.generic)):
-            return leaf
-        return jax.device_put(leaf if cast is None else cast(path, leaf))
+    from dew.distributed.host import onto_default_device
 
     # A freshly loaded tree's nodes are its own plain dicts, written in place so that no host leaf
     # outlives its device copy.
-    return placed_leaves(variables, placed, in_place=True)
+    return onto_default_device(variables, cast)
 
 
 @dataclass(frozen=True)

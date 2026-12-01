@@ -706,6 +706,8 @@ class StepCompiler[L, E]:
         self._narrow, self._xla_defaults = True, False
         # The Newton-Schulz stacks the step joins at a time where the run states none (`ns_group`).
         self._ns_group: int | None = None
+        # Whether the step keeps its layers' gathered compute weights (`gathered`), a plan's choice alone.
+        self._gathered = False
         self._resumed_rung: JSON = None
         # The rung each newly met shape starts from, as the first compile found the objective: its modules,
         # head tile, XLA option choice and record (`at_base_rung`).
@@ -754,6 +756,13 @@ class StepCompiler[L, E]:
         return self._narrow
 
     @property
+    def gathered(self) -> bool:
+        """Whether the step keeps each layer's gathered compute weights from its forward for its backward, at
+        the rung it stands at (`dew.nn.residuals.keeping_gathered`): every trace of the step reads it
+        (`StepSettings.gathered`, `Trainer._settings`)."""
+        return self._gathered
+
+    @property
     def ns_group(self) -> int | None:
         """The Newton-Schulz stacks of one shape the step joins at a time where its run states none, at the
         rung it stands at (`dew.newton_schulz.released`): None joins them all. Every trace of the step reads
@@ -770,7 +779,8 @@ class StepCompiler[L, E]:
         modules' remat (`recompute_record`) and whether the step keeps XLA's default options
         (`dew.training.planning.FitSearch.ladder`). A checkpoint records it, since each decides the program
         a step runs."""
-        return rung_record(self.objective, self._xla_defaults, narrow=self._narrow, ns_group=self._ns_group)
+        return rung_record(self.objective, self._xla_defaults, narrow=self._narrow, ns_group=self._ns_group,
+                           gathered=self._gathered)
 
     def checkpoint_rung(self) -> dict[str, JSON]:
         """The rung a checkpoint records: the run's own, which every newly met
@@ -824,6 +834,7 @@ class StepCompiler[L, E]:
             self.objective.restore_head(tile, fused=bool(rung['head_fused']))
             self._xla_defaults, self._narrow = defaults, bool(rung['narrow'])
             self._ns_group = None if rung['ns_group'] is None else integer(rung['ns_group'], "rung ns_group")
+            self._gathered = boolean(rung.get('gathered', False), "rung gathered")
             # The base modules at the pass count the step being compiled runs, whatever they were taken at.
             self.phase_passes.restored(self.objective)
         recorded = self._plan_of(batch)
@@ -852,6 +863,8 @@ class StepCompiler[L, E]:
         group = fields.get("ns_group")
         if group is not None:
             self._ns_group = integer(group, "rung ns_group")
+        # A plan that kept its gathered weights, its frontier's (`FitSearch.above`), taken as it states.
+        self._gathered = boolean(fields.get("gathered", False), "rung gathered")
         self._resumed_rung = self.rung()
 
 
@@ -1378,10 +1391,11 @@ class StepCompiler[L, E]:
         candidates = splits(stepping.shape.rows, batch, mesh, settings.microbatches, stepping.shape.split)
         stepping = self.loss_shaped(stepping, schedule)
 
-        def lower(split: int, narrow: bool, ns_group: int | None) -> Candidate:
-            # Its Newton-Schulz stacks joined as the rung asked releases them (`StepSettings.ns_group`).
-            grouped = dataclasses.replace(stepping, settings=dataclasses.replace(stepping.settings,
-                                                                                 ns_group=ns_group))
+        def lower(split: int, narrow: bool, ns_group: int | None, gathered: bool = False) -> Candidate:
+            # Its Newton-Schulz stacks joined as the rung asked releases them (`StepSettings.ns_group`), its
+            # gathered weights kept as it asked (`StepSettings.gathered`).
+            grouped = dataclasses.replace(stepping, settings=dataclasses.replace(
+                stepping.settings, ns_group=ns_group, gathered=gathered))
             return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow)
 
         # Read before anything traces, so a recorded rung is the first one lowered: a record of a run of this
@@ -1423,7 +1437,7 @@ class StepCompiler[L, E]:
             None if self._base_rung is None
             else self._base_rung[1], resumed, remat=self.remat, ahead=self.ahead,
             provisional=provisional, stated_remat=stated, unplaced=unplaced, executables=self._executables,
-            copies=copies_narrow(settings, state))
+            copies=copies_narrow(settings, state), gathered=self._gathered, frontier=frontier)
         if search.provisional:
             # Its programs held until a plan is taken in its place, or its run abandons it, even where it
             # refuses (`Unplaced.release`, `dew.training.ahead.LaterPlans`).
@@ -1452,7 +1466,7 @@ class StepCompiler[L, E]:
         self.ahead = search.ahead
         planned.at.put(self.objective)
         self._xla_defaults, self._narrow = planned.at.xla_defaults, planned.at.narrow
-        self._ns_group = planned.at.ns_group
+        self._ns_group, self._gathered = planned.at.ns_group, planned.at.gathered
         trials = Trials(state, batch, owned=False) if trials is None else trials
         planned = self._guided(stepping, planned, mesh, search, trials, lower)
         # Every executable and traced step the search kept but the plan's dropped (row 12131); a provisional
@@ -1479,13 +1493,14 @@ class StepCompiler[L, E]:
         return planned, flops, plan, validation, keep
 
     def _guided(self, stepping: Stepping, planned: Planned, mesh: Mesh, search: FitSearch, trials: Trials,
-                lower: Callable[[int, bool, int | None], Candidate]) -> Planned:
+                lower: Callable[[int, bool, int | None, bool], Candidate]) -> Planned:
         """`planned` guided under AutoPGLE where the process asks it (`pgle_runs`, `Planned.guided`): its
         profiled runs over `trials` and the step lowered again (`lower`), as it is otherwise."""
         if not (runs := pgle_runs()):
             return planned
         run = self.runner(stepping, planned, mesh)
-        relower = functools.partial(lower, planned.split, planned.at.narrow, planned.at.ns_group)
+        relower = functools.partial(lower, planned.split, planned.at.narrow, planned.at.ns_group,
+                                    planned.at.gathered)
         unguided, replaced = planned.candidate.lowered, planned.executable
         asked = search.compiled_key(unguided, planned.options)
         planned = planned.guided(trials.profiled(run, planned, mesh, runs), runs, mesh, relower)

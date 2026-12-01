@@ -44,14 +44,17 @@ from dew.nn.kernels.templates.gemm import as_given, as_groups
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
 from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, biased, biased_value
+from dew.nn.residuals import GATHERED_WEIGHTS, keeps_gathered
 from dew.nn.sharding import (
     RESIDUAL,
     automatic_axes,
+    constrained,
     explicit_spec,
     logical_spec,
     on_shards,
     placed_layout,
     shard_shapes,
+    stored_path,
 )
 
 
@@ -719,6 +722,8 @@ def dot_general(xla, path: tuple | None = None):
             return added(on_shards(lambda lhs, rhs: product(lhs, rhs, dimension_numbers, precision,
                                                             preferred_element_type), split, (lhs, rhs),
                                    gathered=gathered))
+        if plain and path is not None:
+            (rhs,) = held_whole(lhs, (rhs,), (path,))
         if plain:
             rows = lhs.reshape(-1, lhs.shape[-1])
             if launched(rows, rhs, out_dtype, precision):
@@ -784,9 +789,10 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     (`shard_placement`): the rows as `rows_split` splits them and each matrix where the traced program's
     layout places it (`placing`, `Layout.leaf_spec`), gathered whole in the map (`on_shards`' `gathered`),
     so its gradient leaves the map reduce-scattered back to that placement; where a launch takes the product
-    of a device's own rows (`launched`'s decision, reported once inside the map). None elsewhere, the
-    product the partitioner's: no rows split alone, no layout traced under, or a product no launch takes per
-    device (an XLA-declared cell, a CPU or a TPU), which runs as it ran before (train 816 F3)."""
+    of a device's own rows (`launched`'s decision, reported once inside the map). None elsewhere, the product
+    the partitioner's: no rows split alone, no layout traced under, or a product no launch takes per device
+    (an XLA-declared cell, a CPU or a TPU), which runs as it ran before (train 816 F3), its matrices gathered
+    whole before it where the step keeps its gathered weights (`held_whole`)."""
     placement = shard_placement(lhs, matrices, paths)
     if placement is None:
         return None
@@ -795,6 +801,21 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
     taken, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
     return (split, gathered) if taken else None
+
+
+def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) -> tuple[jax.Array, ...]:
+    """`matrices` as the partitioner's product of `lhs` by them reads them: where the step keeps each layer's
+    gathered weights for its backward (`dew.nn.residuals.keeping_gathered`) and the traced placement splits
+    a matrix over devices the rows split alone (`shard_placement`), that matrix constrained whole, the
+    gathered value named (`GATHERED_WEIGHTS`) for the backward to read rather than gather again; the product
+    stays the partitioner's, its sums as they were. Each other matrix, and every one elsewhere, as it is."""
+    placement = shard_placement(lhs, matrices, paths) if keeps_gathered() else None
+    if placement is None:
+        return matrices
+    _, gathered, _ = placement
+    return tuple(checkpoint_name(constrained(each, jax.sharding.PartitionSpec()), GATHERED_WEIGHTS)
+                 if any(mesh_axes(entry) for entry in gathered[1 + index]) else each
+                 for index, each in enumerate(matrices))
 
 
 def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple
@@ -811,7 +832,11 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     mesh = jax.sharding.get_abstract_mesh()
     held = shard_shapes((lhs,), (split,))[0]
     rows = jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
-    return split, {1 + index: layout.leaf_spec(mesh, path, each)
+    # Each matrix where the layout placed it, read at the path it is stored at (`stored_path`): by its
+    # declared axes, or by its shape where it declares none, as the layout placed the stored leaf; read
+    # elsewhere it is resharded on each call, a scanned run's whole bank on each iteration. The
+    # parameters' axes are Auto (`Layout`'s), so the operand's type carries no sharding to read.
+    return split, {1 + index: layout.leaf_spec(mesh, stored_path(path), each)
                    for index, (path, each) in enumerate(zip(paths, matrices, strict=True))}, rows
 
 

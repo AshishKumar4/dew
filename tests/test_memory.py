@@ -720,6 +720,38 @@ def test_an_orthogonalized_step_follows_the_paper_with_muons_iteration():
                     truth_fn=written(module, dtype=jnp.float64, gradient=gradient))
 
 
+@pytest.mark.parametrize("name", ["titans", "ttt_linear"])
+def test_a_memorys_gradients_under_the_rung_recomputing_its_chunks_are_its_stored_runs(name):
+    """Under the rung that recomputes a memory's chunks (`residuals.memory_chunks`: the chunks laid out again
+    from the call's own steps and each recomputed from the carry it entered with, row 14639), its output and
+    the gradients of its stream and of every parameter, over rows whose last chunk is partial, are on par
+    with the same call's without the rung, against the token path over the same rows packed as one
+    document in float64 (check 1): the general path's chunks (`titans`) and the mini-batched form's
+    (`ttt_linear`, derived onto it). Against the token path itself, the general path's retention bias stood
+    inconclusive at these draws with the rung or without it."""
+    from dew.nn.residuals import Residual, recomputing
+
+    module, length = layer(name), LENGTH + CHUNK // 2
+    init = jax.jit(lambda key: nn.unbox(module.init(key, jnp.zeros((1, length, WIDTH)))))
+    by_tokens = packed(np.ones((ROWS, length), np.int32))
+
+    def draw(seed: int):
+        rng = np.random.default_rng([14639, seed])
+        x, cotangent = (rng.standard_normal((ROWS, length, WIDTH)).astype(np.float32) for _ in range(2))
+        return x, jax.tree.map(np.asarray, init(jax.random.key(seed))), cotangent
+
+    def chunked(names: tuple[str, ...]):
+        def run(x, params):
+            with recomputing(names):
+                return module.apply(params, x)
+        return jax.jit(with_gradients(run))
+
+    stepped = layer(name, dtype=jnp.float64)
+    assert_as_exact(chunked((Residual.MEMORY_CHUNK,)), chunked(()), draw, f"{name} recomputed",
+                    seeds=MEMORY_SEEDS,
+                    truth_fn=jax.jit(with_gradients(lambda x, params: stepped.apply(params, x, by_tokens))))
+
+
 @pytest.mark.parametrize("name", ["titans", "ttt_linear", "titans_linear"])
 def test_a_memory_recomputes_its_chunks_only_where_its_rung_names_them(name):
     """An in-context memory's training step recomputes each chunk from its carry in the backward only where
