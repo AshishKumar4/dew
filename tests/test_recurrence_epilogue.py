@@ -107,9 +107,9 @@ def test_a_gated_delta_nets_norm_in_the_output_launch_is_on_par_with_the_portabl
 
 @pytest.mark.check1_shards(seeds=80, per_task=8)
 def test_a_gated_delta_nets_training_through_its_epilogue_is_on_par_with_the_portable_rule():
-    """`gated_delta_net_epilogue`'s training: the template's training forward keeps the output its norm read,
-    whose gradient the norm's own forms before the fast backward's (`template.mosaic_rule`). 80 draws, 8 a
-    task: at 40 its `dt_bias` gradient was inconclusive (interval [0.899, 1.507] across 1.5)."""
+    """`gated_delta_net_epilogue`'s training: the template's launches, the norm after them, the layers' own
+    (`template.trained_form`). 80 draws, 8 a task: at 40 its `dt_bias` gradient was inconclusive (interval
+    [0.899, 1.507] across 1.5)."""
     gated_delta_net_epilogue(training=True, seeds=80)
 
 
@@ -237,12 +237,12 @@ def epilogue_tiles(block: int, residents: resources.Residents | None = None) -> 
     return mainloop.Tiles(32, 1, block_o=block, chunk=64, residents=residents or resources.Residents())
 
 
-def epilogue_run(block: int, fused: bool, training: bool, form: dict | None = None,
+def epilogue_run(block: int, fused: bool, form: dict | None = None,
                  residents: resources.Residents | None = None):
     """The template's rule at the output launch's value `block` (`template.mosaic_rule`, interpreted off a
     GPU) with the sigmoid-gated norm of `form` (`NORM_FORMS`) in its output launch (`fused`), or after its
     launches (`norms.output_normed`), its launches' programs a multiprocessor at most `residents`: its output,
-    or in `training` the gradients of its output's weighted sum by every operand."""
+    a forward without a gradient's (a training call's norm follows its launches, `template.trained_form`)."""
     norm, tiles = epilogue_norm(form), epilogue_tiles(block, residents)
 
     def output(q, k, v, g, beta, z, weight):
@@ -253,81 +253,67 @@ def epilogue_run(block: int, fused: bool, training: bool, form: dict | None = No
         out, _ = template.mosaic_rule(q, k, v, g, beta, tiles=tiles, scale=0.125)
         return norms.output_normed(norm, out, z, weight, jnp.bfloat16, jnp.float32)
 
-    if not training:
-        return output
-    weights = np.random.default_rng(1967).standard_normal((1, 128, 2, 64)).astype(np.float32)
-    return jax.grad(lambda *x: jnp.sum(output(*x).astype(jnp.float32) * weights), argnums=tuple(range(7)))
+    return output
 
 
 @pytest.mark.parametrize('form', NORM_FORMS.values(), ids=NORM_FORMS)
-@pytest.mark.parametrize('training', [False, True], ids=['forward', 'training'])
 @pytest.mark.parametrize('block', EPILOGUE_BLOCKS.values(), ids=EPILOGUE_BLOCKS)
-def test_the_output_launchs_norm_is_on_par_with_the_norm_after_it(block, training, form):
+def test_the_output_launchs_norm_is_on_par_with_the_norm_after_it(block, form):
     """The template's rule with the norm in its output launch (`epilogue_run`'s fused), at one value block
-    and at two, its forward (the launch's epilogue) and its training (the norm's read-back kept and its
-    gradient the norm's own before the fast backward's): on par from float64 with the same launches' norm
-    after them (check 1, the float64 composition the truth), the launch taking the epilogue itself, no route
-    deciding it (train 1461's review), each norm form (`NORM_FORMS`) the launch's row hook (train 1473's)."""
-    fused, apart = (jax.jit(epilogue_run(block, kept, training, form)) for kept in (True, False))
-    assert_as_exact(fused, apart, epilogue_draw, f'the output launch norm at {block} {training=} {form}',
-                    seeds=8, truth_fn=epilogue_truth(training, form))
+    and at two: on par from float64 with the same launches' norm after them (check 1, the float64
+    composition the truth), the launch taking the epilogue itself, no route deciding it (train 1461's
+    review), each norm form (`NORM_FORMS`) the launch's row hook (train 1473's)."""
+    fused, apart = (jax.jit(epilogue_run(block, kept, form)) for kept in (True, False))
+    assert_as_exact(fused, apart, epilogue_draw, f'the output launch norm at {block} {form}', seeds=8,
+                    truth_fn=epilogue_truth(form))
 
 
-def epilogue_truth(training: bool, form: dict | None = None):
+def epilogue_truth(form: dict | None = None):
     """`epilogue_run`'s truth: the chunked op's portable math in float64 with the norm of `form` after it,
     reading the exact output (a read-back dtype narrows the float64 truth)."""
     norm = norms.OutputNorm(1e-6, 'sigmoid', **(form or {}))
     hooks = recurrence.Hooks(decay='scalar', scale=0.125, output=norm)
 
     def truth(*operands):
-        with jax.enable_x64(new_val=True):
-            wide = [jnp.asarray(x, jnp.float64) for x in operands]
-
-            def composed(q, k, v, g, beta, z, weight):
-                with generation.chosen(gated_delta_rule='xla'):
-                    operands = Chunk(q, k, v, log_decay=g, beta=beta, z=z, weight=weight)
-                    return chunk(hooks, operands, dtype=jnp.float64)[0]
-
-            if not training:
-                return composed(*wide)
-            weights = np.random.default_rng(1967).standard_normal((1, 128, 2, 64))
-            return jax.grad(lambda *x: jnp.sum(composed(*x) * weights), argnums=tuple(range(7)))(*wide)
+        with jax.enable_x64(new_val=True), generation.chosen(gated_delta_rule='xla'):
+            q, k, v, g, beta, z, weight = (jnp.asarray(x, jnp.float64) for x in operands)
+            return chunk(hooks, Chunk(q, k, v, log_decay=g, beta=beta, z=z, weight=weight),
+                         dtype=jnp.float64)[0]
 
     return truth
 
 
-OUTPUTS = ('recurrence_alone_output', 'recurrence_output')
-"""The output launch's names, a forward alone's and a training call's."""
+OUTPUT = 'recurrence_alone_output'
+"""The output launch's name, a forward alone's."""
 
-ONE_PROGRAM = resources.Residents(tuple((name, 1) for name in OUTPUTS))
+ONE_PROGRAM = resources.Residents(((OUTPUT, 1),))
 """The output launch at one program a multiprocessor."""
 
 
-def output_programs(block: int, training: bool, target: generation.GpuTarget,
-                    residents: resources.Residents = ONE_PROGRAM) -> int:
+def output_programs(block: int, target: generation.GpuTarget, residents: resources.Residents = ONE_PROGRAM
+                    ) -> int:
     """The programs `epilogue_run`'s fused rule's output launch runs on `target` at `residents`, planned
     (`template.planned`) over `epilogue_draw`'s operands as the rule takes them (the delta rule's write gate
     in their dtype)."""
     q, k, v, g, beta, z, weight = (jax.ShapeDtypeStruct(x.shape, x.dtype) for x in epilogue_draw(0))
     beta = jax.ShapeDtypeStruct(beta.shape, q.dtype)
     launches = template.planned(q, k, v, g, beta, tiles=epilogue_tiles(block, residents),
-                                family=template.bundle(target, q.dtype), target=target, backward=training,
+                                family=template.bundle(target, q.dtype), target=target, backward=False,
                                 normed=epilogue_norm(), gate=z, weight=weight)
-    (output,) = (launch for launch in launches if launch.name in OUTPUTS)
+    (output,) = (launch for launch in launches if launch.name == OUTPUT)
     return output.programs
 
 
-@pytest.mark.parametrize('training', [False, True], ids=['forward', 'training'])
 @pytest.mark.parametrize('block', EPILOGUE_BLOCKS.values(), ids=EPILOGUE_BLOCKS)
-def test_each_tile_a_persistent_program_walks_takes_its_own_norm(block, training):
+def test_each_tile_a_persistent_program_walks_takes_its_own_norm(block):
     """`epilogue_run`'s fused rule on one multiprocessor holding one program of its output launch
     (`ONE_MULTIPROCESSOR`, `ONE_PROGRAM`), whose persistent program walks the launch's two chunks of two
     heads in turn: each tile's rows' sums from zero and its rows normalized past its own walk
     (`mosaic.Walk.persisted`'s read, row 14296), on par from float64 with the same launches' norm after them
     (check 1), at one value block (its row carried) and two (its rows staged in the launch's tile, each tile
     writing them again). Its one program walks the tiles an H100 runs a program each (`output_programs`)."""
-    assert output_programs(block, training, ONE_MULTIPROCESSOR) == 1 < output_programs(
-        block, training, generation.gpu_target('sm90'), resources.Residents())
+    assert output_programs(block, ONE_MULTIPROCESSOR) == 1 < output_programs(
+        block, generation.gpu_target('sm90'), resources.Residents())
 
     def on_one(run):
         def ran(*operands):
@@ -335,34 +321,59 @@ def test_each_tile_a_persistent_program_walks_takes_its_own_norm(block, training
                 return run(*operands)
         return ran
 
-    fused, apart = (jax.jit(on_one(epilogue_run(block, kept, training, residents=ONE_PROGRAM)))
+    fused, apart = (jax.jit(on_one(epilogue_run(block, kept, residents=ONE_PROGRAM)))
                     for kept in (True, False))
-    assert_as_exact(fused, apart, epilogue_draw, f'one persistent program\'s norms at {block} {training=}',
-                    seeds=8, truth_fn=epilogue_truth(training))
+    assert_as_exact(fused, apart, epilogue_draw, f'one persistent program\'s norms at {block}', seeds=8,
+                    truth_fn=epilogue_truth())
 
 
 @COMPILES_ON_CPU
 @lowers('sm90')
-@pytest.mark.parametrize('training', [False, True], ids=['forward', 'training'])
 @pytest.mark.parametrize('block', EPILOGUE_BLOCKS.values(), ids=EPILOGUE_BLOCKS)
-def test_the_output_launchs_norm_lowers_on_a_hopper(block, training):
-    """`epilogue_run`'s fused rule at each value block, its forward and its training, compiled ahead for an
-    H100 (`kernel_compile.compile_mosaic_kernels`, compile-only): every launch lowers within its shared
-    memory, where the epilogue's rows staged in a plain tile had no Hopper transfer plan for a product
-    layout's store (M-JS-324c2's GH200 run)."""
+def test_the_output_launchs_norm_lowers_on_a_hopper(block):
+    """`epilogue_run`'s fused rule at each value block compiled ahead for an H100
+    (`kernel_compile.compile_mosaic_kernels`, compile-only): every launch lowers within its shared memory,
+    where the epilogue's rows staged in a plain tile had no Hopper transfer plan for a product layout's store
+    (M-JS-324c2's GH200 run)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, failures
 
-    run = epilogue_run(block, fused=True, training=training)
+    run = epilogue_run(block, fused=True)
     operands = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in epilogue_draw(0))
-    case = KernelCase(f'the epilogue at {block} {training=}', lambda: (run, operands))
+    case = KernelCase(f'the epilogue at {block}', lambda: (run, operands))
     found = compile_mosaic_kernels([case], 'sm90')
     assert not failures(found), failures(found)
 
 
+@pytest.mark.parametrize('form', NORM_FORMS.values(), ids=NORM_FORMS)
+def test_a_normed_calls_gradient_with_its_gate_split_over_its_heads_is_the_call_whole(form):
+    """The chunked op's gated norm (`recurrence_chunk._normed`) over one key head of two value heads on the
+    template, its gate's heads split over an Explicit mesh axis of two devices, differentiated after a jit
+    staged it: the forward alone takes the norm in its output launch and the gradient runs it after the
+    launches, each output placed as the launch places it (the reviewer's case: one key head the launch
+    cannot split, the gate split, the two outputs' types otherwise apart), its gradients those of the same
+    call with its gate whole, bit for bit."""
+    mesh = jax.make_mesh((2,), ('tensor',), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
+    hooks = recurrence.Hooks(decay='scalar', scale=0.125, output=epilogue_norm(form))
+    q, k, v, g, beta, z, weight = epilogue_draw(0)
+    weights = np.random.default_rng(1967).standard_normal((1, 128, 2, 64)).astype(np.float32)
+
+    def loss(z, q, k, v):
+        out, _ = chunk_on('mosaic_gpu', hooks, Chunk(q, k, v, log_decay=g, beta=beta, z=z, weight=weight))
+        return jnp.sum(out.astype(jnp.float32) * weights)
+
+    differentiated = jax.grad(jax.jit(loss), argnums=(0, 1, 2, 3))
+    with jax.set_mesh(mesh):
+        split = jax.device_put(z, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None,
+                                                                                              'tensor')))
+        found = differentiated(split, q, k, v)
+    for each, whole in zip(found, differentiated(z, q, k, v), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(whole))
+
+
 def test_a_skip_beside_the_norm_declines_the_epilogue_on_par_with_the_portable_rule():
     """A bf16 chunked call on the template without the delta rule, with a skip and the gated norm: the
-    epilogue declined (the output launch adds no skip before a norm, `_normed_runs`' `fuses`), the norm
+    epilogue declined (the output launch adds no skip before a norm, `_normed`'s `fuses`), the norm
     after the recurrence, on par from float64 with the portable rule's (check 1)."""
     hooks = recurrence.Hooks(decay='scalar', delta=False, skip=True, scale=0.125,
                              output=norms.OutputNorm(1e-6, read_in='bfloat16'))

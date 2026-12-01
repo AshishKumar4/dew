@@ -1315,12 +1315,12 @@ def _operand_precision(operand) -> tuple[jnp.dtype, int, int]:
 
 def _fla_layout(common) -> _KernelLayout:
     """`(inter_dtype, inter_nmant, stored_sub_exp, chunk_size)` for the `fla` recurrence kernel."""
-    from dew.nn.kernels import recurrence_chunk
+    from dew.nn.kernels import recurrence
 
     common_dt = jnp.dtype(common)
     limits = jnp.finfo(common_dt)
     nmant = 10 if common_dt == jnp.float32 else int(limits.nmant)
-    return common_dt, nmant, int(limits.minexp) - int(limits.nmant), recurrence_chunk.CHUNK_SIZE
+    return common_dt, nmant, int(limits.minexp) - int(limits.nmant), recurrence.CHUNK_SIZE
 
 
 def _lossless_in_layout(src_dtype, inter_dtype, inter_nmant: int, stored_sub_exp: int) -> bool:

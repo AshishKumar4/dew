@@ -83,9 +83,9 @@ kernels."""
 def recurrence_output(x):
     """A recurrence's output `x` under both names a remat policy reads it by: `Residual.SCAN`, the
     recurrence's own, and `Residual.CONTEXT`, a mixer's output before its out projection, as MaxText's recipes
-    keep it. A mixer whose gated norm the recurrence's kernel runs in its epilogue names the output before
-    and after the norm so (`dew.nn.kernels.recurrence_chunk`): a rung keeping either keeps what the norm's
-    pullback and the out projection read, rather than replaying the launches that formed them."""
+    keep it. A mixer whose gated norm follows its recurrence names the output the norm reads so, never the
+    normed output (`dew.nn.kernels.recurrence_chunk`): a rung keeping it keeps one array a layer and forms the
+    norm again in XLA for the out projection's pullback (row 14433)."""
     return checkpoint_name(checkpoint_name(x, Residual.SCAN), Residual.CONTEXT)
 
 

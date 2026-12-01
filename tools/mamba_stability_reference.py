@@ -34,7 +34,7 @@ def answers(site):
     from ssd_support import mamba_side
     from upstream_support import UpstreamBlocks
 
-    from dew.nn.kernels import recurrence_chunk
+    from dew.nn.kernels import recurrence
 
     def run_block(drawn: list) -> list:
         arrays = [each for (each,) in drawn]
@@ -44,7 +44,7 @@ def answers(site):
         found = mamba_side({name: np.stack([each[name] for each in arrays]) for name in OPERANDS},
                            (np.stack([each["dy"] for each in arrays]),
                             np.stack([each["dfinal"] for each in arrays])),
-                           starts[0], recurrence_chunk.CHUNK_SIZE)
+                           starts[0], recurrence.CHUNK_SIZE)
         return [{name: found[name][index] for name in site.leaves} for index in range(len(arrays))]
 
     return BlockAnswers(UpstreamBlocks(run_block, lambda seed: (site.arrays(seed),), BLOCK, bounded=True))
