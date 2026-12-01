@@ -740,6 +740,112 @@ def test_a_corpus_a_phase_reads_a_prefix_of_continues_in_the_next_where_the_pref
     assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1002, 1003], [1004, 1005]]
 
 
+def _texts(stream, steps: int) -> list[list[int]]:
+    """The one-token records of each of `steps` batches of `stream`, by their token."""
+    return [np.asarray(batch["text"])[:, 0].tolist() for batch in itertools.islice(stream, steps)]
+
+
+def resumes_at_its_boundary(loader, first: list[list[int]], then: list[list[int]]) -> None:
+    """A read of `loader` whose first step reads `first`, saved there and resumed: it reads `then` next."""
+    stopped = loader.train(DataPartition())
+    assert isinstance(stopped, Checkpointable) and isinstance(stopped, Closeable)
+    assert _texts(stopped, 1) == first
+    saved = stopped.get_state()
+    stopped.close()
+    resumed = loader.train(DataPartition())
+    assert isinstance(resumed, Checkpointable) and isinstance(resumed, Closeable)
+    resumed.set_state(saved)
+    assert _texts(resumed, 1) == then
+    resumed.close()
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+@pytest.mark.parametrize("split", ["tokens", "records"])
+def test_a_named_corpus_held_out_in_halves_continues_each_half_in_its_own_places(read, split):
+    """Eight named one-token records (each record its token, 0 to 7) held out in halves, by their tokens
+    or by their records, the held half the first, and a phase of one step reading a half `.repeat().batch(2)`:
+    the trained half, then the held, reads 4 5 then 0 1, none of the held half's places the trained half's
+    (row 14641: one name and one store, the held half was continued past the trained half's two places and
+    read 2 3); the trained half read in both phases continues its own places, 4 5 then 6 7. Each read saved
+    at the boundary resumes there."""
+    named = Pipeline(Memory([{"text": np.array([place], np.int32)} for place in range(8)]), name="a")
+    trained, held = named.holdout(tokens=0.5) if split == "tokens" else named.holdout(records=4)
+
+    def loader(first, second):
+        return compile(phases(DataPhase(first.repeat().batch(2), Steps(1)),
+                              DataPhase(second.repeat().batch(2))), read=read, loading=READ)
+
+    for second, read_on in ((held, [0, 1]), (trained, [6, 7])):
+        both = loader(trained, second)
+        assert _texts(both.train(DataPartition()), 2) == [[4, 5], read_on]
+        resumes_at_its_boundary(both, [[4, 5]], [read_on])
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_token_holdout_of_a_prefix_is_a_view_apart_from_the_wholes_holdout(read):
+    """Eight named one-token records (each record its token, 0 to 7): a phase of one step reading the trained
+    half of the first four's tokens (`take(4).holdout(tokens=0.5)`, records 2 and 3) `.repeat().batch(1)`,
+    and the next the trained half of the whole's (records 4 to 7): the first reads 2 and the next 4, its own
+    start, the prefix's cut another order's tokens than the whole's (train 1573's F1: keyed by the holdout
+    alone, the two halves were one view and the next went on at 5); a read saved at the boundary resumes
+    there."""
+    named = Pipeline(Memory([{"text": np.array([place], np.int32)} for place in range(8)]), name="a")
+    loader = compile(phases(DataPhase(named.take(4).holdout(tokens=0.5)[0].repeat().batch(1), Steps(1)),
+                            DataPhase(named.holdout(tokens=0.5)[0].repeat().batch(1))),
+                     read=read, loading=READ)
+    assert _texts(loader.train(DataPartition()), 2) == [[2], [4]]
+    resumes_at_its_boundary(loader, [[2]], [[4]])
+
+
+def lengthened(times: int):
+    """A step on each record that writes the records 0 and 1 `times` tokens long, each its token repeated,
+    and every other record as it is: a function this factory makes, over what it closes over."""
+    def wide(row):
+        text = np.asarray(row["text"])
+        return {**row, "text": np.repeat(text, times if int(text[0]) < 2 else 1)}
+    return wide
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+@pytest.mark.parametrize(("second", "read_on"), [(1, 4), (3, 3)], ids=["other lengths", "rebuilt alike"])
+def test_a_holdout_after_a_step_of_one_factory_is_one_view_where_its_steps_are_one(read, second, read_on):
+    """Eight named one-token records (each record its token, 0 to 7), a phase of one step reading the
+    trained half of their tokens once the records 0 and 1 are 3 tokens long (`lengthened(3)`, the half from
+    record 2) `.repeat().batch(1)`, and the next the trained half once they are `second` long, its step built
+    anew from the factory: at 1 the half from record 4, another view, read from its own start, 4 (train
+    1575's F1: the two steps told apart by a description that leaves out what they close over, the next went
+    on at 5); at 3 the same view, its step's identity stating its code and what it closes over alike, read on
+    past the first's record, 3. A read saved at the boundary resumes there."""
+    named = Pipeline(Memory([{"text": np.array([place], np.int32)} for place in range(8)]), name="a")
+
+    def half(times: int):
+        return named.map(lengthened(times)).holdout(tokens=0.5)[0].repeat().batch(1)
+
+    loader = compile(phases(DataPhase(half(3), Steps(1)), DataPhase(half(second))), read=read, loading=READ)
+    assert _texts(loader.train(DataPartition()), 2) == [[2], [read_on]]
+    resumes_at_its_boundary(loader, [[2]], [[read_on]])
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_named_corpus_read_whole_after_its_held_tokens_reads_from_its_start(read):
+    """Four named documents of two tokens (0 1, 2 3, 4 5, 6 7) whose first three tokens are held out
+    (`holdout(tokens=0.375)`: the second document cut in two), a phase of two steps reading the held part
+    `.repeat().batch(1)` (0 1, then 2) and the next reading the whole: the whole reads from its start, 0 1
+    and then the cut document whole, 2 3. Places count records, and the held part's records are spans of
+    the store's documents, none of the whole's places, so the whole reads again the tokens the held part
+    trained, as it reads its own records, where two disjoint views (the halves) each go on from their own
+    start (row 14641's review: read as the whole's prefix, the whole went on at its third document, 4 5,
+    and the cut document's token 3 was never trained)."""
+    named = Pipeline(Memory([{"text": np.array([2 * place, 2 * place + 1], np.int32)} for place in range(4)]),
+                     name="a")
+    _, held = named.holdout(tokens=0.375)
+    loader = compile(phases(DataPhase(held.repeat().batch(1), Steps(2)), DataPhase(named.repeat().batch(1))),
+                     read=read, loading=READ)
+    stream = loader.train(DataPartition())
+    rows = [np.asarray(batch["text"])[0].tolist() for batch in itertools.islice(stream, 4)]
+    assert rows == [[0, 1], [2], [0, 1], [2, 3]]
+
+
 @pytest.mark.parametrize("read", ["memory", "indexed"])
 def test_a_store_two_phases_batch_and_then_repeat_under_two_names_reads_each_from_its_start(read):
     """One store two phases read under two names, each batching it and then repeating its batches: two
