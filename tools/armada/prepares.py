@@ -91,35 +91,97 @@ def marked_tests(text: str, mark: str) -> frozenset[str]:
     """The test functions of a test file's source `text` that carry pytest's mark `mark`, each as its node id
     names it past its file (`test_a`, `TestB::test_b`): every one where the module's pytestmark names it, else
     each whose own decorators or its class's do; a parameter's mark marks its function."""
+    return frozenset(_marked_functions(text, mark))
+
+
+@functools.cache
+def _marked_functions(text: str, mark: str) -> dict[str, int]:
+    """`marked_tests`, each with how many tests pytest collects of it (`_parameters`)."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
-        return frozenset()
+        return {}
     whole = any(isinstance(node, ast.Assign)
                 and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
                 and any(_is_mark(each, mark) for each in ast.walk(node.value)) for node in tree.body)
+    names = {target.id: node.value for node in tree.body
+             for target in (node.targets if isinstance(node, ast.Assign) else
+                            [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None else [])
+             if isinstance(target, ast.Name)}
 
-    def tests(body: list[ast.stmt], held: bool, prefix: str) -> set[str]:
-        found = set()
+    def tests(body: list[ast.stmt], held: bool, prefix: str, outer: int) -> dict[str, int]:
+        found = {}
         for node in body:
             if isinstance(node, ast.ClassDef):
                 found |= tests(node.body, held or any(_is_mark(each, mark) for each in node.decorator_list),
-                               f"{prefix}{node.name}::")
+                               f"{prefix}{node.name}::", outer * _parameters(node.decorator_list, names))
             elif (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
                   and (held or any(_is_mark(each, mark) for decorator in node.decorator_list
                                    for each in ast.walk(decorator)))):
-                found.add(prefix + node.name)
+                found[prefix + node.name] = outer * _parameters(node.decorator_list, names)
         return found
-    return frozenset(tests(tree.body, whole, ""))
+    return tests(tree.body, whole, "", 1)
+
+
+def _parameters(decorators: list[ast.expr], names: Mapping[str, ast.expr]) -> int:
+    """How many tests a function (or each method of a class) is collected as by its `parametrize` decorators:
+    the product of their value counts (`_count`), one for each whose values the source does not state."""
+    product = 1
+    for decorator in decorators:
+        if isinstance(decorator, ast.Call) and _is_mark(decorator, "parametrize"):
+            values = decorator.args[1] if len(decorator.args) > 1 else next(
+                (keyword.value for keyword in decorator.keywords if keyword.arg == "argvalues"), None)
+            product *= (_count(values, names, 0) if values is not None else None) or 1
+    return product
+
+
+def _count(node: ast.expr, names: Mapping[str, ast.expr], depth: int) -> int | None:
+    """How many values `node` holds where its source states it: a list, tuple or set display (an element
+    starred by its own count), `range` of integers, `list`, `tuple` or `sorted` of such, a comprehension over
+    one with no condition, or a module-level name bound to any of these (`names`); else None."""
+    if depth > 8:
+        return None
+    if isinstance(node, ast.Name):
+        return _count(names[node.id], names, depth + 1) if node.id in names else None
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        counts = [_count(each.value, names, depth + 1) if isinstance(each, ast.Starred) else 1
+                  for each in node.elts]
+        return None if None in counts else sum(counts)
+    if (isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and len(node.generators) == 1
+            and not node.generators[0].ifs and not node.generators[0].is_async):
+        return _count(node.generators[0].iter, names, depth + 1)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        if node.func.id in ("list", "tuple", "sorted") and len(node.args) == 1:
+            return _count(node.args[0], names, depth + 1)
+        if node.func.id == "range" and 1 <= len(node.args) <= 3:
+            bounds = [_integer(each, names, depth + 1) for each in node.args]
+            return None if None in bounds or bounds[2:] == [0] else len(range(*bounds))
+    return None
+
+
+def _integer(node: ast.expr, names: Mapping[str, ast.expr], depth: int) -> int | None:
+    """An integer the source states: a literal, a negated one, or a module-level name bound to one."""
+    if depth > 8:
+        return None
+    if isinstance(node, ast.Name):
+        return _integer(names[node.id], names, depth + 1) if node.id in names else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _integer(node.operand, names, depth + 1)
+        return None if value is None else -value
+    return node.value if isinstance(node, ast.Constant) and type(node.value) is int else None
 
 
 def gpu_tests(name: str, text: str, nodes: list[str]) -> int:
     """How many tests of test file `name` (its source `text`) are marked `gpu`: its recorded node ids
-    (`nodes`, the durations record's) of such a function, each parameter its own, else those functions;
-    at least one. What a dry prepare's file is cut into before any run of it is timed (`planned`)."""
-    functions = marked_tests(text, "gpu")
+    (`nodes`, the durations record's) of such a function, each parameter its own; else, where the record
+    holds none (a file new since), each such function's tests as pytest collects them, read from its
+    `parametrize` decorators' values where the source states them (`_parameters`); at least one. What a dry
+    prepare's file is cut into before any run of it is timed (`planned`): read as its functions alone, a new
+    file of eight parametrized kernel parts was one group, its heavy parts in one task (2026-12-01, train
+    1574's attention kernels)."""
+    functions = _marked_functions(text, "gpu")
     recorded = [node for node in nodes if node.partition("::")[2].partition("[")[0] in functions]
-    return max(len(recorded) or len(functions), 1)
+    return max(len(recorded) or sum(functions.values()), 1)
 
 
 def prepared_cut(nodes: list[str], count: int) -> list[list[str]]:

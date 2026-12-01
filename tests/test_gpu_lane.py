@@ -979,6 +979,19 @@ def test_a_kept_prepare_rows_token_keeps_its_group_and_a_slow_prepare_is_cut_by_
              "tests/x.py::TestB::test_b"]
     assert ci.prepares.gpu_tests("tests/x.py", text, nodes) == 3
     assert ci.prepares.gpu_tests("tests/x.py", text, []) == 4
+    # A file the record holds none of counts each function's tests as pytest collects them, by its parametrize
+    # decorators' values where the source states them (stacked, a class's, a name bound to them, a range, a
+    # comprehension over one), one where it does not: eight kernel parts one parametrized function are eight.
+    text = ("import pytest\nPARTS: tuple[int, ...] = tuple(range(8))\nWIDTHS = [16, *(32, 64)]\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize('part', PARTS)\ndef test_kernels(part): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize('w', WIDTHS)\n"
+            "@pytest.mark.parametrize('d', [pytest.param(1, id='one'), 2])\ndef test_grid(w, d): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize(('a', 'b'), [(x, x) for x in range(1, 7, 2)])\n"
+            "class TestC:\n    def test_c(self, a, b): pass\n"
+            "    @pytest.mark.parametrize('e', (0, 1))\n    def test_e(self, a, b, e): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize('f', make())\ndef test_f(f): pass\n")
+    assert ci.prepares.gpu_tests("tests/y.py", text, []) == 8 + 3 * 2 + 3 + 3 * 2 + 1
+    assert ci.prepares.gpu_tests("tests/y.py", text, ["tests/y.py::test_kernels[0]"]) == 1
 
 
 FLOWS_FILE = (
