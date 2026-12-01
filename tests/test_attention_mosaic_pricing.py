@@ -13,7 +13,7 @@ from jax._src.state import types as state_types
 from test_attention_mosaic import FED, FORM_WIDTHS, WGMMA, _backward_call, _pinned
 
 from dew.nn import programs
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention as template,
     attention_mosaic,
@@ -176,3 +176,32 @@ def test_a_forward_prices_each_launch_at_the_residency_it_compiles():
         assert (op.resident(ba, held, target), op.resident(ba, staged, target)) == (2, 1)
         prices = [op.price_config(ba, config, target) for config in (held, staged)]
         assert prices[0] >= prices[1], prices
+
+
+def test_a_full_forwards_three_consumer_step_is_counted_at_its_whole_tiles():
+    """An H100's d64 full inference forward (B2 S8192, 32 query heads over 8) at 64 x 128 and three consumers
+    a program, whose every tile is whole but a tile of padded queries': its kernel's counted integer
+    operations (`Work.integer_operations`, from its emission) those of its whole steps, as the two-consumer
+    64 x 64 walk's, where its step's run-time choice of the masked form counted that form's 64 x 128 compare
+    and select at every step, 29 times the two-consumer kernel's (4.5G against 155M), which a GH200's executed
+    hot loop holds none of (M-FS-121b, row 14350: it priced the 64 x 128 tile behind the 64 x 64 one that
+    ran 12% slower)."""
+    from dew.nn import programs
+    from dew.nn.kernels.templates import attention as template, emission
+
+    spans = template.spans(8192, 8192, 2, causal=False)
+    query = jax.ShapeDtypeStruct((2, 8192, 32, 64), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 8192, 8, 64), jnp.bfloat16)
+
+    def integers(config) -> float:
+        with generation.assumed("sm90"), tuning.pinned({attention_mosaic.MosaicForward: config}):
+            traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(
+                q, k, k, spans, None, residuals=template.Kept.NONE))(query, key)
+        (work,) = [work for equation in programs.equations(traced.jaxpr)
+                   if equation.primitive in programs.NATIVE_KERNELS
+                   and (work := emission.work_of(equation)) is not None]
+        return work.integer_operations
+
+    three = integers(attention_mosaic.Tiles(64, 128, 4, 3, family=WGMMA))
+    assert three < 2 * integers(attention_mosaic.Tiles(64, 64, 4, 2, family=WGMMA)), three
+

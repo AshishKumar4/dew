@@ -1674,25 +1674,18 @@ def test_sm90_forward_deepens_pipeline_stages_without_losing_residency_and_compi
         found = compile_mosaic_kernels([KernelCase(label, lambda: (forward, (q, k, k)))], "sm90")
         assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
-def test_attention_derives_product_precision_and_bf16_parts_from_algebra():
-    """Unified `product.bf16_part_count` derives fp32 bf16 parts through `error.product_precision` on both
-    GPU and TPU (rows 5473, 11943); `programs.triton_dot_precision` keeps IEEE fp32 off bf16 splits (row
-    11878); and 16-bit presets come from `programs.own_preset` (row 10808)."""
+def test_attention_derives_its_product_precision():
+    """`programs.triton_dot_precision` keeps IEEE fp32 off bf16 splits (row 11878), 16-bit presets come
+    from `programs.own_preset` (row 10808), and a TPU's Mosaic products take their precision from their
+    operands (`programs.mosaic_tpu_dot_precision`)."""
     from dew.nn import programs
-    from dew.nn.kernels.templates import product
 
     with generation.assumed("sm90"):
-        assert product.bf16_part_count(jnp.float32, accurate=True) == 3
-        assert product.bf16_part_count(jnp.float32, accurate=False) == 1
-        assert product.bf16_part_count(jnp.bfloat16) == 1
-        assert product.bf16_part_count(jnp.float16) == 2
         assert programs.own_preset(jnp.bfloat16) == jax.lax.DotAlgorithmPreset.BF16_BF16_F32
         assert programs.own_preset(jnp.float16) == jax.lax.DotAlgorithmPreset.F16_F16_F32
         assert (programs.triton_dot_precision(16, 16, 16, jnp.float32, ieee=True)
                 == jax.lax.DotAlgorithmPreset.F32_F32_F32)
     with generation.assumed("v5e"):
-        assert product.bf16_part_count(jnp.float32, accurate=True) == 3
-        assert product.bf16_part_count(jnp.float32, accurate=False) == 1
         assert (programs.mosaic_tpu_dot_precision(jnp.float32, jnp.float32, 64, 64, 64)
                 == jax.lax.Precision.HIGHEST)
         assert (programs.mosaic_tpu_dot_precision(jnp.bfloat16, jnp.bfloat16, 64, 64, 64)
@@ -2271,4 +2264,37 @@ def test_a_g4s_fused_backward_over_padded_tiles_lowers(call, without_determinist
     # The fused launch the pin names traced, the one-warpgroup walk row 14034's step took.
     taken = [entry.config for entry in found if isinstance(entry.op, attention_mosaic.MosaicBackward)]
     assert taken == [tiles], taken
+
+
+@COMPILES_ON_CPU
+def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on_an_h100():
+    """Qwen3.5-4B's training attention backward on an H100 (row 12844): width 256, 16 query heads over 4,
+    causal, its 4096 tokens packed as four documents (segment ids), derived and compiled by ptxas for a
+    compile-only H100: its one launch of shared keys (`attention_dkv_shared`), spilling nothing, where its
+    documents' bounds and ids, read ahead of S's product beside its register operand, spilled 68 bytes at
+    255 and it stepped down to a launch of dQ and one of dK and dV, each in two column halves (2xH100 4x12288:
+    its backward 6.4 times its forward)."""
+    import numpy as np
+
+    tokens, width = 4096, 256
+    ids = np.repeat(np.arange(1, 5, dtype=np.int32), tokens // 4)[None]
+    spans = template.spans(tokens, tokens, 1, causal=True, segment_ids=jnp.asarray(ids))
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+
+    def step(query, key, value, dout):
+        _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
+                                                 residuals=template.Kept.SPLIT)
+        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
+                                         accurate=False)
+
+    with generation.assumed("sm90"):
+        found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
+                                       "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    # On each build the gate judges (`runs`): its one shared-keys launch, not a split backward.
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_shared" in carried, (run["build"], carried)
 

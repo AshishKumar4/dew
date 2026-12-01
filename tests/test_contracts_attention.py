@@ -8,6 +8,7 @@ import itertools
 import jax
 import jax.numpy as jnp
 import pytest
+from arm_arithmetic import ahead_on_the_host
 from attention_oracle import plain_merged
 from contract_support import (
     EDGES,
@@ -154,8 +155,10 @@ def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
     finite wherever float64 is a normal float32 and the plain formula, one query a row over its row's first
     `lengths` keys gathered from its pages with the sinks in the softmax, is."""
     page = 16 if kernel == "gpu_paged" else 64
-    table = jnp.asarray([[2, 0], [0, 3]], jnp.int32)
-    lengths = jnp.asarray([page + 5, 2 * page], jnp.int32)
+    # Made on the host: a GPU tier prepare's compile-only GPU computes nothing.
+    with ahead_on_the_host(wherever=True):
+        table = jnp.asarray([[2, 0], [0, 3]], jnp.int32)
+        lengths = jnp.asarray([page + 5, 2 * page], jnp.int32)
     shapes = ((2, 4, 64), (2, 4, page, 64), (2, 4, page, 64), (4,))
 
     def inputs(seed: int, scale: float) -> tuple:

@@ -394,7 +394,14 @@ class _PlacedDq:
             pl.when(last >= 0)(lambda: plgpu.barrier_arrive(emptied.at[last]))
 
         def step(ordinal, last):
-            view = self._view((lo + role + placed.TURNS * ordinal) * block_q)
+            # The step's query tile through the walk's step marks, a reducer's trip a step of each compute
+            # warpgroup's (`mosaic.step_index`, `emission`: a count of the kernel's work sums its warps'
+            # steps, so each reducer's trips are its turn's share; unmarked, the loop's adds counted once a
+            # program, whatever tiles the walk took, row 14303); its turns from the trip's own count.
+            marked = ordinal
+            for _ in range(placed.TURNS):
+                marked = mosaic.step_index(marked)
+            view = self._view((lo + role + placed.TURNS * marked) * block_q)
             for index, (first, columns) in enumerate(pieces):
                 turn = self._turn(ordinal, index)
                 plgpu.barrier_wait(filled.at[turn.slot], phase=turn.rotation)
