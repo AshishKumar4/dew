@@ -31,7 +31,7 @@ from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
 from dew.nn.kernels.generation import INHERENT, Choice, device_generation, gpu_target
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.kernels.templates.gemm import launched_whole, wide
+from dew.nn.kernels.templates.gemm import launched_whole, quantized, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual
@@ -411,6 +411,24 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
     return on_shards(products, split, (inputs, *kernels), gathered=gathered)
 
 
+@dataclasses.dataclass(frozen=True)
+class _WideBoth:
+    """Wide gated epilogue returning both the rounded wide product and the narrowed gated product, so a
+    remat rung saving gate/up while recomputing `Residual.GATED_PRODUCT` keeps the wide product under its
+    checkpoint names and reconstructs the down input from it without re-running the wide GEMM."""
+
+    hook: Callable
+    dtype: jnp.dtype
+
+    def __call__(self, acc: jax.Array) -> tuple[jax.Array, jax.Array]:
+        rounded = acc.astype(self.dtype)
+        return rounded, self.hook(*wide.split(rounded)).astype(self.dtype)
+
+    @property
+    def out_forms(self) -> tuple:
+        return (None, quantized.Form(2, narrowed=wide.GROUP))
+
+
 def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
                   limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
                   interpret_on_cpu: bool = False) -> jax.Array:
@@ -418,7 +436,10 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
     `[hidden, out]`), using one wide interleaved gate+up product with a narrowed split-epilogue
     (`wide.gated_product`, formulation (C), docs/design/kernel-templates.md §3) and a plain down product
     (`gemm.gemm`). Recomputes the gate+up residual (`saved=False`) when an enclosing remat rung names
-    `Residual.GATE_PROJ` or `Residual.UP_PROJ` (`RECOMPUTED`)."""
+    `Residual.GATE_PROJ` or `Residual.UP_PROJ` (`RECOMPUTED`). When gate/up are saved and
+    `Residual.GATED_PRODUCT` is recomputed (e.g. `minimal` remat), keeps the wide product under its
+    checkpoint names and passes the formed hidden rows via `applied` so backward reconstructs the hidden
+    activation from the saved wide product without recomputing the wide GEMM."""
     dtype = rows.dtype
     hook = activations.gated_hook(activation, limit)
     if hook is None:
@@ -426,10 +447,21 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
     saved = not _recomputes_gate_up()
     labels = names[:2] if names is not None else (Residual.GATE_PROJ, Residual.UP_PROJ)
     combined = wide.interleaved(kernels[0], kernels[1])
-    hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=saved, name=labels,
-                                precision=precision, interpret_on_cpu=interpret_on_cpu)
-    out = gemm.gemm(named_gated_product(hidden), kernels[2], out_dtype=dtype, precision=precision,
-                    interpret_on_cpu=interpret_on_cpu)
+    if saved and kept_gated_product() is None:
+        rounded, hidden = gemm.gemm(rows, combined, None, epilogue=Hook(_WideBoth(hook, dtype)),
+                                    out_dtype=dtype, out_dtypes=(dtype, dtype), precision=precision,
+                                    interpret_on_cpu=interpret_on_cpu)
+        for label in labels:
+            rounded = checkpoint_name(rounded, label)
+        gate, up = wide.deinterleaved(rounded)
+        out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
+                        applied=hidden, applied_name=None, out_dtype=dtype, precision=precision,
+                        interpret_on_cpu=interpret_on_cpu)
+    else:
+        hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=saved, name=labels,
+                                    precision=precision, interpret_on_cpu=interpret_on_cpu)
+        out = gemm.gemm(named_gated_product(hidden), kernels[2], out_dtype=dtype, precision=precision,
+                        interpret_on_cpu=interpret_on_cpu)
     return out if names is None else checkpoint_name(out, names[2])
 
 

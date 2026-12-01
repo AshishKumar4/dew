@@ -23,24 +23,25 @@ def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, w
     """The one launch an input gradient's products (`reached`'s `(cotangent, matrix)` pairs) take whole over
     their joined depths, as `_input_cotangents` calls it: `(cotangent, matrix, form, route)`, `_gemm`'s first
     product, its `form` and the route Mosaic GPU's launch takes it by (`_mosaic_route`, found unreported:
-    `_gemm` runs and reports it, the call selected once, row 8735), else None. Its forms, in turn: a paired
-    product's two, each matrix and each cotangent of one shape (`joined`, the matrix `paired`: a joined
-    product's contract, `mosaic_gpu.gmm`'s; row 6783); every product of some depth (a product of none adds
-    nothing, and its operand has no extent a TMA descriptor takes, c3b97e20f F4), in the portable program's
-    transpose order (`chained`: projections side by side of their own widths, `beside`, row 8282), its
-    derivation refusing depths of no whole steps (`mosaic_gpu.chained_refusal`). Cotangents of one dtype and
-    no gathered rows; elsewhere each product runs as before, the next adding it in its epilogue. `whole`,
-    whether a launch sees the operands whole (no automatic mesh axis splits them)."""
+    `_gemm` runs and reports it, the call selected once, row 8735), else None. Its forms, in turn: every
+    product of some depth (a product of none adds nothing, and its operand has no extent a TMA descriptor
+    takes, c3b97e20f F4), in the portable program's transpose order (`chained`: one accumulator and two
+    operand streams over joined depths, guarded overflow replay, row 8282), its derivation refusing depths of
+    no whole steps (`mosaic_gpu.chained_refusal`); else a paired product's two, each matrix and each
+    cotangent of one shape (`joined`, the matrix `paired`: two accumulators and four operand streams, row
+    6783), where `chained` refuses (e.g. unaligned depth or a family without runtime source selection).
+    Cotangents of one dtype and no gathered rows; elsewhere each product runs as before, the next adding it
+    in its epilogue. `whole`, whether a launch sees the operands whole (no automatic mesh axis splits them)."""
     if options['gather'] is not None or len({d.dtype for d, _ in reached}) > 1:
         return None
     forms = []
-    if len(reached) == 2 and len({d.shape for d, _ in reached}) == len({w.shape for _, w in reached}) == 1:
-        (d, matrix), (d_paired, paired) = reached
-        forms.append((d, matrix, {'paired': paired, 'joined': d_paired}))
     nonempty = [(d, matrix) for d, matrix in reached if d.shape[1]]
     if len(nonempty) > 1:
         (d, matrix), *rest = nonempty[::-1]
         forms.append((d, matrix, {'chained': tuple(rest)}))
+    if len(reached) == 2 and len({d.shape for d, _ in reached}) == len({w.shape for _, w in reached}) == 1:
+        (d, matrix), (d_paired, paired) = reached
+        forms.append((d, matrix, {'paired': paired, 'joined': d_paired}))
     for d, matrix, form in forms:
         route = _launch_route(d, matrix, form, group_sizes, dtype, prologue, options, whole)
         if route:
@@ -93,7 +94,8 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
                   options: dict, *, side_axes: tuple | None = None) -> bool:
     """Whether `lhs @ rhs` with `hook` its epilogue over `sides` (`_added`'s prior product, a prologue's
     pulled-back tiles) runs on the launch its plain product runs on (`grouped_matmul.GROUPED`'s choice, read
-    without reporting it: `selection.selected`), each the call `_gemm` makes of it (`_gemm_call`), its outputs
+    without reporting it: `selection.selected`) without shrinking a Mosaic launch's derived residency, output
+    tile area, or ring depth (`_keeps_tile`), each the call `_gemm` makes of it (`_gemm_call`), its outputs
     `outs` (the plain product's the first alone); options as `_gemm`'s (`_input_cotangents`'). A hooked call a
     chosen kernel refuses keeps nothing (its plain products run apart, its hook in XLA). An fp32 product
     asked above the default precision runs as its bf16 parts' launches, the hook the last part's
@@ -103,6 +105,7 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes
     if part_counts(lhs.dtype, rhs.dtype, options['precision']) is not None:
         lhs, rhs = lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16)
+    cases = []
     kernels = []
     side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
     for epilogue, after, dtypes in ((None, (), outs[:1]), (hook, sides, outs)):
@@ -120,7 +123,36 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
             if epilogue is None:
                 raise
             return False
-    return kernels[0] == kernels[1]
+        cases.append(case)
+    if kernels[0] != kernels[1]:
+        return False
+    if kernels[0] == grouped_matmul.MOSAIC.name:
+        return _keeps_tile(cases[0], cases[1])
+    return True
+
+
+def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase) -> bool:
+    """Whether `hooked`'s Mosaic launch preserves `plain`'s family, residency, output tile area, and ring
+    depth (unless area grows): pulling a multi-side epilogue into a compute-bound GEMM collapses Hopper's
+    128x256 s4 tile to 128x64 or 128x128 s3, cutting tensor activity to 41-47% (M-NG-48d, M-NG-56b,
+    M-FS-55)."""
+    mosaic = grouped_matmul.MOSAIC.name
+    if mosaic not in plain.call.bound or mosaic not in hooked.call.bound:
+        return True
+    p_template, p_ba = plain.call.bound[mosaic]
+    h_template, h_ba = hooked.call.bound[mosaic]
+    if not (hasattr(p_template, 'derived') and hasattr(h_template, 'derived')):
+        return True
+    p_tile = p_template.derived(p_ba, plain.call.target)
+    h_tile = h_template.derived(h_ba, hooked.call.target)
+    if p_tile is None or h_tile is None:
+        return False
+    p_area = p_tile.block_m * p_tile.block_n
+    h_area = h_tile.block_m * h_tile.block_n
+    return (h_tile.family == p_tile.family
+            and h_tile.programs >= p_tile.programs
+            and h_area >= p_area
+            and (h_tile.stages >= p_tile.stages or h_area > p_area))
 
 
 def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
