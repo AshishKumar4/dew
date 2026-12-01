@@ -822,9 +822,10 @@ _M_NA_44 = Timed(1024, 32768, (64, 128), (4,), windows=False, documents=False, h
 _FP32_STEPS = Timed(0, 1024)
 _B200 = Timed(256, 32768, (64, 128, 256), (4,), causal=True, windows=False,
               documents=Timed(12288, 12288, (256,), (4,), causal=True, windows=False))
-# Its one call, exactly: its full training no receipt timed (the template's failed to compile there).
-_G4 = Timed(4096, 4096, (64,), (4,), causal=True, windows=False, documents=False, rows=(1,), heads=((32, 8),),
-            dtypes=("bfloat16",))
+_G4 = Timed(4096, 8192, (64, 128, 256), (4,), windows=False, documents=False, heads=((32, 8),),
+            dtypes=("bfloat16",), pairs=((1, 4096), (2, 8192)))
+"""M-NA-39b-g4's grid, an RTX PRO 6000's exactly: 1 x 4096 and 2 x 8192, widths 64, 128 and 256, 32 query
+heads over 8, causal and full."""
 
 RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
     ('sm90', CallKind.of(jnp.bfloat16)): Receipt(_M_NA_44, FLASH, (
@@ -874,10 +875,16 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "attention 5.94 against 226.4 ms at 1 x 1024 causal and 6.00 against 373.0 full, 102.3 against "
         "3002.7 at 1 x 4096 causal and 101.6 against 5832.6 full; its forward 3.13 against 8.26 ms at 1 x "
         "1024 causal and 48.9 against 110.3 at 1 x 4096")),
-    ('sm120', CallKind.of(jnp.bfloat16)): Receipt(_G4, FLASH, (
-        "FlashAttention-2 measured faster than the template on an RTX PRO 6000 (G4) at 1 x 4096, 32 query "
-        "heads over 8 of 64, bf16, CUPTI medians (M-NA-35-prefill-g4): its forward 420.9 against 537.5 us "
-        "full and 271.4 against 311.0 causal, the causal training step 935.6 against 1501.1")),
+    ('sm120', CallKind.of(jnp.bfloat16)): Receipt(_G4, FLASH_INFERENCE, (
+        "FlashAttention-2's forward measured faster than the template's on an RTX PRO 6000 (G4) at every "
+        "cell of M-NA-39b-g4 (main 3a0aa0967c, 8-seed check 1, five rounds, CUPTI medians), both holding "
+        "check 1: 1 x 4096 d64 full 420.7 against 543.1 us, d128 causal 485.7 against 534.3 and full 880.2 "
+        "against 992.9, d256 causal 899.0 against 1757.1 and full 1559.4 against 2978.7; 2 x 8192 d64 "
+        "1545.8 against 1792.2 causal and 2784.2 against 3916.2 full, d128 3199.2 against 3740.6 and 5983.3 "
+        "against 7252.9, d256 6365.7 against 12438.3 and 12513.6 against 23683.4 (1 x 4096 d64 causal 271.4 "
+        "against 311.0, M-NA-35-prefill-g4's sampled check). Its training step fails check 1 at every cell "
+        "(the third gradient's RMS 1.73 to 1.78 times the reference's), as do cuDNN's and xla's, the "
+        "template's the one holding it, so a differentiated call trains on the template")),
 }
 """Attention's receipts, by (device generation, kind of call) (`AttentionCase.cell`): the shapes each
 generation's receipts timed for a kind of call, exactly, and the old route they measured faster than the
@@ -903,12 +910,10 @@ rounds): FlashAttention-3's forward and training step hold check 1 at every one 
 faster than the template's (1.17 to 1.68 the forward, 1.31 to 1.78 the step).
 On an H100 and an A100 an fp32 call's: up to 1024 tokens, a training step's attention at Qwen3-8B's widths,
 1 x 1024 (CELLS-h100, CELLS-a100).
-On an RTX PRO 6000 a bf16 call's: 1 x 4096 at width 64, 32 query heads over 8, causal, its forward and its
-training step, exactly (M-NA-35-prefill-g4: FlashAttention-2 against the template, causal 271.4 against
-311.0 us, the causal step 935.6 against 1501.1; its full forward 420.9 against 537.5, its full training no
-receipt timing, as a kernel is chosen for both before the call is differentiated); a step at
-width 256 measured faster on FlashAttention-2 (G4-ET-ATT-SCOREBOARD, 2.72 against 4.55 ms) states no shape
-of its call and declares none."""
+On an RTX PRO 6000 a bf16 call's: 1 x 4096 and 2 x 8192, widths 64, 128 and 256, 32 query heads over 8,
+causal and full (M-NA-39b-g4): FlashAttention-2's forward holds check 1 at every one and runs 1.10 to 1.95
+times faster than the template's, and its training fails it at every one, so the cell's kernel infers on
+FlashAttention-2 and trains on the template ('flash_inference'), as an A100's."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
 """Attention's declared cells (bible §4, owner 10-25; `Op.declared`), by (device generation, kind of call)
