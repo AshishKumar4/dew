@@ -28,9 +28,9 @@ def more[D: CausalTransformer](decoder: D) -> D | None:
     these layers mark than the rung above it (`MixerBase.marks`), whose step would
     compile the same; None at the top, off the ladder, or where the top keeps what
     this rung keeps, so no rung above holds less."""
-    if decoder.remat in RETIRED_RUNGS:
+    if decoder.remat is not None and (retired := RETIRED_RUNGS.get(decoder.remat)) is not None:
         # A rung an earlier ladder climbed to (`restored`): on from where the rung that took its place stands.
-        return more(decoder.clone(remat=RETIRED_RUNGS[decoder.remat]))
+        return more(decoder.clone(remat=retired))
     if decoder.remat not in DECODER_REMAT[:-1]:
         return None
     marked = marked_residuals(decoder)
