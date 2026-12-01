@@ -915,6 +915,7 @@ def test_checkpointed_expert_dispatch_reuses_only_the_requested_hidden():
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import assembled
     from dew.nn.residuals import Residual, recomputing
+    from dew.telemetry.instrumentation import custom_call_kind, hlo_instructions
 
     e, rows, depth, hidden = 4, 129, 128, 64
     model = ExpertMLP(e, hidden, depth, dtype=jnp.bfloat16)
@@ -944,6 +945,8 @@ def test_checkpointed_expert_dispatch_reuses_only_the_requested_hidden():
     for keep in (False, True):
         name = Residual.GATED_PRODUCT
         policy = RematPolicy(save=(name,) if keep else ())
+        # An enclosing caller's opposite rung must not replace the one the layer requested.
+        ambient = RematPolicy(save=() if keep else (Residual.GATED_PRODUCT,))
 
         def after(x, gate, up, down, weights, ids):
             def called(kernel):
@@ -954,14 +957,19 @@ def test_checkpointed_expert_dispatch_reuses_only_the_requested_hidden():
             _, pull = jax.vjp(jax.checkpoint(called, policy=policy.checkpoint_policy()), down)
             return pull
 
-        with compiling_for('sm120', _device('sm120')):
+        with (compiling_for('sm120', _device('sm120')),
+              recomputing(recomputed_inside(ambient), retained=ambient.save)):
             residuals, form = jax.tree.flatten(jax.eval_shape(after, *inputs))
         def down_gradient(cotangent, *held):
             return jax.tree.unflatten(form, held)(cotangent)[0]
         program = lowered_for(down_gradient, (inputs[0], *residuals), 'sm120').compile()
         kernels = [binary.kernel for binary in assembled.binaries(program)]
         assert 'dew_tgmm' in kernels, kernels
-        counts[keep] = kernels.count('dew_gmm')
+        replay = [k for k in kernels if k != 'dew_tgmm']
+        dots = {'dot', 'ragged-dot'}
+        replay += [name for name, ins in hlo_instructions(program).items()
+                   if ins.op in dots or ins.fused & dots or custom_call_kind(ins.target) in ('gemm', 'grouped_gemm')]
+        counts[keep] = len(replay)
         with generation.assumed('sm120', interpreted=True):
             (dw,) = after(*map(jnp.asarray, args))(jnp.asarray(dy))
         assert dw.dtype == jnp.float32
