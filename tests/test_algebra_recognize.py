@@ -1501,7 +1501,7 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
     from dew.algebra.recognize import KEPT
     from dew.nn.kernels import recurrence, recurrence_chunk
 
-    seq, batch, hk, hv, dk, dv = 64, 1, 1, (1 if case == "natural" else 2), 64, 64
+    seq, batch, hk, hv, dk, dv = 64, 1, (2 if case == "natural" else 1), 2, 64, 64
     scale = None if case == "natural" else (64.0 ** -0.5)
     hooks = recurrence.Hooks(decay="scalar", delta=True, scale=scale)
     state_s = jax.ShapeDtypeStruct((batch, hv, dk, dv), jnp.float32)
@@ -1570,7 +1570,7 @@ def test_recognized_recurrence_preserves_neginf_hard_reset():
     the plain scan."""
     from reference_error import assert_as_exact
 
-    seq, batch, hv, dk, dv = 64, 1, 1, 64, 64
+    seq, batch, hv, dk, dv = 64, 1, 2, 64, 64
 
     def draw(seed: int):
         rng = np.random.default_rng(707 + seed)
