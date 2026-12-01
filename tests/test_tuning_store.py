@@ -241,7 +241,8 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
 
     # Displacement is allowed: A→B→A must miss rather than use B's distinct program at the same config.
     other_time = dataclasses.replace(_timed(1.0), metadata={"program": different.admission.programs[wide]})
-    _merged_pick(target.device_kind, different.keyed, tuning.Timings({wide: other_time}))
+    key = tuning._launch_key(different.keyed)
+    tuning._store(target.device_kind, {key: (tuning._description(different), tuning.Timings({wide: other_time}))})
     [(_, (_, saved_b))] = tuning._read(_cache.kernel_picks_path(target.device_kind))[0].items()
     _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved_b})
     with tuning._placed_in(rebuilt.placed), tuning.reading():
