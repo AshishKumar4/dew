@@ -16,8 +16,8 @@ import contextlib
 import functools
 import hashlib
 import json
-import re
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
