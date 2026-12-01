@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from attention_oracle import attention_terms, kept
+from attention_oracle import kept, traced_attention_terms
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask as splash
 from model_support import attending, model_draw, stepped_outputs
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
@@ -569,6 +569,7 @@ def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_op
     keep = kept(length, length, causal=True, sliding_window=window, segment_ids=segments)
 
     def terms(query, key, value, cotangent):
-        return tuple(attention_terms(query, key, value, cotangent, keep)[:4])
+        # A program (`traced_attention_terms`), which a GPU tier's prepare compiles ahead.
+        return tuple(traced_attention_terms(query, key, value, cotangent, keep)[:4])
 
     assert_as_exact(band("auto"), band("xla"), draw, "packed windowed band", seeds=FEWEST_SEEDS, terms=terms)

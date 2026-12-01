@@ -137,20 +137,28 @@ def meanflow_case(kernel: str):
                       dtype="bfloat16")
     # Each a program of its own (row 6857): run op by op, the model's initializer, and check 1's one call
     # of each arm on a draw holding NumPy arrays (`reference_error._refuse_numpy_arms`), compiled over a
-    # thousand small programs on the GPU a cell holds. Its inputs' table and its initial weights on the
-    # host, before its site, as a GPU tier part's prepare runs it (row 8028).
+    # thousand small programs on the GPU a cell holds.
+    # Its table drawn on the host, before its site, as a GPU tier part's prepare runs it (row 8028), and
+    # NumPy's, so an arm states it alike wherever its prepare and its run place it (row 13298).
     with ahead_on_the_host():
-        inputs = InputSpec(Field("image", (16, 16, 3)),
-                           {"textcontext": Condition(CharTable.from_pretrained("char_table"))})
-        xla = MeanFlowObjective(model, presets.MeanFlow()(), inputs, ema_decay=None)
-        template = attending("xla")(jax.jit(xla.init))(jax.random.PRNGKey(0))
-    tokens = xla.inputs.tokenize(["a", "b", "c", "d"] * 4)
+        table = jax.device_get(CharTable.from_pretrained("char_table").params)
+    inputs = InputSpec(Field("image", (16, 16, 3)),
+                       {"textcontext": Condition(CharTable.from_pretrained("char_table", params=table))})
+
+    def objective():
+        # The objective made where it is used, from the parts an identity states: an objective, and its
+        # process's schedule, holds no form a statement reads, so an arm closing over one ran unprepared on
+        # every tier (row 13298).
+        return MeanFlowObjective(model, presets.MeanFlow()(), inputs, ema_decay=None)
+
+    tokens = objective().inputs.tokenize(["a", "b", "c", "d"] * 4)
 
     @attending("xla")
     @jax.jit
     def draw(seed):
         keys = jax.random.split(jax.random.PRNGKey(seed), 4)
-        leaves, tree = jax.tree.flatten(xla.init(keys[2])["params"])
+        variables = objective().init(keys[2])
+        leaves, tree = jax.tree.flatten(variables["params"])
         zeroed = jax.random.split(keys[3], len(leaves))
         params = jax.tree.unflatten(tree, [
             jnp.where(jnp.any(leaf != 0), leaf, (jax.random.normal(key, leaf.shape, leaf.dtype)
@@ -158,23 +166,24 @@ def meanflow_case(kernel: str):
             if leaf.ndim >= 2 else leaf
             for key, leaf in zip(zeroed, leaves, strict=True)])
         pixels = jax.random.randint(keys[0], (16, 16, 16, 3), 0, 256).astype(jnp.uint8)
-        return params, pixels, keys[1]
+        # The variables whole, drawn on the draw's device, which an arm takes as its argument rather than
+        # closing over a template placed where its prepare or its run places it.
+        return {**variables, "params": params}, pixels, keys[1]
 
-    def stepped(task):
-        def run(params, pixels, key):
-            batch = {"image": pixels, **tokens}
-            step = Step(step=jnp.asarray(0), key=jnp.asarray(key), ema=None)
+    def stepped(variables, pixels, key):
+        batch = {"image": pixels, **tokens}
+        step = Step(step=jnp.asarray(0), key=jnp.asarray(key), ema=None)
+        task = objective()
 
-            def loss_of(tree):
-                return task.scalar_loss({**template, "params": tree}, batch, step)[0]
+        def loss_of(tree):
+            return task.scalar_loss({**variables, "params": tree}, batch, step)[0]
 
-            return jax.value_and_grad(loss_of)(params)
-        return run
+        return jax.value_and_grad(loss_of)(variables["params"])
 
     # The truth's products XLA's dots: a GPU's template GEMM (an sm90's grouped product's Mosaic launch, as
     # its Dense layers' backward reaches it) is a launch whose body the replay does not open (row 13298).
-    return (attending(kernel)(stepped(xla)), attending("xla")(stepped(xla)),
-            under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped(xla), compiled=True)),
+    return (attending(kernel)(stepped), attending("xla")(stepped),
+            under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped, compiled=True)),
             draw)
 
 

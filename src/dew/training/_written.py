@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import jax
 
+from dew import _position
 from dew._coordination import agree_process_phase, agreed
 from dew.checkpoints import Checkpoints, Envelope, Ranking, _Laid
 from dew.data.dataset import DataPartition
@@ -37,7 +38,7 @@ def saved_checkpoint[L, E](
     checkpoints: Checkpoints,
     step: int,
     state: TrainState,
-    position: bytes | None,
+    position: _position.Place,
     interval: Interval,
     *,
     scores: Mapping[str, float] | None = None,
@@ -58,20 +59,23 @@ def saved_checkpoint[L, E](
         metadata.setdefault('train/loss', float(jax.device_get(interval.book.loss) / interval.steps))
         if not ranking and training_best:
             ranking = (Ranking('train/loss', metadata['train/loss']),)
-    envelope = checkpoint_envelope(trainer, state, position, interval, run, weights_only=weights_only)
-    # The run holds the tokenizer its declaration states the files of (`Checkpoints.save`).
-    write = functools.partial(checkpoints.save, step, metrics=metadata, ranking=ranking,
-                              weights_only=weights_only, tokenizer=trainer.objective.run_tokenizer(),
-                              **envelope)
+    # The envelope staged within the stream's hold (`FitRun.held`), as the write it submits: its stacked
+    # fields' rows are cut on the devices a prefetched batch is kept off while the save holds them.
     with run.outside_window(), run.held():
+        envelope = checkpoint_envelope(trainer, state, position, interval, run, weights_only=weights_only)
+        # The run holds the tokenizer its declaration states the files of (`Checkpoints.save`).
+        write = functools.partial(checkpoints.save, step, metrics=metadata, ranking=ranking,
+                                  weights_only=weights_only, tokenizer=trainer.objective.run_tokenizer(),
+                                  **envelope)
         trainer._report(CheckpointRequested(checkpoints.directory), step, write)
     interval.saved(step, resumable=not weights_only)
     trainer._display.status("")
     return time.perf_counter() - paused
 
 
-def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState, position: bytes | None,
-                              interval: Interval, run: FitRun, *, weights_only: bool = False) -> Envelope:
+def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
+                              position: _position.Place, interval: Interval, run: FitRun, *,
+                              weights_only: bool = False) -> Envelope:
     """What a checkpoint of `state` holds on every tier, each tier's save adding its own metadata: one
     envelope a persistent and a local save submit (row 4126)."""
     control, share = {**run.stop_control, **interval.token_control}, DataPartition.of(trainer.device_mesh)
@@ -80,15 +84,17 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState, positio
                  training={**trainer.phase_passes.training_record(trainer.objective,
                                                                   trained=trainer.phase_passes.trained),
                            **numerics_record()},
-                 boxed=trainer._boxed_axes(), held_apart=trainer._staging.apart)
-    return {"state": trainer._staging.saved(state), "saved": position, "share": share, "control": control,
+                 boxed=trainer._boxed_axes(), held_apart=trainer._staging.apart, staging=trainer._staging)
+    # A stream's place typed after each batch (`dew.data.dataset.Cursored`), encoded here, where it is stored.
+    saved = _position.stored(position)
+    return {"state": state, "saved": saved, "share": share, "control": control,
             "artifact": trainer._artifact(),
             "rollout": None if weights_only else _rollout_saved(trainer.rollout), "_laid": laid}
 
 
 def saved_local_checkpoint[L, E](trainer: Trainer[L, E], checkpoints: Checkpoints, step: int,
-                                 state: TrainState, position: bytes | None, interval: Interval,
-                                 run: FitRun) -> float:
+                                 state: TrainState, position: _position.Place,
+                                 interval: Interval, run: FitRun) -> float:
     """Write one checkpoint to the local directory with `run`'s stop control, its stream placing
     nothing meanwhile (`FitRun.held`), and report it.
 
@@ -96,9 +102,9 @@ def saved_local_checkpoint[L, E](trainer: Trainer[L, E], checkpoints: Checkpoint
     node reads back, not the run's record."""
     paused = time.perf_counter()
     trainer._display.status("writing a local checkpoint")
-    write = functools.partial(checkpoints.save_local, step,
-                              **checkpoint_envelope(trainer, state, position, interval, run))
     with run.outside_window(), run.held():
+        write = functools.partial(checkpoints.save_local, step,
+                                  **checkpoint_envelope(trainer, state, position, interval, run))
         trainer._report(CheckpointRequested(str(checkpoints.local_directory), local=True), step, write)
     trainer._display.status("")
     return time.perf_counter() - paused

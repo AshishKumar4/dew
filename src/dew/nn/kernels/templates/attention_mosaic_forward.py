@@ -1126,6 +1126,12 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
         family, ref, kind, row, head, first, s, k_first, held=params_held[index],
         slot=slots[score_stream(index)] if index in streamed else None, at=(share, 0), origins=origins))
     is_masked = jnp.logical_not(whole(index)) if masked is None else masked
+    if masked is None and spec.form in ("full", "causal") and not spec.ids:
+        # Masked rarely along a walk: a full call's tile of padded queries, a causal call's diagonal. The
+        # run-time choice counted at its common side, whole (`after_walk.rare`), where both its sides were
+        # counted every step and a d64 forward's 64 x 128 tile priced behind the 64 x 64 that ran 12% slower
+        # (row 14350, M-FS-121b).
+        is_masked = after_walk.rare(is_masked)
     logits, products = algebra.logits_of(spec, s, coords, params, masked=is_masked)
     return k_first, coords, logits, products
 

@@ -69,7 +69,7 @@ import math
 import threading
 from collections.abc import Callable, Mapping, Sequence, Set
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -87,6 +87,7 @@ from dew._records import JSON, duration, json_value, record, share, text
 from dew.batch import PARAMETER_ROOTS, Variables
 from dew.checkpoints import _host
 from dew.checkpoints._integrity import _digest
+from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -260,40 +261,6 @@ def _grids_recorded(written: Mapping[str, JSON]) -> JSON:
     if "grids" in written:
         return written["grids"]
     return None if written.get("grid") is None else [written["grid"]]
-
-
-@dataclasses.dataclass(frozen=True)
-class _Laid:
-    """How a run's trainer laid out the state a checkpoint holds, which a resume of it reads back and no
-    other caller of `Checkpoints.save` states (`dew.training.Trainer`'s alone, row 11935): the rung its
-    plan trained on, what its objective's loss computes (`training`), the axes its model boxed on its own
-    parameters, and whether the state holds a pipeline's rows each on its own stage's devices
-    (`dew.training.stages.StageLocal.saved`), which each tier writes by the processes holding them
-    (`submesh.HeldApart`)."""
-
-    rung: JSON = None
-    training: JSON = None
-    boxed: Mapping[tuple[str, ...], LogicalAxes] | None = None
-    held_apart: bool = False
-
-
-NOT_LAID = _Laid()
-"""A state saved by a caller other than a run's trainer, laid out as nothing records."""
-
-
-class Envelope(TypedDict):
-    """What a checkpoint of a run's state holds on every tier, as `Checkpoints.save` and `save_local` each
-    take it, their own metadata beside it: the state as saved, its data position (`saved`), the partition
-    it was read by, the stop control, the artifact, the rollout's tree and how the trainer laid it out
-    (`_laid`; `dew.training.Trainer`'s one envelope, row 4126)."""
-
-    state: TrainState
-    saved: bytes | None
-    share: DataPartition | None
-    control: dict | None
-    artifact: JSON
-    rollout: Mapping[str, object] | None
-    _laid: _Laid
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1380,8 +1347,8 @@ class Checkpoints:
         if resume == "require" and latest is None:
             raise ValueError(f"resume='require' continues a run, and {self.directory} holds no checkpoint "
                              "to continue")
-        held = latest if latest is not None else self._newest(None)
-        if held is not None and resume == "never":
+        held = None if resume != "never" else latest if latest is not None else self._newest(None)
+        if held is not None:
             raise ValueError(f"resume={resume!r} starts a run afresh here, and {self.directory} holds a step "
                              f"at {held}{'' if latest is not None else ' that no run resumes'}; give the new "
                              "run a directory of its own")
@@ -1481,7 +1448,8 @@ class Checkpoints:
                              "split, rung, artifact, training record or rollout, which a train state's save "
                              "records")
         if not mapping:
-            # No tier writes a non-finite state, before any write or retention (`refuse_non_finite`).
+            # No tier writes a non-finite state, before any write or retention (`refuse_non_finite`): the
+            # state checked whole, then the part its checkpoint holds staged (`_Laid.held`).
             refuse_non_finite(state, step, lambda: self.latest)
         persistent = self._open()
         self._project()
@@ -1493,7 +1461,7 @@ class Checkpoints:
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
             self._hold(artifact, tokenizer)
             profiles, state_tree, frozen, deltas, payloads = self._state_items(state, saved, share, rollout,
-                                                                               weights_only, _laid.held_apart)
+                                                                               weights_only, _laid)
         profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),
                                                           'at': _named(profiles[0])}
         self._metadata = None
@@ -1820,16 +1788,17 @@ class Checkpoints:
         return jax.tree.map(lambda leaf, dtype: leaf.astype(dtype), total, dtypes)
 
     def _state_items(self, state: TrainState, saved: bytes | None, share: DataPartition | None,
-                     rollout: Mapping[str, object] | None, weights_only: bool, held_apart: bool) -> tuple:
-        """`state`'s items as `save` writes them: its profiles where it records them, its tree less its
-        frozen trees and its EMA as deltas (`_with_ema_deltas`), those frozen trees, the deltas and the
-        payloads its items make (`_in_payloads`), its model alone where `weights_only`."""
+                     rollout: Mapping[str, object] | None, weights_only: bool, laid: _Laid) -> tuple:
+        """`state`'s items as `save` writes them, the part its checkpoint holds staged as `laid` lays it out
+        (`_Laid.held`): its profiles where it records them, its tree less its frozen trees and its EMA as
+        deltas (`_with_ema_deltas`), those frozen trees, the deltas and the payloads its items make
+        (`_in_payloads`), its model alone where `weights_only`."""
         if weights_only and rollout is not None:
             raise ValueError("a weights-only snapshot resumes nothing, so it holds no rollout's state")
-        state_tree = self._item(state, saved, share, rollout)
-        if weights_only:
-            from dew.state import MODEL_STATE
-            state_tree = {name: state_tree[name] for name in MODEL_STATE}
+        state, held_apart = laid.held(state, weights_only=weights_only), laid.held_apart
+        # A weights-only snapshot holds no data position, so gathers none.
+        state_tree = self._item(state, None if weights_only else saved, share, rollout,
+                                weights_only=weights_only)
         profiles = None if weights_only else _profiles_at(state_tree)
         state_tree, frozen = self._frozen(state_tree, held_apart)
         state_tree, deltas = _with_ema_deltas(state_tree)
@@ -1858,6 +1827,7 @@ class Checkpoints:
         (`_check_placement`). A non-finite state is refused before the previous local step is touched
         (`refuse_non_finite`): a local copy is the one a restarted node reads first."""
         refuse_non_finite(state, step, lambda: self.latest)
+        state = _laid.held(state, weights_only=False)
         state_tree = self._item(state, saved, share, rollout)
         written = placement(state_tree)
         grids = Grid.each({name: leaf for name, leaf in state_tree.items() if name != 'position'})
@@ -1892,10 +1862,10 @@ class Checkpoints:
 
     @staticmethod
     def _item(state: TrainState, saved: bytes | None, share: DataPartition | None,
-              rollout: Mapping[str, object] | None = None) -> dict[str, StateLeaf]:
-        from dew.state import CHECKPOINTED, without_empty_window
-        state = without_empty_window(state)
-        state_tree = {name: _stored(getattr(state, name)) for name in CHECKPOINTED}
+              rollout: Mapping[str, object] | None = None, *,
+              weights_only: bool = False) -> dict[str, StateLeaf]:
+        from dew.state import held_fields
+        state_tree = {name: _stored(getattr(state, name)) for name in held_fields(weights_only=weights_only)}
         if rollout is not None:
             state_tree['rollout'] = _stored(dict(rollout))
         if saved is not None:

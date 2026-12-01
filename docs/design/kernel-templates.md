@@ -250,7 +250,7 @@ A call of spans therefore keeps one `BlockMap` (`templates/attention.py`'s `bloc
   - on sm90, through the persistent scheduler. FA4 measured 4–14%.
 - **GQA packing is structure:** a query tile's rows are (query, head-in-group) pairs, one builder for prefill and decode.
 - **Recurrence's readout row selector is structure,** for DeltaProduct's substeps (which rows read the state).
-- **vmap and derivatives:** vmap folds into rows. A kernel's first derivative is a kernel, and higher orders go through the reference route automatically, as `generation.linear_tangent` does today, with no refusal.
+- **vmap and derivatives:** vmap folds into rows. A kernel's first derivative is a kernel, and higher orders go through the reference route automatically, as `generation.linear_tangent` does today, with no refusal. `generation.linear_map`'s batch (`lanes.batched_pullback`) maps its pullback's lanes under the batch's name, as JAX maps its apply; under a name a manual mesh axis in scope also bears, it maps them unnamed so the map's sums over the mesh read the mesh, and runs only where that program equals the one its lanes take under the name: a pullback reading the name (an axis index, a `lax.axis_size` folded as it traces, a collective over it) or summing over that mesh axis itself is refused (`lanes.ShadowedBatchRefused`): name the vmap's axis apart from the mesh's, or sum over the mesh outside the map (rows 14278, 14342).
 - **Groups and pages are tile maps as data.** Dense, grouped and paired products differ only in their map.
 
 ## 6. Toolkit and mainloops
@@ -873,6 +873,19 @@ Status is each row's highest qualification on base/kernels as of 766585d2bc (row
 | 28 | Mainloop parameters | `Mainloop(consumers, mode ∈ {cooperative (split M), ping_pong}, cluster=(m, n), multicast ∈ {A, B}, stages, block=(m, n, k), raster, swizzle, scheduler, epilogue_overlap, registers=(40, 232))` | the cooperative tile splits M: each consumer's half of the rows is one MMA a step, CUTLASS's split, so a prologue rewrites only its own half (2–7% faster than splitting N on the H100 rows, bitwise equal) | measured (PAIR1-h100, FSRING1-h100); partial: no ping-pong, no (40, 232) register split, no epilogue overlap |
 | 29 | BitNet b1.58 ternary weights + per-token int8 activations (`fla` `fused_bitlinear`) | 2-bit packed `formats.TernaryWeights` (`{-1, 0, +1}`, 16 codes/uint32, absmean `scale`) + `gemm.ternary_weight_product` (`MosaicTernaryPackedGmm` inline mainloop decode, exact int8 bf16 activations with STE, row 1464) | 256-depth staged groups (`16` uint32 words/col) decode bit-exact into bf16 `{-1, 0, +1}` with zero LUT, multiplying exact int8 bf16 activations in fp32 and scaling once by `act_scale * weights.scale` | built + check 1 + sm80/sm90 compile (`test_gemm_ternary.py`) |
 | 30 | A frozen bfloat16 matrix's lossless 13-bit window (row 5387) | `formats.Bf16Window` (each column's 128-deep group a base exponent and four exact escapes, each weight its sign, mantissa and a 4-bit offset of a 15-binade window) + `gemm.window_product` (`MosaicWindowPackedGmm`: its three sixteen-word blocks a group and its meta halves, `gmm`'s `scales`, streamed in 256-deep steps, each stage decoded in place by `formats.window_bits`, one decode with the whole-matrix one, which unpacks its planes by shifts and reshapes alone; selector `window`, measured `M-NG-49`, row 13647; a launch reads its planes whole, so planes placed across devices take XLA's decoded product, row 13724) | every weight its bits again, signed zeros, subnormals and escapes among them; bf16 rows, each product exact, fp32 sums rounded once; a staged matrix alone (a swapped call's rows stream no columns' meta); frozen, its gradient the rows' through the decoded matrix | built + interpreted check (`test_bf16_window.py`), every order (`test_contracts_gemm.py`); native and timing pending M-NG-49 |
+
+When a decoder rung explicitly retains `gated_product`, down dW reads the same rounded activation its
+paired producer wrote for down forward. Its dX epilogue writes only gate/up cotangents. A direct caller
+or checkpoint without an installed rung, or a rung recomputing the activation, keeps the unread path and
+forms the operand beside the pullback. No existing checkpoint preset saves the extra residual. A grouped
+epilogue takes the same VJP for a row-and-column-local hook; unrouted tail cotangents are zero. A scatter
+changes the cotangent's row order, not the kept operand's; dW still pairs them in expert order. The apart
+and wide forms mark the same down input. A recipe keeping only quantized tiles in registers takes its
+separate projections when a policy explicitly requests a materialized gated residual. The Ampere `wide`
+candidate uses one accumulator but held the same
+eight resident warps as two accumulators at the production width: 255 vs 236 registers and 81,920 shared
+bytes in the compile probes. No default is qualified by those resource counts or the earlier Hopper
+training loss (M-NG-23).
 
 ### Table 2: consumer-to-op map
 

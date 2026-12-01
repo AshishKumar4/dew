@@ -1121,7 +1121,7 @@ class Evaluator[L, E]:
             return
         # A warming pass writes nothing; an evaluation writes what it scores where the run says where.
         kinds = {*((False,) if plan.evaluates_midway else ()), plan.scored_to is not None}
-        averaged = with_ema(state.variables, fetched_state(state, shardings, layout=self.layout).ema)
+        averaged = self.averaged(state, shardings)
         # The step the objective's schedules read, of the dtype `schedule_step` reads it in.
         counters = {name: np.ones(getattr(state, name).shape, getattr(state, name).dtype)
                     for name in ("microstep", "window_size")}
@@ -1151,6 +1151,12 @@ class Evaluator[L, E]:
         with tracing(self.layout, self.layout.axis_rules, self.microbatches, links,
                      boxed(self.objective.parameter_axes)):
             yield
+
+    def averaged(self, state: TrainState, shardings: Placement[TrainState]) -> Variables | None:
+        """The averaged weights an evaluation scores beside the live ones (`with_ema`): the EMA alone brought
+        to the device where the layout holds it on the host (`fetched_state`'s `fields`), none of the host's
+        other fields, the optimizer's state among them, which no evaluation reads."""
+        return with_ema(state.variables, fetched_state(state, shardings, ("ema",), layout=self.layout).ema)
 
     def evaluation(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                    links: Mapping[str, Link], training: Mapping[str, jax.Array],
@@ -1201,7 +1207,7 @@ class Evaluator[L, E]:
         if not warm:
             self.display.status("evaluating")
         mesh, params = self.mesh, state.variables
-        averaged = with_ema(state.variables, fetched_state(state, shardings, layout=self.layout).ema)
+        averaged = self.averaged(state, shardings)
         key = state.key
         if "variables" in self.layout.host:
             from dew.training.execution import HostExecution, stack_sites

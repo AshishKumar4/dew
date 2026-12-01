@@ -1408,6 +1408,28 @@ def test_a_fit_choosing_its_layout_prices_the_streamed_step_at_its_policys_rung(
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+def test_a_fresh_fit_choosing_its_layout_traces_its_loss_once():
+    """A fresh bf16 fit on the host's CPUs standing in for roomy H100s, whose layout choice weighs the
+    streamed step against the devices' plan and keeps the plan (`streaming.laid_start`): its loss's shapes are
+    traced once, its plan's candidate's, whose whole state that plan validated before its first batch's
+    check, the run's validation that plan's (M-UB-4: a 4B decoder's GH200 start traced its loss again after
+    its plan, 1.2 s)."""
+    from dew.telemetry.compiles import Compiles
+    from dew.training.ahead import stand_in_gpus
+
+    with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), 80 * 2 ** 30):
+        trainer = Trainer(LMObjective(streaming_model(jnp.bfloat16), 8, head_chunks=1, ema_decay=None),
+                          optax.adam(.001), key=jax.random.key(6))
+        with Compiles(None) as compiles:
+            trainer.fit(streaming_data(), steps=1, log_every=100)
+    choice = trainer.layout_choice
+    assert choice is not None and choice.held and not choice.streams, choice
+    losses = [program.where for program in compiles.programs
+              if program.kind == "traced" and program.name == "loss"]
+    assert len(losses) == 1, losses
+
+
+@pytest.mark.usefixtures("scanned_stacks")
 def test_a_host_step_under_a_full_remat_policy_recomputes_every_layer():
     """A step whose variables live on the host (`Layout(host=("variables",))`), which no fit search climbs,
     under a fit policy recomputing everything (`FitPolicy(remat="full")`) compiles at that rung: every

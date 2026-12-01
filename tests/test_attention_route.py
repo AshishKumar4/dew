@@ -1111,12 +1111,12 @@ def test_a_pass_the_mosaic_mainloop_declines_reports_its_reason_under_its_row():
                      if requirement.code == "declined"]
     for triton in (None, spans):
         route = selection.select(attention_route.MAINLOOP, attention_route._Pass(
-            on_gpu=True, on_mosaic=True, mosaic=declined, triton=triton))
+            on_gpu=True, on_mosaic=True, mosaic=lambda: declined, triton=lambda triton=triton: triton))
         assert route.kernel != "mosaic"
         assert (route.refusal.code, route.refusal.detail, route.refusal.row) == (
             "registers", declined.detail, requirement.row)
     refused = attention_route.MAINLOOP.kernel("triton").refused(
-        attention_route._Pass(on_gpu=True, on_mosaic=True, mosaic=None, triton=spans))
+        attention_route._Pass(on_gpu=True, on_mosaic=True, mosaic=lambda: None, triton=lambda: spans))
     assert (refused.code, refused.row) == ("dropout", generation.INHERENT)
 
 
@@ -1146,49 +1146,57 @@ def test_a_cpu_call_whose_xla_scores_pass_its_devices_memory_holds_temporaries_l
     assert analysis.temp_size_in_bytes < min(heads * tokens * tokens, generation.host_memory_share())
 
 
-@pytest.mark.parametrize(("generation_name", "tokens", "width", "declared"), [
-    ("sm80", 8192, 128, True), ("sm90", 32768, 64, True), ("sm80", 4096, 128, False),
-    ("sm90", 4096, 128, False), ("sm80", 8192, 256, False),
-    ("sm90", 65536, 128, False), ("sm80", 65536, 64, False), ("sm120", 4096, 64, True),
-    ("sm120", 4096, 128, False), ("sm86", 4096, 128, False), ("sm100", 4096, 256, True),
-    ("sm100", 32768, 128, True), ("sm100", 256, 64, True), ("sm100", 128, 128, False),
-    ("sm100", 4096, 32, False), ("sm100", 65536, 256, False)],
-    ids=["a100-measured", "h100-longest", "a100-off-pair", "h100-off-pair", "wider", "longer",
-         "longer-narrower",
-         "g4-measured",
-         "g4-wider", "a10-unmeasured", "b200-measured", "b200-longest", "b200-shortest", "b200-shorter",
-         "b200-narrower", "b200-longer"])
-def test_a_16_bit_calls_declared_cell_holds_only_within_its_generations_receipts_shapes(
-        generation_name, tokens, width, declared):
-    """A bf16 causal call of one row over 8 key heads: on an A100, whose declared cell names FlashAttention's
-    forward (`attention_kernels.DECLARED`), M-NA-44's sweep exactly (its (rows, tokens) pairs, 1 x 8192 among
-    them and 1 x 4096 not, widths 64 and 128, 32/8); on an H100 the same pairs (M-NA-44's GH200 sweep, 1 x
-    32768 among them and 1 x 4096 not); on a G4 at 4096
-    tokens and width 64 alone (M-NA-35); on an A10, an mma.sync GPU no receipt
-    timed, in none (an A100's receipt declared its FlashAttention-2 for every mma.sync GPU, 2026-11-26
-    audit); on a B200, whose cell names cuDNN, its receipts' shapes alone: 256 to 32768 tokens at widths 64,
-    128 and 256, four query heads a key head. A call none declares takes the template (row 5285)."""
+def _receipt_calls() -> list:
+    """Each 16-bit receipt's calls (`attention_kernels.RECEIPTS`): one its receipts timed, built from the
+    record's own geometry (its first (rows, tokens) pair or its shortest length, its first width, head
+    layout and mask), declared; and that call moved one axis past the record (a width, a length, a head
+    layout, a mask, a window, a row count or a dtype it did not time), none declaring it."""
+    from dew.nn import attention_kernels
+
+    calls = []
+    for (where, kind), receipt in attention_kernels.RECEIPTS.items():
+        timed = receipt.timed
+        if kind.dtype != jnp.bfloat16:
+            continue
+        rows, tokens = timed.pairs[0] if timed.pairs else ((timed.rows or (1,))[0], timed.shortest)
+        heads, kv_heads = timed.heads[0] if timed.heads else (8 * timed.groups[0], 8)
+        call = {"rows": rows, "tokens": tokens, "width": timed.widths[0], "heads": heads,
+                "kv_heads": kv_heads, "causal": True if timed.causal is None else timed.causal,
+                "window": None, "dtype": jnp.bfloat16}
+        calls.append(pytest.param(where, call, True, id=f"{where}-timed"))
+        past = {"width": {**call, "width": 2 * max(timed.widths) if max(timed.widths) < 256 else 32},
+                "longer": {**call, "rows": 1, "tokens": 2 * timed.longest},
+                # A head layout it did not time: at its group where it timed layouts exactly (8/2 for its
+                # 32/8), else one query head a key head.
+                "heads": ({**call, "heads": heads // 4, "kv_heads": kv_heads // 4} if timed.heads
+                          else {**call, "heads": kv_heads})}
+        if timed.causal is not None:
+            past["mask"] = {**call, "causal": not timed.causal}
+        if not timed.windows:
+            past["window"] = {**call, "window": tokens // 4}
+        if timed.rows or timed.pairs:
+            past["rows"] = {**call, "rows": rows + 1}
+        if timed.dtypes:
+            past["dtype"] = {**call, "dtype": jnp.float16}
+        calls += [pytest.param(where, moved, False, id=f"{where}-{name}") for name, moved in past.items()]
+    calls.append(pytest.param("sm86", calls[0].values[1], False, id="sm86-untimed"))
+    return calls
+
+
+@pytest.mark.parametrize(("generation_name", "call", "declared"), _receipt_calls())
+def test_a_16_bit_calls_declared_cell_holds_only_within_its_receipts_shapes(generation_name, call, declared):
+    """A 16-bit call a receipt timed is in its cell (`attention_kernels.RECEIPTS`), and that call moved one
+    axis past the receipt's shapes, or on a generation no receipt timed (an A10's), is a cell none declares,
+    which takes the template (rows 5283, 5285; an A100's receipt declared its FlashAttention-2 for every
+    mma.sync GPU, 2026-11-26 audit)."""
     from dew.nn import attention_kernels
     from dew.nn.attention import attention_case
 
-    query = jax.ShapeDtypeStruct((1, tokens, 32, width), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, tokens, 8, width), jnp.bfloat16)
+    query = jax.ShapeDtypeStruct((call["rows"], call["tokens"], call["heads"], call["width"]), call["dtype"])
+    key = jax.ShapeDtypeStruct((call["rows"], call["tokens"], call["kv_heads"], call["width"]), call["dtype"])
     with generation.assumed(generation_name):
-        cell = attention_case(query, key, causal=True).cell
+        cell = attention_case(query, key, causal=call["causal"], sliding_window=call["window"]).cell
     assert (cell in attention_kernels.DECLARED) == declared
-
-
-def test_an_a100_call_off_its_receipts_heads_takes_no_declared_cell():
-    """An A100 bf16 causal call at a pair M-NA-44 timed (1 x 8192, width 128) but over 8 query heads of 2,
-    a layout no receipt timed (its sweep's 32/8 alone), is a cell none declares: it takes the template."""
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    query = jax.ShapeDtypeStruct((1, 8192, 8, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 8192, 2, 128), jnp.bfloat16)
-    with generation.assumed("sm80"):
-        cell = attention_case(query, key, causal=True).cell
-    assert cell not in attention_kernels.DECLARED
 
 
 def test_a_call_split_over_a_mesh_takes_the_cell_of_each_devices_launch():
@@ -1316,74 +1324,6 @@ def test_flash_inference_where_flash_lowers_not_trains_a_rematerialized_block_an
         with pytest.raises(selection.Unlowerable) as refused:
             jax.jit(call).trace(query, key, key).lower(lowering_platforms=("cuda",))
     assert refused.value.kernel == "flash"
-
-
-def test_an_a100s_declared_16_bit_cell_is_flash_inference():
-    """The A100's 16-bit cell declares 'flash_inference' (`attention_kernels.DECLARED`: FlashAttention-2's
-    backward fails check 1 at its receipt's shape, M-NA-44), its receipt's call in that cell."""
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    query = jax.ShapeDtypeStruct((2, 4096, 32, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((2, 4096, 8, 128), jnp.bfloat16)
-    with generation.assumed("sm80"):
-        cell = attention_case(query, key, causal=True).cell
-    assert attention_kernels.DECLARED[cell][0] is attention_kernels.FLASH_INFERENCE
-
-
-@pytest.mark.parametrize(("rows", "heads", "kv_heads", "dtype", "causal", "declared"), [
-    (1, 32, 8, jnp.bfloat16, True, True), (2, 32, 8, jnp.bfloat16, True, False),
-    (1, 8, 2, jnp.bfloat16, True, False), (1, 32, 8, jnp.float16, True, False),
-    (1, 32, 8, jnp.bfloat16, False, False)],
-    ids=["measured", "two-rows", "8/2", "float16", "full"])
-def test_a_g4s_declared_cell_holds_only_the_call_its_receipt_timed(rows, heads, kv_heads, dtype, causal,
-                                                                    declared):
-    """A call of 4096 tokens, 64 wide, on an RTX PRO 6000, whose cell names FlashAttention-2 for the one
-    call its receipt timed (`attention_kernels.MEASURED`, M-NA-35-prefill-g4: one row, 32 query heads over
-    8, bf16, causal, its forward and its training step): that call is in that cell; another row count,
-    head layout or 16-bit dtype, or a full call (its training untimed), is a cell none declares, which
-    takes the template."""
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    query = jax.ShapeDtypeStruct((rows, 4096, heads, 64), dtype)
-    key = jax.ShapeDtypeStruct((rows, 4096, kv_heads, 64), dtype)
-    with generation.assumed("sm120"):
-        cell = attention_case(query, key, causal=causal).cell
-    assert (cell in attention_kernels.DECLARED) == declared
-
-
-@pytest.mark.parametrize(("heads", "kv_heads", "declared"), [
-    (32, 8, True), (16, 4, True), (32, 32, False), (64, 8, False)], ids=["32/8", "16/4", "mha", "8-group"])
-def test_a_b200s_declared_cell_holds_only_its_receipts_head_layouts(heads, kv_heads, declared):
-    """A bf16 causal call of 4096 tokens, 128 wide, on a B200, whose cell names cuDNN at the head layouts its
-    receipts timed (`attention_kernels.MEASURED`: four query heads a key head): a call of those is in that
-    cell; one whose key heads serve one query head or eight is a cell none declares, which takes the
-    template."""
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    query = jax.ShapeDtypeStruct((1, 4096, heads, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 4096, kv_heads, 128), jnp.bfloat16)
-    with generation.assumed("sm100"):
-        cell = attention_case(query, key, causal=True).cell
-    assert (cell in attention_kernels.DECLARED) == declared
-
-
-@pytest.mark.parametrize(("causal", "window", "declared"), [
-    (True, None, True), (False, None, False), (True, 1024, False)], ids=["causal", "full", "windowed"])
-def test_a_b200s_declared_cell_holds_only_its_receipts_masks(causal, window, declared):
-    """A bf16 call of 4096 tokens, 128 wide, 32 query heads over 8, on a B200, whose cell names cuDNN for the
-    calls its receipts timed (`attention_kernels.MEASURED`: causal, unwindowed): a causal call is in that
-    cell; a full one or a windowed one is a cell none declares, which takes the template."""
-    from dew.nn import attention_kernels
-    from dew.nn.attention import attention_case
-
-    query = jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
-    with generation.assumed("sm100"):
-        cell = attention_case(query, key, causal=causal, sliding_window=window).cell
-    assert (cell in attention_kernels.DECLARED) == declared
 
 
 @pytest.mark.parametrize(("tokens", "width", "declared"),

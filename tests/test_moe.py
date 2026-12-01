@@ -655,10 +655,10 @@ def _gated_case():
                 *(jnp.asarray(rng.normal(size=shape) / 8, dtype)
                   for shape in ((layers, experts, depth, width),) * 2 + ((layers, experts, width, depth),)))
 
-    def gated(x, gate, up, down, limit=None, activation="swiglu"):
+    def gated(x, gate, up, down, limit=None, activation="swiglu", *, scatter=None):
         kernels = (moe.Layered(kernel, layer) for kernel in (gate, up, down))
         return moe.gated_experts(moe.Gathered(x, rows, where), *kernels, sizes, x.dtype, "auto", None,
-                                 activation, limit)
+                                 activation, limit, scatter=scatter)
 
     def apart(x, gate, up, down, limit=None):
         # Each projection on its own, the gated product between them, as before the fused form.
@@ -854,6 +854,37 @@ def test_a_gated_expert_layers_checkpointed_gradient_runs_its_pair_once(dtype):
     assert plain, "the gated expert layer runs its pair"
     # Replayed, the checkpointed gradient would hold each of them twice.
     assert paired(jax.checkpoint(loss, policy=REMAT_POLICIES["minimal"].checkpoint_policy())) == plain
+
+
+def test_a_scattered_gated_layer_keeps_its_hidden_rows_in_expert_order():
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn.residuals import Residual, recomputing
+
+    draw, gated, _, (slots, depth, hidden) = _gated_case()
+    inputs = draw(0)
+    where = jnp.roll(jnp.arange(slots, dtype=jnp.int32), 19)
+    dy = jax.random.normal(jax.random.key(39), (slots, depth), dtype=jnp.bfloat16)
+    name = Residual.GATED_PRODUCT
+
+    def weight_grad(*, request=False, recompute=False):
+        def block(x, gate, up, down):
+            with recomputing((name,) if recompute else (), retained=(name,) if request else ()):
+                return gated(x, gate, up, down, scatter=where)
+        return jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(name))
+
+    def named(fn):
+        return [aval.shape for aval, source in saved_residuals(fn, *inputs)
+                if isinstance(aval, ShapedArray) and str(name) in source]
+
+    with _chained():
+        retained, unread = weight_grad(request=True), weight_grad(recompute=True)
+        assert named(retained) == [(slots, hidden)]
+        assert not named(weight_grad())
+        actual = jax.vjp(retained, *inputs)[1](dy)[-1]
+        expected = jax.vjp(unread, *inputs)[1](dy)[-1]
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
 def test_a_gated_expert_layer_whose_hook_no_epilogue_lowers_runs_its_projections_apart():

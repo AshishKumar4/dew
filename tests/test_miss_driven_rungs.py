@@ -55,7 +55,7 @@ def _needed(ahead: AheadOfTime) -> int:
 @pytest.mark.parametrize("stack", ["plain", "scanned", "rows"])
 def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_short_of(stack):
     """A step of one row, which no split shrinks, whose MLPs' forward values hold most of its temporaries,
-    that misses its devices at no remat on an H100 between what 'save_dot_except_mlp' and 'minimal' need
+    that misses its devices at no remat on an H100 between what 'save_dot_except_mlpwi' and 'minimal' need
     compiled with memory unbounded, its stack a layer at a time, asks next the rung its miss reads as
     dropping what it was short of (`RecomputeStatement`) and is admitted there: two compiles. Under JAX
     0.12.1.post4 that rung is 'minimal': its miss is 169.2 MB short, its schedule prices 'minimal' (which
@@ -67,9 +67,9 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
     under a LoRA adapter (`decoder_stack._rows_recomputed`), its stacked MLP outputs are named by the
     writes that fill them (gate_proj, up_proj: JAX 0.12.1.post3 names an anchored residual's producer, and
     every buffer of a stack reads its loop's name, `live_buffers._alias_sets`), 128 MiB at its peak: its
-    whole schedule prices 'save_dot_except_mlp', which drops them alone, at 2.3 MB short of the miss and
+    whole schedule prices 'save_dot_except_mlpwi', which drops them alone, at 2.3 MB short of the miss and
     'full' past it, so the search asks 'full' next and is admitted there, two compiles (the pricing reads
-    none of what XLA's own schedule of 'save_dot_except_mlp' frees besides)."""
+    none of what XLA's own schedule of 'save_dot_except_mlpwi' frees besides)."""
     model = models.build("causal_transformer", vocab_size=256, emb_features=256, num_layers=4, num_heads=4,
                          num_kv_heads=2, head_dim=64, mlp_features=8192, max_seq_len=1024, dtype="bfloat16")
 
@@ -83,16 +83,16 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
 
     # Its stack scanned or a layer at a time, its attention XLA's own, whatever the selector would take.
     with chosen(layer_scan="plain" if stack == "plain" else "scanned", attention="xla"):
-        rung = {name: ahead_at(name, 2 ** 34)[0] for name in ("minimal", "save_dot_except_mlp")}
+        rung = {name: ahead_at(name, 2 ** 34)[0] for name in ("minimal", "save_dot_except_mlpwi")}
         assert all(ahead is not None for ahead in rung.values()), rung
         lighter, dropping = (_needed(ahead) for ahead in rung.values() if ahead is not None)
         # Its devices between the two rungs' needs as compiled with memory unbounded.
         assert dropping < lighter, (dropping, lighter)
         ahead, probes = ahead_at(None, (dropping + lighter) // 2)
-    admitted = {"plain": "minimal", "scanned": "save_dot_except_mlp", "rows": "full"}[stack]
+    admitted = {"plain": "minimal", "scanned": "save_dot_except_mlpwi", "rows": "full"}[stack]
     assert ahead is not None and ahead.plan["remat"] == admitted, probes
     asked = [probe["remat"] for probe in probes]
-    climbed = [None, "minimal", "save_dot_except_mlp"]
+    climbed = [None, "minimal", "save_dot_except_mlpwi"]
     assert asked == (climbed if stack == "scanned" else [None, admitted]), probes
     assert [probe["fits"] for probe in probes] == [False] * (len(asked) - 1) + [True], probes
     if stack != "scanned":
@@ -107,14 +107,14 @@ def test_a_place_past_the_copies_is_asked_after_the_rest_where_what_the_search_m
     """Past the narrow copies' climb, a place is predicted short by its remat's shortfall with the copies
     less what each change it makes freed where the search measured it (`predicted_short`): the 4B GH200
     start's figures (row 12463, UB-4B-COLDPLAN, GiB), whose search asked 41 places, predict every place it
-    missed at short and its fitting one, save_dot_except_mlp with its head tiled, as fitting; a place whose
+    missed at short and its fitting one, save_dot_except_mlpwi with its head tiled, as fitting; a place whose
     change no rung measured yet is asked as the ladder orders it."""
     import flax.linen as nn
 
     from dew.training.planning import Rung, predicted_short
 
     remats = {name: (nn.Dense(width),) for width, name in enumerate(
-        ("none", "minimal_with_scan_and_conv", "minimal", "save_dot_except_mlp", "full"), start=1)}
+        ("none", "minimal_with_scan_and_conv", "minimal", "save_dot_except_mlpwi", "full"), start=1)}
     tile = (4096, 8192)
 
     def at(remat: str, *, narrow: bool = True, tiled: bool = False) -> Rung:
@@ -123,12 +123,12 @@ def test_a_place_past_the_copies_is_asked_after_the_rest_where_what_the_search_m
     start = at("none")
 
     measured = [(at("none"), 162), (at("minimal_with_scan_and_conv"), 62), (at("minimal"), 44),
-                (at("save_dot_except_mlp"), 8), (at("full"), 2),
+                (at("save_dot_except_mlpwi"), 8), (at("full"), 2),
                 (at("none", narrow=False), 158), (at("none", narrow=False, tiled=True), 132)]
     assert predicted_short(at("minimal", narrow=False, tiled=True), measured, start) > 0
     assert predicted_short(at("minimal_with_scan_and_conv", narrow=False), measured, start) > 0
-    assert predicted_short(at("save_dot_except_mlp", narrow=False), measured, start) > 0
-    assert predicted_short(at("save_dot_except_mlp", narrow=False, tiled=True), measured, start) <= 0
+    assert predicted_short(at("save_dot_except_mlpwi", narrow=False), measured, start) > 0
+    assert predicted_short(at("save_dot_except_mlpwi", narrow=False, tiled=True), measured, start) <= 0
     # A change no rung was measured both ways is no prediction: the place is asked in its turn.
     assert predicted_short(at("minimal", narrow=False, tiled=True), measured[:6], start) is None
 

@@ -807,7 +807,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                        if bundle.name == config.family), None)
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
                 or (family.pairs_product and ba.arguments['interpret'])
-                or self._pair_refuses(ba, config, family) or self._pingpong_refuses(config, family)
+                or self._pair_refuses(ba, config, family) or self._pingpong_refuses(ba, config, family)
                 or not self._divides(ba, config, target) or self._refused(ba, config, target)):
             return False
         hooks = ba.arguments['hooks']
@@ -861,13 +861,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (family.stores_chunks and not ba.arguments.get('dense')
                 and ba.arguments.get('scatter') is None)
 
-    def _pingpong_refuses(self, config: tiling.Tiles, family: mosaic.Family) -> bool:
+    def _pingpong_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a ping-pong tile (`Tiles.pingpong`) is one the launch does not run: on a family that takes
-        none (`Family.takes_pingpong`: a producer of its own loads every tile), a kernel gradient's (its
-        consumers prepare their halves of each step's rows stage, `STAGED_ROWS`), a scaled or swapped call
-        (a packed decode's buffers and a swapped tile's rows are each consumer's half)."""
-        return config.pingpong and (not family.takes_pingpong or self.STAGED_ROWS or self._scaled
-                                    or config.swapped)
+        none (`Family.takes_pingpong`: a producer of its own loads every tile), a kernel gradient's whose
+        consumers prepare their halves of each step's rows stage (`STAGED_ROWS`, but a stage read as loaded,
+        `unstaged`), a scaled or swapped call (a packed decode's buffers and a swapped tile's rows are each
+        consumer's half)."""
+        return config.pingpong and (not family.takes_pingpong or (self.STAGED_ROWS and not self.unstaged(ba))
+                                    or self._scaled or config.swapped)
 
     def _pair_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a pair's product refuses the call at `config` (`mosaic_gpu.pair_refuses`, the statement

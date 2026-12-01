@@ -266,14 +266,16 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 @dataclasses.dataclass(frozen=True)
 class _Pass:
     """A pass of the template as its mainloop's selector reads it (`MAINLOOP`): whether it runs on a GPU or
-    where the Mosaic mainloop runs (`_on_mosaic`), why the Mosaic mainloop declines it
-    (`attention_mosaic.forward_declined`, `backward_declined`, None where it takes it) and why the Triton one
-    refuses its spans (`attention_triton.refused`)."""
+    where the Mosaic mainloop runs (`_on_mosaic`), and why each mainloop refuses it, asked only of a mainloop
+    the selector reaches (`selection.select` visits a kernel's requirements up to its first refusal): the
+    Mosaic one's (`mosaic()`: `attention_mosaic.forward_declined`, `backward_declined`, then its
+    certification) and the Triton one's (`triton()`: `attention_triton.refused`, its fitting, then its
+    certification), None where it takes it."""
 
     on_gpu: bool
     on_mosaic: bool
-    mosaic: selection.Refusal | None
-    triton: selection.Refusal | None
+    mosaic: Callable[[], selection.Refusal | None]
+    triton: Callable[[], selection.Refusal | None]
 
 
 _ON_GPU = selection.Requirement[_Pass]('off_gpu', lambda case: case.on_gpu, "the call runs off a GPU",
@@ -282,9 +284,9 @@ _ON_MOSAIC = selection.Requirement[_Pass]('off_mosaic', lambda case: case.on_mos
                                           "the call runs on neither a GPU nor a TPU", generation.INHERENT)
 MAINLOOP = selection.Op[_Pass](generation.Choice.ATTENTION_MAINLOOP, (
     selection.Kernel[_Pass]('mosaic', (_ON_MOSAIC, selection.analysed(
-        'declined', lambda case: case.mosaic, 'roadmap: the Mosaic template takes every call'))),
+        'declined', lambda case: case.mosaic(), 'roadmap: the Mosaic template takes every call'))),
     selection.Kernel[_Pass]('triton', (_ON_GPU, selection.analysed(
-        'spans', lambda case: case.triton, generation.INHERENT))),
+        'spans', lambda case: case.triton(), generation.INHERENT))),
     selection.Kernel[_Pass]('portable', (), generic=True),
 ), preferred=lambda case: 'mosaic' if case.on_mosaic else 'portable')
 """The template's mainloops, the first that takes a pass: Mosaic's, which a GPU and a TPU prefer, the
@@ -306,19 +308,19 @@ def _mainloop(declined: selection.Refusal | None, spans: KeySpans, hooks: Hooks,
     derives compiled alone, a spilling one refused and the next derived, to its least tile). A call every
     config of which is refused is declined for its registers, reported so, and the next mainloop takes it, a
     call another mainloop takes compiling none of the refused mainloop's kernels."""
-    gpu = on_gpu() or interpret
-    if gpu:
+    @functools.cache
+    def mosaic() -> selection.Refusal | None:
+        return declined or (None if uncertified is None else uncertified())
+
+    @functools.cache
+    def triton() -> selection.Refusal | None:
         from dew.nn.kernels.templates import attention_triton
 
-        triton = attention_triton.refused(spans, hooks) or unfitted()
-    else:
-        triton = None
-    case = _Pass(gpu, _on_mosaic() or interpret, declined, triton)
-    if uncertified is not None and declined is None and selection.selected(MAINLOOP, case).name == 'mosaic':
-        case = dataclasses.replace(case, mosaic=uncertified())
-    if gpu and not interpret and triton is None and selection.selected(MAINLOOP, case).name == 'triton':
-        case = dataclasses.replace(case, triton=unfitted(certified=True))
-    return selection.select(MAINLOOP, case).kernel
+        return (attention_triton.refused(spans, hooks) or unfitted()
+                or (None if interpret else unfitted(certified=True)))
+
+    return selection.select(MAINLOOP, _Pass(on_gpu() or interpret, _on_mosaic() or interpret, mosaic,
+                                            triton)).kernel
 
 
 def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,

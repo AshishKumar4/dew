@@ -19,7 +19,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.mesh import SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.dense import Dense, _promoted
 from dew.nn.dropout import Dropout
-from dew.nn.residuals import Residual
+from dew.nn.residuals import RETAINED, Residual
 
 from .activations import (
     UNGATED,
@@ -35,7 +35,7 @@ from .activations import (
 )
 from .blocks import normal_kernel
 from .flops import projection_flops
-from .gated_mlp import gated_mlp
+from .gated_mlp import gated_mlp, named_gated_product
 from .joined import joined_dense, joins, plain_denses, projections_of
 from .kernels.generation import Choice
 from .kernels.projections import recipe_chain
@@ -250,12 +250,12 @@ class GatedMLP(nn.Module):
             out = self._chained(x, (self.up_proj, self.down_proj), activation, train)
             if out is None:
                 up = checkpoint_name(self._placed(self.up_proj(x)), Residual.UP_PROJ)
-                out = self._down(activation(up), train)
+                out = self._down(activation(up), train, gated=False)
             return activation(out) if self.activation_after else out
         # A packed MLP holds no gate_proj apart (`_fusable`): its projections are read past that.
         if isinstance(activation, str) and self._fusable():
             projections = self.gate_proj, self.up_proj, self.down_proj
-            if self.swiglu_limit is None:
+            if self.swiglu_limit is None and Residual.GATED_PRODUCT not in RETAINED.get():
                 chained = self._chained(x, projections, gated_product(activation), train)
                 if chained is not None:
                     return scaled(chained, self.down_multiplier)
@@ -369,10 +369,11 @@ class GatedMLP(nn.Module):
             return None
         return checkpoint_name(out.reshape(*x.shape[:-1], out.shape[-1]), Residual.DOWN_PROJ)
 
-    def _down(self, hidden, train: bool):
+    def _down(self, hidden, train: bool, *, gated: bool = True):
         if self.dropout_rate:
             hidden = self.dropout(hidden, deterministic=not train)
-        return scaled(checkpoint_name(self.down_proj(hidden), Residual.DOWN_PROJ), self.down_multiplier)
+        rows = named_gated_product(hidden) if gated else hidden
+        return scaled(checkpoint_name(self.down_proj(rows), Residual.DOWN_PROJ), self.down_multiplier)
 
     def _gate_up(self, x):
         """The gate and up projections as one `[..., 2, H]` output: the packed

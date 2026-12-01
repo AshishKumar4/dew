@@ -121,7 +121,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
             counting = _Counting(place, shared)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
-                              counting.peak, streamed=counting.streamed))
+                              counting.peak, streamed=counting.streamed, proven=tuple(counting.proven)))
         return roles
 
     roles = counted()
@@ -745,6 +745,10 @@ class _Loop:
     marks: float = 0
     tiles: float = 0
     streams: float = 0
+    exact: bool = True
+    """Whether `marks` are the steps every trip marks, not an estimate: no loop within it whose trips the
+    count does not run one by one (a while's, one trip counted), no arms or warps marking apart (the most
+    taken)."""
 
 
 def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> Ending | Choice:
@@ -814,6 +818,8 @@ class _Counting:
         self.fuses = generation.gpu_target().architecture.multiprocessor is not None
         self.fixed = Work()
         self.walks: list[Work] = []
+        # The steps a program walks each walk where the count proves them (`_proven`), else None.
+        self.proven: list[float | None] = []
         self.tiled = Work()
         # Its stream's step's work (`Role.streamed`), a producer's.
         self.streamed = Work()
@@ -1395,9 +1401,14 @@ class _Counting:
             reads = tuple(units(steady) * read for read in least)
         self.fixed = self.fixed + steady.fixed
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
+        self.proven.extend([None] * len(steady.walks))
         work = dataclasses.replace(mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
         found = _Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams)
-        self.ended(found, walks=True)
+        # Its steps a program where every trip is its steady one, marking alike (`_proven`).
+        uniform = ("at" not in consulted and steady.loops[-1].exact and odd.loops[-1].exact
+                   and odd.loops[-1].marks == steady.loops[-1].marks)
+        proven = _proven(params, ranged, steady.loops[-1].marks) if uniform else None
+        self.ended(found, walks=True, proven=proven)
         if corrected:
             # Each end's trip in place of a steady one's, apart from the work outside its walks: a program's
             # walk of two trips or more takes its first and last trips' (`ends`), one of one its one trip's
@@ -1435,7 +1446,7 @@ class _Counting:
         del given
         (mesh,), (inner,) = equation.params["meshes"], equation.params["jaxprs"]
         ((name, count),) = mesh.shape.items()
-        steps, marks, tiles, streams = [], 0.0, 0.0, 0.0
+        steps, marks, tiles, streams, exact, marked = [], 0.0, 0.0, 0.0, True, set()
         # Its body's refs the ones it captures (a device buffer its copies read, `_Buffer`), its barriers
         # each warp's alike.
         captured = values if len(values) == len(inner.invars) else [None] * len(inner.invars)
@@ -1462,14 +1473,19 @@ class _Counting:
             if self.loops:
                 self.loops[-1].work = self.loops[-1].work + counted.loops[-1].work
                 marks = max(marks, counted.loops[-1].marks)
+                exact = exact and counted.loops[-1].exact
+                marked.add(counted.loops[-1].marks)
                 tiles = max(tiles, counted.loops[-1].tiles)
                 streams = max(streams, counted.loops[-1].streams)
         if steps:
             self.walks.append(sum(steps, Work()))
+            self.proven.append(None)
         if self.loops:
             self.loops[-1].marks += marks
             self.loops[-1].tiles += tiles
             self.loops[-1].streams += streams
+            # Its warps marking apart (the most taken) or one of theirs inexact: an estimate.
+            self.loops[-1].exact &= exact and len(marked - {0}) <= 1
 
     def scanned(self, equation, values: list, given: list[bool]) -> list:
         """A loop of the trips its jaxpr states (a scan's), each trip counted as it runs, its carry's
@@ -1495,17 +1511,20 @@ class _Counting:
         self.ended(self.loops.pop(), walks=False)
         return [*carried, *([None] * (len(body.outvars) - len(carried)))]
 
-    def ended(self, found: _Loop, *, walks: bool) -> None:
+    def ended(self, found: _Loop, *, walks: bool, proven: float | None = None) -> None:
         """A loop counted (`found`): its work and marks its enclosing loop's, else a walk where it `walks`
-        steps, a tile's where it visits tiles, a stream's step where it streams, else the program's own
-        work."""
+        steps (the steps a program walks it where `proven`), a tile's where it visits tiles, a stream's step
+        where it streams, else the program's own work."""
         if self.loops:
             self.loops[-1].work = self.loops[-1].work + found.work
             self.loops[-1].marks += found.marks
             self.loops[-1].tiles += found.tiles
             self.loops[-1].streams += found.streams
+            # A while's marks one trip's (`walks`), not its every trip's.
+            self.loops[-1].exact &= found.exact and not (walks and found.marks)
         elif walks and found.marks:
             self.walks.append(repeated(found.work, 1 / found.marks))
+            self.proven.append(proven)
         elif walks and found.tiles:
             self.tiled = self.tiled + repeated(found.work, 1 / found.tiles)
         elif walks and found.streams:
@@ -1645,13 +1664,19 @@ class _Counting:
         # which their two segments then refused); else their loops' mean, one walk.
         if aligned:
             self.walks.extend(taken([trial.walks[at] for trial in trials]) for at in range(count))
+            # A walk its arms prove alike proven so.
+            self.proven.extend(trials[0].proven[at] if len({trial.proven[at] for trial in trials}) == 1
+                               else None for at in range(count))
         elif any(trial.walks for trial in trials):
             self.walks.append(taken([mean(trial.walks) if trial.walks else Work() for trial in trials]))
+            self.proven.append(None)
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
         self.streamed = self.streamed + taken([trial.streamed for trial in trials])
         if self.loops:
             self.loops[-1].work = self.loops[-1].work + taken([trial.loops[-1].work for trial in trials])
             self.loops[-1].marks += max(trial.loops[-1].marks for trial in trials)
+            self.loops[-1].exact &= (len({trial.loops[-1].marks for trial in trials}) == 1
+                                     and all(trial.loops[-1].exact for trial in trials))
             self.loops[-1].tiles += max(trial.loops[-1].tiles for trial in trials)
             self.loops[-1].streams += max(trial.loops[-1].streams for trial in trials)
         return [None] * len(branches[0].outvars)
@@ -1704,6 +1729,29 @@ def _ranged(params, values: list) -> tuple[int, ranges.Bound, ranges.Bound, int]
         return None
     carried = values[params["cond_nconsts"] + params["body_nconsts"]:]
     return carry.index(counter), carried[carry.index(counter)], carried[carry.index(stop)], carry.index(stop)
+
+
+def _proven(params, ranged, marks: float) -> float | None:
+    """The steps a program walks a loop over a range (`_ranged`) whose every trip marks `marks` steps exactly
+    (`_Loop.exact`): its trips, a range of concrete bounds from zero up stepped by one with its stop carried
+    unchanged (`fori_loop`'s), times its marks; None for any other (a bound its data decides, a stride or a
+    stop its body moves, a negative start: the reviews of K01-105)."""
+    if ranged is None:
+        return None
+    counter, start, stop, bound = ranged
+    lo, hi = ranges.known(start), ranges.known(stop)
+    body, consts = params["body_jaxpr"], params["body_nconsts"]
+    # From zero up, where a trip's remainder by two is its parity (`ranges.Place.compared`).
+    if lo is None or hi is None or lo < 0 or body.outvars[bound] is not body.invars[consts + bound]:
+        return None
+    # Its counter's next value its own plus a literal one.
+    stepped = [equation for equation in body.eqns
+               if equation.primitive is lax.add_p and body.outvars[counter] in equation.outvars]
+    operands = stepped[0].invars if stepped else ()
+    ones = [atom for atom in operands if isinstance(atom, jax_core.Literal) and atom.val == 1]
+    if len(ones) != 1 or body.invars[consts + counter] not in operands:
+        return None
+    return max(0, hi - lo) * marks
 
 
 def _placed(primitive, values: list):
