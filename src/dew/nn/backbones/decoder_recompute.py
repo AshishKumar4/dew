@@ -96,14 +96,20 @@ def marked_residuals(decoder: CausalTransformer) -> frozenset[str]:
 def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:
     """The decoder at the rung `record` names (`remat_record`) where it lies above the decoder's own on the
     ladder, as a checkpoint's recorded climb resumes; else the decoder as it is. A rung an earlier ladder
-    climbed to (`RETIRED_RUNGS`) is restored as itself where the rung that took its place lies above the
-    decoder's own, so the resumed run computes what the run it continues did."""
+    climbed to (`RETIRED_RUNGS`) is restored as itself, so the resumed run computes what the run it continues
+    did, and placed where the rung that took its place stands, on either side: a record naming it, or the
+    decoder at it as a shape's earlier record left it."""
     records = [remat_record(remat) for remat in DECODER_REMAT]
-    here = remat_record(decoder.remat)
-    # A retired rung is named in its records (`remat_record`: a policy of `REMAT_POLICIES` by its name).
-    rung = next((rung for rung in RETIRED_RUNGS if remat_record(rung) == record), None)
-    if rung is not None:
-        record = remat_record(RETIRED_RUNGS[rung])
-    if here in records and record in records and records.index(record) > records.index(here):
-        return decoder.clone(remat=DECODER_REMAT[records.index(record)] if rung is None else rung)
+
+    def rank(policy: RematPolicy | None) -> int | None:
+        # Its place on the ladder: a retired rung at its successor's.
+        if policy is not None and (successor := RETIRED_RUNGS.get(policy)) is not None:
+            policy = successor
+        found = remat_record(policy)
+        return records.index(found) if found in records else None
+
+    named = next((rung for rung in (*DECODER_REMAT, *RETIRED_RUNGS) if remat_record(rung) == record), None)
+    here, there = rank(decoder.remat), None if named is None and record is not None else rank(named)
+    if here is not None and there is not None and there > here:
+        return decoder.clone(remat=named)
     return decoder
