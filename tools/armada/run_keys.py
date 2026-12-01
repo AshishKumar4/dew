@@ -168,14 +168,18 @@ def part_digests(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
     return {name: hashlib.sha256(part).hexdigest()[:16] for name, part in parts}
 
 
+FIXTURE_PROBES = f"{followed.PROBED}tests/fixtures/fetched/"
+"""The probes whose answers a record keeps (`probe_answers`): a fetched fixture's, those alone."""
+
+
 def probe_answers(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
-    """Each probe part's answer, in its order (`digests.probed`: "missing", "directory", or "file", its size
-    but a Python module's, and whether it executes), by its part's name: what a record keeps of its probes
-    beside their digests (`record`), so a later lookup that misses on a probe alone states what was answered
-    then and now (Main, 2026-12-01: a probe-only miss's record answer could not be told from its digest).
-    Never a file's bytes: a probe reads none."""
+    """Each fetched fixture's probe answer (`FIXTURE_PROBES`), in its order (`digests.probed`: "missing",
+    "directory", or "file" with its size and whether it executes), by its part's name: what a record keeps of
+    those probes beside their digests (`record`), so a later lookup that misses on one alone states what was
+    answered then and now (Main, 2026-12-01: a fixture probe's record answer could not be told from its
+    digest). Never a file's bytes, which a probe reads none of, and no other path's answer."""
     return {name: part[len(name.encode()):].decode(errors="replace")
-            for name, part in parts if name.startswith(followed.PROBED)}
+            for name, part in parts if name.startswith(FIXTURE_PROBES)}
 
 
 UNRECORDED = "unrecorded"
@@ -217,11 +221,11 @@ PROBES_SAID = 3
 
 def probe_miss(changed: list[str], found: Mapping,
                parts: Sequence[tuple[str, bytes]]) -> dict[str, str] | None:
-    """Where a row's lookup changed only a probe (`changed`, `changed_parts`): its part, the path it probes
-    normalized, what it answers here and what its record (`found`) kept answered (`probe_answers`; "not
-    kept" by a record written before its answers were), and its part's digest here and at the record; else
-    None."""
-    if len(changed) != 1 or not changed[0].startswith(followed.PROBED):
+    """Where a row's lookup changed only a fetched fixture's probe (`changed`, `changed_parts`,
+    `FIXTURE_PROBES`): its part, the path it probes normalized, what it answers here and what its record
+    (`found`) kept answered (`probe_answers`; "not kept" by a record written before its answers were), and
+    its part's digest here and at the record; else None."""
+    if len(changed) != 1 or not changed[0].startswith(FIXTURE_PROBES):
         return None
     part = changed[0]
     return {"part": part, "path": os.path.normpath(part.removeprefix(followed.PROBED)),
@@ -233,9 +237,9 @@ def probe_miss(changed: list[str], found: Mapping,
 
 def probe_misses(python: str, rows_: Sequence[tuple[str, str]],
                  probes: Mapping[tuple[str, str], list[dict[str, str]]]) -> list[str]:
-    """A plan's statement of the first `PROBES_SAID` of `rows_` a probe alone reran (`probe_miss`, their
-    first class's), each a line ending its own: the answer behind each digest and the record schema it was
-    read in, so such a miss is attributed from data (Main, 2026-12-01)."""
+    """A plan's statement of the first `PROBES_SAID` of `rows_` a fixture's probe alone reran (`probe_miss`,
+    their first class's), each a line ending its own: the answer behind each digest and the record schema it
+    was read in, so such a miss is attributed from data (Main, 2026-12-01)."""
     said = [(each, probes[each][0]) for each in rows_ if probes.get(each)][:PROBES_SAID]
     return [f"plan: {python}: a probe alone changed for {rows.row(python, name, group)}: {miss['part']} "
             f"(path {miss['path']}) answers {miss['here']!r} here and answered {miss['then']!r} at its "
