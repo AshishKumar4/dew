@@ -125,7 +125,9 @@ deferred, which makes more calls in its run than in its prepare, never moves ano
 REPORTED: list[dict] = []
 """The counts of each outermost flow run since the last test's report took them (`run_cells`), which
 tests/conftest.py reports as the test's JUnit property `cells`: a flow none of whose cells ran is
-unqualified on the GPU it was run for, never green (ledger 2643)."""
+unqualified on the GPU it was run for, never green (ledger 2643); and, in a GPU tier part's prepare, the cells
+it deferred to the run, which a prepare's report read as none run at all without them (2026-12-01: three
+test_gpu_attention flows read {0, 0, 0} in their prepare, every cell deferred on its own error)."""
 
 _depth = 0
 """How many flows enclose the one running: a sweep's inner flow (`run_cells` within a cell) counts within
@@ -256,7 +258,7 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
         _depth -= 1
         if not _depth:
             REPORTED.append({"passed": passed, "failed": len(failed), "skipped": len(skipped),
-                             "device": _device()})
+                             "deferred": deferred, "device": _device()})
     print(f"cells: {passed} passed, {len(failed)} failed, {len(skipped)} skipped on this device", flush=True)
     if failed:
         raise CellsFailed(failed)
