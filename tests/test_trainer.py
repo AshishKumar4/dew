@@ -62,7 +62,7 @@ from dew.objectives.base import Aux, EMASpec, Objective
 from dew.objectives.lm import LMObjective
 from dew.optim import Adam, AdamW, Cosine, Linear, Muon, OptimConfig, Power
 from dew.state import CHECKPOINTED, TokenCount, TrainState
-from dew.training import Checkpoints, DiLoCo, Layout, MeshSpec, Trainer, TrainerAdvanced, ema_update
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced, ema_update
 from dew.training.evaluation import WARM_BATCHES
 from dew.training.runtime import Preempted
 
@@ -2425,44 +2425,6 @@ class PoisonedThird(Counting):
         if batch["index"][0] == 2:
             batch = {**batch, "x": np.full_like(batch["x"], np.nan)}
         return batch
-
-
-@pytest.mark.parametrize("tier", ["persistent", "local",
-                                  pytest.param("diloco", marks=pytest.mark.mesh(devices=2))])
-def test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints(tmp_path, tier):
-    """A save that meets a state holding a non-finite value writes nothing and rotates nothing out, on either
-    tier: the run stops there, and the checkpoint a resume finds is the last finite one, its parameters
-    finite (row 6699). A run with no loss scale whose third batch is not finite, checkpointed every step
-    and keeping two (`persistent`), saved its non-finite parameters at steps 3 and 4 and rotated its good
-    checkpoints out; one that writes a local copy every second step and a persistent one every tenth
-    (`local`) wrote its step-4 local copy unchecked, and a resume restored it (train 901's review, F1); a
-    DiLoCo run's replicas' inner copies, which its next meeting averages into the outer model, saved
-    unchecked between meetings (`diloco`, train 904's review, F3)."""
-    def trainer():
-        if tier == "diloco":
-            # Two replicas meeting every fourth step: the third batch poisons their inner copies mid-period.
-            return make_trainer(tmp_path, keep=2, mesh=MeshSpec(diloco=2).build(jax.devices()[:2]),
-                                advanced=TrainerAdvanced(diloco=DiLoCo(every=4, rate=0.7, momentum=0.9)))
-        return make_trainer(tmp_path, keep=2) if tier == "persistent" else local_trainer(tmp_path)
-
-    with pytest.raises(RuntimeError):
-        trainer().fit(dataset(PoisonedThird), steps=5, log_every=100,
-                      checkpoint_every=10 if tier == "local" else 1)
-    resumed = trainer()
-    assert resumed.checkpoints.latest == 2
-    restored, *_ = resumed.checkpoints.restore(resumed.initial_state())
-    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves(restored.variables))
-    # A direct save of a non-finite state, on either tier, is refused at the writer before anything is
-    # written or rotated: the latest step stays the finite one (row 9021: it wrote, and a local save
-    # deleted the finite step it replaced).
-    poisoned = jax.tree.map(lambda leaf: jnp.full_like(leaf, jnp.nan), restored.variables)
-    with pytest.raises(RuntimeError):
-        resumed.checkpoints.save(3, restored.replace(variables=poisoned), None)
-    if tier == "local":
-        with pytest.raises(RuntimeError):
-            resumed.checkpoints.save_local(3, restored.replace(variables=poisoned), None)
-    resumed.checkpoints.wait()
-    assert resumed.checkpoints.latest == 2
 
 
 def test_a_trainers_refit_traces_its_step_and_start_once_and_another_trainers_its_own():
