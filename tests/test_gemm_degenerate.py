@@ -111,24 +111,25 @@ def _run(form: str, operands: dict, sizes, dense: bool, kernel: str | None, gpu:
         return jax.jit(pulled)(*differentiated)
 
 
+@pytest.mark.parametrize("dense", [True, False], ids=["dense", "grouped"])
 @pytest.mark.parametrize("form", FORMS)
 @pytest.mark.parametrize("edge", list(EDGES))
-def test_a_degenerate_call_is_xlas(edge, form):
-    """`edge`'s rows, depth and width in `form` (`FORMS`), dense and grouped (`_groups`), on an A100, an H100
+def test_a_degenerate_call_is_xlas(edge, form, dense):
+    """`edge`'s rows, depth and width in `form` (`FORMS`), dense or grouped (`_groups`), on an A100, an H100
     and a B200: the outputs and every gradient bitwise XLA's program's, the call taken by whichever route
-    each GPU's derivation gives (a tile, or none and the next route)."""
+    each GPU's derivation gives (a tile, or none and the next route). Dense and grouped are cases apart, each
+    within its CI group's time (row 14399: a beside or paired edge took both 121-167 s)."""
     rows, depth, width = EDGES[edge]
-    for dense in (True, False):
-        sizes = _groups(rows, dense)
-        label = f"{edge} {form} {'dense' if dense else 'grouped'}"
-        operands = _operands(rows, depth, width, 1 if dense else 3, form, seed=zlib.crc32(label.encode()))
-        reference = _run(form, operands, sizes, dense, "xla", "sm90")
-        for gpu in RUNS:
-            derived = _run(form, operands, sizes, dense, None, gpu)
-            for got, expected in zip(jax.tree.leaves(derived), jax.tree.leaves(reference), strict=True):
-                assert (got.shape, got.dtype) == (expected.shape, expected.dtype), f"{label} on {gpu}"
-                np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32),
-                                              err_msg=f"{label} on {gpu}")
+    sizes = _groups(rows, dense)
+    label = f"{edge} {form} {'dense' if dense else 'grouped'}"
+    operands = _operands(rows, depth, width, 1 if dense else 3, form, seed=zlib.crc32(label.encode()))
+    reference = _run(form, operands, sizes, dense, "xla", "sm90")
+    for gpu in RUNS:
+        derived = _run(form, operands, sizes, dense, None, gpu)
+        for got, expected in zip(jax.tree.leaves(derived), jax.tree.leaves(reference), strict=True):
+            assert (got.shape, got.dtype) == (expected.shape, expected.dtype), f"{label} on {gpu}"
+            np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32),
+                                          err_msg=f"{label} on {gpu}")
 
 
 def test_a_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():

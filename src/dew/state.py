@@ -350,6 +350,14 @@ MODEL_STATE = ("step", "microstep", "updates", "variables", "ema")
 """The train-state fields that say which model a step holds, its counters, variables and EMA:
 what `restore_best` returns of the best step and a weights-only snapshot keeps."""
 
+
+def held_fields(*, weights_only: bool = False) -> tuple[str, ...]:
+    """The fields a checkpoint holds, by their names: its model alone (`MODEL_STATE`) where `weights_only`,
+    else every field a checkpoint holds (`CHECKPOINTED`). The one selection a save stages
+    (`dew.checkpoints._Laid.held`) and writes (`Checkpoints._item`)."""
+    return MODEL_STATE if weights_only else CHECKPOINTED
+
+
 VARIABLE_FIELDS = tuple(field.name for field in dataclasses.fields(TrainState)
                         if field.metadata.get('variables'))
 """The train-state fields that each hold a variables tree, keyed by collection (`params`,

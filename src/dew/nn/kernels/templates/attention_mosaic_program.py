@@ -1074,6 +1074,73 @@ def streams_operands(family: mosaic.Family) -> bool:
     return any(role.name == "producer" for role in family.roles(1).roles)
 
 
+def staged_parts(dtype) -> int:
+    """The parts each of a fused step's left operands stages: fp16's two at a running scale
+    (`algebra.running_parts`), another 16-bit dtype's one."""
+    return 2 if jnp.dtype(dtype) == jnp.dtype(jnp.float16) else 1
+
+
+def bounding_keys(form: str, keys: int) -> int | None:
+    """A call's `keys` where they bound its steps by their count (`algebra.seen`: a full or causal call's),
+    None for a spans call's, bounded by its intervals."""
+    return None if form == "spans" else keys
+
+
+def bounded_by_keys(config: "Tiles | BackwardTiles", keys: int | None) -> bool:
+    """Whether a launch's steps at `config` are bounded by the call's `keys` (`algebra.seen`'s bound, a
+    full or causal call's; None a spans call's, bounded by its intervals): a tile reaches past them, or its
+    walk's keys padded to its programs' blocks do (`algebra.Forward.walked_keys`, `_padded`)."""
+    return keys is not None and (keys % config.block_k != 0 or _padded(1, keys, config)[1] > keys)
+
+
+def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype, *, head: int | None,
+              keys: int | None = None) -> bool:
+    """Whether a fused launch's consumers share each query tile's dQ by its columns
+    (`attention_mosaic_fused.DqShare`): each its `width / consumers` of them over every consumer's keys,
+    their score cotangents staged into one tile they exchange (`mosaic.Exchange`), each adding its share
+    through its own stage, so a query tile's dQ is reduced once a program, not once a consumer
+    (FlashAttention 3's two MMA warpgroups over one 128-key block, hopper's
+    mainloop_bwd_sm90_tma_gmma_ws.hpp at AtomLayoutMdQ 1: dS shared at a named barrier, each warpgroup a
+    column half of dQ over the block's keys). Queries first, each consumer its own keys
+    (`BackwardTiles.queries_first`, no `shared_keys`), on a producer's layout whose adds are reductions
+    from a stage, at one part a staged tile (`staged_parts`: fp16's running scales are each consumer's
+    own), each consumer's keys and its share of the columns whole tiles of the swizzle they stage at
+    (`shared_swizzle`), which the products read sliced. An H100's fused dK/dV at width 128 reduced 17.99
+    GB of dQ where FlashAttention 3's reduced 9.26, at the same L2 reduction rate (73.7 and 71.9 sectors a
+    nanosecond), and ran 1.90 times its time (M-NA-28-gh200; M-NA-66: 0.558G reduced sectors, 53% of L2's
+    peak, in 6.95 ms, row 5272). Its measured implementation's domain, the parent's unshared launch taking
+    every other call: width 128 on an H100's warpgroup MMA, where it ran a GH200's step 7.2% faster causal
+    and 10.0% full (M-NA-70), at a call whose `keys` fill its key pairs (`bounded_by_keys`): a step bounded
+    by the call's keys spilled 24 bytes past its 240 registers (1,664 queries over 1,600 keys at 64 x 64,
+    three stages; the bound's own 16 of them), where its pair-complete calls hold 237. At width 64 it ran
+    flat (M-NA-70) and its derived 128 x 64, two stages, spilled 8 bytes over 1,664 tokens, its parent
+    none; at 256 flat. Those are its implementation's limits, not attention's. Its domain reads the call's
+    own head width (`head`: its queries', keys' and values', which a fused launch holds equal; None where
+    the caller holds none, its launch unshared), its staged tiles the width they pad to (`width`, the
+    family's column unit's: a width of 96 stages 128)."""
+    consumers = config.consumers
+    if head != 128 or family.name != "wgmma" or bounded_by_keys(config, keys):
+        return False
+    if (consumers < 2 or not config.queries_first or config.shared_keys
+            or not (family.adds_through_shared and streams_operands(family))
+            or staged_parts(dtype) > 1 or width % consumers):
+        return False
+    columns = swizzling.swizzle_columns(dtype, shared_swizzle(config, width, dtype))
+    return (width // consumers) % columns == 0 and config.block_k % columns == 0
+
+
+def shared_swizzle(config: "BackwardTiles", width: int, dtype) -> int:
+    """The swizzle a fused launch whose consumers share dQ by its columns (`dq_shared`) stages its keys, its
+    score cotangents' tile and, where its products read both operands from shared memory, its queries at:
+    the widest whose row divides a consumer's share of the columns (`swizzling.swizzle_for`: a warpgroup MMA
+    reads both its shared operands at one swizzle, dQ's product the cotangents' tile beside the keys sliced
+    at the share, dK's the tile's own columns beside the queries, the logits' the queries beside the keys;
+    width 128's two shares of 64 at 128 bytes, width 64's of 32 at 64), no wider than the keys' own
+    (`transposed_swizzles`)."""
+    keys = transposed_swizzles(config, "keys").get("keys", swizzling.SWIZZLE_BYTES)
+    return min(keys, swizzling.swizzle_for(dtype, width // config.consumers))
+
+
 def score_stream(index: int) -> str:
     """The stream score-hook parameter `index` rides (`score_streams`)."""
     return f"score{index}"
@@ -1369,7 +1436,7 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) ->
             # Each holder's slice first, then the tiles any of them reads, as the kernel streams them
             # (`_Program.reach`, `_streamed`): a common walk's every holder walks them all.
             reaches = [slice_of(lo, hi, split, splits, operator.floordiv) for lo, hi in program]
-            lo, hi = _streamed(reaches, min, max)
+            lo, hi = _streamed(reaches, min, max, _chosen, walked=tile_walk.common)
             walked = [(lo, hi)] * len(program) if tile_walk.common else reaches
             steps += sum(stop - start for start, stop in walked)
             seen += sum(max(0, min(count, stop) - start) for (start, stop), count in zip(walked, counts,
@@ -1402,14 +1469,24 @@ def _tile_ranges(spec: algebra.Forward, tile_walk: TileWalk) -> list[tuple[int, 
     (queries, keys), (block_q, block_k) = tile_walk.extents, tile_walk.blocks
     query_tiles, causal = queries // block_q, spec.form == "causal"
     if tile_walk.keyed:
-        # A key block's readers, as its program finds the first (`first_reader`).
-        return [(first_reader(tile * block_k, block_q, query_tiles, spec.keys, causal, minimum=min,
-                              div=operator.floordiv, where=_chosen), query_tiles)
+        # A key block's readers, as its program finds the first (`first_reader`) and the last (`read_tiles`).
+        steps = read_tiles(spec.queries, block_q, query_tiles)
+        return [(first_reader(tile * block_k, block_q, steps, spec.keys, causal, minimum=min,
+                              div=operator.floordiv, where=_chosen), steps)
                 for tile in range(keys // block_k)]
     # A query block's key tiles, as its program walks them (`_Program.walked`).
     return [(0, min(key_tiles(spec.form, tile * block_q, block_q, block_k, spec.keys, minimum=min,
                               div=operator.floordiv)[1], keys // block_k))
             for tile in range(query_tiles)]
+
+
+def read_tiles(queries: int | None, block_q: int, q_steps: int) -> int:
+    """The query tiles of a call's `q_steps` (its padded queries') holding any of its `queries` (every one
+    where None, `algebra.Forward.queries`): a key block's readers end there, a tile wholly padding seeing no
+    key (`algebra.seen`'s rows), so none walks it (a 1,600-query backward padded to 1,664 for its 128-row
+    programs walked its last 64 rows of padding, ptxas dropping their logits' and output cotangents'
+    products as never read)."""
+    return q_steps if queries is None else min(-(-queries // block_q), q_steps)
 
 
 def first_reader(k_first, block_q: int, q_steps: int, keys: int, causal: bool, *,
@@ -1738,12 +1815,14 @@ class _Program[T: (Tiles, BackwardTiles)]:
     def readers(self, k_first, q_steps: int, spans: _Spans | None, row):
         """The query tiles reading a key block from `k_first`, `[lo, hi)` of the call's `q_steps`, and
         whether tile `index` sees it whole (`whole(index)`): a full or causal call's from its places, from
-        its diagonal and none for a block wholly past the keys; a spans call's from its block map, whole
-        where the ids of both blocks agree too (`reach`)."""
+        its diagonal and none for a block wholly past the keys, to its last tile holding any of its queries
+        (`read_tiles`); a spans call's from its block map, whole where the ids of both blocks agree too
+        (`reach`)."""
         if spans is None:
-            start, end = self._whole_run(k_first, q_steps)
-            return self._first_reader(k_first, q_steps), jnp.int32(q_steps), lambda index: (
-                (index >= start) & (index < end))
+            steps = read_tiles(self.queries, self.tiles.block_q, q_steps)
+            start, end = self._whole_run(k_first, steps)
+            return self._first_reader(k_first, steps), jnp.int32(steps), lambda index: (
+                (index >= start) if end is None else (index >= start) & (index < end))
         block = lax.div(k_first, self.tiles.block_k)
         full_lo, full_hi = spans.full_lo, spans.full_hi
         assert full_lo is not None and full_hi is not None, "a key block's walk reads its block map"
@@ -1759,13 +1838,15 @@ class _Program[T: (Tiles, BackwardTiles)]:
         assert spans.q_lo is not None and spans.q_hi is not None, "a key block's walk reads its readers"
         return at(spans.q_lo, block), at(spans.q_hi, block), seen_whole
 
-    def segmented(self, step: Callable, run: tuple[jax.Array | None, jax.Array] | None, lo, hi) -> tuple:
+    def segmented(self, step: Callable, run: tuple[jax.Array | None, jax.Array | None] | None, lo, hi
+                  ) -> tuple:
         """A key block's walk of query tiles `[lo, hi)` as `Family.walk`'s segments, `step` each: where its
         whole tiles run unbroken (`run`, `whole_run`), those one segment of their own, unmasked, and the
         tiles around them masked, so no step chooses at run time, whose two branches' registers join
         (FlashAttention 3's masked and unmasked iterations); where `run[0]` is None (`forward_whole_run`),
-        the unmasked run starts at `lo` so only two segments emit; else one segment choosing a tile at a
-        time."""
+        the unmasked run starts at `lo`, and where `run[1]` is None it ends at `hi`, so only two segments
+        emit; else one segment choosing a tile at a time. A causal call's masked tail only where a query
+        tile its blocks read holds padding rows (`read_tiles`): none walks it elsewhere."""
         if run is None:
             return ((step, lo, hi),)
         raw_start, raw_end = run
@@ -1774,13 +1855,16 @@ class _Program[T: (Tiles, BackwardTiles)]:
             return ((functools.partial(step, masked=False), lo, end),
                     (functools.partial(step, masked=True), end, hi))
         start = jnp.clip(raw_start, lo, hi)
+        if raw_end is None:
+            return ((functools.partial(step, masked=True), lo, start),
+                    (functools.partial(step, masked=False), start, hi))
         end = jnp.clip(jnp.maximum(raw_end, raw_start), lo, hi)
         return ((functools.partial(step, masked=True), lo, start),
                 (functools.partial(step, masked=False), start, end),
                 (functools.partial(step, masked=True), end, hi))
 
     def whole_run(self, k_first, q_steps: int, spans: _Spans | None
-                  ) -> tuple[jax.Array | None, jax.Array] | None:
+                  ) -> tuple[jax.Array | None, jax.Array | None] | None:
         """The query tiles `[a, b)` that see the key block from `k_first` whole (`readers`' `whole`), one run
         of them: a causal call's, from its diagonal to its first tile holding padding rows, and a padded full
         call's, before its first tile holding padding rows, none where the block holds padding keys; None
@@ -1791,10 +1875,10 @@ class _Program[T: (Tiles, BackwardTiles)]:
         5090's (sm120) one-warpgroup fused backward over 333 keys (row 14034); paired holders keep theirs
         (`attention_mosaic_fused._walked_run`). A full call's whole tiles a prefix of its readers, `(None,
         end)` (`segmented`'s two segments, its masked body traced once; `end` 0 where the block holds padding
-        keys)."""
+        keys); a causal call's whose query tiles hold no padding rows to its last reader, `(start, None)`."""
         if spans is not None or not (self.causal or self.padded_edges):
             return None
-        start, end = self._whole_run(k_first, q_steps)
+        start, end = self._whole_run(k_first, read_tiles(self.queries, self.tiles.block_q, q_steps))
         return (start, end) if self.causal else (None, end)
 
     @property
@@ -1814,19 +1898,21 @@ class _Program[T: (Tiles, BackwardTiles)]:
         """The first query tile that sees the key block from `k_first` (`first_reader`)."""
         return first_reader(k_first, self.tiles.block_q, q_steps, self.keys, self.causal)
 
-    def _whole_run(self, k_first, q_steps: int) -> tuple[jax.Array, jax.Array]:
-        """`whole_run`'s of a full or causal call: from past the block's diagonal (a full call's from 0) to
-        the first query tile holding padding rows, which sees no block whole (`reach`); none if the block
-        holds padding keys (`[q_steps, q_steps)` causal, `[0, 0)` full)."""
+    def _whole_run(self, k_first, q_steps: int) -> tuple[jax.Array, jax.Array | None]:
+        """`whole_run`'s of a full or causal call of `q_steps` query tiles read (`read_tiles`): from past the
+        block's diagonal (a full call's from 0) to the first query tile holding padding rows, which sees no
+        block whole (`reach`); none if the block holds padding keys (`[q_steps, q_steps)` causal, `[0, 0)`
+        full). A causal call's end None where no tile it reads holds padding rows: its run reaches its last
+        reader."""
         block_q, block_k = self.tiles.block_q, self.tiles.block_k
-        end = jnp.int32(q_steps if self.queries is None else min(self.queries // block_q, q_steps))
+        rows = q_steps if self.queries is None else min(self.queries // block_q, q_steps)
         padded = k_first + block_k > self.keys
         if not self.causal:
-            return jnp.int32(0), jnp.where(padded, 0, end)
+            return jnp.int32(0), jnp.where(padded, 0, jnp.int32(rows))
         lo = self._first_reader(k_first, q_steps)
         start = jnp.minimum(pl.cdiv(k_first + block_k - 1, block_q), q_steps)
         start = jnp.where(padded, q_steps, jnp.maximum(start, lo))
-        return start, jnp.maximum(end, start)
+        return start, None if rows == q_steps else jnp.maximum(jnp.int32(rows), start)
 
 
 def _per_span(spec: algebra.Forward, spans: _Spans | None) -> int:
@@ -1838,11 +1924,22 @@ def _per_span(spec: algebra.Forward, spans: _Spans | None) -> int:
     return spec.queries // spans.start.shape[1]
 
 
-def _streamed(reaches: list, minimum: Callable = jnp.minimum, maximum: Callable = jnp.maximum) -> tuple:
+def _streamed(reaches: list, minimum: Callable = jnp.minimum, maximum: Callable = jnp.maximum,
+              where: Callable = jnp.where, *, walked: bool = False) -> tuple:
     """The tiles a program streams: those any of its consumers' `reaches` (`[lo, hi)` each) reads, by
-    `minimum` and `maximum` (a traced walk's; a price's integers' `min` and `max`, `walks`)."""
-    return (functools.reduce(minimum, [lo for lo, _ in reaches]),
-            functools.reduce(maximum, [hi for _, hi in reaches]))
+    `minimum`, `maximum` and `where` (a traced walk's; a price's integers' `min`, `max` and `_chosen`,
+    `walks`). Where its consumers walk every one of them (`walked`: a common walk's, a shared dQ program's),
+    an empty reach (a spans block map's `[0, 0)` for a block no query reads) takes no part, `(0, 0)` where
+    every one is empty; elsewhere each consumer passes the tiles past its own reach (`Family.walk_own`), an
+    empty reach's bounds among the program's."""
+    if not walked:
+        return (functools.reduce(minimum, [lo for lo, _ in reaches]),
+                functools.reduce(maximum, [hi for _, hi in reaches]))
+    seen = [lo < hi for lo, hi in reaches]
+    paired = list(zip(seen, reaches, strict=True))
+    last = functools.reduce(maximum, [where(read, hi, 0) for read, (_, hi) in paired])
+    first = functools.reduce(minimum, [where(read, lo, last) for read, (lo, _) in paired])
+    return first, last
 
 
 def slice_of(lo, hi, split, splits: int, div: Callable = lax.div) -> tuple:
@@ -1911,7 +2008,12 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
                                                                     shape[query_axis], keys_first=keys_first)
     ids = None
     if query_ids is not None and spans.key_ids is not None:
-        ids = query_ids, of_keys(spans.key_ids.at[row, keys])
+        # The keys' ids read where the step reads them, their first key tied to the step's queries
+        # (`lax.optimization_barrier`): a walk of resident keys (queries first) read them loop-invariant, and
+        # its compile held them, a register a column a thread, over every step (row 12844: the 4B's packed
+        # d256 backward at 255 registers spilled 68 bytes).
+        at, _ = lax.optimization_barrier((k_first, first))
+        ids = query_ids, of_keys(spans.key_ids.at[row, pl.ds(at, shape[key_axis])])
     return algebra.Coords(q_pos, k_pos, bounds, ids, draw, keys_first=keys_first, tile_keys=tile_keys,
                           drop_at=drop_at)
 

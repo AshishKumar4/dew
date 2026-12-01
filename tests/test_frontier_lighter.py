@@ -1,6 +1,10 @@
 """A plan made ahead with its frontier lists, below it, the lighter rungs that fit which no search asked
 (`FitSearch.below`, the plan's `lighter`; row 10817), on compile-only GPUs (`compile_ahead`)."""
 
+import functools
+import tempfile
+from pathlib import Path
+
 import pytest
 from model_support import attending
 from test_compile_ahead import SEQ_LEN, TILED_BATCH, TILED_VOCAB, fine_tune, gpus, need_ahead
@@ -32,6 +36,20 @@ def planned(limit: int, frontier: bool = False, remat: str | None = None):
     return trainer, record(plan, "plan")
 
 
+@functools.cache
+def recorded(limit: int, remat: str | None = None) -> tuple[dict, str, dict]:
+    """The plan the fine-tuned step makes ahead in `limit` without its frontier, recomputing as `remat` states
+    where given, from no record (`planned`), and the record it leaves: its file's name and contents. Made once
+    a process: the cells below read the same plan and record, each into a directory of its own."""
+    from dew import _cache
+
+    with tempfile.TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patched:
+        patched.setenv("DEW_RUNG_RECORDS", directory)
+        _, plan = planned(limit, remat=remat)
+        (path,) = Path(directory).glob("*.json")
+        return plan, path.name, record(_cache.read_kept(path), "rung record")
+
+
 def probed(plan) -> list[dict]:
     """The plan's compiles, in order."""
     return [record(probe, "probe") for probe in listed(plan["probes"], "probes", read=record, what="probes")]
@@ -53,8 +71,7 @@ def test_a_frontier_keeps_the_plan_its_search_admits_in_two_compiles(tmp_path, m
     frontier, the run left at the plan, every rung its frontier lists fitting; and a plan taken from the
     record the first left compiles that rung first, which fits, and lists the same."""
     limit = room()
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "alone"))
-    _, alone = planned(limit)
+    alone, _, _ = recorded(limit)
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
     trainer, plan = planned(limit, frontier=True)
     probes = probed(plan)
@@ -88,22 +105,18 @@ def test_a_frontier_lists_the_lighter_rung_a_recorded_heavier_plan_passed_over(t
     `need_ahead` measures fitting (row 10817: the cheaper rung was compiled by no search and told no run).
     Where no step copies (`narrow_copies` off), a rung and its copy-free form are one program, and the
     frontier lists each once, the plan's own (recorded copy-free) never among them (row 14072)."""
-    from dew import _cache
     from dew.nn.kernels.generation import chosen
     from dew.training.rungs import keep_rung
 
     limit = room()
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "full"))
-    planned(limit, remat="full")
-    (stated,) = (tmp_path / "full").glob("*.json")
-    heavier = record(_cache.read_kept(stated), "rung record")["rung"]
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
-    planned(limit)
-    (own,) = (tmp_path / "rungs").glob("*.json")
+    heavier = recorded(limit, remat="full")[2]["rung"]
+    _, name, own = recorded(limit)
     # With copies off, the record copy-free: its own twin, one program with it, is no lighter rung.
     if copies == "off":
         heavier = {**record(heavier, "rung"), "narrow": False}
-    keep_rung(own, record(_cache.read_kept(own), "rung record")["key"], heavier)
+    (tmp_path / "rungs").mkdir()
+    keep_rung(tmp_path / "rungs" / name, own["key"], heavier)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "rungs"))
     with chosen(narrow_copies=copies):
         trainer, plan = planned(limit, frontier=True)
     probes = probed(plan)

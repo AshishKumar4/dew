@@ -8,6 +8,7 @@ score hook's lowering. The mainloop's values are tests/test_attention_mosaic.py'
 
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -1498,7 +1499,7 @@ def test_sm90_fused_and_coop_backward_pipeline_dq_dkv():
                     allocations_of=attention_mosaic_coop._coop_allocations) >= 2, (label, cfg)
             else:
                 assert attention_mosaic_fused.streamed_statistics(
-                    family, cfg, width, jnp.bfloat16, cfg.stages, reduced=0) >= 3, (label, cfg)
+                    family, cfg, width, jnp.bfloat16, cfg.stages, reduced=0, head=width) >= 3, (label, cfg)
             cases.append(KernelCase(label, lambda op=op, ba=ba, cfg=cfg: op.lowering(ba, cfg)))
         found = compile_mosaic_kernels(cases, "sm90")
         assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
@@ -1674,25 +1675,18 @@ def test_sm90_forward_deepens_pipeline_stages_without_losing_residency_and_compi
         found = compile_mosaic_kernels([KernelCase(label, lambda: (forward, (q, k, k)))], "sm90")
         assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
-def test_attention_derives_product_precision_and_bf16_parts_from_algebra():
-    """Unified `product.bf16_part_count` derives fp32 bf16 parts through `error.product_precision` on both
-    GPU and TPU (rows 5473, 11943); `programs.triton_dot_precision` keeps IEEE fp32 off bf16 splits (row
-    11878); and 16-bit presets come from `programs.own_preset` (row 10808)."""
+def test_attention_derives_its_product_precision():
+    """`programs.triton_dot_precision` keeps IEEE fp32 off bf16 splits (row 11878), 16-bit presets come
+    from `programs.own_preset` (row 10808), and a TPU's Mosaic products take their precision from their
+    operands (`programs.mosaic_tpu_dot_precision`)."""
     from dew.nn import programs
-    from dew.nn.kernels.templates import product
 
     with generation.assumed("sm90"):
-        assert product.bf16_part_count(jnp.float32, accurate=True) == 3
-        assert product.bf16_part_count(jnp.float32, accurate=False) == 1
-        assert product.bf16_part_count(jnp.bfloat16) == 1
-        assert product.bf16_part_count(jnp.float16) == 2
         assert programs.own_preset(jnp.bfloat16) == jax.lax.DotAlgorithmPreset.BF16_BF16_F32
         assert programs.own_preset(jnp.float16) == jax.lax.DotAlgorithmPreset.F16_F16_F32
         assert (programs.triton_dot_precision(16, 16, 16, jnp.float32, ieee=True)
                 == jax.lax.DotAlgorithmPreset.F32_F32_F32)
     with generation.assumed("v5e"):
-        assert product.bf16_part_count(jnp.float32, accurate=True) == 3
-        assert product.bf16_part_count(jnp.float32, accurate=False) == 1
         assert (programs.mosaic_tpu_dot_precision(jnp.float32, jnp.float32, 64, 64, 64)
                 == jax.lax.Precision.HIGHEST)
         assert (programs.mosaic_tpu_dot_precision(jnp.bfloat16, jnp.bfloat16, 64, 64, 64)
@@ -2271,4 +2265,188 @@ def test_a_g4s_fused_backward_over_padded_tiles_lowers(call, without_determinist
     # The fused launch the pin names traced, the one-warpgroup walk row 14034's step took.
     taken = [entry.config for entry in found if isinstance(entry.op, attention_mosaic.MosaicBackward)]
     assert taken == [tiles], taken
+
+
+def _training_attention(spans) -> Callable:
+    """A training step's attention over `spans`, `(query, key, value, dout) -> (dQ, dK, dV)`: the forward
+    keeping its split sums, then the fast backward from them, each launch at its derivation's config or a
+    pin's, which a compile witness compiles."""
+    def step(query, key, value, dout):
+        _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
+                                                 residuals=template.Kept.SPLIT)
+        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
+                                         accurate=False)
+
+    return step
+
+
+def _dq_reduced(form: str, queries: int, keys: int, width: int, config) -> float:
+    """The dQ bytes a backward of `form` over `queries` and `keys` (4 heads, `width` wide, its key heads its
+    query heads') at `config` reduces into dQ as its kernels' emission counts them
+    (`Work.bulk_reductions`)."""
+    from dew.nn import programs
+    from dew.nn.kernels.templates import emission
+
+    spans = template.spans(queries, keys, 1, causal=form == "causal")
+    query = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, keys, 4, width), jnp.bfloat16)
+    with generation.assumed("sm90"), _pinned(backward=config):
+        residuals = tuple(jax.eval_shape(lambda q, k: attention_mosaic.forward(
+            q, k, k, spans, residuals=template.Kept.SPLIT), query, key)[1:])
+        traced = jax.make_jaxpr(lambda q, k, d, r: attention_mosaic.backward(
+            q, k, k, spans, None, d, residuals=r, accurate=False))(query, key, query, residuals)
+    works = [work for equation in programs.equations(traced.jaxpr)
+             if equation.primitive in programs.NATIVE_KERNELS
+             and (work := emission.work_of(equation)) is not None]
+    return sum(work.bulk_reductions for work in works)
+
+
+def _dq_expected(form: str, queries: int, keys: int, width: int, config, *, shared: bool) -> int:
+    """`_dq_reduced`'s bytes counted from the call's geometry: each key block's readers (a causal call's from
+    its diagonal, every query tile holding a query, none for a block past the keys), a fp32 tile of
+    `config.block_q` rows a reader, the union of a pair's where its consumers share dQ."""
+    block_q, block_k, pair = config.block_q, config.block_k, config.consumers * config.block_k
+    read = -(-queries // block_q)
+    padded = -(-keys // pair) * pair
+
+    def readers(first: int) -> set[int]:
+        if first >= keys:
+            return set()
+        return set(range(min(first // block_q, read) if form == "causal" else 0, read))
+
+    blocks = [readers(first) for first in range(0, padded, block_k)]
+    per = config.consumers
+    tiles = (sum(len(set().union(*blocks[at:at + per])) for at in range(0, len(blocks), per)) if shared
+             else sum(len(each) for each in blocks))
+    return tiles * block_q * width * 4 * 4
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize(("width", "form", "queries", "keys"), [
+    (128, "causal", 512, 512), (128, "causal", 1600, 1664), (128, "causal", 1664, 1664),
+    (128, "causal", 1664, 1600), (128, "full", 1664, 1630), (96, "causal", 1664, 1664),
+    (64, "causal", 1664, 1664), (64, "causal", 1664, 1600), (64, "full", 1664, 1630)],
+    ids=lambda value: str(value))
+def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h100(width, form, queries, keys):
+    """A training backward on an H100 (4 query heads over 2), derived and compiled by ptxas for a
+    compile-only H100: at width 128 its fused launch's two consumers share each query tile's dQ by its
+    columns (`attention_mosaic_program.dq_shared`) where its keys fill its key pairs, at an even and an odd
+    count of query steps, its own heads 128 wide (one of 96, staged as 128, not); where they do not (a pair
+    half padding keys, a full call's partial key tile), its steps bounded by the call's keys, the parent's
+    unshared launch, the shared one's measured implementation spilling there (24 bytes over 1,600 keys,
+    Train 1561's #4998); at width 64 the parent's alone (the shared
+    one's 128 x 64 spilled 8 bytes over 1,664 tokens, its keys whole pairs or not); the derived config
+    compiled as derived (pinned, so no build steps it down) on every build the gate judges, its fused launch
+    spilling nothing, every warpgroup MMA's product read."""
+    from dew.nn.kernels.templates.attention_mosaic_program import bounding_keys, bundle_of, dq_shared
+
+    h100 = generation.gpu_target("sm90")
+    spans = template.spans(queries, keys, 1, causal=form == "causal")
+    query = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, keys, 2, width), jnp.bfloat16)
+    with generation.assumed("sm90"):
+        op, args = attention_mosaic._backward_call(
+            query, key, key, spans, None, query, residuals=_residuals(query.shape), scale=None,
+            natural=attention_mosaic.NATURAL, accurate=False)
+        config = op.derived(op.bind(*args, interpret=False), h100)
+    assert config is not None
+    # Its domain the call's own head width, its tiles staged at its family's columns (96 as 128).
+    family = bundle_of(config, jnp.bfloat16, target=h100)
+    unit = family.column_unit(jnp.bfloat16)
+    staged = -(-width // unit) * unit
+    expected = width == 128 and keys % 128 == 0
+    shared = config.fused and dq_shared(family, config, staged, jnp.bfloat16, head=width,
+                                         keys=bounding_keys(form, keys))
+    assert shared == expected, config
+    if width != 64:
+        # Two consumers' fused launch over a key pair, configured so, sharing dQ where its domain admits the
+        # call, as its emission reduces dQ: a query tile any key block of a pair reads (their union) once in
+        # full where shared, each key block's own readers' in full where not (`Work.bulk_reductions`, over its
+        # staged columns; its key heads its query heads', so dK and dV are stored, not added).
+        pairs = attention_mosaic.BackwardTiles(64, 64, 3, 2, fused=True, family="wgmma")
+        assert _dq_reduced(form, queries, keys, width, pairs) == _dq_expected(
+            form, queries, keys, staged, pairs, shared=expected)
+
+    step = _training_attention(spans)
+    with generation.assumed("sm90"), _pinned(backward=config):
+        found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
+                                       "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    # Its one fused launch on each build, where it derived one.
+    for run in runs(found) if config.fused else ():
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_fused" in carried, (run["build"], carried)
+
+
+@COMPILES_ON_CPU
+def test_a_fused_backward_over_an_odd_count_of_query_steps_reads_every_product_on_an_h100():
+    """A causal width-128 backward's fused launch on an H100 (64 x 64, three stages, two consumers; 4 query
+    heads over 2) over 1,600 queries and 1,664 keys, 25 query steps, compiled by ptxas for a compile-only
+    H100: every warpgroup MMA's product read, nothing spilled. Its key blocks walked its last query tile,
+    wholly padding (its queries padded to 1,664 for its 128-row programs: `attention_mosaic_program.
+    read_tiles`), a masked step whose logits' and output cotangents' products ptxas dropped as never read,
+    two warpgroup MMA writing no register (its PTX 84 against 1,664 queries' 56)."""
+    queries, keys, width = 1600, 1664, 128
+    spans = template.spans(queries, keys, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, keys, 2, width), jnp.bfloat16)
+    config = attention_mosaic.BackwardTiles(64, 64, 3, 2, fused=True, family="wgmma")
+
+    step = _training_attention(spans)
+    with generation.assumed("sm90"), _pinned(backward=config):
+        found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
+                                       "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+def test_a_training_forward_at_64_by_128_sums_its_weights_spill_free_on_an_h100():
+    """The split training forward at width 128 on an H100 (2 rows of 2,048 tokens, 32 query heads over 8,
+    causal) pinned to 64 x 128, two stages, two consumers (row 14325, M-FS-122b: 82.6 to 76.9 us a launch
+    against 64 x 64), compiled by ptxas for a compile-only H100: every launch spilling nothing on every build
+    the gate judges. Its parent spilled 12 bytes, its anchored step (`attention_algebra.anchored_step`)
+    summing its weights and their narrowed copies widened back after its products (nvdisasm: 233 registers
+    live at its peak, 74 of them defined by IMAD.U32's widening)."""
+    tokens, width = 2048, 128
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((2, tokens, 32, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, tokens, 8, width), jnp.bfloat16)
+
+    def forward(query, key, value):
+        return attention_mosaic.forward(query, key, value, spans, None, residuals=template.Kept.SPLIT)
+
+    with generation.assumed("sm90"), _pinned(forward=attention_mosaic.Tiles(64, 128, 2, 2, family="wgmma")):
+        found = compile_mosaic_kernels([KernelCase("forward", lambda: (forward, (query, key, key)))], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on_an_h100():
+    """Qwen3.5-4B's training attention backward on an H100 (row 12844): width 256, 16 query heads over 4,
+    causal, its 4096 tokens packed as four documents (segment ids), derived and compiled by ptxas for a
+    compile-only H100: its one launch of shared keys (`attention_dkv_shared`), spilling nothing, where its
+    documents' bounds and ids, read ahead of S's product beside its register operand, spilled 68 bytes at
+    255 and it stepped down to a launch of dQ and one of dK and dV, each in two column halves (2xH100 4x12288:
+    its backward 6.4 times its forward)."""
+    import numpy as np
+
+    tokens, width = 4096, 256
+    ids = np.repeat(np.arange(1, 5, dtype=np.int32), tokens // 4)[None]
+    spans = template.spans(tokens, tokens, 1, causal=True, segment_ids=jnp.asarray(ids))
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+
+    step = _training_attention(spans)
+    with generation.assumed("sm90"):
+        found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
+                                       "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    # On each build the gate judges (`runs`): its one shared-keys launch, not a split backward.
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_dkv_shared" in carried, (run["build"], carried)
 

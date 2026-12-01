@@ -223,37 +223,38 @@ class Scripted(FitSearch):
         return short <= 0
 
 
-def test_each_rung_is_asked_joined_before_its_stacks_part():
-    """Parting is each rung's own: a start whose parted step missed leaves the next remat rung asked with
-    its stacks joined, where it fits, the parted program's padding and lost batching not taken; and a
-    start whose parting freed some of its miss leaves the next rung, whose miss is within what it freed,
-    parted at once (review of row 12463: the parted group, once taken, held for every rung after, and once
-    dropped, for none)."""
-    joined_fits = Scripted(lambda place, group: {(0, None): 100, (0, 1): 95}.get((place, group), 90),
-                           room=90, count=20)
-    assert joined_fits.searched([1], 0) == 1
-    asked = joined_fits.compiled
-    assert asked[:2] == [(0, None), (0, 1)] and len(asked) == 3 and asked[2][0] > 0 and asked[2][1] is None, (
-        asked)
-    parted_fits = Scripted(lambda place, group: (100 if group is None else 98) if place == 0
-                           else 92 if group is None else 90, room=90, count=20)
-    assert parted_fits.searched([1], 0) == 1
-    asked = parted_fits.compiled
-    assert [group for _, group in asked] == [None, 1, None, 1] and asked[2][0] == asked[3][0] > 0, asked
+def test_a_search_compiles_no_parted_step_its_measures_do_not_call_for():
+    """The search's budget of parted compiles: a start whose parted step freed nothing of its miss (parting
+    measured futile) compiles one parted step more at most, where only a parted step fits, and none where a
+    joined rung fits higher up; a start whose miss measured nothing, at its only split or at the last split
+    after a measured one, compiles none (owner, 2026-11-25: a 4B cold start on two H100s compiled a parted
+    step at every rung of its climb after such misses; review of train 1544: a search that did so passed)."""
+    def parted(search: Scripted) -> int:
+        return [group for _, group in search.compiled].count(1)
+
+    futile_joined = Scripted(lambda place, group: 100 if place in (0, 1) else 90, room=90, count=20)
+    assert futile_joined.searched([1], 0) == 1 and parted(futile_joined) == 1, futile_joined.compiled
+    futile_parted = Scripted(lambda place, group: 100 if place == 0 or group is None else 90, room=90,
+                             count=20)
+    assert futile_parted.searched([1], 0) == 1 and parted(futile_parted) == 2, futile_parted.compiled
+    assert futile_parted.compiled[-1][1] == 1, futile_parted.compiled
+    unmeasured = Scripted(lambda place, group: None if place == 0 else 90, room=90, count=20)
+    assert unmeasured.searched([1], 0) == 1 and parted(unmeasured) == 0, unmeasured.compiled
+    last_unmeasured = Scripted(lambda place, group, split: (100 if split == 1 else None) if place == 0
+                               else 90, room=90, count=20, by_split=True)
+    assert last_unmeasured.searched([1, 2], 0) is not None and parted(last_unmeasured) == 0, (
+        last_unmeasured.compiled)
 
 
-def test_a_parted_step_past_the_stacks_count_is_asked_before_the_search_gives_up():
-    """Every rung asked joined missing by more than the stacks hold by count, the search asks each of
-    their parted steps in the climb's order before it gives up, and settles at the first that fits: the
-    count orders the asks and rules none out, as XLA's buffers can hold more than it counts (review of
-    row 12463: a spectral preconditioning's SVD wrote eighty times the count)."""
+def test_a_search_whose_only_fitting_step_is_a_deferred_parted_one_settles_it():
+    """Every rung asked joined missing by more than the stacks hold by count, the search asks their parted
+    steps before it gives up, and settles the one that fits, parted, past its start: the count orders the
+    asks and rules none out, as XLA's buffers can hold more than it counts (review of row 12463: a spectral
+    preconditioning's SVD wrote eighty times the count)."""
     search = Scripted(lambda place, group: 40 if group == 1 and place > 0 else 100, room=50, count=5)
     assert search.searched([1], 0) == 1
-    asked = search.compiled
-    joined = [at for at, (_, group) in enumerate(asked) if group is None]
-    parted = [at for at, (_, group) in enumerate(asked) if group == 1]
-    assert joined and parted and max(joined) < min(parted), asked
-    assert asked[parted[0]] == (0, 1) and asked[-1][1] == 1 and search.place() == asked[-1], asked
+    place, group = search.place()
+    assert group == 1 and place > 0, search.compiled
 
 
 def test_a_frontier_below_a_plan_settled_joined_reads_the_parted_steps_beneath_it():
@@ -293,35 +294,6 @@ def test_a_process_whose_trace_noted_no_stacks_reads_the_frontier_its_peers_read
     assert all(probe.rung["ns_group"] == 1 and probe.fits for probe in lighter), search.compiled
 
 
-def test_parting_measured_to_free_nothing_is_asked_at_no_later_rung_but_the_last():
-    """A start whose parted step frees nothing of its miss, though the miss is within the stacks' count,
-    measures parting futile: every later rung is asked joined first, so a climb that fits joined higher up
-    asks no parted step past its start, and one that fits only parted asks the parted steps once every
-    joined rung missed, each rung's own before the search gives up (owner, 2026-11-25: a 4B cold start on
-    two H100s parted every rung of its climb as it went, 83.29 GiB both ways against 72.31 GiB)."""
-    joined = Scripted(lambda place, group: 100 if place in (0, 1) else 90, room=90, count=20)
-    assert joined.searched([1], 0) == 1
-    assert [group for _, group in joined.compiled].count(1) == 1, joined.compiled
-    search = Scripted(lambda place, group: 100 if place == 0 or group is None else 90, room=90, count=20)
-    assert search.searched([1], 0) == 1
-    asked = search.compiled
-    parted = [at for at, (_, group) in enumerate(asked) if group == 1]
-    assert parted == [1, len(asked) - 1] and len(asked) > 4, asked
-    refused = Scripted(lambda place, group: 100, room=90, count=20)
-    assert refused.searched([1], 0) is None
-    joined_places = {place for place, group in refused.compiled if group is None}
-    assert {place for place, group in refused.compiled if group == 1} == joined_places, refused.compiled
-
-
-def test_a_miss_that_measured_nothing_parts_no_stacks_at_once():
-    """A start whose miss measured no shortfall (an allocation failure XLA reports no figure for) asks the
-    next rung joined, not its own parted at once: an unmeasured miss is not one within the stacks' count
-    (owner, 2026-11-25: such misses parted every rung of a 4B climb)."""
-    search = Scripted(lambda place, group: None if place == 0 else 90, room=90, count=20)
-    assert search.searched([1], 0) == 1
-    assert [group for _, group in search.compiled] == [None, None], search.compiled
-
-
 def test_a_refused_search_that_measured_every_lighter_form_of_its_rungs_says_so():
     """A search refused with every rung's parted form measured, parting futile or not, says a search on
     more room could reach no form it did not measure (`FitSearch.unmeasured_lighter`), which lets a start
@@ -340,26 +312,3 @@ def test_a_refused_search_that_measured_every_lighter_form_of_its_rungs_says_so(
     walked.probes.append(Probe(1, 1, {**walked.current(), "head_tile": 4}, fits=False, headroom=-10, temp=0,
                                argument=0))
     assert walked.searched([1], 0) is None and walked.unmeasured_lighter(), walked.compiled
-
-
-def test_a_last_attempt_that_measured_nothing_parts_no_stacks_at_once_whatever_an_earlier_split_measured():
-    """A start that missed by a measured 10 at one split and then by no figure at the split after (an
-    allocation refusal), its last attempt: it asks the next rung joined, not its own parted at once, the
-    earlier split's measure no reading of its last (review of row 12463's P0: the stale 10 parted it);
-    and a parted step's miss is weighed against the joined rung's at its own split, never another's."""
-    search = Scripted(lambda place, group, split: (100 if split == 1 else None) if place == 0 else 90,
-                      room=90, count=20, by_split=True)
-    assert search.searched([1, 2], 0) is not None
-    assert search.compiled[:2] == [(0, None), (0, None)], search.compiled
-    assert all(group is None for _, group in search.compiled), search.compiled
-    # Parted, the start measures 100 at the first split and nothing at the second: no measure at one split
-    # of both, so parting is neither futile nor measured, and the next rung is parted at once as before.
-    weighed = Scripted(lambda place, group, split: (100 if group is None or split == 1 else None)
-                       if place == 0 else (92 if group is None else 90), room=90, count=20, by_split=True)
-    assert weighed.searched([1, 2], 0) is not None
-    assert weighed.compiled[:4] == [(0, None), (0, None), (0, 1), (0, 1)], weighed.compiled
-    assert weighed.parting is not None and not weighed.parting.futile, weighed.compiled
-    # The next rung, short by 2 of the count's 20, asked joined and then parted at once, where it fits.
-    following = weighed.compiled[4:]
-    assert [group for _, group in following][-1] == 1 and following[0][1] is None, weighed.compiled
-    assert {place for place, _ in following} == {following[0][0]}, weighed.compiled

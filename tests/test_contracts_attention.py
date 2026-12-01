@@ -8,6 +8,7 @@ import itertools
 import jax
 import jax.numpy as jnp
 import pytest
+from arm_arithmetic import ahead_on_the_host
 from attention_oracle import plain_merged
 from contract_support import (
     EDGES,
@@ -154,8 +155,10 @@ def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
     finite wherever float64 is a normal float32 and the plain formula, one query a row over its row's first
     `lengths` keys gathered from its pages with the sinks in the softmax, is."""
     page = 16 if kernel == "gpu_paged" else 64
-    table = jnp.asarray([[2, 0], [0, 3]], jnp.int32)
-    lengths = jnp.asarray([page + 5, 2 * page], jnp.int32)
+    # Made on the host: a GPU tier prepare's compile-only GPU computes nothing.
+    with ahead_on_the_host(wherever=True):
+        table = jnp.asarray([[2, 0], [0, 3]], jnp.int32)
+        lengths = jnp.asarray([page + 5, 2 * page], jnp.int32)
     shapes = ((2, 4, 64), (2, 4, page, 64), (2, 4, page, 64), (4,))
 
     def inputs(seed: int, scale: float) -> tuple:
@@ -165,9 +168,11 @@ def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
         direction = normal_draw([2661, seed], *shapes, scale=scale)
         (cotangent,) = normal_draw([2662, seed], shapes[0])
         if kernel == "template_paged":
-            primals, direction = ((*(x.astype(jnp.bfloat16) for x in drawn[:3]), drawn[3])
-                                  for drawn in (primals, direction))
-            cotangent = cotangent.astype(jnp.bfloat16)
+            # Rounded on the host, as drawn.
+            with ahead_on_the_host(wherever=True):
+                primals, direction = ((*(x.astype(jnp.bfloat16) for x in drawn[:3]), drawn[3])
+                                      for drawn in (primals, direction))
+                cotangent = cotangent.astype(jnp.bfloat16)
         return primals, direction, cotangent
 
     def paged(query, key, value, sinks):

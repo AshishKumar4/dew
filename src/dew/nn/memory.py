@@ -913,11 +913,13 @@ class InContextMemory(LinearProducts):
                                 "the form reads")
         # The path the call takes reported as a dispatch's (`generation.route`), so a run's routes name it
         # beside its kernels' (train 1531's review R-F4): derived, the path it resolves to its own preference
-        # (no fallback where `derived` is named), chosen, the choice forced.
+        # (no fallback where `derived` is named), chosen, the choice forced. A fork's rows (no `features`)
+        # take no choice of form, the general path theirs alone (`__call__`'s guard): unforced whatever the
+        # choice (train 1536's review).
         ran = "general" if form is None else "form"
-        generation.route(generation.Choice.MEMORY_FORM, kernel=ran,
-                         preferred=ran if choice == "derived" else choice,
-                         forced=None if choice == "derived" else choice)
+        chosen = choice != "derived" and features is not None
+        generation.route(generation.Choice.MEMORY_FORM, kernel=ran, preferred=choice if chosen else ran,
+                         forced=choice if chosen else None)
         reads = self._chunked(heads, compacted) if form is None else self._mini_batch(heads, compacted, form)
         inverse = jnp.argsort(order, axis=1)
         return jnp.take_along_axis(reads, inverse.reshape(*inverse.shape, 1, 1), axis=1)

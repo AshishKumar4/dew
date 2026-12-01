@@ -415,6 +415,40 @@ class Assignment:
         outer = self.instructions[inside[0]]
         return ran[(self.computation_of[outer.id], outer.name)]
 
+    def viewed_name(self, instruction, index: tuple[int, ...] = ()) -> str | None:
+        """The checkpoint names the value `instruction` makes at `index` (its whole output, or one element of
+        its tuple) carries on the views of it that move no byte, where its maker states none: the getter of
+        that element, a bitcast reading the value, or the parameter a fusion or an async call binds it to,
+        which XLA names as the value it binds, each view's own views in turn (a 4B step's projections, its
+        Mosaic and cuBLAS calls' outputs, named on their getters, bitcasts and fused parameters alone: read
+        unnamed, a rung keeping them priced to drop them). Every such name, joined: a value two views name
+        otherwise is kept by a rung keeping either (`RecomputeStatement.drops`), so its bytes are never
+        credited to a rung dropping only one of them; None where none names it."""
+        names: set[str] = set()
+        seen: set[int] = set()
+        pending = [(instruction, tuple(index))]
+        while pending:
+            value, at = pending.pop()
+            if value.id in seen and not at:
+                continue
+            seen.add(value.id)
+            for reader, slot in self.readers().get(value.id, ()):
+                if at:
+                    getter = reader.opcode == "get-tuple-element" and (reader.tuple_index,) == at
+                    view = reader if getter else None
+                elif reader.opcode == "bitcast":
+                    view = reader
+                elif reader.opcode in ("fusion", "async-start"):
+                    view = self.instructions[self.parameter(reader, slot)]
+                else:
+                    view = None
+                if view is None:
+                    continue
+                if found := view.frontend_attributes.map.get("checkpoint_name"):
+                    names.update(found.split(","))
+                pending.append((view, ()))
+        return ",".join(sorted(names)) or None
+
     def parameter(self, fusion, slot: int) -> int:
         """The id of `fusion`'s fused computation's parameter its operand `slot` binds, each computation's
         parameters indexed once and kept (`bound`)."""
@@ -460,6 +494,8 @@ class Assignment:
             named = getter.frontend_attributes.map.get("checkpoint_name")
         if not named and _names_output(made, within):
             named = made.frontend_attributes.map.get("checkpoint_name")
+        if not named and len(index) <= 1:
+            named = self.viewed_name(instruction, index)
         # A stack's op is the row its loop writes, which its rung's scope names, however the stack is
         # assigned (row 12463: read as the loop's or its initializer's, a scanned decoder's stacks lay in no
         # rung's scope, so no remat was priced to drop them; train 1474's P-F3).
@@ -787,10 +823,10 @@ def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Wr
                 instruction = instructions[caller.operand_ids[instruction.parameter_number]]
         return instruction
 
-    def viewed(instruction):
-        # The body's value `instruction` views, through bitcasts in a caller or out of it.
+    def through(instruction, opcode: str):
+        # The body's value `instruction` is, through each `opcode` in a caller or out of it.
         instruction = outside(instruction)
-        while instruction.opcode == "bitcast":
+        while instruction.opcode == opcode:
             instruction = outside(instructions[instruction.operand_ids[0]])
         return instruction
 
@@ -805,16 +841,18 @@ def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Wr
     if (steps != rows or list(update.shape.dimensions) != [1, *row]
             # The element itself, viewed through bitcasts alone, never one laid out again: a copy moves its
             # elements (a square's transpose's copy back).
-            or state(viewed(instructions[put.operand_ids[0]])) != element):
+            or state(through(instructions[put.operand_ids[0]], "bitcast")) != element):
         return None
-    # The row each step writes, its other starts clamped to 0 as it is whole: the counter itself, never one
-    # passed through another op (a bitcast to a signed type of its width takes a large count negative).
-    index = outside(instructions[put.operand_ids[2]])
+    # The row each step writes, its other starts clamped to 0 as it is whole: the counter itself, or a copy
+    # of it (XLA:GPU's scan writes its forward's stacks at a copy of the counter: a 4B start's 26.7 GiB of
+    # them read in no rung's scope, every remat priced to free nothing), never one passed through another op
+    # (a bitcast to a signed type of its width takes a large count negative).
+    index = through(instructions[put.operand_ids[2]], "copy")
     if index.opcode == "subtract":
-        last = outside(instructions[index.operand_ids[0]])
+        last = through(instructions[index.operand_ids[0]], "copy")
         if last.opcode != "constant" or _scalar(last) != rows - 1:
             return None
-        index = outside(instructions[index.operand_ids[1]])
+        index = through(instructions[index.operand_ids[1]], "copy")
     if state(index) != counter:
         return None
     initial = instructions[loop.operand_ids[0]]

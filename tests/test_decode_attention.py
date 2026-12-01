@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_arithmetic import float64_held
+from arm_arithmetic import ahead_on_the_host, float64_held
 from attention_oracle import attention_on_par, exact_attention, float64_weights
 from contract_support import normal_drawn
 from generation_support import COMPILES_ON_CPU, here, interprets
@@ -322,7 +322,10 @@ def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(so
     an operand of its derivative: on a GPU its gradient and tangent with respect to them are on par with the
     reference path's (check 1, `assert_as_exact`), over draws of the step's queries, keys, values and sinks
     at its lengths, whatever kernel runs them."""
-    query, key, value, lengths = grouped_case(jnp.float32)
+    # Made on the host: a GPU tier prepare's compile-only GPU computes nothing.
+    with ahead_on_the_host(wherever=True):
+        query, key, value, lengths = grouped_case(jnp.float32)
+        sinks = jnp.asarray(SINKS, jnp.float32)
 
     def derivatives(implementation, precision):
         def attend(query, key, value, sinks):
@@ -337,8 +340,6 @@ def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(so
                                   (jnp.ones_like(sinks),))[1]
             return grad, tangent
         return both
-
-    sinks = jnp.asarray(SINKS, jnp.float32)
 
     def draw(seed):
         streams = jax.random.split(jax.random.key(seed), 4)
@@ -703,7 +704,9 @@ def attention_the_decode_kernel_takes_differentiates_as_the_folded_attention():
     """A decode step's attention, its value the kernel's, differentiates as the folded attention it
     stands in for, in both modes: the value, query, key and value gradients, and the tangent, on par
     with the folded attention's over drawn inputs (check 1, the truth float64 attention's)."""
-    lengths = jnp.asarray([1, 20, 64], jnp.int32)
+    # Made on the host: a GPU tier prepare's compile-only GPU computes nothing.
+    with ahead_on_the_host(wherever=True):
+        lengths = jnp.asarray([1, 20, 64], jnp.int32)
     attended, folded = decode_step(lengths)
 
     draw = normal_drawn(1, (3, 4, 2, 64), (3, 64, 2, 64), (3, 64, 2, 64), (3, 4, 2, 64), (3, 64, 2, 64),
@@ -1000,11 +1003,13 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(with
     gradients on par with jax.nn's xla attention over the cache's mask over drawn inputs (check 1, the
     truth float64 attention over the mask), padding rows zero."""
 
-    # Formed on the host: a GPU tier part's prepare runs this cell where its device computes nothing.
+    # Formed on the host: a GPU tier part's prepare runs this cell where its device computes nothing (an
+    # eager comparison past this block ran on the prepare's compile-only GPU and deferred the cell).
     with jax.default_device(jax.devices("cpu")[0]):
         positions, filled, mask = cache_call(window)
         documents = cache_documents(positions, filled)
         real = jnp.asarray(positions >= 0)[:, :, None, None]
+    keep = np.asarray(mask) & (np.asarray(positions) >= 0)[:, None, :, None]
 
     def draw(seed):
         rng = np.random.default_rng([8, seed])
@@ -1021,8 +1026,7 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(with
         attended = jax.nn.dot_product_attention(query, key, value, mask=mask, implementation="xla")
         return jnp.where(real, attended, 0)
 
-    attention_on_par(flash, plain, draw, f"flash over a cache call's documents, window {window}",
-                     keep=np.asarray(mask) & np.asarray(positions >= 0)[:, None, :, None])
+    attention_on_par(flash, plain, draw, f"flash over a cache call's documents, window {window}", keep=keep)
 
 
 def test_decode_residency_derives_from_target_shared_memory_and_threads():

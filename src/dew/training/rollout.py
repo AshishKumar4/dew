@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh
 
+from dew import _position
 from dew.batch import (
     CLOSES_WINDOW,
     CONSUMED_COUNT,
@@ -98,7 +99,7 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
                                 marked: Callable[[Batch], Batch], interval: Interval, run: FitRun, *,
                                 objective: Objective[LossT, EffectsT] | None = None,
                                 examples: int | None = None, closes: bool = False
-                                ) -> tuple[Batch, bytes | None]:
+                                ) -> tuple[Batch, _position.Place]:
     """`batch` sampled through `rollout` from `state`, as the run holds it, which its policy reads off
     the mesh (`decoder_stack.off_stages`), its host preparation `marked` and placed on `mesh`
     (`shard_batch`), its seconds counted in `interval`, `run`'s stream placing nothing meanwhile

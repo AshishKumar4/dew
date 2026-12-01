@@ -1046,12 +1046,15 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
     derivative where the projections apart held one each (`dew.nn.derivatives.Surrogate`), its rows any
     count (laid in whole blocks), and its output and every gradient, the rows' and every kernel's, bitwise
     the projections apart with its activation between them (`projections.recipe_projection`)."""
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
     from reference_error import equations
 
     from dew.nn.activations import gated_product, ungated_activation
     from dew.nn.derivatives import Surrogate
     from dew.nn.mlp import GatedMLP
     from dew.nn.precision import projection_role
+    from dew.nn.residuals import Residual, recomputing
 
     fp8 = RECIPE_NUMERICS["blockwise_fp8"]
     mlp = GatedMLP(hidden_features=256, out_features=128, activation=activation, dtype=jnp.bfloat16)
@@ -1075,6 +1078,10 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         out = projected(hidden, "down_proj")
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
+    def retained(variables, x):
+        with recomputing((), retained=(Residual.GATED_PRODUCT,)):
+            return mlp.apply(variables, x)
+
     with generation.run_precision(fp8), projection_role("mlp"):
         graph = jax.make_jaxpr(chained)(variables, x)
         regions = [equation for equation in equations(graph) if equation.primitive.name == "marked_call"
@@ -1082,6 +1089,16 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         assert len(regions) == 1, len(regions)
         cotangent = jax.random.normal(jax.random.key(2), (2, 100, 128), jnp.bfloat16)
         ran = [jax.jit(with_gradients(form))(variables, x, cotangent) for form in (chained, apart)]
+        if gated:
+            name = Residual.GATED_PRODUCT
+            pinned = jax.checkpoint(retained, policy=jax.checkpoint_policies.save_only_these_names(name))
+            held = saved_residuals(pinned, variables, x)
+            shapes = [aval.shape for aval, source in held
+                      if isinstance(aval, ShapedArray) and str(name) in source]
+            assert shapes == [(2, 100, 256)]
+            kept = jax.jit(with_gradients(pinned))(variables, x, cotangent)
+            for actual, expected in zip(jax.tree.leaves(kept), jax.tree.leaves(ran[1]), strict=True):
+                np.testing.assert_array_equal(_bits(actual), _bits(expected))
     for mine, theirs in zip(*(jax.tree.leaves(each) for each in ran), strict=True):
         np.testing.assert_array_equal(_bits(mine), _bits(theirs))
 

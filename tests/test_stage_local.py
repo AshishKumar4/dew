@@ -25,7 +25,7 @@ from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bou
 from token_support import token_rows
 
 from dew.batch import FROZEN, freeze, merge
-from dew.checkpoints import Checkpoints
+from dew.checkpoints import Checkpoints, Ranking, _Laid
 from dew.data.dataset import Loader
 from dew.decision.layout import SegmentLayout
 from dew.distributed.batches import shard_batch
@@ -45,6 +45,7 @@ from dew.optim import (
     weight_decay_mask,
 )
 from dew.registry import models, optimizers
+from dew.state import MODEL_STATE
 from dew.training import Inspection, Layout, MeshSpec, Observe, Trainer, TrainerAdvanced
 from dew.training.diloco import DiLoCo
 from dew.training.inspection import inspected
@@ -487,6 +488,19 @@ def test_a_stage_local_checkpoint_resumes_on_two_stages_and_on_one(tmp_path):
         np.testing.assert_array_equal(mine, theirs)
 
     written = jax.device_get(whole.stored(trained))
+    # A ranked weights-only save of the staged run writes its model alone, staged into its stages' rows as
+    # its resumable saves are, and reads back as they wrote it.
+    best = 100
+    stepped = dataclasses.replace(trained, step=jnp.asarray(best, trained.step.dtype))
+    whole.checkpoints.save(best, stepped, None, weights_only=True,
+                           ranking=Ranking("train/loss", 0.0, weights_only=True),
+                           _laid=_Laid(held_apart=whole._staging.apart, staging=whole._staging))
+    whole.checkpoints.wait()
+    assert set(whole.checkpoints.stored(best)) == set(MODEL_STATE)
+    model_only, _ = whole.checkpoints.restore(None, best)
+    for mine, theirs in zip(jax.tree.leaves(model_only["variables"]), jax.tree.leaves(written.variables),
+                            strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
     alone = trainer(model, optimizer, MeshSpec(fsdp=2), 2, checkpoints=Checkpoints(str(tmp_path / "whole")))
     alone.validate(steps=3)
     # Placed as its step holds it, a one-stage scan's runs stacked, read on their stored layers.

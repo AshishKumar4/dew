@@ -591,7 +591,9 @@ def recomputed_inside(remat: RematPolicy | None) -> tuple[str, ...]:
         return ()
     if remat.recompute:
         return remat.recompute
-    return () if remat.save or remat.offload else (Residual.MEMORY_CHUNK,)
+    kept = (*remat.save, *remat.offload)
+    gated = () if Residual.GATED_PRODUCT in kept else (Residual.GATED_PRODUCT,)
+    return gated if kept else (*gated, Residual.MEMORY_CHUNK)
 
 
 def remat_policy(
@@ -625,7 +627,7 @@ def remat_policy(
 
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     None, REMAT_POLICIES['all_but_delta_memory'], REMAT_POLICIES['minimal_with_scan_and_conv'],
-    REMAT_POLICIES['minimal_with_conv'], REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlp'],
+    REMAT_POLICIES['minimal_with_conv'], REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'],
     REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
 weakest first; each rung is slower and holds less (docs/performance.md). On
@@ -637,12 +639,27 @@ recurrence's scan output and its short conv output beside 'minimal''s, so a
 step that does not fit recomputes the rest of a layer before its scan (on an
 A100 an 8-layer Mamba-2 decoder's bf16 step over 16,384 tokens took 145.6 ms
 there and 149.4 ms at 'minimal_with_conv', for 1.1 GB more at its peak,
-docs/performance.md); 'minimal_with_conv' keeps the conv alone. A decoder
+docs/performance.md); 'minimal_with_conv' keeps the conv alone.
+'save_dot_except_mlpwi' keeps attention's residuals and the MLP's down
+projection's output, a [tokens, width] value, and recomputes its gate and up
+projections, two [tokens, width] x [width, hidden] dots, whose [tokens,
+hidden] outputs are the MLP's largest: it holds what 'save_dot_except_mlp'
+holds (Qwen3.5-4B's step on two compile-only H100s, 14,251,110,400 B of
+temporaries at either, 6,523,069,184 B under 'minimal'), whose down
+projection's dot it does not recompute, so the ladder climbs to it in that
+one's place. A decoder
 without a recurrence skips both, as it would compile 'minimal''s step. A
 decoder's own remat is where it starts, and it moves up one rung at a time
 (`CausalTransformer.recompute_more`),
 past a rung that keeps nothing more of its layers' names than the next, never
 past a policy the ladder names."""
+
+
+RETIRED_RUNGS: Mapping[RematPolicy, RematPolicy] = {
+    REMAT_POLICIES['save_dot_except_mlp']: REMAT_POLICIES['save_dot_except_mlpwi']}
+"""Each rung an earlier `DECODER_REMAT` climbed to that this one does not hold, by the rung that took its
+place: a checkpoint's recorded climb to it restores it as itself (`decoder_recompute.restored`), so the run
+computes what the run it continues did, and climbs on from where its successor stands (`more`)."""
 
 
 def remat_record(remat: RematPolicy | None) -> JSON:
@@ -1099,7 +1116,8 @@ class DecoderBlock(nn.Module):
         AltUp's copies, mHC's streams, the depth state), or single-pass mHC's `Carried`. `prior_bank` is
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
         # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at.
-        with recomputing(recomputed_inside(self.remat)), jax.named_scope(RUNG_SCOPE):
+        retained = () if self.remat is None or decode else (*self.remat.save, *self.remat.offload)
+        with recomputing(recomputed_inside(self.remat), retained=retained), jax.named_scope(RUNG_SCOPE):
             if self.remat is None or self.remat.recompute or self.is_initializing() or decode:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
                                      prediction_phase, prior_bank)

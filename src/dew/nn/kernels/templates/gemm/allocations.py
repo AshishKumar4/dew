@@ -268,12 +268,13 @@ def stepped_sides(family: mosaic.Family, axes_of: tuple, stepping: str) -> tuple
 
 
 def operand_streams(rewritten: bool) -> tuple[str, ...]:
-    """Dew: the streams of `gmm`'s product operands, one barrier pair between them (`Family.streams`'
-    `joined`, CUTLASS's PipelineTmaAsync for A and B): a step's loads of the rows and the matrices awaited
-    once and their slots given back once, where two pairs a step took the consumers two waits and two
-    arrivals (row 5666: a GH200's grouped forward issued 391M instructions to CUTLASS's 265M at equal
-    HGMMA); none where a role of the family's own `rewritten` rewrites a slot, its release its own."""
-    return () if rewritten else ('rows', JOINED, 'matrix', 'paired')
+    """Dew: the streams of a product's operands, one barrier pair between them (`Family.streams`' `joined`,
+    CUTLASS's PipelineTmaAsync for A and B): `gmm`'s rows and matrices, `tgmm`'s rows (`ring_0`) and cotangent
+    (`ring_1`); a step's loads of them awaited once and their slots given back once, where two pairs a step
+    took the consumers two waits and two arrivals (row 5666: a GH200's grouped forward issued 391M
+    instructions to CUTLASS's 265M at equal HGMMA; a dense kernel gradient's two waits and arrivals a step,
+    M-NG-87); none where a role of the family's own `rewritten` rewrites a slot, its release its own."""
+    return () if rewritten else ('rows', JOINED, 'matrix', 'paired', 'ring_0', 'ring_1')
 
 
 def multicast(tiles: Tiles, family: mosaic.Family, matrices: tuple[str, ...]) -> tuple[str, ...]:

@@ -284,30 +284,36 @@ def test_a_pingpong_tile_compiles_within_its_resources_as_its_register_model_pri
     """A Hopper GEMM pinned to a ping-pong tile (`Tiles.pingpong`: two consumers each holding a whole
     tile's accumulators, their products in turn), legal at a consumer's 64 rows (its granularity whole roles
     of the rows one consumer holds, `Tiles.sharing`), its forward and its input gradient, grouped and dense,
-    compiled by Mosaic and ptxas for a compile-only H100: spilling nothing, its turns' barriers within its
-    planned shared memory (`mosaic_failures`)."""
+    and a dense kernel gradient (its stages read as loaded; exactly summed into fp32 too where its two
+    accumulators fit, 64 x 128), compiled by Mosaic and ptxas for a compile-only H100: spilling nothing, its
+    turns' barriers within its planned shared memory (`mosaic_failures`)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     tile = tiling.Tiles(block_m, block_n, 64, 3, 1, warpgroups=2, cluster=cluster, family='wgmma',
                             pingpong=True)
-    launch = grouped_matmul.MosaicGmm()
+    gmm, tgmm = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
     sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
     one = jax.ShapeDtypeStruct((1,), jnp.int32)
-    calls = {"grouped forward": ((bf16((1024, 512)), bf16((4, 512, 1024)), sizes), {"trans_rhs": False}),
-             "grouped input gradient": ((bf16((1024, 1024)), bf16((4, 512, 1024)), sizes),
+    calls = {"grouped forward": (gmm, (bf16((1024, 512)), bf16((4, 512, 1024)), sizes), {"trans_rhs": False}),
+             "grouped input gradient": (gmm, (bf16((1024, 1024)), bf16((4, 512, 1024)), sizes),
                                         {"trans_rhs": True}),
-             "dense forward": ((bf16((1024, 512)), bf16((1, 512, 1024)), one),
-                               {"trans_rhs": False, "dense": True})}
+             "dense forward": (gmm, (bf16((1024, 512)), bf16((1, 512, 1024)), one),
+                               {"trans_rhs": False, "dense": True}),
+             "dense kernel gradient": (tgmm, (bf16((1024, 512)), bf16((1024, 1024)), one), {"dense": True})}
+    if block_m * block_n <= 64 * 128:
+        calls["exact dense kernel gradient"] = (tgmm, (bf16((1024, 512)), bf16((1024, 1024)), one),
+                                                {"dense": True, "exact_sums": True, "out_dtype": "float32"})
     cases = []
-    for name, (args, options) in calls.items():
+    for name, (launch, args, options) in calls.items():
         with generation.assumed("sm90"):
-            ba = launch.bind(*args, out_dtype="bfloat16", interpret=False, **options)
+            ba = launch.bind(*args, interpret=False, **{"out_dtype": "bfloat16", **options})
             model = _model(launch, ba, tile)
             assert launch.legal(ba, tile, generation.gpu_target()), name
-        cases.append(support.KernelCase(f"{name} {tile}", lambda ba=ba: launch.lowering(ba, tile),
-                                        {"dew_gmm": model}))
+        cases.append(support.KernelCase(f"{name} {tile}",
+                                        lambda ba=ba, launch=launch: launch.lowering(ba, tile),
+                                        {launch.KERNEL: model}))
     found = compile_mosaic_kernels(cases, "sm90")
     assert len(found) == len(cases) and all(record.get("kernels") for record in found), found
     failed = mosaic_failures(found)

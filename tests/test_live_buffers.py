@@ -550,6 +550,55 @@ def test_a_stack_defined_at_its_loop_is_named_by_the_row_its_body_writes(outside
     assert live[("hidden",)] == "jit(f)/jvp(g)/dew_rung/hidden"
 
 
+def test_a_stack_written_at_a_copy_of_its_counter_is_named_by_the_row_its_body_writes():
+    """A scan's stack its body writes at a copy of the loop's counter, as XLA:GPU's scan writes its forward's
+    stacks, is named and scoped by the row it writes, as one written at the counter itself is (a 4B start's
+    26.7 GiB of them read unnamed, outside every rung's scope, so no remat was priced to free them)."""
+    text = _LOOP.replace("STEPS", "4")
+    written = "  written = f32[4,2]{1,0} fusion(stack, hidden, i)"
+    assert written in text
+    copied = "  copied = s32[] copy(i)\n" + written.replace("hidden, i)", "hidden, copied)")
+    text = text.replace(written, copied)
+    assert _defined_at_loop(text, (0,)) == {("hidden",): "jit(f)/jvp(g)/dew_rung/hidden"}
+
+
+@pytest.mark.parametrize("view", ["bitcast", "fused-parameter", "getter"])
+def test_a_value_its_maker_leaves_unnamed_is_named_by_the_views_that_move_no_byte(view):
+    """A value an opaque call makes, which carries no checkpoint name, is named by the bitcast reading it or
+    the fused parameter bound to it that carries one, as XLA names a 4B step's projections on their Mosaic
+    and cuBLAS calls' readers alone: read unnamed, a rung keeping them was priced to drop them."""
+    named = 'frontend_attributes={checkpoint_name="q_proj"}'
+    reader = {"bitcast": f"  ROOT viewed = f32[8]{{0}} bitcast(made), {named}",
+              "fused-parameter": "  ROOT viewed = f32[2,4]{1,0} fusion(made), kind=kLoop, calls=negated",
+              "getter": f"  ROOT viewed = f32[2,4]{{1,0}} get-tuple-element(made), index=0, {named}"}[view]
+    text = "\n".join((
+        "HloModule m",
+        "",
+        "negated {",
+        '  bound = f32[2,4]{1,0} parameter(0), frontend_attributes={checkpoint_name="q_proj"}',
+        "  ROOT out = f32[2,4]{1,0} negate(bound)",
+        "}",
+        "",
+        "ENTRY e {",
+        "  x = f32[2,4]{1,0} parameter(0)",
+        ('  made = (f32[2,4]{1,0}, s8[16]{0}) custom-call(x), custom_call_target="opaque", '
+         if view == "getter" else '  made = f32[2,4]{1,0} custom-call(x), custom_call_target="opaque", ')
+        + 'metadata={op_name="jit(f)/dew_rung/made"}',
+        reader,
+        "}"))
+    module = module_bytes(text)
+    assignment: Any = empty_assignment()
+    assignment.buffer_allocations.add(index=0, size=32)
+    peak = assignment.peak_buffers.add(index=0)
+    buffer = assignment.logical_buffers.add(id=0, size=32)
+    buffer.defined_at.instruction_id = instruction_ids(module, "e")["made"].id
+    if view == "getter":
+        buffer.defined_at.shape_index.append(0)
+    peak.logical_buffer_ids.append(0)
+    [made] = read(assignment, module).live()
+    assert (made.names, made.op_name) == (("q_proj",), "jit(f)/dew_rung/made")
+
+
 def test_a_stack_written_from_a_kept_call_is_named_by_its_nearest_name_and_made_by_its_scoped_producer():
     """A scan's stack the loop defines, its row a call XLA kept returning a call that names it ("outer")
     around a producer naming it otherwise ("inner"), is named by the nearest name, and made by the first op

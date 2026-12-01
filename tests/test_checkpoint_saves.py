@@ -3,19 +3,21 @@ whole, written by one of them below `REPLICA_SLICE_BYTES` a replica; and a key o
 whose stored data a restore types as the key it was (row 3512); and a state the save refuses only where
 its numbers are not finite, never for an optimizer's control values."""
 
+import dataclasses
 import math
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from affine_run import dataset
 from jax.sharding import NamedSharding, PartitionSpec
-from test_trainer import make_trainer
+from test_trainer import PoisonedThird, local_trainer, make_trainer
 
-from dew.checkpoints import REPLICA_SLICE_BYTES, Checkpoints
+from dew.checkpoints import REPLICA_SLICE_BYTES, Checkpoints, Ranking
 from dew.telemetry.compiles import Compiles
-from dew.training import TrainerAdvanced
+from dew.training import DiLoCo, MeshSpec, TrainerAdvanced
 
 
 @pytest.mark.mesh
@@ -83,3 +85,50 @@ def test_an_optimizer_injecting_an_infinite_bound_inside_another_injection_train
                                                          checkpoint_every=1)
     assert int(state.updates) == 3
     assert Checkpoints(str(tmp_path / "run")).latest == 3
+
+
+@pytest.mark.parametrize("tier", ["persistent", "local",
+                                  pytest.param("diloco", marks=pytest.mark.mesh(devices=2))])
+def test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints(tmp_path, tier):
+    """A save that meets a state holding a non-finite value writes nothing and rotates nothing out, on either
+    tier: the run stops there, and the checkpoint a resume finds is the last finite one, its parameters
+    finite (row 6699). A run with no loss scale whose third batch is not finite, checkpointed every step
+    and keeping two (`persistent`), saved its non-finite parameters at steps 3 and 4 and rotated its good
+    checkpoints out; one that writes a local copy every second step and a persistent one every tenth
+    (`local`) wrote its step-4 local copy unchecked, and a resume restored it (train 901's review, F1); a
+    DiLoCo run's replicas' inner copies, which its next meeting averages into the outer model, saved
+    unchecked between meetings (`diloco`, train 904's review, F3)."""
+    def trainer():
+        if tier == "diloco":
+            # Two replicas meeting every fourth step: the third batch poisons their inner copies mid-period.
+            return make_trainer(tmp_path, keep=2, mesh=MeshSpec(diloco=2).build(jax.devices()[:2]),
+                                advanced=TrainerAdvanced(diloco=DiLoCo(every=4, rate=0.7, momentum=0.9)))
+        return make_trainer(tmp_path, keep=2) if tier == "persistent" else local_trainer(tmp_path)
+
+    with pytest.raises(RuntimeError):
+        trainer().fit(dataset(PoisonedThird), steps=5, log_every=100,
+                      checkpoint_every=10 if tier == "local" else 1)
+    resumed = trainer()
+    assert resumed.checkpoints.latest == 2
+    restored, *_ = resumed.checkpoints.restore(resumed.initial_state())
+    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in jax.tree.leaves(restored.variables))
+    # A direct save of a non-finite state, on either tier, is refused at the writer before anything is
+    # written or rotated: the latest step stays the finite one (row 9021: it wrote, and a local save
+    # deleted the finite step it replaced).
+    poisoned = jax.tree.map(lambda leaf: jnp.full_like(leaf, jnp.nan), restored.variables)
+    with pytest.raises(RuntimeError):
+        resumed.checkpoints.save(3, dataclasses.replace(restored, variables=poisoned), None)
+    if tier == "local":
+        with pytest.raises(RuntimeError):
+            resumed.checkpoints.save_local(3, dataclasses.replace(restored, variables=poisoned), None)
+    # A ranked weights-only save (a best's) whose optimizer state, which it does not write, holds a
+    # non-finite value is refused alike: the writer checks the state whole before it selects the model it
+    # writes (`_Laid.held`), as training.md's checkpoints and resume state.
+    moments = jax.tree.map(lambda leaf: jnp.full_like(leaf, jnp.nan)
+                           if jnp.issubdtype(leaf.dtype, jnp.inexact) else leaf,
+                           optax.adam(0.1).init(restored.variables))
+    with pytest.raises(RuntimeError):
+        resumed.checkpoints.save(3, dataclasses.replace(restored, opt_state=moments), None, weights_only=True,
+                                 ranking=Ranking("train/loss", 0.0, weights_only=True))
+    resumed.checkpoints.wait()
+    assert resumed.checkpoints.latest == 2
