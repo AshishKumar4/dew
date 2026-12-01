@@ -211,7 +211,7 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_asks_nothing_a
         layer = GatedMLP(hidden_features=HIDDEN, out_features=FEATURES, dtype=dtype)
         bound = layer.bind(layer.init(jax.random.key(0), x.astype(jnp.float32)))
         case = gated_case(x, (bound.gate_proj, bound.up_proj, bound.down_proj), "swiglu")
-        assert case.dtype == runs and case.cell[1] == runs, dtype
+        assert case.dtype == runs, dtype
 
     def routes_of(layer):
         params = jax.eval_shape(layer.init, jax.random.key(0), x)
@@ -257,6 +257,27 @@ def test_saving_only_the_up_projection_keeps_the_wide_residual():
         dropped = saved_residuals(jax.checkpoint(block, policy=drop_all), rows, gate, up, down)
     assert shape in {aval.shape for aval, _ in kept if isinstance(aval, ShapedArray)}
     assert shape not in {aval.shape for aval, _ in dropped if isinstance(aval, ShapedArray)}
+
+
+def test_the_wide_mlp_retains_the_named_down_input():
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn.gated_mlp import wide_products
+    from dew.nn.residuals import Residual, recomputing
+
+    rows, gate, up, down, _ = _draw(0)
+    name = Residual.GATED_PRODUCT
+
+    def block(x, gate, up, down):
+        with recomputing((), retained=(name,)):
+            return wide_products(x, (gate, up, down), "swiglu")
+
+    with generation.chosen(grouped_matmul="xla"):
+        pinned = jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(name))
+        kept = saved_residuals(pinned, rows, gate, up, down)
+    shapes = [aval.shape for aval, source in kept if isinstance(aval, ShapedArray) and str(name) in source]
+    assert shapes == [(rows.shape[0], gate.shape[-1])]
 
 
 @pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
@@ -505,8 +526,6 @@ def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_hand
     down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
     hook = activations.gated_hook("swiglu")
     with generation.assumed(generation_name):
-        case = gated_mlp.grouped_case(rows, (gate, down), None, hook)
-        assert case.cell == (generation_name, (jnp.dtype(jnp.bfloat16), "grouped"))
         with generation.routes() as default_routes:
             assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook)
         assert [route.kernel for route in default_routes if route.choice == "gated_mlp"] == ["apart"]

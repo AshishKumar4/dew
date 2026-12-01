@@ -874,6 +874,19 @@ Status is each row's highest qualification on base/kernels as of 766585d2bc (row
 | 29 | BitNet b1.58 ternary weights + per-token int8 activations (`fla` `fused_bitlinear`) | 2-bit packed `formats.TernaryWeights` (`{-1, 0, +1}`, 16 codes/uint32, absmean `scale`) + `gemm.ternary_weight_product` (`MosaicTernaryPackedGmm` inline mainloop decode, exact int8 bf16 activations with STE, row 1464) | 256-depth staged groups (`16` uint32 words/col) decode bit-exact into bf16 `{-1, 0, +1}` with zero LUT, multiplying exact int8 bf16 activations in fp32 and scaling once by `act_scale * weights.scale` | built + check 1 + sm80/sm90 compile (`test_gemm_ternary.py`) |
 | 30 | A frozen bfloat16 matrix's lossless 13-bit window (row 5387) | `formats.Bf16Window` (each column's 128-deep group a base exponent and four exact escapes, each weight its sign, mantissa and a 4-bit offset of a 15-binade window) + `gemm.window_product` (`MosaicWindowPackedGmm`: its three sixteen-word blocks a group and its meta halves, `gmm`'s `scales`, streamed in 256-deep steps, each stage decoded in place by `formats.window_bits`, one decode with the whole-matrix one, which unpacks its planes by shifts and reshapes alone; selector `window`, measured `M-NG-49`, row 13647; a launch reads its planes whole, so planes placed across devices take XLA's decoded product, row 13724) | every weight its bits again, signed zeros, subnormals and escapes among them; bf16 rows, each product exact, fp32 sums rounded once; a staged matrix alone (a swapped call's rows stream no columns' meta); frozen, its gradient the rows' through the decoded matrix | built + interpreted check (`test_bf16_window.py`), every order (`test_contracts_gemm.py`); native and timing pending M-NG-49 |
 
+When a decoder rung explicitly retains `gated_product`, down dW reads the same rounded activation its
+paired producer wrote for down forward. Its dX epilogue writes only gate/up cotangents. A direct caller
+or checkpoint without an installed rung, or a rung recomputing the activation, keeps the unread path and
+forms the operand beside the pullback. No existing checkpoint preset saves the extra residual. A grouped
+epilogue takes the same VJP for a row-and-column-local hook; unrouted tail cotangents are zero. A scatter
+changes the cotangent's row order, not the kept operand's; dW still pairs them in expert order. The apart
+and wide forms mark the same down input. A recipe keeping only quantized tiles in registers takes its
+separate projections when a policy explicitly requests a materialized gated residual. The Ampere `wide`
+candidate uses one accumulator but held the same
+eight resident warps as two accumulators at the production width: 255 vs 236 registers and 81,920 shared
+bytes in the compile probes. No default is qualified by those resource counts or the earlier Hopper
+training loss (M-NG-23).
+
 ### Table 2: consumer-to-op map
 
 | Consumer (origin/main) | Uses | Contracts the template must keep | Deletion it enables |
