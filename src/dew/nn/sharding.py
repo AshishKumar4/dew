@@ -51,6 +51,7 @@ from flax import linen as nn
 from flax.typing import Initializer
 from jax._src import ad_util, config as jax_config, core as jax_core
 from jax._src.lax import lax as lax_internal
+from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray
 
 from dew import _cache
@@ -71,6 +72,7 @@ from dew.mesh import (
 )
 from dew.nn.derivatives import formed_together_at
 from dew.nn.nested import staged
+from dew.nn.residuals import GATHERED_WEIGHTS
 
 if TYPE_CHECKING:
     from dew.nn.backbones.decoder_stack import DecoderBank, StackView
@@ -632,11 +634,13 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
 
 
 def _gathered_whole(operand: jax.Array, spec: jax.sharding.PartitionSpec) -> jax.Array:
-    """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits."""
+    """A shard of `operand`, placed by `spec`, gathered whole along each dimension `spec` splits, the
+    gathered value named (`GATHERED_WEIGHTS`) for a plan that saves it rather than gather it again."""
+    gathered = operand
     for axis, entry in enumerate(spec):
         if names := mesh_axes(entry):
-            operand = jax.lax.all_gather(operand, names, axis=axis, tiled=True)
-    return operand
+            gathered = jax.lax.all_gather(gathered, names, axis=axis, tiled=True)
+    return operand if gathered is operand else checkpoint_name(gathered, GATHERED_WEIGHTS)
 
 
 def grouped_heads(shape: tuple[int, ...], groups: int) -> tuple[MeshAxes, MeshAxes]:
