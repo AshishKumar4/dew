@@ -139,7 +139,7 @@ def key_parts(name: str, split: str, depends: list[str],
     named: each input by its path (`inputs`, its path and what `reading` finds of it), a test node by `node`,
     a whole file's run apart by `apart`, a check-1 site by `site`, and a group by `group` (its split, and for
     a cut group the tests split.py cuts into it and those the record names for the file). The names are what a
-    lookup that misses says changed (`first_changed`)."""
+    lookup that misses says changed (`changed_parts`)."""
     reading = Reading() if reading is None else reading
     # A test node's (`file::test`) inputs are its file's, the node named beside them.
     parts = [(path, path.encode() + reading.part(path)) for path in inputs(grading.owning(name), depends)]
@@ -164,20 +164,20 @@ def key_parts(name: str, split: str, depends: list[str],
 
 def part_digests(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
     """Each named part's digest, in its order, as a record keeps them (`record`) and a miss compares them
-    (`first_changed`)."""
+    (`changed_parts`)."""
     return {name: hashlib.sha256(part).hexdigest()[:16] for name, part in parts}
 
 
-def first_changed(kept: Mapping[str, str] | None, now: Mapping[str, str]) -> str:
-    """The name of the first part of `now` (parts' digests in their order, `part_digests`) whose digest is not
-    the one a record `kept`, or else the first part `kept` holds that `now` lacks: what a row's lookup that
-    missed found changed since its last run (ci.py's `green_record`), so the inputs that rerun rows are named
-    from data (Main, 2026-11-30: 1.2M of 2.3M seconds run in nine trains had no change found for them).
-    `unrecorded` where the record kept none."""
+def changed_parts(kept: Mapping[str, str] | None, now: Mapping[str, str]) -> list[str]:
+    """Every part of `now` (parts' digests in their order, `part_digests`) whose digest is not the one a
+    record `kept`, then every part `kept` holds that `now` lacks: what a row's lookup that missed found
+    changed since its last run (ci.py's `green_record`), so the inputs that rerun rows are named from data,
+    each of them (2026-12-01: naming only the first in key order blamed the parts that sort first, `limit:`
+    and `lookup:`, for rows other parts changed too). `["unrecorded"]` where the record kept none."""
     if kept is None:
-        return "unrecorded"
-    return next((name for name, found in now.items() if kept.get(name) != found),
-                next((name for name in kept if name not in now), "unrecorded"))
+        return ["unrecorded"]
+    return [name for name, found in now.items() if kept.get(name) != found] + [
+        name for name in kept if name not in now]
 
 
 SHARED_PARTS: dict[str, dict[str, str]] = {}
