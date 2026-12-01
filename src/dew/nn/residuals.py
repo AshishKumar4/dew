@@ -8,6 +8,8 @@ import enum
 
 from jax.ad_checkpoint import checkpoint_name
 
+from dew import _cache
+
 
 class Residual(enum.StrEnum):
     """A value a block names as it runs (`checkpoint_name`), each after the projection that
@@ -65,6 +67,35 @@ MEMORY_RESIDUALS = (Residual.MEMORY_CARRY, Residual.MEMORY_CHUNK)
 RESIDUALS = tuple(Residual)
 """Every name a block marks (`Residual`): a remat policy picks from these, a name off them a typo that would
 otherwise recompute silently."""
+GATHERED_WEIGHTS = 'gathered_weights'
+"""A layer's compute weight gathered whole from its shards where a product reads it (`sharding.on_shards`'
+`gathered` operands, `dew.nn.moe`'s expert banks), named on the gathered value itself. No `Residual`, so no
+remat policy names it: a step saves it only where its plan keeps gathered weights (`keeping_gathered`), the
+forward's copy read by the backward's recompute and products at the cost of holding every layer's across the
+step; otherwise the recompute gathers it again."""
+
+@contextlib.contextmanager
+def keeping_gathered(kept: bool = True):
+    """Trace the step inside with each layer's gathered weights kept for its backward or not
+    (`dew._cache.GATHERED`, which JAX keys its traces on): every block's remat saves them beside its rung's
+    names (`with_gathered`), a launch's product per shard gathering its weight in its map
+    (`dew.nn.kernels.projections.mapped_shards`) and the partitioner's reading its weight gathered whole
+    before it (`dew.nn.kernels.projections.held_whole`), each gathered value named (`GATHERED_WEIGHTS`)."""
+    with _cache.GATHERED(new_value=kept):
+        yield
+
+
+def keeps_gathered() -> bool:
+    """Whether the step traced keeps each layer's gathered weights for its backward (`keeping_gathered`)."""
+    return bool(_cache.GATHERED.value)
+
+
+def with_gathered(names) -> tuple[str, ...]:
+    """`names` a remat saves, with the gathered weights' where the step traced keeps them
+    (`keeps_gathered`)."""
+    return (*names, GATHERED_WEIGHTS) if keeps_gathered() else tuple(names)
+
+
 ATTENTION_CONTEXT_RESIDUALS = (*ATTENTION_RESIDUALS, Residual.CONTEXT)
 """An attention mixer's names, its projections and its context."""
 DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_RESIDUALS)

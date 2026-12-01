@@ -36,7 +36,7 @@ from dew.nn.precision import biased, float32_dot_general
 
 from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice, device_generation
-from .kernels.projections import kernel_path, mapped_shards, recipe_takes, shard_placement
+from .kernels.projections import held_whole, kernel_path, mapped_shards, recipe_takes, shard_placement
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .kernels.templates.gemm import launched_whole
 from .sharding import on_shards
@@ -299,8 +299,11 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
     # a Dense's is, and stays with the partitioner.
     widened = first.use_bias and _rounds_once(first, inputs, kernels[0], flat(operands.biases),
                                               flat(operands.stored))
-    shards = None if widened else mapped_shards(inputs, kernels, tuple(map(kernel_path, projections)),
-                                                inputs.dtype, first.precision)
+    paths = tuple(map(kernel_path, projections))
+    shards = None if widened else mapped_shards(inputs, kernels, paths, inputs.dtype, first.precision)
+    if shards is None:
+        # The partitioner's product, its kernels gathered whole before it where the step keeps them.
+        kernels = held_whole(inputs, kernels, paths)
 
     def taken(product):
         # One matrix product of the kernels side by side, as a Dense takes its own (`dense._biased`).
