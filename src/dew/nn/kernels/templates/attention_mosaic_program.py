@@ -1911,7 +1911,12 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
                                                                     shape[query_axis], keys_first=keys_first)
     ids = None
     if query_ids is not None and spans.key_ids is not None:
-        ids = query_ids, of_keys(spans.key_ids.at[row, keys])
+        # The keys' ids read where the step reads them, their first key tied to the step's queries
+        # (`lax.optimization_barrier`): a walk of resident keys (queries first) read them loop-invariant, and
+        # its compile held them, a register a column a thread, over every step (row 12844: the 4B's packed
+        # d256 backward at 255 registers spilled 68 bytes).
+        at, _ = lax.optimization_barrier((k_first, first))
+        ids = query_ids, of_keys(spans.key_ids.at[row, pl.ds(at, shape[key_axis])])
     return algebra.Coords(q_pos, k_pos, bounds, ids, draw, keys_first=keys_first, tile_keys=tile_keys,
                           drop_at=drop_at)
 
