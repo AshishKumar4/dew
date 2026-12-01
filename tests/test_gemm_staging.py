@@ -293,3 +293,48 @@ def test_an_a100_tile_at_two_consumers_takes_one_output_and_refuses_two():
             assert launch.candidate(ba, tile, target) == taken, hooks
             assert launch.legal(ba, tile, target) == taken, hooks
 
+
+def test_a_gmms_epilogue_side_tile_is_copied_before_its_walk_and_its_value_is_the_sides():
+    """An H100's `gmm` whose epilogue adds a side operand copies each tile's side tile before its walk
+    (`Family.loading`, from `issue`) and awaits it in its epilogue: the side's copy precedes the walk's
+    first product in the kernel's program, read in program order (each equation, then the programs within
+    it), its latency under the walk (M-NG-48d: a GH200's gated down dX spent 65% of its samples awaiting side
+    tiles loaded after its walk); interpreted, its value the product plus the side."""
+    from jax.extend import core as jcore
+
+    from dew.nn.kernels.templates.gemm import mosaic_gpu
+
+    def ordered(jaxpr):
+        for eqn in jaxpr.eqns:
+            yield eqn
+            for value in eqn.params.values():
+                for each in value if isinstance(value, (tuple, list)) else (value,):
+                    if isinstance(each, (jcore.Jaxpr, jcore.ClosedJaxpr)):
+                        yield from ordered(getattr(each, "jaxpr", each))
+
+    # Small integers: every product and sum exact, so the value is the product plus the side to the bit.
+    rng = np.random.default_rng(14443)
+    x = jnp.asarray(rng.integers(-2, 3, size=(256, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.integers(-2, 3, size=(1, 128, 192)), jnp.bfloat16)
+    side = jnp.asarray(rng.integers(-4, 5, size=(256, 192)), jnp.float32)
+    tile = tiling.Tiles(128, 64, 64, 2, 1, warpgroups=1, family="wgmma")
+
+    def added(x, w, side):
+        return mosaic_gpu.gmm(x, w, jnp.asarray([256], jnp.int32), tiles=tile, transpose_rhs=False,
+                              out_dtype=jnp.float32, multiprocessors=2, dense=True, interpret=True,
+                              epilogue=lambda acc, s: acc + s, epilogue_operands=(side,),
+                              epilogue_axes=(("rows", "columns"),))
+
+    with generation.assumed("sm90"):
+        program = jax.make_jaxpr(added)(x, w, side)
+        # An operand's shape, a ref's (the side in global memory) or an array's.
+        names = [(eqn.primitive.name, getattr(eqn.invars[0].aval, "shape", None) if eqn.invars else None)
+                 for eqn in ordered(program.jaxpr)]
+        copied = [at for at, (name, shape) in enumerate(names)
+                  if name == "copy_gmem_to_smem" and shape == side.shape]
+        # The walk's products: an interpreted wgmma bundle's a dot, a compiled one's a wgmma.
+        products = [at for at, (name, _) in enumerate(names) if name in ("wgmma", "dot_general")]
+        assert copied and products and copied[0] < products[0], (copied[:3], products[:3])
+        got = added(x, w, side)
+    want = jnp.dot(x.astype(jnp.float32), w[0].astype(jnp.float32)) + side
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
