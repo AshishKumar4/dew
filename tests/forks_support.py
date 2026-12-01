@@ -27,9 +27,10 @@ LAYOUTS = {
 }
 """Each layout's documents in the row's order (id, length), each id's parent id (0 for none), padding."""
 
-FORKED_SEEDS = 32
-"""Check 1's declared seeds for documents continuing another's memory and history against each one's row: at
-12, the one-token layout's parameter gradients, sums over a few tokens, were left unresolved over 60."""
+FORKED_SEEDS = 8
+"""Check 1's declared seeds for each user's outputs over forks against each document's own row: every user's,
+in every layout, sized 8 by `seeds_for` on armada. Each user's gradients declare their own
+(`gradient_seeds`), a fact of its arithmetic and layout."""
 
 FORKED_ROWS = 8
 """The rows a draw lays its layout out in, each its own draw: a parameter's gradient sums over every row's
@@ -37,11 +38,12 @@ tokens, where over the one-token layout's six alone Mamba-2's `A_log` was left u
 its draws' log ratios spread 0.71 (check 1 asks for larger inputs there, not more seeds)."""
 
 
-def assert_forks_as_own_rows(module, variables, width: int, layout: str, label: str, *,
+def assert_forks_as_own_rows(module, variables, width: int, layout: str, label: str, *, gradient_seeds: int,
                              rows: int = FORKED_ROWS) -> None:
     """`module` over `rows` rows `LAYOUTS[layout]` lays out gives each document's tokens, and the gradients
     of a drawn cotangent on them with respect to the row and the parameters, what its own row of its chain of
-    ancestors and itself gives (check 1); padding comes back zero."""
+    ancestors and itself gives (check 1, its outputs at `FORKED_SEEDS` and its gradients at the user's own
+    `gradient_seeds` for the layout); padding comes back zero."""
     placed, enters, padding = LAYOUTS[layout]
     documents = np.concatenate([*(np.full(length, number, np.int32) for number, length in placed),
                                 np.zeros(padding, np.int32)])
@@ -116,5 +118,5 @@ def assert_forks_as_own_rows(module, variables, width: int, layout: str, label: 
     assert_as_exact(outputs(forked), dew_path(outputs(apart)), draw, f"{label}, {layout}", seeds=FORKED_SEEDS,
                     truth_fn=outputs(truth, wide_variables["params"]))
     assert_as_exact(gradients(forked), dew_path(gradients(apart)), draw, f"{label}'s gradients, {layout}",
-                    seeds=FORKED_SEEDS, truth_fn=gradients(truth, wide_variables["params"]))
+                    seeds=gradient_seeds, truth_fn=gradients(truth, wide_variables["params"]))
     assert not np.any(np.asarray(outputs(forked)(*draw(0)))[:, ~valid])
