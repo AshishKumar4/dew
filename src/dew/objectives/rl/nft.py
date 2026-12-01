@@ -269,8 +269,8 @@ class NFTRollout(GroupedRollout):
                                           final_denoise=objective.final_denoise)
         return (latents, jnp.asarray(times)), images, spatial
 
-    def _training_rows(self, generated, context: Batch, spatial: Mapping[str, np.ndarray],
-                       rewards: np.ndarray, owned: slice | np.ndarray) -> Batch:
+    def _training_rows(self, generated, context: Batch, rewards: np.ndarray,
+                       owned: slice | np.ndarray) -> Batch:
         """This process's samples, their training times and their advantages."""
         latents, times = generated
         grouped = rewards.reshape(-1, self.groups)
@@ -282,20 +282,10 @@ class NFTRollout(GroupedRollout):
         if not np.isfinite(advantages).all():
             raise ValueError("DiffusionNFT's advantages must remain finite")
         local = np.asarray(latents)[owned]
-        prepared = {condition.field: jax.tree.map(lambda leaf: np.asarray(leaf)[owned],
-                                                 context[condition.field])
-                    for condition in self.objective.inputs.conditions.values()}
-        prepared.update({
-            "latents": local,
-            "timesteps": np.broadcast_to(np.asarray(times)[:self.train_steps],
-                                         (local.shape[0], self.train_steps)),
-            ADVANTAGES_KEY: advantages[owned],
-            REWARDS_KEY: rewards[owned],
-            VALID_ROWS: real[owned],
-        })
-        if spatial:
-            prepared["spatial"] = {name: np.asarray(value)[owned] for name, value in spatial.items()}
-        return prepared
+        return {"latents": local,
+                "timesteps": np.broadcast_to(np.asarray(times)[:self.train_steps],
+                                             (local.shape[0], self.train_steps)),
+                ADVANTAGES_KEY: advantages[owned], REWARDS_KEY: rewards[owned], VALID_ROWS: real[owned]}
 
 
 __all__ = ["DiffusionNFTObjective", "NFTRollout", "released_old_decay", "released_policy_loss"]

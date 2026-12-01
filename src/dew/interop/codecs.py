@@ -368,9 +368,11 @@ class SourceQuantization:
     read from its stored shape before any of its values (`dew.nn.kernels.formats.unstaged`). The one
     statement of a format's packing (row 11644)."""
 
-    def tensor_names(self, tensors: Mapping[str, Stored]) -> tuple[str, ...]:
-        """The names left once every quantized weight is decoded."""
-        names = self.names(tensors)
+    def tensor_names(self, tensors: Mapping[str, Stored], *,
+                     names: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        """The names left once every quantized weight (`names`, the format's `names` of `tensors`, which a
+        caller that holds them hands over) is decoded."""
+        names = self.names(tensors) if names is None else names
         stored = {partner for name in names for partner in self.partners(name)}
         return (tuple(name for name in tensors if name not in stored)
                 + tuple(name for name in names if name not in tensors))
@@ -382,14 +384,16 @@ class SourceQuantization:
         format's partners are defined only for the weights it quantizes."""
         return self.decode(tensors, name) if name in quantized else tensors[name]
 
-    def dequantize(self, tensors: Mapping[str, Stored], *,
+    def dequantize(self, tensors: Mapping[str, Stored], *, names: tuple[str, ...] | None = None,
                    param_dtype: str = "float32") -> dict[str, Stored]:
-        """Each quantized weight in the dtype `param_dtype` keeps it in, its parts dropped: decoded in
-        float32 and cast, or straight into that dtype where the format decodes so (`decode_kept`), under
-        `AUTO` in the dtype the format decodes to (MXFP4's bf16). `read` and `decode` give a weight's
-        float32 value; this gives its storage. Every other tensor passes through unchanged."""
+        """Each quantized weight (`names`, the format's `names` of `tensors`, which a caller that holds them
+        hands over) in the dtype `param_dtype` keeps it in, its parts dropped: decoded in float32 and cast,
+        or straight into that dtype where the format decodes so (`decode_kept`), under `AUTO` in the dtype
+        the format decodes to (MXFP4's bf16). `read` and `decode` give a weight's float32 value; this gives
+        its storage. Every other tensor passes through unchanged."""
         out = dict(tensors)
-        names = self.names(tensors)
+        names = self.names(tensors) if names is None else names
+        quantized = frozenset(names)
         for name in names:
             out[name] = (checkpoint_array(self.decode(tensors, name), param_dtype) if self.decode_kept is None
                          else self.decode_kept(tensors, name, param_dtype))
@@ -398,7 +402,7 @@ class SourceQuantization:
                 out.pop(partner, None)
         # Each format finds its weights by their scales, so a weight that lost its
         # scale would load its codes as values; a dense weight is never stored so.
-        lost = [name for name, tensor in out.items() if name not in names and _encoded(name, tensor)]
+        lost = [name for name, tensor in out.items() if name not in quantized and _encoded(name, tensor)]
         if lost:
             raise ValueError(f"{', '.join(lost)} arrive encoded and the checkpoint holds no scale for them")
         return out

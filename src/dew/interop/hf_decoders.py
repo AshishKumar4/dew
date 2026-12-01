@@ -29,7 +29,7 @@ import operator
 import os
 import re
 import tempfile
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from types import MappingProxyType
@@ -824,11 +824,16 @@ def _wrapper_sources(names: Collection[str], read: Callable[[str], Stored], reco
     The table retains names, not decoded arrays, so read can be a codec accessor. A name of a component
     Dew has no port of refuses the whole load (`refuse_unported`).
     """
+    return _sourced([(name, *wrapper_route(name, record)) for name in names], read, record, checked)
+
+
+def _sourced(routed: Iterable[tuple[str, str, str]], read: Callable[[str], Stored], record,
+             checked: Checked) -> tuple[dict[str, dict[str, str]], tuple[tuple[str, str], ...]]:
+    """`_wrapper_sources` over names already routed, each `(name, group, local)` (`wrapper_route`)."""
     sources: dict[str, dict[str, str]] = {name: {} for name in (
         "language_model", "tower", "projector", "audio_tower", "audio_projector")}
     aliases: list[tuple[str, str]] = []
-    for name in names:
-        group, local = wrapper_route(name, record)
+    for name, group, local in routed:
         if group == "unported":
             refuse_unported(record)
         previous = sources[group].get(local)
@@ -958,18 +963,29 @@ def language_model_names(names: Collection[str], read: Callable[[str], Stored], 
     name of it (`wrapper_route`). The media towers' names are not among them, nor read, nor a bundle's
     decoder tensors that serve its media alone (`DecoderFamily.wrapper_media_suffixes`): only the
     language model's spellings of one tensor are compared."""
-    own = [name for name in names if language_reads(name, record)]
-    return _wrapper_sources(own, read, record, checked)[0]["language_model"]
+    # Each name routed once, its language model's local name read off that route, every name routed (an
+    # unknown one refused) before any payload is read.
+    own = [(name, "language_model", local) for name in names
+           if (local := _language_local(name, record)) is not None]
+    return _sourced(own, read, record, checked)[0]["language_model"]
 
 
 def language_reads(name: str, record: WrapperFields) -> bool:
-    """Whether a wrapper's language model reads its tensor `name`: one it routes to the language model
-    (`wrapper_route`) that serves no media alone (a bundle's `DecoderFamily.wrapper_media_suffixes`). The
-    one owner of that line, which a wrapper's language model reads by (`language_model_names`) and a
-    bundle's language model alone keeps the rest by (`bundle_media`)."""
+    """Whether a wrapper's language model reads its tensor `name` (`_language_local`), which a bundle's
+    language model alone keeps the rest by (`bundle_media`)."""
+    return _language_local(name, record) is not None
+
+
+def _language_local(name: str, record: WrapperFields) -> str | None:
+    """The language model's own name of a wrapper's tensor `name` where it reads it: one it routes to the
+    language model (`wrapper_route`) that serves no media alone (a bundle's
+    `DecoderFamily.wrapper_media_suffixes`); None where it does not. The one owner of that line, which a
+    wrapper's language model reads by (`language_model_names`) and a bundle's language model alone keeps
+    the rest by (`language_reads`)."""
     bundled = _bundled(record["model_type"])
     media = () if bundled is None else bundled.wrapper_media_suffixes
-    return wrapper_route(name, record)[0] == "language_model" and not name.endswith(media)
+    group, local = wrapper_route(name, record)
+    return local if group == "language_model" and not name.endswith(media) else None
 
 
 def _text_aliases(names: Collection[str], read: Callable[[str], Stored], config,

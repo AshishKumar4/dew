@@ -11,7 +11,7 @@ import jax
 import numpy as np
 
 from dew.interop import hf_decoders as decoders, unread
-from dew.interop.codecs import SourceQuantization, source_quantization
+from dew.interop.codecs import SourceQuantization
 from dew.interop.safetensors_io import tensor_specs
 
 
@@ -47,7 +47,8 @@ def weight_records(codec: SourceQuantization, tensors: Mapping[str, unread.Store
         None if decoded is None else str(np.dtype(decoded[name].dtype))) for name in names}
 
 
-def decoded_weights(tensors: Mapping[str, unread.Stored], config: Mapping[str, object], param_dtype: str, *,
+def decoded_weights(tensors: Mapping[str, unread.Stored], config: Mapping[str, object],
+                    quantization: SourceQuantization | None, param_dtype: str, *,
                     media: bool) -> tuple[Mapping[str, unread.Stored], dict[str, QuantizedWeight], str | None,
                                           decoders.Checked]:
     """The tensors with a quantized source's weights decoded, and what `save`
@@ -55,18 +56,18 @@ def decoded_weights(tensors: Mapping[str, unread.Stored], config: Mapping[str, o
     its stored tensors, its grid and the dtype it was decoded into) and the
     scales' dtype; and the spellings checked equal before a narrowing cast,
     which the readers then take as equal (`decoders.Checked`). `media` is
-    whether the loader reads the source as a media wrapper (`media_wrapper`)."""
-    quantization = source_quantization(config)
+    whether the loader reads the source as a media wrapper (`media_wrapper`), and `quantization` the
+    source's (`source_quantization`), None for a source of none."""
     if quantization is None:
         return tensors, {}, None, decoders.NOTHING_CHECKED
     names, scale_dtype = quantization.names(tensors), quantization.scale_dtype(tensors)
     aliases: tuple[tuple[str, str], ...] = ()
     if param_dtype != "float32":
         aliases = decoders.validate_source_aliases(
-            quantization.tensor_names(tensors), partial(quantization.read, tensors, set(names)),
-            config, media=media)
+            quantization.tensor_names(tensors, names=names),
+            partial(quantization.read, tensors, frozenset(names)), config, media=media)
     # A new mapping: the source's own still holds the stored parts and grid each record states.
-    decoded = quantization.dequantize(tensors, param_dtype=param_dtype)
+    decoded = quantization.dequantize(tensors, names=names, param_dtype=param_dtype)
     quantized = weight_records(quantization, tensors, names, decoded)
     _share_quantized_aliases(decoded, aliases, names)
     return decoded, quantized, scale_dtype, decoders.checked_groups(aliases)
