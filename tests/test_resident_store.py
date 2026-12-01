@@ -21,6 +21,10 @@ from dew.inference.serving import Server
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.sampling import Sampling
 
+pytestmark = pytest.mark.usefixtures("scanned_stacks")
+"""A task's resident store holds its runs as the scan reads them, which a stack under
+`layer_scan="scanned"` does (`scanned_stacks`), every layer unrolled the default (row 4074)."""
+
 
 def periodic_hybrid_model(vocab_size: int = VOCAB, width: int = 16) -> CausalTransformer:
     """`LM_HYBRID`'s pattern at toy size, two periods of three gated delta nets to an attention layer, which
@@ -529,6 +533,27 @@ RELOADED = {"beside-frozen": (mixed_store, "scanned", False),
             "two-stages-plain": (pipelined_store, "plain", True)}
 """A served store's layout, the stack choice its server is made under, and whether the weights it reloads
 arrive held as the served ones are (a pipelined fit's snapshot) rather than a layer at a time."""
+
+
+@pytest.mark.parametrize(("written", "read"), [("scanned", "plain"), ("plain", "scanned")])
+def test_a_pipelined_store_is_read_as_its_writer_stacked_it_whatever_its_reader_runs(written, read):
+    """A store a pipeline over two stages stacked by stage under one stack choice, `stages/layers_0_1` as a
+    scanned writer holds a stage's two layers and a layer each as an unrolled one does, served off its
+    stage mesh under the other, draws what a task over the same weights a layer at a time draws: its runs
+    are read from its own keys, never from the reader's choice (train 1554's review, F1: a plain reader cut a
+    scanned writer's `stages/layers_0_1` into layers the store does not hold)."""
+    from dew.nn.kernels import generation
+
+    model = attention_stack()
+    variables = jax.device_get(nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))))
+    with generation.chosen(layer_scan=written):
+        held = pipelined_store(model, variables)
+    sampling = Sampling(temperature=0, eos_token_ids=EOS)
+    with generation.chosen(layer_scan=read):
+        stacked = TextGeneration(model, held, RunProcessor(Digits()), sampling=sampling)
+        layered = TextGeneration(model, variables, RunProcessor(Digits()), sampling=sampling)
+        for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
+            assert_same_draws(stacked(prompt, budget, key=index), layered(prompt, budget, key=index))
 
 
 @pytest.mark.parametrize("case", RELOADED)

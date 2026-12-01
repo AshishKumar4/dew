@@ -700,6 +700,7 @@ class LayerwiseSgd(OptimizerSpec):
         return optax.sgd
 
 
+@pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("name", [*STAGE_LOCAL, "uneven", *WHOLE])
 def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trains(name):
@@ -738,6 +739,7 @@ def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trai
         assert run.plan["layers_whole_for"]
 
 
+@pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=8)
 def test_a_layer_wise_build_its_objective_wraps_is_read_as_any_transformation():
     """A Muon a layer-wise config built, which the run's objective wraps in a transformation of its own

@@ -261,10 +261,14 @@ def test_a_finer_split_frees_its_rows_share_beside_what_the_place_drops():
 def test_a_heads_tile_holds_what_its_route_holds():
     """A head tiled unfused holds a tile of its tokens by its columns' width over its chunks; fused, a chunk
     of its tokens over every column it scores, its whole logits' bytes a logit (4 at float32, 8 at
-    float64, never fewer than float32's: a tile forms them so); a fused head whose whole head's columns
-    were a split of what it scores, its tokens then its group's gathered, is priced by none. A head scoring
-    fewer columns than its table's rows (Inkling 2's 200058 of 201024, `output_vocab`) is priced at those
-    columns (train 1406)."""
+    float64, never fewer than float32's: a tile forms them so). Where its backward's exact float32 products
+    take the logits' cotangent in bf16 parts (`cotangent_operand_bytes`: a float32 model at its default
+    precision, three parts, 12 bytes a logit), an unfused tile holds them beside its logits and a fused
+    chunk in their place (#5015: 16 and 12 bytes a logit at each route's peak); a head whose product rounds
+    its operands to bf16 (`rounds_to_bf16`) or float64 logits take none. A fused head whose whole head's
+    columns were a split of what it scores, its tokens then its group's gathered, is priced by none. A head
+    scoring fewer columns than its table's rows (Inkling 2's 200058 of 201024, `output_vocab`) is priced at
+    those columns (train 1406)."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
 
@@ -273,16 +277,21 @@ def test_a_heads_tile_holds_what_its_route_holds():
                                   mlp_features=16, max_seq_len=8, **options)
         return LMObjective(model, seq_len=8, head_chunks=16)
 
+    # The bf16 algorithm stated, as a bf16 model's head takes it at the default precision where bf16 dots run
+    # (`operand_precision`: an H100's), whatever this host runs.
     whole = objective()
-    assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=False, itemsize=4) == 4 * 1024 * 4096
-    assert whole.tiled_logits((4096, 32768), (1024, 8192), fused=False, itemsize=4) == 4 * 1024 * 2048
-    assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=4) == 4 * 1024 * 65536
+    rounded = objective(dtype=jnp.bfloat16, precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
+    assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=False, itemsize=4) == (4 + 12) * 1024 * 4096
+    assert whole.tiled_logits((4096, 32768), (1024, 8192), fused=False, itemsize=4) == (4 + 12) * 1024 * 2048
+    assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=4) == 12 * 1024 * 65536
     assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=8) == 8 * 1024 * 65536
+    assert rounded.tiled_logits((4096, 65536), (1024, 8192), fused=False, itemsize=4) == 4 * 1024 * 4096
+    assert rounded.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=4) == 4 * 1024 * 65536
     # A tile's logits at least float32's, whatever the whole head held (a single GPU's bf16 logits).
-    assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=False, itemsize=2) == 4 * 1024 * 4096
+    assert rounded.tiled_logits((4096, 65536), (1024, 8192), fused=False, itemsize=2) == 4 * 1024 * 4096
     assert whole.tiled_logits((4096, 32768), (1024, 8192), fused=True, itemsize=4) is None
     scoring = objective(output_vocab=65000)
-    assert scoring.tiled_logits((4096, 65000), (1024, 8192), fused=True, itemsize=4) == 4 * 1024 * 65000
+    assert scoring.tiled_logits((4096, 65000), (1024, 8192), fused=True, itemsize=4) == 12 * 1024 * 65000
     assert scoring.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=4) is None
 
 
