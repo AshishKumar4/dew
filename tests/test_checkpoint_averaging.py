@@ -105,6 +105,46 @@ def test_a_lora_run_and_a_fine_tune_average_their_effective_weights_as_float64_d
 
 
 @attending("xla")
+@pytest.mark.mesh(devices=2)
+def test_a_runs_variables_read_onto_the_host_where_jax_opened_no_cpu_backend_and_placed_from_there(
+        tmp_path, monkeypatch):
+    """A process whose JAX opened no CPU backend (`JAX_PLATFORMS=cuda`) reads a run's variables onto the
+    host as the placed read gives them: its first layer frozen (in the store), its average decoded from its
+    byte planes, its parameters cast to bfloat16 from their stored float32; its frozen collection alone,
+    its parameters unread; and the part of it a reader names. Its uncast host arrays, placed over two fsdp
+    shards cast to bfloat16 (`Checkpoints.placed`), land as the placed read of the step lands on that mesh
+    (row 14338's review: the read went through a CPU device such a process lacks)."""
+    run = trained(tmp_path / "run", 2, adapted=False, ema_decay=0.5, frozen=True)
+    checkpoints = Checkpoints(run)
+    opened = jax.local_devices
+
+    def local_devices(*args, backend=None, **kwargs):
+        if backend == "cpu":
+            raise RuntimeError("Unknown backend cpu")
+        return opened(*args, backend=backend, **kwargs)
+
+    part = ("frozen", "layers_0", "mlp")
+    for asked in ({"ema": True, "param_dtype": jnp.bfloat16}, {"ema": False, "unread": (("params",),)},
+                  {"ema": False, "unread": (part,)}):
+        read = checkpoints.variables(**asked)
+        with monkeypatch.context() as patched:
+            patched.setattr(jax, "local_devices", local_devices)
+            host = checkpoints.variables(**asked, on_host=True)
+        assert jax.tree.structure(host) == jax.tree.structure(read), asked
+        for leaf, own in zip(jax.tree.leaves(host), jax.tree.leaves(read), strict=True):
+            assert isinstance(leaf, np.ndarray) and leaf.dtype == own.dtype, (asked, leaf.dtype, own.dtype)
+            np.testing.assert_array_equal(leaf, np.asarray(own))
+    fsdp = MeshSpec(fsdp=2)
+    uncast = checkpoints.variables(ema=True, on_host=True)
+    assert {leaf.dtype for leaf in jax.tree.leaves(uncast["params"])} == {np.dtype(np.float32)}
+    placed = checkpoints.placed(None, uncast, mesh=fsdp, param_dtype=jnp.bfloat16)
+    read = checkpoints.variables(ema=True, mesh=fsdp, param_dtype=jnp.bfloat16)
+    for leaf, own in zip(jax.tree.leaves(placed), jax.tree.leaves(read), strict=True):
+        assert leaf.sharding == own.sharding and leaf.dtype == own.dtype, (leaf.sharding, own.sharding)
+        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(own))
+
+
+@attending("xla")
 @pytest.mark.parametrize("mesh", [None, pytest.param(STAGED, marks=pytest.mark.mesh(devices=8))],
                          ids=["data", "stages"])
 def test_runs_that_agree_average_to_their_own_weights_and_a_runs_average_is_read_where_it_keeps_one(
