@@ -84,6 +84,30 @@ def test_epilogue_registers_follow_last_uses_across_a_nested_hook():
     assert serial == price(jnp.sin)[0] == required(jnp.float32, jnp.float32)
     assert parallel == required(jnp.float32, *([jnp.bfloat16] * 5)) > serial
 
+    def by_tile(x):
+        return jax.lax.cond(x.shape[0] == rows, jnp.sin, branched, x)
+
+    assert price(by_tile)[0] == serial
+
+    def only_first(x, choose):
+        return jax.lax.cond(choose > 0, lambda y: (jnp.sin(y), branched(y)),
+                            lambda y: (jnp.cos(y), y), x)[0]
+
+    plan = attention_mosaic_program.forward_block_plan(width, None, jnp.bfloat16, has_output_mod=True,
+                training=False, output=(only_first, (template.Kind.HEAD,), ("float32",)), rows=rows)
+    assert registers._epilogue_registers(family, carried, rows, width, jnp.bfloat16,
+                                         residuals=False, plan=plan) == serial
+
+    # The [Q,1] positions survive the helper's peak until the final addition.
+    def prologue(q, positions):
+        outer = positions.astype(jnp.float32)
+        return siblings(q.astype(jnp.bfloat16)) + outer
+
+    actual = registers.prologue_registers(family, rows, width, jnp.float32, prologue, (), ())
+    expected = resources.live_registers(family, [], [(rows, width, jnp.bfloat16)] * 5
+                                                  + [(rows, 1, jnp.float32)])
+    assert actual == expected
+
 
 def _wide(queries: int, width: int):
     """A draw of a causal call's query, key and value `width` wide and a bf16 gate."""
