@@ -1492,18 +1492,25 @@ class Mma(MmaIssuer, CpAsync):
         piece its own banks, one pass (row 5271: the A100's dense kernel gradient's 4x cuBLAS's bank
         conflicts, FS-DW-NCU2)."""
         rows, columns = shape
-        itemsize = jnp.dtype(dtype).itemsize
-        stagings = [swizzle for swizzle in (swizzling.SWIZZLE_BYTES, 64, swizzling.NARROWEST_SWIZZLE_BYTES)
-                    if (columns * itemsize) % swizzle == 0 and rows % swizzling.TILE_ROWS == 0]
-        stagings.append(swizzling.UNSWIZZLED)
+        return _stored_swizzle(rows, columns, jnp.dtype(dtype).itemsize)
 
-        def passes(swizzle: int) -> int:
-            return sum(swizzling.wavefronts(
-                [swizzling.staged_address(slab + lane // 4, (block + 2 * (lane % 4)) * itemsize,
-                                          columns * itemsize, swizzle) for lane in range(32)], 2 * itemsize)
-                for slab in range(0, rows, swizzling.TILE_ROWS) for block in range(0, columns, 8))
 
-        return min(stagings, key=lambda swizzle: (passes(swizzle), -swizzle))
+@functools.cache
+def _stored_swizzle(rows: int, columns: int, itemsize: int) -> int:
+    """`Mma.stored_swizzle` of a `rows` x `columns` tile of `itemsize`-byte elements, once a tile's shape: a
+    derivation asks it of the same few tiles at every candidate (an sm80 GEMM's derivation spent 33 of its
+    42 s here, 20.9M staged addresses: GEMM's profile of a compile-gate cell, probe/gemm-52a)."""
+    stagings = [swizzle for swizzle in (swizzling.SWIZZLE_BYTES, 64, swizzling.NARROWEST_SWIZZLE_BYTES)
+                if (columns * itemsize) % swizzle == 0 and rows % swizzling.TILE_ROWS == 0]
+    stagings.append(swizzling.UNSWIZZLED)
+
+    def passes(swizzle: int) -> int:
+        return sum(swizzling.wavefronts(
+            [swizzling.staged_address(slab + lane // 4, (block + 2 * (lane % 4)) * itemsize,
+                                      columns * itemsize, swizzle) for lane in range(32)], 2 * itemsize)
+            for slab in range(0, rows, swizzling.TILE_ROWS) for block in range(0, columns, 8))
+
+    return min(stagings, key=lambda swizzle: (passes(swizzle), -swizzle))
 
 
 def _dispatched(segments: tuple) -> Callable:

@@ -426,6 +426,51 @@ def test_a_buffer_one_role_reads_takes_none_of_anothers_reads(copied, whole):
     assert emission.launch_work(kernel, Stated(steps=2)).l2_bytes == 0
 
 
+def _three_or_given(role, given):
+    """Three trips for the first warpgroup, a branch its place decides; its count, `given`, for any other."""
+    return lax.cond(role == 0, lambda count: jnp.int32(3), lambda count: count, given)
+
+
+@pytest.mark.parametrize(("trips", "readers", "reread"), [
+    (lambda role, given: jnp.where(role == 0, 1, 3), 1, 0),
+    (_three_or_given, 1, 1024),
+    (lambda role, given: given + 2 * role, 1, 0),
+    (lambda role, given: given, 2, 1536),
+], ids=["one step of four", "three steps proven beside its data's", "steps its data decides",
+        "both reading alike"])
+def test_a_buffer_its_roles_read_is_reread_as_far_as_their_proven_steps_entail(trips, readers, reread):
+    """Two warpgroups walking four steps together, the first `readers` of them copying a 512-byte row each
+    step, the trips of each given by its range (a count read from an input, `given`, where its data decides
+    them). The first walking one step and the second three: the row read once, no reread (Train 1536's
+    review, F1: an equal split read it twice, 512 bytes past it). The first proven to walk three, the
+    second its data's one: the row read three times at least, 1,024 bytes past it. Each walking steps its
+    data decides (one and three, its count one): no split is proven, so no reread is charged that some split
+    does not make. Both reading alike: four reads however the steps split, 1,536 bytes past it."""
+    row, counted = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.int32)
+
+    def body(source, counts, out, staged, held, barriers, given):
+        role = lax.axis_index("wg")
+        # The counts copied once, by the first, every role awaiting them; each reader its own row and barrier,
+        # the first alone storing its row.
+        pl.when(role == 0)(lambda: plgpu.copy_gmem_to_smem(counts, held, given))
+        plgpu.barrier_wait(given)
+
+        def step(index, carry):
+            mosaic.step_index(index)
+            pl.when(role < readers)(lambda: _read(source, staged.at[role], barriers.at[role]))
+            return carry
+
+        lax.fori_loop(0, trips(role, held[0]), step, 0)
+        pl.when(role == 0)(lambda: _stored(staged.at[0], out))
+
+    launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((2, 128), jnp.float32), plgpu.SMEM((4,), jnp.int32),
+                                         plgpu.Barrier(num_barriers=2), plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row, counted).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=4)).l2_bytes == reread
+
+
 def test_a_launch_stating_no_bytes_moves_its_blocked_buffers_whole_and_an_aliased_one_once():
     """A call of two programs, each a 4 KiB block of a 8 KiB input and output (`BlockSpec`), stating no
     bytes, moves both whole, 16 KiB, not a program's blocks (the review of k01-86); its output aliased to its
