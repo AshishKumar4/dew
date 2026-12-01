@@ -1478,7 +1478,8 @@ def selective_decay(step, rate, kept=None):
     decay (`dt = 3 2^126` with `A = -2^-126` is `exp(-3)`, mamba1b's review). Natural `exp`, not `exp2` of
     `dt A log2(e)`, whose rounded argument put a decay the same at every token 2.3 times the recurrence's
     distance from float64 where `exp2` is exact (JAX 0.12.1.post4's CPU, train 1533); a Mosaic GPU kernel
-    lowers both to the hardware's `ex2.approx` of `x log2(e)` alike."""
+    compiled with approx_math lowers both to the hardware's `ex2.approx` of `x log2(e)` alike, and one without
+    to libdevice's expf (`selective.Scan.approx_math`: a forked call's, row 14282)."""
     decay = jnp.exp(jnp.multiply(step, rate))
     return decay if kept is None else decay * kept
 

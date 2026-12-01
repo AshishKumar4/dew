@@ -333,7 +333,7 @@ def upstream_block(named: dict[str, str], starts, operands: list[dict],
 def _upstream(named: dict[str, str], block: int, *, first: int = 0):
     """The upstream's own computation of `named`'s cell at its dtype (`upstream_support.upstream_arm`,
     `upstream_block`) on the cell's draws, read back a draw at a time, the same tree as the cell's own step,
-    up to `UPSTREAM_SEEDS` past `first`."""
+    up to `UPSTREAM_SEEDS` past `first`, and the cell's draw through it: `(arm, drawn)`."""
     starts = _starts(named)
 
     def run_block(drawn):
@@ -380,14 +380,14 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS, *, wi
     if _held_to_a_recording(upstream, site):
         _on_par_recorded(named, step, with_gradients(truth), upstream, seeds)
         return
-    held_to = jax.jit(with_gradients(truth)) if upstream is None else _upstream(named, (1 + REDRAW) * seeds)
+    held_to, drawn = ((jax.jit(with_gradients(truth)), functools.partial(_drawn, named)) if upstream is None
+                      else _upstream(named, (1 + REDRAW) * seeds))
     if run and named["kernel"] != "xla" and (distance := against_the_portable_math(
             site, _step(named, named["kernel"]), _step(named, "xla"),
             functools.partial(_drawn, named), with_gradients(truth), FEWEST_SEEDS)) is not None:
         print(f"{site} under the {generation.numerics().forms} forms, its distance against Dew's "
               f"own chunk math's: {distance}", flush=True)
-    assert_as_exact(step, held_to, functools.partial(_drawn, named), site, seeds=seeds,
-                    truth_fn=with_gradients(truth))
+    assert_as_exact(step, held_to, drawn, site, seeds=seeds, truth_fn=with_gradients(truth))
 
 
 def _truth(case: dict[str, str]):

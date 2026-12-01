@@ -2352,10 +2352,10 @@ def _tpu_specs(documents, rows, heads):
 class SelectiveCase:
     """A selective scan (Mamba's, `dew.nn.mixers.mamba.selective_scan`) as its selector reads it
     (`SELECTIVE`): whether a shard_map that checks varying axes holds its operands, its operands' dtype and
-    its states' rows' (B's and C's, which stream each in its own), its tokens, channels and states, whether
-    the run's forms are the fast ones (its template forms its products whole in fp32 whatever the run's
-    precision) and its device's instruction family (None off a GPU); the forward and the training step
-    route alike."""
+    its states' rows' (B's and C's, which the forward stages in `selective.STAGED`), its tokens, channels and
+    states, whether the run's forms are the fast ones (its template forms its products whole in fp32
+    whatever the run's precision) and its device's instruction family (None off a GPU); the forward and the
+    training step route alike."""
 
     varying: bool
     dtype: np.dtype
@@ -2380,12 +2380,15 @@ SELECTIVE_STATES = 16
 registers (its rates, cotangents and the rates' gradients): its backward at Mamba's 16, 125 registers a
 thread on an H100 (sel-ptxas2-sm90 at e3b43f7d6)."""
 
+TEMPLATE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
+"""The operand dtypes the selective template takes: its operands' and B's and C's alike."""
+
 SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
     Requirement('varying', lambda case: not case.varying, _VARYING, row='ledger 822'),
     Requirement('gpu', lambda case: case.family is not None,
                 "no GPU of an instruction family the template's bundles cover: off one the template "
                 "interprets, as the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
-    Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16, jnp.float32),
+    Requirement('dtype', lambda case: case.dtype in TEMPLATE_DTYPES,
                 lambda case: f"{case.dtype} operands; the template takes 16-bit and fp32 ones", row=INHERENT),
     Requirement('channels', lambda case: case.channels % block_scan.THREADS == 0,
                 lambda case: f"{case.channels} channels, no whole number of the template's blocks of "
@@ -2393,11 +2396,13 @@ SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
     Requirement('states', lambda case: case.states <= SELECTIVE_STATES,
                 lambda case: f"{case.states} states, past the {SELECTIVE_STATES} a thread's registers hold "
                              "three times", row='ledger 1300'),
+    Requirement('state dtypes', lambda case: all(dtype in TEMPLATE_DTYPES for dtype in case.state_dtypes),
+                lambda case: f"B's and C's {case.state_dtypes}, not {TEMPLATE_DTYPES}", row=INHERENT),
     Requirement('state rows',
-                lambda case: all(copies.whole_rows(case.states, dtype) for dtype in case.state_dtypes),
-                lambda case: f"{case.states} states of B's and C's {case.state_dtypes}, a row of no whole "
-                             f"number of a bulk copy's {copies.ROW_BYTES} bytes, which its streams copy "
-                             "unpadded",
+                lambda case: copies.whole_rows(case.states, _selective().STAGED),
+                lambda case: f"{case.states} states, B's and C's rows as the forward stages them "
+                             f"({_selective().STAGED}) no whole number of a bulk copy's {copies.ROW_BYTES} "
+                             "bytes, which its streams copy unpadded",
                 row='ledger 1300'),
     Requirement('tokens', lambda case: case.length >= _selective().CHUNK,
                 lambda case: f"{case.length} tokens, fewer than a chunk of {_selective().CHUNK}: a decode "
