@@ -666,7 +666,7 @@
 "tests/test_attention_route.py::test_a_call_named_onto_the_template_lowers_for_a_gpu[fp32-128-causal-inference-fast]",
 "tests/test_attention_route.py::test_a_call_named_onto_the_template_lowers_for_a_gpu[fp32-128-causal-training-fast]",
 "tests/test_attention_route.py::test_a_call_named_onto_the_template_lowers_for_a_gpu[fp32-128-full-training-accurate]",
-"tests/test_attention_route.py::test_a_call_named_onto_the_template_lowers_for_a_gpu[fp32-64-full-inference-accurate]",
+"tests/test_attention_route.py::test_a_call_named_onto_the_template_lowers_for_a_gpu[fp32-64-full-inference-fast]",
 "tests/test_attention_route.py::test_a_call_named_onto_the_template_lowers_for_a_gpu[fp32-64-full-training-accurate]",
 "tests/test_attention_route.py::test_a_call_named_onto_the_template_lowers_for_a_gpu[fp32-64-full-training-fast]",
 "tests/test_attention_route.py::test_a_call_no_triton_config_fits_lowers_on_another_mainloop[sm120]",
@@ -677,8 +677,8 @@
 "tests/test_attention_route.py::test_a_named_template_route_is_on_par_with_the_reference_path_forward_and_backward[cache-call-valid-float32]",
 "tests/test_attention_route.py::test_a_named_template_route_is_on_par_with_the_reference_path_forward_and_backward[packed-documents-float32]",
 "tests/test_attention_route.py::test_a_routes_score_gradient_past_the_format_has_a_finite_tangent",
-"tests/test_attention_route.py::test_a_template_call_filling_its_masked_logits_is_on_par_with_the_portable_path[jax-nn-plain]",
-"tests/test_attention_route.py::test_bare_attention_route_supports_jvp_and_higher_order_with_hooks",
+"tests/test_attention_route.py::test_a_value_given_as_its_keys_leading_columns_is_the_slice_on_every_route",
+"tests/test_attention_route.py::test_backward_route_declines_and_runs_with_its_rounded_flag",
 "tests/test_attention_route.py::test_partly_split_key_heads_keep_the_kernel_contract_on_a_tensor_and_expert_mesh[eight-key-heads]",
 "tests/test_attention_route.py::test_the_accurate_form_is_one_option_away"
 ],
@@ -802,8 +802,8 @@
 "tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[a100-tile-step-128x64]",
 "tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[b200-bf16-forward-32x32]",
 "tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[b200-fp32-forward-64x128]",
-"tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[b200-temperature-forward-64x64]",
-"tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[h100-fp32-step-128x64]",
+"tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[b200-temperature-step-64x128]",
+"tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[h100-fp32-step-32x32]",
 "tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[rtx5090-bf16-step-64x64]",
 "tests/test_attention_triton.py::test_an_fp32_training_step_at_its_own_configs_compiles_within_an_a100s_block[64]",
 "tests/test_attention_triton.py::test_an_output_hook_of_the_call_s_own_width_keys_and_runs",
@@ -1552,22 +1552,19 @@
 "tests/test_decoder_export.py::test_standalone_glm5_export_preserves_native_and_source_computation[dense]"
 ],
 "tests/test_decoder_remat.py": [
+"tests/test_decoder_remat.py::test_a_recomputed_steps_model_flops_are_its_unrecomputed_steps[scanned]",
 "tests/test_decoder_remat.py::test_checkpoint_resumes_with_remat_switched[full]",
 "tests/test_decoder_remat.py::test_named_policies_train_the_same_model_as_full[False-minimal_with_scan_and_conv]",
-"tests/test_decoder_remat.py::test_named_policies_train_the_same_model_as_full[False-save_qkv_proj]",
-"tests/test_decoder_remat.py::test_recomputed_blocks_train_the_same_model[altup-False]",
+"tests/test_decoder_remat.py::test_named_policies_train_the_same_model_as_full[True-minimal_with_scan_and_conv]",
 "tests/test_decoder_remat.py::test_recomputed_blocks_train_the_same_model[dense-False]",
-"tests/test_decoder_remat.py::test_recomputed_blocks_train_the_same_model[dense-True]",
-"tests/test_decoder_remat.py::test_recomputed_blocks_train_the_same_model[shared-False]",
+"tests/test_decoder_remat.py::test_recomputed_blocks_train_the_same_model[mla-False]",
 "tests/test_decoder_remat.py::test_recomputed_blocks_train_the_same_model[shared-True]",
 "tests/test_decoder_remat.py::test_recomputed_blocks_train_the_same_model[sparse-False]",
 "tests/test_decoder_remat.py::test_recomputed_blocks_train_the_same_model[sparse-True]",
 "tests/test_decoder_remat.py::test_recomputed_pipeline_preserves_updates_and_sown_values[False-dense]",
 "tests/test_decoder_remat.py::test_recomputed_pipeline_preserves_updates_and_sown_values[False-sparse]",
 "tests/test_decoder_remat.py::test_recomputed_pipeline_preserves_updates_and_sown_values[True-dense]",
-"tests/test_decoder_remat.py::test_recomputed_pipeline_preserves_updates_and_sown_values[True-sparse]",
-"tests/test_decoder_remat.py::test_remat_prefills_and_appends_the_same_cache[False-dense]",
-"tests/test_decoder_remat.py::test_remat_prefills_and_appends_the_same_cache[True-dense]"
+"tests/test_decoder_remat.py::test_remat_prefills_and_appends_the_same_cache[False-altup]"
 ],
 "tests/test_deepest_rings.py": [
 "tests/test_deepest_rings.py::test_a_launch_at_its_deepest_ring_compiles_within_its_resources[attention backward 64-sm80]",
@@ -2204,7 +2201,7 @@
 "tests/test_host_training.py::test_a_fit_that_streams_over_its_device_plans_search_keeps_none_of_what_that_search_compiled",
 "tests/test_host_training.py::test_a_fit_whose_device_plan_no_datasheet_prices_keeps_it_compiling_no_streamed_step",
 "tests/test_host_training.py::test_a_fit_whose_devices_hold_neither_step_searches_the_devices_once_before_placing",
-"tests/test_host_training.py::test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone",
+"tests/test_host_training.py::test_a_fresh_fit_choosing_its_layout_traces_its_loss_once",
 "tests/test_host_training.py::test_a_host_startups_ledger_holds_its_own_compiles_and_no_other_threads",
 "tests/test_host_training.py::test_a_host_step_lowers_for_a_gpu_here_compiling_nothing",
 "tests/test_host_training.py::test_a_host_step_read_in_a_stated_split_is_on_par_with_the_devices_split_step",
@@ -2543,9 +2540,9 @@
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[attention-a routes training step is on par: sm80-64-gqa-8-4-documents-softcap-two-float32-accurate-combination5]",
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[attention-a routes training step is on par: sm90-128-mha-documents-softcap-shared-keys-float16-fast-combination2]",
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[attention-a routes training step is on par: sm90-64-mha-causal-plain-one-float16-fast-combination10]",
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[decode-a decode step is on par: sm90-dense-gqa-16-8-sinks-float32-64-decode-combination64]",
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[narrow_copies-a narrow copy training run is on par: sm90-bfloat16-plain-one-combination145]",
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-0.8b-float32-one-combination219]",
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[decode-a decode step is on par: sm90-dense-gqa-16-8-sinks-float32-64-decode-combination66]",
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[narrow_copies-a narrow copy training run is on par: sm90-bfloat16-plain-one-combination147]",
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-0.8b-float32-one-combination221]",
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[attention]",
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[attention_kernels]",
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[narrow_copies]",
@@ -2595,10 +2592,10 @@
 "tests/test_layer_stack.py::test_runs_of_like_layers_scan_and_the_rest_unroll[deepseek_widths]"
 ],
 "tests/test_layout_validation.py": [
-"tests/test_layout_validation.py::test_a_gpu_step_over_fsdp_combines_its_parameter_gathers_a_layer_at_a_time",
+"tests/test_layout_validation.py::test_a_gpu_step_over_fsdp_combines_its_parameter_gathers_a_layer_at_a_time[plain]",
+"tests/test_layout_validation.py::test_a_gpu_step_over_fsdp_combines_its_parameter_gathers_a_layer_at_a_time[scanned]",
 "tests/test_layout_validation.py::test_a_gpu_step_runs_the_collectives_its_layout_plans[a100_fsdp4_tensor2]",
-"tests/test_layout_validation.py::test_a_gpu_step_runs_the_collectives_its_layout_plans[h100_fsdp2_tensor2]",
-"tests/test_layout_validation.py::test_a_validated_fine_tune_is_placed_and_held_as_its_report_said[fsdp_sequence]"
+"tests/test_layout_validation.py::test_a_layout_places_a_parameter_with_no_declared_axes_by_its_shape_and_names_it"
 ],
 "tests/test_level_stacking.py": [
 "tests/test_level_stacking.py::test_a_decoders_own_blocks_step_as_the_literal_chunk_loop[slower-first-plain]"
@@ -3385,8 +3382,8 @@
 "tests/test_recurrence.py::test_a_write_gate_without_the_delta_rule_scales_what_the_token_writes",
 "tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[decay=none,delta=False,reads=before]",
 "tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[decay=scalar,delta=False,write_gate=True,skip=True,output=OutputNorm(epsilon=1e-06)]",
-"tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[decay=scalar,gates=Gates(write=step,limit=(0.0, 0.5)),delta=False,skip=True]",
-"tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[delta=False,reads=apart]",
+"tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[decay=scalar,gates=Gates(limit=(0.0, 0.5))]",
+"tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[delta=False,output=OutputNorm(epsilon=1e-06)]",
 "tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[l2norm=True,scale=0.25]"
 ],
 "tests/test_recurrence_chunk.py": [
