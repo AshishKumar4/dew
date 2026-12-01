@@ -76,6 +76,29 @@ def test_a_plan_counts_why_each_row_it_did_not_keep_was_not_kept(ci, tmp_path, m
     assert looked_up() == (2, {"a red run since its green one": 1})
 
 
+def test_a_plan_names_what_changed_for_each_row_it_did_not_keep_by_their_seconds(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """The plan names, for each row it did not keep, the first part of its key that changed since its last run
+    (its run's own input, or what every row shares), and ranks them by the seconds of the rows each reran, so
+    the inputs that rerun the suite are named from data (Main, 2026-11-30: 1.2M of 2.3M seconds run in nine
+    trains had no change found for them)."""
+    verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    rows = [(f"tests/test_{name}.py", "") for name in ("a", "b", "c")]
+
+    def looked_up() -> dict[str, float]:
+        changed: dict[str, float] = {}
+        ci.reusable("3.12", rows, ci.shared("3.12"), {}, changed, {row_: 10.0 * (index + 1)
+                                                                    for index, row_ in enumerate(rows)})
+        return changed
+
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
+    assert looked_up() == {"tests/test_c.py::<file>": 30.0}
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "constraints.txt").write_text("numpy<3\n")
+    assert looked_up() == {"shared: constraints.txt": 60.0}
+
+
 def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_every_file(
         ci, tmp_path, monkeypatch, cache_worker):
     """The plan reads the test cache with its read token: the files whose rows ran green on exactly these

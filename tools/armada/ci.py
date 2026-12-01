@@ -336,7 +336,16 @@ def environment_files() -> list[str]:
 
 
 def shared(python: str, locks: tuple[str, ...] = ()) -> str:
-    """The hash of what every test file's run shares: `python`, the `SHARED` files, `locks` beside the
+    """The hash of what every test file's run shares (`shared_parts`), its parts' digests kept by it
+    (`run_keys.SHARED_PARTS`) for the records its tasks write."""
+    parts = shared_parts(python, locks)
+    common = run_keys.hashed("", parts)
+    run_keys.SHARED_PARTS[common] = run_keys.part_digests(parts)
+    return common
+
+
+def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, bytes]]:
+    """What every test file's run shares, each part named: `python`, the `SHARED` files, `locks` beside the
     environment's own (a GPU lane's every lock, `lane_inputs`; a CPU task's lock is its environment's),
     .armada.json's parts a test process sees (`armada_seen`), and the names of tests/'s conftest.py and
     __init__.py files and of src/'s own entries, whose arrival can change what an import finds (a conftest.py
@@ -347,31 +356,30 @@ def shared(python: str, locks: tuple[str, ...] = ()) -> str:
     file's, and a fixture is its openers', listers' and probers' (executed.py's `Opens`, followed.py's
     `PROBES`): so a train that loses a head runs again only what that head's files reached (owner, 2026-10-27:
     8 fixtures changed reran all 485 tasks of train 222's second round)."""
-    digest = hashlib.sha256(python.encode())
+    parts = [("python", python.encode())]
     # A conftest.py, which pytest loads by its path for every test beside and below it, and a package's
     # __init__.py; a helper module is the input of each run that imported a module of its name, which it
     # would shadow (followed.py's `shadowing`, digests.py's `looked_up`), so a helper of a new name reruns
     # no file (owner, 2026-10-29: train 315's one new helper under tests/ reran all 2490 tasks).
-    for path in sorted(Path("tests").rglob("*.py")):
-        if "__pycache__" not in path.parts and path.name in ("conftest.py", "__init__.py"):
-            digest.update(str(path).encode())
+    parts.append(("tests' conftest.py and __init__.py names", b"".join(
+        str(path).encode() for path in sorted(Path("tests").rglob("*.py"))
+        if "__pycache__" not in path.parts and path.name in ("conftest.py", "__init__.py"))))
     # The names of every data file under tests/ but its fixtures, and of every package's data: an existence
     # probe a library makes at import, before the recorder starts, is no record's. A fixture is its openers',
     # listers' and probers' alone, as a run records every probe it makes (followed.py's `PROBES`;
     # 2026-10-29: train 277 reused 2 of 1967 rows once a head added fixtures). A build's output and a fetched
     # payload, which a planner's checkout lacks, are not named: they are their build's and their manifest's
     # (`digests.built`, fetched_fixtures' `manifest`, `digests.contents`), whose names are.
-    for root in ("tests", "src"):
-        for path in sorted(Path(root).rglob("*")):
-            if (path.is_file() and path.suffix != ".py" and not digests.built(path) and path != session.CUTS
-                    and digests.FIXTURES not in path.parents
-                    and not digests.fetched.manifest(path).is_file()):
-                digest.update(b"fixture:" + str(path).encode())
+    parts.append(("data file names", b"".join(
+        b"fixture:" + str(path).encode()
+        for root in ("tests", "src") for path in sorted(Path(root).rglob("*"))
+        if (path.is_file() and path.suffix != ".py" and not digests.built(path) and path != session.CUTS
+            and digests.FIXTURES not in path.parents and not digests.fetched.manifest(path).is_file()))))
     armada = Path(".armada.json")
-    digest.update(armada_seen(armada.read_text() if armada.is_file() else None).encode())
-    for name in sorted({*SHARED, *locks, *environment_files(), "src"}):
-        digest.update(name.encode() + (code_of(name) if name.endswith(".py") else digests.contents(name)))
-    return digest.hexdigest()
+    parts.append((".armada.json", armada_seen(armada.read_text() if armada.is_file() else None).encode()))
+    parts += [(name, name.encode() + (code_of(name) if name.endswith(".py") else digests.contents(name)))
+              for name in sorted({*SHARED, *locks, *environment_files(), "src"})]
+    return parts
 
 
 def lane_inputs(python: str) -> str:
@@ -384,7 +392,11 @@ def lane_inputs(python: str) -> str:
     own = code_of(__file__).hex() + code_of(str(HERE / "prepares.py")).hex()
     if os.environ.get(tier_wire().GPU_TIER) == "1":
         own += "\0gpu-marked"
-    return hashlib.sha256((shared(python, locks) + own).encode()).hexdigest()
+    common = shared(python, locks)
+    lane = hashlib.sha256((common + own).encode()).hexdigest()
+    run_keys.SHARED_PARTS[lane] = {**run_keys.SHARED_PARTS[common],
+                                   "the GPU lane's own": hashlib.sha256(own.encode()).hexdigest()[:16]}
+    return lane
 
 
 READ_TOKEN = "DEW_XLA_CACHE_READ_TOKEN"
@@ -403,8 +415,9 @@ def pinned_classes() -> list[str]:
             ([cpu] if isinstance(cpu, dict) else cpu or [])]
 
 
-def reusable(python: str, rows: list[tuple[str, str]], common: str,
-             missed: dict[str, int]) -> dict[tuple[str, str], str]:
+def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
+             changed: dict[str, float] | None = None,
+             weights: Mapping[tuple[str, str], float] | None = None) -> dict[tuple[str, str], str]:
     """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
     inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
     which a task of theirs could land on, read at plan time with the cache's read token (`READ_TOKEN`): a
@@ -416,7 +429,9 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str,
     can hide it (2026-10-30: a kept task found 23 of its 259 files and ran the rest). None where the plan
     has no token or no class (the maintainer, 2026-10-28: a lane run with most files unchanged booted a
     container a task; 2026-10-29: the suite pinned to 25/17 and 26/17). Why each other row was not,
-    counted in `missed` (`green_record`'s word)."""
+    counted in `missed` (`green_record`'s word); and, where `changed` is given, what changed for it since its
+    last run (`green_record`'s `changed`, its first class's), each by the seconds of the rows it reran
+    (`weights`, a row's planned seconds, one where none is given)."""
     token, held = os.environ.get(READ_TOKEN), pinned_classes()
     if not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
         return {}
@@ -424,11 +439,12 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str,
     reading = run_keys.Reading()
 
     misses: dict[tuple[str, str], list[str]] = {}
+    changes: dict[tuple[str, str], list[str]] = {}
     def hit(each_row: tuple[str, str]) -> str | None:
         name, group = each_row
         for each in held:
             found = green_record(python, name, group, common, token, [each], reading,
-                                 misses.setdefault(each_row, []))
+                                 misses.setdefault(each_row, []), changes.setdefault(each_row, []))
             # Kept only where its green run is kept by its key, as the task reads it.
             if found is not None and recorded(
                     green_key(python, row(python, name, group), each, found[0]["key"]), token) is not None:
@@ -440,6 +456,11 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str,
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
         found = {each: kept for each, kept in zip(rows, pool.map(hit, rows), strict=True) if kept}
     missed.update(Counter(misses[e][0] for e in rows if e not in found))
+    if changed is not None:
+        for each in rows:
+            if each not in found and changes[each]:
+                first = changes[each][0]
+                changed[first] = changed.get(first, 0.0) + (weights or {}).get(each, 1.0)
     return found
 
 
@@ -513,7 +534,8 @@ def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[st
 
 
 def green_record(python: str, name: str, split: str, common: str, token: str, classes: list[str],
-                 reading: "Reading | None", why: list[str]) -> tuple[dict, str] | None:
+                 reading: "Reading | None", why: list[str],
+                 changed: list[str] | None = None) -> tuple[dict, str] | None:
     """The record of test file `name`'s row (in `split`'s group) that ran green on exactly these inputs on one
     of `classes`, the first found, with its class; else None. The plan (`reusable`) and a task (`reused`) read
     it alike, from one reading of the inputs (`Reading`). A row's key hashes the inputs its run executed, so
@@ -524,7 +546,9 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
     2026-11-14: a walk over each row's earlier sets found it, at about seven reads a row, 139 s of a plan;
     two reads now). A hit is sound: its key equals a green run's only where every input that run executed,
     its units among them, holds here what it held then. A miss says why in `why`, a class at a time
-    (records.py's `MISSED`)."""
+    (records.py's `MISSED`), and, where `changed` is given, what changed since its last run: the first of its
+    key's parts that differs (`run_keys.first_changed`), or of what every row shares where no run on these
+    shared inputs is found, `shared: ` before its name."""
     reading = run_keys.Reading() if reading is None else reading
     place = row(python, name, split)
     for each in classes:
@@ -535,13 +559,20 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
             continue
         if current is None:
             why.append(records.MISSED["shared"])
+            if changed is not None:
+                last = recorded(record_key(python, place, each), token) or {}
+                changed.append("shared: " + run_keys.first_changed(last.get("shared"),
+                                                                   run_keys.SHARED_PARTS.get(common, {})))
             continue
         found = recorded(record_key(python, place, each, common), token)
         # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
         # these, kept by that key (`green_key`) whatever ran since; why it was not, the class's word.
         recorded_set = None if found is None else found["depends"]
-        key = None if recorded_set is None else run_keys.cache_key(common, name, split, recorded_set, reading)
+        parts = None if recorded_set is None else run_keys.key_parts(name, split, recorded_set, reading)
+        key = None if parts is None else run_keys.hashed(common, parts)
         why.append(records.missed(found, key, current))
+        if changed is not None and found is not None and why[-1] == records.MISSED["inputs"]:
+            changed.append(run_keys.first_changed(found.get("parts"), run_keys.part_digests(parts)))
         if key is not None:
             if found["key"] is not None and found["key"] == key and standing(found, current):
                 return found, each
@@ -913,10 +944,19 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             (name, group) for name, cut in groups.items() for group, _ in cut] + [
             (name, test) for name, held in marked.items() for test in held]
         missed: dict[str, int] = {}
-        found = reusable(python, rows_of, shared(python), missed) if cache != "off" else {}
+        changed: dict[str, float] = {}
+        weighed = {**{(name, ""): seconds or 0.0 for name, seconds in timed.items() if name not in groups},
+                   **{(name, group): weight for name, cut in groups.items() for group, weight in cut}}
+        found = reusable(python, rows_of, shared(python), missed, changed, weighed) if cache != "off" else {}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
             reach[python] = (rows_of, found if cache == "on" else None)
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
+        # What changed since each row's last run, the first of its key's parts, by the seconds of the rows it
+        # reran: the inputs that rerun the suite, named from data (Main, 2026-11-30).
+        if changed:
+            ranked = sorted(changed.items(), key=lambda item: -item[1])
+            print(f"plan: {python}: first changed input of the rows not kept, by their seconds: "
+                  + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
         # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups.
         tasks: list[tuple[list[tuple[str, str]], float]] = [
             (held, float(len(held))) for held in kept_tasks(python, found, target)]
@@ -1901,10 +1941,17 @@ def borrowed_records(names: list[str], python: str, held: str, token: str,
 def prepare_shared(python: str) -> str:
     """What every dry prepare's row shares: every row's (`shared`) and the prepare's own recipe
     (`prepares.RECIPE`), which runs beside what its tests record."""
-    digest = hashlib.sha256(shared(python).encode())
+    common = shared(python)
+    digest = hashlib.sha256(common.encode())
+    recipe = hashlib.sha256()
     for path in prepares.RECIPE:
-        digest.update(path.encode() + Path(path).read_bytes())
-    return digest.hexdigest()
+        read = path.encode() + Path(path).read_bytes()
+        digest.update(read)
+        recipe.update(read)
+    prepared = digest.hexdigest()
+    run_keys.SHARED_PARTS[prepared] = {**run_keys.SHARED_PARTS[common],
+                                       "the prepare's recipe": recipe.hexdigest()[:16]}
+    return prepared
 
 
 def prepared_row(name: str) -> bool:
