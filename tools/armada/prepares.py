@@ -94,9 +94,16 @@ def marked_tests(text: str, mark: str) -> frozenset[str]:
     return frozenset(_marked_functions(text, mark))
 
 
+Bound = dict[str, tuple[int | None, int | None]]
+"""What a scope's names are bound to where the source states it, as each binding ran: how many values the bound
+object holds (`_count`) and the integer it is (`_integer`), None for either it is not or the source does not say."""
+
+
 @functools.cache
 def _marked_functions(text: str, mark: str) -> dict[str, int]:
-    """`marked_tests`, each with how many tests pytest collects of it (`_parameters`)."""
+    """`marked_tests`, each with how many tests pytest collects of it (`_parameters`), read in source order:
+    a decorator's values are its names' bindings where its function is defined, as pytest's collection takes
+    them, whatever the module binds them to later."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -104,91 +111,129 @@ def _marked_functions(text: str, mark: str) -> dict[str, int]:
     whole = any(isinstance(node, ast.Assign)
                 and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
                 and any(_is_mark(each, mark) for each in ast.walk(node.value)) for node in tree.body)
-    names: dict[str, ast.expr] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            names |= {target.id: node.value for target in node.targets if isinstance(target, ast.Name)}
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            names[node.target.id] = node.value
 
-    def tests(body: list[ast.stmt], held: bool, prefix: str, outer: int) -> dict[str, int]:
+    def tests(body: list[ast.stmt], held: bool, prefix: str, outer: int, bound: Bound) -> dict[str, int]:
         found = {}
         for node in body:
             if isinstance(node, ast.ClassDef):
+                # A class body's own names shadow the module's there, its methods' decorators reading them.
                 found |= tests(node.body, held or any(_is_mark(each, mark) for each in node.decorator_list),
-                               f"{prefix}{node.name}::", outer * _parameters(node.decorator_list, names))
+                               f"{prefix}{node.name}::", outer * _parameters(node.decorator_list, bound),
+                               dict(bound))
             elif (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
                   and (held or any(_is_mark(each, mark) for decorator in node.decorator_list
                                    for each in ast.walk(decorator)))):
-                found[prefix + node.name] = outer * _parameters(node.decorator_list, names)
+                found[prefix + node.name] = outer * _parameters(node.decorator_list, bound)
+            _bind(node, bound)
         return found
-    return tests(tree.body, whole, "", 1)
+    return tests(tree.body, whole, "", 1, {})
 
 
-def _parameters(decorators: list[ast.expr], names: Mapping[str, ast.expr]) -> int:
+def _bind(statement: ast.stmt, bound: Bound) -> None:
+    """`bound` as it stands after `statement` runs: a plain assignment's names bound to its value as read now,
+    an annotated one's alike; every other name the statement binds or deletes (a definition's own, an import's,
+    a loop's, an augmented or conditional assignment's, a walrus's) bound to what the source does not state."""
+    if isinstance(statement, ast.Assign) and all(isinstance(target, ast.Name) for target in statement.targets):
+        value = (_count(statement.value, bound), _integer(statement.value, bound))
+        bound |= {target.id: value for target in statement.targets if isinstance(target, ast.Name)}
+        return
+    if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+        if statement.value is not None:
+            bound[statement.target.id] = (_count(statement.value, bound), _integer(statement.value, bound))
+        return
+    # Bound still, to what the source does not state (a builtin it shadows read as unknown too).
+    bound |= dict.fromkeys(_names_bound(statement), (None, None))
+
+
+def _names_bound(statement: ast.stmt) -> set[str]:
+    """The names `statement` binds or deletes in its own scope: never those of a nested function's or class's body,
+    only its name."""
+    found: set[str] = set()
+    stack: list[ast.AST] = [statement]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            found.add(node.name)
+            if node is not statement:
+                continue
+            stack += [*node.decorator_list, *getattr(node, "bases", [])]
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            found.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            found |= {(alias.asname or alias.name).partition(".")[0] for alias in node.names}
+        elif isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Their own scopes; a walrus within one still binds here.
+            found |= {each.target.id for each in ast.walk(node)
+                      if isinstance(each, ast.NamedExpr) and isinstance(each.target, ast.Name)}
+            continue
+        stack += list(ast.iter_child_nodes(node))
+    return found
+
+
+def _parameters(decorators: list[ast.expr], bound: Bound) -> int:
     """How many tests a function (or each method of a class) is collected as by its `parametrize` decorators:
-    the product of their value counts (`_count`), one for each whose values the source does not state."""
+    the product of their value counts (`_count`), each read where the source states it; one for each whose
+    values it does not, so the product is then a floor of the collection, not its count."""
     product = 1
     for decorator in decorators:
         if isinstance(decorator, ast.Call) and _is_mark(decorator, "parametrize"):
             values = decorator.args[1] if len(decorator.args) > 1 else next(
                 (keyword.value for keyword in decorator.keywords if keyword.arg == "argvalues"), None)
-            product *= (_count(values, names, 0) if values is not None else None) or 1
+            product *= (_count(values, bound) if values is not None else None) or 1
     return product
 
 
-def _count(node: ast.expr, names: Mapping[str, ast.expr], depth: int) -> int | None:
+def _count(node: ast.expr, bound: Bound) -> int | None:
     """How many values `node` holds where its source states it: a list, tuple or set display (an element
     starred by its own count), `range` of integers, `list`, `tuple` or `sorted` of such, a comprehension over
-    one with no condition, or a module-level name bound to any of these (`names`); else None."""
-    if depth > 8:
-        return None
+    one with no condition, or a name bound to any of these where it is read (`bound`); else None."""
     if isinstance(node, ast.Name):
-        return _count(names[node.id], names, depth + 1) if node.id in names else None
+        return bound.get(node.id, (None, None))[0]
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         total = 0
         for each in node.elts:
-            count = _count(each.value, names, depth + 1) if isinstance(each, ast.Starred) else 1
+            count = _count(each.value, bound) if isinstance(each, ast.Starred) else 1
             if count is None:
                 return None
             total += count
         return total
     if (isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and len(node.generators) == 1
             and not node.generators[0].ifs and not node.generators[0].is_async):
-        return _count(node.generators[0].iter, names, depth + 1)
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        return _count(node.generators[0].iter, bound)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords \
+            and node.func.id not in bound:
         if node.func.id in ("list", "tuple", "sorted") and len(node.args) == 1:
-            return _count(node.args[0], names, depth + 1)
+            return _count(node.args[0], bound)
         if node.func.id == "range" and 1 <= len(node.args) <= 3:
             bounds: list[int] = []
             for each in node.args:
-                if (bound := _integer(each, names, depth + 1)) is None:
+                if (value := _integer(each, bound)) is None:
                     return None
-                bounds.append(bound)
+                bounds.append(value)
             return None if bounds[2:] == [0] else len(range(*bounds))
     return None
 
 
-def _integer(node: ast.expr, names: Mapping[str, ast.expr], depth: int) -> int | None:
-    """An integer the source states: a literal, a negated one, or a module-level name bound to one."""
-    if depth > 8:
-        return None
+def _integer(node: ast.expr, bound: Bound) -> int | None:
+    """An integer the source states: a literal, a negated one, or a name bound to one where it is read."""
     if isinstance(node, ast.Name):
-        return _integer(names[node.id], names, depth + 1) if node.id in names else None
+        return bound.get(node.id, (None, None))[1]
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        value = _integer(node.operand, names, depth + 1)
+        value = _integer(node.operand, bound)
         return None if value is None else -value
     return node.value if isinstance(node, ast.Constant) and type(node.value) is int else None
 
 
 def gpu_tests(name: str, text: str, nodes: list[str]) -> int:
     """How many tests of test file `name` (its source `text`) are marked `gpu`: its recorded node ids
-    (`nodes`, the durations record's) of such a function, each parameter its own; else, where the record
-    holds none (a file new since), each such function's tests as pytest collects them, read from its
-    `parametrize` decorators' values where the source states them (`_parameters`); at least one. What a dry
-    prepare's file is cut into before any run of it is timed (`planned`): read as its functions alone, a new
-    file of eight parametrized kernel parts was one group, its heavy parts in one task (2026-12-01, train
-    1574's attention kernels)."""
+    (`nodes`, the durations record's: its collection as a run kept it) of such a function, each parameter its
+    own; else, where the record holds none (a file new since), each such function's tests as pytest collects
+    them, read from its `parametrize` decorators' values where the source states them as the function is
+    defined (`_parameters`), a decorator whose values it does not state counting one, so a floor of the
+    collection then, never its count; at least one. What a dry prepare's file is cut into before any run of it
+    is timed (`planned`): read as its functions alone, a new file of eight parametrized kernel parts was one
+    group, its heavy parts in one task (2026-12-01, train 1574's attention kernels)."""
     functions = _marked_functions(text, "gpu")
     recorded = [node for node in nodes if node.partition("::")[2].partition("[")[0] in functions]
     return max(len(recorded) or sum(functions.values()), 1)
