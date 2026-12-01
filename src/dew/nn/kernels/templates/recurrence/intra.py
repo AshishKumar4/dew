@@ -22,6 +22,7 @@ from jax.extend.mlir.dialects import arith, memref
 from dew.nn.kernels import generation, recurrence_algebra as algebra
 from dew.nn.kernels.templates import (
     bundles,
+    gathered,
     mosaic,
     mosaic_sm80,
     operands,
@@ -393,9 +394,6 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
                              **({"reads": call.given.views(reads_ref, row, chunk, keyed, width)} if reading
                                 else {}))
         lefts, raised, separated = staging
-        # The own blocks' views, read into their tiles after the walk (`_read_out`).
-        owned = [tuple(form.views(ref, row, chunk, h * algebra.SUB, algebra.SUB))
-                 for form, ref in zip((placed, inverted), own_refs, strict=False)]
 
         def step(index, slots, carry, accumulators):
             del index
@@ -442,7 +440,7 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
 
         def read(carry, totals):
             del carry
-            after(lambda solve: _read_out(call, products, totals, owned, solve, landing, sums, row=row,
+            after(lambda solve: _read_out(call, products, totals, own_refs, solve, landing, sums, row=row,
                                           head=h, growing=growing))
 
         return mosaic.Walk(views, step, steps=steps, sums=((algebra.SUB, chunk),) * (outputs * later),
@@ -461,7 +459,7 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
                          swizzles=_pair_swizzles(call, blocks, keys), after_walks=read_out)(*inputs)
 
 
-def _read_out(call: Call, products: tuple[str, ...], totals, owned: list, solve: tuple, landing: dict,
+def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: tuple, solve: tuple, landing: dict,
               sums, *, row, head, growing: float) -> None:
     """The intra walk's outputs from its sums (`totals`, each a sub-chunk's row block `[SUB, C]` past the
     first's), a sub-chunk's rows at a time. The scores': the walk's (its first sub-chunk's none: no keys
@@ -474,14 +472,13 @@ def _read_out(call: Call, products: tuple[str, ...], totals, owned: list, solve:
     own block's inverse (`own_pairs.intra_own`'s), `L_b` the walk's sums of its rows' pairs before its
     sub-chunk (`algebra.columns_before`: a row whose write gate overflows times a zero factor is a NaN past
     them), `X` the rows of blocks before it (staged, zero past them), `E_b` the identity's rows: fla_kda's
-    merges, each stored less its unit diagonal, as `mainloop._weighted` takes it. The own blocks `owned`
-    (their views, a form's parts each) are read into their tiles at once, each thread its run of words
-    (`own_loaded`): every sub-chunk's own scores in its columns of one row block's tile, which each row block
-    reads its columns of. Each row block's stores stay in flight past it, its landing's reads waited for
-    before the next writes it (`Family.store_wait`): a copy a sub-chunk and its stores waited out each were
-    an H100's Kimi Linear intra launch's longest stalls past its walk (M-JS-272)."""
+    merges, each stored less its unit diagonal, as `mainloop._weighted` takes it. The own blocks `own_refs`
+    (base global refs, indexed at `row` and `head * SUB`) are read into their tiles at once, each thread its
+    run of words (`own_loaded`): every sub-chunk's own scores in its columns of one row block's tile, which
+    each row block reads its columns of. Each row block's stores stay in flight past it, its landing's reads
+    waited for before the next writes it (`Family.store_wait`): a copy a sub-chunk and its stores waited out
+    each were an H100's Kimi Linear intra launch's longest stalls past its walk (M-JS-272)."""
     sub, chunk, family = algebra.SUB, call.chunk, call.family
-    (scores_view,), *inverse_views = owned
     wide, own_tiles = solve[:2]
     rows_of = jax.lax.broadcasted_iota(jnp.int32, (sub, chunk), 0)
     columns_of = jax.lax.broadcasted_iota(jnp.int32, (sub, chunk), 1)
@@ -501,10 +498,7 @@ def _read_out(call: Call, products: tuple[str, ...], totals, owned: list, solve:
     blocks = chunk // sub
     solving = "system" in products
     # Each sub-chunk's own block in its columns of the row block's tile, and the own inverses' tiles.
-    own_loaded(call, (*(scores_view.at[pl.ds(b * sub, sub)] for b in range(blocks)),
-                      *(inverse_views[0] if solving else ())),
-               (*(wide.at[:, pl.ds(b * sub, sub)] for b in range(blocks)),
-                *(own_tiles[0] if solving else ())))
+    own_loaded(call, own_refs, wide, own_tiles[0] if solving else (), row=row, col=head * sub)
     mosaic.synced(call.interpret)
     own = (wide[...] if call.interpret else family.tile_of(wide)).astype(jnp.float32)
     for b in range(blocks):
@@ -582,58 +576,115 @@ def _sub_chunk_held(call: Call, block: int, outputs: int = 1) -> Held:
         read))
 
 
-def own_loaded(call: Call, views: tuple, tiles: tuple) -> None:
-    """The own blocks' compact views (`own_pairs.intra_own`'s, a part each `[C, SUB]`, or a sub-chunk's rows
-    of one) read into their plain `tiles`, each thread its run of words (`copied_by_thread`), every view's
-    words read before any is written: a launch's tiles read once, after its walk. The walk's products are
+def own_loaded(call: Call, own_refs: tuple, wide, inverse_tiles: tuple, *, row, col) -> None:
+    """The own blocks (`own_pairs.intra_own`'s base refs at `row` and `col`, each sub-chunk's own scores
+    and, where `inverse_tiles` is non-empty, each part of its own inverses) read into `wide` `[SUB, C]` and
+    `inverse_tiles` (`[C, SUB]` a part), each thread its run of words, every source read before any tile is
+    written: a launch's tiles read once, after its walk. Base refs and scalar offsets alone pass through
+    `inline_mgpu`, leaving no mutable `NDIndexer` in the lowering cache key. The walk's products are
     mma.sync's (`sub_chunked`), whose operands load through the threads' own reads, so the warpgroup's
     barrier after the copy (`mosaic.synced`) is all their reads wait on. A load of the views into registers is
     no copy of them: a 16-column bf16 row is half of each 32-byte sector a warp's tiled load reads ("GMEM
     transfer does not access a whole number of complete 32 byte sectors", every Kimi Linear cell of the
     resource gate)."""
+    chunk, sub = call.chunk, algebra.SUB
+    inverted = inverse_form(call)
     if call.interpret:
-        for view, tile in zip(views, tiles, strict=True):
-            tile[...] = view[...]
-    else:
-        copied_by_thread(views, tiles)
+        (scores_view,) = placed_form(call).views(own_refs[0], row, chunk, col, sub)
+        for b in range(chunk // sub):
+            wide.at[:, pl.ds(b * sub, sub)][...] = scores_view.at[pl.ds(b * sub, sub)][...]
+        if inverse_tiles:
+            for view, tile in zip(inverted.views(own_refs[1], row, chunk, col, sub), inverse_tiles,
+                                  strict=True):
+                tile[...] = view[...]
+        return
+    scalar = plgpu.Layout.WG_SPLAT(())
+    refs = (own_refs[0], wide, *((own_refs[1], *inverse_tiles) if inverse_tiles else ()))
+    plgpu.inline_mgpu(arg_types=(*(plgpu.RefType(),) * len(refs), scalar, scalar), return_type=())(
+        lambda ctx, *args: _own_loaded(
+            args[0], args[1], args[2] if inverse_tiles else None, args[3:-2] if inverse_tiles else (),
+            gathered.splat_value(args[-2]), gathered.splat_value(args[-1]),
+            chunk=chunk, sub=sub, stride=inverted.rows))(
+        *refs, jnp.asarray(row, jnp.int32), jnp.asarray(col, jnp.int32))
 
 
-def copied_by_thread(sources: tuple, targets: tuple, *, scale: float | None = None) -> None:
-    """Each of `sources` (`[rows, columns]`) copied to its of `targets` (its shape), each thread its run of
-    entries, row by row, every source's entries read before any target's written, so their loads wait once:
-    as they are, or, given `scale`, each entry an fp32 scaled by it and rounded once to its target's dtype
-    (the own pairs' scores, `own_pairs.intra_own`). Natively alone: a Mosaic GPU program's threads' own
-    words."""
-    refs = (plgpu.RefType(),) * (2 * len(sources))
-    plgpu.inline_mgpu(arg_types=refs, return_type=())(
-        lambda ctx, *refs: _thread_copied(refs[:len(sources)], refs[len(sources):], scale=scale))(
-        *sources, *targets)
+def _own_loaded(scores_ref, wide_ref, inv_ref, inv_tile_refs: tuple, row_off, col_off, *, chunk: int,
+                sub: int, stride: int) -> None:
+    """`own_loaded` in Mosaic GPU's terms: every source entry read before any shared tile is written."""
+    index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
+
+    def const(value):
+        return arith.constant(i32, value)
+
+    def at(*values):
+        return [arith.index_cast(index, value) for value in values]
+
+    thread = arith.remui(utils.thread_idx(), const(scan.THREADS))
+    loaded = []
+    block_run = sub * sub // scan.THREADS
+    for b in range(chunk // sub):
+        base = const(b * sub)
+        for step in range(block_run):
+            entry = arith.addi(arith.muli(thread, const(block_run)), const(step))
+            r, c = arith.divui(entry, const(sub)), arith.remui(entry, const(sub))
+            src = at(arith.addi(row_off, arith.addi(base, r)), arith.addi(col_off, c))
+            loaded.append((memref.load(scores_ref, src), wide_ref, at(r, arith.addi(base, c))))
+    if inv_ref is not None:
+        inv_run = chunk * sub // scan.THREADS
+        for part, tile_ref in enumerate(inv_tile_refs):
+            part_row = row_off if part == 0 else arith.addi(const(part * stride), row_off)
+            for step in range(inv_run):
+                entry = arith.addi(arith.muli(thread, const(inv_run)), const(step))
+                r, c = arith.divui(entry, const(sub)), arith.remui(entry, const(sub))
+                src = at(arith.addi(part_row, r), arith.addi(col_off, c))
+                loaded.append((memref.load(inv_ref, src), tile_ref, at(r, c)))
+    for value, target_ref, place in loaded:
+        memref.store(value, target_ref, place)
 
 
-def _thread_copied(source_refs: tuple, target_refs: tuple, *, scale: float | None) -> None:
-    """`copied_by_thread` in Mosaic GPU's terms: a thread's `rows * columns / THREADS` entries of each."""
+def copied_by_thread(source, target, *, row_offset, col_offset, lead: int | None = None,
+                     scale: float | None = None) -> None:
+    """Plain shared tile `source` (`[rows, columns]`, or its `lead`-th slice along a leading axis) copied to
+    `target` at `(row_offset, col_offset)`, each thread its run of entries, row by row, every entry read
+    before any target entry is written, so loads wait once: as it is, or, given `scale`, each entry an fp32
+    scaled by it and rounded once to `target`'s dtype (the own pairs' scores, `own_pairs.intra_own`). Base
+    refs and scalar offsets alone pass through `inline_mgpu`, leaving no mutable `NDIndexer` in the lowering
+    cache key. Natively alone: a Mosaic GPU program's threads' own words."""
+    scalar = plgpu.Layout.WG_SPLAT(())
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), scalar, scalar), return_type=())(
+        lambda ctx, src, dst, r, c: _thread_copied(
+            src, dst, gathered.splat_value(r), gathered.splat_value(c), lead=lead, scale=scale))(
+        source, target, jnp.asarray(row_offset, jnp.int32), jnp.asarray(col_offset, jnp.int32))
+
+
+def _thread_copied(source_ref, target_ref, row_off, col_off, *, lead: int | None,
+                   scale: float | None) -> None:
+    """`copied_by_thread` in Mosaic GPU's terms: a thread's `rows * columns / THREADS` entries."""
     index, i32, f32 = ir.IndexType.get(), ir.IntegerType.get_signless(32), ir.F32Type.get()
 
     def const(value):
         return arith.constant(i32, value)
 
+    def at(*values):
+        return [arith.index_cast(index, value) for value in values]
+
     thread = arith.remui(utils.thread_idx(), const(scan.THREADS))
+    shape = ir.MemRefType(source_ref.type).shape
+    rows, columns = shape[-2], shape[-1]
+    stored = ir.MemRefType(target_ref.type).element_type
+    run = rows * columns // scan.THREADS
     loaded = []
-    for source_ref, target_ref in zip(source_refs, target_refs, strict=True):
-        rows, columns = ir.MemRefType(source_ref.type).shape
-        stored = ir.MemRefType(target_ref.type).element_type
-        run = rows * columns // scan.THREADS
-        for step in range(run):
-            entry = arith.addi(arith.muli(thread, const(run)), const(step))
-            at = [arith.index_cast(index, value)
-                  for value in (arith.divui(entry, const(columns)), arith.remui(entry, const(columns)))]
-            value = memref.load(source_ref, at)
-            if scale is not None:
-                value = arith.mulf(value, arith.constant(f32, scale))
-                value = value if stored == value.type else arith.truncf(stored, value)
-            loaded.append((value, target_ref, at))
-    for value, target_ref, at in loaded:
-        memref.store(value, target_ref, at)
+    for step in range(run):
+        entry = arith.addi(arith.muli(thread, const(run)), const(step))
+        r, c = arith.divui(entry, const(columns)), arith.remui(entry, const(columns))
+        src = at(r, c) if lead is None else at(const(lead), r, c)
+        value = memref.load(source_ref, src)
+        if scale is not None:
+            value = arith.mulf(value, arith.constant(f32, scale))
+            value = value if stored == value.type else arith.truncf(stored, value)
+        loaded.append((value, at(arith.addi(row_off, r), arith.addi(col_off, c))))
+    for value, place in loaded:
+        memref.store(value, target_ref, place)
 
 
 def _sub_chunk_flops(call: Call, keys: int, outputs: int) -> int:

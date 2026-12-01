@@ -27,7 +27,15 @@ import pytest
 from fla_sites import RECORDED, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU, lowers, production_refusals
 from identity_cover import COVER_PRECISION, IDENTITY_COVER
-from kernel_compile import compile_mosaic_kernels, each_build, gate_generations, mosaic_failures, runs, spills
+from kernel_compile import (
+    compile_mosaic_kernels,
+    each_build,
+    gate_generations,
+    mosaic_failures,
+    runs,
+    spill_roles,
+    spills,
+)
 from reference_error import assert_as_exact, declared_seeds
 from test_recurrence_chunk import (
     FORMED,
@@ -1550,6 +1558,7 @@ def _gated(target: str, group: tuple):
     return pytest.param(target, group, id=f"{target}-{group_name(group)}")
 
 
+@pytest.mark.shared_setup("sm100_kda_packed", by=r"^sm100-kimi-linear-kda-bfloat16-training-packed$")
 @pytest.mark.parametrize('target, group', [_gated(target, group) for target in gate_generations(scoped=True)
                                            for group in GATE_GROUPS])
 def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides(target, group):
@@ -1625,6 +1634,39 @@ def test_a_persistent_launch_walking_many_tiles_holds_within_its_model_on_a_blac
         assert not mosaic_failures([record]), (build, mosaic_failures([record]))
 
 
+_PACKED_KDA_SM100_GROUP = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
+_SETTLED_PACKED_KDA_SM100: dict[tuple[str, mainloop.Tiles], tuple[mainloop.Tiles, list[dict], set[str]]] = {}
+
+
+def _renamed_records(found: list[dict], label: str) -> list[dict]:
+    """Shallow copy of `compile_mosaic_kernels` records relabelled to `label`."""
+    return [{**record, "name": label,
+             "builds": {key: {**other, "name": f"{label} under {key}"}
+                        for key, other in record.get("builds", {}).items()}}
+            for record in found]
+
+
+def _packed_kda_sm100_case(tiles: mainloop.Tiles, label: str) -> tuple:
+    """Packed 16-bit Kimi Linear KDA training case on sm100 at `tiles`: `(case, bound, launches, apart)`."""
+    from fla_gdn_support import KernelCase
+
+    facts = generation.gpu_target('sm100')
+    family = template.bundle(facts)
+    name, dtype = 'kimi-linear-kda', jnp.bfloat16
+    args = resource_operands(name, dtype, 1, 256)
+    starts = jax.ShapeDtypeStruct((1, 256), jnp.bool_)
+    bound = template.MOSAIC.bind(*args, starts, max_segments=8, bound=1.0, **_form(name, dtype))
+    given = [*args, jax.ShapeDtypeStruct(args[2].shape, dtype),
+             jax.ShapeDtypeStruct(args[5].shape, jnp.float32)]
+    launches = template.MOSAIC.launches(bound, tiles, facts, backward=True)
+    models = _models(launches, family, facts)
+    call = functools.partial(_gate_call, name, dtype, given, starts, tiles, family, training=True)
+    case = KernelCase(label, call, models)
+    apart = {label: {kernel for kernel, model in models.items()
+                     if model.registers is not None and model.registers > model.budget}}
+    return case, bound, launches, apart
+
+
 def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: dict, build: str) -> tuple:
     """The gate's cases of `group` on `target` (`compiled_cases`), their records and the kernels refused for
     spilling, compiled under the CUDA `build` alone (its ladder's, `kernel_compile.each_build`), then, for as
@@ -1637,8 +1679,22 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
 
     launched, stepped, spilled = {}, set(), set()
     cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
+    initial_tiles = (launched[cases[0].name][1]
+                     if target == 'sm100' and group == _PACKED_KDA_SM100_GROUP and len(cases) == 1
+                     and not apart else None)
+    if initial_tiles is not None and (cached := _SETTLED_PACKED_KDA_SM100.get((build, initial_tiles))):
+        final_tiles, cached_found, cached_spilled = cached
+        label = f"kimi-linear-kda bfloat16 training packed {final_tiles}"
+        case, _, launches, _ = _packed_kda_sm100_case(final_tiles, label)
+        reused = _renamed_records(cached_found, label)
+        assert reused[0]["models"] == {name: model.record() for name, model in case.models.items()}
+        plans.clear()
+        plans[label] = launches
+        apart.clear()
+        return [case], reused, set(cached_spilled)
     found = compile_mosaic_kernels(cases, target, builds=(build,))
     while True:
+        by_name = {case.name: record for case, record in zip(cases, found, strict=True)}
         spilling = {case.name: {kernel["kernel"] for run in runs([record])
                                 for kernel in run.get("kernels", ())
                                 if assembled.refuses(kernel.get("spilled") or 0, kernel.get("losses", ()))
@@ -1657,12 +1713,14 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
         with generation.assumed(generation.gpu_target(target)):
             for name, kernels in spilling.items():
                 bound, tiles = launched[name]
-                report.refuse_launch(template.MOSAIC, bound, tiles, kernels)
+                report.refuse_launch(template.MOSAIC, bound, tiles, kernels, spill_roles([by_name[name]]))
         plans.clear()
         apart.clear()
         launched.clear()
         cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
         found = compile_mosaic_kernels(cases, target, builds=(build,))
+    if initial_tiles is not None and len(cases) == 1 and not apart and cases[0].name in launched:
+        _SETTLED_PACKED_KDA_SM100[(build, initial_tiles)] = (launched[cases[0].name][1], found, set(spilled))
     return cases, found, spilled
 
 
@@ -1699,44 +1757,45 @@ def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_ord
 
 
 @COMPILES_ON_CPU
-def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels():
+@pytest.mark.shared_setup("sm100_kda_packed", by=r"^sm100-kimi-linear-kda-bfloat16-training-packed$")
+@pytest.mark.parametrize("tiles", [pytest.param(mainloop.Tiles(32, 3, 128, 2, chunk=64),
+                                                id="sm100-kimi-linear-kda-bfloat16-training-packed")])
+def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(tiles):
     """A forward and its backward's recomputations can share kernel names at different resource sizes:
     each name's model must cover both, while a model-refused launch remains a counterfactual. A launch whose
     producer spills at the least climbs its ladder as a run's certification raises it (`Mosaic._raised`: a
     producer's need is the assembler's alone, `resources.producer_floor`; sm100's decayed keys spilled 16
-    bytes in its producer at the least, row 6747), and holds there."""
-    from fla_gdn_support import KernelCase
-
+    bytes in its producer at the least, row 6747), and holds there. Shares the compiled program with the
+    packed sm100 resource gate cell when the derived tiles match (`shared_setup`)."""
     facts = generation.gpu_target('sm100')
-    family = template.bundle(facts)
-    name, dtype = 'kimi-linear-kda', jnp.bfloat16
-    args = resource_operands(name, dtype, 1, 256)
-    starts = jax.ShapeDtypeStruct((1, 256), jnp.bool_)
-    bound = template.MOSAIC.bind(*args, starts, max_segments=8, bound=1.0, **_form(name, dtype))
-    given = [*args, jax.ShapeDtypeStruct(args[2].shape, dtype),
-             jax.ShapeDtypeStruct(args[5].shape, jnp.float32)]
     label = 'packed key-decay training and its recomputations'
 
-    def compiled(tiles):
-        launches = template.MOSAIC.launches(bound, tiles, facts, backward=True)
-        models = _models(launches, family, facts)
-        call = functools.partial(_gate_call, name, dtype, given, starts, tiles, family, training=True)
-        case = KernelCase(label, call, models)
-        apart = {label: {kernel for kernel, model in models.items()
-                         if model.registers is not None and model.registers > model.budget}}
-        return case, launches, apart, compile_mosaic_kernels([case], 'sm100')
-
-    tiles = mainloop.Tiles(32, 3, 128, 2, chunk=64)
-    case, launches, apart, found = compiled(tiles)
-    while spilled := frozenset(kernel["kernel"] for kernel in found[0].get("kernels", ())
-                               if kernel.get("spilled")):
-        with generation.assumed(facts):
-            producers = template.MOSAIC._raised(bound, tiles, spilled, facts)
-        if producers is None:
-            break
-        tiles = dataclasses.replace(tiles, producers=producers)
-        case, launches, apart, found = compiled(tiles)
-    assert resource_failures([case], found, {label: launches}, apart) == []
+    for build in each_build('sm100'):
+        if (cached := _SETTLED_PACKED_KDA_SM100.get((build, tiles))) is not None:
+            final_tiles, cached_found, _ = cached
+            case, _, launches, apart = _packed_kda_sm100_case(final_tiles, label)
+            found = _renamed_records(cached_found, label)
+            assert found[0]["models"] == {name: model.record() for name, model in case.models.items()}
+            assert resource_failures([case], found, {label: launches}, apart) == []
+            continue
+        current, seen_spills = tiles, set()
+        case, bound, launches, apart = _packed_kda_sm100_case(current, label)
+        found = compile_mosaic_kernels([case], 'sm100', builds=(build,))
+        while spilled := frozenset(
+                kernel["kernel"] for run in runs(found) for kernel in run.get("kernels", ())
+                if assembled.refuses(kernel.get("spilled") or 0, kernel.get("losses", ()))):
+            seen_spills.update(spilled)
+            with generation.assumed(facts):
+                producers = template.MOSAIC._raised(bound, current, spilled, facts)
+            if producers is None:
+                break
+            current = dataclasses.replace(current, producers=producers)
+            case, bound, launches, apart = _packed_kda_sm100_case(current, label)
+            found = compile_mosaic_kernels([case], 'sm100', builds=(build,))
+        if not apart[label] and not any(assembled.refuses(k.get("spilled") or 0, k.get("losses", ()))
+                                        for run in runs(found) for k in run.get("kernels", ())):
+            _SETTLED_PACKED_KDA_SM100[(build, tiles)] = (current, found, seen_spills)
+        assert resource_failures([case], found, {label: launches}, apart) == []
 
 
 @lowers('sm90')
@@ -2040,6 +2099,43 @@ def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_
     found = fresh(RUNG_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
     assert found["raised"][1:] and found["raised"][-1] is not None, found
     assert found["served"].get("hit", 0) >= found["kernels"][-1] - 1, found
+
+
+KDA_LOWERED = """
+import collections, json
+from jax._src import monitoring
+from dew.training.runtime import ready_process
+import kernel_compile, test_recurrence_mosaic as gate
+from dew.nn.kernels.templates import report
+
+served = collections.Counter()
+monitoring.register_event_listener(
+    lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
+ready_process()
+group = next(g for g in gate.GATE_GROUPS if gate.group_name(g) == "kimi-linear-kda-bfloat16-forward")
+with report.refusals():
+    plans, refused, apart = {}, [], {}
+    cases = gate.compiled_cases("sm100", plans, refused, apart, only=group)
+    fn, args = cases[0].call()
+    kernel_compile.lowered_for(fn, args, "sm100")
+    first = dict(served)
+    kernel_compile.lowered_for(fn, args, "sm100")
+    second = dict(served)
+print(json.dumps({"first": first, "second": second}))
+"""
+
+
+@lowers('sm100')
+def test_kda_own_pair_kernels_hit_the_pallas_lowering_cache(tmp_path):
+    """Kimi Linear KDA's forward lowers with zero uncacheable kernels in the Pallas lowering cache (base
+    refs and scalar offsets pass through `inline_mgpu`, no mutable `NDIndexer`), and a repeat lowering hits
+    every kernel (`KDA_LOWERED`)."""
+    from process_support import fresh
+
+    found = fresh(KDA_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
+    assert found["first"].get("uncacheable", 0) == 0, found
+    assert found["second"].get("uncacheable", 0) == 0, found
+    assert found["second"].get("hit", 0) >= found["first"].get("miss", 0) > 0, found
 
 
 SHARED_NAME = """
