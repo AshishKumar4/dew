@@ -323,14 +323,14 @@ def a_cooperative_tile_holds_check_1_with_its_hooks(case: str, forward: tiling.T
 @pytest.mark.parametrize("forward", [PINGPONG, PINGPONG_PAIRED], ids=["one multiprocessor", "a pair"])
 @pytest.mark.parametrize("case", ["plain", "dense plain"])
 def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
-    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: its two consumers take
-    alternate tiles whole, their products in turn on the tensor cores, each finishing its tile while the
-    other issues the next), interpreted, grouped and dense, a program's tiles more than its consumers: the
-    value and every gradient as exact as the plain program's from float64 truth, the kernel gradient on the
-    cooperative tile (which takes no ping-pong, its consumers each preparing half of a step's rows); on one
-    multiprocessor and on a multicast pair (`PINGPONG_PAIRED`)."""
+    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: two consumers taking
+    alternate tiles whole, each finishing its tile while the other issues the next), interpreted, grouped and
+    dense: as exact as the plain program's from float64 truth; a dense kernel gradient on 64 x 64 ping-pong
+    (its stages read as loaded: four tiles a multiprocessor, two a pair), a grouped one's on the cooperative
+    tile (its consumers preparing halves of a step's rows); on one multiprocessor and on a multicast pair."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
-    pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: COOPERATIVE}
+    gradient = dataclasses.replace(forward, block_m=64, block_n=64) if spec.dense else COOPERATIVE
+    pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: gradient}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
         assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients at {forward}", seeds=SEEDS,
