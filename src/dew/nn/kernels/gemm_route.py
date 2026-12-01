@@ -29,14 +29,15 @@ def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, w
     operand streams over joined depths, guarded overflow replay, row 8282), its derivation refusing depths of
     no whole steps (`mosaic_gpu.chained_refusal`); else a paired product's two, each matrix and each
     cotangent of one shape (`joined`, the matrix `paired`: two accumulators and four operand streams, row
-    6783), where `chained` refuses (e.g. unaligned depth or a family without runtime source selection).
-    Cotangents of one dtype and no gathered rows; elsewhere each product runs as before, the next adding it
-    in its epilogue. `whole`, whether a launch sees the operands whole (no automatic mesh axis splits them)."""
+    6783), where `chained` refuses (e.g. unaligned depth, banked layers, or a family without runtime source
+    selection). Cotangents of one dtype and no gathered rows; elsewhere each product runs as before, the next
+    adding it in its epilogue. `whole`, whether a launch sees the operands whole (no automatic mesh axis
+    splits them)."""
     if options['gather'] is not None or len({d.dtype for d, _ in reached}) > 1:
         return None
     forms = []
     nonempty = [(d, matrix) for d, matrix in reached if d.shape[1]]
-    if len(nonempty) > 1:
+    if len(nonempty) > 1 and options['first'] is None:
         (d, matrix), *rest = nonempty[::-1]
         forms.append((d, matrix, {'chained': tuple(rest)}))
     if len(reached) == 2 and len({d.shape for d, _ in reached}) == len({w.shape for _, w in reached}) == 1:
@@ -132,27 +133,33 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 
 
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase) -> bool:
-    """Whether `hooked`'s Mosaic launch preserves `plain`'s family, residency, output tile area, and ring
-    depth (unless area grows): pulling a multi-side epilogue into a compute-bound GEMM collapses Hopper's
-    128x256 s4 tile to 128x64 or 128x128 s3, cutting tensor activity to 41-47% (M-NG-48d, M-NG-56b,
-    M-FS-55)."""
+    """Whether `hooked`'s Mosaic launch keeps `plain`'s family, residency, wave count, and ring depth on
+    multi-wave calls: pulling a multi-side epilogue into a compute-bound GEMM collapses Hopper's 128x256 s4
+    tile to 128x64 or 128x128 s3, multiplying waves and cutting tensor activity to 41-47% (M-NG-48d,
+    M-NG-56b, M-FS-55)."""
     mosaic = grouped_matmul.MOSAIC.name
     if mosaic not in plain.call.bound or mosaic not in hooked.call.bound:
         return True
     p_template, p_ba = plain.call.bound[mosaic]
     h_template, h_ba = hooked.call.bound[mosaic]
-    if not (hasattr(p_template, 'derived') and hasattr(h_template, 'derived')):
+    if not (isinstance(p_template, grouped_matmul.MosaicGmm)
+            and isinstance(h_template, grouped_matmul.MosaicGmm)):
         return True
     p_tile = p_template.derived(p_ba, plain.call.target)
     h_tile = h_template.derived(h_ba, hooked.call.target)
     if p_tile is None or h_tile is None:
         return False
+    if h_tile.family != p_tile.family or h_tile.programs < p_tile.programs:
+        return False
+    rows, _, width = plain.extents
+    mps = plain.call.target.multiprocessors or 1
+    p_waves = -(-(-(-rows // p_tile.block_m) * -(-width // p_tile.block_n)) // (mps * p_tile.programs))
+    h_waves = -(-(-(-rows // h_tile.block_m) * -(-width // h_tile.block_n)) // (mps * h_tile.programs))
+    if h_waves > p_waves:
+        return False
     p_area = p_tile.block_m * p_tile.block_n
     h_area = h_tile.block_m * h_tile.block_n
-    return (h_tile.family == p_tile.family
-            and h_tile.programs >= p_tile.programs
-            and h_area >= p_area
-            and (h_tile.stages >= p_tile.stages or h_area > p_area))
+    return p_waves <= 1 or h_tile.stages >= p_tile.stages or h_area > p_area
 
 
 def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,

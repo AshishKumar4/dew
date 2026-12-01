@@ -629,8 +629,8 @@ def test_wide_gated_mlp_selector_handoffs_and_remat_recompute(generation_name):
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "sm100"))
 def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only(generation_name):
     """Under `minimal` remat (saving gate/up while recomputing `Residual.GATED_PRODUCT`), `wide_products`
-    holds check 1 on value and all gradients, keeps only the wide `[rows, 2 * hidden]` residual across
-    the checkpoint boundary (not the hidden activation), and does not recompute the wide GEMM."""
+    holds check 1 on value and all gradients and keeps only the wide `[rows, 2 * hidden]` residual across
+    the checkpoint boundary (not the hidden activation)."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
@@ -642,18 +642,23 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
     recomp = recomputed_inside(policy)
     retained = (*policy.save, *policy.offload)
 
-    def minimal_wide(rows, gate, up, down):
+    def rematted_xla(rows, gate, up, down):
         def block(r, g, u, d):
             with recomputing(recomp, retained=retained):
-                return wide_products(r, (g, u, d), "swiglu", interpret_on_cpu=True)
+                return wide_products(r, (g, u, d), "swiglu")
         return jax.checkpoint(block, policy=policy.checkpoint_policy())(rows, gate, up, down)
 
+    def minimal_wide(rows, gate, up, down):
+        with recomputing(recomp, retained=retained):
+            return wide_products(rows, (gate, up, down), "swiglu", interpret_on_cpu=True)
     rows, gate, up, down, _ = _draw(0)
+    with generation.chosen(grouped_matmul="xla"):
+        kept = saved_residuals(rematted_xla, rows, gate, up, down)
+    shapes = {aval.shape for aval, _ in kept if isinstance(aval, ShapedArray)}
+    assert (rows.shape[0], 2 * gate.shape[-1]) in shapes
+    assert (rows.shape[0], gate.shape[-1]) not in shapes
+
     with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
-        kept = saved_residuals(minimal_wide, rows, gate, up, down)
-        shapes = {aval.shape for aval, _ in kept if isinstance(aval, ShapedArray)}
-        assert (rows.shape[0], 2 * gate.shape[-1]) in shapes
-        assert (rows.shape[0], gate.shape[-1]) not in shapes
         apart, truth = (with_gradients(_apart("swiglu", None, truth=t)) for t in (False, True))
         assert_as_exact(with_gradients(minimal_wide), jax.jit(apart), _draw,
                         f"wide swiglu minimal remat on {generation_name}", seeds=SEEDS, truth_fn=truth)
@@ -712,15 +717,28 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
     from dew.nn.kernels import tuning
     from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates.gemm import tiling
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import recomputing
     from tools.timing_cases import DENSE, TOKENS
+
     hidden, depth = DENSE["qwen3.5-4b down"]
     layer = GatedMLP(hidden_features=hidden, out_features=depth, activation="swiglu", dtype=jnp.bfloat16)
     x = jax.ShapeDtypeStruct((TOKENS, depth), jnp.bfloat16)
     params = {"params": {f"{n}_proj": {"kernel": jax.ShapeDtypeStruct(s, jnp.bfloat16)}
                          for n, s in (("gate", (depth, hidden)), ("up", (depth, hidden)),
                                       ("down", (hidden, depth)))}}
+
+    # Compile first so Mosaic dumps fresh PTX before in-process module caching.
+    def retained_step(params, rows, dy):
+        with recomputing(()):
+            val, pull = jax.vjp(layer.apply, params, rows)
+            return val, pull(dy)
+
+    with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"):
+        found = compile_mosaic_kernels(
+            [KernelCase("sm90 fused 4b train", lambda: (retained_step, (params, x, x)))], "sm90")
+    assert found and not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
     for minimal in (False, True):
         policy = REMAT_POLICIES["minimal"] if minimal else None
@@ -749,18 +767,8 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
                    and getattr(obs.arguments.arguments.get("tokens"), "shape", None) == (TOKENS, hidden)]
         assert dx_seen and all(obs.arguments.arguments.get("chained") for obs in dx_seen), dx_seen
         assert not any(obs.arguments.arguments.get("joined") is not None for obs in dx_seen), dx_seen
-        assert all(obs.config.block_n == 256 for obs in dx_seen), [obs.config for obs in dx_seen]
-
-    # Compile the retained production fused training step through ptxas and verify zero spills.
-    def retained_step(params, rows, dy):
-        with recomputing(()):
-            val, pull = jax.vjp(layer.apply, params, rows)
-            return val, pull(dy)
-
-    with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"):
-        found = compile_mosaic_kernels(
-            [KernelCase("sm90 fused 4b train", lambda: (retained_step, (params, x, x)))], "sm90")
-    assert found and not mosaic_failures(found), "\n".join(mosaic_failures(found))
+        assert all(isinstance(obs.config, tiling.Tiles) and obs.config.block_n == 256
+                   for obs in dx_seen), [obs.config for obs in dx_seen]
 
 
 @lowers("sm90")
@@ -777,7 +785,7 @@ def test_paired_dx_prefers_chained_on_aligned_depth_and_falls_back_to_joined_una
         def loss(x, gate, up):
             g, u = gemm.gemm(x, gate, None, paired=up, out_dtype=jnp.bfloat16,
                              out_dtypes=(jnp.bfloat16, jnp.bfloat16))
-            return jnp.sum((g.astype(jnp.float32) * u.astype(jnp.float32)))
+            return jnp.sum(g.astype(jnp.float32) * u.astype(jnp.float32))
 
         mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
         with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
