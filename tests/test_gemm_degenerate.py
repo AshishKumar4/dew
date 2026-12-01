@@ -96,14 +96,19 @@ def _call(form: str, sizes, dense: bool):
 
 def _run(form: str, operands: dict, sizes, dense: bool, kernel: str | None, gpu: str):
     """The call's outputs and every operand's gradient under the outputs' cotangents, on `gpu` as `kernel`
-    routes it (None: as derived)."""
+    routes it (None: as derived), as one compiled program (an interpreted kernel's body run whole, not an
+    operation at a time)."""
     call = _call(form, sizes, dense)
     differentiated = (operands["rows"], operands["matrices"], operands["scale"], operands["bias"],
                       operands["row_scale"])
     chosen = {} if kernel is None else {"grouped_matmul": kernel}
-    with generation.assumed(gpu), generation.chosen(**chosen):
+
+    def pulled(*differentiated):
         outs, pull = jax.vjp(call, *differentiated)
         return outs, pull(operands["cotangents"][:len(outs)])
+
+    with generation.assumed(gpu), generation.chosen(**chosen):
+        return jax.jit(pulled)(*differentiated)
 
 
 @pytest.mark.parametrize("form", FORMS)

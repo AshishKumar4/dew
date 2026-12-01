@@ -233,8 +233,7 @@ def test_an_expert_projection_runs_the_implementation_chosen_for_it_on_the_cpu(g
 
     with generation.assumed(generation_name), generation.chosen(grouped_matmul=implementation):
         operands_ = (jnp.asarray(x, jnp.bfloat16), jnp.asarray(w, jnp.float32))
-        # Mosaic's interpreter's ordered callbacks run eagerly: a jitted `linear_call` cannot carry them.
-        y, dx, dw = (products if implementation == "mosaic" else jax.jit(products))(*operands_)
+        y, dx, dw = jax.jit(products)(*operands_)
     assert (y.dtype, dx.dtype, dw.dtype) == (jnp.bfloat16, jnp.bfloat16, jnp.float32)
     routed(y, group, forward_products(x[:sum(sizes)], w, sizes), BFLOAT16, "y")
     routed(dx, group, input_gradient_products(dy[:sum(sizes)], w, sizes), BFLOAT16, "dx")
@@ -702,7 +701,6 @@ def test_a_gpu_no_one_measured_runs_the_tiles_its_facts_give_exactly(unseen):
                                                              precision="default",
                                                              interpret_on_cpu=True))(x, w, dy)
 
-    # Eagerly: the Mosaic interpreter's ordered callbacks are not a jitted `linear_call`'s to carry.
     with tuning.seen() as launches:
         assert_as_exact(through_mosaic, jax.jit(with_gradients(projection())), ragged_draw,
                         f"unseen {unseen}", seeds=SEEDS, truth_fn=with_gradients(projection(jnp.float64)))
@@ -731,7 +729,6 @@ def test_a_frozen_matrix_forms_no_kernel_gradient():
             return with_gradients(frozen(lambda x, w: gemm.gemm(x, w, group_sizes, out_dtype=jnp.bfloat16,
                                                                     interpret_on_cpu=True)))(x, w, dy)
 
-    # Eagerly: the Mosaic interpreter's ordered callbacks are not a jitted `linear_call`'s to carry.
     assert_as_exact(through_mosaic, jax.jit(with_gradients(projection())), ragged_draw, "frozen matrix",
                     seeds=SEEDS, truth_fn=with_gradients(projection(jnp.float64)))
 
@@ -1270,7 +1267,6 @@ def test_a_blackwells_projection_and_its_gradients_hold_check_1(sizes, out):
                                                      precision=precision, interpret_on_cpu=True))(x, w, dy)
 
     with generation.assumed("sm100"):
-        # Mosaic's interpreter's ordered callbacks run eagerly: a jitted `linear_call` cannot carry them.
         assert_as_exact(on_the_template, jax.jit(with_gradients(on_xla())), draw, f"sm100 {sizes} into {out}",
                         seeds=SEEDS, truth_fn=with_gradients(on_xla(jnp.float64)))
 
