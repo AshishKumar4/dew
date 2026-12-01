@@ -959,7 +959,7 @@ def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_few
 @pytest.mark.shared_setup("sm90_full_tiled_needs")
 @pytest.mark.parametrize("several", [False, True], ids=["one microbatch", "several"])
 def test_a_frontier_at_the_ladders_top_lists_its_offloaded_sibling_at_its_last_fit(tmp_path, monkeypatch,
-                                                                                    several):
+                                                                                    several, scanned_stacks):
     """A step whose plan is the remat ladder's top ('full') lists, past it, the sibling that keeps what
     'minimal' saves in pinned host memory in place of recomputing it ('minimal_offloaded'): as many device
     bytes as 'full', so no fit rung, but another speed, which the GPUs' timing chooses (row 1932). It is
@@ -970,7 +970,7 @@ def test_a_frontier_at_the_ladders_top_lists_its_offloaded_sibling_at_its_last_f
     compile at one did not fit. Its head tiled from the start, as the fused tiled head's plan beside it
     is: the untiled head's need falls with every microbatch, of which its rows allow any count they divide
     (`planning.splits`), so its own rung fits at some count, and only a step starting at the tiled head has
-    a room where 'full' takes two microbatches and the sibling fits."""
+    a room where 'full' takes two microbatches and the sibling fits. Its stack scanned until row 14457."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, remat_record
     from dew.objectives.base import head_fused_of, head_tile_of
     from dew.training.ahead import compile_ahead

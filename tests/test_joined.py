@@ -475,14 +475,17 @@ def test_projections_side_by_side_on_a_mesh_splitting_their_rows_take_each_devic
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels import tuning
-    from dew.nn.sharding import placing
+    from dew.nn.sharding import boxed, boxed_axes, placing
 
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:2]), (axis,)), "sm90")
     layer = _attention(bias=False)
     x = jax.ShapeDtypeStruct((4, 64, 256), jnp.bfloat16)
-    params = nn.unbox(jax.eval_shape(layer.init, jax.random.key(0), x))
+    drawn = jax.eval_shape(layer.init, jax.random.key(0), x)
+    params = nn.unbox(drawn)
+    # The layout and the axes the layer's parameters declare, as a trainer traces its step under both
+    # (`dew.nn.sharding.tracing`): a weight read by axes it declares is gathered where the layout places it.
     contexts = (jax.sharding.use_abstract_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
-                placing(Layout(min_shard=1)), generation.assumed("sm90"),
+                boxed(boxed_axes(drawn)), placing(Layout(min_shard=1)), generation.assumed("sm90"),
                 generation.chosen(grouped_matmul="mosaic", attention="xla"))
     with contextlib.ExitStack() as stack:
         for context in contexts:
