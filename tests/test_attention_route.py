@@ -1166,9 +1166,8 @@ def _receipt_calls() -> list:
                 "window": None, "dtype": jnp.bfloat16}
         calls.append(pytest.param(where, call, True, id=f"{where}-timed"))
         # A width none of its kind's receipts timed, where they part it by width (`CallKind.widths`).
-        widths = {width for (other, parted), each in attention_kernels.RECEIPTS.items()
-                  if other == where and parted._replace(widths=None) == kind._replace(widths=None)
-                  for width in each.timed.widths}
+        widths = {width for _, each in attention_kernels.MEASURED[where, kind._replace(widths=None)]
+                  for width in each.widths}
         past = {"width": {**call, "width": 2 * max(widths) if max(widths) < 256 else 32},
                 "longer": {**call, "rows": 1, "tokens": 2 * timed.longest},
                 # A head layout it did not time: at its group where it timed layouts exactly (8/2 for its
@@ -1239,16 +1238,22 @@ def test_a_reference_call_of_any_leading_axes_runs(shape):
 
 def _launches(fn, *operands) -> set[str]:
     """The kernels `fn`'s program launches, by the launches themselves: FlashAttention's FFI targets
-    ('flash'), the template's Pallas launches ('template', `report.named`'s `attention_` kernels), and any
-    other native launch by its name."""
+    ('flash'), cuDNN's fused attention by its forward's primitives (`fused_attention_stablehlo`'s, 'cudnn'),
+    the template's Pallas launches ('template', `report.named`'s `attention_` kernels), and any other native
+    launch by its name."""
+    from jax._src.cudnn import fused_attention_stablehlo as cudnn_attention
     from reference_error import equations
 
     from dew.nn import programs
 
+    cudnn_forward = (cudnn_attention._dot_product_attention_fwd_p,
+                     cudnn_attention._dot_product_attention_fwd_p_wrapper)
     found = set()
     for equation in equations(jax.make_jaxpr(fn)(*operands).jaxpr, prune=programs.opaque):
         if equation.primitive.name == "ffi_call" and "flash" in str(equation.params.get("target_name")):
             found.add("flash")
+        elif equation.primitive in cudnn_forward:
+            found.add("cudnn")
         elif programs.opaque(equation):
             name = str(equation.params.get("name") or equation.params.get("name_and_src_info"))
             found.add("template" if name.startswith("attention_") else name)

@@ -142,7 +142,10 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
         # flash kernel, whose default 128-row blocks must divide the length
         # (flash_attention.py:113-128, 1707-1715), so it would raise there.
         on_splash = resolved == 'tpu' and length % SPLASH_LANES == 0
-        windowed = resolved == 'flash' or (resolved in ('cudnn', 'tpu') and sinks is None)
+        # A split kernel's arms both take the window: its inference's (FlashAttention's, cuDNN's) and its
+        # training's, the template's.
+        windowed = (resolved in ('flash', 'flash_inference')
+                    or (resolved in ('cudnn', 'cudnn_inference', 'tpu') and sinks is None))
         # Flash takes packed documents as its varlen sequences where their cap is declared.
         packs = segment_ids is None or (resolved == 'flash' and max_segments is not None)
         if on_splash or (packs and (windowed or length <= 2 * span)):

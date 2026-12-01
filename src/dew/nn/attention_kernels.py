@@ -8,6 +8,7 @@ import functools
 import importlib
 import importlib.util
 import math
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import jax
@@ -257,12 +258,12 @@ class AttentionCase:
         if decodes(self):
             return device_generation(), CallKind.of(self.dtype, decode=True)
         where, kind = device_generation(), CallKind.of(self.dtype)
-        parts = [cell for cell in MEASURED if cell[0] == where and cell[1]._replace(widths=None) == kind]
+        parts = MEASURED.get((where, kind))
         # A kind no receipt declares on its generation (float64's) has no cell to leave.
-        if not parts:
+        if parts is None:
             return where, kind
-        held = next((cell for cell in parts if MEASURED[cell].holds(self)), None)
-        return held if held is not None else (where, kind._replace(measured=False))
+        held = next((part for part, timed in parts if timed.holds(self)), None)
+        return (where, held) if held is not None else (where, kind._replace(measured=False))
 
 
 class CallKind(NamedTuple):
@@ -904,9 +905,10 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "311.0, retained from M-NA-35-prefillb-g4, whose float64 check was sampled, not check 1's. Its "
         "training step fails check 1 at the seven cells run (dK's RMS 1.74 to 1.78 times the reference's), "
         "as do cuDNN's at width 64 and xla's where it plans within 40 GiB; cuDNN's does not compile at width "
-        "256. The template's training holds check 1 at all seven, timed at width 64 alone (2528.3, 19802.6 "
-        "and 10068.0 us), no arm's training timed qualified at width 256: a differentiated call trains on "
-        "the template, the default, not a timed route there")),
+        "256. The template's training holds check 1 at all seven, its qualified timing at width 64 alone "
+        "(2528.3, 19802.6 and 10068.0 us); at width 256 no arm's training holds a qualified timing "
+        "(FlashAttention-2's and xla's were timed and failed check 1, the template's passed it untimed): a "
+        "differentiated call trains on the template, the default, not a timed route there")),
     ('sm120', _G4_PARTS[_G4_CUDNN]): Receipt(_G4_CUDNN, CUDNN_INFERENCE, (
         "cuDNN's forward, holding check 1, measured fastest of the qualified forwards on an RTX PRO 6000 "
         "(G4) at width 128 (M-NA-39b-g4, as above), its median against FlashAttention-2's and the "
@@ -949,7 +951,8 @@ check), parted by width (`CallKind.widths`): the fastest qualified forward infer
 and 256 wide (1.15 to 1.95 times faster than the template's), cuDNN's at 128 (1.022 to 1.025 times faster
 than FlashAttention-2's by median); every reference's training fails check 1 or does not compile at every
 cell run, the template's holds it, so a differentiated call trains on the template ('flash_inference',
-'cudnn_inference'), timed at 64 and 128 wide, by default at 256, where no arm's training was timed."""
+'cudnn_inference'), its training's qualified timing at 64 and 128 wide, by default at 256, where no arm's
+training holds a qualified timing."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
 """Attention's declared cells (bible §4, owner 10-25; `Op.declared`), by (device generation, kind of call)
@@ -957,9 +960,21 @@ DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIP
 Every other call takes the template (`_attention_preferred`). Nothing is ranked at runtime: the
 list shrinks as the template wins."""
 
-MEASURED = {cell: receipt.timed for cell, receipt in RECEIPTS.items()}
-"""The shapes each declared cell's receipts timed (`RECEIPTS`); a call outside them is a cell none declares
-(`AttentionCase.cell`), which takes the template."""
+def _parts(receipts: Mapping[tuple[str | None, CallKind], Receipt]
+           ) -> dict[tuple[str | None, CallKind], tuple[tuple[CallKind, Timed], ...]]:
+    """`receipts`' timed shapes by generation and kind of call, each part of them (`CallKind.widths`) with
+    the cell it declares."""
+    parts: dict[tuple[str | None, CallKind], tuple[tuple[CallKind, Timed], ...]] = {}
+    for (where, kind), receipt in receipts.items():
+        base = (where, kind._replace(widths=None))
+        parts[base] = (*parts.get(base, ()), (kind, receipt.timed))
+    return parts
+
+
+MEASURED = _parts(RECEIPTS)
+"""The shapes each kind's receipts timed by generation (`RECEIPTS`), each part of them its own cell's
+(`CallKind.widths`); a call outside them is a cell none declares (`AttentionCase.cell`), which takes the
+template."""
 
 
 def template_infers(dtype, width: int, causal: bool) -> bool:
