@@ -233,6 +233,8 @@ class ColumnLocal:
     other its issuer's own read-out (a register accumulator's whole, tcgen05's 64 columns)."""
 
     hook: Callable
+    rows_local: bool = False
+    """Each row's value and cotangent read only that row, also in a tile across two groups."""
 
     def __call__(self, *tiles):
         return self.hook(*tiles)

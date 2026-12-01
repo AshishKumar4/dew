@@ -44,6 +44,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
+from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
 from dew.algebra import bits
@@ -133,8 +134,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          out_dtypes: tuple | None = None,
          precision: PrecisionLike = None, interpret_on_cpu: bool = False, prologue_jvp=None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
-         scatter: jax.Array | None = None, applied: jax.Array | None = None, named: tuple = (),
-         beside: tuple = (), selected: generation.Route | None = None):
+         scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
+         named: tuple = (), beside: tuple = (), selected: generation.Route | None = None):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
@@ -164,21 +165,14 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     int32 `[rows]` of a grouped call, a permutation, writes the product's row `i` at each output's row
     `scatter[i]`: the slots in token order, the un-permute fused into Mosaic GPU's stores
     (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read back through it, a
-    gather. `applied`, where given, is the prologue's operand already formed, `prologue(lhs, *sides)` rounded
-    to `lhs`'s dtype, which its producer wrote (a paired product's epilogue, beside `lhs` and the sides it
-    read): the product multiplies it in place of forming each tile, and every derivative is the prologue's
-    (`portable`'s, which forms it), so `applied` takes no cotangent, and reverse mode forms the prologue's VJP
-    in the transposed product's epilogue (`_input_cotangents`). An NVFP4 `rhs` (`NvFp4`; a stack of banks at
-    its `layer`, row 4861) is `_nvfp4_gemm`'s, frozen. `named`, a remat name or None an output (an epilogue's
-    output that is its accumulator rounded to its dtype, a gate's projection before its SwiGLU, `fused_gemm`
-    lifting the program's name onto it): each named output is a residual of the call's derivative under its
-    name (`checkpoint_name`), so a policy keeping the name keeps it, and the reverse pass reads the
-    accumulator from it where the epilogue reads its accumulator through that rounding alone, recomputing no
-    product (row 7131). `beside`, matrices of `rhs`'s groups and depth each of its own width: an output each
-    (a tuple), one launch over their columns side by side where one takes them (`mosaic_gpu.gmm`'s), the input
-    gradient chained in one accumulator, each kernel gradient its own; no kernels joined, no output split (row
-    6794, M-EM-59i); with no other part (`_gemm_refused`). `selected`, a caller's route of the forward
-    (`side_by_side`'s), runs as found."""
+    gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to `lhs`'s dtype.
+    The product multiplies it, but all derivatives are the prologue's; the transposed product's epilogue
+    forms its VJP. A retained `applied_name` lets dW read the sorted forward operand even if the output
+    is scattered. An NVFP4 `rhs` (possibly a stacked bank, row 4861) is frozen.
+    `named` marks outputs a remat policy may keep; a saved rounding can stand in for its accumulator in
+    the epilogue's VJP (row 7131). `beside` puts matrices of the same groups and depth side by side in a
+    launch, each with its own output and kernel gradient; the input gradient sums in one accumulator
+    (row 6794, M-EM-59i). `selected` runs the route the caller found (`side_by_side`)."""
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,))
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, epilogue=epilogue, out_dtype=out_dtype, layer=layer,
@@ -230,8 +224,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     def forward(*operands):
         return held_outputs(value(*operands), named, several, residuals)
 
+    retained = applied_name if applied is not None else None
     call = _Call(before, prologue_axes, after, epilogue_axes, dtypes, several, compute, plain,
-                 kept_outputs(named, residuals))
+                 kept_outputs(named, residuals), retained is not None)
 
     def backward(saved, operands, cotangent, live):
         # A residual output takes no cotangent: no caller reads it.
@@ -243,10 +238,19 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     # A named residual is the forward's as it ran, a remat policy's to keep (`linear_tangent`'s `nested`).
     differentiable = contracted("test_a_grouped_gemm_holds_every_order")(
         generation.linear_tangent(forward, _grouped_bound(backward), portable,
-                                   live_cotangents=True, zero_cotangents=True, unread=(9,),
+                                   live_cotangents=True, zero_cotangents=True,
+                                   unread=(9,) if retained is None else (),
                                    kind=KernelGlue(), nested=not any(named), primal=primal))
     return differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
-                          scatter, None if applied is None else jax.lax.stop_gradient(applied), beside)
+                          scatter, _held_applied(applied, retained), beside)
+
+
+def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | None:
+    """Keep a formed value as data, never as a second differentiable path to the prologue."""
+    if applied is None:
+        return None
+    held = jax.lax.stop_gradient(applied)
+    return held if name is None else checkpoint_name(held, name)
 
 
 def _grouped_bound(backward):
@@ -273,6 +277,7 @@ class _Call:
     plain: dict
     named: tuple[int, ...] = ()
     """The outputs the forward saves under their names (`gemm`'s `named`), in order: its `saved`."""
+    keep_applied: bool = False
 
 
 def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
@@ -318,16 +323,16 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
         d_lhs, d_prologue, operand = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes,
                                                        prologue, prologue_arrays, prologue_axes, compute,
                                                        {**options, 'gather': read},
-                                                       wide_rows=gather is not None)
+                                                       wide_rows=gather is not None,
+                                                       emit_operand=not call.keep_applied)
         if gather is not None:
             # Each token's routes summed wide, then rounded once to its dtype, as the packed kernel's
             # pullback sums them (row 12396: routes' 256 and -255.5, each rounded first, summed 0, not 0.5).
             d_lhs = jnp.zeros(tokens.shape, d_lhs.dtype).at[gather].add(d_lhs).astype(tokens.dtype)
-    # The operand the forward multiplied, as the kernel gradient reads it: written beside the input
-    # gradient where its epilogue formed the prologue's VJP (`_prologue_pulled`), else the rows through the
-    # prologue. A formed operand (`applied`) is the forward's alone, no residual of the reverse mode, so a
-    # remat policy that keeps the rows and the sides recomputes no product to form it.
-    multiplied = ((operand, None, (), ()) if operand is not None
+    # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
+    # it through the existing prologue when the derivative ran apart.
+    formed = applied if call.keep_applied else operand
+    multiplied = ((formed, None, (), ()) if formed is not None
                   else (tokens, prologue, prologue_arrays, prologue_axes))
     given = (own_rhs, *(() if own_paired is None else (own_paired,)), *own_beside)
     gradients = [None if place not in wanted
@@ -1938,7 +1943,8 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
 
 
 def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prologue, prologue_arrays,
-                      prologue_axes, compute, plain: dict, *, wide_rows: bool = False) -> tuple:
+                      prologue_axes, compute, plain: dict, *, wide_rows: bool = False,
+                      emit_operand: bool = True) -> tuple:
     """`lhs`'s and the prologue side operands' cotangents from the cotangent of the operand the forward
     multiplied (`prologue(lhs)` rounded to `lhs`'s dtype): each matrix's product with its accumulator's
     cotangent (none where it has none), one matrix's rounded once to `lhs`'s dtype, a paired product's two
@@ -1947,7 +1953,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     cotangent's rows read at `plain`'s `gather` where given (a scattered product's cotangent, read where its
     rows landed). Where the prologue is entrywise (`_entrywise`), its VJP is the last product's epilogue
     (`_prologue_pulled`, kernel-templates Appendix C row 17), so the operand's cotangent is never written,
-    and the operand itself is written beside the cotangents for the kernel gradient: returned third, None
+    the operand is written beside the cotangents unless the kernel gradient already holds it: returned third,
     where the prologue's VJP ran apart. With `wide_rows`, `lhs`'s cotangent is left wide (fp32 or wider),
     through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums before it rounds
     once (row 12396)."""
@@ -1990,7 +1996,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         last = at == len(reached) - 1
         if last and entrywise:
             pulled = _prologue_pulled(prologue, lhs, prologue_arrays, d, matrix, group_sizes, d_operand,
-                                      compute, options)
+                                      compute, options, emit_operand=emit_operand)
             if pulled is not None:
                 return pulled
         out = wide if (not last or prologue is not None) else rounded
@@ -2020,16 +2026,17 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
 
 
 def _entrywise(lhs, prologue, arrays: tuple, axes_of: tuple, plain: dict) -> bool:
-    """Whether a prologue's VJP is entrywise in its operand's cotangent: a dense call's (every row routed,
-    none gathered), each side operand one floating value an entry of `lhs` (`('rows', 'depth')`), so each
-    entry's cotangents, `lhs`'s and the sides', are the VJP's at that entry alone (`_prologue_pulled`)."""
-    return (prologue is not None and plain['dense'] and plain['gather'] is None
+    """The tile's prologue VJP, without a gather and with one floating side entry per input entry.
+    A grouped launch also needs row locality: dropping its unrouted rows must not change the VJP."""
+    return (prologue is not None and plain['gather'] is None
+            and (plain['dense'] or (isinstance(prologue, ColumnLocal) and prologue.rows_local))
             and all(tuple(axes) == ('rows', 'depth') and array.shape == lhs.shape
                     and jnp.issubdtype(array.dtype, jnp.floating)
                     for array, axes in zip(arrays, axes_of, strict=True)))
 
 
-def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior, compute, options: dict):
+def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior, compute, options: dict, *,
+                     emit_operand: bool):
     """`lhs`'s and an entrywise prologue's side operands' cotangents (`_entrywise`) as the epilogue of the
     product forming the operand's (`d @ matrix`, plus a paired product's `prior` where given): each entry's
     sum rounded to `compute` as the operand's cotangent, then the VJP of the prologue rounded to it,
@@ -2040,6 +2047,7 @@ def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior
     from dew.nn.kernels.gemm_route import _keeps_launch
 
     dtype = jnp.dtype(compute)
+    grouped = not options['dense']
 
     def formed(x, *sides):
         return prologue(x.astype(dtype), *sides).astype(dtype)
@@ -2047,18 +2055,32 @@ def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior
     def pulled(acc, *tiles):
         if prior is not None:
             acc, tiles = acc + tiles[0], tiles[1:]
+        live = None
+        if grouped:
+            # Unrouted rows have not passed through the prologue, even if their sides hold NaN.
+            *tiles, active = tiles
+            live = active[:, None] != 0
         operand, pull = jax.vjp(formed, *tiles)
-        return (*pull(acc.astype(dtype)), operand)
+        gradients = pull(acc.astype(dtype))
+        outputs = (*gradients, operand) if emit_operand else gradients
+        return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
 
     hook = ColumnLocal(pulled) if column_local(prologue) else pulled  # as its prologue is declared
     sides = (*(() if prior is None else (prior,)), lhs, *arrays)
-    outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays), dtype)
-    if not _keeps_launch(d, matrix, group_sizes, hook, sides, outs, (dtype,), options):
+    axes = (('rows', 'columns'),) * len(sides)
+    if grouped:
+        active = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes)).astype(jnp.int32)
+        sides, axes = (*sides, active), (*axes, ('rows',))
+    outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays))
+    if emit_operand:
+        outs = (*outs, dtype)
+    if not _keeps_launch(d, matrix, group_sizes, hook, sides, outs, (dtype,), options, side_axes=axes):
         return None
-    d_lhs, *d_sides, operand = _gemm(d, matrix, group_sizes, None, (), (), hook, sides,
-                                     (('rows', 'columns'),) * len(sides), outs, several=True,
-                                     summed_as=(dtype,), **options)
-    return d_lhs, tuple(d_sides), operand
+    d_lhs, *found = _gemm(d, matrix, group_sizes, None, (), (), hook, sides,
+                          axes, outs, several=True, summed_as=(dtype,), **options)
+    if emit_operand:
+        return d_lhs, tuple(found[:-1]), found[-1]
+    return d_lhs, tuple(found), None
 
 def _added(acc, prior):
     """An accumulator plus a wide product before it (`_input_cotangents`' paired sum)."""

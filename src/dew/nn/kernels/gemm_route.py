@@ -90,7 +90,7 @@ def _pin_refuses(call: tuple) -> bool:
 
 
 def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed_as: tuple,
-                  options: dict) -> bool:
+                  options: dict, *, side_axes: tuple | None = None) -> bool:
     """Whether `lhs @ rhs` with `hook` its epilogue over `sides` (`_added`'s prior product, a prologue's
     pulled-back tiles) runs on the launch its plain product runs on (`grouped_matmul.GROUPED`'s choice, read
     without reporting it: `selection.selected`), each the call `_gemm` makes of it (`_gemm_call`), its outputs
@@ -104,9 +104,10 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     if _part_counts(lhs.dtype, rhs.dtype, options['precision']) is not None:
         lhs, rhs = lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16)
     kernels = []
+    side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
     for epilogue, after, dtypes in ((None, (), outs[:1]), (hook, sides, outs)):
         call, product = _gemm_call(lhs, rhs, group_sizes, None, (), (), epilogue, after,
-                                   (('rows', 'columns'),) * len(after), dtypes, several=len(dtypes) > 1,
+                                   side_axes if epilogue is not None else (), dtypes, several=len(dtypes) > 1,
                                    transpose_rhs=options['transpose_rhs'], interpret=interpret,
                                    precision=options['precision'], dense=options['dense'], paired=None,
                                    first=options['first'], gather=options['gather'], scatter=None,

@@ -67,7 +67,7 @@ from .activations import (
 )
 from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, projection_flops
-from .gated_mlp import fuses_grouped
+from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
@@ -926,7 +926,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
                               _paired_call(paired, group_sizes, compute, implementation, precision))
         gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                               checkpoint_name(up_rows, Residual.UP_PROJ))
-        hidden = gated_product(activation)(*swiglu_clamped(gate_rows, up_rows, limit))
+        hidden = named_gated_product(gated_product(activation)(*swiglu_clamped(gate_rows, up_rows, limit)))
         if noted is not None:
             noted(hidden)
         return _computed(expert_projection(hidden, down, group_sizes, compute, implementation, precision,
@@ -940,7 +940,8 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     with _named(implementation):
         out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute, out_dtype=compute,
                         precision=precision, layer=down_layer, scatter=scatter,
-                        prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden)
+                        prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
+                        applied_name=kept_gated_product(explicit=scatter is not None))
     return _computed(out, compute)
 
 
