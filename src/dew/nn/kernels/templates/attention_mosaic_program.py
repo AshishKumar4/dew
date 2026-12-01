@@ -65,7 +65,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.hooks import Side
-from dew.nn.programs import branches, called, equations, is_inlined_call, on_tile
+from dew.nn.programs import branches, called, equations, flattened, inlined, is_inlined_call, live, on_tile
 
 
 def few_rows(family: mosaic.Family, rows: int | None) -> bool:
@@ -2102,7 +2102,7 @@ class BlockPlan(NamedTuple):
     """A forward's one plan of its output hook and value columns (`forward_block_plan`), which its pricing,
     allocation and emission read alike: the hook split past the launch, the block's `out_dtype`, the hook
     held in the kernel, and that hook's program at its launch's `tile` where it acts one entry at a time
-    (`entrywise_hook`), with the dtypes of the tiles it makes (`tile_dtypes`), which its epilogue
+    (`entrywise_hook`), with the dtypes of its peak live set (`live_dtypes`), which its epilogue
     replays a chunk of columns at a time (`sliced`). `traced` the held hook's program as its launch traced
     it once at `tile` (`output_program`), entrywise or not, which a whole-width epilogue replays (`whole`)
     rather than trace the hook again (train 1444's review)."""
@@ -2111,7 +2111,7 @@ class BlockPlan(NamedTuple):
     output_hook: bool
     program: Any = None
     tile: tuple[int, int] | None = None
-    tile_dtypes: tuple[str, ...] = ()
+    live_dtypes: tuple[str, ...] = ()
     traced: Any = None
 
     @property
@@ -2185,13 +2185,53 @@ def forward_block_plan(total_v: int, columns: int | None, out_dtype, *, has_outp
     plan = plan._replace(tile=tile, traced=traced)
     if not _acts_by_entry(traced.jaxpr, tile):
         return plan
-    return plan._replace(program=traced, tile_dtypes=_tile_dtypes(traced, tile))
+    return plan._replace(program=traced, live_dtypes=_peak_hook_dtypes(traced.jaxpr, tile))
 
 
-def _tile_dtypes(closed, tile: tuple[int, int]) -> tuple[str, ...]:
-    """The dtypes of the tiles an entrywise program (`entrywise_hook`) makes past its input."""
-    return tuple(jnp.dtype(_aval(var).dtype).name for eqn in closed.jaxpr.eqns for var in eqn.outvars
-                 if tuple(_aval(var).shape) == tile)
+def tile_values(values, tile):
+    return {v for v in values if not isinstance(v, jax_core.Literal)
+            and getattr(v.aval, "shape", None) == tile}
+
+
+def tile_lifetimes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]):
+    """A live equation, its tile operands still needed before it runs, its unrelated tiles that survive it,
+    and the tiles held as its result is made. Walk backwards so last uses need no separate index."""
+    needed = tile_values(jaxpr.outvars, tile)
+    for eqn in reversed(live(jaxpr.eqns, jaxpr.outvars)):
+        made = tile_values(eqn.outvars, tile)
+        across = needed - made
+        needed = across | tile_values(eqn.invars, tile)
+        yield eqn, needed, across, needed | made
+
+
+def _peak_hook_dtypes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> tuple[str, ...]:
+    """Dtypes of the heaviest simultaneous tile set in the entrywise hook replayed on one chunk. Open
+    helpers as emission does. Exclusive branches inherit only the outer tiles still needed afterwards."""
+    best = ()
+    bits = 0
+
+    def take(values):
+        nonlocal best, bits
+        size = sum(jax.dtypes.itemsize_bits(v.aval.dtype) for v in values)
+        if size > bits:
+            bits = size
+            best = tuple(sorted(jnp.dtype(v.aval.dtype).name for v in values))
+
+    def visit(body, held):
+        if any(called(eq) is not None for eq in body.eqns):
+            body, _, _ = flattened(body)
+        take(held | tile_values(body.outvars, tile))
+        for eq, before, across, during in tile_lifetimes(body, tile):
+            if eq.primitive is lax.cond_p:
+                take(held | before)
+                for branch in branches(eq):
+                    eqns, out = inlined(branch, eq.invars[1:], branch.consts)
+                    visit(branch.replace(eqns=eqns, outvars=out), held | across)
+            else:
+                take(held | during)
+
+    visit(jaxpr, set())
+    return best
 
 
 def entrywise_hook(hook: Callable | None, kinds: tuple[Kind, ...], dtypes: tuple[str, ...],
