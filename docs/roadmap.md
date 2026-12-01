@@ -10,7 +10,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13592, 13734, 13740, 13743, 13751, 14208]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14187, 14189, 14190, 14210, 14311, 14326, 14350, 14370, 14406]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14187, 14189, 14190, 14210, 14311, 14326, 14350, 14370, 14443, 14462, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 4519]
@@ -19,11 +19,12 @@ This page is generated from the maintainers' findings ledger as each change land
 - The template beats FA2 and FA3, its resources the model's. [1299, 13509, 5284, 5285, 5293]
 - Inference through the templates. [3424, 3602]
 - Carried JAX fixes upstream. [5403, 10742]
+- The suite's wall. [5478, 14449]
 - Convolution repairs above their owner. [5665]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
 - Every consumer runs the template's program. [13741]
-- The recurrence suite's wall: every case within CI's group target. [14410]
+- The recurrence suite's wall: every case within CI's group target. [14410, 14446]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
@@ -43,7 +44,6 @@ This page is generated from the maintainers' findings ledger as each change land
 - A Mosaic GPU kernel's reduction along a tile's rows issues its butterfly's shuffles (SHFL) and cross-lane combines, which emission does not count. [12889]
 - Exact on every path, every edge and every derivative order. [2656]
 - MoE transport, role-aware low precision and observability. [4515]
-- The suite's wall. [5478]
 - A 4B decision start's cold fit spends 152.8 s (template) and 162.2 s (vendor) in 12 traces of templates/report.py's certification program pulled_back…. [6593]
 - Pallas's interpreter compiles a thread map's body once per leased CPU client. [7087]
 - Log-linear attention 6.6x fla's forward on a GH200. [10525]
@@ -63,6 +63,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - Time to first step: the compile path's re-derivations. [5556]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
+- CI time: every test within 120 seconds. [14444, 14445]
 - Distributed and memory training modes. [156, 873, 1306, 617]
 - A fact and a question for the step's owner. [6646]
 - Gradients held to an update placed after the backward are parameter-sized temporaries. [6698]
@@ -89,6 +90,7 @@ This page is generated from the maintainers' findings ledger as each change land
 ## Algebra
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235]
+- 3.12:tests/test_algebra_laws.py#test_every_structure_of_the_backward_is_certified took 620 s (a check-1 site: its longest draws task 581 s (6 draws), then its…. [14463]
 - Released checkpoints judged on GPUs. [1703, 11674]
 - Dew's CI, test cache and compile-ahead tests. [5670, 14356]
 - VLLM engine's last_loop cache diverges from its own model code past the sliding window. [638]
@@ -107,3 +109,4 @@ This page is generated from the maintainers' findings ledger as each change land
 - Tests/test_gpu_mesh.py and tests/test_gpu_systems.py each span three lanes' code. [6421]
 - Tools that import their siblings by putting tools/ on sys.path at import time. [11756]
 - Jaxlib/XLA fork (abort a GPU's NCCL cliques when an execution fails on one rank, so its peers end instead of hanging in a running collective). [12352]
+- Dew sets --xla_backend_extra_options=xla_cpu_max_fusion_operands=0. [14456]
