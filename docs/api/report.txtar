@@ -745,6 +745,8 @@ dew.decision.layout.OptionLines
   marker: Literal['none', 'before', 'after'] = 'none'
   noul_first: Literal['true', 'false'] = 'true'
   values: dew.decision.layout.Values = Values(indexed=None, item='[{index}] {value}', start=0, empty=None, names='as_is')
+  alike: bool = False
+  unnamed: str | None = None
 dew.decision.layout.Reads
   table: tuple[tuple[str, str, How], ...]
 dew.decision.layout.RequestSummary
@@ -754,6 +756,7 @@ dew.decision.layout.RequestSummary
   options_join: str = ', '
   render: Render = 'entry'
   values: dew.decision.layout.Values = Values(indexed=None, item='[{index}] {value}', start=0, empty=None, names='as_is')
+  kinds: collections.abc.Mapping[str, str] | None = None
 dew.decision.layout.Schema
   stream: str = 'row'
 dew.decision.layout.Special
@@ -777,6 +780,7 @@ dew.decision.layout.Values
   start: int = 0
   empty: str | None = None
   names: Literal['as_is', 'words', 'lower'] = 'as_is'
+  positions: int | None = None
 dew.diffusion.discrete.MDLM
   mask_id: int
   eps: float = 0.001
