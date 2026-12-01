@@ -4,7 +4,6 @@
 # runs them all, one, or lists them (`--list`); the lanes' lint gate on armada reads this file at a commit and
 # runs each gate on its own container. Lines starting with # are comments.
 locks	sh tools/locks_gate.sh
-flake8	"$PYTHON" -m flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics --extend-exclude=.venv*
 ruff	"$PYTHON" -m ruff check $ruff_inputs
 slop	JAX_PLATFORMS=cpu "$PYTHON" -m tools.lint_slop
 # Dew's layering contracts, read from the source's imports (docs/design/architecture.md).
@@ -26,7 +25,6 @@ public-text	sh tools/base_history.sh && "$PYTHON" tools/public_text.py "$BASE"
 # No test a change touches reads an attribute its class never defines that it did not read before.
 test-types	sh tools/base_history.sh && "$PYTHON" -m tools.test_types "$BASE"
 fixtures	"$PYTHON" tools/fetched_fixtures.py check
-complexity	"$PYTHON" tools/complexity.py src/dew tools/lint_slop.py tools/lint_scopes.py examples recipes > complexity.json
 # A tutorial pinned to a commit is checked against that commit's API, which a shallow checkout fetches first.
 api-pages	sh tools/base_history.sh && PYTHONPATH=. uv run --no-project --with-requirements site/scripts/requirements.txt python site/scripts/gen_api.py --check
 api-tests	uv run --no-project --with-requirements site/scripts/requirements.txt --with pytest python -m pytest -q --noconftest tests/test_gen_api.py

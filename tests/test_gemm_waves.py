@@ -117,7 +117,7 @@ def test_a_dense_walk_weighs_the_tiles_filling_its_derived_tiles_wave_beside_its
                          interpret=False, dense=True)
         for tile, output in ((SPLIT, 64), (FILLING, 128)):
             assert launch.legal(ba, tile, target), tile
-            walk = launch._walked(ba, tile, target)[0]
+            walk = launch._priced(ba, tile, target)
             assert walk.output == output, (tile, walk)
         split, filling = (launch._walk_seconds(ba, tile, target) for tile in (SPLIT, FILLING))
         assert filling < split, (filling, split)
@@ -132,13 +132,16 @@ def test_a_clustered_walk_prices_each_ctas_row_tile_its_cluster_launches(rows, c
     """A dense walk's output tiles are the CTAs its launch grids (`mosaic_gpu.gmm`'s, `tgmm`'s: a cluster's
     tiles of `cluster` row tiles each, its last a padded partner's where the rows end within it): a B200
     pair of 128-row CTAs over 4,736 rows walks 38 row tiles a column (37 priced before, a whole wave of 148
-    at four column tiles where the launch walks 152), over 257 rows four (`pricing.split_walk`, row 14304)."""
+    at four column tiles where the launch walks 152), over 257 rows four (`pricing.gmm_walk`, row 14304)."""
     family = "tcgen05.pair" if cluster == 2 else "tcgen05"
     tiles = tiling.Tiles(128, 128, 64, 4, 1, cluster=cluster, family=family)
     with generation.assumed("sm100"):
         target = generation.gpu_target()
-        columns = pricing.tile_columns(tiles, pricing.family_of(tiles, jnp.bfloat16, target))
-        walk = pricing.split_walk(tiles, groups=1, rows=4096, depth=rows, width=4 * columns,
-                                  itemsizes=(2, 2), stored=2, multiprocessors=148, step_seconds=1e-7,
-                                  bandwidth=8e12, launch_seconds=None, target=target)
+        bundle = pricing.family_of(tiles, jnp.bfloat16, target)
+        columns = pricing.tile_columns(tiles, bundle)
+        walk = pricing.gmm_walk(tiles, bundle, rows=rows, called=rows, width=4 * columns, depth=4096,
+                                groups=None).priced(
+            operand_bytes=4096 * (rows + 4 * columns) * 2, held=rows, width=4 * columns, stored=2,
+            itemsizes=(2, 2), multiprocessors=148, step_seconds=1e-7, bandwidth=8e12, launch_seconds=None,
+            target=target)
     assert walk.output == walked * 4

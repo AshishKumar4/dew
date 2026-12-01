@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import math
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple, Protocol, runtime_checkable
 
@@ -16,12 +15,12 @@ from typing_extensions import TypeVar
 
 from dew.diffusion.process import Process
 from dew.diffusion.schedules import GeneralizedNoiseScheduler
+from dew.nn.aligned import aligned_sum
 from dew.nn.derivatives import Protected, contracted, declared_tangent, straight_through
-from dew.nn.float_bits import float_bits
 from dew.nn.kernels.generation import linear_map
-from dew.nn.precision import at_least_fp32, ordered_two_sum, power2, summed_once, two_product
+from dew.nn.precision import at_least_fp32
 from dew.nn.programs import on_host
-from dew.nn.sharding import broadcast_axes, excess_axes, explicit_placement, summed_like, unbroadcast
+from dew.nn.sharding import broadcast_axes, placed_like, varying, varying_like
 
 # tests/test_samplers.py checks the Diffusers-named solvers' trajectories and
 # trajectory gradients against fixtures recorded by tools/diffusers_reference.py;
@@ -176,44 +175,99 @@ def _split(weights: np.ndarray, dtype) -> np.ndarray:
     return np.stack([high, (scaled - high.astype(np.float64)).astype(dtype), powers.astype(dtype)], axis=-1)
 
 
-def _scaled(weight: jax.Array, term: jax.Array, lift: jax.typing.ArrayLike = 0
-            ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """A row's `weight` (`_split`'s triple) and `term` as `_sum` multiplies them: the weight's power of two
-    `2^e` split between them (`_taken`), `term` taking as much of it as keeps it a normal value whose
-    product with the pair stays finite, the pair the rest less `lift`, the power of two the sum of the
-    products takes once it is formed (`_lift`), so neither factor nor their product leaves the range where
-    the weighed term does not: a weight below the normals times a term of the normals' size (1.5 2^-126
-    times 0.75 is 1.125 2^-126, where 0.75 2^-126 alone flushes; train 1461's review), a term near the
-    float's largest under a weight below one. Returns the pair's two parts and the term, each scaled by an
-    exact power of two."""
-    power, taken = _taken(weight, term)
-    rest = power - taken - lift
-    return power2(weight[0], rest), power2(weight[1], rest), power2(term, taken)
+def _weighed_terms(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
+                   residuals: Sequence[tuple[int, jax.Array]] = ()
+                   ) -> tuple[list[tuple[jax.Array, jax.Array]], list[jax.Array]]:
+    """A solved step's sum of `operands`, each column's weighed by its entry of `row` (`[columns, 3]`, each
+    weight as the triple `_split` makes), as `dew.nn.aligned`'s terms and their powers: each column's weight
+    two terms, its pair's parts, beside its operand (a history's difference's second negated), under the
+    weight's power, and each of `residuals` (what a term's own rounding dropped, `Moved.low`) its column's
+    high part's. An operand the row weighs by zero is read as zero: one the step does not take (an unused
+    conversion's overflow, a history slot not yet filled) adds nothing, not its zero product's NaN."""
+    terms: list[tuple[jax.Array, jax.Array]] = []
+    powers: list[jax.Array] = []
+
+    def weighed(index: int, part: jax.Array, parts: Sequence[jax.Array]) -> None:
+        weight = row[index]
+        held = jnp.where(weight[0] == 0, jnp.zeros_like(part), part)
+        power = weight[2].astype(jnp.int32)
+        terms.extend((one, held) for one in parts)
+        powers.extend([power] * len(parts))
+
+    for index, operand in enumerate(operands):
+        for sign, part in zip((1, -1), operand, strict=False):
+            weighed(index, part, [sign * row[index, 0], sign * row[index, 1]])
+    for index, residual in residuals:
+        weighed(index, residual, [row[index, 0]])
+    return terms, powers
 
 
-def _taken(weight: jax.Array, term: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """A row's `weight`'s power of two `e` (`_split`'s triple) and how much of it `term` takes (`_scaled`):
-    as much as keeps `term` a normal value whose product with a pair under 2 stays finite, all of it where
-    the pair holds the weight whole (`e` zero) or `term` is zero."""
-    format_ = jnp.finfo(term.dtype)
-    power = weight[2].astype(jnp.int32)
-    _, binade = jnp.frexp(term)
-    # term 2^k is normal where its binade plus k reaches the least normal's, and times the pair (under 2)
-    # finite where it stays a binade under the largest's.
-    least = int(format_.minexp) + 1 - binade
-    most = int(format_.maxexp) - 1 - binade
-    return power, jnp.where((term == 0) | (power == 0), power, jnp.clip(power, least, most))
+def _sum(row: jax.Array, terms: Sequence[jax.Array], residuals: Sequence[tuple[int, jax.Array]] = ()
+         ) -> jax.Array:
+    """The step's sum of `terms`, one a column, and `residuals` weighed by `row` (`_formed`)."""
+    return _formed(row, [(term,) for term in terms], residuals)
 
 
-def _lift(weighed: Sequence[tuple[jax.Array, jax.Array]]) -> jax.Array:
-    """The power of two the products of `weighed` (each a weight's triple and its term) whose weight's power
-    passes what their term takes (`_taken`) are summed under and their sum then takes (`_scaled`'s
-    `lift`): the most any is left past it, none where none is, so each such pair stays under 2 and no
-    product passes the float's range where their sum does not (review of train 1490's P-F1:
-    (1 + 2^-24 + 2^-46) 2^127 times 2 - 2^-22, the pair's high part times the term infinite where the whole
-    product is the float's largest)."""
-    return functools.reduce(jnp.maximum, [jnp.maximum(power - taken, 0)
-                                          for power, taken in (_taken(*pair) for pair in weighed)])
+def _formed(row: jax.Array, operands: Sequence[Sequence[jax.Array]],
+            residuals: Sequence[tuple[int, jax.Array]] = ()) -> jax.Array:
+    """The step's linear form in `operands` (a history's difference two, weighed by its weight and its
+    negation, so the two cancel before any rounding: their tangents of 2^127 cancel beside a least normal's,
+    train 1519's P-F3) and `residuals`, weighed by `row` (`_weighed_terms`), every product exact
+    and aligned to the largest under its weight's power, summed with every rounding carried and added back
+    once (`aligned.aligned_sum`'s compensated form; Dot2): no product or partial sum leaves the float's
+    range where the sum does not, and a product left once larger ones cancel keeps its digits (2^100,
+    -2^100 and 2^-100 over unit terms read 2^-100, train 1536's F1; a weight below the format's normals keeps
+    its digits, train 1461's P0; a weight past its top, -2^141 over a zero difference, reads 0, train 1490's
+    P-F1). A plain float32 sum rounds each term onto the grid of the largest so far, where a shifted
+    difference's rounding is lost (`unipc.default`: its third step erred 1.498 times the reference's summed
+    plainly, 1.434 compensated). A map linear in its operands (`linear_map`): its tangent the same sum of
+    the tangents, its transpose each part's weight times the cotangent summed back to the part's type
+    (`_spread_to`, compensated), so `jax.linear_transpose` reads it (a clean prediction of one pixel beside a
+    sample of two pulled back to its own shape; train 1505's F2)."""
+    columns = tuple(index for index, _ in residuals)
+    moving = (tuple(tuple(operand) for operand in operands), tuple(residual for _, residual in residuals))
+    return linear_map(functools.partial(_summed, columns=columns),
+                      functools.partial(_sum_pulled, types=jax.tree.map(_typed, moving), columns=columns),
+                      row, moving)
+
+
+def _summed(row: jax.Array, moving, *, columns: tuple[int, ...]) -> jax.Array:
+    """`_sum`'s value of its operands and residuals (`moving`), each residual beside its column of
+    `columns`."""
+    operands, residuals = moving
+    terms, powers = _weighed_terms(row, operands, tuple(zip(columns, residuals, strict=True)))
+    return aligned_sum(terms, powers=powers, compensated=True)
+
+
+def _sum_pulled(row: jax.Array, cotangent: jax.Array, *, types, columns: tuple[int, ...]):
+    """`_sum`'s transpose: each operand's parts' weight (its pair, a history's second negated) times
+    `cotangent`, each residual's its column's high part's, summed to the part's type (`_spread_to`,
+    compensated), zero where the row weighs its column by zero."""
+    def pulled(index: int, like: jax.ShapeDtypeStruct, weights: list[jax.Array]) -> jax.Array:
+        spread = _spread_to(cotangent, weights, like, row[index, 2].astype(jnp.int32))
+        return jnp.where(row[index, 0] == 0, jnp.zeros_like(spread), spread)
+
+    operands, residuals = types
+    return (tuple(tuple(pulled(index, like, [sign * row[index, 0], sign * row[index, 1]])
+                        for sign, like in zip((1, -1), operand, strict=False))
+                  for index, operand in enumerate(operands)),
+            tuple(pulled(index, like, [row[index, 0]])
+                  for index, like in zip(columns, residuals, strict=True)))
+
+
+def _spread_to(cotangent: jax.Array, weights: Sequence[jax.Array], like: jax.ShapeDtypeStruct,
+               power: jax.Array | None = None) -> jax.Array:
+    """`weights`, each times `cotangent` (under `power` where given), summed to the type `like` over the axes
+    a term of it was broadcast across and the manual axes the cotangent varies over and it does not, as one
+    aligned sum (`aligned.aligned_sum`, compensated), placed as `like` is."""
+    axes = broadcast_axes(like.shape, cotangent.shape)
+    # Pooled over the manual axes its products vary over, a weight's or its power's among them, and the
+    # operand does not (one weight a device over a replicated cotangent pools them too).
+    pooled = varying(cotangent, *weights, *(() if power is None else (power,))) - varying(jax.typeof(like))
+    summed = aligned_sum([(weight, cotangent) for weight in weights], axis=axes or None,
+                         pooled=tuple(sorted(pooled)),
+                         powers=None if power is None else [power] * len(weights), compensated=True)
+    return placed_like(summed.reshape(like.shape).astype(like.dtype), like)
 
 
 class Moved(NamedTuple):
@@ -265,109 +319,11 @@ def _apart(a, b) -> Apart:
     return Apart(jnp.where(over, jnp.zeros_like(whole), whole), a, b, over, finite)
 
 
-def _sum(row: jax.Array, terms: Sequence[jax.Array],
-         residuals: Sequence[tuple[int, jax.Array]] = ()) -> jax.Array:
-    """The sum of `terms` each weighed by its entry of `row` (`[columns, 3]`, each weight as the triple
-    `_split` makes), compensated (`summed_once`, Dot2): each rounded weight's product and each sum's rounding
-    carried and added once, with the weights' residuals' products and `residuals`, what some terms' own
-    rounding dropped, each beside its term's column. A term the row weighs by zero is not read, so an operand
-    the step does not take (an unused conversion's overflow, a history slot not yet filled) adds nothing, not
-    its zero product's NaN. A plain float32 sum rounds each term onto the grid of the largest so far, where a
-    shifted difference's rounding is lost (`unipc.default`, m's weight several times x's: its third step erred
-    1.498 times the reference's from float64 summed plainly, 1.434 compensated, pooled over its 40 seeds).
-    A map linear in the terms (`linear_map`): its tangent the same sum of the tangents, each product scaled by
-    the tangents' own binades, and its transpose each term's weight times the cotangent (`_times`), so no
-    derivative is formed under a scale its primal's terms chose (review of train 1490's P-F1), each term's
-    cotangent summed back to its own shape and dtype where the sum broadcast it (`sharding.summed_like`: a
-    clean prediction of one pixel beside a sample of two; train 1505's F2).
-    Its derivative in `row` is the sum's of the terms each weighed by the row's tangent: a tabled step's
-    in its grid's times (`_timed_weights`)."""
-    columns = tuple(index for index, _ in residuals)
-    moving = (tuple(terms), tuple(residual for _, residual in residuals))
-    return linear_map(functools.partial(_summed, columns=columns),
-                      functools.partial(_sum_pulled, types=jax.tree.map(_typed, moving), columns=columns),
-                      row, moving)
-
-
 def _typed(term: jax.Array) -> jax.ShapeDtypeStruct:
-    """`term`'s type, as its cotangent takes it (`sharding.summed_like`): its shape, dtype and placement, and
+    """`term`'s type, as its cotangent takes it (`_spread`): its shape, dtype and placement, and
     the manual axes it varies over."""
     aval = jax.typeof(term)
     return jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat)
-
-
-def _summed(row: jax.Array, moving: tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]], *,
-            columns: tuple[int, ...]) -> jax.Array:
-    """`_sum`'s value of its terms and its residuals (`moving`), each residual beside its column of
-    `columns`. The products whose weight's power passes what their term takes (`_lift`) summed under the
-    most any leaves, that power restored on their sum, which joins the others' as one value, each other
-    product at its own scale, so a small one beside lifted ones that cancel keeps its digits; where that sum
-    passes the float's range, every product summed under the lift and a power of two past their count (no
-    partial sum of them past the range) and that power restored once they have cancelled (2^127 times 2
-    beside 2^126 times -3 is 2^126, review of train 1490's P-F1; three of 2^127 under weights of 1, 1 and
-    -1 sum to 2^127, where the first two summed passed the range, train 1519's P-F6)."""
-    terms, residuals = moving
-    weighed = [(row[index], jnp.where(row[index, 0] == 0, jnp.zeros_like(term), term))
-               for index, term in enumerate(terms)]
-    kept = [(row[index], jnp.where(row[index, 0] == 0, jnp.zeros_like(residual), residual))
-            for index, residual in zip(columns, residuals, strict=True)]
-    lift = _lift([*weighed, *kept])
-    lifted_small, lifted = _products(weighed, kept, lift, lifted=True)
-    small, products = _products(weighed, kept, 0, lifted=False)
-    held = summed_once([lifted_small], lifted)
-    apart = summed_once([small, power2(held, lift)], products)
-    # Each other product formed under the lift too before any is summed: summed at their own scale first,
-    # two of 2^127 under weights of one pass the range beside -2^128 times one that cancels them (train
-    # 1505's F5); and each under a power past their count, so no partial sum passes it (train 1519's P-F6).
-    under = lift + (2 * (len(weighed) + len(kept))).bit_length()
-    raised_small, raised = _products(weighed, kept, under, lifted=True)
-    lowered_small, lowered = _products(weighed, kept, under, lifted=False)
-    together = power2(summed_once([raised_small, lowered_small], [*raised, *lowered]), under)
-    return jnp.where(jnp.isfinite(apart), apart, together)
-
-
-def _sum_pulled(row: jax.Array, cotangent: jax.Array, *, types: tuple[tuple[jax.ShapeDtypeStruct, ...], ...],
-                columns: tuple[int, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
-    """`_sum`'s transpose: each of its terms' weight times `cotangent` (`_times`), each residual's its
-    column's weight's high part's, none where the row weighs its column by zero; each summed back to its
-    term's type (`types`, `_typed`) where the sum broadcast the term."""
-    def pulled(weight: jax.Array, like: jax.ShapeDtypeStruct) -> jax.Array:
-        weighed = jnp.where(weight[0] == 0, jnp.zeros_like(cotangent), _times(weight, cotangent))
-        return summed_like(weighed, like).astype(like.dtype)
-
-    terms, residuals = types
-    return (tuple(pulled(row[index], like) for index, like in enumerate(terms)),
-            tuple(pulled(row[index].at[1].set(0), like)
-                  for index, like in zip(columns, residuals, strict=True)))
-
-
-def _times(weight: jax.Array, value: jax.Array) -> jax.Array:
-    """`weight` (`_split`'s triple) times `value`: its pair's two parts' products summed under the power the
-    pair is left past what `value` takes (`_lift`), that power restored after."""
-    lift = _lift([(weight, value)])
-    high, low, held = _scaled(weight, value, lift)
-    return power2(high * held + low * held, lift)
-
-
-def _products(weighed: Sequence[tuple[jax.Array, jax.Array]], kept: Sequence[tuple[jax.Array, jax.Array]],
-              scale: jax.typing.ArrayLike, *, lifted: bool
-              ) -> tuple[jax.Array, list[tuple[jax.Array, jax.Array]]]:
-    """`_sum`'s products of one group, each of the other's terms read as zero, formed under the power of two
-    `scale` (`_scaled`'s `lift`): with `lifted`, those whose weight's power passes what their term takes
-    (`_taken`); else the rest. Returns their low parts' and `kept`'s residual products summed plainly, and
-    each high part with its term, as `summed_once` takes them."""
-    def own(weight: jax.Array, term: jax.Array) -> jax.Array:
-        power, taken = _taken(weight, term)
-        return jnp.where((power - taken > 0) == lifted, term, jnp.zeros_like(term))
-
-    scaled = [_scaled(weight, own(weight, term), scale) for weight, term in weighed]
-    small = scaled[0][1] * scaled[0][2]
-    for _, low, term in scaled[1:]:
-        small = small + low * term
-    for weight, residual in kept:
-        high, _, held = _scaled(weight, own(weight, residual), scale)
-        small = small + high * held
-    return small, [(high, term) for high, _, term in scaled]
 
 
 def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = None) -> jax.Array:
@@ -386,12 +342,10 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     # The terms the row weighs: a history slot it weighs by zero is none of the step's (`_sum`).
     special = [(term, row[index, 0] != 0) for index, term in enumerate(terms)
                if not isinstance(term, jax.Array)]
-    # The row's weights of the terms alone, its further columns (a shift, a kept weight) none of them.
-    # Taken so too where a weighed product of the step taken whole reads as zero, a subnormal a device
-    # flushes, that the plain step does not form (`_flushed`): a shifted difference's, or its partner's under
-    # its shifted weight (0.5 times 1.5 2^-126, where the plain step weighs 2^-124 by 2 and 1.5 2^-126 by -1;
-    # train 1452's P0), or a history difference's, then weighed apart (-0.11 times -4 2^-126, a DEIS step's,
-    # whose operands its weight keeps normal; its review).
+    # The row's weights of the terms alone, its further columns (a shift, a kept weight) none of them. Every
+    # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
+    # walk formed that flushed, a subnormal a device flushes to zero, is weighed apart (-0.11 times
+    # -4 2^-126, a DEIS step's; train 1452's P0 review).
     partnered = _partnered(row, terms)
     plain_row, plain, apart, weights = partnered, [], [], []
     flushed = jnp.zeros(jnp.shape(total), bool)
@@ -399,15 +353,11 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
         if isinstance(term, Moved):
             # Unshifted where its row shifted (its partner's weight `_partnered`'s).
             plain.append(jnp.where(term.shifted(row), term.x, term.whole))
-            flushed = flushed | _flushed(row, index, term.whole)
-            if isinstance(partner := terms[term.partner], jax.Array):
-                flushed = flushed | _flushed(row, term.partner, partner)
         elif isinstance(term, Apart):
-            # Apart where it alone is past the float's range, or its weighed difference flushes, or the
-            # difference itself does; a finite difference whole elsewhere (train 1389's P0: a shifted term's
-            # overflow expands no difference that does not).
-            vanished = (term.whole == 0) & (term.a != term.b) & term.finite & (row[index, 0] != 0)
-            lost = _flushed(row, index, term.whole) | vanished
+            # Apart where it alone is past the float's range, or the difference itself flushed; a finite
+            # difference whole elsewhere (train 1389's P0: a shifted term's overflow expands no difference
+            # that does not).
+            lost = (term.whole == 0) & (term.a != term.b) & term.finite & (row[index, 0] != 0)
             flushed = flushed | lost
             expanded = term.over | lost
             plain.append(jnp.where(expanded, term.a, term.whole))
@@ -421,8 +371,8 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
                             jnp.zeros((), bool))
     finite = functools.reduce(jnp.logical_and, [term.finite | ~active for term, active in special],
                               jnp.ones((), bool))
-    stepped = jnp.where((over | flushed | ~jnp.isfinite(total)) & finite, _sum(plain_row, [*plain, *apart]),
-                        total)
+    stepped = jnp.where((over | flushed | ~jnp.isfinite(total)) & finite,
+                        _sum(plain_row, [*plain, *apart]), total)
     # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
     # difference's tangent formed before it is weighed passes the float's range where the step's does not:
     # x = m = 1, their tangents 2^127 and -2^127; train 1430's P0) and each history's difference as its two
@@ -430,21 +380,6 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     rows, operands, moving = _unshifted(partnered, row, terms, timed)
     return straight_through(_formed(rows, operands) if moving is None else _linear(rows, moving, operands),
                             stepped)
-
-
-def _formed(row: jax.Array, operands: Sequence[tuple[jax.Array, ...]]) -> jax.Array:
-    """The step's linear form in its `operands` (`_unshifted`'s), each column's weighed by its entry of `row`
-    (`_sum`), a history's difference (two operands) by a map of its own (`_weighed_apart`) under a unit
-    weight, which cancels its two before it weighs them: their tangents of 2^127 cancel beside a least
-    normal's (train 1519's P-F3 review)."""
-    read, weights = [], row
-    for index, operand in enumerate(operands):
-        if len(operand) == 2:
-            read.append(_weighed_apart(row[index], *operand))
-            weights = weights.at[index].set(jnp.zeros_like(row[index]).at[0].set(1))
-        else:
-            read.append(operand[0])
-    return _sum(weights, read)
 
 
 Operands = tuple[tuple[jax.Array, ...], ...]
@@ -549,54 +484,41 @@ def _pulled_by(weights: jax.Array, cotangent: jax.Array,
                types: Types) -> Operands:
     """Each operand's cotangent under `weights`, the tangents of the step's weights in the walk's times: its
     column's times `cotangent`, a history difference's second negated (`_flat`), summed to its type
-    (`_spread_by`); `_moved_by`'s transpose in the terms, so a gradient's derivative in the times."""
+    (`_spread`); `_moved_by`'s transpose in the terms, so a gradient's derivative in the times."""
     signed, likes = _flat(weights, types)
-    parts = iter(_spread_by(tuple(likes), cotangent, signed))
+    parts = iter(_spread(signed, cotangent, tuple(likes)))
     return tuple(tuple(next(parts) for _ in operand) for operand in types)
 
 
-def _weighed_down(weight: jax.Array, cotangent: jax.Array, like: jax.ShapeDtypeStruct) -> jax.Array:
-    """`weight` times `cotangent`, summed to `like`'s shape, over a checked map's devices too where the
-    products vary over its axes and `like` does not, whatever its local shape (train 1534's F3: a shape-only
-    shortcut left each device's partial unpooled, -1 and -2 where -3), and placed as `like` is: each device's
-    products of an entry one aligned sum (`_aligned`), then the devices' partials another (`_pooled`), so no
-    product or partial sum leaves the range where the result does not and a device's products that cancel
-    leave no binade above another's partial. A replicated weight's partials cancel across devices before
-    any overflows (train 1536's F2: weighed first, 2 (2^127) and 2 (-2^127) read inf - inf); a weight that
-    varies over the map weighs its own device's partial (review of row 14281: pooled before weighing, local
-    weights 2 and 3 over partials 2 and 6 read 40, not 22), and a device's least normal outlives another's
-    cancelling top-binade products (its head's review: weights 2^127 and 1 over [2^127, -2^127] and
-    [2^-126, 0] read 2^-126); products below the least normal sum first (train 1534's F2: two of 2^-127
-    flushed before they summed to -2^-126). Each stage keeps what lies within its window below its largest
-    (`_aligned`, about 250 binades in a float32): a device's partial further below another's is lost though
-    the larger ones cancel, as a plain float sum loses it."""
-    wide = cotangent.astype(jnp.promote_types(jnp.promote_types(cotangent.dtype, like.dtype), jnp.float32))
-    products, binades = _significands(weight, wide)
-    axes = broadcast_axes(like.shape, products.shape)
-    top = _highest(products, binades)
-    top = jnp.max(top, axis=axes, keepdims=True, initial=_NO_BINADE) if axes else top
-    scaled, shift = _aligned(products, binades, top, math.prod(products.shape[axis] for axis in axes))
-    partial, shift = unbroadcast(scaled, like.shape), shift.reshape(like.shape)
-    if pooled := excess_axes(partial, jax.typeof(like)):
-        partial, shift = _pooled(partial, shift, pooled)
-    # Placed as `like` once scaled back: the shift keeps the products' placement (an Explicit axis's split
-    # of a dimension `like` holds whole; its head's review), which `like`'s replaces.
-    summed = power2(partial, shift)
-    placed = explicit_placement(jax.typeof(like))
-    return summed if placed is None else jax.sharding.reshard(summed, placed)
+def _spread(weights: jax.Array, cotangent: jax.Array, likes: tuple[jax.ShapeDtypeStruct, ...]
+            ) -> tuple[jax.Array, ...]:
+    """Each of `weights` times `cotangent`, summed to its term's type of `likes` (`_spread_to`, compensated,
+    every product formed exactly): a second derivative's map (`_pulled_by`), which a cancellation rounded
+    early loses: a pullback's target-time tangent 1.5 over pixels of 1 + 2^-23 and -1 is -3 2^-24 (train
+    1538's F1: each product rounded first read -2^-22); 2 (2^127) and 2 (-2^127) on two devices cancel in
+    range (train 1536's F2); a device's least normal outlives another's cancelling top-binade products
+    (train 1534's F2). A map linear in `weights` (`linear_map`) whose transpose is each term's cotangent
+    against `cotangent` (`_against`)."""
+    def spread(cotangent: jax.Array, weights: jax.Array) -> tuple[jax.Array, ...]:
+        return tuple(_spread_to(cotangent, [weights[index]], like)
+                     for index, like in enumerate(likes))
+
+    return linear_map(spread, functools.partial(_against, like=jax.typeof(weights)), cotangent, weights)
 
 
-def _pooled(partial: jax.Array, shift: jax.Array, axes: tuple[str, ...]) -> tuple[jax.Array, jax.Array]:
-    """Each device's `partial`, an aligned sum under `shift` (`_aligned`), summed over the manual `axes` as
-    one aligned sum of the devices' partials, each its significand under its own binade: a device's partial
-    that cancelled to nothing lifts no binade above another's; and the shift of that sum. Every device holds
-    both, typed as the axes' pool is."""
-    significand, exponent = _frexp(partial)
-    binade = exponent + shift
-    top = jax.lax.pmax(_highest(significand, binade), axes)
-    devices = math.prod(jax.lax.axis_size(axis) for axis in axes)
-    scaled, pooled = _aligned(significand, binade, top, devices)
-    return jax.lax.psum(scaled, axes), pooled
+def _against(read: jax.Array, cotangents: Sequence[jax.Array], *, like) -> jax.Array:
+    """Each of `cotangents` summed against `read` over every axis of their product and the manual axes it
+    varies over and `like` does not (`aligned.aligned_sum`, compensated): the weights' cotangent, typed as
+    `like`, of a map that weighs `read` (`_spread`, `_moved_by`)."""
+    def against(cotangent: jax.Array) -> jax.Array:
+        rank = max(np.ndim(cotangent), np.ndim(read))
+        pooled = tuple(sorted(varying(cotangent, read) - varying(like)))
+        return aligned_sum([(cotangent, read)], axis=tuple(range(rank)) or None, pooled=pooled,
+                           compensated=True).reshape(())
+
+    # Varying as the weights do, each device's own weight its own cotangent (a split weight's over a
+    # replicated read).
+    return varying_like(jnp.stack([against(cotangent) for cotangent in cotangents]).astype(like.dtype), like)
 
 
 def _flat(weights: jax.Array, operands: Sequence[Sequence]) -> tuple[jax.Array, list]:
@@ -609,194 +531,22 @@ def _flat(weights: jax.Array, operands: Sequence[Sequence]) -> tuple[jax.Array, 
 
 def _moved_by(weights: jax.Array, terms: Sequence[jax.Array]) -> jax.Array:
     """The sum of `terms` weighed plainly by `weights`, the tangents of a step's weights in the walk's times
-    (`_linear_tangent`): sum_i dw_i t_i, a map linear in the weights (`_weighed_by`). Every finite term is
-    read, a term the row weighs by zero among them, whose weight may move off zero (a step of no length's:
-    its review's F1)."""
+    (`_linear_tangent`): sum_i dw_i t_i, aligned (`aligned.aligned_sum`, compensated), a map linear in the
+    weights (`linear_map`) whose transpose is each term against the cotangent (`_against`). Every finite
+    term is read, a term the row weighs by zero among them, whose weight may move off zero (a step of no
+    length's: its review's F1)."""
     held = tuple(jnp.where(jnp.isfinite(lax.stop_gradient(term)), term, 0).astype(weights.dtype)
                  for term in terms)
-    return _weighed_by(held, weights)
 
+    like = jax.typeof(weights)
 
-# Three bilinear forms of weights w (one a term), terms t_i and a cotangent c: sum_i w_i t_i (`_weighed`),
-# each term's sum against c, <t_i, c> (`_against`), and each weight times c summed to its term's type
-# (`_spread`). Each is a map linear in either operand with the other held (`_weighed_by`, `_weighed_of` and
-# their kin, each a `linear_map`) whose transpose is another of the three, and its derivative the sum of its
-# two maps at their operands' tangents; so every order of a derivative through a step's weights' tangents
-# meets one of them, each formed under its own operands' binades, in range wherever its value is (row 14281:
-# the terms' derivative formed under the terms' binade read a direction of 2^120 past terms of 2^-60 as
-# 2^180, where their product with a unit weight is 2^120).
+    def weighed(terms: tuple[jax.Array, ...], weights: jax.Array) -> jax.Array:
+        return aligned_sum([(weights[index], term) for index, term in enumerate(terms)], compensated=True)
 
+    def pulled(terms: tuple[jax.Array, ...], cotangent: jax.Array) -> jax.Array:
+        return jnp.concatenate([_against(term, [cotangent], like=like) for term in terms])
 
-def _weighed_value(weights: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
-    """sum_i w_i t_i at each entry, one aligned sum of its products (`_aligned`): no product or partial sum
-    leaves the range where the sum does not, whichever factor is the large one (a weight of 1.5 2^127 over
-    terms of 1.5 2^-60 is 1.125 2^68 a term, where scaled by the terms' binade alone the products passed the
-    float's range before their scale came back; review of row 14281), products that cancel cancel in range
-    (2 2^127 less 2 2^127), and a small one left once they do is kept (train 1536's F1: weights 2^100,
-    -2^100 and 2^-100 over unit terms read 2^-100, where aligned to the largest binade the last read 2^-202,
-    zero)."""
-    products = [_significands(weights[index], term) for index, term in enumerate(terms)]
-    # One format for every product, the widest of theirs, so one shift aligns them all (its head's review: a
-    # float64 and a float32 term each lifted to its own format's top read 1 for 1 + 1).
-    wide = jnp.result_type(*(product for product, _ in products))
-    products = [(product.astype(wide), binade) for product, binade in products]
-    top = functools.reduce(jnp.maximum, [_highest(product, binade) for product, binade in products])
-    aligned = [_aligned(product, binade, top, len(products)) for product, binade in products]
-    return power2(sum(scaled for scaled, _ in aligned), aligned[0][1])
-
-
-def _aligned(product: jax.Array, binade: jax.Array, top: jax.Array, count: int
-             ) -> tuple[jax.Array, jax.Array]:
-    """`product`, a significand under `binade` (`_significands`), as one of `count` summed whose largest
-    binade is `top`, scaled by the power of two that puts that largest `_headroom` binades up (its scaled
-    sum, then scaled back by that power, `shift`, is the sum): each sum of them is in range, and its smaller
-    products are kept as far below it as the format's normal range reaches, about 250 binades in a float32,
-    not the 125 below one aligned at the unit. An entry of no nonzero product is zero whatever its scale."""
-    shift = top - _headroom(count, product.dtype)
-    return power2(product, binade - shift), shift
-
-
-def _headroom(count: int, dtype) -> int:
-    """The binade an aligned sum of `count` products lifts or lowers its largest to (`_aligned`): below the
-    format's top by its count's bits and one more, so no partial sum of them, each under one, passes it."""
-    return int(jnp.finfo(dtype).maxexp) - 2 - max(count - 1, 0).bit_length()
-
-
-def _significands(a: jax.Array, b: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`a b` as its factors' significands' product, in [1/4, 1) by magnitude, and the binade their exponents
-    sum to (`_frexp`), each factor at least float32 (`at_least_fp32`)."""
-    (high, raised), (low, lowered) = (_frexp(jnp.asarray(x, at_least_fp32(jnp.result_type(x))))
-                                      for x in (a, b))
-    return high * low, raised + lowered
-
-
-def _frexp(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`jnp.frexp(x)`, `x` as a significand in [1/2, 1) by magnitude and the power of two it scales by, read
-    from `x`'s bits (`float_bits`): a subnormal's significand normalized as a normal's is, where JAX's frexp
-    flushes a subnormal to zero (its head's review: two devices' partials of 2^-130 and 0 under one scale
-    read zero, not 2^-130); zero and a value past the finite ones as frexp gives them (exponent 0)."""
-    limits = jnp.finfo(x.dtype)
-    sign, biased, fraction, normalized, exponent = float_bits(x)
-    # The biased exponent of [1/2, 1): one below the bias.
-    halved = sign | ((limits.maxexp - 2) << limits.nmant) | normalized
-    significand = jax.lax.bitcast_convert_type(halved, x.dtype)
-    kept = ((biased == 0) & (fraction == 0)) | (biased == (1 << limits.nexp) - 1)
-    return jnp.where(kept, x, significand), jnp.where(kept, 0, exponent + 1).astype(jnp.int32)
-
-
-_NO_BINADE = jnp.iinfo(jnp.int32).min // 2
-"""The binade a zero product stands under (`_highest`): below every product's, so none is scaled by it."""
-
-
-def _highest(product: jax.Array, binade: jax.Array) -> jax.Array:
-    """`binade` where its `product` is not zero, else `_NO_BINADE`: a zero product scales no sum."""
-    return jnp.where(product == 0, _NO_BINADE, binade)
-
-
-def _weighed_by(terms: tuple[jax.Array, ...], weights: jax.Array) -> jax.Array:
-    """`_weighed` in its weights, transposed by `_against`."""
-    pulled = functools.partial(_swapped, functools.partial(_against_as, jax.typeof(weights)))
-    return linear_map(functools.partial(_swapped, _weighed), pulled, terms, weights)
-
-
-def _weighed_of(weights: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
-    """`_weighed` in its terms, transposed by `_spread`."""
-    return linear_map(_weighed, functools.partial(_spread, tuple(_typed(term) for term in terms)), weights,
-                      terms)
-
-
-def _against_value(terms: tuple[jax.Array, ...], cotangent: jax.Array) -> jax.Array:
-    """Each term's sum against `cotangent`, <t_i, c>, as the weights' cotangents `[terms]`: one aligned sum of
-    its products (`_aligned`), so no product or partial sum leaves the range where the sum does not, and a
-    small product left once the large ones cancel is kept."""
-    def against(term: jax.Array) -> jax.Array:
-        products, binades = _significands(term, cotangent)
-        top = jnp.max(_highest(products, binades), initial=_NO_BINADE)
-        scaled, shift = _aligned(products, binades, top, products.size)
-        return power2(jnp.sum(scaled), shift)
-
-    return jnp.stack([against(term) for term in terms])
-
-
-def _against_by(cotangent: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
-    """`_against` in its terms, transposed by `_spread`."""
-    pulled = functools.partial(_swapped, functools.partial(_spread, tuple(_typed(term) for term in terms)))
-    return linear_map(functools.partial(_swapped, _against), pulled, cotangent, terms)
-
-
-def _against_of(terms: tuple[jax.Array, ...], cotangent: jax.Array) -> jax.Array:
-    """`_against` in its cotangent, transposed by `_weighed`."""
-    pulled = functools.partial(_swapped, functools.partial(_weighed_as, jax.typeof(cotangent)))
-    return linear_map(_against, pulled, terms, cotangent)
-
-
-def _spread_value(likes: tuple[jax.ShapeDtypeStruct, ...], weights: jax.Array,
-                  cotangent: jax.Array) -> tuple[jax.Array, ...]:
-    """Each weight times `cotangent`, summed to its term's type of `likes` (`_weighed_down`)."""
-    return tuple(_weighed_down(weights[index], cotangent, like).astype(like.dtype)
-                 for index, like in enumerate(likes))
-
-
-def _spread_by(likes: tuple[jax.ShapeDtypeStruct, ...], cotangent: jax.Array,
-               weights: jax.Array) -> tuple[jax.Array, ...]:
-    """`_spread` in its weights, transposed by `_against`."""
-    return linear_map(functools.partial(_swapped, functools.partial(_spread, likes)),
-                      functools.partial(_against_as, jax.typeof(weights)), cotangent, weights)
-
-
-def _spread_of(likes: tuple[jax.ShapeDtypeStruct, ...], weights: jax.Array,
-               cotangent: jax.Array) -> tuple[jax.Array, ...]:
-    """`_spread` in its cotangent, transposed by `_weighed`."""
-    return linear_map(functools.partial(_spread, likes),
-                      functools.partial(_weighed_as, jax.typeof(cotangent)), weights, cotangent)
-
-
-def _swapped(form: Callable, residuals, moving):
-    """`form` of `moving` and `residuals`, in that order: a map `linear_map` takes as `(residuals, moving)`
-    whose form takes its moving operand first."""
-    return form(moving, residuals)
-
-
-def _weighed_as(like: jax.ShapeDtypeStruct, weights: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
-    """`_weighed` as the cotangent `like` is typed: the transpose of `_against` and `_spread` in it."""
-    return jnp.broadcast_to(_weighed(weights, terms), like.shape).astype(like.dtype)
-
-
-def _against_as(like: jax.ShapeDtypeStruct, cotangent: jax.Array, terms: tuple[jax.Array, ...]) -> jax.Array:
-    """`_against` as the weights `like` are typed: the transpose of `_weighed` and `_spread` in them."""
-    return _against(terms, cotangent).astype(like.dtype)
-
-
-def _bilinear(value: Callable, by: Callable, of: Callable, *, fixed: int = 0) -> Callable:
-    """`value`, bilinear in its last two operands after `fixed` static ones, with the derivative of such a
-    form: its map in the first given the second (`by`) at the first's tangent, plus its map in the second
-    given the first (`of`) at the second's; so every order of its derivative meets those maps."""
-    def tangent(*arguments):
-        *static, (first, second), (along_first, along_second) = arguments
-        return rule(*static, first, second), jax.tree.map(jnp.add, by(*static, second, along_first),
-                                                          of(*static, first, along_second))
-
-    rule = contracted("test_a_tabled_steps_linear_form_holds_every_order")(
-        declared_tangent(Protected(), value, tangent, nondiff_argnums=tuple(range(fixed))))
-    return rule
-
-
-_weighed = _bilinear(_weighed_value, _weighed_by, _weighed_of)
-"""sum_i w_i t_i, weights `[terms]` and terms of one broadcast shape (`_weighed_value`)."""
-
-_against = _bilinear(_against_value, _against_by, _against_of)
-"""Each term's sum against a cotangent, <t_i, c> (`_against_value`): `_weighed`'s transpose in its weights."""
-
-_spread = _bilinear(_spread_value, _spread_by, _spread_of, fixed=1)
-"""Each weight times a cotangent summed to its term's type (`_spread_value`): `_weighed`'s transpose in its
-terms."""
-
-
-def _flushed(row: jax.Array, index: int, term: jax.Array) -> jax.Array:
-    """Whether the row's weight of its column `index` times `term`, neither zero, reads as zero as `_sum`
-    forms it (`_scaled`): a subnormal product a device flushes."""
-    high, _, scaled = _scaled(row[index], term)
-    return (row[index, 0] != 0) & (term != 0) & (high * scaled == 0)
+    return linear_map(weighed, pulled, held, weights)
 
 
 def _partnered(row: jax.Array, terms: Sequence[Term], weights: jax.Array | None = None) -> jax.Array:
@@ -831,36 +581,6 @@ def _unshifted(partnered: jax.Array, row: jax.Array, terms: Sequence[Term], time
     return partnered, tuple(operands), None if timed is None else _partnered(row, terms, timed)
 
 
-def _weighed_apart(weight: jax.Array, a: jax.Array, b: jax.Array) -> jax.Array:
-    """A history's difference a - b weighed by `weight` (its row's pair, `_split`'s), a map linear in a and b
-    (`linear_map`) whose tangent and transpose are each in range wherever the weighed difference is: the
-    difference formed whole, then weighed, where it is in range (tangents of -1.5 2^-126 and 1.5 2^-126 under
-    a weight of 11, where halving each first flushes both; train 1452's P0), and taken at half scale where it
-    is not (two of 2^127 and -2^127 under a weight below a half); pulled back as each operand's weight, which
-    forms no difference. Zero where the row weighs it by zero, as `_sum` reads no term it weighs so."""
-    return linear_map(_apart_applied, _apart_pulled, weight, (a, b))
-
-
-def _apart_applied(weight: jax.Array, moving: tuple[jax.Array, jax.Array]) -> jax.Array:
-    a, b = moving
-    whole = a - b
-    formed = jnp.isfinite(whole)
-    held = jnp.where(formed, whole, 0)
-    half = 0.5 * jnp.where(formed, 0, a) - 0.5 * jnp.where(formed, 0, b)
-    # Of the two, the one taken is the other's zero, which lifts nothing (`_lift`).
-    lift = _lift([(weight, held), (weight, half)])
-    whole_hi, whole_lo, held = _scaled(weight, held, lift)
-    half_hi, half_lo, half = _scaled(weight, half, lift)
-    weighed = power2(jnp.where(formed, whole_hi * held + whole_lo * held,
-                               (half_hi * half + half_lo * half) * 2), lift)
-    return jnp.where(weight[0] == 0, jnp.zeros_like(weighed), weighed)
-
-
-def _apart_pulled(weight: jax.Array, cotangent: jax.Array) -> tuple[jax.Array, jax.Array]:
-    pulled = jnp.where(weight[0] == 0, jnp.zeros_like(cotangent), _times(weight, cotangent))
-    return pulled, -pulled
-
-
 def _shifted(xp, a, b, shift):
     """The weights of x - shift m and of m that weigh x by `a` and m by `b`, so a x + b m is
     a (x - shift m) + (b + a shift) m. With `shift` the rate the model read m at (sigma for eps, alpha
@@ -878,23 +598,20 @@ def _shifted(xp, a, b, shift):
 def _moved(x, output, row: jax.Array, shift: int, partner: int, kept: int) -> Moved:
     """x - shift output (`_shifted`; `shift` its row's column) as `_weighted` weighs it, beside `output` as
     the step's term `partner`, whose unshifted weight is the row's column `kept`: taken whole, as the walk
-    takes it, and unshifted where the whole is past the float's range though x and output are not (2^127
-    less -2^127 is past float32's, while the step itself need not be; train 1362's P-F2)."""
-    # The shift's product and the difference each rounded once, what both dropped carried beside it
-    # (`two_product`, `two_sum`): exact where no product or sum passes the float's range.
-    high, _, scaled = _scaled(row[shift], output)
-    moving, dropped = two_product(high, scaled, bit_split=True)
-    # The larger operand first (`ordered_two_sum`): a difference landing near the float's largest from
-    # operands of other signs keeps its rounding, where TwoSum's own differences overflow (train 1430's
-    # P0: -1.5 2^104 less -FLT_MAX, its -2^103 dropped).
-    whole, low = ordered_two_sum(x, -moving)
-    low = low - dropped
+    takes it, the difference of x and the shift's high part times output rounded once, what that rounding
+    left carried beside it (`aligned.aligned_sum`'s compensated form: exact products, range-safe), so a shift
+    that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26: train 1389's P0); unshifted where the whole
+    is past the float's range though x and output are not (2^127 less -2^127 is past float32's, while the
+    step itself need not be; train 1362's P-F2), or where a difference of unequal values reads as zero, a
+    subnormal a device flushes (train 1423's P0)."""
+    weight = row[shift]
+    power = weight[2].astype(jnp.int32)
+    terms, powers = [(x,), (-weight[0], output)], [None, power]
+    whole = aligned_sum(terms, powers=powers, compensated=True)
+    low = aligned_sum([*terms, (-whole,)], powers=[*powers, None], compensated=True)
+    moving = aligned_sum([(weight[0], output)], powers=[power], compensated=True)
     finite = jnp.isfinite(x) & jnp.isfinite(output)
-    # Unshifted too where the difference of two unequal values reads as zero, or the shift's own product
-    # does of two nonzero ones: a subnormal a device flushes (2 2^-126 less 2.5 2^-126 halved, -2^-127;
-    # train 1423's P0; 0.5 times 1.25 2^-126, train 1430's), whose shifted step would lose it.
-    flushed = (moving == 0) & (row[shift, 0] != 0) & (output != 0)
-    over = (~jnp.isfinite(whole) | ~jnp.isfinite(low) | ((whole == 0) & (x != moving)) | flushed) & finite
+    over = (~jnp.isfinite(whole) | ~jnp.isfinite(low) | ((whole == 0) & (x != moving))) & finite
     held = ~over & jnp.isfinite(low)
     return Moved(jnp.where(over, jnp.zeros_like(whole), whole), jnp.where(held, low, jnp.zeros_like(low)), x,
                  over, finite, shift, partner, kept)

@@ -392,27 +392,38 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_
             np.testing.assert_array_equal(again[name], expected, err_msg=f"{label} {name}")
 
 
-def test_a_cohort_whose_policy_binds_its_snapshot_to_another_model_is_served_by_that_model():
+@pytest.mark.parametrize("bound", ["another model", "other numerics", "other kernel pins"])
+def test_a_cohort_whose_policy_binds_its_snapshot_otherwise_is_served_as_it_is_bound(bound):
     """A policy whose `bind` hands a cohort's snapshot to another model over a tree of the same shapes (its
-    logits scaled otherwise) is served by that model, as a fresh collector's policy over it draws, every
-    action and likelihood: the server a cohort before was made for its own model, which a reload of the
-    weights alone keeps (train 1536's review, F2)."""
-    model = attention_model()
-    scaled = replace(model, logits_scaling=2.0)
-    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
-    rescaling = {"on": False}
+    logits scaled otherwise), or to the same model under other numerics or kernel pins (`InItsForm`), is
+    served as it is bound, by a server made for it, as a fresh collector's policy bound so draws, every
+    action and likelihood: the server a cohort before was made for the policy before, which a reload of the
+    weights alone keeps (train 1536's review, F2; train 1539's, F1: a bind changing only numerics or pins
+    reused it)."""
+    from dew.nn.precision import Numerics
 
-    class Rescaling(TextGeneration):
+    model = attention_model()
+    changed = {"another model": {"model": replace(model, logits_scaling=2.0)},
+               "other numerics": {"precision": Numerics(forms="accurate")},
+               "other kernel pins": {"kernels": (("layer_scan", "plain"),)}}[bound]
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    rebinding = {"on": False}
+
+    class Rebinding(TextGeneration):
         def bind(self, variables, progress=None):
             held = super().bind(variables, progress)
-            return replace(held, model=scaled) if rescaling["on"] else held
+            return replace(held, **changed) if rebinding["on"] else held
 
-    served = EpisodeCollector(Rescaling(model, variables), conversations, lambda episode: 1.0, PROMPT,
+    served = EpisodeCollector(Rebinding(model, variables), conversations, lambda episode: 1.0, PROMPT,
                               RESPONSE, TURNS, sampling=GREEDY, cache=PagedKV(page_size=2))
     collected(served, variables)
-    rescaling["on"] = True
+    held = served.served.server
+    rebinding["on"] = True
     again = collected(served, variables)
-    fresh = collected(collector(scaled, variables, GREEDY, cache=PagedKV(page_size=2)), variables)
+    assert served.served.server is not held
+    fresh = collected(EpisodeCollector(replace(TextGeneration(model, variables), **changed), conversations,
+                                       lambda episode: 1.0, PROMPT, RESPONSE, TURNS, sampling=GREEDY,
+                                       cache=PagedKV(page_size=2)), variables)
     for name, expected in fresh.items():
         np.testing.assert_array_equal(again[name], expected, err_msg=name)
 

@@ -135,6 +135,7 @@ class Choice(enum.StrEnum):
     GEMM_EPILOGUE = 'gemm_epilogue'
     GEMM_PROLOGUE = 'gemm_prologue'
     GROUPED_MATMUL = 'grouped_matmul'
+    HEAD = 'head'
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
     "scanned", the default (row 4074), runs each run of like layers and each period's repeats under one
@@ -1066,17 +1067,18 @@ TARGETS = {target.generation: target for target in (
               # its hand-off 0.695 us in both; its launch fit no line (negative slopes).
               measured={'NVIDIA H100 80GB HBM3': Measured(1.87e-6, 3.190e12, launch=1.02e-6, handoff=0.78e-6),
                         'NVIDIA H100 PCIe': Measured(2.11e-6, 1.980e12, handoff=0.695e-6),
-                        # Its multiprocessors' clock under large GEMM products: 1.672 GHz,
-                        # sm__cycles_elapsed.avg.per_second under ncu --clock-control none, 1.630 to 1.723
-                        # over the profiled template and cuBLAS arms of the 4B's and Qwen3-32B's projections
-                        # (M-NG-87-88-90b-gh200/20261130T145553Z), its 128 x 256 x 64 step priced 0.664 us
-                        # against 0.651 measured. M-EM-36-gh200's 1.496 was ncu's default base-clock control,
-                        # the wrong condition for a loaded clock.
+                        # Its multiprocessors' clock under a training step's sustained tensor-core load:
+                        # 1.358 GHz, a 10 s back-to-back stream of the 4B's up kernel gradient sampled every
+                        # 50 ms (1357.5 MHz weighted, 1350 to 1590), under the software power cap throughout
+                        # (event 0x4, 636 W mean, 658 W most; M-NG-91-92b-gh200/20261130T170113Z). A short
+                        # launch runs faster before the cap bites: 1.669 GHz under ncu --clock-control none
+                        # (1.664 to 1.674, the same receipt; M-NG-87's 1.630 to 1.723), the clock a receipt's
+                        # few timed rounds meet. M-EM-36-gh200's 1.496 was ncu's base-clock control.
                         # A tile copied from device memory past an L2 eviction, waited on: 464.5 ns and
                         # 5.17 ps a byte over 4 to 64 KiB (from L2, 203.1 ns and 5.06 ps;
                         # FS-4123-LATENCIES2-gh200).
                         'NVIDIA GH200 480GB': Measured(2.51e-6, 3.812e12, launch=0.86e-6, handoff=0.71e-6,
-                                                       loaded_clock=1.672e9, copy=(464.5e-9, 5.17e-12)),
+                                                       loaded_clock=1.358e9, copy=(464.5e-9, 5.17e-12)),
                         'NVIDIA H200': Measured(2.81e-6, 4.617e12)},
               # PCIe Gen5 x16 (the H100 and H200 datasheets' 128 GB/s both ways, SXM, PCIe and NVL alike);
               # the GH200's NVLink-C2C to its Grace (the GH200 datasheet's 900 GB/s both ways).

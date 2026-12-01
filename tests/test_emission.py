@@ -407,6 +407,44 @@ def test_a_launchs_cost_counts_a_scalar_predicate_as_the_gpu_computes_it(predica
     assert compiles.count == 0, compiles.programs
 
 
+@pytest.mark.parametrize("named", [True, False], ids=["launch-named", "unnamed"])
+def test_a_kernel_its_launch_names_is_counted_once_a_target_however_often_it_traces(named):
+    """A kernel a launch names (`report.named` within its `launching`: its launch's digest in its name)
+    traced again, its launch built afresh as a program traced again builds it (a planner's next candidate, a
+    step retraced), reads the count its first trace made: its work the one count's (row 5556: a
+    delta-scanned plan counted the same launches 176 times, 60 s of its 868 s); counted for another
+    architecture, a count of its own. One no launch names (a test's, a tool's) is counted at each trace, its
+    works equal and apart."""
+    from dew.nn.kernels.templates import attention, report
+    from dew.nn.kernels.templates.attention_mosaic import MosaicForward, Tiles
+
+    name = None
+    if named:
+        op = MosaicForward()
+        q = jax.ShapeDtypeStruct((1, 16, 1, 16), jnp.bfloat16)
+        starts = jax.ShapeDtypeStruct((1, 16), jnp.int32)
+        bound = op.bind(q, q, q, starts, starts, None, None, (), (), None, residuals=attention.Kept.NONE,
+                        interpret=True)
+        with generation.assumed("sm90"), report.launching(op, bound, Tiles(16, 16, 2, 1, family="wgmma")):
+            name = report.named("counted_once")
+
+    def body(x_ref, o_ref):
+        o_ref[...] = jnp.exp(x_ref[...])
+
+    def work(target: str):
+        launch = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", kernel_name=name)
+        with generation.assumed(target):
+            traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=1, bytes_accessed=0)))(_ROW).jaxpr
+        (kernel,) = [equation for equation in programs.equations(traced)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel)
+
+    works = [work("sm90") for _ in range(3)]
+    assert all(each == works[0] for each in works)
+    assert len({id(each) for each in works}) == (1 if named else 3)
+    assert work("sm80") is not works[0]
+
+
 def test_a_launchs_cost_folds_a_bodys_64_bit_arithmetic_at_its_width():
     """A kernel whose body alone traces under x64 (its own `jax.enable_x64`), its warpgroup's index widened to
     int64 and 2**31 added: its launch's cost (`emission.costed`, folded outside that scope) folds the sum at
@@ -872,6 +910,66 @@ def test_a_layout_cast_to_its_operands_own_layout_takes_its_registers():
     assert role.live == 64 * 128 // 128, role.live
 
 
+def test_a_calls_output_it_returns_as_it_was_given_is_its_operands_registers():
+    """A tile passed through a call that returns it as it was given (a checkpoint of the identity, as a walk's
+    index passes through its stream's mark, `rings.stream_index`) and summed with itself: the call's output is
+    its operand's registers (`liveness.passed`: a call's result that is its program's own parameter is its
+    operand's buffer), so the sum, written in place, holds one 64 x 128 fp32 tile, 64 registers a thread (row
+    14187: an sm90 fused dK/dV's marked indices and accumulators read as copies, 252 registers a thread at
+    d64 against its consumers' 240)."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = staged[...]
+        staged[...] = tile + jax.checkpoint(lambda value: value)(tile)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
+def test_a_tiles_slices_are_its_registers_while_it_lives():
+    """A 64 x 128 fp32 tile read as four 64 x 32 column slices, each stored after all are taken: Mosaic GPU
+    slices a fragmented array by whole tiles of its registers (`FragmentedArray.__getitem__`), so the slices
+    hold none of their own while the tile lives and the walk holds one tile, 64 registers a thread (row 14187:
+    a fused backward's dQ and its 32-column slices read together, an sm90 d128 dK/dV at 275 registers a
+    thread against its consumers' 240)."""
+    def body(out_gmem, staged, parts):
+        del out_gmem
+        tile = staged[...] * 2.0
+        chunks = [tile[:, at:at + 32] for at in range(0, 128, 32)]
+        for at, chunk in enumerate(chunks):
+            parts[at] = chunk
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+        plgpu.SMEM((64, 128), jnp.float32), plgpu.SMEM((4, 64, 32), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
+def test_a_slice_of_a_slice_is_held_past_the_tile_it_views():
+    """A 64 x 32 slice of a 64 x 64 slice of a 64 x 128 fp32 tile, read after the tile's last reading while
+    another tile is held: a view of a view is backed by the tile (`liveness.Views`), so once the tile dies the
+    slice holds its own 16 registers a thread beside the next tile's 64 (the review of K01-102: the nested
+    slice was released with neither, read as holding none)."""
+    def body(out_gmem, staged, whole, part):
+        del out_gmem
+        tile = staged[...] * 2.0
+        narrow = tile[:, :64][:, :32]
+        whole[...] = tile
+        staged[...] = staged[...] * 3.0
+        part[...] = narrow
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+        plgpu.SMEM((64, 128), jnp.float32), plgpu.SMEM((64, 128), jnp.float32),
+        plgpu.SMEM((64, 32), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == (64 * 128 + 64 * 32) // 128, role.live
+
+
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
     """Two works side by side (`Work.__add__`, built past its `__init__`), every field of each drawn
     nonzero: each unit the two's sum, field by field as `dataclasses.fields(Work)` lists them, its span the
@@ -1224,7 +1322,7 @@ def test_static_work_outside_loops_runs_on_its_path_once_a_call():
 @pytest.mark.parametrize("held", ["step", "scope", "branch"])
 def test_a_steps_mask_of_a_runtime_value_counts_its_integer_operations_each_step(held):
     """A walk step's mask of its tile's indices offset by its parity (`index % 2`, a value the count holds
-    concretely at each trip it reads, `emission._Place`, none of the program's constants) is computed each
+    concretely at each trip it reads, `ranges.Place`, none of the program's constants) is computed each
     step, its integer operations counted every step: in the step, in a scope's body that captures it
     (`pl.run_scoped`), whose constants are as its operands are, or by the literal offset a branch the parity
     selects returns, whose outputs vary as its selector does."""

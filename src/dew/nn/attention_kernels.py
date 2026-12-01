@@ -20,8 +20,7 @@ from dew._devices import deterministic_ops_requested
 from .kernels import decode_attention, generation
 from .kernels.generation import INHERENT, Choice, bf16_dot_runs, capability, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Requirement
-from .kernels.templates import attention_route
-from .kernels.templates.attention import DTYPES as TEMPLATE_DTYPES
+from .kernels.templates.attention import DROPS_NOT, DTYPES as TEMPLATE_DTYPES, drops
 from .precision import wide_cpu_arithmetic
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -719,15 +718,14 @@ TEMPLATE_SUPPORTS = (
           "an automatic sequence axis gathers the keys, and a pallas call would gather the queries back",
           row=INHERENT),
     _Need('dropout',
-          lambda case: not case.dropout or attention_route.drops(case.dtype),
-          attention_route.DROPS_NOT, row='1521'),
+          lambda case: not case.dropout or drops(case.dtype), DROPS_NOT, row='1521'),
     _ARITHMETIC,
 )
 """The attention template's requirements (`attention_route.attend`, the 'template' kernel): one dtype of fp32,
 bf16 and fp16 on the queries and keys alike, no arbitrary mask and no bias, no sharded sequence axis, and the
 call's default arithmetic. It takes every other call form: causality, windows, documents, key lengths and
 starts, block groups, sinks, a softcap, and probability dropout off a GPU or over 16-bit operands on one
-(`attention_route.drops`). A call
+(`templates.attention.drops`). A call
 on a GPU or a TPU runs it by default, where its cell's declared old route does not take the call
 (`_attention_preferred`, `DECLARED`), and anywhere a call names it (`implementation='template'`, or
 `generation.chosen(attention='template')`)."""

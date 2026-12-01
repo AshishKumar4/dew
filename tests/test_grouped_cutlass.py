@@ -129,3 +129,24 @@ def test_a_steps_reach_holds_its_live_cutlass_launch_and_not_its_dead_one(monkey
     assert len(tuning._distinct(found)) == 2 and reached.foreign == ()
     assert [observed.keyed.autotuning_cache_key for observed in reached.launches] == [
         observed.keyed.autotuning_cache_key for observed in tuning._distinct(alone)]
+
+
+def test_a_b200_builds_pair_kernel_is_recorded_as_dews_paired_bundle(monkeypatch):
+    """A dew_cutlass build's sm100 kernel, a 256 x 256 tile of one warpgroup over a pair of multiprocessors
+    (its 2-SM tcgen05 MMA, dew-cutlass-cu13 0.2.4's), is recorded at Dew's bundle whose products span the
+    pair (`grouped_cutlass.PAIRED`, `tcgen05.pair`), its tile the pair's 256 x 256, for the product and the
+    kernel gradient alike: a tile `Tiles` holds, where its instructions' own name raised as the route was
+    offered."""
+    import types
+
+    from dew.nn.kernels.templates import bundles
+    from dew.nn.kernels.templates.gemm import pricing
+
+    kernel = types.SimpleNamespace(tile=(256, 256, 64), stages=6, consumers=128, cluster=2,
+                                   instructions="tcgen05")
+    wheel = types.SimpleNamespace(KERNELS={("sm100", "bfloat16"): kernel})
+    monkeypatch.setitem(sys.modules, "dew_cutlass", wheel)
+    tile = grouped_cutlass.cutlass_tile("sm100", jnp.bfloat16)
+    family = bundles.named(tile.family, jnp.bfloat16, None)
+    assert (tile.family, tile.cluster, tile.warpgroups) == ("tcgen05.pair", 2, 1)
+    assert (pricing.tile_rows(tile, family), pricing.tile_columns(tile, family)) == (256, 256)

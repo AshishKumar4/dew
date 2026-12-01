@@ -36,6 +36,7 @@ from dew.nn.kernels.templates.attention import (
     KeySpans,
     Split,
     floating_params,
+    on_gpu,
     prescaled,
     prologued,
     prologues_taken,
@@ -230,35 +231,10 @@ class _Config:
                 held(value, value_dtype))
 
 
-def _on_gpu() -> bool:
-    """Whether calls are chosen for a GPU of sm80 or later, where the GPU mainloops run (`bf16_dot_runs`):
-    the target's backend (`generation.backend`), which an assumed GPU answers for, so a step a Trainer or an
-    AOT lowering traces under `generation.assumed` compiles the mainloop the GPU runs, not the host's (audit
-    K5: the host's placement, `gpu_placed`, sent such a step to the plain-JAX mainloop)."""
-    return generation.backend() == 'gpu' and generation.bf16_dot_runs()
-
-
 def _on_mosaic() -> bool:
-    """Whether the Mosaic mainloop runs where calls are chosen for: a GPU's (`_on_gpu`) or a TPU core's, its
+    """Whether the Mosaic mainloop runs where calls are chosen for: a GPU's (`on_gpu`) or a TPU core's, its
     MXU bundle (`mosaic_tpu.MXU`, whose launches the attention programs take through the family's seams)."""
-    return _on_gpu() or generation.backend() == 'tpu'
-
-
-DROPS_NOT = ("the template's GPU mainloops draw probability dropout over 16-bit operands alone (the Mosaic "
-             "dropping walk's, forward and backward; the Triton mainloop takes none): a dropping fp32 call "
-             "there would run the plain-JAX mainloop, so the selector leaves it to the reference path")
-"""Why 'auto' leaves a dropping call on a GPU to the reference path where the Mosaic walk does not draw it
-(`drops`)."""
-
-
-def drops(dtype) -> bool:
-    """Whether the route's own mainloop here draws probability dropout over operands of `dtype`: the plain-JAX
-    mainloop's off a GPU (or on one before sm80, where the GPU mainloops do not run, `_on_gpu`), and the
-    Mosaic mainloop's dropping walk over bf16 or fp16 operands on an sm80 or later GPU, its forward and its
-    backward, at the call's own query and key places or a sequence slice's global ones (`DropPlaces`)
-    (`attention_mosaic_program.refused`: but for fp16 past a rate of 1 - 2^-16, whose dropped weights pass
-    its largest, which the plain-JAX one takes); fp32 there runs the plain-JAX one (`DROPS_NOT`)."""
-    return not _on_gpu() or jnp.dtype(dtype).itemsize == 2
+    return on_gpu() or generation.backend() == 'tpu'
 
 
 def _attending(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -330,17 +306,17 @@ def _mainloop(declined: selection.Refusal | None, spans: KeySpans, hooks: Hooks,
     derives compiled alone, a spilling one refused and the next derived, to its least tile). A call every
     config of which is refused is declined for its registers, reported so, and the next mainloop takes it, a
     call another mainloop takes compiling none of the refused mainloop's kernels."""
-    on_gpu = _on_gpu() or interpret
-    if on_gpu:
+    gpu = on_gpu() or interpret
+    if gpu:
         from dew.nn.kernels.templates import attention_triton
 
         triton = attention_triton.refused(spans, hooks) or unfitted()
     else:
         triton = None
-    case = _Pass(on_gpu, _on_mosaic() or interpret, declined, triton)
+    case = _Pass(gpu, _on_mosaic() or interpret, declined, triton)
     if uncertified is not None and declined is None and selection.selected(MAINLOOP, case).name == 'mosaic':
         case = dataclasses.replace(case, mosaic=uncertified())
-    if on_gpu and not interpret and triton is None and selection.selected(MAINLOOP, case).name == 'triton':
+    if gpu and not interpret and triton is None and selection.selected(MAINLOOP, case).name == 'triton':
         case = dataclasses.replace(case, triton=unfitted(certified=True))
     return selection.select(MAINLOOP, case).kernel
 
@@ -375,7 +351,7 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
             in_key=config.in_key, certified=True, **form)
     else:
         declined, decodes, uncertified = None, False, None
-    if _on_gpu():
+    if on_gpu():
         from dew.nn.kernels.templates import attention_triton
 
         unfitted = functools.partial(attention_triton.unfitted, query, key, value, spans, hooks,
@@ -509,7 +485,7 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
                                         rounded=rounded, certified=True, **form)
     else:
         declined, uncertified = None, None
-    if _on_gpu() or interpret:
+    if on_gpu() or interpret:
         from dew.nn.kernels.templates import attention_triton
 
         unfitted = functools.partial(attention_triton.backward_unfitted, *call, residuals=residuals, **form)

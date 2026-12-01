@@ -192,7 +192,9 @@ def is_mamba_ssm(config: Mapping[str, object]) -> bool:
 
 def config_from_mamba_ssm(config: Mapping[str, object]) -> Mapping[str, object]:
     """Return the `Mamba2Config` dict transformers' conversion writes for a mamba_ssm config (a Mamba3
-    layer's, the mamba3 family's record: `mamba3.config_from_mamba_ssm`).
+    layer's, the mamba3 family's record: `mamba3.layer_from_mamba_ssm`), each layer's own fields beside the
+    envelope both read alike: the depth, the vocabulary padded up to `pad_vocab_size_multiple`, the tying
+    and the residual's dtype.
 
     transformers' convert_mamba2_ssm_checkpoint_to_pytorch.py (mamba_ssm
     branch): the width, depth and tying carried over, the vocabulary padded
@@ -212,7 +214,20 @@ def config_from_mamba_ssm(config: Mapping[str, object]) -> Mapping[str, object]:
     if ssm.get("layer") == "Mamba3":
         from dew.interop import mamba3
 
-        return mamba3.config_from_mamba_ssm(config, ssm)
+        layer = mamba3.layer_from_mamba_ssm(config, ssm)
+    else:
+        layer = _layer_from_mamba_ssm(config, ssm)
+    # MambaConfig's defaults.
+    vocab = _records.integer(config.get("vocab_size", 50277), "vocab_size")
+    multiple = _records.integer(config.get("pad_vocab_size_multiple", 8), "pad_vocab_size_multiple")
+    return {**layer, "num_hidden_layers": config["n_layer"], "vocab_size": vocab + (-vocab % multiple),
+            "tie_word_embeddings": config.get("tie_embeddings", True),
+            "residual_in_fp32": config.get("residual_in_fp32", True)}
+
+
+def _layer_from_mamba_ssm(config: Mapping[str, object], ssm: Mapping[str, object]) -> Mapping[str, object]:
+    """The Mamba2 layer's fields of a mamba_ssm config (`config_from_mamba_ssm`), its `ssm_cfg` `ssm`:
+    refused where the port cannot compute it."""
     if ssm.get("layer") != "Mamba2":
         raise ValueError(f"ssm_cfg layer {ssm.get('layer', 'Mamba1')!r} is neither Mamba2 nor Mamba3; only "
                          "mamba_ssm's Mamba2 and Mamba3 checkpoints read (the mamba2 and mamba3 families)")
@@ -233,15 +248,8 @@ def config_from_mamba_ssm(config: Mapping[str, object]) -> Mapping[str, object]:
         fields["time_step_limit"] = ssm["dt_limit"]
     hidden, expand, head_dim = (_records.integer(value, name) for name, value in (
         ("d_model", config["d_model"]), ("expand", fields["expand"]), ("headdim", fields["head_dim"])))
-    # MambaConfig's defaults.
-    vocab = _records.integer(config.get("vocab_size", 50277), "vocab_size")
-    multiple = _records.integer(config.get("pad_vocab_size_multiple", 8), "pad_vocab_size_multiple")
-    return {"model_type": MODEL_TYPE, "hidden_size": hidden, "num_hidden_layers": config["n_layer"],
-            "num_heads": hidden * expand // head_dim, **fields,
-            "vocab_size": vocab + (-vocab % multiple),
-            "tie_word_embeddings": config.get("tie_embeddings", True),
-            "residual_in_fp32": config.get("residual_in_fp32", True),
-            "bos_token_id": 0, "pad_token_id": 0, "eos_token_id": 0}
+    return {"model_type": MODEL_TYPE, "hidden_size": hidden, "num_heads": hidden * expand // head_dim,
+            **fields, "bos_token_id": 0, "pad_token_id": 0, "eos_token_id": 0}
 
 
 def tensors_from_mamba_ssm(tensors: Mapping[str, Stored]) -> Mapping[str, Stored]:

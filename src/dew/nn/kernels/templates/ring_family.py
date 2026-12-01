@@ -25,7 +25,6 @@ from dew.nn.kernels.templates.mosaic import (
     ahead_streams,
     commits,
     kernel,
-    loaded,
     stepped,
     stepping,
 )
@@ -467,8 +466,24 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         passed(tuple(streams.values()), lo, hi, first=first, between=between)
 
     def loaded(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None) -> None:
+        self.loading(copies, issued=issued, axes=axes)()
+
+    def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
+                ) -> Callable[[], None]:
+        # Each copy issued by TMA now, its barrier awaited where the caller awaits (`Family.loading`).
         del axes  # copied by TMA, bytes whatever their layout
-        loaded(copies, issued)
+        copies = list(copies)
+
+        @pl.when(issued)
+        def _():
+            for view, ref, barrier in copies:
+                plgpu.copy_gmem_to_smem(view, ref, barrier)
+
+        def awaited() -> None:
+            for _, _, barrier in copies:
+                plgpu.barrier_wait(barrier)
+
+        return awaited
 
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         # An add still reading `smem` (`added`) done first, unless the caller defers and so waits itself

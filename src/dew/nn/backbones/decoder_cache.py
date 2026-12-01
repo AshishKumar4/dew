@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-import jax
 from flax import linen as nn
 
 from ..host_memory import on_host
@@ -25,7 +24,6 @@ from ..rope import LongRopeScaling
 from ..sharding import pipeline_stages
 from . import decoder_stages
 from .decoder_stack import StackView, stored_by_stage
-from .layer_names import stored_layers
 from .looping import pass_entries
 
 if TYPE_CHECKING:
@@ -47,10 +45,8 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
     elif stored_by_stage(model.variables):
         # A stage-local store's layers' specs read each layer where its stage's run holds it, a periodic
         # run's at its position.
-        held = _layered(model)
-        layers = [model.layers[index].clone(parent=None).bind(
-            {collection: tree[f'layers_{index}'] for collection, tree in held.items()
-             if f'layers_{index}' in tree}).cache_spec(rows) for index in range(model.num_layers)]
+        layers = [layer.clone(parent=None).bind(shapes).cache_spec(rows) for layer, shapes in zip(
+            model.layers, model.layer_shapes(range(model.num_layers)), strict=True)]
     else:
         layers = [layer.cache_spec(rows) for layer in model.layers]
     entries = [(first, first, count) for first, count in runs]
@@ -73,14 +69,6 @@ def named_caches(holders: Sequence[nn.Module], rows: int) -> CacheSpec:
     """The decode caches of a decoder's `holders` kept apart from its trunk's, its prediction depths' or its
     block drafter's stages', for `rows` rows, each under its holder's name."""
     return {name: held for holder in holders if (name := holder.name) and (held := holder.cache_spec(rows))}
-
-
-def _layered(model: CausalTransformer) -> dict:
-    """`model`'s stage-local store a layer at a time, each run's rows cut back onto its layers as an export
-    reads them (`stored_layers`), for their shapes alone."""
-    free = model.clone(parent=None)
-    variables = {collection: dict(tree) for collection, tree in model.variables.items()}
-    return jax.eval_shape(lambda variables: stored_layers(free, variables), variables)
 
 
 def _scanned_runs(model: CausalTransformer) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]] | None:

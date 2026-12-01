@@ -8,7 +8,7 @@ import numpy as np
 
 from dew import _records
 from dew.interop.config_records import native_fields
-from dew.interop.decoder_config import flag, four_wide, inert, integer, ungated
+from dew.interop.decoder_config import flag, four_wide, full_heads, inert, integer, ungated
 from dew.interop.decoder_parts import (
     GPT_MLP,
     GPT_TRUNK,
@@ -39,17 +39,6 @@ from dew.nn.backbones.layer_plan import LayerKind
 from dew.registry import Configured
 
 
-def _heads(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-    """GPT-2's heads, every one its own key/value head, as wide as the residual over their count."""
-    used.add('n_head')
-    heads = _records.integer(hf_config.get('n_head', 12), 'n_head')
-    hidden = _records.integer(record['emb_features'], 'n_embd')
-    if hidden % heads:
-        refuse('n_embd/n_head', 'the hidden width must divide into whole attention heads')
-    record.update(num_heads=heads, num_kv_heads=heads, head_dim=hidden // heads)
-    return record
-
-
 def _positions(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
     used.add('n_positions')
     positions = _records.integer(hf_config.get('n_positions', 1024), 'n_positions')
@@ -66,7 +55,7 @@ def gpt2_layout(activation: ConfigPart[CausalTransformer]) -> ConfigLayout[Causa
     """GPT-2's decoder, both ways, its MLP's activation `activation` (GPT-1 spells it its own way)."""
     return ConfigLayout(
         integer('vocab_size', 'vocab_size', 50257), integer('n_embd', 'emb_features', 768),
-        integer('n_layer', 'num_layers', 12), ConfigPart(_heads, lambda model: {'n_head': model.num_heads}),
+        integer('n_layer', 'num_layers', 12), full_heads(('n_head',), 'n_head', 12),
         four_wide('n_inner'), activation,
         ConfigPart(_positions, lambda model: {'n_positions': model.position_embedding_size
                                               or model.max_seq_len}),

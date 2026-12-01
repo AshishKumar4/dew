@@ -226,9 +226,9 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     a decay a key dimension its prefix, `(w, h, corrected, stored, prefix)`, which the port keeps unless a
     remat rung recomputes them (`residuals.RECOMPUTED`), the caller's choice: the prefix, kept as fla_kda
     keeps its decay's cumulative sum, spares the backward's intra walk its launch, Kimi Linear's 162 us of an
-    A100's 8056 us training (M-JS-212). Where `normed` is given (`forward`'s), the output is the epilogue's,
-    and where the call `keeps` its residuals `(normalized, read back)`: the output the norm read, in its
-    `read_in` dtype, which the norm's backward takes (`template.mosaic_rule`)."""
+    A100's 8056 us training (M-JS-212). Where `normed` is given (`forward`'s, a forward without a gradient's:
+    a training call's norm follows its launches, `recurrence_chunk._normed`), the output is the
+    epilogue's."""
     assert normed is None or skip is None or not delta, "an epilogue follows a skip the output launch adds"
     run = prepared(q, k, v, g, beta, h0, starts=starts, max_segments=max_segments, scale=scale, delta=delta,
                    tiles=tiles, family=family, interpret=interpret, keeps=keeps, firsts=firsts,
@@ -250,7 +250,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                                         run.laid(zero_padded(gate, 3, columns)).reshape(call.rows, call.heads,
                                                                                          columns),
                                         zero_padded(weight, 0, columns).astype(jnp.float32))
-        epilogue = Normed.of(hook, jnp.dtype(normed.read_in or jnp.float32).name, kept=keeps)
+        epilogue = Normed.of(hook, jnp.dtype(normed.read_in or jnp.float32).name)
         sides = tuple(side.value for side in hook.sides)
     o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
                       scale=run.scale, out_dtype=out_dtype, scores=run.scores, skip=fused, normed=epilogue,
@@ -262,8 +262,8 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
 
     if epilogue is not None:
         assert fused is not None or skip is None, "the epilogue follows the skip"
-        return (tuple(map(unlaid, o)) if epilogue.kept else unlaid(o)), final, (
-            run.a, (run.w, run.h, run.corrected, run.stored, run.prefix if call.per_key else None))
+        return unlaid(o), final, (run.a, (run.w, run.h, run.corrected, run.stored,
+                                          run.prefix if call.per_key else None))
     o = unlaid(o)
     if fused is None and skip is not None:
         o = recurrence.skip_added(o, skip, v, jnp.float32).astype(jnp.float32 if wide else run.dtype)

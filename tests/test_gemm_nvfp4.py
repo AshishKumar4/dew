@@ -935,7 +935,8 @@ def test_gemm_quantize_epilogue_matches_bits_encoded(minifloat):
                                  pytest.param("sm90", marks=lowers("sm90"))])
 def test_gemm_quantize_epilogue_lowers_inline_ptx(gpu):
     """`quantized.gemm_quantized` lowers FP8 and MXFP8 epilogues with `bits.encode_form`'s inline PTX on sm80
-    and sm90 (rows 8547, 12037)."""
+    and sm90 (rows 8547, 12037); an A100's compile through ptxas is
+    `test_a_quantize_epilogue_compiles_for_an_a100`'s."""
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), gpu)

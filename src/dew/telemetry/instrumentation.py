@@ -728,9 +728,18 @@ def hlo_instructions(source: str | Iterable[str] | jax.stages.Compiled) -> dict[
     return found
 
 
-def _hardware(flops: tuple[float, float] | None) -> float | None:
+class _Work(NamedTuple):
+    """One instruction's multiply-add work (`_instruction_flops`): the model's, the hardware's, and whether
+    the hardware's is the most its data takes, not its count (a kernel declaring `BOUNDED`: a grouped GEMM's,
+    whose groups' sizes are data)."""
+    model: float
+    hardware: float
+    bounded: bool = False
+
+
+def _hardware(flops: _Work | None) -> float | None:
     """The hardware's share of an instruction's work (`_instruction_flops`), None where it is unsized."""
-    return None if flops is None else flops[1]
+    return None if flops is None else flops.hardware
 
 
 def _summed(parts: Iterable[float | None]) -> float | None:
@@ -739,8 +748,7 @@ def _summed(parts: Iterable[float | None]) -> float | None:
     return None if any(part is None for part in parts) else sum(part for part in parts if part is not None)
 
 
-def _instruction_flops(instruction: _Instruction,
-                       shapes: dict[str, tuple[int, ...]]) -> tuple[float, float] | None:
+def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]]) -> _Work | None:
     """The multiply-add work of one instruction, the model's and the hardware's (a kernel's recomputed
     products the hardware's alone), zero for anything that runs no matmul, and None for one whose work the
     count cannot size (`sizes`): a custom call nothing here knows (`custom_call_kind`), a Pallas kernel that
@@ -755,24 +763,26 @@ def _instruction_flops(instruction: _Instruction,
     """
     if instruction.op != 'custom-call':
         flops = _matmul_flops(instruction, shapes)
-        return None if flops is None else (flops, flops)
+        return None if flops is None else _Work(flops, flops)
     call = _calls().get(instruction.target)
     if call is None:
         return None
     if call.kind in PALLAS:
         # A Pallas kernel's work is the hardware's it states, the model's share where it declares one
-        # (`MODEL_FLOPS`).
+        # (`MODEL_FLOPS`), at most its data's where it declares its statement the most (`BOUNDED`).
         hardware = _stated_flops(instruction.config)
         if hardware is None:
             return None
         declared = instruction.frontend.get(MODEL_FLOPS)
-        return (hardware if declared is None else float(declared)), hardware
+        return _Work(hardware if declared is None else float(declared), hardware,
+                     instruction.frontend.get(BOUNDED) == "1")
     if call.kind == 'no_matmul':
-        return 0.0, 0.0
+        return _Work(0.0, 0.0)
     if call.kind == 'attention' and call.attention is not None:
-        return _fused_attention_flops(instruction, shapes, call.attention)
+        found = _fused_attention_flops(instruction, shapes, call.attention)
+        return None if found is None else _Work(*found)
     flops = _library_flops(call, instruction, shapes)
-    return None if flops is None else (flops, flops)
+    return None if flops is None else _Work(flops, flops)
 
 
 LAUNCH = "dew_launch"
@@ -782,6 +792,11 @@ dew_cutlass's, whose target names no launch (`lowered.KernelCall.launched`)."""
 MODEL_FLOPS = "dew_model_flops"
 """The frontend attribute a kernel's launch declares the model's share of the work it states by (`declared`):
 the rest its own recomputation (attention's scores, `attention_mosaic_program.stated`)."""
+
+BOUNDED = "dew_bounded"
+"""The frontend attribute ("1") a kernel's launch declares where the work it states is the most its data
+takes, not its count (a grouped GEMM's, whose groups' sizes are data, `mosaic.model_declared`): its hardware
+FLOPs counted as a bound's (`StepFlops.bounded`, row 14274)."""
 
 def _matmul_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]]) -> float | None:
     """A `dot`'s or a `convolution`'s multiply-add work, None where the module states too little to size
@@ -1064,10 +1079,11 @@ class StepFlops:
     kernel's `CostEstimate`; Mosaic's keep theirs), an attention over
     sequences its shapes do not state (`packed_attention`), or a call nothing
     here knows, so where any runs both are lower bounds. `bounded` is the
-    hardware FLOPs counted at a loop's stated bound rather than its count (a
-    counted bound beside a predicate, `_counted_trips`: a walk over the
-    segments its data holds, at most its bound's), so where any is, both are
-    upper bounds (`bound`)."""
+    hardware FLOPs counted at a stated bound rather than their count: a loop's
+    (a counted bound beside a predicate, `_counted_trips`: a walk over the
+    segments its data holds, at most its bound's), or a kernel's that declares
+    its statement the most its data takes (`BOUNDED`: a grouped GEMM's), so
+    where any is, both are upper bounds (`bound`)."""
 
     model: float
     hardware: float
@@ -1236,9 +1252,10 @@ def _inclusive(name: str, computations: dict[str, _Computation], memo: dict[str,
     computation = computations[name]
     counted = [(_instruction_flops(instruction, computation.shapes), instruction.recomputed)
                for instruction in computation.instructions.values()]
-    sized = [(*flops, recomputed) for flops, recomputed in counted if flops is not None]
-    total = StepFlops(sum(flops for flops, _, recomputed in sized if not recomputed),
-                      sum(flops for _, flops, _ in sized), float(len(counted) - len(sized)))
+    sized = [(flops, recomputed) for flops, recomputed in counted if flops is not None]
+    total = StepFlops(sum(flops.model for flops, recomputed in sized if not recomputed),
+                      sum(flops.hardware for flops, _ in sized), float(len(counted) - len(sized)),
+                      sum(flops.hardware for flops, _ in sized if flops.bounded))
     for instruction in computation.instructions.values():
         branches = _branches(instruction)
         stated = _bounded_calls(instruction, computation, computations)

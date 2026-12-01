@@ -20,7 +20,7 @@ from reference_error import assert_as_exact, assert_computes_the_oracle, equatio
 from test_algebra import cheaper_spliced, count_above, rows, traces_cheaper, two_sums
 
 from dew import algebra, jit
-from dew.algebra import cost, program, terms
+from dew.algebra import cost, fusion, program, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options
 from dew.nn.kernels.templates import cost as kernel_cost, report
@@ -76,7 +76,7 @@ def test_a_window_proves_nothing_of_a_value_its_program_proves_no_number():
     whole = terms.region(closed)
     windows = program._windows(closed.jaxpr)
     assert windows
-    proven = program._held(closed.jaxpr)
+    proven = fusion.proven_ranges(closed.jaxpr)
     for window, _ in windows:
         cut = terms.region(jcore.ClosedJaxpr(window, []), program._declared(window, proven))
         made = [var for equation in window.eqns for var in equation.outvars]

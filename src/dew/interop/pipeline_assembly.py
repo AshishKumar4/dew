@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypedDict
 
 import jax
 import numpy as np
@@ -221,78 +221,47 @@ class _TextTowers:
         return {"text": "", "negative": True, "zero": zero}
 
 
-@dataclass(frozen=True)
-class _QwenImageText:
-    """Qwen-Image's Qwen3-VL text encoder, which `QwenImageConditioner` runs
-    over its pipeline's chat template, padded to the call's token budget."""
+type _Encoded = QwenImageConditioner | HiddenStatesConditioner | WanConditioner
+"""A conditioner over one language model's text encoder (`_EncoderText`)."""
 
-    conditioner: ClassVar[type[QwenImageConditioner]] = QwenImageConditioner
 
-    def build(self, directory: Path, index: Mapping[str, object], denoiser: _Denoiser,
-              policy: _Call, compute, size: tuple[int, int], *, param_dtype: str,
-              params: Variables | None = None, lazy: bool = False,
-              stored: StoredWeights | None = None, weights: bool = True
-              ) -> tuple[QwenImageConditioner, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
-                         dict[str, Mapping[str, object]]]:
-        """Construct `QwenImageConditioner` at the pipeline's prompt budget."""
-        return _qwen_image_conditioning(directory, index, compute, tokens=policy.sequence,
-                                        param_dtype=param_dtype,
-                                        params=params, lazy=lazy, stored=stored, weights=weights)
-    def unconditional(self, index: Mapping[str, object]) -> dict:
-        """The empty prompt, encoded through the same template."""
-        return {"text": ""}
+class _EncoderBuilder(Protocol):
+    """How `_EncoderText` builds its conditioner: from the directory, the compute dtype, the token budget and
+    the guidance scale its transformer embeds (None for every other), its parameters, their layouts, the
+    tensors it retains and its components' configs."""
+
+    def __call__(self, directory: Path, compute, *, tokens: int, guidance: float | None, param_dtype: str,
+                 params: Variables | None = None, lazy: bool = False, stored: StoredWeights | None = None,
+                 weights: bool = True) -> tuple[_Encoded, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
+                                                dict[str, Mapping[str, object]]]: ...
 
 
 @dataclass(frozen=True)
-class _HiddenStatesText:
-    """The text encoder FLUX.2 (`pipeline="flux2"`: Mistral-3 for [dev],
-    Qwen3 for [klein]) or Z-Image (`"z_image"`: Qwen3) reads hidden states
-    from, which `HiddenStatesConditioner` runs, padded to the call's token
-    budget. `embeds_guidance` marks FLUX.2 [dev]'s transformer, which reads
-    the guidance scale as an input."""
+class _EncoderText:
+    """A pipeline's one language-model text encoder (`text_encoder`), which its `conditioner` runs over the
+    call's prompt padded to its token budget, its negative the empty prompt: Qwen-Image's Qwen3-VL over its
+    chat template (`QwenImageConditioner`), the encoder FLUX.2 (Mistral-3 for [dev], Qwen3 for [klein]) or
+    Z-Image (Qwen3) reads hidden states from (`HiddenStatesConditioner`), Wan's UMT5 (`WanConditioner`).
+    `bound` builds it (`_EncoderBuilder`), the guidance scale its transformer embeds where
+    `embeds_guidance` (FLUX.2 [dev]'s)."""
 
-    pipeline: Literal["flux2", "z_image"]
+    conditioner: type[_Encoded]
+    bound: _EncoderBuilder
     embeds_guidance: bool = False
-    conditioner: ClassVar[type[HiddenStatesConditioner]] = HiddenStatesConditioner
 
     def build(self, directory: Path, index: Mapping[str, object], denoiser: _Denoiser,
               policy: _Call, compute, size: tuple[int, int], *, param_dtype: str,
               params: Variables | None = None, lazy: bool = False,
               stored: StoredWeights | None = None, weights: bool = True
-              ) -> tuple[HiddenStatesConditioner, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
+              ) -> tuple[_Encoded, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
                          dict[str, Mapping[str, object]]]:
-        """Construct `HiddenStatesConditioner` at the pipeline's prompt budget."""
-        return _hidden_states_conditioning(
-            directory, index, compute, pipeline=self.pipeline, tokens=policy.sequence,
-            guidance=policy.guidance if self.embeds_guidance else None, param_dtype=param_dtype,
-            params=params, lazy=lazy, stored=stored, weights=weights)
+        """Construct the conditioner at the pipeline's prompt budget."""
+        return self.bound(directory, compute, tokens=policy.sequence,
+                          guidance=policy.guidance if self.embeds_guidance else None, param_dtype=param_dtype,
+                          params=params, lazy=lazy, stored=stored, weights=weights)
 
     def unconditional(self, index: Mapping[str, object]) -> dict:
         """The empty prompt a guided call encodes as its negative."""
-        return {"text": ""}
-
-
-@dataclass(frozen=True)
-class _WanText:
-    """Wan's UMT5 encoder, which `WanConditioner` runs at its pipeline's
-    prompt budget; it reads no geometry."""
-
-    conditioner: ClassVar[type[WanConditioner]] = WanConditioner
-
-    def build(self, directory: Path, index: Mapping[str, object], denoiser: _Denoiser,
-              policy: _Call, compute, size: tuple[int, int], *, param_dtype: str,
-              params: Variables | None = None, lazy: bool = False,
-              stored: StoredWeights | None = None, weights: bool = True
-              ) -> tuple[WanConditioner, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
-                         dict[str, Mapping[str, object]]]:
-        """Construct `WanConditioner` at the pipeline's prompt budget."""
-        encoder, layouts, components = _wan_conditioning(
-            directory, compute, tokens=policy.sequence, param_dtype=param_dtype, params=params, lazy=lazy,
-            stored=stored, weights=weights)
-        return encoder, layouts, {}, components
-
-    def unconditional(self, index: Mapping[str, object]) -> dict:
-        """The empty negative prompt `WanPipeline` encodes by default."""
         return {"text": ""}
 
 
@@ -314,7 +283,7 @@ class _Denoiser:
     pipeline bound from saved variables exports through (`assemble_pipeline`)."""
     built: Mapping[str, object]
     config: Mapping[str, object]
-    text: _TextTowers | _QwenImageText | _HiddenStatesText | _WanText
+    text: _TextTowers | _EncoderText
     patch: int
     latent_input: int
     sample_size: tuple[int, int]
@@ -551,7 +520,7 @@ def _transformer_denoiser(
     name: str, model: nn.Module, fields: Mapping[str, object], config: dict, dtype: str | None,
     weights: Callable[[str, bool, StoredWeights | None, bool], tuple[Variables, tuple[WeightLayout, ...]]],
     plan: Callable[[Mapping[str, tuple[int, ...]]], tuple[WeightLayout, ...]],
-                         text: _TextTowers | _QwenImageText | _HiddenStatesText | _WanText, *,
+                         text: _TextTowers | _EncoderText, *,
                          patch: int, latent_input: int, sample_size: tuple[int, int], context_width: int,
                          pipeline: str, origin: Origin = "scheduler", frames: int | None = None) -> _Denoiser:
     """Build the native record with the pipeline's already resolved conditioning and geometry."""
@@ -621,7 +590,8 @@ def _qwen_image_denoiser(config: dict, directory: Path, *, dtype: str | None) ->
     model = fields.value
     return _transformer_denoiser(
         "qwen_image_transformer", model, fields, config, dtype,
-        *_transformer_source(directory, diffusion.qwen_image_path), _QwenImageText(),
+        *_transformer_source(directory, diffusion.qwen_image_path),
+        _EncoderText(QwenImageConditioner, _qwen_image_conditioning),
         patch=1, latent_input=model.in_channels, sample_size=(64, 64),
         context_width=model.context_in_dim, pipeline="QwenImage21Pipeline", origin="linspace")
 
@@ -641,8 +611,11 @@ def _flux2_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Den
     weights, plan = _transformer_source(directory, diffusion.flux2_path)
     return _transformer_denoiser(
         "flux2_transformer", model, fields, config, dtype, weights, plan,
-        _HiddenStatesText("flux2", embeds_guidance=guided), patch=1, latent_input=model.in_channels,
-        sample_size=(64, 64), context_width=model.joint_attention_dim,
+        _EncoderText(HiddenStatesConditioner,
+                     functools.partial(_hidden_states_conditioning, pipeline="flux2"),
+                     embeds_guidance=guided),
+        patch=1, latent_input=model.in_channels, sample_size=(64, 64),
+        context_width=model.joint_attention_dim,
         pipeline="Flux2Pipeline" if guided else "Flux2KleinPipeline", origin="empirical")
 
 
@@ -659,7 +632,9 @@ def _z_image_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _D
     weights, plan = _transformer_source(directory, diffusion.z_image_path)
     return _transformer_denoiser(
         "z_image_transformer", model, fields, config, dtype, weights, plan,
-        _HiddenStatesText("z_image"), patch=2, latent_input=model.in_channels, sample_size=(128, 128),
+        _EncoderText(HiddenStatesConditioner,
+                     functools.partial(_hidden_states_conditioning, pipeline="z_image")),
+        patch=2, latent_input=model.in_channels, sample_size=(128, 128),
         context_width=model.cap_feat_dim, pipeline="ZImagePipeline", origin="linspace")
 
 
@@ -676,7 +651,8 @@ def _wan_denoiser(config: dict, directory: Path, *, dtype: str | None) -> _Denoi
     weights, plan = _transformer_source(directory, diffusion.wan_path)
     return _transformer_denoiser(
         "wan_transformer", model, fields, config, dtype, weights, plan,
-        _WanText(), patch=model.patch_size[-1], latent_input=model.in_channels, sample_size=(60, 104),
+        _EncoderText(WanConditioner, _wan_conditioning), patch=model.patch_size[-1],
+        latent_input=model.in_channels, sample_size=(60, 104),
         context_width=model.text_dim, pipeline="WanPipeline", frames=81)
 
 
@@ -690,8 +666,7 @@ _DENOISERS: Mapping[str, Callable[..., _Denoiser]] = MappingProxyType({
 })
 
 
-def text_components(text: _TextTowers | _QwenImageText | _HiddenStatesText | _WanText,
-                     index: Mapping[str, object]) -> tuple[str, ...]:
+def text_components(text: _TextTowers | _EncoderText, index: Mapping[str, object]) -> tuple[str, ...]:
     """The components a pipeline's text conditioning reads its weights from."""
     return text.components(index) if isinstance(text, _TextTowers) else ("text_encoder",)
 
@@ -876,12 +851,14 @@ def _t5_tower(directory: Path, compute, component: str, tokens: int, *, param_dt
         tensors=tensors)
 
 
-def _wan_conditioning(directory: Path, compute, *, tokens: int, param_dtype: str,
-                      params: Variables | None = None, lazy: bool = False,
-                      stored: StoredWeights | None = None, weights: bool = True
-                      ) -> tuple[WanConditioner, tuple[WeightLayout, ...], dict[str, Mapping[str, object]]]:
-    """Build Wan's conditioner: the UMT5 encoder, its tokenizer, the
-    parameters and their layouts."""
+def _wan_conditioning(directory: Path, compute, *, tokens: int,
+                      guidance: float | None, param_dtype: str, params: Variables | None = None,
+                      lazy: bool = False, stored: StoredWeights | None = None, weights: bool = True
+                      ) -> tuple[WanConditioner, tuple[WeightLayout, ...], Mapping[str, np.ndarray],
+                                 dict[str, Mapping[str, object]]]:
+    """Build Wan's conditioner (`_EncoderText`): the UMT5 encoder, its tokenizer, the parameters and their
+    layouts; it embeds no guidance, and retains no tensor."""
+    del guidance
     from dew.data.text import pin_tokenizer
     from dew.interop.text_encoders import _t5_path, t5_embedding, translate_t5_config
 
@@ -902,7 +879,7 @@ def _wan_conditioning(directory: Path, compute, *, tokens: int, param_dtype: str
         prefix=("encoders", "conditioning", "text_encoder"), params=params,
         param_dtype=param_dtype, lazy=lazy, validate=t5_embedding, shapes=_shapes(stored, "text_encoder"),
         tensors=tensors)
-    return encoder, layouts, {"text_encoder": config}
+    return encoder, layouts, {}, {"text_encoder": config}
 
 def _qwen_vl_text_config(config: Mapping[str, object]) -> dict:
     """The Qwen3-VL encoder's text_config as the Qwen3 decoder it computes for a prompt.
@@ -992,8 +969,8 @@ def _text_name(name: str) -> str:
     return named
 
 
-def _qwen_image_conditioning(directory: Path, index: Mapping[str, object], compute, *,
-                             tokens: int, param_dtype: str,
+def _qwen_image_conditioning(directory: Path, compute, *,
+                             tokens: int, guidance: float | None, param_dtype: str,
                              params: Variables | None = None, lazy: bool = False,
                              stored: StoredWeights | None = None, weights: bool = True
                              ) -> tuple[QwenImageConditioner, tuple[WeightLayout, ...],
@@ -1001,7 +978,8 @@ def _qwen_image_conditioning(directory: Path, index: Mapping[str, object], compu
     """Build Qwen-Image's conditioner: the Qwen3-VL language model, its
     processor's tokenizer and chat template, the parameters, their layouts
     and the vision tower as stored, which the text-to-image prompt never
-    reads and an export writes back."""
+    reads and an export writes back (`_EncoderText`); its transformer embeds no guidance."""
+    del guidance
     from dew.data.text import pin_tokenizer
 
     config = _component_config(directory, "text_encoder")
@@ -1041,7 +1019,7 @@ def _hidden_states_name(multimodal: bool) -> Callable[[str], str]:
     return _text_name if multimodal else lambda name: name
 
 
-def _hidden_states_conditioning(directory: Path, index: Mapping[str, object], compute, *,
+def _hidden_states_conditioning(directory: Path, compute, *,
                                 pipeline: Literal["flux2", "z_image"], tokens: int, guidance: float | None,
                                 param_dtype: str,
                                 params: Variables | None = None, lazy: bool = False,

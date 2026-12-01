@@ -73,6 +73,10 @@ class Stated:
     tiles: float | None = None
     issued: float | None = None
     segments: tuple[float, ...] | None = None
+    bounded: bool = False
+    """Whether its `steps` are the most its data takes, not its count (a grouped GEMM's walk, whose groups'
+    sizes are data, `gemm.pricing.walked_tiles`): its call declares its stated work a bound's
+    (`instrumentation.BOUNDED`, `emission.costed`), Dew's FLOP count then an upper bound's (row 14274)."""
 
 
 @dataclasses.dataclass(frozen=True)

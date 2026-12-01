@@ -84,7 +84,8 @@ from dew._cleanup import attempted
 from dew._coordination import agreed, broadcast_from_process_zero, from_every_process, seen_by_every_process
 from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share, text
-from dew.batch import PARAMETER_ROOTS, Variables, under_roots
+from dew.batch import PARAMETER_ROOTS, Variables
+from dew.checkpoints import _host
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
@@ -128,6 +129,8 @@ from dew.checkpoints._state_trees import (
     _with,
     _with_ema_deltas,
     ahead_done,
+    parameter_dtype,
+    parameter_paths,
 )
 from dew.checkpoints._step_records import counted_processes, gather_positions, read_position, step_record
 from dew.checkpoints.averaging import (
@@ -1658,10 +1661,11 @@ class Checkpoints:
         return kept_tree, digests
 
     def _with_frozen(self, restored: dict, frozen: Mapping[str, Mapping[str, str]],
-                     held: Mapping[str, Mapping] | None) -> dict:
+                     held: Mapping[str, Mapping] | None, *, on_host: bool = False) -> dict:
         """`restored` with each collection the step records in the store read
         back into its tree, onto `held`'s templates (`_held_apart`) or, with
-        none, as host arrays."""
+        none, as host arrays; `on_host`, the parts `held`'s templates name, as
+        host arrays in their stored dtypes."""
         for tree, names in frozen.items():
             path = tuple(tree.split('/'))
             templates = None if held is None else held.get(tree, {})
@@ -1670,13 +1674,16 @@ class Checkpoints:
                 collections = {}
             if isinstance(collections, Mapping):
                 wanted = names if templates is None else {name: names[name] for name in templates}
-                restored = _with(restored, path, {**collections, **self._frozen_values(wanted, templates)})
+                restored = _with(restored, path, {**collections, **self._frozen_values(wanted, templates,
+                                                                                       on_host=on_host)})
         return restored
 
-    def _frozen_values(self, digests: Mapping[str, str], templates: Mapping | None) -> dict[str, Variables]:
+    def _frozen_values(self, digests: Mapping[str, str], templates: Mapping | None, *,
+                       on_host: bool = False) -> dict[str, Variables]:
         """Read each collection a step records from the store, onto its
-        template's placement and dtype or as host arrays, refusing one whose
-        content no longer has the digest the step recorded."""
+        template's placement and dtype, or as host arrays in its stored dtypes
+        (no template, or `on_host`: the part its template names), refusing one
+        whose content no longer has the digest the step recorded."""
         values = {}
         # The store read as it was written (`_handler`): a stage's rows of a collection on its own devices.
         with ocp.Checkpointer(_handler()) as checkpointer:
@@ -1708,7 +1715,7 @@ class Checkpoints:
                     # the metadata lists.
                     stored = ocp.tree.from_flat_dict(ocp.tree.to_flat_dict(stored), target=template)
                 restore_args = (
-                    jax.tree.map(lambda meta: _read(None, meta.dtype), stored) if template is None
+                    jax.tree.map(lambda meta: _read(None, meta.dtype), stored) if template is None or on_host
                     else jax.tree.map(lambda meta, want: _read(want, meta.dtype), stored, template))
                 tree = checkpointer.restore(path, args=ocp.args.PyTreeRestore(
                     item=stored, restore_args=restore_args, partial_restore=not whole))
@@ -1717,7 +1724,7 @@ class Checkpoints:
                     if found != digest:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")
-                if template is not None:
+                if template is not None and not on_host:
                     # A stored collection holds no key.
                     tree = _placed(tree, template, {})
                 values[name] = tree
@@ -1940,9 +1947,11 @@ class Checkpoints:
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
                   unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables:
         """Read the selected step's live or averaged variables onto the requested layout, or with
-        `on_host` into host arrays, restored onto this process's CPU device and fetched, no accelerator
-        holding them on the way (no `mesh` or `layout` beside it); a pool's local step, each process
-        holding its own shards of it, is refused it (`_check_placement`).
+        `on_host` into NumPy arrays (no `mesh` or `layout` beside it): a persistent step's straight from
+        its files, no JAX device holding them on the way (`_host.host_variables`), so a process that opened
+        no CPU backend reads them too; a local step, which holds device arrays alone, restored onto this
+        process's CPU device and fetched. A pool's local step, each process holding its own shards of it, is
+        refused it (`_check_placement`).
 
         Parameter storage conversion applies only to the owner's parameter
         roots; other collections retain their recorded dtypes and placement.
@@ -1973,6 +1982,9 @@ class Checkpoints:
             raise ValueError(f"step {step} is held locally, each process holding its own shards of it, so no "
                              "process reads it whole onto its host; read a persistent step, or read this one "
                              "without on_host, placed as it was written")
+        if on_host and step != self._local_latest():
+            return _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
+                                       parameter_roots=parameter_roots)
         # On the host, restored onto this process's CPU device, every collection as a placed read restores
         # it, then fetched as host arrays: no accelerator holds them on the way.
         device_mesh = resolve_mesh(DefaultMesh().build(_host_devices()) if on_host
@@ -1995,6 +2007,15 @@ class Checkpoints:
             params = {**params, FROZEN: spread(params[FROZEN], placed_rows)}
         return jax.device_get(params) if on_host else params
 
+    def placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None,
+               param_dtype: jax.typing.DTypeLike | None = None,
+               parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS) -> Variables:
+        """`tree`, host arrays of `step`'s variables (`variables(on_host=True)`'s), placed onto `layout`
+        over `mesh` as `variables` places a read of them, under the run's boxed axes, each floating leaf
+        under `parameter_roots` cast to `param_dtype` on the host where one is given (`_host.placed`)."""
+        return _host.placed(self, step, tree, mesh=mesh, layout=layout, param_dtype=param_dtype,
+                            parameter_roots=parameter_roots)
+
     def materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *,
                      step: int, param_dtype: jax.typing.DTypeLike | None = None,
                      parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS) -> Variables:
@@ -2005,17 +2026,9 @@ class Checkpoints:
         whole run's onto its layout (`variables`) and a bank's rows onto theirs
         (`dew.inference.banks.CheckpointBanks`)."""
         from dew.batch import merge
-        from dew.registry import resolve_dtype
 
-        target = resolve_dtype(param_dtype)
-        selected = set()
-        if target is not None:
-            if jax.dtypes.canonicalize_dtype(target) != np.dtype(target):
-                raise ValueError(f"param_dtype {np.dtype(target).name} is wider than this process holds "
-                                 f"(jax_enable_x64 is off, so it restores as "
-                                 f"{jax.dtypes.canonicalize_dtype(target).name}): enable x64 or ask for that")
-            selected = {path for path, leaf in jax.tree_util.tree_flatten_with_path(template["variables"])[0]
-                        if jnp.issubdtype(leaf.dtype, jnp.floating) and under_roots(path, parameter_roots)}
+        target = parameter_dtype(param_dtype)
+        selected = set() if target is None else parameter_paths(template["variables"], parameter_roots)
         # Each leaf in the dtype it is asked in, or else in the dtype this process holds its stored one in: a
         # stored float64 a float32 where x64 is off.
         typed = jax.tree_util.tree_map_with_path(
@@ -2251,14 +2264,17 @@ class Checkpoints:
         restored = _filled(placed, restored, step)
         return restored, saved
 
-    def _host_restored(self, step: int, snapshot, metadata, *, local: bool) -> dict:
-        """Every leaf `step` holds as a host array (`restore` with no template), each EMA stored as its
-        planes' differences from the weights read back into the average it holds (`_from_delta_planes`)."""
+    def _host_restored(self, step: int, snapshot, metadata, *, local: bool, asked=None) -> dict:
+        """Every leaf `step` holds as a host array (`restore` with no template), or those `asked` names (its
+        files' leaves' shapes, an average's byte planes as planes), each EMA read stored as its planes'
+        differences from the weights read back into the average it holds (`_from_delta_planes`)."""
         untyped = _host_read(from_local=local)
-        restored = self._restored(step, None, jax.tree.map(lambda _: untyped, dict(metadata)), local=local,
-                                  partial=False)
+        read = jax.tree.map(lambda _: untyped, dict(metadata) if asked is None else asked)
+        restored = self._restored(step, asked, read, local=local, partial=asked is not None)
         restored = dict(jax.tree.map(np.asarray, restored) if local else restored)
         for path, deltas in _ema_deltas(snapshot).items():
+            if _at(restored, path) is None:
+                continue
             weights = _by_path(_at(restored, _averaged(path)))
             restored = _with(restored, path, jax.tree_util.tree_map_with_path(
                 lambda keys, leaf, deltas=deltas, weights=weights: _from_delta_planes(leaf, weights[keys])

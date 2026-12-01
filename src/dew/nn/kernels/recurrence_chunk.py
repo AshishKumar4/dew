@@ -40,7 +40,7 @@ from dew.batch import document_firsts
 from dew.mesh import mesh_axes
 from dew.nn import norms
 from dew.nn.attention_masks import repeat_kv_heads
-from dew.nn.derivatives import KernelGlue, Protected, contracted, with_gradients_formed_at
+from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_gradients_formed_at
 from dew.nn.inputs import cu_seqlens
 from dew.nn.kernels import recurrence_coupled
 from dew.nn.nested import nested
@@ -55,6 +55,7 @@ from dew.nn.precision import (
 from dew.nn.residuals import recomputed_memory, recurrence_output
 from dew.nn.sharding import (
     HEADS,
+    explicit_placement,
     grouped_heads,
     manual_map,
     rows_like,
@@ -72,11 +73,6 @@ from .selection import Kernel, KernelRefused, Op, Refusal, Requirement, forced, 
 from .ssd import _chunk_scan, ssd_kernel_platform
 from .templates import base, copies, report as launch_report, scan as block_scan
 
-CHUNK_SIZE = 64
-"""Tokens per chunk of the chunked form, the reference's default
-(`torch_chunk_gated_delta_rule(..., chunk_size=64)`). The chunked and the
-recurrent form agree at any size; the size only trades memory for
-parallelism, and 64 is what the reference's kernels assume."""
 
 def held_chunk(chunk_size: int, key_width: int) -> int:
     """The delta rule's chunk at `key_width`: `chunk_size`, at most twice the keys' width. A measured
@@ -89,7 +85,7 @@ def held_chunk(chunk_size: int, key_width: int) -> int:
 
 
 
-def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: int = CHUNK_SIZE, *,
+def chunk_gated_delta_rule(query, key, value, g, beta, state=None, chunk_size: int = recurrence.CHUNK_SIZE, *,
                            starts=None, max_segments: int | None = None,
                            write_bound: float | None = None, decay_bound: float | None = None,
                            unit_queries: bool = False, firsts=None, loads=None, stores=None, held: int = 0,
@@ -324,7 +320,7 @@ def _padded_zero(given: dict, valid) -> dict:
     return {name: kept(x) if name in PADDED else x for name, x in given.items()}
 
 
-def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = CHUNK_SIZE,
+def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurrence.CHUNK_SIZE,
           max_segments: int | None = None, dtype=None):
     """`(output [B, S, Hv, Dv], final memory [B, Hv, Dk, Dv])` of a sequence through the recurrence of
     `hooks` (`recurrence.Hooks`, the decode step's form), the output in `dtype` (the queries', keys'
@@ -378,20 +374,17 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = CHUNK_S
         out, final = _on_kernels(hooks, given, (query, key, value, g, beta, state, starts, firsts), forked,
                                  erase=(erase_left, correction), max_segments=max_segments, scale=scale,
                                  chunk_size=chunk_size, work=work, dtype=dtype, readout=readout, apart=apart,
-                                 normed=hooks.output is not None and stride == 1)
+                                 normed=hooks.output if stride == 1 else None)
         if hooks.output is not None and stride == 1:
-            # The normed output, which the out projection's pullback reads, named as the recurrence's where
-            # the op returns it, outside the kernels' custom rules (the read before the norm named within
-            # them): a rung keeping the recurrence's output keeps it rather than replaying every launch of the
-            # forward for it (test_lowering's remat rung: 19 launches where 15 ran unrematted, 18 within).
-            return recurrence_output(out), final
+            return out, final
     # A token's output its last laid token's (`_laid`); the epilogue in work, the output rounded once.
     out = out[:, stride - 1::stride]
     return recurrence.normed(hooks, out, given, work, dtype=dtype, axes=HEADS), final
 
 
 def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, erase: tuple, max_segments,
-                scale, chunk_size: int, work, dtype, readout: bool, apart: int, normed: bool):
+                scale, chunk_size: int, work, dtype, readout: bool, apart: int,
+                normed: norms.OutputNorm | None):
     """`chunk`'s recurrence on the kernel the delta rule's selector gives each product (`GATED_DELTA`), over
     its `laid` operands `(query, key, value, g, beta, state, starts, firsts)`: the forms its kernels do not
     run hand over to the portable math there, reported as the call's route. A kernel's output unrounded, as
@@ -400,8 +393,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     template's numbers are read once, as the selector reads them: a remat's pullback runs the launch later,
     under whatever precision its caller set then (a saved fp32 gradient under 'highest' took the accurate
     forms' three parts, whose solve no sm90 thread holds, past the fast ones the selector gave it). Where
-    `normed`, the output leaves through the epilogue's gated norm (`_normed_runs`) in `dtype`, else in
-    `work`."""
+    `normed` (`hooks.output`), the output leaves through it (`_normed`) in `dtype`, else in `work`."""
     query, key, value, g, beta, state, starts, firsts = laid
     erase_left, correction = erase
     operand = jnp.result_type(query, key, value)
@@ -469,57 +461,71 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     operands = (query, key, value, g, beta, skip, state, starts, firsts, given.get('turn'), correction,
                 given['value_decay'].astype(work) if hooks.value_decay else None, erase_left)
     walked = () if forked is None else forked.walked
-    if not normed:
+    kernel_of = GATED_DELTA.bound(product_kernel)
+    if normed is None:
         # The skip's `D` (operand 5) is the call's parameter.
-        return _per_product(GATED_DELTA.bound(product_kernel), run, *operands, *walked, parameters=(5,))
+        return _per_product(kernel_of, run, *operands, *walked, parameters=(5,))
     # The norm in the launch where no kernel is named for it: a call naming its gated norm's kernel
     # (`dew.kernels.use(rms_norm=...)`) runs that kernel after the launches (train 1473's review).
     fuses = (not hooks.skip and given.get('turn') is None and dtype == operand and narrow
              and forced(Choice.RMS_NORM) is None)
-    training, alone = _normed_runs(hooks, run, product_kernel, given, work, dtype, fuses=fuses,
-                                   operands=len(operands))
-    # The skip's `D` (operand 5) and the epilogue's weight (operand 14) are the call's parameters.
-    return _per_product(GATED_DELTA.bound(product_kernel), training, *operands, given['z'], given['weight'],
-                        *walked, parameters=(5, 14), alone=alone)
+    return _normed(hooks, normed, kernel_of, run, product_kernel, operands, walked, given['z'],
+                   given['weight'], work=work, dtype=dtype, fuses=fuses)
 
 
-def _normed_runs(hooks: recurrence.Hooks, run, product_kernel, given: dict, work, dtype, *, fuses: bool,
-                 operands: int):
-    """`_on_kernels`' runs of a call whose output leaves through the epilogue's gated norm (`hooks.output`),
-    `(training, forward alone)`, each `run(kernel, *operands, gate, weight, *walked)`: the template's
-    launches take the norm in their output launch where the call `fuses` it (no skip, no turn, its output
-    in the operands' dtype, read back in it) and their plan for the product holds it (the forward's alone,
-    or the training's forward and backward: the norm's residual kept and its gradient the layers' norm's,
-    `template.mosaic_rule`, the output it read named as the recurrence's); elsewhere each kernel's output,
-    named as the recurrence's (a remat keeps it and forms the norm again), through the layers' norm
-    (`recurrence.normed`); `chunk` names the normed output it returns either way. A plan that does not hold,
-    or a gate or weight varying over a manual axis the recurrence's operands do not, declines the fusion, the
-    selected kernel's own route kept."""
-    def fits(product: str, gate, weight) -> bool:
+def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable[[str], str], run,
+            product_kernel, operands: tuple, walked: tuple, gate, weight, *, work, dtype, fuses: bool):
+    """`_on_kernels`' call whose output leaves through the epilogue's gated norm `norm` (`hooks.output`): the
+    recurrence on its kernels (`_per_product`), its output named as the recurrence's
+    (`residuals.recurrence_output`), through the layers' norm after the launches (`recurrence.normed`),
+    outside the kernels' rule, so a remat rung keeping that output keeps one array of it and forms the norm
+    again from it, the normed output placed as the launch places it (an Explicit mesh's gate splitting heads
+    the output's one key head does not, the fused output's type). Where no derivative is taken, the template's
+    forward takes the norm in its output launch where the call `fuses` it (no skip, no turn, its output in the
+    operands' dtype, read back in it), its plan holds it and its gate and weight vary where the recurrence
+    does (a checked `shard_map`'s): its kernels' rule fusing the norm in training, a rung kept the normed
+    output beside the output the norm read, as the norm's gradient takes no other (the gate scales the
+    normalized output: at a gate of zero the output is zero and the gate's gradient is not), 3.42 GiB a GPU of
+    Qwen3.5-4B's two-device step (row 14433)."""
+    def through(out, gate, weight):
+        read = recurrence_output(out.astype(norm.read_in or work))
+        normalized = recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype,
+                                       axes=HEADS)
+        placed = explicit_placement(jax.typeof(out))
+        return normalized if placed is None else jax.sharding.reshard(normalized, placed)
+
+    # The forward's kernel chosen once, its route reported once, whichever rule traces it.
+    forward = kernel_of('forward')
+
+    def chosen(product: str) -> str:
+        return forward if product == 'forward' else kernel_of(product)
+
+    def apart(operands, walked, gate, weight):
+        # The skip's `D` (operand 5) is the call's parameter.
+        out, final = _per_product(chosen, run, *operands, *walked, parameters=(5,))
+        return through(out, gate, weight), final
+
+    def fits() -> bool:
         try:
-            return product_kernel(product, normed=hooks.output, gate=gate, weight=weight) == 'mosaic_gpu'
+            return product_kernel('forward', normed=norm, gate=gate, weight=weight) == 'mosaic_gpu'
         except KernelRefused:
             return False
 
-    def runs(product: str):
-        def normed_run(kernel, *given_operands):
-            head, (gate, weight), walked = (given_operands[:operands], given_operands[operands:operands + 2],
-                                            given_operands[operands + 2:])
-            # A gate or weight varying where the recurrence does not (a checked `shard_map`'s) keeps the
-            # norm apart, whose pullback sums back to the recurrence's output as JAX types it.
-            alike = varying(gate, weight) <= varying(*head[:5], head[6])
-            if fuses and alike and kernel == 'mosaic_gpu' and fits(product, gate, weight):
-                return run(kernel, *head, *walked, normed=hooks.output, gate=gate, weight=weight)
-            out, final = run(kernel, *head, *walked)
-            assert hooks.output is not None, "a gate is the epilogue's"
-            # The output the norm reads, the recurrence's own, named as a remat keeps it: the norm after it
-            # is the layers' own, formed again from it.
-            read = recurrence_output(out.astype(hooks.output.read_in or work))
-            return recurrence.normed(hooks, read, {'z': gate, 'weight': weight}, work, dtype=dtype,
-                                     axes=HEADS), final
-        return normed_run
+    alike = varying(gate, weight) <= varying(*operands[:5], operands[6])
+    if not (fuses and alike and fits()):
+        return apart(operands, walked, gate, weight)
 
-    return runs('training'), runs('forward')
+    def alone(operands, walked, gate, weight):
+        if forward == 'mosaic_gpu':
+            return run(forward, *operands, *walked, normed=norm, gate=gate, weight=weight)
+        out, final = run(forward, *operands, *walked)
+        return through(out, gate, weight), final
+
+    def trained(primals, tangents):
+        return jax.jvp(apart, primals, tangents)
+
+    return contracted("test_the_chunked_op_holds_every_order")(
+        declared_tangent(KernelGlue(), alone, trained))(operands, walked, gate, weight)
 
 
 def _transition(hooks: recurrence.Hooks, correction) -> tuple[bool, jax.Array | None]:
@@ -1194,7 +1200,7 @@ def _headed_entry(entry, heads: int, *varying) -> tuple:
 
 
 def chunk_gated_oja_rule(query, key, value, gv, beta, state=None, starts=None, *, scale: float | None = None,
-                         chunk_size: int = CHUNK_SIZE, dtype=None):
+                         chunk_size: int = recurrence.CHUNK_SIZE, dtype=None):
     """Oja's rule with a gate a value dimension (fla's `chunk_gated_oja_rule`, fla/ops/gated_oja_rule, its
     `beta` a head's): each value head's memory `h` `[Dk, Dv]` decayed along its values, its values erased
     from it and written, `h = h D (I - beta v v^T) + beta k v^T` with `D = diag(exp(gv))`, each token read
@@ -1467,8 +1473,7 @@ def _portable_training(kernel_of: Callable[[str], str]) -> bool:
         return False
 
 
-def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tuple[int, ...],
-                 alone: Callable | None = None):
+def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tuple[int, ...]):
     """`run(kernel, *operands)` on the kernel a selector gives each product (`kernel_of('forward')`,
     `kernel_of('training')`), differentiated at every order through the portable math (`run('xla', ...)`,
     `generation.linear_tangent`): the forward's kernel where no derivative is taken, the training kernel's
@@ -1483,9 +1488,7 @@ def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tu
     through the products' split it traced the portable math three times over, half of a gated delta net
     layer's training step's trace on a CPU (row 3142). The operands at `parameters` are the call's
     parameters (a skip's `D`, a rate, A), whose gradients reverse mode forms with the others' cotangents
-    (`derivatives.with_gradients_formed_at`). `alone(kernel, *operands)`, where given, is the forward's own
-    run where no derivative is taken (`run`'s value, a kernel fusing more of it: an epilogue the training's
-    runs after its launches, `chunk`'s)."""
+    (`derivatives.with_gradients_formed_at`)."""
     forward = kernel_of('forward')
     if forward == 'xla' and _portable_training(kernel_of):
         return run(forward, *operands)
@@ -1501,7 +1504,7 @@ def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tu
         with launch_report.pulled():
             return run(kernel_of('training'), *operands)
 
-    primal = functools.partial(run if alone is None else alone, forward)
+    primal = functools.partial(run, forward)
 
     def portable(*operands):
         shapes = jax.eval_shape(primal, *operands)
@@ -1546,7 +1549,8 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
     return jnp.where(begins[:, None, None, None], 0.0, memory)
 
 
-def transferred(query, key, value, g, beta, starts=None, *, chunk_size: int = CHUNK_SIZE) -> jax.Array:
+def transferred(query, key, value, g, beta, starts=None, *,
+                chunk_size: int = recurrence.CHUNK_SIZE) -> jax.Array:
     """The delta rule's transfer over a slice of its tokens, `[B, Hv, Dk, Dk]` in at least fp32: the linear
     map `F` the slice's tokens apply to the memory entering it (`S_out = F S_in + Z`), zero where a document
     starts in it (`starts`), each chunk's transition chained onto the chunks' before it in fp32 from the
@@ -1878,7 +1882,7 @@ def _blocked_rule(query, key, value, g, beta, state, starts, firsts=None, *, seg
     # A row's padding after its documents runs as one more sequence of its own.
     spans = None if segments is None else cu_seqlens(starts, B * (segments + 1), firsts)
     port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
-    out, final = port(query, key, value, g, beta, state, spans, scale, CHUNK_SIZE,
+    out, final = port(query, key, value, g, beta, state, spans, scale, recurrence.CHUNK_SIZE,
                       not generation.triton_runs(), not recomputed_memory(), wide)
     out = out[..., :width].reshape(B, S, Hv, split * width)[..., :Dv]
     final = final[:, :, :Dk, :width]

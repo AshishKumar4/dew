@@ -309,12 +309,13 @@ def _kernels(message: bytes, decoded: bool = False, spills: bool = False) -> tup
 
 
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,
-            kind: str = "mosaic_gpu", spilled: int | None = None) -> Binary:
+            kind: str = "mosaic_gpu", spilled: int | None = None, listing: str | None = None) -> Binary:
     """The `Binary` of the kernel `function` from its cubin `elf` and ptxas's `spilled` bytes: its `.nv.info`
     attributes' registers, frame and threads (`REGISTER_COUNT`, `FRAME_SIZE`, `MAX_THREADS`; a Mosaic module
     compiles one kernel function), `decoded` its SASS findings (`sass_findings_of`), and its register
     reconfiguration (`reconfigured`) and, where it spills, the roles its spill stands in (`spilled_roles`)
-    wherever its one listing is read (`sass_listing`: `decoded`, or `spills` where it spills)."""
+    wherever its one listing is read (`sass_listing`: `decoded`, or `spills` where it spills), or the
+    `listing` given, nvdisasm's of `elf` read before (a compile gate's kept evidence)."""
     (sections_at,) = struct.unpack_from("<Q", elf, 0x28)
     entry, count, names = struct.unpack_from("<HHH", elf, 0x3A)
     headers = [struct.unpack_from("<IIQQQQIIQQ", elf, sections_at + index * entry) for index in range(count)]
@@ -343,7 +344,8 @@ def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = F
         raise ValueError(f"the binary of {function} states no registers")
     frame = stated.get(FRAME_SIZE, 0)
     spilling = spilled_bytes(frame, spilled)
-    listing = sass_listing(elf) if decoded or (spills and spilling) else None
+    if listing is None:
+        listing = sass_listing(elf) if decoded or (spills and spilling) else None
     decreased, raised = (None, None) if listing is None else reconfigured(listing)
     sass = (None if listing is None else sass_findings_of(listing)) if decoded else ()
     tensor_memory = None if listing is None else uses_tmem(listing)

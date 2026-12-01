@@ -14,7 +14,7 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew.interop import unread
-from dew.interop.codecs import source_quantization
+from dew.interop.codecs import SourceQuantization
 from dew.interop.streaming import WeightLayout
 from dew.nn.kernels.formats import NvFp4
 from dew.objectives.base import Variables
@@ -23,7 +23,7 @@ _log = logging.getLogger(__name__)
 
 
 def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[WeightLayout, ...],
-                        config: Mapping[str, object], grid: Mapping[str, unread.Stored]
+                        codec: SourceQuantization | None, grid: Mapping[str, unread.Stored]
                         ) -> tuple[nn.Module, Variables]:
     """Write each stored input scale into the `QUANTIZATION` variables of every Linear its source
     weight binds, and return the model computing under them.
@@ -32,11 +32,11 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
     Linear a member, each reading the fused projection's one input, so each takes its scale. An
     expert stack's members read their own tokens, and a split along the inputs reads parts of the
     input, which one stored scale does not quantize; those are refused before returning a model
-    with the wrong activation forward. Every stored scale must bind a Linear.
+    with the wrong activation forward. Every stored scale must bind a Linear. `codec` is the source's
+    quantization (`source_quantization`), None for a source of none.
     """
     from dew.quantization import INPUT_SCALES, QUANTIZATION, InputKind, InputQuantization, InputQuantizer
 
-    codec = source_quantization(config)
     if codec is None or codec.input_scale_dtype is None:
         return model, variables
     sites: dict[tuple[str, ...], tuple[InputKind, unread.Stored]] = {}
@@ -105,7 +105,7 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     return held
 
 
-def packed_banks(tensors: Mapping[str, unread.Stored], config: Mapping[str, object]
+def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization
                   ) -> tuple[dict[str, unread.Stored], dict[str, NvFp4]]:
     """`tensors` with each 4-bit weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken
     out of the source's decoding, and those weights by their source names as NVFP4 banks
@@ -115,11 +115,8 @@ def packed_banks(tensors: Mapping[str, unread.Stored], config: Mapping[str, obje
     of its decoded shape and dtype, which the decoder's translation binds as it binds a load without weights
     (`unread.Unread`), and `with_banks` replaces. A weight its format reads as no NVFP4 (its reason: its
     depth no whole NVFP4 stages, `formats.unstaged`, among them) is decoded as the source states it, and
-    named in the load's log with why, once a load; a source of no quantized weights is refused."""
-    quantization = source_quantization(config)
-    if quantization is None:
-        raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
-                         "source states no quantization")
+    named in the load's log with why, once a load. `quantization` is the source's (`source_quantization`),
+    which `Pretrained.load` refuses a source of none for."""
     tensors, banks = dict(tensors), {}
     for name in quantization.names(tensors):
         packed = quantization.as_nvfp4(tensors, name)

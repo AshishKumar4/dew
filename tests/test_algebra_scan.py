@@ -17,7 +17,7 @@ import pytest
 from reference_error import assert_as_exact
 
 from dew.algebra import SATURATION, linear_scan, program, scan
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.precision import float32_matmul
 
 TOKENS, STATE, WIDTH, CHUNK = 128, 16, 32, 32
@@ -104,15 +104,27 @@ def chunk_of(values: dict, index: int, axes: dict = OPERANDS, chunk: int = CHUNK
             for name, value in values.items()}
 
 
+def stacked_chunks(chunked, values, chunks):
+    return jax.tree.map(lambda *leaves: jnp.stack(leaves), *(chunked(values, index) for index in chunks))
+
+
 def walk(forms, values, chunks: range, state, axes: dict = OPERANDS, size: int = CHUNK):
-    outputs = []
-    # A walk that carries its transfer composes each chunk's transition.
     transition = isinstance(state, scan.Walk) and state.transfer is not None
-    for index in chunks:
-        chunk = chunk_of(values, index, axes, size)
+    stacked = stacked_chunks(functools.partial(chunk_of, axes=axes, chunk=size), values, chunks)
+
+    def one(state, chunk):
         prepared = forms.prepare(chunk, transition=transition)
-        outputs.append(forms.mapped(prepared, state))
-        state = forms.step(state, prepared)[0]
+        return forms.step(state, prepared)[0], forms.mapped(prepared, state)
+
+    if isinstance(state, scan.Walk) and state.across is None and "e" in values:
+        # The first two-sided chunk installs the optional value-decay carry from a one-sided start.
+        first = jax.tree.map(lambda value: value[0], stacked)
+        state, head = one(state, first)
+        if len(chunks) == 1:
+            return head[None], state
+        state, tail = jax.lax.scan(one, state, jax.tree.map(lambda value: value[1:], stacked))
+        return jnp.concatenate((head[None], tail)), state
+    state, outputs = jax.lax.scan(one, state, stacked)
     return outputs, state
 
 
@@ -622,7 +634,7 @@ def test_a_chunk_form_any_target_extracts_computes_the_token_scan(update_fn, ope
 WIDE = 128
 """A production gated delta net's head: its keys' and its values' width (Qwen3.5's)."""
 
-WIDE_CHUNK = recurrence_chunk.held_chunk(recurrence_chunk.CHUNK_SIZE, WIDE)
+WIDE_CHUNK = recurrence_chunk.held_chunk(recurrence.CHUNK_SIZE, WIDE)
 """The chunk the delta rule's portable walk takes at that width (`recurrence_chunk.held_chunk`)."""
 
 
@@ -1061,18 +1073,22 @@ def adjoint(forms, chunk_of_values, count: int):
         entering = values.pop("h0", None)
         d_outputs, d_final = cotangents
         init = forms.init({})
-        states = [init if entering is None else (init[0], entering)]
-        for index in range(count):
-            states.append(forms.step(states[-1], forms.prepare(chunk_of_values(values, index)))[0])
-        d_state, grads = d_final, []
-        for index in reversed(range(count)):
-            chunk = chunk_of_values(values, index)
-            d_state, d_chunk = forms.backward(chunk, states[index], d_state,
-                                              d_outputs[index * CHUNK:(index + 1) * CHUNK])
-            grads.append(d_chunk)
-        # A token operand's gradient each chunk's; a constant's (a rate, a skip) summed over them.
-        found = {name: jnp.concatenate([grad[name] for grad in reversed(grads)]) if grads[0][name].ndim
-                 else sum(grad[name] for grad in grads) for name in grads[0]}
+        start = init if entering is None else (init[0], entering)
+        chunks = stacked_chunks(chunk_of_values, values, range(count))
+        d_chunks = d_outputs.reshape(count, CHUNK, *d_outputs.shape[1:])
+
+        def forward(state, chunk):
+            return forms.step(state, forms.prepare(chunk))[0], state
+
+        def backward(d_state, operands):
+            chunk, state, d_out = operands
+            return forms.backward(chunk, state, d_state, d_out)
+
+        _, states = jax.lax.scan(forward, start, chunks)
+        d_state, grads = jax.lax.scan(backward, d_final, (chunks, states, d_chunks), reverse=True)
+        # Scalar parameters were accumulated in reverse order, unlike token operands.
+        found = {name: jnp.concatenate(grad) if grad.ndim > 1 else sum(grad[::-1])
+                 for name, grad in grads.items()}
         return found if entering is None else {**found, "h0": d_state}
 
     return run
@@ -1505,6 +1521,7 @@ def resets_of(seed) -> jax.Array:
     return jnp.asarray(first)
 
 
+@functools.cache
 def resetting(rule: str, reads: str = "after"):
     """`rule`'s chunk forms with a reset operand (`first`), each token reading the state after it or entering
     it (`reads`), its token scan whose state each reset token zeroes before its update, and each as a
@@ -1549,12 +1566,13 @@ def test_a_reset_walk_in_chunks_computes_the_token_scan_of_each_document(rule, r
 
     def derived(first, *tokens):
         given = values(first, tokens)
-        state, outputs = forms.init({}), []
-        for index in range(TOKENS // CHUNK):
-            chunk = chunked(given, index)
+        chunks = stacked_chunks(chunked, given, range(TOKENS // CHUNK))
+
+        def one(state, chunk):
             prepared = forms.prepare(chunk)
-            outputs.append(forms.mapped(prepared, state))
-            state = forms.step(state, prepared)[0]
+            return forms.step(state, prepared)[0], forms.mapped(prepared, state)
+
+        state, outputs = jax.lax.scan(one, forms.init({}), chunks)
         return jnp.concatenate(outputs), forms.finish(state, given)
 
     def draws(seed):
@@ -1610,28 +1628,17 @@ def test_a_reset_walks_chunk_adjoint_is_the_token_scans_gradient(rule, reads):
         _, pullback = jax.vjp(lambda *xs: tokens_run(first, *xs), *tokens)
         return pullback((d_out, d_final))
 
-    assert_as_exact(jax.jit(as_derived), jax.jit(as_tokens), draws, f"{rule} reset adjoint{READING[reads]}",
-                    seeds=16)
-
-
-@pytest.mark.parametrize("rule", RESETTING)
-def test_no_gradient_crosses_a_reset(rule):
-    """A walk with one reset inside its second chunk, the loss reading only the outputs from it on and the
-    final state: the chunk adjoint gives every operand of every token before it, and the reset token's own
-    decay where it is an operand of its own (the delta rules' `g`; Mamba-2's `dt` writes its token too), a
-    gradient of exactly zero (every decay spanning it `exp(RESET_DECAY)`, 0 in fp32)."""
-    forms, values, chunked, _ = resetting(rule)
-    names, (rows, width) = RESETTING[rule][5], RESETTING[rule][3]
-    reset = CHUNK + 9
-    first = jnp.zeros(TOKENS, bool).at[reset].set(True)
-    d_out, d_final = cotangents_of(0, (TOKENS, width), (rows, width))
-    d_out = d_out.at[:reset].set(0.0)
-    run = jax.jit(adjoint(forms, chunked, TOKENS // CHUNK))
-    grads = run(values(first, RESETTING[rule][4](0)), (d_out, d_final))
-    for name in names:
-        assert not np.any(np.asarray(grads[name][:reset])), f"{rule}: {name}'s gradient crosses the reset"
-    if "g" in grads:
-        assert not np.any(np.asarray(grads["g"][reset])), f"{rule}: the reset token's decay has a gradient"
+    run = jax.jit(as_derived)
+    assert_as_exact(run, jax.jit(as_tokens), draws, f"{rule} reset adjoint{READING[reads]}", seeds=16)
+    if reads == "after":
+        # A lone reset inside chunk two fences cotangents before it, including that token's decay.
+        reset = CHUNK + 9
+        first = jnp.zeros(TOKENS, bool).at[reset].set(True)
+        _, *tokens, d_out, d_final = draws(0)
+        grads = run(first, *tokens, d_out.at[:reset].set(0), d_final)
+        for name, grad in zip(names, grads, strict=True):
+            end = reset + (name == "g")
+            assert not np.any(np.asarray(grad[:end])), f"{rule}: {name}'s cotangent crosses the reset"
 
 
 def _cast(h, g, b, v, q):

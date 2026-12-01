@@ -1847,7 +1847,7 @@ class Transaction:
             return self.objective._loss({**read, **trainable}, batch, step_info)
 
         trainable = {"params": read["params"], **planned.read}
-        with unscaled(factor), fixed_routers(), in_backward.planned(probe):
+        with self.probes_unscaled(factor), fixed_routers(), in_backward.planned(probe):
             program = jax.make_jaxpr(loss)(trainable)
         handled = [_state_path(path) for path in probe.handled]
         if inner or sorted(handled) != sorted(planned.runs):
@@ -1931,10 +1931,19 @@ class Transaction:
         gradient, probed = realized.probed(cotangent)
         return gradient, probed, None, ()
 
+    def probes_unscaled(self, factor) -> contextlib.AbstractContextManager[None]:
+        """The block a step's probes read their cotangents unscaled by `factor` in (`inspection.unscaled`), as
+        a host step's do (`dew.training.execution`): only a step that watches cotangents reads it, so a step
+        that does not leaves the loss scale, a value of its own trace, out of the context every trace inside
+        it is held by (`options.trace_context`), and a fit's rungs take each kernel launch the first traced
+        (theme 1(b): a 4B plan's second rung traced 42 of its 74 launches again, keyed apart by the scale)."""
+        return (unscaled(factor) if self.watched is not None and self.watched.cotangents
+                else contextlib.nullcontext())
+
     def _realized(self, realize, read, batch, step_info, factor):
         """The attempt `realize`d unscaled by `factor`, refused where its loss weighs a router it trains by a
         fixed weight that no term of it reaches (`refuse_fixed_routers`)."""
-        with unscaled(factor), fixed_routers() as fixed:
+        with self.probes_unscaled(factor), fixed_routers() as fixed:
             realized = realize(read, batch, step_info)
         refuse_fixed_routers(fixed)
         return realized
