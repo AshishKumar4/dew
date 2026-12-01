@@ -42,8 +42,10 @@ routes and launches where each program is written as it did when it traced.
 from __future__ import annotations
 
 import collections
+import contextlib
 import contextvars
 import dataclasses
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -61,6 +63,7 @@ from dew.nn.nested import nested
 from dew.nn.programs import RaggedLayout, entrywise, ragged_layout, with_equations
 
 if TYPE_CHECKING:
+    from dew.algebra import terms
     from dew.nn.kernels import fused_gemm, tuning
 
 CAPTURED = (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p)
@@ -107,7 +110,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     for found in _outside(index, held):
         selected = taken(index, found, _base=base)
         if selected is not None:
-            identities[selected] = _identity(jaxpr, selected)
+            identities[selected] = index.structure(selected.inputs, selected.replayed, selected.outputs)
     products = list(identities)
     # A norm a product's prologue replays is the product's (`_prologue`), as an epilogue's norm is.
     held |= {place for region in products for place in region.replayed}
@@ -139,7 +142,7 @@ def _front(index: Index, base: tuple[Hashable, Hashable]) -> list[Written]:
 
 def _outside(index: Index, held: set[int]) -> Iterator[Region]:
     """`index`'s product regions (`_regions`) holding none of `held`'s equations."""
-    return (found for found in _regions(index) if held.isdisjoint(found.places))
+    return (found for found in regions(index) if held.isdisjoint(found.places))
 
 
 def _taken(index: Index, found: Region, decided: Callable[[Region], RegionDecision]) -> Region | None:
@@ -205,28 +208,134 @@ def _fusing(replay: Callable, fused_gemm) -> Callable:
     return lambda *inputs: fused_gemm.fused(replay, *inputs)
 
 
+class _Graph(NamedTuple):
+    producer: dict[jcore.Var, int]
+    readers: dict[jcore.Var, set[int]]
+    escaping: set[jcore.Var]
+
+
+def _graph(body: jcore.Jaxpr) -> _Graph:
+    producer = {var: place for place, equation in enumerate(body.eqns) for var in equation.outvars}
+    readers: dict[jcore.Var, set[int]] = collections.defaultdict(set)
+    for place, equation in enumerate(body.eqns):
+        for var in equation.invars:
+            if isinstance(var, jcore.Var):
+                readers[var].add(place)
+    escaping = {var for var in body.outvars if isinstance(var, jcore.Var)}
+    return _Graph(producer, readers, escaping)
+
+
+type _Ranges = tuple[dict[jcore.Var, terms.Magnitude | None], dict[jcore.Var, terms.Apart]]
+
+
+class _BodyAnalysis:
+    """Facts about exact binders and equations, not the program's constant values or decisions."""
+
+    def __init__(self):
+        self.graph: _Graph | None = None
+        self.barriers: frozenset[int] | None = None
+        self.entrywise: frozenset[int] | None = None
+        self.products: tuple[Region, ...] | None = None
+        self.ranges: _Ranges | None = None
+        self.anchors: dict[jcore.Primitive, tuple[int, ...]] = {}
+        self.structures: dict[tuple, tuple] = {}
+        self.walks: dict[tuple[str, jcore.Var, int], dict[jcore.Var, int]] = {}
+
+
+class _FitAnalysis:
+    def __init__(self):
+        self.bodies: weakref.WeakKeyDictionary[jcore.Jaxpr, _BodyAnalysis] = weakref.WeakKeyDictionary()
+        self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
+        self.aliases: weakref.WeakKeyDictionary[jcore.Jaxpr, weakref.ReferenceType[jcore.Jaxpr]] = (
+            weakref.WeakKeyDictionary())
+        self.aval_encodings: dict[int, tuple[Hashable, bytes]] = {}
+
+    def owner(self, body: jcore.Jaxpr) -> jcore.Jaxpr:
+        if (alias := self.aliases.get(body)) is not None and (owner := alias()) is not None:
+            return owner
+        # Attached constants are not in a body's structural digest. Its binders and effects are.
+        key = id(body.eqns), id(body.outvars), id(body.effects), tuple(body.constvars), tuple(body.invars)
+        if (owner := self.wrapped.get(key)) is None:
+            owner = self.wrapped[key] = body
+        self.aliases[body] = weakref.ref(owner)
+        return owner
+
+    def of(self, body: jcore.Jaxpr) -> _BodyAnalysis:
+        if (found := self.bodies.get(body)) is not None:
+            return found
+        owner = self.owner(body)
+        if (found := self.bodies.get(owner)) is None:
+            found = self.bodies[owner] = _BodyAnalysis()
+        self.bodies[body] = found
+        return found
+
+
+_FIT = _cache.untraced(contextvars.ContextVar[_FitAnalysis | None]("fit_algebra_analysis", default=None))
+
+
+@contextlib.contextmanager
+def fit_analysis() -> Iterator[None]:
+    """Share binder-level analysis while a fit lowers alternative rungs of its original trace."""
+    token = _FIT.set(_FitAnalysis())
+    try:
+        yield
+    finally:
+        _FIT.reset(token)
+
+
+def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """Live owner of a reboxed typed body's structural digest; never used to run the body."""
+    scope = _FIT.get()
+    return jaxpr if scope is None else scope.owner(jaxpr)
+
+
+def fit_aval_encodings() -> dict[int, tuple[Hashable, bytes]] | None:
+    """The current fit's already encoded plain abstract value descriptors, by exact normalized key."""
+    scope = _FIT.get()
+    return None if scope is None else scope.aval_encodings
+
+
+def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:
+    scope = _FIT.get()
+    return _BodyAnalysis() if scope is None else scope.of(jaxpr.jaxpr)
+
+
+def proven_ranges(jaxpr: jcore.Jaxpr) -> _Ranges:
+    """Range proofs with all body constants treated as formal inputs, never read from a rung's values."""
+    from dew.algebra import terms
+
+    if _FIT.get() is None:
+        return terms.proven(jaxpr)
+    analysis = _analysis_of(jaxpr)
+    if analysis.ranges is None:
+        analysis.ranges = terms.proven(jaxpr)
+    return analysis.ranges
+
+
 class Index:
-    """A body's equations by the values they make (`producer`), each value's readers (`readers`: the places
-    of the equations that read it), the values the body returns (`escaping`) and its constants' values where
-    it holds them (`consts`): what the region finders read (`_regions`, `recognize.recognized`); and what
-    recognition finds once per index: its values made from constants alone (`constants`) and its walks from
-    a value by direction and reach (`walks`)."""
+    """Exact typed graph facts shared by a fit and the current body's constants, which are not shared."""
 
     def __init__(self, jaxpr: jcore.Jaxpr):
         self.jaxpr = jaxpr
         held = len(jaxpr.consts) == len(jaxpr.constvars)
         self.consts = dict(zip(jaxpr.constvars, jaxpr.consts, strict=True)) if held else {}
-        self.producer = {var: place for place, equation in enumerate(jaxpr.eqns) for var in equation.outvars}
-        self.readers: dict[jcore.Var, set[int]] = collections.defaultdict(set)
-        for place, equation in enumerate(jaxpr.eqns):
-            for var in equation.invars:
-                if isinstance(var, jcore.Var):
-                    self.readers[var].add(place)
-        self.escaping = {var for var in jaxpr.outvars if isinstance(var, jcore.Var)}
         self.constants: frozenset[jcore.Var] | None = None
-        self.barriers: frozenset[int] | None = None
-        self.entrywise: frozenset[int] | None = None
-        self.walks: dict[tuple[str, jcore.Var, int], dict[jcore.Var, int]] = {}
+        self.analysis = _analysis_of(jaxpr)
+        if self.analysis.graph is None:
+            self.analysis.graph = _graph(jaxpr)
+        self.producer, self.readers, self.escaping = self.analysis.graph
+        self.walks = self.analysis.walks
+
+    def structure(self, inputs: tuple[jcore.Var, ...], places: tuple[int, ...],
+                  outputs: Sequence[jcore.Var]) -> tuple:
+        """An exact typed region's structural key, independent of the chosen kernel or rung."""
+        from dew.algebra import program, terms
+
+        key = terms.keys_are_sized(), inputs, places, tuple(outputs)
+        if (found := self.analysis.structures.get(key)) is None:
+            found = program.structure_of(inputs, [self.jaxpr.eqns[place] for place in places], outputs)
+            self.analysis.structures[key] = found
+        return found
 
 
 class Written(NamedTuple):
@@ -380,7 +489,9 @@ def regions(index: Index) -> tuple[Region, ...]:
     a caller weighing a region's variants itself (`fewer`, `analyzed`, over the same `index`, one a body as
     `recognize.recognized` takes it) starts from these. `fused_program` skips those an attention or
     recurrence region `recognize` writes holds an equation of."""
-    return tuple(_regions(index))
+    if index.analysis.products is None:
+        index.analysis.products = tuple(_regions(index))
+    return index.analysis.products
 
 
 def fewer(index: Index, region: Region) -> tuple[Region, ...]:
@@ -410,7 +521,7 @@ def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | 
     """`region` of `index`'s body as `fused_program` decides it (`_takes`), held for the region's type and
     context, lasting across processes where its key and fact reads are portable (`fusion_prices`).
     Its variants are weighed by the same rule, without copying the selection policy."""
-    identity = _identity(index.jaxpr, region)
+    identity = index.structure(region.inputs, region.replayed, region.outputs)
     context = choice_context_of(_base)
     prologue = tuple(place in region.prologue for place in region.replayed)
 
@@ -637,15 +748,6 @@ def choice_context() -> tuple:
     from dew.nn.kernels.options import held_context
 
     return derive.context(), held_context()
-
-
-def _identity(jaxpr: jcore.Jaxpr, region: Region) -> tuple:
-    """A product region's structure (`program.structure`'s, the algebra's windows' key): all its call reads
-    of it (`_replayed` takes its constants as inputs, and its literals by their values)."""
-    from dew.algebra import program
-
-    return program.structure_of(region.inputs, [jaxpr.eqns[place] for place in region.replayed],
-                                region.outputs)
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
