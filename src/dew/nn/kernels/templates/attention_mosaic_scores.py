@@ -446,7 +446,9 @@ def _peak_live_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> int:
     for eqn, before, _, during in tile_lifetimes(jaxpr, tile):
         peak = max(peak, len(during))
         for sub in jax_core.jaxprs_in_params(eqn.params):
-            used = programs.read_by(sub, sub.outvars)
+            used = tile_values(sub.outvars, tile)
+            for inner in programs.live(sub.eqns, sub.outvars):
+                used.update(tile_values(inner.invars, tile))
             shared_in = len(tile_values(sub.invars, tile) & used)
             peak = max(peak, len(before) + _peak_live_tiles(sub, tile) - shared_in)
     return peak
