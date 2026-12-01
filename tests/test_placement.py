@@ -120,6 +120,31 @@ def test_each_parameter_is_placed_by_its_declared_axes(name):
     assert tuple(adam.count.spec) == (), name
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_another_path():
+    """A leaf whose own path declares no axes, an unboxed rank-three `params/a/kernel`, is placed as it is
+    with no table at all, though a boxed rank-two `params/outer/a/kernel` ending in the same names declares
+    its own (train 1554's review of row 14433's head: a suffix's match gave the rank-three leaf the other's
+    two axes);
+    and the declared leaf keeps its own placement."""
+    from flax import linen as nn
+
+    from dew.nn.sharding import boxed, boxed_axes
+
+    mesh = LAYOUT.build(jax.devices()[:8])
+    declared_tree = {"params": {"outer": {"a": {"kernel": nn.Partitioned(
+        jnp.zeros((256, 512)), names=("embed", "mlp"))}}}}
+    variables = {"params": {"outer": {"a": {"kernel": jnp.zeros((256, 512))}},
+                            "a": {"kernel": jnp.zeros((4, 256, 512))}}}
+    layout = Layout(min_shard=MIN_SHARD)
+    alone = layout.shardings(mesh, {"params": {"a": variables["params"]["a"]}})["params"]["a"]["kernel"]
+    with boxed(boxed_axes(declared_tree)):
+        placed = layout.shardings(mesh, variables)["params"]
+        owned = layout.shardings(mesh, {"params": {"outer": variables["params"]["outer"]}})["params"]
+    assert placed["a"]["kernel"].spec == alone.spec
+    assert placed["outer"]["a"]["kernel"].spec == owned["outer"]["a"]["kernel"].spec
+
+
 def _lm_loss(module, params, tokens):
     """The next-token cross-entropy of `module` over `tokens`, its gradient beside it."""
     def loss(params):

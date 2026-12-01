@@ -30,7 +30,7 @@ from .decoder_stack import (
     split_stages,
     stored_by_stage,
 )
-from .layer_names import group_layers
+from .layer_names import group_layers, stage_count
 from .layer_plan import run_period, scan_groups
 
 if TYPE_CHECKING:
@@ -38,13 +38,15 @@ if TYPE_CHECKING:
 
 
 def scanned() -> bool:
-    """Whether a decoder's stack runs its like and periodic runs under the scan, the default, or every layer
-    unrolled (`generation.chosen(layer_scan="plain")`, `Choice.LAYER_SCAN`): Qwen3.5-4B's periodic stack
-    lowers unrolled to 112k operations, scanned to its period's (row 4074). How it compiles, by its
-    structure alone, never a model's field."""
+    """Whether a decoder's stack runs its like and periodic runs under the scan
+    (`generation.chosen(layer_scan="scanned")`, `Choice.LAYER_SCAN`) or every layer unrolled, the default
+    until a scanned step holds and takes no more than its unrolled one (row 4074: a 4B decision fit over
+    two H100s ran 3.8% slower scanned and held 4.3 GiB more, XLA:GPU copying each saved residual into its
+    stack and out again where it reads a slice in place only for cuBLAS). How it compiles, by its structure
+    alone, never a model's field."""
     from dew.nn.kernels.generation import Choice, chosen_kernel
 
-    return chosen_kernel(Choice.LAYER_SCAN, "scanned") == "scanned"
+    return chosen_kernel(Choice.LAYER_SCAN, "plain") == "scanned"
 
 
 def _frozen_staged(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]:
@@ -383,13 +385,30 @@ def _held_view(decoder: CausalTransformer, stages: int) -> StackView:
 
 
 def stage_view(decoder: CausalTransformer, stages: int) -> StackView:
-    """How a pipeline over `stages` stacks the run of layers they repeat (`split_stages`): each
-    stage's runs as its scan takes them, from the store's rows (`scan_keys`); one stage's its scan's."""
+    """How a pipeline over `stages` stacks the run of layers they repeat (`split_stages`): each stage's
+    runs as a store `decoder` holds over as many stages holds them, read from the keys its staged
+    collections hold (`stored_by_stage`: `layers_0_1` a run of two layers as a writer that scanned it
+    stacked it, `layers_0_0` and `layers_1_1` a layer each as one that ran them unrolled), the stage's
+    layers no collection holds a layer each, whichever the call in context runs: a store read as it was
+    written. One view stacks every staged collection of a store (`StackView.stage_form`, by
+    `StageLocal.staged`, `on_stored_layers` and the stack's own placement alike), so the collections' keys
+    name the same runs, each holding all or some of them. Else as the call in context runs them, its
+    scan's runs from the store's rows (`scan_keys`) or a layer each. One stage's its scan's."""
     if stages == 1:
         groups, periods = one_stage_runs(decoder, 0, decoder.num_layers)
         return StackView(groups, periods=periods)
     split = split_stages(decoder.specs, stages)
     start, count = split.prefix, split.per_stage
-    groups = (scan_groups(decoder.scan_keys[start:start + count], decoder.bank_layers)
-              if scanned() else tuple((index, 1) for index in range(count)))
+    held = (stored_by_stage(decoder.variables)
+            if decoder.scope is not None and stage_count(decoder.variables) == stages else ())
+    runs = dict({(run.start, len(run)) for name in held for key in decoder.variables[name]['stages']
+                 if (run := group_layers(key)) is not None})
+    if runs:
+        groups, index = [], 0
+        while index < count:
+            groups.append((index, runs.get(index, 1)))
+            index += groups[-1][1]
+        return StackView(tuple(groups), stages=stages, offset=start)
+    groups = (scan_groups(decoder.scan_keys[start:start + count], decoder.bank_layers) if scanned()
+              else tuple((index, 1) for index in range(count)))
     return StackView(groups, stages=stages, offset=start)
