@@ -4,6 +4,7 @@ the fit ladder frees of it (`dew.training.planning.priced`)."""
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, UPDATE_SCOPE, WHOLE_LOGITS, RecomputeStatement
 from dew.training.live_buffers import LiveInterval
@@ -281,18 +282,52 @@ def test_a_heads_tile_holds_what_its_route_holds():
     # (`operand_precision`: an H100's), whatever this host runs.
     whole = objective()
     rounded = objective(dtype=jnp.bfloat16, precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
-    assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=False, itemsize=4) == (4 + 12) * 1024 * 4096
-    assert whole.tiled_logits((4096, 32768), (1024, 8192), fused=False, itemsize=4) == (4 + 12) * 1024 * 2048
-    assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=4) == 12 * 1024 * 65536
-    assert whole.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=8) == 8 * 1024 * 65536
-    assert rounded.tiled_logits((4096, 65536), (1024, 8192), fused=False, itemsize=4) == 4 * 1024 * 4096
-    assert rounded.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=4) == 4 * 1024 * 65536
+    assert bound_tile(whole, (4096, 65536), fused=False, itemsize=4) == (4 + 12) * 1024 * 4096
+    assert bound_tile(whole, (4096, 32768), fused=False, itemsize=4) == (4 + 12) * 1024 * 2048
+    assert bound_tile(whole, (4096, 65536), fused=True, itemsize=4) == 12 * 1024 * 65536
+    assert bound_tile(whole, (4096, 65536), fused=True, itemsize=8) == 8 * 1024 * 65536
+    assert bound_tile(rounded, (4096, 65536), fused=False, itemsize=4) == 4 * 1024 * 4096
+    assert bound_tile(rounded, (4096, 65536), fused=True, itemsize=4) == 4 * 1024 * 65536
     # A tile's logits at least float32's, whatever the whole head held (a single GPU's bf16 logits).
-    assert rounded.tiled_logits((4096, 65536), (1024, 8192), fused=False, itemsize=2) == 4 * 1024 * 4096
-    assert whole.tiled_logits((4096, 32768), (1024, 8192), fused=True, itemsize=4) is None
+    assert bound_tile(rounded, (4096, 65536), fused=False, itemsize=2) == 4 * 1024 * 4096
+    assert bound_tile(whole, (4096, 32768), fused=True, itemsize=4) is None
     scoring = objective(output_vocab=65000)
-    assert scoring.tiled_logits((4096, 65000), (1024, 8192), fused=True, itemsize=4) == 12 * 1024 * 65000
-    assert scoring.tiled_logits((4096, 65536), (1024, 8192), fused=True, itemsize=4) is None
+    assert bound_tile(scoring, (4096, 65000), fused=True, itemsize=4) == 12 * 1024 * 65000
+    assert bound_tile(scoring, (4096, 65536), fused=True, itemsize=4) is None
+
+
+def bound_tile(objective, whole: tuple[int, int], *, fused: bool, itemsize: int) -> int | None:
+    """What `objective`'s head tiled at (1024, 8192) holds where its whole logits were `whole`, priced by the
+    product its head takes as a step binds it over its model's own variables (`bound_head`)."""
+    variables = jax.eval_shape(objective.model.init, jax.random.key(0), jnp.ones((1, 8), jnp.int32))
+    return objective.tiled_logits(whole, (1024, 8192), fused=fused, itemsize=itemsize,
+                                  head=objective.bound_head(variables))
+
+
+@pytest.mark.parametrize(("outer", "inner", "parts"), [("bf16", "float32", 12), ("float32", "bf16", 0)])
+def test_a_wrapped_decoders_tile_is_priced_by_the_product_its_own_head_takes(outer, inner, parts):
+    """A multimodal wrapper over a decoder, each at its own compute dtype and precision: its unfused tile is
+    priced by the product the decoder's head takes (`bound_head`), the wrapper's own policy none of it: a
+    bf16 wrapper at the bf16 algorithm over a float32 decoder at its default precision holds the cotangent's
+    bf16 parts (12 bytes a logit beside its 4), a float32 wrapper over a bf16 decoder at the bf16 algorithm
+    none (train 1572 F2: priced by the wrapper's, the first was quoted none of them)."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.vision import GemmaProjector, SiglipVision
+    from dew.objectives.lm import LMObjective
+
+    def policy(name: str) -> dict:
+        rounded = {"dtype": jnp.bfloat16, "precision": jax.lax.DotAlgorithmPreset.BF16_BF16_F32}
+        return rounded if name == "bf16" else {"dtype": jnp.float32}
+
+    decoder = CausalTransformer(vocab_size=65536, emb_features=8, num_layers=1, num_heads=1, mlp_features=16,
+                                max_seq_len=8, **policy(inner))
+    model = MultimodalTransformer(decoder, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1,
+                                                        num_heads=2, image_size=8, patch_size=4),
+                                  GemmaProjector(text_width=8, patches_per_side=2, tokens_per_side=1),
+                                  family="gemma3", image_token_id=1, **policy(outer))
+    objective = LMObjective(model, seq_len=8, head_chunks=16)
+    assert bound_tile(objective, (4096, 65536), fused=False, itemsize=4) == (4 + parts) * 1024 * 4096
 
 
 def test_a_compiles_residuals_are_read_by_its_backward_where_it_holds_them():

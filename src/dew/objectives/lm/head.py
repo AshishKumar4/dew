@@ -14,9 +14,11 @@ more (`dew.training.memory.recompute_more`), reading the head the objective repo
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping, Sequence
 from typing import ClassVar, Literal
 
+import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
@@ -137,20 +139,27 @@ class HeadedObjective(Objective[Loss, Effects]):
         if read is not None and read[0] is before:
             self._head_matrix = (self.model, read[1])
 
-    def tiled_logits(self, whole: tuple[int, int], tile: tuple[int, int], fused: bool,
-                     itemsize: int) -> int | None:
+    def bound_head(self, variables: Variables) -> OutputTable | None:
+        """Its model's head as a step binds it over `variables` (`head_table`), traced over their shapes
+        alone: the product its tiles take, the compute dtype and precision its table states (a wrapped
+        decoder's own under a wrapper of another); None where no matrix alone is its head."""
+        return jax.eval_shape(functools.partial(head_table, self.model), variables)
+
+    def tiled_logits(self, whole: tuple[int, int], tile: tuple[int, int], fused: bool, itemsize: int, *,
+                     head: OutputTable | None) -> int | None:
         """The bytes of logits, `itemsize` bytes each as the whole head's were (a tile's at least float32's),
-        the head tiled at `tile`,
-        `fused` or not, holds at once on a device whose whole head held logits of shape `whole` (`[tokens,
-        columns]`), by the rules its route takes: a fused head scores a chunk of its tokens over every
-        column it scores, the table gathered whole however the whole head's columns were split
-        (`fused_tokens`); an unfused head a tile of tokens by its columns' width (`tile_columns`, over
-        `head_chunks`). The columns a head scores are its logits' width where it scores fewer than its
-        table's rows (`LogitsWidth`: Inkling 2's 200058 of 201024), else its vocabulary
-        (`StatesVocabulary`). None for a fused head where the model states neither, or where the whole
-        head's columns were a split of them: the whole route gathers its vocabulary group's tokens, where the
-        fused route gathers the table and scores the device's own tokens alone. What a fit search prices a
-        head's move from its whole logits by (`dew.training.planning.priced`; train 1406)."""
+        the head tiled at `tile`, `fused` or not, holds at once on a device whose whole head held logits of
+        shape `whole` (`[tokens, columns]`), by the rules its route takes: a fused head scores a chunk of its
+        tokens over every column it scores, the table gathered whole however the whole head's columns were
+        split (`fused_tokens`); an unfused head a tile of tokens by its columns' width (`tile_columns`, over
+        `head_chunks`); each with the parts its backward takes the cotangent in by the product of `head`, the
+        bound head (`bound_head`; none where no matrix alone is its head). The columns a head scores are its
+        logits' width where it scores fewer than its table's rows (`LogitsWidth`: Inkling 2's 200058 of
+        201024), else its vocabulary (`StatesVocabulary`). None for a fused head where the model states
+        neither, or where the whole head's columns were a split of them: the whole route gathers its
+        vocabulary group's tokens, where the fused route gathers the table and scores the device's own tokens
+        alone. What a fit search prices a head's move from its whole logits by
+        (`dew.training.planning.priced`; train 1406)."""
         tokens, columns = whole
         # A tile forms its logits at least in float32 (`_tile_logits`' product), whatever the whole head
         # held (a single GPU's bf16 logits), a wider type its own.
@@ -159,7 +168,7 @@ class HeadedObjective(Objective[Loss, Effects]):
         # Where its backward takes the cotangent in parts, the forms it holds them in (`cotangent_operand_
         # bytes`): an unfused tile's beside its logits, a fused chunk's in their place, which it forms its
         # cotangent from within one fusion (#5015: 16 and 12 bytes a logit at each route's peak).
-        operand = cotangent_operand_bytes(self.model, logits)
+        operand = 0 if head is None else cotangent_operand_bytes(head, logits)
         if not fused:
             return ((width + operand) * min(tile[0], tokens)
                     * tile_columns(columns, self.head_chunks, tile[1]))
