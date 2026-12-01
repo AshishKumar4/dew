@@ -1070,8 +1070,9 @@ decode call keeps its own kernels whatever the form (`DECODE`). The template com
 reference path, which takes every call, so it runs where the preference names it or a call names it; and
 'inference' after it, the template for a call no derivative is taken of and xla's attention for one
 differentiated (`dew.nn.attention.forward_differentiable`'s `primal_alone`), where a cell declares it or
-a dense bias's preference names it; 'flash_inference' last, FlashAttention for a call no derivative is
-taken of and the template for one differentiated, where a cell declares it (`primal_alone`)."""
+a dense bias's preference names it; 'flash_inference' and 'cudnn_inference' last, FlashAttention or cuDNN
+for a call no derivative is taken of and the template for one differentiated, where a cell declares it
+(`primal_alone`)."""
 
 
 
@@ -1160,7 +1161,7 @@ def keeps_reference_rows(kernel: str, *, masked: bool, filled: bool, sunk: bool,
         return True
     if kernel in ('xla', 'inference'):
         return not masked
-    return kernel in ('flash', 'flash_inference', 'cudnn') and not biased
+    return kernel in ('flash', 'flash_inference', 'cudnn', 'cudnn_inference') and not biased
 
 
 def reverse_only(kernel: str) -> bool:
