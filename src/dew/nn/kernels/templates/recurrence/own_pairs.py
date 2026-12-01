@@ -25,11 +25,12 @@ from jax.extend.mlir.dialects import arith, memref, scf
 
 from dew.algebra import scan as prefix_scan
 from dew.nn.kernels import recurrence_algebra as algebra
-from dew.nn.kernels.templates import gathered, mosaic, native, product, resources, scan, swizzling
+from dew.nn.kernels.templates import mosaic, native, product, resources, scan, swizzling
 from dew.nn.kernels.templates.recurrence import anchored
 from dew.nn.kernels.templates.recurrence.intra import (
     _named,
     copied_by_thread,
+    inline_by_thread,
     intra_rows,
     inverse_form,
     pair_streams,
@@ -478,14 +479,9 @@ def _inverses_written(source, output: int, target, row, col, *, parts: int, stri
     """Each sub-chunk's block of the system's summed bands `source[output]` `[C, SUB]` (fp32, a row's columns
     its sub-chunk's diagonal block's) inverted, `(I + D)^-1` of its strict block `D` by forward substitution,
     and written to `target` at `(row, col)` across `parts` stacked `stride` rows apart: a thread a column of
-    a block (`_inverted`). Base refs and scalar offsets alone pass through `inline_mgpu`, leaving no mutable
-    `NDIndexer` in the lowering cache key."""
-    scalar = plgpu.Layout.WG_SPLAT(())
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), scalar, scalar), return_type=())(
-        lambda ctx, from_ref, to_ref, r, c: _inverted(
-            from_ref, to_ref, gathered.splat_value(r), gathered.splat_value(c),
-            output=output, parts=parts, stride=stride))(
-        source, target, jnp.asarray(row, jnp.int32), jnp.asarray(col, jnp.int32))
+    a block (`_inverted`)."""
+    inline_by_thread(source, target, row, col,
+                     functools.partial(_inverted, output=output, parts=parts, stride=stride))
 
 
 def _inverted(source_ref, target_ref, row_off, col_off, *, output: int, parts: int, stride: int) -> None:

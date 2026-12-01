@@ -9,7 +9,7 @@ mainloop reads them."""
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -369,7 +369,6 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
     blocks `own` (`own_pairs.intra_own`'s, the scores' and the system's inverses) read once a chunk."""
     chunk, width, family = call.chunk, call.width, call.family
     scored, outputs, later = "scores" in products, len(products), _later(call)
-    placed, inverted = placed_form(call), inverse_form(call)
     reading = reads is not None
     read_out = (_read_out_staged(call, products),)
     keys = key_block(call, functools.partial(_sub_chunk_held, call, outputs=outputs),
@@ -459,7 +458,7 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
                          swizzles=_pair_swizzles(call, blocks, keys), after_walks=read_out)(*inputs)
 
 
-def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: tuple, solve: tuple, landing: dict,
+def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: Sequence, solve: tuple, landing: dict,
               sums, *, row, head, growing: float) -> None:
     """The intra walk's outputs from its sums (`totals`, each a sub-chunk's row block `[SUB, C]` past the
     first's), a sub-chunk's rows at a time. The scores': the walk's (its first sub-chunk's none: no keys
@@ -576,7 +575,7 @@ def _sub_chunk_held(call: Call, block: int, outputs: int = 1) -> Held:
         read))
 
 
-def own_loaded(call: Call, own_refs: tuple, wide, inverse_tiles: tuple, *, row, col) -> None:
+def own_loaded(call: Call, own_refs: Sequence, wide, inverse_tiles: tuple, *, row, col) -> None:
     """The own blocks (`own_pairs.intra_own`'s base refs at `row` and `col`, each sub-chunk's own scores
     and, where `inverse_tiles` is non-empty, each part of its own inverses) read into `wide` `[SUB, C]` and
     `inverse_tiles` (`[C, SUB]` a part), each thread its run of words, every source read before any tile is
@@ -642,19 +641,24 @@ def _own_loaded(scores_ref, wide_ref, inv_ref, inv_tile_refs: tuple, row_off, co
         memref.store(value, target_ref, place)
 
 
+def inline_by_thread(source, target, row_offset, col_offset, body: Callable) -> None:
+    """Run `body(src, dst, row_off, col_off)` in `inline_mgpu` on unsliced `source` and `target` refs with
+    scalar `(row_offset, col_offset)` splats, leaving no mutable `NDIndexer` in the lowering cache key."""
+    scalar = plgpu.Layout.WG_SPLAT(())
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), scalar, scalar), return_type=())(
+        lambda ctx, src, dst, r, c: body(src, dst, gathered.splat_value(r), gathered.splat_value(c)))(
+        source, target, jnp.asarray(row_offset, jnp.int32), jnp.asarray(col_offset, jnp.int32))
+
+
 def copied_by_thread(source, target, *, row_offset, col_offset, lead: int | None = None,
                      scale: float | None = None) -> None:
     """Plain shared tile `source` (`[rows, columns]`, or its `lead`-th slice along a leading axis) copied to
     `target` at `(row_offset, col_offset)`, each thread its run of entries, row by row, every entry read
     before any target entry is written, so loads wait once: as it is, or, given `scale`, each entry an fp32
-    scaled by it and rounded once to `target`'s dtype (the own pairs' scores, `own_pairs.intra_own`). Base
-    refs and scalar offsets alone pass through `inline_mgpu`, leaving no mutable `NDIndexer` in the lowering
-    cache key. Natively alone: a Mosaic GPU program's threads' own words."""
-    scalar = plgpu.Layout.WG_SPLAT(())
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), scalar, scalar), return_type=())(
-        lambda ctx, src, dst, r, c: _thread_copied(
-            src, dst, gathered.splat_value(r), gathered.splat_value(c), lead=lead, scale=scale))(
-        source, target, jnp.asarray(row_offset, jnp.int32), jnp.asarray(col_offset, jnp.int32))
+    scaled by it and rounded once to `target`'s dtype (the own pairs' scores, `own_pairs.intra_own`).
+    Natively alone: a Mosaic GPU program's threads' own words."""
+    inline_by_thread(source, target, row_offset, col_offset,
+                     functools.partial(_thread_copied, lead=lead, scale=scale))
 
 
 def _thread_copied(source_ref, target_ref, row_off, col_off, *, lead: int | None,

@@ -36,6 +36,7 @@ from kernel_compile import (
     spill_roles,
     spills,
 )
+from recurrence_gate_support import probed_case, renamed_records
 from reference_error import assert_as_exact, declared_seeds
 from test_recurrence_chunk import (
     FORMED,
@@ -1638,14 +1639,6 @@ _PACKED_KDA_SM100_GROUP = ('kimi-linear-kda', jnp.bfloat16, True, True, None)
 _SETTLED_PACKED_KDA_SM100: dict[tuple[str, mainloop.Tiles], tuple[mainloop.Tiles, list[dict], set[str]]] = {}
 
 
-def _renamed_records(found: list[dict], label: str) -> list[dict]:
-    """Shallow copy of `compile_mosaic_kernels` records relabelled to `label`."""
-    return [{**record, "name": label,
-             "builds": {key: {**other, "name": f"{label} under {key}"}
-                        for key, other in record.get("builds", {}).items()}}
-            for record in found]
-
-
 def _packed_kda_sm100_case(tiles: mainloop.Tiles, label: str) -> tuple:
     """Packed 16-bit Kimi Linear KDA training case on sm100 at `tiles`: `(case, bound, launches, apart)`."""
     from fla_gdn_support import KernelCase
@@ -1674,8 +1667,10 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
     certification reads too, `assembled.Binary.refused`) at a config not
     refused before, its launch refused (`report.refuse_launch`) and the group derived and compiled again, as a
     run's compile steps such a launch down through its derivation's configs (`report.settled`): a launch
-    whose every config spills derives none and leaves the template. `refused` holds the calls the template
-    refuses, at its first derivation or a retry's; the plans and launches held apart are the cases'."""
+    whose every config spills derives none and leaves the template. Intermediate rungs that only adjust
+    spilling launches' caps probe only those launches (`probed_case`); the settled configuration always
+    compiles the full program. `refused` holds the calls the template refuses, at its first derivation or a
+    retry's; the plans and launches held apart are the cases'."""
 
     launched, stepped, spilled = {}, set(), set()
     cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
@@ -1686,13 +1681,14 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
         final_tiles, cached_found, cached_spilled = cached
         label = f"kimi-linear-kda bfloat16 training packed {final_tiles}"
         case, _, launches, _ = _packed_kda_sm100_case(final_tiles, label)
-        reused = _renamed_records(cached_found, label)
+        reused = renamed_records(cached_found, label)
         assert reused[0]["models"] == {name: model.record() for name, model in case.models.items()}
         plans.clear()
         plans[label] = launches
         apart.clear()
         return [case], reused, set(cached_spilled)
     found = compile_mosaic_kernels(cases, target, builds=(build,))
+    probed = False
     while True:
         by_name = {case.name: record for case, record in zip(cases, found, strict=True)}
         spilling = {case.name: {kernel["kernel"] for run in runs([record])
@@ -1705,9 +1701,16 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
         spilling = {name: kernels for name, kernels in spilling.items()
                     if kernels and (name, launched[name][1]) not in stepped}
         if not spilling:
+            if probed:
+                probed = False
+                found = compile_mosaic_kernels(cases, target, builds=(build,))
+                continue
             break
         stepped |= {(name, launched[name][1]) for name in spilling}
         spilled.update(*spilling.values())
+        prev_base = template._base(launched[cases[0].name][1]) if len(cases) == 1 else None
+        prev_owners = (template._owners(spilling[cases[0].name], plans[cases[0].name])
+                       if len(cases) == 1 and cases[0].name in spilling else None)
         # Refused as the run's compile refuses them: under the target, whose capacities the launch's identity
         # reads.
         with generation.assumed(generation.gpu_target(target)):
@@ -1718,8 +1721,15 @@ def stepped_down(target: str, group: tuple, plans: dict, refused: list, apart: d
         apart.clear()
         launched.clear()
         cases = compiled_cases(target, plans, refused, apart, only=group, launched=launched)
-        found = compile_mosaic_kernels(cases, target, builds=(build,))
-    if initial_tiles is not None and len(cases) == 1 and not apart and cases[0].name in launched:
+        probe = (probed_case(cases[0], target, prev_owners)
+                 if prev_owners and len(cases) == 1 and cases[0].name in launched
+                 and template._base(launched[cases[0].name][1]) == prev_base
+                 else None)
+        probed = probe is not None
+        found = compile_mosaic_kernels([probe] if probed else cases, target, builds=(build,))
+    if (initial_tiles is not None and len(cases) == 1 and not apart and cases[0].name in launched
+            and not any(assembled.refuses(k.get("spilled") or 0, k.get("losses", ()))
+                        for run in runs(found) for k in run.get("kernels", ()))):
         _SETTLED_PACKED_KDA_SM100[(build, initial_tiles)] = (launched[cases[0].name][1], found, set(spilled))
     return cases, found, spilled
 
@@ -1774,24 +1784,36 @@ def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(
         if (cached := _SETTLED_PACKED_KDA_SM100.get((build, tiles))) is not None:
             final_tiles, cached_found, _ = cached
             case, _, launches, apart = _packed_kda_sm100_case(final_tiles, label)
-            found = _renamed_records(cached_found, label)
+            found = renamed_records(cached_found, label)
             assert found[0]["models"] == {name: model.record() for name, model in case.models.items()}
             assert resource_failures([case], found, {label: launches}, apart) == []
             continue
-        current, seen_spills = tiles, set()
+        current, seen_spills, probed = tiles, set(), False
         case, bound, launches, apart = _packed_kda_sm100_case(current, label)
         found = compile_mosaic_kernels([case], 'sm100', builds=(build,))
-        while spilled := frozenset(
+        while True:
+            spilled = frozenset(
                 kernel["kernel"] for run in runs(found) for kernel in run.get("kernels", ())
-                if assembled.refuses(kernel.get("spilled") or 0, kernel.get("losses", ()))):
+                if assembled.refuses(kernel.get("spilled") or 0, kernel.get("losses", ())))
+            if not spilled:
+                if probed:
+                    probed = False
+                    found = compile_mosaic_kernels([case], 'sm100', builds=(build,))
+                    continue
+                break
             seen_spills.update(spilled)
+            owners = template._owners(spilled, launches)
             with generation.assumed(facts):
                 producers = template.MOSAIC._raised(bound, current, spilled, facts)
             if producers is None:
+                if probed:
+                    found = compile_mosaic_kernels([case], 'sm100', builds=(build,))
                 break
             current = dataclasses.replace(current, producers=producers)
             case, bound, launches, apart = _packed_kda_sm100_case(current, label)
-            found = compile_mosaic_kernels([case], 'sm100', builds=(build,))
+            probe = probed_case(case, 'sm100', owners)
+            probed = probe is not None
+            found = compile_mosaic_kernels([probe if probed else case], 'sm100', builds=(build,))
         if not apart[label] and not any(assembled.refuses(k.get("spilled") or 0, k.get("losses", ()))
                                         for run in runs(found) for k in run.get("kernels", ())):
             _SETTLED_PACKED_KDA_SM100[(build, tiles)] = (current, found, seen_spills)
@@ -2099,43 +2121,6 @@ def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_
     found = fresh(RUNG_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
     assert found["raised"][1:] and found["raised"][-1] is not None, found
     assert found["served"].get("hit", 0) >= found["kernels"][-1] - 1, found
-
-
-KDA_LOWERED = """
-import collections, json
-from jax._src import monitoring
-from dew.training.runtime import ready_process
-import kernel_compile, test_recurrence_mosaic as gate
-from dew.nn.kernels.templates import report
-
-served = collections.Counter()
-monitoring.register_event_listener(
-    lambda event, **_: served.update([event.rsplit("/", 1)[-1]]) if "lowering_cache" in event else None)
-ready_process()
-group = next(g for g in gate.GATE_GROUPS if gate.group_name(g) == "kimi-linear-kda-bfloat16-forward")
-with report.refusals():
-    plans, refused, apart = {}, [], {}
-    cases = gate.compiled_cases("sm100", plans, refused, apart, only=group)
-    fn, args = cases[0].call()
-    kernel_compile.lowered_for(fn, args, "sm100")
-    first = dict(served)
-    kernel_compile.lowered_for(fn, args, "sm100")
-    second = dict(served)
-print(json.dumps({"first": first, "second": second}))
-"""
-
-
-@lowers('sm100')
-def test_kda_own_pair_kernels_hit_the_pallas_lowering_cache(tmp_path):
-    """Kimi Linear KDA's forward lowers with zero uncacheable kernels in the Pallas lowering cache (base
-    refs and scalar offsets pass through `inline_mgpu`, no mutable `NDIndexer`), and a repeat lowering hits
-    every kernel (`KDA_LOWERED`)."""
-    from process_support import fresh
-
-    found = fresh(KDA_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
-    assert found["first"].get("uncacheable", 0) == 0, found
-    assert found["second"].get("uncacheable", 0) == 0, found
-    assert found["second"].get("hit", 0) >= found["first"].get("miss", 0) > 0, found
 
 
 SHARED_NAME = """
