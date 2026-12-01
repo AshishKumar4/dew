@@ -4,6 +4,7 @@ builds and a step compiled ahead compiles, as its run states it (`Windowing`).""
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 import jax.numpy as jnp
 
+from dew._cache import holding
 from dew.batch import Batch
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
@@ -34,6 +36,13 @@ class Windowing(NamedTuple):
     records: Callable[[Batch], Batch]
     shardings: Callable[[TrainState], Placement[TrainState]]
     sampled: bool
+
+
+_WINDOWS: collections.OrderedDict = collections.OrderedDict()
+"""The program that builds an empty window, by its shapes, placement and the donors it is written over
+(`empty_window`), built once a process: its closure holds shapes alone, no run's arrays. Every run of those
+shapes reads it (a drawn scenario's laid case built and compiled one aside for each of its 514 draws, 18 s of
+its 101)."""
 
 
 def empty_window[LossT, EffectsT](windowing: Windowing, state: TrainState, batch: Batch,
@@ -74,6 +83,8 @@ def empty_window[LossT, EffectsT](windowing: Windowing, state: TrainState, batch
     def buffer(tree):
         return jax.tree.map(lambda x: jnp.zeros((slots, *x.shape), x.dtype), tree)
 
+    sampled, tokens = windowing.sampled, TOKENS in batch
+
     def allocate():
         return Accumulation(
             gradient=jax.tree.map(zeros, trainable) if shared else None,
@@ -84,13 +95,13 @@ def empty_window[LossT, EffectsT](windowing: Windowing, state: TrainState, batch
             qk_stats=jax.tree.map(
                 lambda x: jnp.full(x.shape, -jnp.inf, at_least_fp32(x.dtype))
                 if jnp.issubdtype(x.dtype, jnp.inexact) else zeros(x),
-                compact_qk(jax.tree.map(zeros, aux.qk_stats), windowing.sampled)),
+                compact_qk(jax.tree.map(zeros, aux.qk_stats), sampled)),
             # Zeros, the identity of a largest magnitude, until a microbatch records one.
             amax=largest_recorded(jax.tree.map(zeros, aux.amax)),
             batches=None if shared else buffer(records),
             variables=None if mutable is None else buffer(mutable),
             attempts=None if shared else jnp.zeros((slots,), jnp.int32),
-            tokens=jnp.zeros((2,), jnp.uint32) if TOKENS in batch else None,
+            tokens=jnp.zeros((2,), jnp.uint32) if tokens else None,
             batch_statistics=None if batch_stats is None else tuple(zeros(x) for x in batch_stats),
             replayed_statistics=(None if shared or batch_stats is None
                                  else tuple(buffer(zeros(x)) for x in batch_stats)),
@@ -122,5 +133,12 @@ def empty_window[LossT, EffectsT](windowing: Windowing, state: TrainState, batch
                 leaves[index] = held[at].at[...].set(leaves[index])
             return jax.tree.unflatten(structure, leaves)
 
-        pending = owned_program(built, out_shardings=placement, donate_argnums=0)(donated)
+        # One program a window's shapes, placement and donors (`_WINDOWS`): every value `allocate` writes is
+        # its leaf's shape and dtype's, so a run that empties a window each step reads the one it built.
+        key = (jax.tree.structure(pending), tuple(jax.tree.leaves(pending)), jax.tree.structure(placement),
+               tuple(jax.tree.leaves(placement)), tuple(sorted(place.items())),
+               tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for leaf in donated))
+        program = holding(_WINDOWS, key,
+                          lambda: owned_program(built, out_shardings=placement, donate_argnums=0), held=32)
+        pending = program(donated)
     return dataclasses.replace(state, accumulation=pending)
