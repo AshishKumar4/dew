@@ -462,7 +462,8 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
                 parts, weight = changes[each][0], (weights or {}).get(each, 1.0)
                 for part in parts:
                     changed[part] = changed.get(part, 0.0) + weight
-                if alone is not None and len(parts) == 1:
+                # A change none can name (`run_keys.UNRECORDED`) is no part's sole one.
+                if alone is not None and len(parts) == 1 and parts[0] != run_keys.UNRECORDED:
                     alone[parts[0]] = alone.get(parts[0], 0.0) + weight
     return found
 
@@ -563,9 +564,17 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         if current is None:
             why.append(records.MISSED["shared"])
             if changed is not None:
+                # What every row shares, and the row's own parts at the same boundary: its last run's executed
+                # set read here against the parts that run kept, so a shared change and an edit of the row's own
+                # files at once name both. Where that run kept neither, its own change is unknown
+                # (`run_keys.UNRECORDED`), and no part is its sole one (Main, train 1562's review: a row file
+                # edited beside constraints.txt was credited to constraints.txt alone).
                 last = recorded(record_key(python, place, each), token) or {}
+                own = ([run_keys.UNRECORDED] if last.get("depends") is None or last.get("parts") is None else
+                       run_keys.changed_parts(last["parts"], run_keys.part_digests(
+                           run_keys.key_parts(name, split, last["depends"], reading))))
                 changed.append(["shared: " + part for part in run_keys.changed_parts(
-                    last.get("shared"), run_keys.SHARED_PARTS.get(common, {}))])
+                    last.get("shared"), run_keys.SHARED_PARTS.get(common, {}))] + own)
             continue
         found = recorded(record_key(python, place, each, common), token)
         # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
