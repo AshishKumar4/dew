@@ -915,3 +915,112 @@ def test_the_mini_batches_run_in_a_checked_shard_map_whatever_varies(form, split
     floats = tuple(index for index, x in enumerate(args) if jnp.issubdtype(jnp.result_type(x), jnp.inexact))
     gradients = jax.jit(jax.grad(total, argnums=floats))(*args)
     assert all(np.isfinite(np.asarray(x)).all() for x in (*jax.tree.leaves(found), *gradients))
+
+
+def test_ttts_prefix_keeps_cancelling_large_and_small_steps_finite():
+    """TTT-Linear over four fp32 tokens in one mini-batch: (1) bias steps `(-2^127, 0, 2^127, 2^127)` stay
+    finite at `2^127` (never overflowing the adjacent `2^127` pair as pairwise fp32 grouping did, row 14200),
+    (2) cancelling steps `(2^24, 0, 1, -2^24)` and `(2^24, 1, 0, -2^24)` keep `1`, and (3) four steps of
+    `-0.98` into an entering bias of `2^25` leave `2^25 - 4`."""
+    q = jnp.zeros((1, 4, 1, 2), jnp.float32)
+    k = jnp.zeros_like(q)
+    affine = (jnp.ones((1, 2), jnp.float32), jnp.zeros((1, 2), jnp.float32))
+    eta = jnp.asarray([1.0, 0.0, 1.0, 1.0], jnp.float32).reshape(1, 4, 1)
+    a = 2.0 ** 127
+    v_large = _pair([-a, a], [0.0, 0.0], [a, -a], [a, -a])
+    (_, (_, bias_large)), pull = jax.vjp(
+        lambda val: ttt_linear(q, k, val, *affine, eta, chunk=4, eps=1.0), v_large)
+    np.testing.assert_array_equal(np.asarray(bias_large).reshape(-1), [a, -a])
+    (dv_large,) = pull((jnp.zeros_like(q), (jnp.zeros((1, 1, 2, 2), jnp.float32),
+                                            jnp.asarray([[[[1.0, -1.0]]]], jnp.float32))))
+    assert np.isfinite(np.asarray(dv_large)).all()
+    np.testing.assert_array_equal(np.asarray(dv_large)[0, :, 0, 0], [1.0, 0.0, 1.0, 1.0])
+
+    for v_small, e_small in (
+        (_pair([2.0 ** 24, -(2.0 ** 24)], [0.0, 0.0], [1.0, -1.0], [-(2.0 ** 24), 2.0 ** 24]),
+         jnp.asarray([1.0, 0.0, 1.0, 1.0], jnp.float32).reshape(1, 4, 1)),
+        (_pair([2.0 ** 24, -(2.0 ** 24)], [1.0, -1.0], [0.0, 0.0], [-(2.0 ** 24), 2.0 ** 24]),
+         jnp.asarray([1.0, 1.0, 0.0, 1.0], jnp.float32).reshape(1, 4, 1)),
+    ):
+        _, (_, bias_small) = ttt_linear(q, k, v_small, *affine, e_small, chunk=4, eps=1.0)
+        np.testing.assert_array_equal(np.asarray(bias_small).reshape(-1), [1.0, -1.0])
+
+    big = 2.0 ** 25
+    offset = jnp.asarray([big, -big], jnp.float32).reshape(1, 1, 1, 2)
+    memory = jnp.asarray([[-big, big], [0.0, 0.0]], jnp.float32).reshape(1, 1, 2, 2)
+    k_e0 = jnp.broadcast_to(jnp.asarray([1.0, 0.0], jnp.float32), (1, 4, 1, 2))
+    v_sub = jnp.broadcast_to(jnp.asarray([1.0 - 0.98, 0.98], jnp.float32), (1, 4, 1, 2))
+    _, (_, bias_sub) = ttt_linear(q, k_e0, v_sub, *affine, jnp.ones((1, 4, 1), jnp.float32),
+                                  state=(memory, offset), chunk=4, eps=1.0)
+    assert float(bias_sub[0, 0, 0, 0]) == big - 4.0, bias_sub
+
+
+def test_layer_normed_large_cotangent_and_folded_corners_stay_in_range():
+    """`recurrence_inner.layer_normed` keeps both forward and pullback (and second-order `jvp` of `grad`)
+    finite across every scale corner: a cotangent of `2^110` over centered `2^32` and root `2^50` at
+    weight `2` yields `dw = 2^92` (row 14200, where folded `x (w / root)` overflowed `g x = 2^142`), while
+    small centered `2^-100` under weight `2^100` and small weight `2^-101` over root `2^50` remain exact."""
+    x = jnp.asarray([-(2.0 ** 32), 2.0 ** 32], jnp.float32)
+    weight = jnp.asarray([2.0, 2.0], jnp.float32)
+    bias = jnp.zeros((2,), jnp.float32)
+    eps = 2.0 ** 100
+    out, pullback = jax.vjp(lambda x_, w_, b_: recurrence_inner.layer_normed(x_, w_, b_, eps),
+                            x, weight, bias)
+    dx, dw, db = pullback(jnp.asarray([0.0, 2.0 ** 110], jnp.float32))
+    assert np.isfinite(np.asarray(out)).all()
+    assert float(dw[1]) == 2.0 ** 92, dw
+    assert np.isfinite(np.asarray(dx)).all()
+    np.testing.assert_array_equal(np.asarray(db), [0.0, 2.0 ** 110])
+
+    def grad_fn(x_, w_):
+        return jax.grad(lambda a, b: jnp.sum(
+            recurrence_inner.layer_normed(a, b, bias, eps) * jnp.asarray([0.0, 2.0 ** 110], jnp.float32)),
+            argnums=(0, 1))(x_, w_)
+
+    _, (ddx, ddw) = jax.jvp(grad_fn, (x, weight),
+                            (jnp.asarray([1.0, -1.0], jnp.float32), jnp.asarray([0.5, 0.5], jnp.float32)))
+    assert np.isfinite(np.asarray(ddx)).all() and np.isfinite(np.asarray(ddw)).all()
+
+    x_tiny = jnp.asarray([-(2.0 ** -100), 2.0 ** -100], jnp.float32)
+    w_huge = jnp.asarray([2.0 ** 100, 2.0 ** 100], jnp.float32)
+    out_tiny, pull_tiny = jax.vjp(lambda x_, w_: recurrence_inner.layer_normed(x_, w_, bias, eps),
+                                  x_tiny, w_huge)
+    np.testing.assert_array_equal(np.asarray(out_tiny), [-(2.0 ** -50), 2.0 ** -50])
+    dx_tiny, dw_tiny = pull_tiny(jnp.asarray([0.0, 2.0 ** 50], jnp.float32))
+    assert np.isfinite(np.asarray(dx_tiny)).all() and np.isfinite(np.asarray(dw_tiny)).all()
+
+
+def test_titans_momentum_walk_keeps_cancelling_entering_pair_finite():
+    """`recurrence_inner.momentum_walk` and `titans` over four fp32 tokens with `mu = a = 1`, entering
+    memory row `[-2^126, -2^126]`, momentum row `[0, 2^126]` and a single write `[2^126, -2^126]` at token
+    0 end at `[3 2^126, -2^126]` with finite gradients (row 14200, where summing offsets apart from the
+    entering pair overflowed at `4 2^126`)."""
+    a = 2.0 ** 126
+    mu = jnp.ones((1, 4), jnp.float32)
+    kept = jnp.ones((1, 4), jnp.float32)
+    real = jnp.ones((1, 4), bool)
+    update = jnp.zeros((1, 4, 2), jnp.float32).at[0, 0].set([a, -a])
+    momentum = jnp.asarray([[0.0, a]], jnp.float32)
+    weights = jnp.asarray([[-a, -a]], jnp.float32)
+    (moments, memories), pull = jax.vjp(
+        lambda m_, k_, u_, s_, w_: recurrence_inner.momentum_walk(m_, k_, real, u_, s_, w_),
+        mu, kept, update, momentum, weights)
+    np.testing.assert_array_equal(np.asarray(memories[0, -1]), [3.0 * a, -a])
+    np.testing.assert_array_equal(np.asarray(moments[0, -1]), [a, 0.0])
+    grads = pull((jnp.zeros_like(moments), jnp.zeros_like(memories).at[0, -1].set([0.25, 0.25])))
+    assert all(np.isfinite(np.asarray(g)).all() for g in grads)
+    np.testing.assert_array_equal(np.asarray(grads[0][0, 0]), a)
+    np.testing.assert_array_equal(np.asarray(grads[2][0, 0]), [1.0, 1.0])
+    np.testing.assert_array_equal(np.asarray(grads[3][0]), [1.0, 1.0])
+    np.testing.assert_array_equal(np.asarray(grads[4][0]), [0.25, 0.25])
+    mem_in = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0].set([-a, -a])
+    mom_in = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0].set([0.0, a])
+    k = jnp.zeros((1, 4, 1, 2), jnp.float32).at[0, 0, 0, 0].set(1.0)
+    v = jnp.zeros((1, 4, 1, 2), jnp.float32).at[0, 0, 0].set([2.0 ** 125, -(2.0 ** 125)])
+    theta = jnp.asarray([1.0, 0.0, 0.0, 0.0], jnp.float32).reshape(1, 4, 1)
+    alpha = jnp.zeros((1, 4, 1), jnp.float32)
+    eta = jnp.ones((1, 4, 1), jnp.float32)
+    _, (final_mem, final_mom) = titans(jnp.zeros_like(k), k, v, jnp.ones((1, 2)), jnp.zeros((1, 2)),
+                                       theta, alpha, eta, state=(mem_in, mom_in), chunk=4, eps=1.0)
+    np.testing.assert_array_equal(np.asarray(final_mem[0, 0, 0]), [3.0 * a, -a])
+    np.testing.assert_array_equal(np.asarray(final_mom[0, 0, 0]), [a, 0.0])

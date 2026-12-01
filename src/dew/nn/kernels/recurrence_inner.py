@@ -31,16 +31,16 @@ x) / (D sigma)`, its first term undivided, which no loss's gradient is; this for
 A mini-batch's gradients at once, then its steps: each rated step one exact product rounded once
 (`aligned_sum`), the rate meeting its key and update before they multiply (keys of 2^70 and updates of 2^69
 under a rate of 2^-20 write 2^119: train 1470's review), their composition apart from the entering state
-(TTT's a prefix sum, Titans' the affine maps of `(S, M)` the general path composes, `composed`), each token
-reading the entering state through its prefix: a step below the entering state's last place is kept rather
-than rounded away token by token (79g's review: four steps of 0.98 into a memory of 2^25 left it as it was),
-and steps that cancel are summed as that path sums them. Documents are not packed: a mini-batch is the
-sequence's `mini_batch` tokens, which a document starting within one would split (fla's references take none
-either). A partial last mini-batch's absent tokens write nothing and leave the state its last real token does,
-as the token recurrence (fla's Titans reference pads it with the last real token's gates, decaying the state
-again: fla/ops/titans/naive.py:332-342 at 413ad2c). Two range corners of TTT's order are open (row 14200): the
-grouped prefix adds two adjacent bias steps of 2^127 to infinity where a serial prefix stays finite, and the
-norm's folded order forms a cotangent of 2^110 times a centered 2^32 before its quotient."""
+(TTT's a prefix sum, Titans' the affine maps of `(S, M)` the general path composes, `momentum_walk`), each
+carried in scaled double-float coordinates (`_Triple`) through its application to the entering state so
+neither pairwise grouping nor large offsets overflow where the token recurrence stays finite (row 14200)
+and steps below the entering state's last place survive (79g's review: four steps of 0.98 into a memory of
+2^25 left it as it was). The inner LayerNorm's scaled quotient (`_scaled_ratio`) stays in range at every
+derivative order, including cotangent products whose unscaled intermediate would overflow (row 14200).
+Documents are not packed: a mini-batch is the sequence's `mini_batch` tokens, which a document starting
+within one would split (fla's references take none either). A partial last mini-batch's absent tokens write
+nothing and leave the state its last real token does, as the token recurrence (fla's Titans reference pads it
+with the last real token's gates, decaying the state again: fla/ops/titans/naive.py:332-342 at 413ad2c)."""
 
 from __future__ import annotations
 
@@ -53,9 +53,12 @@ import jax.numpy as jnp
 
 from dew.nn import sharding
 from dew.nn.aligned import aligned_sum
+from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.float_bits import exact_power2, float_bits
 from dew.nn.inputs import sequence_blocks
+from dew.nn.kernels import generation
 from dew.nn.norms import row_shift
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, compensated_add, two_product, two_sum
 from dew.nn.residuals import memory_chunks
 
 
@@ -178,11 +181,9 @@ def _ttt(form: TTT, affine, entering, at):
     live = real[..., None, None]
     rated = aligned_sum([[eta[..., None, None], k[..., :, None], update[..., None, :]]])
     steps = (jnp.where(live, -rated, 0), jnp.where(live, -(eta[..., None] * update)[..., None, :], 0))
-    # The mini-batch's steps summed apart from the entering state, which each read and the outgoing state
-    # alone add, grouped as the memory's general path groups a chunk's (one associative scan over its
-    # tokens): bias steps of 2^24, 0, 1 and -2^24 summed left to right lost the 1.
-    prefixes = tuple(jax.lax.associative_scan(jnp.add, summed, axis=2) for summed in steps)
-    states = tuple(held[:, :, None] + prefix for held, prefix in zip(entering, prefixes, strict=True))
+    # Each mini-batch's steps and entering state summed in scaled double-float coordinates (`_prefix_added`):
+    # keeps both cancelling steps `(2^24, 0, 1, -2^24)` and adjacent `2^127` steps finite (row 14200).
+    states = tuple(_prefix_added(2, held, summed) for held, summed in zip(entering, steps, strict=True))
     readout = jnp.einsum('bhck,bhckv->bhcv', q, states[0]) + states[1][:, :, :, 0]
     return tuple(state[:, :, -1] for state in states), read_out(readout, q, weight, bias, form.epsilon, real)
 
@@ -209,76 +210,435 @@ def _titans(form: Titans, affine, entering, at):
     return (memories[:, :, -1], moments[:, :, -1]), read_out(reads, q, weight, bias, form.epsilon, real)
 
 
+class _Triple(NamedTuple):
+    """A float value `(hi + lo) * 2^exp` normalized so `|hi| in [1, 2)` or zero (`hi == 0, exp == 0`), with
+    non-finite values (`inf`, `NaN`) carried in `special` (zero where finite)."""
+
+    hi: jax.Array
+    lo: jax.Array
+    exp: jax.Array
+    special: jax.Array
+
+
+def _to_triple(x: jax.Array) -> _Triple:
+    """Decompose `x` into a normalized `_Triple` directly from its bits (`float_bits`)."""
+    limits = jnp.finfo(x.dtype)
+    signed = jnp.dtype(f"int{limits.bits}")
+    sign, biased, fraction, normalized, exponent = float_bits(x)
+    finite = biased != (2 * limits.maxexp - 1)
+    nonzero = finite & ((biased != 0) | (fraction != 0))
+    one_exp = signed.type((limits.maxexp - 1) << limits.nmant)
+    unit = jax.lax.bitcast_convert_type(sign | one_exp | normalized, x.dtype)
+    zeros = jnp.zeros_like(x)
+    return _Triple(jnp.where(nonzero, unit, zeros), zeros,
+                   jnp.where(nonzero, exponent.astype(jnp.int32), jnp.int32(0)),
+                   jnp.where(finite, zeros, x))
+
+
+def _renormalize(hi: jax.Array, lo: jax.Array, exp: jax.Array, special: jax.Array) -> _Triple:
+    """Renormalize `(hi, lo)` so `|hi| in [1, 2)` (or zero), folding its binade shift into `exp`."""
+    limits = jnp.finfo(hi.dtype)
+    signed = jnp.dtype(f"int{limits.bits}")
+    sign, biased, fraction, normalized, delta = float_bits(hi)
+    nonzero = (biased != 0) | (fraction != 0)
+    one_exp = signed.type((limits.maxexp - 1) << limits.nmant)
+    unit = jax.lax.bitcast_convert_type(sign | one_exp | normalized, hi.dtype)
+    shift = jnp.where(nonzero, -delta.astype(jnp.int32), jnp.int32(0))
+    half = shift // 2
+    scaled_lo = (lo * exact_power2(half, hi.dtype)) * exact_power2(shift - half, hi.dtype)
+    zeros = jnp.zeros_like(hi)
+    return _Triple(jnp.where(nonzero, unit, zeros), jnp.where(nonzero, scaled_lo, zeros),
+                   jnp.where(nonzero, exp + delta.astype(jnp.int32), jnp.int32(0)), special)
+
+
+def _pow2_down(shift: jax.Array, dtype) -> jax.Array:
+    """Exact `2^shift` for `shift <= 0`, zero past double-float precision so no scale becomes subnormal."""
+    floor = -96 if jnp.finfo(dtype).nmant < 30 else -160
+    keep = shift >= floor
+    return jnp.where(keep, exact_power2(jnp.where(keep, shift, jnp.int32(0)), dtype), jnp.zeros((), dtype))
+
+
+def _triple_add(a: _Triple, b: _Triple) -> _Triple:
+    """Sum of two `_Triple` values in scaled double-float arithmetic."""
+    a_nz, b_nz = a.hi != 0, b.hi != 0
+    top = jnp.where(a_nz & b_nz, jnp.maximum(a.exp, b.exp), jnp.where(a_nz, a.exp, b.exp))
+    da = jnp.where(a_nz, a.exp - top, jnp.int32(0))
+    db = jnp.where(b_nz, b.exp - top, jnp.int32(0))
+    zero = jnp.zeros((), a.hi.dtype)
+    sa = jnp.where(a_nz, _pow2_down(da, a.hi.dtype), zero)
+    sb = jnp.where(b_nz, _pow2_down(db, b.hi.dtype), zero)
+    hi, lo = compensated_add((a.hi * sa, a.lo * sa), (b.hi * sb, b.lo * sb))
+    return _renormalize(hi, lo, top, a.special + b.special)
+
+
+def _triple_add3(a: _Triple, b: _Triple, c: _Triple) -> _Triple:
+    """Sum of three `_Triple` values, cancelling the two largest-exponent terms before adding the third."""
+    low = jnp.iinfo(jnp.int32).min
+    ea, eb, ec = (jnp.where(t.hi != 0, t.exp, low) for t in (a, b, c))
+    a_small = (ea <= eb) & (ea <= ec)
+    b_small = ~a_small & (eb <= ec)
+    first = _Triple(*(jnp.where(a_small, lb, la) for la, lb in zip(a, b, strict=True)))
+    second = _Triple(*(jnp.where(a_small | b_small, lc, lb) for lb, lc in zip(b, c, strict=True)))
+    third = _Triple(*(jnp.where(a_small, la, jnp.where(b_small, lb, lc))
+                      for la, lb, lc in zip(a, b, c, strict=True)))
+    return _triple_add(_triple_add(first, second), third)
+
+
+def _triple_mul(a: _Triple, b: _Triple) -> _Triple:
+    """Product of two `_Triple` values in scaled double-float arithmetic with IEEE special handling."""
+    nonzero = (a.hi != 0) & (b.hi != 0)
+    p_hi, p_err = two_product(a.hi, b.hi, bit_split=True)
+    p_lo = p_err + a.hi * b.lo + a.lo * b.hi
+    hi, lo = two_sum(p_hi, p_lo)
+    zeros = jnp.zeros_like(hi)
+    exp = jnp.where(nonzero, a.exp + b.exp, jnp.int32(0))
+    both_finite = jnp.isfinite(a.special) & jnp.isfinite(b.special)
+    signed_a = jnp.where(jnp.isfinite(a.special), jnp.sign(a.hi), a.special)
+    signed_b = jnp.where(jnp.isfinite(b.special), jnp.sign(b.hi), b.special)
+    special = jnp.where(both_finite, zeros, signed_a * signed_b)
+    return _renormalize(jnp.where(nonzero, hi, zeros), jnp.where(nonzero, lo, zeros), exp, special)
+
+
+def _from_triple(t: _Triple) -> jax.Array:
+    """Round a normalized `_Triple` once back to `t.hi.dtype`, preserving subnormals and specials."""
+    limits = jnp.finfo(t.hi.dtype)
+    clamped = jnp.clip(jnp.where(t.hi != 0, t.exp, jnp.int32(0)),
+                       limits.minexp - limits.nmant - 2, limits.maxexp + 1)
+    val = aligned_sum([[t.hi], [t.lo]], powers=[clamped, clamped], compensated=True)
+    return jnp.where(jnp.isfinite(t.special), val, t.special)
+
+
+def _expand_triple(t: _Triple, extra: int) -> _Triple:
+    """Append `extra` trailing singleton axes to every leaf of `_Triple` `t`."""
+    if extra == 0:
+        return t
+    suffix = (1,) * extra
+    return _Triple(*(leaf.reshape(*leaf.shape, *suffix) for leaf in t))
+
+
+def _zeros_as(aval, *anchors) -> jax.Array:
+    """Zeros typed, placed and varying as `aval` (`sharding.placed_zeros`), holding no tracer closure."""
+    zero = sharding.placed_zeros(aval.shape, aval.dtype, sharding.explicit_placement(aval), *anchors)
+    varies = tuple(sorted(aval.mat.varying - sharding.varying(zero)))
+    return jax.lax.pcast(zero, varies, to="varying") if varies else zero
+
+
+def _matched_sum(terms, target_aval, axis=None, *, powers=None) -> jax.Array:
+    """Compensated aligned sum of `terms` matched to `target_aval`'s shape, dtype, VMA and placement."""
+    held = sharding.varying(terms, powers)
+    wanted = target_aval.mat.varying
+    pooled = tuple(sorted(held - wanted))
+    varies = tuple(sorted(wanted - held))
+    if len(terms) == 1 and len(terms[0]) == 1 and axis is None and not pooled and powers is None:
+        summed = terms[0][0]
+    else:
+        summed = aligned_sum(terms, axis=axis, pooled=pooled, powers=powers, compensated=True)
+    if varies:
+        summed = jax.lax.pcast(summed, varies, to="varying")
+    return sharding.placed_like(summed.reshape(target_aval.shape).astype(target_aval.dtype), target_aval)
+
+
+def _prefix_added_value(axis: int, entering: jax.Array, steps: jax.Array) -> jax.Array:
+    """`entering + cumsum(steps, axis)` in scaled double-float coordinates (`_Triple`, row 14200)."""
+    e_in, s_in = sharding.varied_alike([jnp.expand_dims(entering, axis), steps])
+    items = sharding.concatenated([e_in, s_in], axis=axis)
+    scanned = jax.lax.associative_scan(_triple_add, _to_triple(items), axis=axis)
+    sliced = _Triple(*(jax.lax.slice_in_dim(leaf, 1, leaf.shape[axis], axis=axis) for leaf in scanned))
+    return _from_triple(sliced)
+
+
+def _prefix_added_tangent(axis: int, primals: tuple[jax.Array, jax.Array],
+                          tangents: tuple) -> tuple[jax.Array, jax.Array]:
+    """Exact linear tangent and range-safe reverse-prefix transpose of `_prefix_added`."""
+    from jax.custom_derivatives import SymbolicZero
+
+    entering, steps = primals
+    value = _prefix_added(axis, entering, steps)
+    live = tuple(i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero))
+    if not live:
+        return value, jnp.zeros_like(value)
+    primal_avals = (jax.typeof(entering), jax.typeof(steps))
+    val_aval = jax.typeof(value)
+
+    def applied(_, dirs):
+        dm = dict(zip(live, dirs, strict=True))
+        de = dm.get(0, _zeros_as(primal_avals[0], *dirs))
+        ds = dm.get(1, _zeros_as(primal_avals[1], *dirs))
+        return sharding.placed_like(_prefix_added(axis, de, ds), val_aval)
+
+    def pulled(_, cotangent):
+        zero_e = _zeros_as(primal_avals[0], cotangent)
+        rev = jnp.flip(_prefix_added(axis, zero_e, jnp.flip(cotangent, axis)), axis)
+        found = []
+        for idx in live:
+            part = jnp.take(rev, 0, axis=axis) if idx == 0 else rev
+            found.append(_matched_sum([[part]], primal_avals[idx]))
+        return found
+
+    tangent = generation.linear_map(applied, pulled, (), [tangents[i] for i in live],
+                                    out_aval=val_aval.to_tangent_aval(), traced_tangent=True)
+    return value, tangent
+
+
+_prefix_added = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
+    declared_tangent(Protected(), _prefix_added_value, _prefix_added_tangent, nondiff_argnums=(0,),
+                     symbolic_zeros=True))
+
+
+def _compose_lower_tri(extra: int, first: tuple, second: tuple) -> tuple:
+    """Compose two lower-triangular 2x2 affine steps `(m00, m10, m11, s, w)` in `_Triple` arithmetic."""
+    m1_00, m1_10, m1_11, s1, w1 = first
+    m2_00, m2_10, m2_11, s2, w2 = second
+    m00 = _triple_mul(m2_00, m1_00)
+    m10 = _triple_add(_triple_mul(m2_10, m1_00), _triple_mul(m2_11, m1_10))
+    m11 = _triple_mul(m2_11, m1_11)
+    s = _triple_add(_triple_mul(_expand_triple(m2_00, extra), s1), s2)
+    w = _triple_add3(_triple_mul(_expand_triple(m2_10, extra), s1),
+                     _triple_mul(_expand_triple(m2_11, extra), w1), w2)
+    return m00, m10, m11, s, w
+
+
+def _lower_tri_walk_value(m00, m10, m11, u0, u1, init0, init1) -> tuple[jax.Array, jax.Array]:
+    """Lower-triangular 2-state affine walk `X_t = m00_t X_{t-1} + u0_t`,
+    `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + u1_t` carried in `_Triple` through the entering pair."""
+    axis = m00.ndim - 1
+    extra = u0.ndim - m00.ndim
+    m00, m10, m11 = sharding.placed_alike(sharding.varied_alike([m00, m10, m11]), whole=(axis,))
+    u0, u1 = sharding.placed_alike(
+        sharding.varied_alike([sharding.varying_like(u0, m00), sharding.varying_like(u1, m00)]),
+        whole=(axis,))
+    if sharding.explicit_placement(jax.typeof(m00)) is not None:
+        lead_zero = jnp.zeros_like(m00).reshape(*m00.shape, *(1,) * extra)
+        u0, u1 = u0 + lead_zero, u1 + lead_zero
+    seed = (_to_triple(m00), _to_triple(m10), _to_triple(m11), _to_triple(u0), _to_triple(u1))
+    p00, p10, p11, moved, offset = jax.lax.associative_scan(
+        functools.partial(_compose_lower_tri, extra), seed, axis=axis)
+    i0 = _Triple(*(jnp.expand_dims(leaf, axis) for leaf in _to_triple(init0)))
+    i1 = _Triple(*(jnp.expand_dims(leaf, axis) for leaf in _to_triple(init1)))
+    x_t = _triple_add(_triple_mul(_expand_triple(p00, extra), i0), moved)
+    y_t = _triple_add3(_triple_mul(_expand_triple(p10, extra), i0),
+                       _triple_mul(_expand_triple(p11, extra), i1), offset)
+    return _from_triple(x_t), _from_triple(y_t)
+
+
+def _lower_tri_walk_tangent(primals: tuple, tangents: tuple) -> tuple:
+    """Exact tangent and self-dual reverse lower-triangular adjoint transpose of `_lower_tri_walk`."""
+    from jax.custom_derivatives import SymbolicZero
+
+    m00, m10, m11, u0, u1, init0, init1 = primals
+    axis = m00.ndim - 1
+    extra = u0.ndim - m00.ndim
+    out_x, out_y = _lower_tri_walk(*primals)
+    live = tuple(i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero))
+    if not live:
+        return (out_x, out_y), (jnp.zeros_like(out_x), jnp.zeros_like(out_y))
+    length = m00.shape[axis]
+    primal_avals = tuple(jax.typeof(p) for p in primals)
+    out_avals = (jax.typeof(out_x), jax.typeof(out_y))
+    x_prev = sharding.concatenated(
+        sharding.varied_alike([jnp.expand_dims(init0, axis),
+                               jax.lax.slice_in_dim(out_x, 0, length - 1, axis=axis)]), axis=axis)
+    y_prev = sharding.concatenated(
+        sharding.varied_alike([jnp.expand_dims(init1, axis),
+                               jax.lax.slice_in_dim(out_y, 0, length - 1, axis=axis)]), axis=axis)
+    residuals = (m00, m10, m11, x_prev, y_prev)
+
+    def expand(arr):
+        return arr.reshape(*arr.shape, *(1,) * extra)
+
+    def applied(res, dirs):
+        r00, r10, r11, xp, yp = res
+        dm = dict(zip(live, dirs, strict=True))
+        u0_terms = [*([[expand(dm[0]), xp]] if 0 in dm else []), *([[dm[3]]] if 3 in dm else [])]
+        u1_terms = [*([[expand(dm[2]), yp]] if 2 in dm else []),
+                    *([[expand(dm[1]), xp]] if 1 in dm else []), *([[dm[4]]] if 4 in dm else [])]
+        du0 = aligned_sum(u0_terms, compensated=True) if u0_terms else _zeros_as(primal_avals[3], *res, *dirs)
+        du1 = aligned_sum(u1_terms, compensated=True) if u1_terms else _zeros_as(primal_avals[4], *res, *dirs)
+        di0 = dm.get(5, _zeros_as(primal_avals[5], *res, *dirs))
+        di1 = dm.get(6, _zeros_as(primal_avals[6], *res, *dirs))
+        dx, dy = _lower_tri_walk(r00, r10, r11, du0, du1, di0, di1)
+        return sharding.placed_like(dx, out_avals[0]), sharding.placed_like(dy, out_avals[1])
+
+    def pulled(res, cotangents):
+        r00, r10, r11, xp, yp = res
+        gx, gy = cotangents
+
+        def shifted_rev(gate):
+            zero = jnp.zeros_like(jax.lax.slice_in_dim(gate, 0, 1, axis=axis))
+            tail = jnp.flip(jax.lax.slice_in_dim(gate, 1, length, axis=axis), axis)
+            return sharding.concatenated([zero, tail], axis=axis)
+
+        z1 = _zeros_as(primal_avals[6], *res, gy)
+        z0 = _zeros_as(primal_avals[5], *res, gx)
+        lam_y_rev, lam_x_rev = _lower_tri_walk(
+            shifted_rev(r11), shifted_rev(r10), shifted_rev(r00),
+            jnp.flip(gy, axis), jnp.flip(gx, axis), z1, z0)
+        lam_x, lam_y = jnp.flip(lam_x_rev, axis), jnp.flip(lam_y_rev, axis)
+        shape_axes = tuple(range(primal_avals[0].ndim, primal_avals[3].ndim)) or None
+        r00_0, r10_0, r11_0 = (expand(jnp.take(g, 0, axis=axis)) for g in (r00, r10, r11))
+        lx_0, ly_0 = jnp.take(lam_x, 0, axis=axis), jnp.take(lam_y, 0, axis=axis)
+        terms_for = {
+            0: ([[xp, lam_x]], shape_axes), 1: ([[xp, lam_y]], shape_axes), 2: ([[yp, lam_y]], shape_axes),
+            3: ([[lam_x]], None), 4: ([[lam_y]], None),
+            5: ([[r00_0, lx_0], [r10_0, ly_0]], None), 6: ([[r11_0, ly_0]], None),
+        }
+        return [_matched_sum(terms_for[idx][0], primal_avals[idx], axis=terms_for[idx][1]) for idx in live]
+
+    out_aval = (out_avals[0].to_tangent_aval(), out_avals[1].to_tangent_aval())
+    tangent = generation.linear_map(applied, pulled, residuals, [tangents[i] for i in live],
+                                    out_aval=out_aval, traced_tangent=True)
+    return (out_x, out_y), tangent
+
+
+_lower_tri_walk = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
+    declared_tangent(Protected(), _lower_tri_walk_value, _lower_tri_walk_tangent, symbolic_zeros=True))
+
+
 def momentum_walk(mu, a, real, update, momentum, weights):
     """Each token's momentum and weights `(S, W)` of a memory stepped with momentum `mu` and kept share `a`
     a token (`[..., C]`, the tokens last), a token's affine step `S' = mu S + u`, `W' = a W + mu S + u` by its
-    `update` `u` (`[..., C, *shape]`), from the entering `momentum` and `weights` (`[..., *shape]`): the
-    steps composed apart from the entering pair (`composed`, one associative scan over the tokens), each
-    token's states the pair through its prefix, an absent token's (`real` False) step the identity. The in-
-    context memory's general path walks a chunk by it (`dew.nn.memory`), as Titans' form walks a mini-batch
-    (`_titans`): one walk, one order of arithmetic. Its offsets sum the steps before the entering pair joins
-    them, so two of `2^126` meeting a third over four tokens overflow where a walk a token at a time stays
-    finite (row 14200)."""
-    mu, a = (jnp.where(real, gate, jnp.ones((), gate.dtype)) for gate in (mu, a))
-    c = jnp.where(real, mu, jnp.zeros((), mu.dtype))
-    matrices = jnp.stack([jnp.stack([mu, jnp.zeros_like(mu)], -1), jnp.stack([c, a], -1)], -2)
-    axis = mu.ndim - 1
-    paired, (moved, offset) = jax.lax.associative_scan(composed, (matrices, (update, update)), axis=axis)
-
-    def weighed(row: int, column: int, held):
-        scalars = paired[..., row, column]
-        return scalars.reshape(*scalars.shape, *(1,) * (held.ndim - axis)) * jnp.expand_dims(held, axis)
-
-    return weighed(0, 0, momentum) + moved, weighed(1, 0, momentum) + weighed(1, 1, weights) + offset
+    `update` `u` (`[..., C, *shape]`), from the entering `momentum` and `weights` (`[..., *shape]`): carried
+    in scaled double-float coordinates (`_lower_tri_walk`) through its application to the entering pair so
+    cancelling entering pairs stay finite (row 14200) and sub-ULP updates survive (row 14199), an absent
+    token's (`real` False) step the identity. The in-context memory's general path walks a chunk by it
+    (`dew.nn.memory`), as Titans' form walks a mini-batch (`_titans`): one walk, one order of arithmetic."""
+    mu_eff = jnp.where(real, mu, jnp.ones((), mu.dtype))
+    a_eff = jnp.where(real, a, jnp.ones((), a.dtype))
+    c_eff = jnp.where(real, mu, jnp.zeros((), mu.dtype))
+    real_bc = real.reshape(*real.shape, *(1,) * (update.ndim - real.ndim))
+    u_eff = jnp.where(real_bc, update, jnp.zeros((), update.dtype))
+    return _lower_tri_walk(mu_eff, c_eff, a_eff, u_eff, u_eff, momentum, weights)
 
 
-def composed(first: tuple, second: tuple) -> tuple:
-    """Two affine steps of a memory's momentum and weights `(S, W)` as one, the first applied first: `(M2 M1,
-    M2 b1 + b2)`, each step's matrix `[..., 2, 2]` (`S' = m00 S + m01 W + b_S`, `W' = m10 S + m11 W + b_W`)
-    and its offsets a tree of leaves `[..., *shape]` each, the matrix's leading axes theirs. The in-context
-    memory's general path composes a chunk's steps by it (`dew.nn.memory`), as Titans' form does
-    (`_titans`): one composition, one order of arithmetic."""
-    matrix_1, (s_1, w_1) = first
-    matrix_2, (s_2, w_2) = second
-    matrix = jnp.einsum("...ij,...jk->...ik", matrix_2, matrix_1)
+def _scaled_ratio_value(terms: tuple[tuple[int, tuple[int, ...]], ...], axis: tuple[int, ...] | None,
+                        pooled: tuple[str, ...], varies: tuple[str, ...],
+                        root: jax.Array, *factors: jax.Array) -> jax.Array:
+    """Sum over `terms` of `(prod factors[i]) / root^power` reduced over `axis` and `pooled`, keeping `root`'s
+    exponent out of intermediate products (`aligned_sum` with `powers`, row 14200)."""
+    dtype = jnp.result_type(jnp.float32, root, *factors)
+    root = jnp.asarray(root, dtype)
+    finite_nz = jnp.isfinite(root) & (root != 0)
+    safe_root = jnp.where(finite_nz, root, jnp.ones_like(root))
+    limits = jnp.finfo(dtype)
+    signed = jnp.dtype(f"int{limits.bits}")
+    sign, _, _, normalized, exp_r = float_bits(safe_root)
+    one_exp = signed.type((limits.maxexp - 1) << limits.nmant)
+    root_m = jax.lax.bitcast_convert_type(sign | one_exp | normalized, dtype)
+    one = jnp.ones((), dtype)
+    inv_m = jnp.where(finite_nz, one / root_m, one / root)
+    exp = jnp.where(finite_nz, exp_r.astype(jnp.int32), jnp.int32(0))
+    aligned_terms = [[*(factors[i] for i in idxs), *(inv_m,) * power] for power, idxs in terms]
+    powers = [-power * exp for power, _ in terms]
+    summed = aligned_sum(aligned_terms, axis=axis, pooled=pooled, powers=powers, compensated=True)
+    return jax.lax.pcast(summed, varies, to="varying") if varies else summed
 
-    def weigh(row: int, column: int, leaf: jax.Array) -> jax.Array:
-        scalars = matrix_2[..., row, column]
-        return scalars.reshape(*scalars.shape, *(1,) * (leaf.ndim - scalars.ndim)) * leaf
 
-    s = jax.tree.map(lambda s1, w1, s2: weigh(0, 0, s1) + weigh(0, 1, w1) + s2, s_1, w_1, s_2)
-    w = jax.tree.map(lambda s1, w1, w2: weigh(1, 0, s1) + weigh(1, 1, w1) + w2, s_1, w_1, w_2)
-    return matrix, (s, w)
+def _scaled_ratio_tangent(terms: tuple[tuple[int, tuple[int, ...]], ...], axis: tuple[int, ...] | None,
+                          pooled: tuple[str, ...], varies: tuple[str, ...],
+                          primals: tuple, tangents: tuple) -> tuple:
+    """Exact tangent and range-safe transpose of `_scaled_ratio` at every derivative order."""
+    from jax.custom_derivatives import SymbolicZero
+
+    value = _scaled_ratio(terms, axis, pooled, varies, *primals)
+    live = tuple(i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero))
+    if not live:
+        return value, jnp.zeros_like(value)
+    val_aval = jax.typeof(value)
+
+    def applied(res, dirs):
+        r, *fs = res
+        dm = dict(zip(live, dirs, strict=True))
+        new_fs = list(fs)
+        dir_at: dict[int, int] = {}
+        for idx, direction in dm.items():
+            dir_at[idx] = len(new_fs)
+            new_fs.append(direction)
+        neg_at: dict[int, int] = {}
+        new_terms: list[tuple[int, tuple[int, ...]]] = []
+        for power, idxs in terms:
+            if 0 in dm:
+                if power not in neg_at:
+                    neg_at[power] = len(new_fs)
+                    new_fs.append(jnp.asarray(-power, r.dtype))
+                new_terms.append((power + 1, (neg_at[power], *idxs, dir_at[0])))
+            for pos, fi in enumerate(idxs):
+                if fi + 1 in dm:
+                    new_terms.append((power, (*idxs[:pos], dir_at[fi + 1], *idxs[pos + 1:])))
+        if not new_terms:
+            return _zeros_as(val_aval, r, *dirs)
+        out = _scaled_ratio(tuple(new_terms), axis, pooled, varies, r, *new_fs)
+        return sharding.placed_like(out, val_aval)
+
+    def pulled(res, cotangent):
+        r, *fs = res
+        work_shape = jnp.broadcast_shapes(cotangent.shape, r.shape, *(f.shape for f in fs))
+        found = []
+        for idx in live:
+            p = res[idx]
+            target = jax.typeof(p)
+            p_fs = [cotangent]
+            mapped: dict[int, int] = {}
+            neg_at: dict[int, int] = {}
+            p_terms: list[tuple[int, tuple[int, ...]]] = []
+
+            def add_factor(fi: int) -> int:
+                if fi not in mapped:
+                    mapped[fi] = len(p_fs)
+                    p_fs.append(fs[fi])
+                return mapped[fi]
+
+            for power, idxs in terms:
+                if idx == 0:
+                    if power not in neg_at:
+                        neg_at[power] = len(p_fs)
+                        p_fs.append(jnp.asarray(-power, r.dtype))
+                    p_terms.append((power + 1, (neg_at[power], 0, *(add_factor(fi) for fi in idxs))))
+                else:
+                    slot = idx - 1
+                    for pos, fi in enumerate(idxs):
+                        if fi == slot:
+                            others = (*(add_factor(j) for j in idxs[:pos]),
+                                      *(add_factor(j) for j in idxs[pos + 1:]))
+                            p_terms.append((power, (0, *others)))
+            if not p_terms:
+                found.append(_zeros_as(target, r, cotangent))
+                continue
+            held = sharding.varying(r, *p_fs)
+            pool = tuple(sorted(held - target.mat.varying))
+            vary = tuple(sorted(target.mat.varying - held))
+            along = sharding.broadcast_axes(p.shape, work_shape) or None
+            g = _scaled_ratio(tuple(p_terms), along, pool, vary, r, *p_fs)
+            p_aligned = (1,) * (len(work_shape) - p.ndim) + p.shape
+            g = jnp.broadcast_to(g, p_aligned).reshape(p.shape).astype(p.dtype)
+            found.append(sharding.placed_like(g, target))
+        return found
+
+    tangent = generation.linear_map(applied, pulled, primals, [tangents[i] for i in live],
+                                    out_aval=val_aval.to_tangent_aval(), traced_tangent=True)
+    return value, tangent
+
+
+_scaled_ratio = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
+    declared_tangent(Protected(), _scaled_ratio_value, _scaled_ratio_tangent,
+                     nondiff_argnums=(0, 1, 2, 3), symbolic_zeros=True))
 
 
 def layer_normed(x, weight, bias, eps: float, live=None):
     """`x`'s LayerNorm over its last axis under the affine `weight` and `bias`, `(x - mean x) / sqrt(var +
     eps) w + b`: its rows less their shift first (`norms.row_shift`, Dew's layer norm's own, which the
     memory's general path reads: train 1484's review, `[2^24, 2^24 + 2]` normalized unshifted to `[0, 1.15]`
-    where it is `[-1, 1] / 1.41` at an epsilon of one), then the formula over the shifted rows, its
-    derivatives autodiff's (the shift a constant, whose term a layer norm's invariance makes zero), so every
-    order is finite wherever the formula's is (docs/design/testing.md, the derivative contract). An entry
-    whose weight and row's root both pass one takes its weight into the inverse root first, as flax's layer
-    norm takes its scale, `x (w / root)`, whose every step, the pullback's `g (w / root)` too, stays within
-    the range its result is in: the plain order `(x / root) w` there rounded a centered `2^-100` under an
-    epsilon of `2^100` to zero before a weight of `2^100` (79g's review), and its pullback's `g w` overflowed
-    at a cotangent of `2^50` (its second). Every other entry keeps fla's reference's order, `(x / root) w`,
-    whose steps stay in range there (`x / root` at most the row width's root, `g w` at most the result where
-    the root is at most one), where `w / root` alone would leave it: a weight of `2^-101` over a root of
-    `2^50` underflows, a weight of `2^100` over a small root overflows (its third). Each order's operands are
-    held at zero in the other's entries, so no derivative meets a range its value does not reach. A quotient
-    by the root, not a product by `rsqrt`, whose derivative `rsqrt(v) / v` passes the range first (2^150 at
-    `eps` 2^-100, its product with a zero NaN). A row `live` (`[..., 1]`, where given) marks absent takes a
-    root of one: its zero row's root, `sqrt(eps)`, is zero or NaN at an epsilon of zero or below (the layer's
-    own, `ResidualMemory(epsilon=...)`), which its caller's masked result's zero cotangent met as NaN."""
+    where it is `[-1, 1] / 1.41` at an epsilon of one), then the scaled quotient `_scaled_ratio` over the
+    centered rows, weight and root so neither the forward nor any derivative order overflows or underflows an
+    intermediate product where the value stays in range (79g's review, row 14200: `g = 2^110` over centered
+    `2^32` and root `2^50` reads `2^92`, `w = 2^-101` over root `2^50` reads `2^-119`, centered `2^-100`
+    under `w = 2^100` reads `2^-50`). A row `live` (`[..., 1]`, where given) marks absent takes a root of
+    one: its zero row's root, `sqrt(eps)`, is zero or NaN at an epsilon of zero or below (the layer's own,
+    `ResidualMemory(epsilon=...)`), which its caller's masked result's zero cotangent met as NaN."""
     shifted = x - row_shift(x, -1)
     centered = shifted - jnp.mean(shifted, axis=-1, keepdims=True)
     variance = jnp.mean(centered * centered, axis=-1, keepdims=True) + eps
     root = jnp.sqrt(variance if live is None else jnp.where(live, variance, jnp.ones((), variance.dtype)))
-    folds = (root > 1) & (jnp.abs(weight) > 1)
-    folded = jnp.where(folds, centered, 0) * (jnp.where(folds, weight, 0) / jnp.where(folds, root, 1))
-    plain = (jnp.where(folds, 0, centered) / jnp.where(folds, 1, root)) * jnp.where(folds, 0, weight)
-    return jnp.where(folds, folded, plain) + bias
+    return _scaled_ratio(((1, (0, 1)),), None, (), (), root, centered, jnp.asarray(weight, root.dtype)) + bias
 
 
 def inner_gradient(k, v, km, weight, bias, eps: float, live=None):
