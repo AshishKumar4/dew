@@ -535,7 +535,9 @@ def _walked_run(program, consumers: int, firsts: tuple, q_steps: int, spans_of):
     if any(run is None for run in runs):
         return None
     starts, ends = zip(*runs, strict=True)
-    return functools.reduce(jnp.maximum, starts), functools.reduce(jnp.minimum, ends)
+    # One call's runs: each reaches its last reader (end None) or none does.
+    return (functools.reduce(jnp.maximum, starts),
+            None if ends[0] is None else functools.reduce(jnp.minimum, ends))
 
 
 def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q_first, dq) -> None:
