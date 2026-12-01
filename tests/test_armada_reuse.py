@@ -100,6 +100,12 @@ def test_a_plan_names_what_changed_for_each_row_it_did_not_keep_by_their_seconds
     armada_task(ci, monkeypatch, verdict)
     (tmp_path / "constraints.txt").write_text("numpy<3\n")
     assert looked_up() == ({"shared: constraints.txt": 60.0}, {"shared: constraints.txt": 60.0})
+    # A shared input and a row's own file at once: both named for that row, neither its sole change.
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "constraints.txt").write_text("numpy<4\n")
+    (tmp_path / "tests/test_b.py").write_text((tmp_path / "tests/test_b.py").read_text() + "\nCHANGED = 3\n")
+    assert looked_up() == ({"shared: constraints.txt": 60.0, "tests/test_b.py::<file>": 20.0},
+                           {"shared: constraints.txt": 40.0})
     helper, test_a = tmp_path / "tests/helper.py", tmp_path / "tests/test_a.py"
     helper.write_text("VALUE = 1\n")
     test_a.write_text("import helper\n" + test_a.read_text())
