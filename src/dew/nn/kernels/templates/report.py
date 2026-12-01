@@ -1392,6 +1392,11 @@ def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
     return np.zeros(out.shape, jax.dtypes.float0)
 
 
+def price_settings() -> tuple[contextvars.ContextVar, ...]:
+    """Named certification options a price can state. Individual launch refusals are facts instead."""
+    return _CERTIFYING, _TARGETED, _PULLED, _FORM, _FOR_DEVICES, _KERNELS_READ
+
+
 def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
     """Every (launch identity, config, spilled kernels with their roles, `Refused`) refused in this context (a
     `refusals` scope's, the process's, or the reading a trace reads, `reading`), ordered, read as bookkeeping

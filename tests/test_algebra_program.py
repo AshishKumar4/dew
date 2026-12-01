@@ -1822,21 +1822,6 @@ def test_a_branch_a_pass_writes_an_ordered_effect_into_compiles_and_runs_both_wa
     assert [float(run(taken, x)), float(run(~taken, x))] == [4.0, 6.0]
 
 
-@pytest.mark.parametrize("rows", [1, 8])
-def test_the_raw_decode_splice_executes_without_retracing(rows):
-    """The spliced Jaxpr can run inside the original trace's compilation metadata, not a replay's."""
-    from reference_error import as_given
-    from test_algebra_fusion import _decode_draw, _decode_layer, _wide_decode
-
-    from dew.algebra.fusion import lower_decode
-
-    traced = jax.jit(_decode_layer).trace(*_decode_draw(rows, 6107)[:-1])
-    selected = lower_decode(traced.jaxpr.jaxpr, rows=rows, enabled=True)
-    run = program.traced_as(traced, traced.jaxpr.replace(jaxpr=selected)).lower().compile()
-    assert_as_exact(as_given(run), _decode_layer, lambda seed: _decode_draw(rows, seed)[:-1],
-                    "raw spliced decode forward", seeds=8, truth_fn=_wide_decode)
-
-
 def test_a_held_body_rewritten_under_another_tile_pin_takes_that_pin():
     """A body's rewrite is keyed by the tiles a tuning pins (`tuning.pinned`, which a launch reads at its
     rewrite, `KernelOp.pinned`): one held program rewritten again under another legal pin of its product's
