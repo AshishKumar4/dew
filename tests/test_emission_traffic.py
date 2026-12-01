@@ -59,6 +59,43 @@ def _l2_bytes(body, dtype=jnp.float32, elements: int = 128, stated: int = 0) -> 
     return emission.launch_work(kernel, Stated(steps=0, bytes_accessed=stated)).l2_bytes
 
 
+@pytest.mark.parametrize(("stores_per_group", "implicit"), [(1, True), (2, False), (4, False)])
+def test_four_stores_pay_for_the_groups_they_commit(stores_per_group, implicit):
+    """Four disjoint chunks of one staged row, committed individually or in batches, with a single
+    drain after all four. Batching reduces flushes, not transfer commands, bytes, or waits."""
+    def body(row, out, staged, barrier):
+        del barrier
+        staged[...] = row[...]
+        plgpu.commit_smem()
+        for chunk in range(4):
+            part = pl.ds(32 * chunk, 32)
+            plgpu.copy_smem_to_gmem(staged.at[part], out.at[part], commit_group=implicit)
+            if not implicit and (chunk + 1) % stores_per_group == 0:
+                plgpu.commit_smem_to_gmem_group()
+        plgpu.wait_smem_to_gmem(0)
+
+    with generation.assumed("sm90"):
+        work = emission.launch_work(_row_kernel(body), Stated(steps=0))
+    # The shared-memory fence costs two instructions, followed by four transfers, one flush per
+    # committed group, then the wait_group and its role rendezvous.
+    assert work.control == 128 * (2 + 4 + 4 // stores_per_group + 2)
+
+
+@pytest.mark.parametrize(("mode", "coordinate_ops"), [(None, 5), (plgpu.OOBFillMode.PROMISE_IN_BOUNDS, 0)])
+def test_only_the_tensor_load_forms_opaque_coordinates(mode, coordinate_ops):
+    """With default zero-fill, loading the full contiguous row uses the tensor map; an in-bounds bulk
+    copy needs just the pointer and byte count. Both make their own arrival and wait on each turn."""
+    def body(row, out, staged, barrier):
+        for phase in range(2):
+            plgpu.copy_gmem_to_smem(row, staged, barrier, oob_mode=mode)
+            plgpu.barrier_wait(barrier, phase=phase)
+        out[...] = staged[...]
+
+    with generation.assumed("sm90"):
+        work = emission.launch_work(_row_kernel(body), Stated(steps=0))
+    assert work.control == 128 * 2 * (1 + 1 + coordinate_ops + 2)
+
+
 def test_a_tiles_reads_count_where_the_launch_states_its_tiles_and_an_end_trips_source_hides_none():
     """A launch's tile visits read where it states the tiles its programs visit (`Stated.tiles`), none where
     not, a program perhaps visiting none: a visit copying its 512-byte row twice, three stated, reads 2,560
