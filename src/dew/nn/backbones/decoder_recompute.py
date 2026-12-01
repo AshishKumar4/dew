@@ -11,7 +11,14 @@ from dew._records import JSON
 from ..mixers import AttentionMixer
 from ..protocols import RUNG_SCOPE, RecomputeStatement
 from ..residuals import MLP_RESIDUALS, RESIDUALS
-from .decoder_block import DECODER_REMAT, REMAT_POLICIES, RematPolicy, recomputed_inside, remat_record
+from .decoder_block import (
+    DECODER_REMAT,
+    REMAT_POLICIES,
+    RETIRED_RUNGS,
+    RematPolicy,
+    recomputed_inside,
+    remat_record,
+)
 
 if TYPE_CHECKING:
     from .causal_transformer import CausalTransformer
@@ -21,6 +28,9 @@ def more[D: CausalTransformer](decoder: D) -> D | None:
     these layers mark than the rung above it (`MixerBase.marks`), whose step would
     compile the same; None at the top, off the ladder, or where the top keeps what
     this rung keeps, so no rung above holds less."""
+    if decoder.remat in RETIRED_RUNGS:
+        # A rung an earlier ladder climbed to (`restored`): on from where the rung that took its place stands.
+        return more(decoder.clone(remat=RETIRED_RUNGS[decoder.remat]))
     if decoder.remat not in DECODER_REMAT[:-1]:
         return None
     marked = marked_residuals(decoder)
@@ -85,9 +95,15 @@ def marked_residuals(decoder: CausalTransformer) -> frozenset[str]:
 
 def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:
     """The decoder at the rung `record` names (`remat_record`) where it lies above the decoder's own on the
-    ladder, as a checkpoint's recorded climb resumes; else the decoder as it is."""
+    ladder, as a checkpoint's recorded climb resumes; else the decoder as it is. A rung an earlier ladder
+    climbed to (`RETIRED_RUNGS`) is restored as itself where the rung that took its place lies above the
+    decoder's own, so the resumed run computes what the run it continues did."""
     records = [remat_record(remat) for remat in DECODER_REMAT]
     here = remat_record(decoder.remat)
+    # A retired rung is named in its records (`remat_record`: a policy of `REMAT_POLICIES` by its name).
+    rung = next((rung for rung in RETIRED_RUNGS if remat_record(rung) == record), None)
+    if rung is not None:
+        record = remat_record(RETIRED_RUNGS[rung])
     if here in records and record in records and records.index(record) > records.index(here):
-        return decoder.clone(remat=DECODER_REMAT[records.index(record)])
+        return decoder.clone(remat=DECODER_REMAT[records.index(record)] if rung is None else rung)
     return decoder
