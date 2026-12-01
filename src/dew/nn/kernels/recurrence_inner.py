@@ -54,11 +54,11 @@ import jax.numpy as jnp
 from dew.nn import sharding
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivatives import Protected, contracted, declared_tangent
-from dew.nn.float_bits import exact_power2, float_bits
+from dew.nn.float_bits import exact_power2, float_bits, split_bits
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
 from dew.nn.norms import row_shift
-from dew.nn.precision import at_least_fp32, compensated_add, two_product, two_sum
+from dew.nn.precision import at_least_fp32, power2, renormalized_sum
 from dew.nn.residuals import memory_chunks
 
 
@@ -220,19 +220,26 @@ class _Triple(NamedTuple):
     special: jax.Array
 
 
-def _to_triple(x: jax.Array) -> _Triple:
-    """Decompose `x` into a normalized `_Triple` directly from its bits (`float_bits`)."""
-    limits = jnp.finfo(x.dtype)
+def _split_scale(operand: jax.Array, dtype) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Decompose `operand` in `dtype` into `(unit_mantissa, exp, is_finite_nonzero)` from its bits."""
+    operand = jnp.asarray(operand, dtype)
+    limits = jnp.finfo(dtype)
     signed = jnp.dtype(f"int{limits.bits}")
-    sign, biased, fraction, normalized, exponent = float_bits(x)
+    sign, biased, fraction, normalized, exponent = float_bits(operand)
     finite = biased != (2 * limits.maxexp - 1)
     nonzero = finite & ((biased != 0) | (fraction != 0))
     one_exp = signed.type((limits.maxexp - 1) << limits.nmant)
-    unit = jax.lax.bitcast_convert_type(sign | one_exp | normalized, x.dtype)
+    unit = jax.lax.bitcast_convert_type(sign | one_exp | normalized, dtype)
+    return (jnp.where(nonzero, unit, operand),
+            jnp.where(nonzero, exponent.astype(jnp.int32), jnp.int32(0)), nonzero)
+
+
+def _to_triple(x: jax.Array) -> _Triple:
+    """Decompose `x` into a normalized `_Triple` directly from its bits (`float_bits`)."""
+    unit, exponent, nonzero = _split_scale(x, x.dtype)
+    finite = jnp.isfinite(x)
     zeros = jnp.zeros_like(x)
-    return _Triple(jnp.where(nonzero, unit, zeros), zeros,
-                   jnp.where(nonzero, exponent.astype(jnp.int32), jnp.int32(0)),
-                   jnp.where(finite, zeros, x))
+    return _Triple(jnp.where(nonzero, unit, zeros), zeros, exponent, jnp.where(finite, zeros, x))
 
 
 def _renormalize(hi: jax.Array, lo: jax.Array, exp: jax.Array, special: jax.Array) -> _Triple:
@@ -259,7 +266,7 @@ def _pow2_down(shift: jax.Array, dtype) -> jax.Array:
 
 
 def _triple_add(a: _Triple, b: _Triple) -> _Triple:
-    """Sum of two `_Triple` values in scaled double-float arithmetic."""
+    """Sum of two `_Triple` values in barrier-free scaled double-float arithmetic (`renormalized_sum`)."""
     a_nz, b_nz = a.hi != 0, b.hi != 0
     top = jnp.where(a_nz & b_nz, jnp.maximum(a.exp, b.exp), jnp.where(a_nz, a.exp, b.exp))
     da = jnp.where(a_nz, a.exp - top, jnp.int32(0))
@@ -267,7 +274,7 @@ def _triple_add(a: _Triple, b: _Triple) -> _Triple:
     zero = jnp.zeros((), a.hi.dtype)
     sa = jnp.where(a_nz, _pow2_down(da, a.hi.dtype), zero)
     sb = jnp.where(b_nz, _pow2_down(db, b.hi.dtype), zero)
-    hi, lo = compensated_add((a.hi * sa, a.lo * sa), (b.hi * sb, b.lo * sb))
+    hi, lo = renormalized_sum((a.hi * sa, a.lo * sa), (b.hi * sb, b.lo * sb))
     return _renormalize(hi, lo, top, a.special + b.special)
 
 
@@ -284,12 +291,27 @@ def _triple_add3(a: _Triple, b: _Triple, c: _Triple) -> _Triple:
     return _triple_add(_triple_add(first, second), third)
 
 
+def _split_unit(operand: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Split a unit-binade float (`|operand| < 2`) into exact high and low halves without a barrier."""
+    unsigned, mask, low = split_bits(operand.dtype)
+    bits = jax.lax.bitcast_convert_type(operand, unsigned)
+    if (jnp.finfo(operand.dtype).nmant + 1) % 2 == 1:
+        bits = bits + unsigned(1 << (low - 1))
+    high = jax.lax.bitcast_convert_type(bits & unsigned(mask), operand.dtype)
+    return high, operand - high
+
+
 def _triple_mul(a: _Triple, b: _Triple) -> _Triple:
-    """Product of two `_Triple` values in scaled double-float arithmetic with IEEE special handling."""
+    """Product of two `_Triple` values in barrier-free scaled double-float arithmetic."""
     nonzero = (a.hi != 0) & (b.hi != 0)
-    p_hi, p_err = two_product(a.hi, b.hi, bit_split=True)
+    hi_a, lo_a = _split_unit(a.hi)
+    hi_b, lo_b = _split_unit(b.hi)
+    p_hi = a.hi * b.hi
+    p_err = ((hi_a * hi_b - p_hi) + hi_a * lo_b + lo_a * hi_b) + lo_a * lo_b
     p_lo = p_err + a.hi * b.lo + a.lo * b.hi
-    hi, lo = two_sum(p_hi, p_lo)
+    hi = p_hi + p_lo
+    step = hi - p_hi
+    lo = (p_hi - (hi - step)) + (p_lo - step)
     zeros = jnp.zeros_like(hi)
     exp = jnp.where(nonzero, a.exp + b.exp, jnp.int32(0))
     both_finite = jnp.isfinite(a.special) & jnp.isfinite(b.special)
@@ -299,21 +321,20 @@ def _triple_mul(a: _Triple, b: _Triple) -> _Triple:
     return _renormalize(jnp.where(nonzero, hi, zeros), jnp.where(nonzero, lo, zeros), exp, special)
 
 
-def _from_triple(t: _Triple) -> jax.Array:
-    """Round a normalized `_Triple` once back to `t.hi.dtype`, preserving subnormals and specials."""
-    limits = jnp.finfo(t.hi.dtype)
-    clamped = jnp.clip(jnp.where(t.hi != 0, t.exp, jnp.int32(0)),
-                       limits.minexp - limits.nmant - 2, limits.maxexp + 1)
-    val = aligned_sum([[t.hi], [t.lo]], powers=[clamped, clamped], compensated=True)
-    return jnp.where(jnp.isfinite(t.special), val, t.special)
+def _from_triple(triple: _Triple) -> jax.Array:
+    """Round a normalized `_Triple` once back to `triple.hi.dtype`, preserving subnormals and specials."""
+    nonzero = triple.hi != 0
+    scaled = power2(triple.hi, jnp.where(nonzero, triple.exp, jnp.int32(0)))
+    finite = jnp.where(nonzero, scaled, jnp.zeros_like(triple.hi))
+    return jnp.where(jnp.isfinite(triple.special), finite, triple.special)
 
 
-def _expand_triple(t: _Triple, extra: int) -> _Triple:
-    """Append `extra` trailing singleton axes to every leaf of `_Triple` `t`."""
+def _expand_triple(triple: _Triple, extra: int) -> _Triple:
+    """Append `extra` trailing singleton axes to every leaf of `_Triple` `triple`."""
     if extra == 0:
-        return t
+        return triple
     suffix = (1,) * extra
-    return _Triple(*(leaf.reshape(*leaf.shape, *suffix) for leaf in t))
+    return _Triple(*(leaf.reshape(*leaf.shape, *suffix) for leaf in triple))
 
 
 def _zeros_as(aval, *anchors) -> jax.Array:
@@ -323,26 +344,20 @@ def _zeros_as(aval, *anchors) -> jax.Array:
     return jax.lax.pcast(zero, varies, to="varying") if varies else zero
 
 
-def _matched_sum(terms, target_aval, axis=None, *, powers=None) -> jax.Array:
-    """Compensated aligned sum of `terms` matched to `target_aval`'s shape, dtype, VMA and placement."""
-    held = sharding.varying(terms, powers)
-    wanted = target_aval.mat.varying
-    pooled = tuple(sorted(held - wanted))
-    varies = tuple(sorted(wanted - held))
-    if len(terms) == 1 and len(terms[0]) == 1 and axis is None and not pooled and powers is None:
-        summed = terms[0][0]
-    else:
-        summed = aligned_sum(terms, axis=axis, pooled=pooled, powers=powers, compensated=True)
-    if varies:
-        summed = jax.lax.pcast(summed, varies, to="varying")
-    return sharding.placed_like(summed.reshape(target_aval.shape).astype(target_aval.dtype), target_aval)
+def _match_like(value: jax.Array, target_aval) -> jax.Array:
+    """Match `value` to `target_aval`'s shape, dtype, manual VMA and Explicit placement."""
+    summed = sharding.summed_like(value, target_aval)
+    missing = tuple(sorted(target_aval.mat.varying - sharding.varying(summed)))
+    if missing:
+        summed = jax.lax.pcast(summed, missing, to="varying")
+    return sharding.placed_like(summed.astype(target_aval.dtype), target_aval)
 
 
 def _prefix_added_value(axis: int, entering: jax.Array, steps: jax.Array) -> jax.Array:
     """`entering + cumsum(steps, axis)` in scaled double-float coordinates (`_Triple`, row 14200)."""
     e_in, s_in = sharding.varied_alike([jnp.expand_dims(entering, axis), steps])
-    items = sharding.concatenated([e_in, s_in], axis=axis)
-    scanned = jax.lax.associative_scan(_triple_add, _to_triple(items), axis=axis)
+    joined = sharding.concatenated([e_in, s_in], axis=axis)
+    scanned = jax.lax.associative_scan(_triple_add, _to_triple(joined), axis=axis)
     sliced = _Triple(*(jax.lax.slice_in_dim(leaf, 1, leaf.shape[axis], axis=axis) for leaf in scanned))
     return _from_triple(sliced)
 
@@ -369,11 +384,8 @@ def _prefix_added_tangent(axis: int, primals: tuple[jax.Array, jax.Array],
     def pulled(_, cotangent):
         zero_e = _zeros_as(primal_avals[0], cotangent)
         rev = jnp.flip(_prefix_added(axis, zero_e, jnp.flip(cotangent, axis)), axis)
-        found = []
-        for idx in live:
-            part = jnp.take(rev, 0, axis=axis) if idx == 0 else rev
-            found.append(_matched_sum([[part]], primal_avals[idx]))
-        return found
+        return [_match_like(jnp.take(rev, 0, axis=axis) if slot == 0 else rev, primal_avals[slot])
+                for slot in live]
 
     tangent = generation.linear_map(applied, pulled, (), [tangents[i] for i in live],
                                     out_aval=val_aval.to_tangent_aval(), traced_tangent=True)
@@ -443,24 +455,24 @@ def _lower_tri_walk_tangent(primals: tuple, tangents: tuple) -> tuple:
                                jax.lax.slice_in_dim(out_y, 0, length - 1, axis=axis)]), axis=axis)
     residuals = (m00, m10, m11, x_prev, y_prev)
 
-    def expand(arr):
-        return arr.reshape(*arr.shape, *(1,) * extra)
+    def expand(gate):
+        return gate.reshape(*gate.shape, *(1,) * extra)
 
-    def applied(res, dirs):
-        r00, r10, r11, xp, yp = res
+    def applied(saved, dirs):
+        r00, r10, r11, xp, yp = saved
         dm = dict(zip(live, dirs, strict=True))
-        u0_terms = [*([[expand(dm[0]), xp]] if 0 in dm else []), *([[dm[3]]] if 3 in dm else [])]
-        u1_terms = [*([[expand(dm[2]), yp]] if 2 in dm else []),
-                    *([[expand(dm[1]), xp]] if 1 in dm else []), *([[dm[4]]] if 4 in dm else [])]
-        du0 = aligned_sum(u0_terms, compensated=True) if u0_terms else _zeros_as(primal_avals[3], *res, *dirs)
-        du1 = aligned_sum(u1_terms, compensated=True) if u1_terms else _zeros_as(primal_avals[4], *res, *dirs)
-        di0 = dm.get(5, _zeros_as(primal_avals[5], *res, *dirs))
-        di1 = dm.get(6, _zeros_as(primal_avals[6], *res, *dirs))
+        u0_parts = ([expand(dm[0]) * xp] if 0 in dm else []) + ([dm[3]] if 3 in dm else [])
+        u1_parts = ([expand(dm[2]) * yp] if 2 in dm else []) + (
+            [expand(dm[1]) * xp] if 1 in dm else []) + ([dm[4]] if 4 in dm else [])
+        du0 = functools.reduce(jnp.add, u0_parts) if u0_parts else _zeros_as(primal_avals[3], *saved, *dirs)
+        du1 = functools.reduce(jnp.add, u1_parts) if u1_parts else _zeros_as(primal_avals[4], *saved, *dirs)
+        di0 = dm.get(5, _zeros_as(primal_avals[5], *saved, *dirs))
+        di1 = dm.get(6, _zeros_as(primal_avals[6], *saved, *dirs))
         dx, dy = _lower_tri_walk(r00, r10, r11, du0, du1, di0, di1)
         return sharding.placed_like(dx, out_avals[0]), sharding.placed_like(dy, out_avals[1])
 
-    def pulled(res, cotangents):
-        r00, r10, r11, xp, yp = res
+    def pulled(saved, cotangents):
+        r00, r10, r11, xp, yp = saved
         gx, gy = cotangents
 
         def shifted_rev(gate):
@@ -468,21 +480,37 @@ def _lower_tri_walk_tangent(primals: tuple, tangents: tuple) -> tuple:
             tail = jnp.flip(jax.lax.slice_in_dim(gate, 1, length, axis=axis), axis)
             return sharding.concatenated([zero, tail], axis=axis)
 
-        z1 = _zeros_as(primal_avals[6], *res, gy)
-        z0 = _zeros_as(primal_avals[5], *res, gx)
+        z1 = _zeros_as(primal_avals[6], *saved, gy)
+        z0 = _zeros_as(primal_avals[5], *saved, gx)
         lam_y_rev, lam_x_rev = _lower_tri_walk(
             shifted_rev(r11), shifted_rev(r10), shifted_rev(r00),
             jnp.flip(gy, axis), jnp.flip(gx, axis), z1, z0)
         lam_x, lam_y = jnp.flip(lam_x_rev, axis), jnp.flip(lam_y_rev, axis)
-        shape_axes = tuple(range(primal_avals[0].ndim, primal_avals[3].ndim)) or None
+        shape_axes = tuple(range(primal_avals[0].ndim, primal_avals[3].ndim))
         r00_0, r10_0, r11_0 = (expand(jnp.take(g, 0, axis=axis)) for g in (r00, r10, r11))
         lx_0, ly_0 = jnp.take(lam_x, 0, axis=axis), jnp.take(lam_y, 0, axis=axis)
-        terms_for = {
-            0: ([[xp, lam_x]], shape_axes), 1: ([[xp, lam_y]], shape_axes), 2: ([[yp, lam_y]], shape_axes),
-            3: ([[lam_x]], None), 4: ([[lam_y]], None),
-            5: ([[r00_0, lx_0], [r10_0, ly_0]], None), 6: ([[r11_0, ly_0]], None),
-        }
-        return [_matched_sum(terms_for[idx][0], primal_avals[idx], axis=terms_for[idx][1]) for idx in live]
+
+        def reduce_tail(product):
+            return jnp.sum(product, axis=shape_axes) if shape_axes else product
+
+        found = []
+        for slot in live:
+            if slot == 0:
+                raw = reduce_tail(xp * lam_x)
+            elif slot == 1:
+                raw = reduce_tail(xp * lam_y)
+            elif slot == 2:
+                raw = reduce_tail(yp * lam_y)
+            elif slot == 3:
+                raw = lam_x
+            elif slot == 4:
+                raw = lam_y
+            elif slot == 5:
+                raw = r00_0 * lx_0 + r10_0 * ly_0
+            else:
+                raw = r11_0 * ly_0
+            found.append(_match_like(raw, primal_avals[slot]))
+        return found
 
     out_aval = (out_avals[0].to_tangent_aval(), out_avals[1].to_tangent_aval())
     tangent = generation.linear_map(applied, pulled, residuals, [tangents[i] for i in live],
@@ -510,107 +538,59 @@ def momentum_walk(mu, a, real, update, momentum, weights):
     return _lower_tri_walk(mu_eff, c_eff, a_eff, u_eff, u_eff, momentum, weights)
 
 
-def _scaled_ratio_value(terms: tuple[tuple[int, tuple[int, ...]], ...], axis: tuple[int, ...] | None,
-                        pooled: tuple[str, ...], varies: tuple[str, ...],
-                        root: jax.Array, *factors: jax.Array) -> jax.Array:
-    """Sum over `terms` of `(prod factors[i]) / root^power` reduced over `axis` and `pooled`, keeping `root`'s
-    exponent out of intermediate products (`aligned_sum` with `powers`, row 14200)."""
+def _scaled_ratio_value(power: int, root: jax.Array, *factors: jax.Array) -> jax.Array:
+    """`(prod factors) / root^power`, keeping every operand's exponent in int32 until one final `power2` so
+    no intermediate product or inverse power overflows or underflows where the result fits (row 14200)."""
     dtype = jnp.result_type(jnp.float32, root, *factors)
-    root = jnp.asarray(root, dtype)
-    finite_nz = jnp.isfinite(root) & (root != 0)
-    safe_root = jnp.where(finite_nz, root, jnp.ones_like(root))
-    limits = jnp.finfo(dtype)
-    signed = jnp.dtype(f"int{limits.bits}")
-    sign, _, _, normalized, exp_r = float_bits(safe_root)
-    one_exp = signed.type((limits.maxexp - 1) << limits.nmant)
-    root_m = jax.lax.bitcast_convert_type(sign | one_exp | normalized, dtype)
-    one = jnp.ones((), dtype)
-    inv_m = jnp.where(finite_nz, one / root_m, one / root)
-    exp = jnp.where(finite_nz, exp_r.astype(jnp.int32), jnp.int32(0))
-    aligned_terms = [[*(factors[i] for i in idxs), *(inv_m,) * power] for power, idxs in terms]
-    powers = [-power * exp for power, _ in terms]
-    summed = aligned_sum(aligned_terms, axis=axis, pooled=pooled, powers=powers, compensated=True)
-    return jax.lax.pcast(summed, varies, to="varying") if varies else summed
+    denominator = jnp.asarray(root, dtype)
+    root_m, root_e, root_nz = _split_scale(denominator, dtype)
+    safe_root_m = jnp.where(root_nz, root_m, jnp.ones((), dtype))
+    fallback_inv = jnp.ones((), dtype) / denominator
+    prod_m, total_exp, _ = _split_scale(factors[0], dtype)
+    for factor in factors[1:]:
+        fm, fe, _ = _split_scale(factor, dtype)
+        prod_m = prod_m * fm
+        total_exp = total_exp + fe
+    total_exp = total_exp - power * root_e
+    for _ in range(power):
+        prod_m = jnp.where(root_nz, prod_m / safe_root_m, prod_m * fallback_inv)
+    return power2(prod_m, total_exp)
 
 
-def _scaled_ratio_tangent(terms: tuple[tuple[int, tuple[int, ...]], ...], axis: tuple[int, ...] | None,
-                          pooled: tuple[str, ...], varies: tuple[str, ...],
-                          primals: tuple, tangents: tuple) -> tuple:
+def _scaled_ratio_tangent(power: int, primals: tuple, tangents: tuple) -> tuple:
     """Exact tangent and range-safe transpose of `_scaled_ratio` at every derivative order."""
     from jax.custom_derivatives import SymbolicZero
 
-    value = _scaled_ratio(terms, axis, pooled, varies, *primals)
+    value = _scaled_ratio(power, *primals)
     live = tuple(i for i, t in enumerate(tangents) if not isinstance(t, SymbolicZero))
     if not live:
         return value, jnp.zeros_like(value)
+    primal_avals = tuple(jax.typeof(p) for p in primals)
     val_aval = jax.typeof(value)
 
-    def applied(res, dirs):
-        r, *fs = res
+    def applied(saved, dirs):
+        r, *fs = saved
         dm = dict(zip(live, dirs, strict=True))
-        new_fs = list(fs)
-        dir_at: dict[int, int] = {}
-        for idx, direction in dm.items():
-            dir_at[idx] = len(new_fs)
-            new_fs.append(direction)
-        neg_at: dict[int, int] = {}
-        new_terms: list[tuple[int, tuple[int, ...]]] = []
-        for power, idxs in terms:
-            if 0 in dm:
-                if power not in neg_at:
-                    neg_at[power] = len(new_fs)
-                    new_fs.append(jnp.asarray(-power, r.dtype))
-                new_terms.append((power + 1, (neg_at[power], *idxs, dir_at[0])))
-            for pos, fi in enumerate(idxs):
-                if fi + 1 in dm:
-                    new_terms.append((power, (*idxs[:pos], dir_at[fi + 1], *idxs[pos + 1:])))
-        if not new_terms:
-            return _zeros_as(val_aval, r, *dirs)
-        out = _scaled_ratio(tuple(new_terms), axis, pooled, varies, r, *new_fs)
+        terms = []
+        if 0 in dm:
+            terms.append(_scaled_ratio(power + 1, r, jnp.asarray(-power, r.dtype), *fs, dm[0]))
+        for slot in live:
+            if slot > 0:
+                pos = slot - 1
+                terms.append(_scaled_ratio(power, r, *fs[:pos], dm[slot], *fs[pos + 1:]))
+        out = functools.reduce(jnp.add, terms)
         return sharding.placed_like(out, val_aval)
 
-    def pulled(res, cotangent):
-        r, *fs = res
-        work_shape = jnp.broadcast_shapes(cotangent.shape, r.shape, *(f.shape for f in fs))
+    def pulled(saved, cotangent):
+        r, *fs = saved
         found = []
-        for idx in live:
-            p = res[idx]
-            target = jax.typeof(p)
-            p_fs = [cotangent]
-            mapped: dict[int, int] = {}
-            neg_at: dict[int, int] = {}
-            p_terms: list[tuple[int, tuple[int, ...]]] = []
-
-            def add_factor(fi: int) -> int:
-                if fi not in mapped:
-                    mapped[fi] = len(p_fs)
-                    p_fs.append(fs[fi])
-                return mapped[fi]
-
-            for power, idxs in terms:
-                if idx == 0:
-                    if power not in neg_at:
-                        neg_at[power] = len(p_fs)
-                        p_fs.append(jnp.asarray(-power, r.dtype))
-                    p_terms.append((power + 1, (neg_at[power], 0, *(add_factor(fi) for fi in idxs))))
-                else:
-                    slot = idx - 1
-                    for pos, fi in enumerate(idxs):
-                        if fi == slot:
-                            others = (*(add_factor(j) for j in idxs[:pos]),
-                                      *(add_factor(j) for j in idxs[pos + 1:]))
-                            p_terms.append((power, (0, *others)))
-            if not p_terms:
-                found.append(_zeros_as(target, r, cotangent))
-                continue
-            held = sharding.varying(r, *p_fs)
-            pool = tuple(sorted(held - target.mat.varying))
-            vary = tuple(sorted(target.mat.varying - held))
-            along = sharding.broadcast_axes(p.shape, work_shape) or None
-            g = _scaled_ratio(tuple(p_terms), along, pool, vary, r, *p_fs)
-            p_aligned = (1,) * (len(work_shape) - p.ndim) + p.shape
-            g = jnp.broadcast_to(g, p_aligned).reshape(p.shape).astype(p.dtype)
-            found.append(sharding.placed_like(g, target))
+        for slot in live:
+            if slot == 0:
+                raw = _scaled_ratio(power + 1, r, jnp.asarray(-power, r.dtype), cotangent, *fs)
+            else:
+                pos = slot - 1
+                raw = _scaled_ratio(power, r, cotangent, *fs[:pos], *fs[pos + 1:])
+            found.append(_match_like(raw, primal_avals[slot]))
         return found
 
     tangent = generation.linear_map(applied, pulled, primals, [tangents[i] for i in live],
@@ -620,7 +600,7 @@ def _scaled_ratio_tangent(terms: tuple[tuple[int, tuple[int, ...]], ...], axis: 
 
 _scaled_ratio = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
     declared_tangent(Protected(), _scaled_ratio_value, _scaled_ratio_tangent,
-                     nondiff_argnums=(0, 1, 2, 3), symbolic_zeros=True))
+                     nondiff_argnums=(0,), symbolic_zeros=True))
 
 
 def layer_normed(x, weight, bias, eps: float, live=None):
@@ -638,8 +618,7 @@ def layer_normed(x, weight, bias, eps: float, live=None):
     centered = shifted - jnp.mean(shifted, axis=-1, keepdims=True)
     variance = jnp.mean(centered * centered, axis=-1, keepdims=True) + eps
     root = jnp.sqrt(variance if live is None else jnp.where(live, variance, jnp.ones((), variance.dtype)))
-    return _scaled_ratio(((1, (0, 1)),), None, (), (), root, centered, jnp.asarray(weight, root.dtype)) + bias
-
+    return _scaled_ratio(1, root, centered, jnp.asarray(weight, root.dtype)) + bias
 
 def inner_gradient(k, v, km, weight, bias, eps: float, live=None):
     """Half the inner loss's gradient at the memory's readout `km` (`k M`), `[..., D]`: the memory's output

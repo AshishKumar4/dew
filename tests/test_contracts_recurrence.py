@@ -40,6 +40,7 @@ from dew.nn.kernels import (
     short_conv,
     ssd,
 )
+from dew.nn.kernels.templates.recurrence import turned
 from dew.nn.linear import causal_conv1d
 from dew.nn.mixers.mamba2 import chunk_ssd
 from dew.nn.sharding import manual_map
@@ -1538,63 +1539,68 @@ def test_the_selective_decay_holds_every_order(edge):
                     f"the selective decay {edge}", truth_fn=plain, plain_fn=plain)
 
 
+@pytest.mark.parametrize("seam", ("prefix", "momentum walk", "scaled ratio", "layer norm"))
 @pytest.mark.parametrize("edge", EDGES)
-def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(edge):
+def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
     """`recurrence_inner`'s scaled double-float prefix (`_prefix_added`), lower-triangular momentum walk
-    (`_lower_tri_walk` via `momentum_walk`) and scaled LayerNorm quotient (`_scaled_ratio` via `layer_normed`
-    and directly): every derivative order finite wherever float64 is a normal float32 and the plain formula
+    (`_lower_tri_walk` via `momentum_walk`) and scaled LayerNorm quotient (`_scaled_ratio` directly and via
+    `layer_normed`): every derivative order finite wherever float64 is a normal float32 and the plain formula
     is (row 14200)."""
     scale = EDGES[edge]
-    entering, steps = normal_draw(14200, (2, 3), (2, 4, 3), scale=scale)
-    p_dirs = normal_draw(14201, (2, 3), (2, 4, 3), scale=scale)
-    (p_ct,) = normal_draw(14202, (2, 4, 3))
+    if seam == "prefix":
+        entering, steps = normal_draw(14200, (2, 3), (2, 4, 3), scale=scale)
+        p_dirs = normal_draw(14201, (2, 3), (2, 4, 3), scale=scale)
+        (p_ct,) = normal_draw(14202, (2, 4, 3))
 
-    def plain_prefix(held, delta):
-        return jnp.expand_dims(held, 1) + jnp.cumsum(delta, axis=1)
+        def plain_prefix(held, delta):
+            return jnp.expand_dims(held, 1) + jnp.cumsum(delta, axis=1)
 
-    assert_contract(functools.partial(recurrence_inner._prefix_added, 1), (entering, steps), p_dirs, p_ct,
-                    f"mini-batched prefix {edge}", truth_fn=plain_prefix, plain_fn=plain_prefix)
+        assert_contract(functools.partial(recurrence_inner._prefix_added, 1), (entering, steps), p_dirs, p_ct,
+                        f"mini-batched prefix {edge}", truth_fn=plain_prefix, plain_fn=plain_prefix)
+        return
+    if seam == "momentum walk":
+        mu, a = normal_draw(14203, (2, 4), (2, 4))
+        update, momentum, weights = normal_draw(14204, (2, 4, 3), (2, 3), (2, 3), scale=scale)
+        d_mu, d_a = normal_draw(14205, (2, 4), (2, 4))
+        d_update, d_momentum, d_weights = normal_draw(14206, (2, 4, 3), (2, 3), (2, 3), scale=scale)
+        w_ct = normal_draw(14207, (2, 4, 3), (2, 4, 3))
+        real = jnp.asarray([[True, True, False, True], [True, False, True, True]])
 
-    mu, a = normal_draw(14203, (2, 4), (2, 4))
-    update, momentum, weights = normal_draw(14204, (2, 4, 3), (2, 3), (2, 3), scale=scale)
-    d_mu, d_a = normal_draw(14205, (2, 4), (2, 4))
-    d_update, d_momentum, d_weights = normal_draw(14206, (2, 4, 3), (2, 3), (2, 3), scale=scale)
-    w_ct = normal_draw(14207, (2, 4, 3), (2, 4, 3))
-    real = jnp.asarray([[True, True, False, True], [True, False, True, True]])
+        def plain_walk(m_gate, a_gate, u_step, m_init, w_init):
+            def step(carry, inputs):
+                s, w = carry
+                m_t, a_t, live_t, u_t = inputs
+                s_next = jnp.where(live_t[:, None], m_t[:, None] * s + u_t, s)
+                w_next = jnp.where(live_t[:, None], a_t[:, None] * w + s_next, w)
+                return (s_next, w_next), (s_next, w_next)
 
-    def plain_walk(m_gate, a_gate, u_step, m_init, w_init):
-        def step(carry, inputs):
-            s, w = carry
-            m_t, a_t, live_t, u_t = inputs
-            s_next = jnp.where(live_t[:, None], m_t[:, None] * s + u_t, s)
-            w_next = jnp.where(live_t[:, None], a_t[:, None] * w + s_next, w)
-            return (s_next, w_next), (s_next, w_next)
+            _, (ss, ws) = jax.lax.scan(
+                step, (m_init, w_init),
+                (jnp.moveaxis(m_gate, 1, 0), jnp.moveaxis(a_gate, 1, 0),
+                 jnp.moveaxis(real, 1, 0), jnp.moveaxis(u_step, 1, 0)))
+            return jnp.moveaxis(ss, 0, 1), jnp.moveaxis(ws, 0, 1)
 
-        _, (ss, ws) = jax.lax.scan(
-            step, (m_init, w_init),
-            (jnp.moveaxis(m_gate, 1, 0), jnp.moveaxis(a_gate, 1, 0),
-             jnp.moveaxis(real, 1, 0), jnp.moveaxis(u_step, 1, 0)))
-        return jnp.moveaxis(ss, 0, 1), jnp.moveaxis(ws, 0, 1)
-
-    assert_contract(lambda m_gate, a_gate, u_step, m_init, w_init: recurrence_inner.momentum_walk(
-        m_gate, a_gate, real, u_step, m_init, w_init),
-        (mu, a, update, momentum, weights), (d_mu, d_a, d_update, d_momentum, d_weights), w_ct,
-        f"mini-batched momentum walk {edge}", truth_fn=plain_walk, plain_fn=plain_walk)
-
-    root_raw, centered = normal_draw(14208, (2, 3, 1), (2, 3, 4), scale=scale)
-    root = jnp.abs(root_raw) + jnp.asarray(LEAST, root_raw.dtype)
+        assert_contract(lambda m_gate, a_gate, u_step, m_init, w_init: recurrence_inner.momentum_walk(
+            m_gate, a_gate, real, u_step, m_init, w_init),
+            (mu, a, update, momentum, weights), (d_mu, d_a, d_update, d_momentum, d_weights), w_ct,
+            f"mini-batched momentum walk {edge}", truth_fn=plain_walk, plain_fn=plain_walk)
+        return
     (weight,) = normal_draw(14209, (3, 4))
-    d_root, d_centered = normal_draw(14210, (2, 3, 1), (2, 3, 4), scale=scale)
     (d_weight,) = normal_draw(14211, (3, 4))
     (r_ct,) = normal_draw(14212, (2, 3, 4))
+    if seam == "scaled ratio":
+        root_raw, centered = normal_draw(14208, (2, 3, 1), (2, 3, 4), scale=scale)
+        root = jnp.abs(root_raw) + jnp.asarray(LEAST, root_raw.dtype)
+        d_root, d_centered = normal_draw(14210, (2, 3, 1), (2, 3, 4), scale=scale)
 
-    def plain_ratio(r, x, w):
-        return (x / r) * w
+        def plain_ratio(r, x, w):
+            return (x / r) * w
 
-    assert_contract(lambda r, x, w: recurrence_inner._scaled_ratio(((1, (0, 1)),), None, (), (), r, x, w),
-                    (root, centered, weight), (d_root, d_centered, d_weight), r_ct,
-                    f"mini-batched scaled ratio {edge}", truth_fn=plain_ratio, plain_fn=plain_ratio)
-
+        assert_contract(
+            lambda r, x, w: recurrence_inner._scaled_ratio(1, r, x, w),
+            (root, centered, weight), (d_root, d_centered, d_weight), r_ct,
+            f"mini-batched scaled ratio {edge}", truth_fn=plain_ratio, plain_fn=plain_ratio)
+        return
     x_in, b_in = normal_draw(14213, (2, 3, 4), (3, 4), scale=scale)
     dx_in, db_in = normal_draw(14214, (2, 3, 4), (3, 4), scale=scale)
 
