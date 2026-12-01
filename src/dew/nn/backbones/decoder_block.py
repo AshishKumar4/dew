@@ -653,6 +653,13 @@ past a rung that keeps nothing more of its layers' names than the next, never
 past a policy the ladder names."""
 
 
+RETIRED_RUNGS: Mapping[RematPolicy, RematPolicy] = {
+    REMAT_POLICIES['save_dot_except_mlp']: REMAT_POLICIES['save_dot_except_mlpwi']}
+"""Each rung an earlier `DECODER_REMAT` climbed to that this one does not hold, by the rung that took its
+place: a checkpoint's recorded climb to it restores it as itself (`decoder_recompute.restored`), so the run
+computes what the run it continues did, and climbs on from where its successor stands (`more`)."""
+
+
 def remat_record(remat: RematPolicy | None) -> JSON:
     """`remat` as a record stores it: a policy's name in `REMAT_POLICIES` if
     it has one, its two lists otherwise, and None for no remat."""
