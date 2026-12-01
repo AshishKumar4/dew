@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, UPDATE_SCOPE, WHOLE_LOGITS, RecomputeStatement
 from dew.training.live_buffers import LiveInterval
 from dew.training.memory import Held, LiveProfile, LiveSet
@@ -296,21 +297,27 @@ def test_a_heads_tile_holds_what_its_route_holds():
     assert traced_tile(scoring, (4096, 65536), fused=True, itemsize=4) is None
 
 
-def traced_tile(objective, whole: tuple[int, int], *, fused: bool, itemsize: int, stored=None) -> int | None:
-    """What `objective`'s head tiled at (1024, 8192) holds where its whole logits were `whole`, priced by the
-    product its head took where its loss last traced (`head_product`), over its model's own variables' shapes,
-    each as `stored` holds it where given."""
+def traced_product(objective, *, rows: int = 1, stored=None):
+    """The product `objective`'s head took as its loss traced over a batch of `rows` rows, over its model's
+    own variables' shapes, each as `stored` holds it where given (`head_products`, as a fit search's
+    lowering observes it)."""
     from dew.batch import TEXT_KEY
     from dew.objectives.base import Step
+    from dew.objectives.lm.chunked import head_products
 
     variables = jax.eval_shape(objective.model.init, jax.random.key(0), jnp.ones((1, 8), jnp.int32))
     if stored is not None:
         variables = jax.tree_util.tree_map_with_path(stored, variables)
-    batch = {TEXT_KEY: jnp.zeros((1, 9), jnp.int32)}
-    jax.eval_shape(lambda held: objective.loss(held, batch, Step(step=jnp.asarray(0), key=jax.random.key(1),
-                                                                 ema=None)), variables)
+    batch = {TEXT_KEY: jnp.zeros((rows, 9), jnp.int32)}
+    step = Step(step=jnp.asarray(0), key=jax.random.key(1), ema=None)
+    return head_products(lambda: jax.eval_shape(lambda held: objective.loss(held, batch, step), variables))[1]
+
+
+def traced_tile(objective, whole: tuple[int, int], *, fused: bool, itemsize: int, stored=None) -> int | None:
+    """What `objective`'s head tiled at (1024, 8192) holds where its whole logits were `whole`, priced by the
+    product its head took where its loss traced (`traced_product`)."""
     return objective.tiled_logits(whole, (1024, 8192), fused=fused, itemsize=itemsize,
-                                  product=objective.head_product)
+                                  product=traced_product(objective, stored=stored))
 
 
 @pytest.mark.parametrize(("outer", "inner", "parts"),
@@ -324,7 +331,7 @@ def test_a_wrapped_decoders_tile_is_priced_by_the_product_its_own_head_takes(out
     first was quoted none of them), and a decoder that states no compute dtype, its head's rows stored in
     bf16 and its states float32, on an H100 at JAX's default precision, holds them: its product takes the
     states' float32, exact (train 1578 F3: priced by the stored rows' bf16, the bf16 algorithm's, it was
-    quoted none of them)."""
+    quoted none of them), as the loss's trace took it (`head_products`)."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.kernels.generation import assumed
     from dew.nn.multimodal import MultimodalTransformer
@@ -352,6 +359,54 @@ def test_a_wrapped_decoders_tile_is_priced_by_the_product_its_own_head_takes(out
     with assumed("sm90"), jax.default_matmul_precision("default"):
         held = traced_tile(objective, (4096, 65536), fused=False, itemsize=4, stored=stored)
     assert held == (4 + parts) * 1024 * 4096
+
+
+class RoundedBelow(CausalTransformer):
+    """A user's decoder whose final states round to bf16 for a microbatch of `rounded_rows` rows or fewer, so
+    the product its head takes is its split's (`compute` stated by none)."""
+
+    rounded_rows: int = 0
+
+    def hidden_states(self, tokens, **kwargs):
+        states = super().hidden_states(tokens, **kwargs)
+        return states.astype(jnp.bfloat16) if states.shape[0] <= self.rounded_rows else states
+
+
+def test_each_profiles_tile_is_priced_by_the_product_its_own_trace_took():
+    """A search whose start's step was lowered at two splits of a batch of four rows, a decoder that states no
+    compute dtype and rounds its final states to bf16 for two rows or fewer (`RoundedBelow`), on an H100 at
+    JAX's default precision: the whole batch's trace took the exact float32 product, its tile priced with the
+    cotangent's bf16 parts (16 bytes a logit), the split of two's the bf16 algorithm, its tile none (4), each
+    profile's tile priced by its own split's product (`FitSearch.tiled`; train 1580: one product kept for
+    the search priced both by whichever traced last). A decoder past a nonlinear head transform scores its
+    exact logits, no table: its trace states no product and its tile is priced by none, as is a lowering
+    that states none."""
+    from types import SimpleNamespace
+
+    from test_miss_driven_rungs import scripted_search
+
+    from dew.nn.kernels.generation import assumed
+    from dew.objectives.lm import LMObjective
+
+    def objective(model):
+        return LMObjective(model, seq_len=8, head_chunks=16)
+
+    rounding = objective(RoundedBelow(vocab_size=65536, emb_features=8, num_layers=1, num_heads=1,
+                                      mlp_features=16, max_seq_len=8, rounded_rows=2))
+    transformed = objective(CausalTransformer(vocab_size=65536, emb_features=8, num_layers=1, num_heads=1,
+                                              mlp_features=16, max_seq_len=8, head_transform="gelu"))
+    with assumed("sm90"), jax.default_matmul_precision("default"):
+        whole, halves = (traced_product(rounding, rows=rows) for rows in (4, 2))
+        assert traced_product(transformed) is None
+    assert whole is jax.lax.Precision.HIGHEST and halves is jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+    search = scripted_search(lambda mine: [mine])
+    search.objective = rounding
+    at = search.rung()
+    for split, product in ((1, whole), (2, halves), (4, None)):
+        search.lowered[(split, at)] = SimpleNamespace(head_product=product)
+    held = [None if (tiled := search.tiled(search.lowered[(split, at)])) is None
+            else tiled((4096, 65536), (1024, 8192), fused=False, itemsize=4) for split in (1, 2, 4)]
+    assert held == [(4 + 12) * 1024 * 4096, 4 * 1024 * 4096, None]
 
 
 def test_a_compiles_residuals_are_read_by_its_backward_where_it_holds_them():
