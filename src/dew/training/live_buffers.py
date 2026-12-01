@@ -415,6 +415,26 @@ class Assignment:
         outer = self.instructions[inside[0]]
         return ran[(self.computation_of[outer.id], outer.name)]
 
+    def viewed_name(self, instruction) -> str | None:
+        """The checkpoint names the value `instruction` makes carries on the views of it that move no byte,
+        where its maker states none: a bitcast reading it, or the parameter a fusion or an async call binds it
+        to, which XLA names as the value it binds (a 4B step's projections, its Mosaic and cuBLAS calls'
+        outputs, named on the bitcasts and fused parameters reading them alone: read unnamed, a rung keeping
+        them priced to drop them). Every such name, joined: a value two views name otherwise is kept by a rung
+        keeping either (`RecomputeStatement.drops`), so its bytes are never credited to a rung dropping only
+        one of them; None where none names it."""
+        names: set[str] = set()
+        for reader, slot in self.readers().get(instruction.id, ()):
+            if reader.opcode == "bitcast":
+                view = reader
+            elif reader.opcode in ("fusion", "async-start"):
+                view = self.instructions[self.parameter(reader, slot)]
+            else:
+                continue
+            if found := view.frontend_attributes.map.get("checkpoint_name"):
+                names.update(found.split(","))
+        return ",".join(sorted(names)) or None
+
     def parameter(self, fusion, slot: int) -> int:
         """The id of `fusion`'s fused computation's parameter its operand `slot` binds, each computation's
         parameters indexed once and kept (`bound`)."""
@@ -455,6 +475,8 @@ class Assignment:
             named = getter.frontend_attributes.map.get("checkpoint_name")
         if not named and _names_output(made, within):
             named = made.frontend_attributes.map.get("checkpoint_name")
+        if not named and not index:
+            named = self.viewed_name(instruction)
         # A stack's op is the row its loop writes, which its rung's scope names, however the stack is
         # assigned (row 12463: read as the loop's or its initializer's, a scanned decoder's stacks lay in no
         # rung's scope, so no remat was priced to drop them; train 1474's P-F3).
