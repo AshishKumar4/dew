@@ -2,6 +2,7 @@
 on the CPU: the template's step-scaled walk, interpreted as an H100's, on par with the scaled blocks summed in
 XLA (check 1), from the float64 sum of the dequantized blocks (tests/blockwise_matrix.py's `truth`)."""
 
+import contextlib
 import functools
 
 import blockwise_matrix
@@ -509,13 +510,20 @@ def test_restored_blockwise_cublaslt_references_prepare_on_sm90(tmp_path, monkey
 
 @pytest.mark.parametrize("rows", [256, 384])
 def test_a_blockwise_chain_through_the_template_is_its_two_projections_apart(rows):
-    """An ungated MLP's two blockwise FP8 projections chained (`projections.blockwise_chain`), on an H100,
-    interpreted, through the template named: the down projection's rows quantized in the up projection's
-    epilogue and stored there (E4M3 codes and 1 x 128 scales `[hidden / 128, rows]`, transposed,
-    `quantized.reduced`), its value and every gradient bitwise the two projections apart with the
-    activation between them in XLA, as a recipe's run takes them today (row 8547); and the up projection's
-    launch the template's, its scales output in its form (`Hooks.out_forms`). 384 rows end in a share past
-    the last row tile's pair of 128 (its stores whole shares, the tensor's bound clipping them)."""
+    """`a_blockwise_chain_is_its_two_projections_apart`, interpreted as an H100's (its native run a GPU tier
+    cell, tests/test_gpu_gemm.py)."""
+    a_blockwise_chain_is_its_two_projections_apart(rows, interpret=True)
+
+
+def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool) -> None:
+    """An ungated MLP's two blockwise FP8 projections chained (`projections.blockwise_chain`) through the
+    template named, as an H100 runs them (interpreted on a CPU process): the down projection's rows quantized
+    in the up projection's epilogue and stored there (E4M3 codes and 1 x 128 scales `[hidden / 128, rows]`,
+    transposed, `quantized.reduced`), its value and every gradient bitwise the two projections apart with the
+    activation between them in XLA, as a recipe's run takes them today (row 8547): natively, gelu's multiply
+    and add each rounded as traced, none contracted into one (row 15029); and the up projection's launch the
+    template's, its scales output in its form (`Hooks.out_forms`). 384 rows end in a share past the last row
+    tile's pair of 128 (its stores whole shares, the tensor's bound clipping them)."""
     group_blocks = jnp.asarray([rows // 128], jnp.int32)
     rng = np.random.default_rng(8547)
     x = jnp.asarray(rng.normal(size=(rows, 256)), jnp.bfloat16)
@@ -525,16 +533,17 @@ def test_a_blockwise_chain_through_the_template_is_its_two_projections_apart(row
 
     def chained(x, up, down):
         return projections.blockwise_chain(x, up, down, jax.nn.gelu, out_dtype=jnp.bfloat16,
-                                           interpret_on_cpu=True)
+                                           interpret_on_cpu=interpret)
 
     def apart(x, up, down):
         hidden = projections.blockwise_fp8_projection(x, up, group_blocks, out_dtype=jnp.bfloat16,
-                                                      interpret_on_cpu=True)
+                                                      interpret_on_cpu=interpret)
         return projections.blockwise_fp8_projection(jax.nn.gelu(hidden).astype(jnp.bfloat16), down,
                                                     group_blocks, out_dtype=jnp.bfloat16,
-                                                    interpret_on_cpu=True)
+                                                    interpret_on_cpu=interpret)
 
-    with generation.assumed("sm90"), generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
+    assumed = generation.assumed("sm90") if interpret else contextlib.nullcontext()
+    with assumed, generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
         fused = jax.jit(with_gradients(chained))(x, up, down, cotangent)
         separate = jax.jit(with_gradients(apart))(x, up, down, cotangent)
     blockwise_matrix.assert_bitwise_leaves(("value", "d_x", "d_up", "d_down"), fused, separate)

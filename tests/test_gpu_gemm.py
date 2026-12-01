@@ -24,7 +24,9 @@ one process (`gpu_flow`), each cell its own file's property:
   are `bits.encoded` bit for bit on an H100 and an A100 (test_gemm_nvfp4; row 14105).
 - A delayed NVFP4 MLP's chain on a Blackwell, its up projection's block-scaled epilogue storing the down
   projection's rows as codes two a byte and transposed block scales, is bitwise its projections apart,
-  value and every gradient, gated and ungated (test_gemm_nvfp4_chain; rows 12721, 12743).
+  value and every gradient, gated and ungated (test_gemm_nvfp4_chain; rows 12721, 12743); and a blockwise
+  FP8 MLP's chain on an H100, its epilogue's gelu rounded as traced, none of its multiplies contracted into
+  an add (test_gemm_blockwise; rows 8547, 15029).
 - A grouped product whose producer gathers its rows from the tokens by a table (cp.async, row 1376) holds
   check 1 on an H100, plain and paired, the paired one's rows stored where a permutation says; a kernel
   gradient reading its tokens and its cotangent through tables is bitwise its gathered rows' on an H100;
@@ -513,6 +515,12 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                                 "k_major": k_major})
           for name, dtype in (("float32", jnp.float32), ("bfloat16", jnp.bfloat16))
           for k_major in (False, True)),
+        *(Cell(f"a blockwise FP8 chain is its two projections apart: {rows} rows",
+               functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
+                                 interpret=False), "sm90",
+               native={"launch": "blockwise fp8 chain", "epilogue": "codes and scales",
+                       "rows": "whole row tiles" if rows == 256 else "a partial last share"})
+          for rows in (256, 384)),
         *(Cell(f"a delayed NVFP4 chain is its projections apart: {'gated' if gated else 'ungated'}",
                functools.partial(gemm_nvfp4_chain.a_delayed_nvfp4_chain_is_its_projections_apart, gated,
                                  interpret=False),
