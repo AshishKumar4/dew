@@ -704,7 +704,7 @@ class _AsideLaunch:
     """A launch certified aside (`certifying_aside`): what `certified` read of it, each reporting scope it
     was taken in (`_reporting`; the first its queueing's, another for each scope that took it again, which
     its one replay's verdict is recorded in too, row 12007), and its replay's kernels to come once its call
-    was reached (`capture`)."""
+    was reached (`capture`), from a lowering the block reserved (`owned`) or another caller's it reads."""
     op: "KernelOp"
     arguments: "tokamax.BoundArguments"
     config: Hashable
@@ -713,6 +713,7 @@ class _AsideLaunch:
     stored: str | None
     reporting: list[tuple]
     kernels: Future | None = None
+    owned: bool = False
 
 
 @dataclasses.dataclass
@@ -814,9 +815,10 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
 
 
 def _withdrawn_captures(captured: Iterable[tuple[tuple, _AsideLaunch]]) -> None:
-    """Each of `captured` withdrawn where its lowering under way is its own (`lowerings.withdrawn`)."""
+    """Each of `captured` the block reserved withdrawn where it is still under way (`lowerings.withdrawn`),
+    another caller's left to it (Train 1572's review, F1: a duplicate compile of a lowering still running)."""
     for key, each in captured:
-        if each.kernels is not None:
+        if each.kernels is not None and each.owned:
             lowerings.withdrawn(key, each.kernels)
 
 
@@ -1433,7 +1435,7 @@ def capture(key: tuple, closed) -> None:
             return
         work = functools.partial(contextvars.copy_context().run, replayed_held)
         lowering, mine = lowerings.queued(key, work)
-        aside.pending[key] = dataclasses.replace(each, kernels=lowering.future)
+        aside.pending[key] = dataclasses.replace(each, kernels=lowering.future, owned=mine)
     if mine:
         aside.pool.submit(lowerings.ran, key, lowering)
 
