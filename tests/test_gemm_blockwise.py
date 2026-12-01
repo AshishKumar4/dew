@@ -516,15 +516,15 @@ def test_blockwise_fp8_named_mosaic_uninterpreted_dispatches_portable_on_cpu():
     np.testing.assert_array_equal(np.asarray(got_grad), np.asarray(ref_grad))
 
 
-def test_restored_blockwise_cublaslt_references_prepare_on_sm90(tmp_path, monkeypatch):
-    """Both restored blockwise FP8 cells (`blockwise_matrix.a_blockwise_fp8_product_is_on_par` and
-    `a_blockwise_kernel_gradient_is_on_par`) with cuBLASLt as `reference` prepare cleanly under a
-    compile-only sm90 GPU-tier prepare with zero unprepared sites (row 12062)."""
+def test_the_blockwise_product_gradient_and_gelu_chain_prepare_on_sm90(tmp_path, monkeypatch):
+    """The cuBLASLt product and gradient references and the GELU chain's recipe truth prepare together
+    for Hopper. The chain's two stated bf16 roundings leave its quantization and products in float64."""
     import pickle
 
     import generation_support
     import model_flows
     import tier_wire
+    from gpu_flow import Cell, run_cells
     from tier_wire import DEFERRED
     from truths_ahead import AT_RUN, HELD, SITE, UNPREPARED, prepared
 
@@ -535,12 +535,14 @@ def test_restored_blockwise_cublaslt_references_prepare_on_sm90(tmp_path, monkey
     with prepared(store, stamp="blockwise-12062", target=generation_support.node_target()):
         blockwise_matrix.a_blockwise_fp8_product_is_on_par(blockwise_matrix.CASES[0])
         a_blockwise_kernel_gradient_is_on_par(interpret=False)
+        run_cells([Cell("blockwise GELU chain", functools.partial(a_blockwise_chain_is_its_two_projections_apart,
+                                                                 256, interpret=False), "sm90")])
     for record in (UNPREPARED, AT_RUN, DEFERRED):
         assert not (store / record).exists(), (store / record).read_text()
     arm_sites = [pickle.loads((s.parent / HELD).read_bytes()) for s in store.rglob(SITE)]
     with_ref = [h for h in arm_sites
                 if any(k.startswith("dew ") for k in h) and any(k.startswith("reference ") for k in h)]
-    assert len(with_ref) == 2, [list(h.keys()) for h in arm_sites]
+    assert len(with_ref) == 3, [list(h.keys()) for h in arm_sites]
 
 
 @pytest.mark.parametrize("rows", [256, 384])
