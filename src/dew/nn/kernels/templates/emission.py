@@ -106,7 +106,9 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
               for at, var in enumerate(body.invars)]
     kernel = forms in _KERNEL_FORMS.values()
     architecture = generation.lowering_architecture() if kernel else None
-    shared = _Shared(forms, _Arrivals(), layouts(body) if kernel else {}, issued, cluster,
+    inferred = layouts(body) if kernel else None
+    root = inferred.root if inferred is not None else provenance.BodyLayouts({}, {})
+    shared = _Shared(forms, _Arrivals(), inferred, issued, cluster,
                      congruent=provenance.congruences(body) if kernel else {},
                      indexed=provenance.indexed(body, _ELEMENTWISE) if kernel else frozenset(),
                      control=None if architecture is None else architecture.control)
@@ -118,7 +120,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     def counted() -> list[Role]:
         roles = []
         for place in places:
-            counting = _Counting(place, shared)
+            counting = _Counting(place, shared, root)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
                               counting.peak, streamed=counting.streamed, proven=tuple(counting.proven)))
@@ -217,7 +219,7 @@ class _Shared:
 
     forms: Mapping | None
     arrivals: _Arrivals
-    laid: Mapping
+    layouts: provenance.Layouts | None
     issued: float = 1.0
     cluster: Mapping[str, int] = MappingProxyType({})
     congruent: Mapping = MappingProxyType({})
@@ -784,10 +786,11 @@ class _Counting:
     (`walks`), each scalar its indices' arithmetic decides held concretely; within `loops` loops where it
     starts (a conditional's branch, `cond`); what every count of its body shares `shared`'s (`_Shared`)."""
 
-    def __init__(self, places: Mapping[Hashable, int], shared: _Shared, *, loops: int = 0,
+    def __init__(self, places: Mapping[Hashable, int], shared: _Shared, scope: provenance.BodyLayouts, *,
+                 loops: int = 0,
                  lanes: int | None = None, hoisted: dict[tuple, Work] | None = None, sites: Sequence = (),
                  guaranteed: bool = True, issuing: bool | None = None, around: int = 0):
-        self.places, self.shared = places, shared
+        self.places, self.shared, self.scope = places, shared, scope
         # The registers a thread holds around the equation being counted: its enclosing bodies' values live
         # at it, its operands among them, held through the bodies it runs (`run`); the most it held at once
         # (`peak`); and how many of the next body's last inputs it allocates (`allocated`, a scope's refs),
@@ -945,7 +948,7 @@ class _Counting:
         last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
                 for atom in equation.invars if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
-        words = functools.partial(liveness.words, laid=self.shared.laid, threads=self.threads,
+        words = functools.partial(liveness.words, laid=self.scope.laid, threads=self.threads,
                                   indexed=self.shared.indexed)
         around = self.around
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
@@ -994,7 +997,7 @@ class _Counting:
             # them in place (`_in_place`).
             self.peak = max(self.peak, around + holding + made - handed_words
                             - _in_place(equation, {atom for atom in operands if owner(atom) in freed}, words,
-                                        self.shared.laid))
+                                        self.scope.laid))
             made_here = {variable for variable in equation.outvars
                          if last.get(variable, -1) > at and variable not in root and variable not in views}
             made_here |= views.released(dying, last, at)
@@ -1038,7 +1041,7 @@ class _Counting:
     def computed(self, equation) -> Work:
         """An arithmetic equation's work (`operation_work`), a reduction's beside it its exchange across the
         lanes its operand's layout spreads it over where its provenance names that layout (`_butterfly`)."""
-        layout = self.shared.laid.get(equation.invars[0]) if equation.primitive in _REDUCTIONS else None
+        layout = self.scope.laid.get(equation.invars[0]) if equation.primitive in _REDUCTIONS else None
         if isinstance(layout, fragments.TiledLayout):
             reduced = _laid_reduction(layout, equation.invars[0].aval, equation.params["axes"], self.threads,
                                       equation.primitive, generation.lowering_capability())
@@ -1217,7 +1220,7 @@ class _Counting:
         if ref.memory_space == gpu_core.SMEM:
             return Work(shared_bytes=_bytes(value))
         _, atoms, _ = params["args_tree"].unflatten(list(zip(equation.invars, values, strict=True)))
-        layout = self.shared.laid.get(equation.invars[-1])
+        layout = self.scope.laid.get(equation.invars[-1])
         view = _view(ref, atoms, self.residue)
         if layout is None or view is None:
             raise Unpriced(f"an atomic update of a {value.str_short()} into a view {transforms} of a "
@@ -1342,7 +1345,7 @@ class _Counting:
                 counter, start, stop, bound = ranged
                 inputs[len(consts) + counter] = ranges.Place(at, start, stop, parity, consulted=consulted)
                 inputs[len(consts) + bound] = stop
-            trial = _Counting(self.places, self.shared, loops=len(self.loops) + 1, lanes=self.lanes,
+            trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops) + 1, lanes=self.lanes,
                               hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
                               issuing=self.issuing, around=self.around)
             trial.handing = handing
@@ -1357,7 +1360,7 @@ class _Counting:
 
         # Its condition's accesses (a condition reading a buffer, `Emitted.touched`), its work none of a
         # trip's counted.
-        _Counting(self.places, self.shared, lanes=self.lanes, sites=self.sites,
+        _Counting(self.places, self.shared, self.scope, lanes=self.lanes, sites=self.sites,
                   issuing=self.issuing).run(params["cond_jaxpr"],
                                             [*held[:params["cond_nconsts"]], *([None] * carry)])
         # A trip whose count read nothing of its place (`ranges.Place.consulted`) is every trip: its count
@@ -1454,7 +1457,7 @@ class _Counting:
                     for var, held in zip(inner.invars, captured, strict=True)]
         for warp in range(count):
             # Each warp's static work its own (its instructions), its sites marked by its warp.
-            counted = _Counting({**self.places, name: warp}, self.shared, loops=len(self.loops),
+            counted = _Counting({**self.places, name: warp}, self.shared, self.scope, loops=len(self.loops),
                                 lanes=warp if isinstance(mesh, gpu_core.WarpMesh) else self.lanes,
                                 hoisted=self.hoisted, sites=[*self.sites, (name, warp)],
                                 guaranteed=self.guaranteed, issuing=self.issuing, around=self.around)
@@ -1500,9 +1503,13 @@ class _Counting:
         self.loops.append(_Loop())
         # Its carry its own registers every trip (`handed`).
         handing = self.handing
-        for _ in range(length):
+        scope = self.scope
+        scopes = (self.shared.layouts.trips(equation, scope) if self.shared.layouts is not None
+                  and provenance.unrolled(params) else itertools.repeat(scope, length))
+        for self.scope in scopes:
             self.handing = handing
             carried = self.run(body, [*consts, *carried, *([None] * len(xs))], static=static)[:len(carried)]
+        self.scope = scope
         if (control := self.shared.control) is not None and not provenance.unrolled(params):
             # Its back edges, a trip's branch each of its rolled trips (`Control.trip`): `unroll` trips a
             # rolled one, none where it unrolls whole.
@@ -1632,7 +1639,7 @@ class _Counting:
             # Inside a loop its arms' hoisted work leaves the loop with every trip's (shared); outside every
             # loop an arm's stays in the arm (its own), under the arms' envelope with the arm's other work.
             # An arm of a share's issue holds whether it issues (the idle arm first).
-            trial = _Counting(self.places, self.shared, loops=len(self.loops), lanes=self.lanes,
+            trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops), lanes=self.lanes,
                               hoisted=self.hoisted if self.loops else {}, sites=self.sites, guaranteed=False,
                               issuing=bool(arm) if index is _ISSUED else self.issuing, around=self.around)
             trial.run(branch, operands, static=given[1:])
@@ -1860,7 +1867,7 @@ def _software_division(operands: tuple, target: generation.GpuTarget, forms: str
     return counted.fixed + sum(counted.walks, Work())
 
 
-def layouts(jaxpr) -> dict:
+def layouts(jaxpr) -> provenance.Layouts:
     """Each array value of a Mosaic GPU kernel's body whose register layout its provenance names
     (`provenance.layouts`), its elementwise operations and reductions the count's."""
     return provenance.layouts(jaxpr, _ELEMENTWISE, _REDUCTIONS)
