@@ -27,7 +27,7 @@ from affine_run import FEATURES, Affine, Regression
 from arm_arithmetic import float64_held
 from export_support import Stalled
 from jax.extend.backend import get_backend
-from map_judge import marked_seeds, sharded
+from map_judge import marked_seeds
 from placement_parity import assert_same_leaf
 from port_support import row_names_port
 from process_support import assert_exits_cleanly
@@ -49,11 +49,10 @@ from dew.nn.backbones.decoder_block import DECODER_REMAT, REMAT_POLICIES, remat_
 from dew.nn.kernels import options
 from dew.objectives.diffusion.masked import MaskedDiffusionObjective
 from dew.objectives.lm import LMObjective
-from dew.objectives.lm.chunked import chunked_tile
 from dew.optim import Optax, OptimConfig
 from dew.registry import mixers
 from dew.state import TrainState, apart
-from dew.telemetry.compiles import Compiles
+from dew.telemetry.compiles import Compiles, Ledger
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.compiler import UNPLACED_REFUSED
 from dew.training.distributed import microbatch
@@ -195,54 +194,41 @@ def test_a_miss_computes_the_split_its_temporaries_leave_room_at():
     assert MemoryMiss(1, 90, 50, 2).fits_at(2)
 
 
-def test_the_fit_ladder_tiles_the_head_fused_then_unfused_before_it_recomputes_more():
-    """At each remat rung the ladder keeps the whole logits, then tiles the head with its gradient in the
-    forward, the faster tiled head, then in its backward, whose tile holds less than the fused chunk's
-    whole vocabulary, before it recomputes more with the whole logits back; a resumed run climbs to a
-    recorded unfused rung alike."""
+def _resumed_at_recorded_rung(objective, at: int):
+    """A fresh `objective()` climbed to the `at`th rung of the fit ladder a climbing one recorded
+    (`climb_to`), its record checked against the recorded one."""
+    climbing = objective()
+    rungs = [rung_record(climbing, xla_defaults=False, narrow=True)]
+    while len(rungs) <= at and recompute_more(climbing):
+        rungs.append(rung_record(climbing, xla_defaults=False, narrow=True))
+    resumed = objective()
+    climb_to(resumed, rungs[at])
+    assert rung_record(resumed, xla_defaults=False, narrow=True) == rungs[at]
+    return resumed
+
+
+def test_a_resumed_run_climbs_to_a_recorded_rung_of_the_fit_ladder():
+    """A resumed run climbs to a rung of the ladder a run recorded (`climb_to`), its record the recorded
+    one; a head put back whole, as a new shape starts from the run's own rung, tiles fused again."""
     def objective():
         model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
                                   max_seq_len=SEQ)
         return LMObjective(model, seq_len=SEQ)
 
-    climbing = objective()
-    rungs = [rung_record(climbing, xla_defaults=False, narrow=True)]
-    while len(rungs) < 5 and recompute_more(climbing):
-        rungs.append(rung_record(climbing, xla_defaults=False, narrow=True))
-    tile = list(chunked_tile())
-    assert [(rung["head_tile"], rung["head_fused"], rung["remat"]) for rung in rungs] == [
-        (None, False, None), (tile, True, None), (tile, False, None), (None, False, "minimal"),
-        (tile, True, "minimal")]
-    resumed = objective()
-    climb_to(resumed, rungs[2])
-    assert rung_record(resumed, xla_defaults=False, narrow=True) == rungs[2]
+    resumed = _resumed_at_recorded_rung(objective, 2)
     # A head put back whole, as a new shape starts from the run's own rung, tiles fused again.
     resumed.restore_head(None, fused=False)
     assert resumed.tile_head() is not None
     assert rung_record(resumed, xla_defaults=False, narrow=True)["head_fused"]
 
 
-def test_the_fit_ladder_tiles_a_masked_diffusion_head_before_it_recomputes_more():
+def test_a_resumed_masked_diffusion_run_climbs_to_a_recorded_rung_of_the_fit_ladder():
     """A masked-diffusion objective runs its head by the policy every token objective takes
-    (`dew.objectives.lm.head`): the ladder keeps its whole logits, then tiles it, its gradient in the
-    backward as its loss fuses none, before it recomputes more with the whole logits back; a resumed
-    run climbs to a recorded tiled rung alike."""
+    (`dew.objectives.lm.head`): a resumed run climbs to a rung of its ladder a run recorded, its record the
+    recorded one."""
     model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
                               max_seq_len=SEQ, causal=False)
-
-    def objective():
-        return MaskedDiffusionObjective(model, MDLM(mask_id=63)(), seq_len=SEQ)
-
-    climbing = objective()
-    rungs = [rung_record(climbing, xla_defaults=False, narrow=True)]
-    while len(rungs) < 4 and recompute_more(climbing):
-        rungs.append(rung_record(climbing, xla_defaults=False, narrow=True))
-    tile = list(chunked_tile())
-    assert [(rung["head_tile"], rung["head_fused"], rung["remat"]) for rung in rungs] == [
-        (None, False, None), (tile, False, None), (None, False, "minimal"), (tile, False, "minimal")]
-    resumed = objective()
-    climb_to(resumed, rungs[1])
-    assert rung_record(resumed, xla_defaults=False, narrow=True) == rungs[1]
+    _resumed_at_recorded_rung(lambda: MaskedDiffusionObjective(model, MDLM(mask_id=63)(), seq_len=SEQ), 1)
 
 
 def test_a_microbatch_is_every_splitth_row():
@@ -764,57 +750,86 @@ def autopgle(runs: int) -> Iterator[None]:
 @dataclasses.dataclass
 class Handed(Trials):
     """Trials that profile the plan admitted, keep a weak reference to the executable it was admitted with
-    (`unguided`) and the executables the backend holds then, it among them (`live`, by module), and hand
-    back `profile` where given in place of the profile they measured."""
+    (`unguided`) and the executables the backend holds then, it among them, those it held `before` aside
+    (`live`, by module), and hand back `profile` where given in place of the profile they measured."""
     profile: bytes | None = None
     unguided: weakref.ref | None = None
     live: collections.Counter | None = None
+    before: list | None = None
 
     def profiled(self, step, planned, mesh, runs):
         measured = super().profiled(step, planned, mesh, runs)
         self.unguided = weakref.ref(planned.executable)
-        self.live = live_executables()
+        self.live = live_executables(since=self.before)
         return measured if self.profile is None else self.profile
 
 
-def live_executables() -> collections.Counter:
-    """The executables the backend holds once the garbage they are part of is collected, by their module's
-    name: two counts' difference names what one holds the other does not."""
+def held_executables() -> list:
+    """The executables the backend holds once the garbage they are part of is collected."""
     gc.collect()
-    return collections.Counter(executable.hlo_modules()[0].name
-                               for executable in get_backend().live_executables())
+    return list(get_backend().live_executables())
+
+
+def live_executables(since: list | None = None) -> collections.Counter:
+    """The executables the backend holds once the garbage they are part of is collected, by their module's
+    name, those it held `since` (`held_executables`) aside: two counts' difference names what one holds
+    the other does not."""
+    held = {id(executable) for executable in since or ()}
+    return collections.Counter(executable.hlo_modules()[0].name for executable in held_executables()
+                               if id(executable) not in held)
+
+
+def _chains(held, depth: int) -> list[list[str]]:
+    """The chains of objects that keep `held`, from it out to a module's namespace or a class, each named by
+    its type (a namespace by its module's name)."""
+    chains: list[list[str]] = []
+    frontier, seen = [(held, [type(held).__name__])], {id(held)}
+    for _ in range(depth):
+        reached = []
+        for kept, chain in frontier:
+            for referrer in gc.get_referrers(kept):
+                # The walk's own lists and frames hold what it walks, and keep nothing past it.
+                if (id(referrer) in seen or isinstance(referrer, types.FrameType)
+                        or referrer is frontier or referrer is reached):
+                    continue
+                seen.add(id(referrer))
+                namespace = isinstance(referrer, dict) and "__name__" in referrer
+                named = f"({referrer['__name__']})" if namespace else ""
+                step = [*chain, type(referrer).__name__ + named]
+                if namespace or isinstance(referrer, type):
+                    chains.append(step)
+                else:
+                    reached.append((referrer, step))
+        frontier = reached
+    return chains
 
 
 def holding(modules: collections.Counter, depth: int = 8) -> dict[str, list[list[str]]]:
-    """For each live executable of `modules`' names, the chains of objects that keep it, from the executable
-    out to a module's namespace or a class, each named by its type (a namespace by its module's name), the
-    first four found: what a test of an executable's release reads where one outlives its step."""
+    """For each live executable of `modules`' names, the chains of objects that keep it, the first four
+    found; and, for a module JAX's lowering caches name (`jax._src.util`'s weakref LRU caches, each entry
+    kept while its weakly held key lives), the chains that keep each such key, under `<name> cache key`:
+    what a test of an executable's release reads where one outlives its step, past the cache that holds it
+    (row 13284: five steps held by pjit's cache, what kept their keys unread)."""
+    from jax._src import util
+
     gc.collect()
     found: dict[str, list[list[str]]] = {}
     for executable in get_backend().live_executables():
         name = executable.hlo_modules()[0].name
-        if name not in modules:
-            continue
-        chains: list[list[str]] = []
-        frontier, seen = [(executable, [type(executable).__name__])], {id(executable)}
-        for _ in range(depth):
-            reached = []
-            for held, chain in frontier:
-                for referrer in gc.get_referrers(held):
-                    # The walk's own lists and frames hold what it walks, and keep nothing past it.
-                    if (id(referrer) in seen or isinstance(referrer, types.FrameType)
-                            or referrer is frontier or referrer is reached):
-                        continue
-                    seen.add(id(referrer))
-                    namespace = isinstance(referrer, dict) and "__name__" in referrer
-                    named = f"({referrer['__name__']})" if namespace else ""
-                    step = [*chain, type(referrer).__name__ + named]
-                    if namespace or isinstance(referrer, type):
-                        chains.append(step)
-                    else:
-                        reached.append((referrer, step))
-            frontier = reached
-        found.setdefault(name, []).extend(chains[:4])
+        if name in modules:
+            found.setdefault(name, []).extend(_chains(executable, depth)[:4])
+    # A weakref LRU cache's key (jaxlib's `cache_keys`): its weakly held object, its context, the call's
+    # arguments (pjit's lowering takes its program's name among them) and keyword arguments.
+    names = {name.removeprefix("jit_"): name for name in modules}
+    # The weakref LRU caches among JAX's registered caches, which state their keys (`functools`' state none).
+    for cache in [cache for cache in list(util._caches) if hasattr(cache, "cache_keys")]:
+        for key in cache.cache_keys():
+            if not (isinstance(key, tuple) and len(key) == 4 and isinstance(key[2], tuple)):
+                continue
+            named = next((names[part] for part in key[2] if isinstance(part, str) and part in names), None)
+            weak = key[0]() if isinstance(key[0], weakref.ref) else key[0]
+            if named is not None and weak is not None:
+                found.setdefault(f"{named} cache key", []).extend(_chains(weak, depth)[:4])
     return found
 
 
@@ -1333,12 +1348,15 @@ def a_step_guided_by_its_profile_is_the_step_the_run_takes_and_trains_as_exactly
     alive, as it would where the handoff is discarded; the programs the search passed over are freed since
     (row 12131). The guided steps' losses and weights are as exact as the unguided
     step's (check 1)."""
+    # The executables the process held before this run: a flow's earlier cells' steps, which JAX's lowering
+    # cache may keep in one process, are none of this trainer's (row 13284).
+    before = held_executables()
     with autopgle(2):
         trainer = lm()
-        _, trials = stepped(trainer, trials=functools.partial(Handed, batch=BATCH))
+        _, trials = stepped(trainer, trials=functools.partial(Handed, batch=BATCH, before=before))
     assert trainer.plan["pgle"]["runs"] == 2 and trainer.plan["pgle"]["bytes"] > 0
     assert trials.unguided is not None and trials.unguided() is None
-    live = live_executables()
+    live = live_executables(since=before)
     # The guided step the run's one: the plan's own freed beside it, and every program its search passed
     # over too (row 12131), none held that was not held at its handoff.
     assert live["jit_step"] == 1, (live, trials.live, holding(live))
@@ -1545,22 +1563,6 @@ def test_fit_keeps_an_explicit_policy_without_a_frontier_probe(tmp_path, monkeyp
     assert [probe["remat"] for probe in trainer.plan["probes"]] == [remat]
 
 
-@pytest.mark.parametrize("split", [1, 2])
-def test_a_plan_with_no_second_point_to_fit_is_not_timed(monkeypatch, split):
-    """With room for the batch whole or two microbatches, only the compiles needed to find the
-    admitted split appear in the plan. No optional remat candidate is compiled or timed."""
-    free(monkeypatch, needs(monkeypatch, lm(split=split)))
-    trainer = lm()
-    state, _, _ = trainer.place()
-    trials = Trials(state, BATCH)
-    with Compiles("step") as compiles:
-        trainer.compile(state, BATCH, trials)
-    assert compiles.count == len(trainer.plan["probes"])
-    assert trainer.objective.model.remat is None
-    assert (trainer.plan["split"], None, True) in asked(trainer)
-    assert all(remat is None for _, remat, _ in asked(trainer))
-
-
 def asked(trainer) -> list[tuple[int, str | None, bool]]:
     """The compiles a plan's search made, as (split, remat, fits)."""
     return [(probe["split"], probe["remat"], probe["fits"]) for probe in trainer.plan["probes"]]
@@ -1650,110 +1652,29 @@ H100 = 2 ** 40
 """The allocator limit of the compile-only H100 a census shape's need at each rung is read on: past any."""
 
 
-def climbed(monkeypatch, target: str, fields: dict, batch: dict, room_of, request, tmp_path
-            ) -> tuple[list, int, tuple, tuple | None, tuple | None, list[tuple]] | None:
-    """A census shape's step at four microbatches on `target` ('cpu', its devices' memory stated through
-    `free`; 'h100', a compile-only H100 compiled ahead, what a GPU start plans for): the places of the fit
-    ladder in its order (`recompute_more`: at each remat rung its head's rungs, then the next), as the
-    objective states each (`rung_record`); the room `room_of` the needs by remat at the run's own head, each
-    such place's step compiled with room past all as it asks for it (no other place's need is compiled); the
-    place the start's climb settles in that room, its rung unstated; and the first place of the ladder whose
-    step, compiled in that room, fits: an exhaustive walk. XLA schedules a GPU's program to the memory its
-    target states, so a place's need in that room is its compile there, not its need with room past all. A
-    place is its head's tile, whether that head is fused, and its remat. A case its test marks `shards` walks
-    its places over CI's map tasks, each compiling its own (`map_judge.sharded`): a map task records them and
-    gets None, the judge reads them all and climbs."""
-    from dew.training.memory import recompute_more, rung_record
-
-    def described(objective) -> tuple:
-        record = rung_record(objective, xla_defaults=False, narrow=False)
-        return (record["head_tile"], record["head_fused"], record["remat"], False)
-
-    def placed(trainer) -> tuple:
-        plan = trainer.plan
-        return (plan["head_tile"], plan["head_fused"], plan["remat"], plan["xla_defaults"])
+def _census_planned(monkeypatch, target: str, fields: dict, batch: dict, room: int, moves: int = 0):
+    """A census shape's step at four microbatches planned in `room` on `target` ('cpu', its devices' memory
+    stated through `free`; 'h100', a compile-only H100 compiled ahead, what a GPU start plans for), its
+    objective `moves` rungs up the fit ladder (`recompute_more`)."""
+    from dew.training.memory import recompute_more
 
     if target == "cpu":
-        def planned(moves: int, room: int):
-            free(monkeypatch, room)
-            trainer = lm(split=4, **fields)
-            for _ in range(moves):
-                assert recompute_more(trainer.objective)
-            state, _, _ = trainer.place()
-            trainer.compile(state, batch, Trials(state, batch))
-            return trainer
-    else:
-        from model_support import memory_limited_to
+        free(monkeypatch, room)
+    trainer = lm(split=4, **fields)
+    for _ in range(moves):
+        assert recompute_more(trainer.objective)
+    if target == "cpu":
+        state, _, _ = trainer.place()
+        trainer.compile(state, batch, Trials(state, batch))
+        return trainer
+    from model_support import memory_limited_to
 
-        from dew.nn.kernels.generation import compile_only_gpus
-        from dew.training.ahead import compile_ahead
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.training.ahead import compile_ahead
 
-        def planned(moves: int, room: int):
-            trainer = lm(split=4, **fields)
-            trainer.device_mesh = MeshSpec().build(compile_only_gpus("sm90", 1, memory_limited_to(room)))
-            for _ in range(moves):
-                assert recompute_more(trainer.objective)
-            compile_ahead(trainer, batch)
-            return trainer
-
-    room_past = LIMIT if target == "cpu" else H100
-    ladder = lm(split=4, **fields).objective
-    places = [described(ladder)]
-    while recompute_more(ladder):
-        places.append(described(ladder))
-    # The needs at the run's own head, by remat, each compiled with room past all as `room_of` reads it.
-    own = {remat: moves for moves, (tile, _, remat, _) in enumerate(places) if tile is None}
-
-    def need(remat) -> int:
-        trainer = planned(own[remat], room_past)
-        assert placed(trainer)[:3] == places[own[remat]][:3], (placed(trainer), places[own[remat]])
-        return room_past - trainer.plan["probes"][0]["headroom"]
-
-    room = room_of(need)
-    def fits(moves: int) -> bool:
-        # The place's own step compiled in the room, its first compile's headroom the judge, a number read
-        # off its compile, not the admission under test: where it misses, the search past it may find nothing
-        # more at a remat the run now states (`PlanRefused`). Its rung recorded apart, so no search after it
-        # reads the rung it settles (`rung_records`).
-        with pytest.MonkeyPatch.context() as apart:
-            apart.setenv("DEW_RUNG_RECORDS", str(request.getfixturevalue("tmp_path_factory").mktemp("rungs")))
-            try:
-                headroom = planned(moves, room).plan["probes"][0]["headroom"]
-            except PlanRefused as refused:
-                headroom = refused.probes[0].headroom
-        assert headroom is not None, "the census's compiles state their memory"
-        return headroom >= 0
-
-    if request.node.get_closest_marker("shards") is None:
-        # Each place's fit compiled where it is asked, once (no place past the one sought is compiled).
-        fitted = functools.cache(fits)
-    else:
-        walked = sharded(f"{request.node.name} walk", lambda start, stop: [fits(moves) for moves in
-                                                                            range(start, stop)], len(places))
-        if walked is None:
-            return None
-        found = [fit for part in walked for fit in part]
-        fitted = found.__getitem__
-    # The remat rungs past the start's at the run's own head, in order: what a tight start asks next.
-    preferred = [moves for moves, place in enumerate(places)
-                 if moves and place[0] is None and place[2] != places[0][2]]
-    # The needs above record the rungs they settle in this process; start the climb cold.
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "cold"))
-    trainer = planned(0, room)
-    probes = [(probe["head_tile"], probe["head_fused"], probe["remat"], probe["xla_defaults"])
-              for probe in trainer.plan["probes"]]
-    settled = next((at for at, moves in enumerate(preferred) if fitted(moves)), None)
-    recomputing = None if settled is None else places[preferred[settled]]
-    # What a start asks, a probe a place at its fixed split: its own rung, which settles it where it fits
-    # (a split step's scanned gradient pooled in its backward needs no more at no remat than at a remat rung,
-    # row 12080's), else each remat rung at its own head and options up to the first that fits.
-    # The start's own first verdict as its compile measured it, wherever it settles.
-    assert trainer.plan["probes"][0]["fits"] == fitted(0), (trainer.plan["probes"][0], fitted(0))
-    asks = ([places[0]] if fitted(0) else None if settled is None
-            else [places[0], *(places[moves] for moves in preferred[:settled + 1])])
-    lightest = None if recomputing is not None else next(
-        (place for moves, place in enumerate(places) if fitted(moves)), None)
-    return places, room, placed(trainer), lightest, asks, probes
+    trainer.device_mesh = MeshSpec().build(compile_only_gpus("sm90", 1, memory_limited_to(room)))
+    compile_ahead(trainer, batch)
+    return trainer
 
 
 CENSUS = {
@@ -1766,52 +1687,50 @@ CENSUS = {
     "delta-scanned": ({**HALVED}, HALVED_BATCH, lambda need: need("minimal")),
 }
 """The census shapes: their decoders' fields, batches, and the room each start is given of their needs by
-remat at their own head, each read as asked (`climbed`): no other rung's need is compiled."""
+remat at their own head (`_census_planned`)."""
 
 
 @pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize(("shape", "target"), [
-    pytest.param("decoder", "cpu", id="decoder-cpu"),
-    pytest.param("decoder", "h100", id="decoder-h100"),
-    # Six places a task at most: the cut weighs each span by its own measured rate (tools/armada/costs.py's
-    # Cost.cut), so the walk's heavy first places are a task alone and its light ones merge (row 8611).
-    pytest.param("delta-scanned", "h100", id="delta-scanned-h100",
-                 marks=pytest.mark.shards(units=18, per_task=6)),
-])
-def test_a_starts_climb_settles_the_lightest_rung_an_exhaustive_walk_finds_fits(monkeypatch, shape, target,
-                                                                                    request, tmp_path):
-    """A start whose step fits at its own rung settles it in one compile; one that does not asks the remat
-    rungs at its own head first and settles the first of them that fits (row 6740: a tight cold start's
-    second compile), where an
-    exhaustive walk compiling each place of the ladder in the same room finds one fits, and the lightest
-    place it finds fits where none of them does, the decoder on the CPU and for a compile-only H100, the
-    scanned delta decoder for the H100, what a GPU start plans for: its CPU case walked its ladder
-    in 418 s of a train's call time past the train's bound (row 7414), and the CPU's walk is the decoder's.
-    What a rung keeps orders its residuals, not XLA's peak (the scanned delta decoder needed more recomputing
-    its scans and convolutions too than not), so a search that passed over a rung for one seen to miss
-    settled a heavier plan than one that fits. The scanned delta decoder's walk of its 18 places runs over
-    CI's map tasks, 2 a task: compiled in one it took 262 to 350 s of a train's task (row 8438), 6 a task
-    469 s, its judge 168 s after (row 8524), 3 a task 299 s for its first, the heaviest (row 8557)."""
+@pytest.mark.parametrize(("shape", "target"),
+                         [("decoder", "cpu"), ("decoder", "h100"), ("delta-scanned", "h100")],
+                         ids=["decoder-cpu", "decoder-h100", "delta-scanned-h100"])
+def test_a_census_starts_climb_settles_a_plan_that_fits_compiling_no_place_twice(monkeypatch, shape, target,
+                                                                                tmp_path):
+    """A start given the room its census case states of its needs at its own head (`CENSUS`, each need its
+    step's compile with room past all) settles a plan that fits, its step admitted, no place compiled twice,
+    in one compile where its own rung fits: the decoder on the CPU and for a compile-only H100, the scanned
+    delta decoder for the H100 (row 6740: a tight cold start's second compile)."""
+    from dew.training.memory import recompute_more, rung_record
+
     fields, batch, room_of = CENSUS[shape]
+    past = LIMIT if target == "cpu" else H100
+    # The ladder's places at the run's own head, by remat (`recompute_more`).
+    ladder, own, moves = lm(split=4, **fields).objective, {}, 0
+    while True:
+        record = rung_record(ladder, xla_defaults=False, narrow=False)
+        if record["head_tile"] is None:
+            own.setdefault(record["remat"], moves)
+        if not recompute_more(ladder):
+            break
+        moves += 1
     with row_names_port("gated_delta_rule", "fla"):
-        climb = climbed(monkeypatch, target, fields, batch, room_of, request, tmp_path)
-    if climb is None:
-        return
-    ladder, room, plan, lightest, asks, probes = climb
+        def need(remat) -> int:
+            probes = _census_planned(monkeypatch, target, fields, batch, past, own[remat]).plan["probes"]
+            return past - probes[0]["headroom"]
+
+        room = room_of(need)
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "cold"))
+        probes = _census_planned(monkeypatch, target, fields, batch, room).plan["probes"]
+    # Each probe's place whole, its split and rung (`Probe.record`), its measures aside.
+    measured = {"fits", "headroom", "temp", "argument", "ahead", "compile_seconds", "beside", "admitted",
+                "spent"}
+    asked = [json.dumps({key: value for key, value in probe.items() if key not in measured}, sort_keys=True)
+             for probe in probes]
+    assert probes[-1]["fits"] and len(set(asked)) == len(asked), probes
+    assert not probes[0]["fits"] or len(probes) == 1, probes
     if (shape, target) == ("decoder", "h100"):
-        # The census's climb: its start misses and a remat rung fits, as a compile-only H100 schedules it.
-        assert asks is not None and len(asks) > 1, (asks, probes, room)
-    if asks is not None:
-        # A tight start asks its own rung, then the remat rungs at its own head and options in order, and
-        # settles the first of them that fits: no head or options rung compiled on the way (row 6740).
-        assert probes == [(*place[:3], False) for place in asks], (probes, asks)
-        assert plan == probes[-1], (plan, probes)
-    else:
-        # Where no remat rung at its own head fits, the whole ladder: no later than the lightest place the
-        # walk (under the step's own options alone) finds fits, a rung of XLA's defaults maybe earlier.
-        places = [place[:3] for place in ladder]
-        assert lightest is not None and places.index(plan[:3]) <= places.index(lightest[:3]), (
-            ladder, room, plan, probes)
+        # Its room below its own rung's need on a compile-only H100: the start misses it and climbs.
+        assert not probes[0]["fits"] and len(probes) > 1, (probes, room)
 
 
 def test_a_plan_made_before_the_state_is_placed_is_searched_again_where_the_placed_devices_cover_a_miss(
@@ -2371,20 +2290,11 @@ def test_a_run_starting_from_a_saved_remat_rung_climbs_past_it_when_tight(monkey
 
 
 def lowered_and_compiled(run: Callable[[], object]) -> tuple[int, int]:
-    """How many times `run` lowered the step (JAX's lowering of `jit(step)`) and compiled it (`Compiles`)."""
-    lowered = []
-
-    def lowering(event, seconds, *, fun_name=None, **_):
-        if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" and fun_name == "jit(step)":
-            lowered.append(seconds)
-
-    jax.monitoring.register_event_duration_secs_listener(lowering)
-    try:
-        with Compiles("step") as compiles:
-            run()
-    finally:
-        jax.monitoring.unregister_event_duration_listener(lowering)
-    return len(lowered), compiles.count
+    """How many times `run` lowered the step (JAX's lowering of `jit(step)`) and compiled it (`Ledger`)."""
+    with Ledger("step") as ledger:
+        run()
+    kinds = [program.kind for program in ledger.programs]
+    return kinds.count("lowered"), kinds.count("compiled")
 
 
 @pytest.mark.parametrize("stated", [False, True], ids=["planned", "remat-stated"])

@@ -745,6 +745,9 @@ def certifying_aside() -> Iterator[None]:
 def _aside_block() -> Iterator[Aside]:
     """A block certifying aside (`certifying_aside`) whose launches its caller settles (`_settled_aside`):
     its compiles' pool, each compile waited for as it ends."""
+    from dew.nn.kernels.options import pallas_backends_imported
+
+    pallas_backends_imported()
     with ThreadPoolExecutor(compile_threads(), thread_name_prefix="dew-certify") as pool:
         aside = Aside(pool)
         token = _ASIDE.set(aside)
@@ -2001,6 +2004,9 @@ def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOpt
     0.12.0.1.post54 (pyproject's pin), so programs one thread lowered in one context compile together."""
     if len(programs) < 2:
         return [attempted(*program) for program in programs]
+    from dew.nn.kernels.options import pallas_backends_imported
+
+    pallas_backends_imported()
     with ThreadPoolExecutor(min(len(programs), compile_threads()), thread_name_prefix="dew-compile") as pool:
         # Each in the submitting thread's context: the compile's target reads it (`for_devices`).
         return [each.result() for each in [pool.submit(contextvars.copy_context().run, attempted, *program)

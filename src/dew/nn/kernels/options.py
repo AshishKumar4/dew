@@ -14,6 +14,7 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+import importlib
 import json
 import logging
 import threading
@@ -334,6 +335,20 @@ class Compiling:
     """The facts its trace read (`_facts.recording`), a Dew program's."""
 
 
+@functools.cache
+def pallas_backends_imported() -> None:
+    """Import, once a process, every Pallas backend a Dew trace may lower to (`jax.experimental.pallas`'s
+    `mosaic_gpu`, `tpu` and `triton`), before its compile threads trace beside each other (`compiling`'s,
+    `report.attempts`' and a block certifying aside): each import adds its effects to JAX's global effect
+    sets, which a thread tracing a `cond` iterates, so a backend one thread imported lazily as another traced
+    raised `RuntimeError: Set changed size during iteration` (jax/_src/effects.py:123; a host step prepared
+    for GPUs, test_host_training, at 9002782fa). Not at import: `import dew.config` reads none of them (row
+    5556)."""
+    importlib.import_module("jax.experimental.pallas.mosaic_gpu")
+    importlib.import_module("jax.experimental.pallas.tpu")
+    importlib.import_module("jax.experimental.pallas.triton")
+
+
 def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     """`program` over these arguments (arrays or shapes) lowered here and its first compile begun in a
     daemon thread of its own (`report.attempted`: XLA's compile alone, which releases the GIL), so it
@@ -343,6 +358,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     compile ends, never through a compile XLA's exit tears down under it."""
     from dew.nn.kernels.templates import report
 
+    pallas_backends_imported()
     # Dew's program's trace beside the launches refused as it traced and the facts it read, by which its
     # begun lowering is taken (`_holds`).
     traced, refused, reads = (program._snapshot_trace(args, kwargs) if isinstance(program, OuterProgram)

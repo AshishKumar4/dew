@@ -32,6 +32,7 @@ from jax._src import core as jax_core
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
+from dew import _position
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
@@ -43,6 +44,7 @@ from dew.data.dataset import (
     DataPartition,
     Loader,
     PhasedStream,
+    Position,
     RampedStream,
     ReadsInProcess,
     StepPhases,
@@ -1504,7 +1506,7 @@ class Trainer(Generic[Loss, Effects]):
                     first_run(loss, run.current, self.memory, self.device_mesh)
                 run.loss = loss
                 assert run.train is not None
-                position = run.train.source_state if ahead is None else ahead
+                position = run.train.place if ahead is None else ahead
                 run.current, seen = run.current + 1, seen + 1
                 self._display.step(run.current)
                 counted_step(interval, run, self.objective.row_tokens, batch, device, flops, loss,
@@ -1578,7 +1580,7 @@ class Trainer(Generic[Loss, Effects]):
             # The first cleanup to fail, where the run itself did not, is the run's outcome.
             error = failure
         # The traceback of a failed run holds fit's frame and this one, and what these names point at.
-        run.source, run.train, run.taken = None, None, None
+        run.source, run.train, run.taken, run.start_compiling = None, None, None, None
         close = stop_trace = cleanups = unread = None
         run.other += time.perf_counter() - paused
         return reported_outcome(self, error, run)
@@ -1630,6 +1632,10 @@ class Trainer(Generic[Loss, Effects]):
             run.stop_control = checkpoints.control(start.resume)
         if checkpoints is None or start.resume is None:
             def placed(begun: Compiling | None = None) -> tuple[TrainState, Placement[TrainState]]:
+                # Its compile begun beside its plan, taken however it is placed (`_start_compiling`).
+                held, run.start_compiling = run.start_compiling, None
+                if begun is None and held is not None and held[0] is start:
+                    begun = held[1]
                 with attempting(begun):
                     return self._placed(start, positioned=False)[:2]
             return 0, None, placed, start.abstract, start
@@ -1777,7 +1783,12 @@ class Trainer(Generic[Loss, Effects]):
                     # a compile refuses it, before the state it would check is traced from that batch.
                     agreed_same("training batch layout", lambda: batch_layout(split_fields(placed_first)[0]))
                     with run.startup.phase("check", "checking the state fits"):
-                        self._fitting(abstract, placed_first)
+                        # A plan made over it validated the state (M-UB-4: checking again cost 1.2 s).
+                        if (held := self._compiler.unplaced_validation(planned_over(
+                                handed(placed_first, self._shape.examples), self._shape))) is not None:
+                            self.validation = held
+                        else:
+                            self._fitting(abstract, placed_first)
                     if fresh is not None:
                         begun = self._compiled_fresh(run, fresh, first, placed_first)
             elif position is not None:
@@ -1824,27 +1835,38 @@ class Trainer(Generic[Loss, Effects]):
         return state, shardings, False
 
     def _compiled_fresh(self, run: FitRun, fresh: Start, first: Batch, placed: Batch) -> Compiling | None:
-        """A fresh start's first step compiled over `placed`, its first batch's shapes, and its start's
-        program begun beside it in a thread of its own (`start_compiling`), the key lowered unplaced as the
-        start compiled ahead takes it: both once the whole state is checked, so a refused run compiles
-        neither. None where the step is not compiled here (one compiled ahead, a host-master's, a profile
-        guided run's), the start then compiling as it is placed. What can stop the run while the start's
-        program compiles is its step's planning, which runs beside it, the overlap the start is begun for (a
-        refusal of it, `PlanRefused` or `LayoutRefused`, a compile that fails, an interrupt); the process's
-        exit then waits, saying so, for the start's compile to end (`options.compiling`)."""
-        if self._compiler.ahead is not None or self.host_master or pgle_runs() or self.lower_for is not None:
+        """A fresh start's first step compiled over `placed`, its first batch's shapes, where the layout
+        choice planned none over them, its start's program compiling beside it (`_start_compiling`); None
+        where it is not compiled here (`_compiles_beside`). A refusal of its planning, a failed compile or an
+        interrupt stops the run as the start compiles; its exit then waits for it (`options.compiling`)."""
+        if not self._compiles_beside():
             return None
-        key = shapes_of(fresh.key)
-        begun = start_compiling(fresh.placing, fresh.initializer, key, fresh.abstract, fresh.shardings,
-                                mesh := self.device_mesh)
+        begun = self._start_compiling(run, fresh)
         self.phase_passes.at(first)
         with run.startup.phase("compile", "compiling the step"), run.held():
             # As the loop hands its step the batch, planned once: where the layout's choice did, not again.
-            batch = handed(placed, self._shape.examples)
-            if run.searched != planned_over(batch, self._shape):
+            if run.searched != planned_over(batch := handed(placed, self._shape.examples), self._shape):
                 self._planned_unplaced(run, fresh, batch)
+            mesh = self.device_mesh
             self._compiler.refuse_unplaced(run.searched, lambda: fresh.freed(mesh), mesh, begun)
         return begun
+
+    def _start_compiling(self, run: FitRun, start: Start) -> Compiling | None:
+        """`start`'s program compiling in a thread of its own (`start_compiling`), begun once a fit, by the
+        layout choice beside its plan (`streaming.laid_start`) or as its first step compiles, taken by its
+        placement; None where it is not compiled beside (`_compiles_beside`) or its executable is held."""
+        if not self._compiles_beside():
+            return None
+        if run.start_compiling is None or run.start_compiling[0] is not start:
+            begun = start_compiling(start.placing, start.initializer, shapes_of(start.key), start.abstract,
+                                    start.shardings, self.device_mesh)
+            run.start_compiling = start, begun
+        return run.start_compiling[1]
+
+    def _compiles_beside(self) -> bool:
+        """Whether a start compiles beside its plan: none ahead, host-mastered, guided or retargeted."""
+        return not (self._compiler.ahead is not None or self.host_master or pgle_runs()
+                    or self.lower_for is not None)
 
     def _whole_validated(self, state: TrainState, batch: Batch, split: int) -> Validation:
         """`Layout.validate` of the whole state the run's steps keep between them reading `batch`'s
@@ -1874,7 +1896,7 @@ class Trainer(Generic[Loss, Effects]):
 
     @staticmethod
     def _source_opened(plan: FitPlan, run: FitRun, partition: DataPartition, position: bytes | None
-                       ) -> tuple[Iterator[Batch], tuple[Batch, object] | None]:
+                       ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
         """The training stream of `partition`'s share the run reads, and the first batch it read already
         with the stream's position after it (`FitRun.primed`, the start's read for its input's shape), where
         the run reads its stream from its beginning: that stream, handed on; else a stream opened now, the
@@ -1895,7 +1917,7 @@ class Trainer(Generic[Loss, Effects]):
         return plan.dataset.train(partition), None
 
     def _prefetched(self, plan: FitPlan, run: FitRun, source: Iterator[Batch], position: bytes | None,
-                    primed: tuple[Batch, object] | None = None) -> DevicePrefetchIterator:
+                    primed: tuple[Batch, Position | None] | None = None) -> DevicePrefetchIterator:
         """`source`'s batches placed ahead of the step by the prefetch worker, which restores it to
         `position` first, once a pool's processes agree their streams read the same records; a batch the
         start read already (`primed`, with the position after it) is its first."""
@@ -2060,7 +2082,7 @@ class Trainer(Generic[Loss, Effects]):
         return False, state
 
     def _cooled(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
-                shardings: Placement[TrainState], position: bytes | None,
+                shardings: Placement[TrainState], position: _position.Place,
                 pending: Pending) -> tuple[TrainState, bool]:
         """Train the cooldown branch `pending` from `state`, on the run's batches from its data `position`,
         by the run's own compiled steps at the rates its state holds times the branch's decay
@@ -2070,7 +2092,8 @@ class Trainer(Generic[Loss, Effects]):
         state, and whether a preemption cut the branch short: then it stays pending beside the
         checkpoints (`Checkpoints.cooldown`), and a resume from this step runs it first."""
         (steps, shape), checkpoints = resolved(pending, self.accumulation), self.checkpoints
-        if position is None:
+        # Its bytes, which the branch's stream and the run's again reopen from (`_position.stored`).
+        if (position := _position.stored(position)) is None:
             raise ValueError("a cooldown branch reads on from the run's data position, and this stream "
                              "keeps none")
         assert run.partition is not None and run.notice is not None
@@ -2085,15 +2108,12 @@ class Trainer(Generic[Loss, Effects]):
             run.train.close()
         branched = FitRun(run.started, run.startup, current=run.current, partition=run.partition,
                           reads=run.reads, compiled=run.compiled, passes=run.passes, marked=run.marked)
-        # The branch's own clock of committed tokens, from the run's, which a schedule's stages end at
-        # as the run's do (`_scheduled`), read off the devices where its steps may have reached what it
-        # reads next (`FitPlan.committed`); the stages it begins are its own, the run's kept as they were.
+        # The branch's own clock of committed tokens, from the run's (`_scheduled`, `FitPlan.committed`).
         counted = interval.branched()
         branched.clock = TokenClock(*counted.clocked(state.pending_tokens))
         starts = self._shape.stage_starts
         cooled, done, cut = state, 0, False
-        # A rollout run's branch draws its batches from the branch's own states (`rollout._branched`),
-        # named by the step it branches at, which a resume that runs it again branches at too.
+        # A rollout run's branch draws from its own states named by its step (`rollout._branched`).
         with _branched(self.rollout, f"cooldown-{run.current}"):
             branched.train = self._prefetched(plan, branched, plan.dataset.train(run.partition), position)
             try:

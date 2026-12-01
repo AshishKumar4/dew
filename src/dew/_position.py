@@ -183,6 +183,33 @@ class Ramped:
     records: int
 
 
+type Cursor = Global | Ramped
+"""A stream's place typed, as it stands after a batch (`dew.data.dataset.Cursored`): encoded only where a
+checkpoint stores it or a stream is restored to it (`stored`), not after every batch the stream reads."""
+
+type Place = bytes | Cursor | None
+"""A run's data position as its prefetch hands it on: a stream's bytes, its typed place, or none."""
+
+
+def encoded(place: Cursor) -> bytes:
+    """`place` as the bytes a checkpoint stores for it, either kind's (`encode`, `encode_ramped`)."""
+    return encode_ramped(place) if isinstance(place, Ramped) else encode(place)
+
+
+def stored(place: Place) -> bytes | None:
+    """`place` as the bytes a checkpoint stores and a stream restores (`encoded`), bytes and none as they
+    are: the one encoding of a run's typed place."""
+    return encoded(place) if isinstance(place, (Global, Ramped)) else place
+
+
+def global_of(place: bytes | Cursor) -> Global:
+    """The global place a run's place stands at: typed (`Cursor`) or read from its bytes, a ramp's over an
+    elastic read refused as `read` refuses one."""
+    if isinstance(place, Global):
+        return place
+    return read(encoded(place) if isinstance(place, Ramped) else place)
+
+
 def encode_ramped(place: Ramped) -> bytes:
     """`place` as the bytes a checkpoint stores for it."""
     return json.dumps({RAMPED: {"source": json.loads(place.source), "skip": place.skip,
