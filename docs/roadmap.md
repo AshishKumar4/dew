@@ -60,7 +60,6 @@ This page is generated from the maintainers' findings ledger as each change land
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
 - H-Net Cartesia presets and checkpoint interop. [12390]
-- Under the current JAX pin, XLA marks none of a remat'd block's recompute with HloInstruction.recomputed. [14609]
 
 ## Training and parallelism
 
