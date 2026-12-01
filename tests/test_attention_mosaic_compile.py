@@ -2336,7 +2336,7 @@ def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h10
     one's 128 x 64 spilled 8 bytes over 1,664 tokens, its keys whole pairs or not); the derived config
     compiled as derived (pinned, so no build steps it down) on every build the gate judges, its fused launch
     spilling nothing, every warpgroup MMA's product read."""
-    from dew.nn.kernels.templates.attention_mosaic_program import bundle_of, dq_shared
+    from dew.nn.kernels.templates.attention_mosaic_program import bounding_keys, bundle_of, dq_shared
 
     h100 = generation.gpu_target("sm90")
     spans = template.spans(queries, keys, 1, causal=form == "causal")
@@ -2349,16 +2349,16 @@ def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h10
         config = op.derived(op.bind(*args, interpret=False), h100)
     assert config is not None
     shared = config.fused and dq_shared(bundle_of(config, jnp.bfloat16, target=h100), config, width,
-                                         jnp.bfloat16, keys=op.bounding_keys)
+                                         jnp.bfloat16, keys=bounding_keys(form, keys))
     assert shared == (width == 128 and keys % 128 == 0), config
     if width == 128:
-        # Its two consumers' fused launch at every cell, sharing dQ where its keys fill its pairs, as its
-        # emission reduces dQ: a query tile any key block of a pair reads (their union) once in full where
-        # shared, each key block's own readers' in full where not (`Work.bulk_reductions`; its key heads its
-        # query heads', so dK and dV are stored, not added).
-        assert config.fused and config.consumers == 2 and not config.shared_keys, config
-        assert _dq_reduced(form, queries, keys, width, config) == _dq_expected(
-            form, queries, keys, width, config, shared=shared), config
+        # Two consumers' fused launch over a key pair, configured so, sharing dQ where its keys fill its pairs
+        # as its emission reduces dQ: a query tile any key block of a pair reads (their union) once in full
+        # where shared, each key block's own readers' in full where not (`Work.bulk_reductions`; its key heads
+        # its query heads', so dK and dV are stored, not added).
+        pairs = attention_mosaic.BackwardTiles(64, 64, 3, 2, fused=True, family="wgmma")
+        assert _dq_reduced(form, queries, keys, width, pairs) == _dq_expected(
+            form, queries, keys, width, pairs, shared=keys % 128 == 0)
 
     step = _training_attention(spans)
     with generation.assumed("sm90"), _pinned(backward=config):

@@ -1713,12 +1713,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
                          scale=self.scale, rounded=self.rounded)
 
-    @property
-    def bounding_keys(self) -> int | None:
-        """The call's keys where they bound its steps (a full or causal call's, `algebra.seen`), None for a
-        spans call's: the fused launch's admission of its consumers sharing dQ (`dq_shared`)."""
-        return bounding_keys(self.form, self.keys)
-
     def _spec(self, queries: int, keys: int, *, ids: bool, initial: bool,
               config: BackwardTiles) -> algebra.Forward:
         """Visibility and geometry spec shared by `_fwd` emission and `_scopes` VMEM planning."""
@@ -2141,7 +2135,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                                anchored=anchored, target=target)
                 return fused_staging(family, at, padded_width, query.dtype, stages, reduced=reduced,
                                      grouped=grouped, rounded=self.rounded, anchored=anchored,
-                                     target=target, keys=self.bounding_keys).streamed
+                                     target=target, keys=bounding_keys(self.form, self.keys)).streamed
 
             base_stats = streamed_at(config.stages)
             while want > config.stages and streamed_at(want) < min(3, base_stats):
@@ -2321,7 +2315,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 allocs = fused_staging(family, config, width, dtype, q_stages, reduced=reduced,
                                        grouped=query.shape[2] != key.shape[2], rounded=self.rounded,
                                        anchored=ba.arguments["drop"] is not None, target=target,
-                                       keys=self.bounding_keys).allocations
+                                       keys=bounding_keys(self.form, self.keys)).allocations
             launches = [(family, config, allocs, config.shared_keys or fused_reduces(family, reduced),
                          False, True)]
         else:
@@ -2389,7 +2383,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                            strict=True))
         return BackwardRegisters(query.dtype, query.shape[-1], value.shape[-1], self.accurate, params,
                                  self.score_slopes, drop is not None, config.queries_first, self.score_reads,
-                                 self.bounding_keys)
+                                 bounding_keys(self.form, self.keys))
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
         # A backward takes its ranking's first legal config, the assembler judging its registers and its
