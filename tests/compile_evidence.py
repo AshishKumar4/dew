@@ -12,11 +12,11 @@ or one that cannot reach it, assembles.
 """
 
 import base64
-import binascii
 import contextlib
 import functools
 import hashlib
 import json
+import re
 import os
 import subprocess
 from collections.abc import Callable
@@ -31,6 +31,8 @@ SCHEMA = 1
 """The form of a kept evidence's body: a change to it takes the next, so no reader reads another's."""
 PREFIX = f"{records.CACHE_PREFIX}/compile-evidence/"
 """Where the test cache keeps compile evidence, beside rows' records."""
+BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+"""A kept cubin's form, strict base64 (its length a multiple of four besides), which decodes without fail."""
 WRITE_TOKEN, READ_TOKEN = "DEW_XLA_CACHE_TOKEN", "DEW_XLA_CACHE_READ_TOKEN"
 """The test cache's tokens: a run that may write keeps what it makes; one that may only read reads."""
 
@@ -81,12 +83,9 @@ def _read(found: object) -> Evidence | None:
         return None
     if cubin is None:
         return Evidence(found["text"], None, None) if listing is None else None
-    if not isinstance(cubin, str):
+    if not (isinstance(cubin, str) and len(cubin) % 4 == 0 and BASE64.fullmatch(cubin)):
         return None
-    try:
-        return Evidence(found["text"], base64.b64decode(cubin, validate=True), listing)
-    except binascii.Error:
-        return None
+    return Evidence(found["text"], base64.b64decode(cubin, validate=True), listing)
 
 
 def evidence(stated_key: str, made: Callable[[], Evidence]) -> Evidence:
