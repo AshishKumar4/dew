@@ -2171,13 +2171,16 @@ def test_let_bound_stated_preserves_facts_order_precedence_and_symbols():
     """`program.stated` and `program.graphed` bind shared `Term` DAGs without changing extracted terms,
     reordering caller actions, overriding caller first-wins facts, or colliding with committed or pending
     graph symbols."""
-    from egglog import Vec, eq, function, i64, set_
+    from egglog import Vec, eq, function, i64, let, set_
 
     @function(merge=lambda old, _new: old)
     def held_slot() -> terms.Term: ...
 
     @function(egg_fn="$_t0", merge=lambda old, _new: old)
     def reserved_slot() -> terms.Term: ...
+
+    @function(egg_fn="$_t1", merge=lambda old, _new: old)
+    def committed_unary(index: i64) -> terms.Term: ...
 
     def diamond(x):
         a = x
@@ -2209,13 +2212,16 @@ def test_let_bound_stated_preserves_facts_order_precedence_and_symbols():
         expected_bundle = terms.Term.bundle(Vec[terms.Term](terms.Term.leaf(i64(0))))
         graph.check(eq(slot_bundle).to(expected_bundle))
         assert graph.lookup_function_value(algebra.rules.shape(roots[0])) is not None
-    # On an empty graph, caller actions win first-wins merges over region facts and pending explicit
-    # `egg_fn` names are reserved before binder let names are allocated.
+    # Caller actions win first-wins merges over region facts, and committed explicit `egg_fn` names,
+    # pending explicit `egg_fn` names, and pending `let(...)` names are all reserved before binding.
     with program.fresh_graph(algebra.rules.FACTS) as graph:
+        graph.register(set_(committed_unary(i64(0))).to(terms.Term.leaf(i64(0))))
         program.stated(
             graph, region,
             set_(algebra.rules.log2_bound(terms.Term.leaf(i64(0)))).to(i64(0)),
             set_(reserved_slot()).to(terms.Term.leaf(i64(0))),
+            let("_t2", i64(7)),
         )
         assert terms.integer(graph.extract(algebra.rules.log2_bound(terms.Term.leaf(i64(0))))) == 0
         graph.check(eq(reserved_slot()).to(terms.Term.leaf(i64(0))))
+        graph.check(eq(committed_unary(i64(0))).to(terms.Term.leaf(i64(0))))

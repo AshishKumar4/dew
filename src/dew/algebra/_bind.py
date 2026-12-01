@@ -1,11 +1,29 @@
-"""Bottom-up egglog `Term` DAG binding and cached atom helpers for `dew.algebra`."""
+"""Bottom-up egglog `Term` DAG binding and cached atom helpers for `dew.algebra`.
+
+Pinned egglog boundary (`pyproject.toml`: `egglog==14.0.0.post2` on Linux, `egglog==14.0.0` elsewhere;
+both pins expose the exact symbols below):
+- Public seams reused: `EGraph.register` (batched registration), `egglog.let` (batched let action),
+  `egglog.expr_parts` (expression declaration view), and `EGraph.__egg_decls__`.
+- Narrow internal seams retained because pinned `egglog` provides no batched `let` returning a depth-0
+  handle, no public `let_ref(name, sort)`, no current-graph API, no sort-agnostic `has_let` / fresh-name
+  allocator (`all_function_sizes` / `PrintSize` omit global lets; `check_bool` cannot probe arbitrary
+  sorts without raising), and no public explicit-`egg_name` view on `Declarations`:
+  1. `graph._egraph.eval_expr(bindings.Var(..., "$name"))` to probe live global let bindings without
+     mutating the graph or poisoning `save_egglog_string=True` transcripts;
+  2. `egglog.egraph_state._collect_explicit_backend_names` over committed and pending `Declarations`;
+  3. `RuntimeExpr.__from_values__` plus `egglog.declarations.{CallDecl, LetDecl, LetRefDecl,
+     TypedExprDecl, is_callable_decl_constructor}` (extending `dew.algebra.terms`'s existing seam) to
+     build depth-1 constructor calls and depth-0 `LetRefDecl` handles without `RuntimeFunction.__call__`.
+Retire this narrow seam once `egglog` exposes a public batched `let` returning handles with fresh-name
+allocation.
+"""
 
 from __future__ import annotations
 
 import functools
 from collections.abc import Hashable, Iterable
 
-from egglog import ActionLike, BaseExpr, EGraph, String, Vec, bindings, i64
+from egglog import Action, ActionLike, BaseExpr, EGraph, String, Vec, bindings, expr_parts, i64, let
 from egglog.declarations import (
     CallDecl,
     Declarations,
@@ -16,14 +34,13 @@ from egglog.declarations import (
     TypedExprDecl,
     is_callable_decl_constructor,
 )
-from egglog.egraph import Action, to_runtime_expr
 from egglog.egraph_state import _collect_explicit_backend_names
 from egglog.runtime import RuntimeClass, RuntimeExpr, RuntimeFunction
 
 from dew.algebra.terms import Term, declarations
 
 _TERM_DECLS = declarations(Term)
-_TERM_TYPE = to_runtime_expr(Term.leaf(i64(0))).__egg_typed_expr__.tp
+_TERM_TYPE = expr_parts(Term.leaf(i64(0))).tp
 _SPAN = bindings.RustSpan("dew.algebra._bind", 0, 0)
 
 
@@ -33,15 +50,15 @@ def callable_ref(callable_obj) -> Hashable | None:
         return callable_obj.__egg_ref__
     if isinstance(callable_obj, RuntimeClass):
         return InitRef(callable_obj.__egg_tp__.ident)
-    if isinstance(callable_obj, RuntimeExpr):
-        declared = callable_obj.__egg_typed_expr__.expr
+    if isinstance(callable_obj, BaseExpr):
+        declared = expr_parts(callable_obj).expr
         return declared.callable if isinstance(declared, CallDecl) else None
     return None
 
 
 def child_keys(term: BaseExpr) -> tuple[Hashable, ...]:
     """The keys (`key`) of `term`'s direct arguments, without constructing wrapper expressions."""
-    declared = to_runtime_expr(term).__egg_typed_expr__.expr
+    declared = expr_parts(term).expr
     return declared.args if isinstance(declared, CallDecl) else ()
 
 
@@ -69,12 +86,8 @@ def _reserve_name(occupied: set[str], name: str) -> None:
 
 
 def _occupied_names(graph: EGraph, pending: Iterable[ActionLike]) -> set[str]:
-    """Symbol names registered on `graph` or declared/bound by `pending` actions in the current batch."""
+    """Explicit backend names registered on `graph` or declared/bound by `pending` actions."""
     occupied: set[str] = set()
-    for output in graph._egraph.run_program(bindings.PrintSize(_SPAN, None)):
-        if isinstance(output, bindings.PrintAllFunctionsSize):
-            for fn_name, _ in output.sizes:
-                _reserve_name(occupied, fn_name)
     for backend_name in _collect_explicit_backend_names(graph.__egg_decls__):
         _reserve_name(occupied, backend_name)
     for entry in pending:
@@ -127,17 +140,16 @@ class Binder:
 
     def _ref_of(self, node: TypedExprDecl) -> TypedExprDecl | None:
         held = self.handles.get(node)
-        return None if held is None else to_runtime_expr(held).__egg_typed_expr__
+        return None if held is None else expr_parts(held)
 
     def bind(self, term: Term) -> Term:
         """Bind `term` and its `Term` constructor descendants, returning its depth-0 handle."""
-        runtime = to_runtime_expr(term)
-        root = runtime.__egg_typed_expr__
+        root = expr_parts(term)
         if (held := self.handles.get(root)) is not None:
             return held
         if not isinstance(root.expr, CallDecl):
             return term
-        decls = runtime.__egg_decls__
+        decls = declarations(term)
         rebuilt: dict[TypedExprDecl, TypedExprDecl] = {}
         stack: list[tuple[TypedExprDecl, bool]] = [(root, False)]
         while stack:
@@ -163,9 +175,9 @@ class Binder:
                 decls, decls.get_callable_decl(call.callable)
             ):
                 name = self._fresh_name()
-                ref_te = TypedExprDecl(node.tp, LetRefDecl(name))
-                self.actions.append(Action(decls, LetDecl(name, shallow_te)))
-                self.handles[node] = _as_term(_TERM_DECLS, ref_te)
+                shallow_term = term if shallow_te is root else _as_term(decls, shallow_te)
+                self.actions.append(let(name, shallow_term))
+                self.handles[node] = _as_term(_TERM_DECLS, TypedExprDecl(node.tp, LetRefDecl(name)))
             else:
                 rebuilt[node] = shallow_te
         if (held := self.handles.get(root)) is not None:
