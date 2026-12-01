@@ -168,6 +168,11 @@ def part_digests(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
     return {name: hashlib.sha256(part).hexdigest()[:16] for name, part in parts}
 
 
+UNRECORDED = "unrecorded"
+"""What a row's lookup that missed names as changed where its last run kept no parts to compare (`changed_parts`):
+no input, so no part's sole change (ci.py's `reusable`)."""
+
+
 def changed_parts(kept: Mapping[str, str] | None, now: Mapping[str, str]) -> list[str]:
     """Every part of `now` (parts' digests in their order, `part_digests`) whose digest is not the one a
     record `kept`, then every part `kept` holds that `now` lacks: what a row's lookup that missed found
@@ -175,7 +180,7 @@ def changed_parts(kept: Mapping[str, str] | None, now: Mapping[str, str]) -> lis
     each of them (2026-12-01: naming only the first in key order blamed the parts that sort first, `limit:`
     and `lookup:`, for rows other parts changed too). `["unrecorded"]` where the record kept none."""
     if kept is None:
-        return ["unrecorded"]
+        return [UNRECORDED]
     return [name for name, found in now.items() if kept.get(name) != found] + [
         name for name in kept if name not in now]
 
