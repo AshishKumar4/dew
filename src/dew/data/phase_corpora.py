@@ -94,14 +94,15 @@ def _order_keys(phases: Phases) -> Callable[[Pipeline], str]:
     saved key states with no object of the process. Taken once, where a later phase first asks (its first
     phase prepared, so a store it provisioned in place states its index for every copy, as a resume's does:
     taken before, a copy's facts were held without it and its plan moved on resuming; the review of train
-    1504's F5), and looked up by the store a chain reads, its name and its view (`_reading`), so a store a
-    later phase provisions keeps its key."""
+    1504's F5), and kept by each chain the phases wrote, which every reader of the order asks by (a store a
+    later phase provisions in place keeps its chain's key)."""
     @functools.cache
-    def keys() -> list[tuple[int, str, tuple[Stage, ...], str]]:
+    def keys() -> dict[int, str]:
         # By name, each content and view in the order the phases first read them, a view told from another
-        # by its steps' equivalence (`_same_view`), never by a description of them.
+        # by its steps' equivalence (`_same_view`), never by a description of them; each written chain's key
+        # kept by the chain itself, which the phases hold for the read (no key states it).
         stores: dict[str, list[tuple[str, tuple[Stage, ...]]]] = {}
-        held: list[tuple[int, str, tuple[Stage, ...], str]] = []
+        assigned: dict[int, str] = {}
         for pipeline in phases.pipelines:
             for chain in _corpora(pipeline):
                 name, view, content = _name(chain), _view(chain), _corpus_key(chain, local=True)
@@ -111,14 +112,12 @@ def _order_keys(phases: Phases) -> Callable[[Pipeline], str]:
                 if place is None:
                     place = len(contents)
                     contents.append((content, view))
-                held.append((_reading(chain), name, view,
-                             name if place == 0 else fingerprint({"name": name, "place": place})))
-        return held
+                assigned.setdefault(id(chain), name if place == 0 else fingerprint({"name": name,
+                                                                                    "place": place}))
+        return assigned
 
     def key(chain: Pipeline) -> str:
-        reading, name, view = _reading(chain), _name(chain), _view(chain)
-        return next(keyed for read, named, seen, keyed in keys()
-                    if read == reading and named == name and _same_view(seen, view))
+        return keys()[id(chain)]
 
     return key
 
@@ -159,11 +158,6 @@ def _moves(stage: Stage) -> bool:
             return (selection.start or 0) != 0 or (selection.step or 1) != 1
         case _:
             return _drops(stage)
-
-
-def _reading(chain: Pipeline) -> int:
-    """What a chain reads, by object in this process: its store; a concatenation, its own chain."""
-    return id(chain) if isinstance(chain.source, Combined) else id(chain.source)
 
 
 def _placing(chain: Pipeline) -> int:
