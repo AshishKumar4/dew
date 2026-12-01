@@ -1406,6 +1406,27 @@ def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1
                               checkpoints=Checkpoints(str(directory / "run"))))
 
 
+def test_runs_of_one_window_shape_build_its_empty_window_with_one_program(tmp_path, monkeypatch):
+    """Two runs of one model, split and window build their empty windows with one program
+    (`_windows._WINDOWS`), the second reading the first's, not one built, lowered and compiled aside each (a
+    drawn scenario's laid case: one for each of its 514 draws, 18 s of its 101)."""
+    from dew.training import _windows
+
+    built = []
+    owned = _windows.owned_program
+
+    def counted(function, **arguments):
+        built.append(function)
+        return owned(function, **arguments)
+
+    monkeypatch.setattr(_windows, "owned_program", counted)
+    monkeypatch.setattr(_windows, "_WINDOWS", collections.OrderedDict())
+    corpus = token_files(tmp_path)
+    for name in ("first", "second"):
+        windowed(tmp_path / name, 2, accumulation=2).fit(windows(corpus), steps=2)
+    assert len(built) == 1, len(built)
+
+
 def test_a_resumed_run_reads_its_batches_in_the_microbatches_its_checkpoint_trained_on(tmp_path):
     """A resumed run that leaves its split open takes the checkpoint's and trains bit for bit as the
     uninterrupted run. Saved at an update's end, where its checkpoint holds no window, it may state a finer
