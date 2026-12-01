@@ -1901,10 +1901,35 @@ def _decayed_terms(terms, exponent, *operands):
     # nonlinear rule, so JAX also transposes this reshard back to the original operand's cotangent type.
     inputs = (exponent, *operands)
     wide = work == jnp.float32 and any(_wide_partial(x) for x in inputs)
-    with jax.enable_x64() if wide else contextlib.nullcontext():
-        lane = jnp.float64 if wide else work
-        arrays = (sharding.resolved_sum(jnp.asarray(x).astype(lane)) for x in inputs)
-        return _decayed_products(terms, *arrays).astype(dtype)
+    if wide:
+        with jax.enable_x64():
+            arrays = map(_widened_sum, inputs)
+            found = float_bits.narrowed_float32(_decayed_products(terms, *arrays))
+            return found.astype(dtype)
+    arrays = (sharding.resolved_sum(jnp.asarray(x).astype(work)) for x in inputs)
+    return _decayed_products(terms, *arrays).astype(dtype)
+
+
+def _widened_sum(value):
+    """Keep the partial sum and cast in one linear map, with no partial tag on its result."""
+    if not sharding.holds_sum(value):
+        return float_bits.widened_exactly(value, jnp.float64)
+
+    from dew.nn.kernels import generation
+
+    source = jax.typeof(value)
+
+    def applied(_, moving):
+        with jax.enable_x64():
+            return sharding.resolved_sum(float_bits.widened_exactly(moving, jnp.float64))
+
+    def transposed(_, cotangent):
+        # Take the transpose of the collective with an ordinary FP32 value: the native transpose
+        # restores the dual tag. No shard_map transpose gets a float64 tile outside its x64 context.
+        returned = float_bits.narrowed_float32(cotangent).astype(source.dtype)
+        return jax.linear_transpose(sharding.resolved_sum, source)(returned)[0]
+
+    return generation.linear_map(applied, transposed, (), value, summed_first=True)
 
 
 def _wide_partial(value) -> bool:

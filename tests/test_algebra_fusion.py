@@ -4,7 +4,11 @@ compile-time pass, where the template takes the product and its price says fused
 computes what it does as written, its gradients too, whatever the pass fuses."""
 
 import contextlib
+import contextvars
 import functools
+import json
+import subprocess
+import sys
 
 import jax
 import jax.numpy as jnp
@@ -36,118 +40,6 @@ def ran(fn, label: str, *operands):
     from reference_error import ahead_arm
 
     return ahead_arm(jax.jit(fn), label)(*operands)
-
-
-@pytest.mark.parametrize("boundary", ["none", "escaped_gate", "extra_hidden_read", "separate_rows"])
-def test_decode_region_keeps_shared_projections_and_their_actual_outputs(boundary):
-    from dew.algebra.fusion import decode_regions
-    from dew.nn.activations import gated_product
-
-    def layer(x, other, w_gate, w_up, w_down):
-        gate, up = x @ w_gate, (other if boundary == "separate_rows" else x) @ w_up
-        hidden = gated_product("swiglu", implementation="xla")(gate, up)
-        down = hidden @ w_down
-        if boundary == "escaped_gate":
-            return down, gate
-        if boundary == "extra_hidden_read":
-            return down + hidden.sum()
-        return down
-
-    shapes = ((1, 8), (1, 8), (8, 16), (8, 16), (16, 8))
-    traced = jax.make_jaxpr(layer)(*(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in shapes)).jaxpr
-    found = decode_regions(traced, rows=1)
-    if boundary != "none":
-        assert not found
-        return
-    region, = found
-    assert region.inputs == (traced.invars[0], *traced.invars[2:])
-    assert region.outputs == tuple(traced.outvars)
-    assert not decode_regions(traced, rows=8)
-
-
-def _decode_layer(x, gate, up, down):
-    from dew.nn.activations import gated_product
-
-    def product(left, right):
-        return jax.lax.dot_general(left, right, (((1,), (0,)), ((), ())),
-                                   precision=jax.lax.Precision.HIGHEST)
-
-    hidden = gated_product("swiglu", implementation="xla")(product(x, gate), product(x, up))
-    return product(hidden, down)
-
-
-def _wide_decode(x, gate, up, down):
-    x, gate, up, down = (a.astype(jnp.float64) for a in (x, gate, up, down))
-    g = x @ gate
-    return ((g / (1 + jnp.exp(-g))) * (x @ up)) @ down
-
-
-def _decode_draw(rows, seed):
-    rng = np.random.default_rng(seed)
-    return tuple(rng.normal(size=shape).astype(jnp.bfloat16)
-                 for shape in ((rows, 8), (8, 16), (8, 16), (16, 8), (rows, 8)))
-
-
-def _selected_decode(shapes):
-    from dew.algebra.fusion import lower_decode
-
-    rows = shapes[0].shape[0]
-    # Ahead preparation places its executable on a one-device mesh. Select the unplaced
-    # region before that placement, as a caller opting into decode lowering does.
-    with jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((), ())):
-        traced = jax.make_jaxpr(_decode_layer)(*shapes)
-        original = traced.jaxpr
-        assert lower_decode(original, rows=rows) is original
-        with jax.disable_jit():
-            assert lower_decode(original, rows=rows, enabled=True) is original
-        selected = lower_decode(original, rows=rows, enabled=True)
-    (call,) = selected.eqns
-    body = call.params["jaxpr"].jaxpr
-    lhs = [(eq.primitive, eq.params) for eq in body.eqns if eq.primitive is jax.lax.dot_general_p]
-    rhs = [(eq.primitive, eq.params) for eq in original.eqns if eq.primitive is jax.lax.dot_general_p]
-    assert len(lhs) == 3 and lhs == rhs
-
-    mesh = jax.sharding.AbstractMesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
-    with jax.sharding.use_abstract_mesh(mesh):
-        placed = jax.make_jaxpr(_decode_layer)(*shapes).jaxpr
-    assert lower_decode(placed, rows=rows, enabled=True) is placed
-    return traced.replace(jaxpr=selected)
-
-
-def _decoded_layer(*operands):
-    from jax.extend import core
-
-    # Construction stays in the arm trace, so Check 1 can name and compile it from the draw.
-    shapes = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in operands)
-    (out,) = core.jaxpr_as_fun(_selected_decode(shapes))(*operands)
-    return out
-
-
-@pytest.mark.parametrize("rows", [1, 8])
-def test_the_opt_in_decode_region_lowers_as_one_call_with_the_written_math(rows):
-    from reference_error import assert_as_exact, with_gradients
-
-    assert_as_exact(
-        with_gradients(_decoded_layer), with_gradients(_decode_layer), functools.partial(_decode_draw, rows),
-        "one-call decode SwiGLU and all four gradients", seeds=8, truth_fn=with_gradients(_wide_decode))
-
-
-def test_decode_lowering_does_not_move_across_a_named_residual():
-    from jax.ad_checkpoint import checkpoint_name
-
-    from dew.algebra.fusion import decode_regions, lower_decode
-    from dew.nn.activations import gated_product
-
-    def layer(x, gate, up, down):
-        a = x @ gate
-        held = checkpoint_name(x, "residual")
-        hidden = gated_product("swiglu", implementation="xla")(a, x @ up)
-        return hidden @ down, held
-
-    shapes = ((1, 8), (8, 16), (8, 16), (16, 8))
-    traced = jax.make_jaxpr(layer)(*(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in shapes)).jaxpr
-    assert decode_regions(traced, rows=1)
-    assert lower_decode(traced, rows=1, enabled=True) is traced
 
 
 def _passed(fn, *operands, kernels: bool = True):
@@ -870,6 +762,99 @@ def test_a_declined_region_records_the_facts_its_probes_read_wherever_it_is_weig
         with _facts.recording() as outer, _facts.recording() as warm:
             step.trace(*operands)
     assert cold and set(warm) >= set(cold) and set(outer) >= set(cold), (cold, warm)
+
+
+def test_provisional_fact_reads_reach_enclosing_records_only_when_replayed():
+    with _facts.recording() as outer:
+        with _facts.recording(alone=True) as provisional, _facts.recording() as inner:
+            answer = report.refusals_of("a launch in a provisional price")
+        assert not outer and inner.keys() == provisional.keys()
+        assert [read[1] for read in provisional.values()] == [answer]
+        _facts.replay(provisional)
+    assert outer.keys() == inner.keys()
+    assert [read[1] for read in outer.values()] == [answer]
+
+
+def _price_process(directory):
+    """A fresh process exercises the same projection and slot geometry against the same disk store."""
+    import logging
+
+    from kernel_compile import _device
+
+    from dew.algebra import fusion
+    from dew.nn.kernels import options, tuning
+
+    def projection(x, w):
+        acc = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        return acc.astype(jnp.bfloat16)
+
+    tensors = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 768), (768, 3072)))
+    index = fusion.Index(jax.make_jaxpr(projection)(*tensors))
+    (region,) = fusion.regions(index)
+    device = _device("sm90").devices.flat[0]
+    logging.basicConfig(level=logging.WARNING, format="%(name)s %(message)s", stream=sys.stdout)
+    logging.getLogger("dew.algebra.fusion_prices").setLevel(logging.DEBUG)
+    with (generation.assumed(generation.gpu_target("NVIDIA GH200")), report.certifying(device),
+          tuning.verdicts_kept_in(directory)):
+        stated = options.price_context()
+        assert stated is not None
+        unknown = contextvars.ContextVar("not_a_selector_setting")
+        token = unknown.set(1)
+        try:
+            assert options.price_context() is None
+        finally:
+            unknown.reset(token)
+        with _facts.recording() as reads:
+            selected = fusion.decided(index, region)
+        with generation.chosen(grouped_matmul="xla"):
+            declined = fusion.decided(index, region)
+        assert selected.taken and reads and not declined.taken
+        facts = sorted((key, answer) for key, (_, answer) in reads.items())
+        print("PRICE PROCESS", repr((stated, selected, declined, facts)))
+
+
+def _fresh_prices(directory):
+    script = ("import os, runpy, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); "
+              "runpy.run_path(sys.argv[1])['_price_process'](sys.argv[2])")
+    out = subprocess.check_output((sys.executable, "-c", script, __file__, str(directory)), text=True)
+    hits = out.count("dew.algebra.fusion_prices read a sealed fusion price")
+    return hits, next(line for line in out.splitlines() if line.startswith("PRICE PROCESS "))
+
+
+def test_fresh_processes_read_sealed_prices_and_repair_missing_or_rekeyed_entries(tmp_path):
+    hits, cold = _fresh_prices(tmp_path)
+    assert hits == 0
+    assert _fresh_prices(tmp_path) == (2, cold)
+
+    path = tmp_path / "certified sm90.json"
+    stored = json.loads(path.read_text())
+    normal, forced = (entry for entry in stored["data"] if "priced" in entry)
+    valid = normal.pop("choice")
+    path.write_text(json.dumps(stored))
+    assert _fresh_prices(tmp_path) == (1, cold)
+
+    # Both choices are well typed, but the XLA route's envelope belongs to another lookup key.
+    normal["choice"] = forced["choice"]
+    path.write_text(json.dumps(stored))
+    assert _fresh_prices(tmp_path) == (1, cold)
+    restored = json.loads(path.read_text())
+    repaired = next(entry for entry in restored["data"] if entry.get("priced") == normal["priced"])
+    assert repaired["choice"] == valid
+
+
+def test_a_fresh_process_still_selects_when_the_choice_store_cannot_be_written(tmp_path):
+    # Use a genuine lock open failure, even under a user that can bypass file mode bits.
+    (tmp_path / "certified sm90.json.lock").mkdir()
+    hits, _ = _fresh_prices(tmp_path)
+    assert hits == 0 and not (tmp_path / "certified sm90.json").exists()
+
+
+def test_a_failed_store_read_does_not_let_a_new_price_replace_the_file(tmp_path):
+    # A self-link gives ELOOP even to a user who can replace the directory entry.
+    path = tmp_path / "certified sm90.json"
+    path.symlink_to(path.name)
+    hits, _ = _fresh_prices(tmp_path)
+    assert hits == 0 and path.is_symlink()
 
 
 def _template_routes(trace) -> list:

@@ -724,6 +724,33 @@ def test_the_exact_widening_and_narrowing_transpose_each_other_at_the_wider_widt
 
 
 @pytest.mark.mesh(devices=2)
+def test_an_exact_widening_transposes_a_float32_partial_sum_to_its_dual_placement():
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn.float_bits import widened_exactly
+    from dew.nn.sharding import resolved_sum
+
+    mesh = jax.make_mesh((2,), ('rows',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, P('rows'))
+
+    def value_and_grad(x, y):
+        def total(x):
+            partial = jnp.einsum('r,r->', x, y, out_sharding=P(unreduced={'rows'}))
+            return resolved_sum(widened_exactly(partial, jnp.float64))
+
+        value, pull = jax.vjp(total, x)
+        return value, pull(jnp.float64(2))[0]
+
+    with jax.set_mesh(mesh), jax.enable_x64():
+        x = jax.device_put(np.asarray([1, 2], np.float32), split)
+        y = jax.device_put(np.asarray([2, 4], np.float32), split)
+        value, dx = jax.jit(value_and_grad)(x, y)
+    assert value.dtype == jnp.float64 and dx.sharding.is_equivalent_to(split, 1)
+    np.testing.assert_equal(np.asarray(value), 10)
+    np.testing.assert_array_equal(dx, [4, 8])
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_float64_narrowing_runs_over_a_reduced_explicit_placement():
     """`float_bits.narrowed_float32` of a float64 operand an Explicit placement holds reduced over 'data'
     (each device a part of its sum), forward and its tangent, jitted: each device's part narrowed on its

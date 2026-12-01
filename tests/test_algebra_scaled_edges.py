@@ -845,30 +845,17 @@ def test_applied_preserves_single_rounding_under_gradual_underflow():
         assert int(got.view(np.uint32)) == 0x00000000
 
 
-def _unprotected_primitives(jaxpr):
-    """Primitives reachable from `jaxpr` recursing through all nested bodies except `Protected` spans
-    (preserving precision-transform barriers while checking that no window loop or barrier leaks out)."""
-    from dew.nn.derivatives import Protected, marked_call_p
-    from dew.nn.programs import bodies
-
-    seen = set()
-    stack = [jaxpr]
-    while stack:
-        body = stack.pop()
-        for eq in body.eqns:
-            seen.add(eq.primitive)
-            if eq.primitive is marked_call_p and isinstance(eq.params["kind"], Protected):
-                continue
-            stack.extend(bodies(eq))
-    return seen
-
-
 def test_singleton_ratios_emit_no_window_loop_and_hold_degenerate_values():
     """Any 1-state ratio (`means.finished`, `means.resumed`, 1-state `merged_output`, 1-state `merged_state`,
     and an arbitrary signed 1-state `ratios.Ratio`) lowers through `_streamed`'s general singleton path
     without a `while` loop anywhere or any unprotected window `optimization_barrier`, and matches float64
     truth at zero, negative zero, subnormals, and extreme magnitudes (rows 12223, 12269, 12331)."""
-    from dew.nn.programs import equations
+    from reference_error import equations
+
+    from dew.nn.derivatives import Protected, marked_call_p
+
+    def protected(equation):
+        return equation.primitive is marked_call_p and isinstance(equation.params["kind"], Protected)
 
     signed_form = ratios.Ratio(numerator=((-1.0, (("v", 0),)),), denominator=((1.0, (("v", 1),)),),
                                axis=0, reduced=True, units=windows.Units())
@@ -880,9 +867,9 @@ def test_singleton_ratios_emit_no_window_loop_and_hold_degenerate_values():
         (lambda x, y: ratios._ratio_sums((x, y), signed_form), (a, b)),
     ):
         traced = jax.make_jaxpr(sum_fn)(*args).jaxpr
-        all_prims = {eq.primitive for eq in equations(traced)}
-        assert jax.lax.while_p not in all_prims
-        assert jax.lax.optimization_barrier_p not in _unprotected_primitives(traced)
+        assert all(eq.primitive is not jax.lax.while_p for eq in equations(traced))
+        exposed = equations(traced, prune=protected)
+        assert all(eq.primitive is not jax.lax.optimization_barrier_p for eq in exposed)
     merged_traced = jax.make_jaxpr(
         lambda o, w, m: means._merged_state_value(o, w, m, units=windows.Units(), axis=0))(
             a, b[:, 0], np.asarray([-3.0], np.float32)).jaxpr
