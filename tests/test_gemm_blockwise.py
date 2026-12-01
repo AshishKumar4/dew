@@ -15,7 +15,7 @@ from reference_error import assert_as_exact, equations, with_gradients
 
 from dew.nn.kernels import gemm, generation, grouped_cells, grouped_quantized, projections, tuning
 from dew.nn.kernels.templates.gemm import tiling
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 
 @pytest.mark.parametrize("groups", ["1", "4"])
@@ -516,38 +516,76 @@ def test_a_blockwise_chain_through_the_template_is_its_two_projections_apart(row
 
 
 def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool) -> None:
-    """An ungated MLP's two blockwise FP8 projections chained (`projections.blockwise_chain`) through the
-    template named, as an H100 runs them (interpreted on a CPU process): the down projection's rows quantized
-    in the up projection's epilogue and stored there (E4M3 codes and 1 x 128 scales `[hidden / 128, rows]`,
-    transposed, `quantized.reduced`), its value and every gradient bitwise the two projections apart with the
-    activation between them in XLA, as a recipe's run takes them today (row 8547): natively, gelu's multiply
-    and add each rounded as traced, none contracted into one (row 15029); and the up projection's launch the
-    template's, its scales output in its form (`Hooks.out_forms`). 384 rows end in a share past the last row
-    tile's pair of 128 (its stores whole shares, the tensor's bound clipping them)."""
-    group_blocks = jnp.asarray([rows // 128], jnp.int32)
-    rng = np.random.default_rng(8547)
-    x = jnp.asarray(rng.normal(size=(rows, 256)), jnp.bfloat16)
-    up = jnp.asarray(rng.normal(size=(1, 256, 384)) / 16, jnp.bfloat16)
-    down = jnp.asarray(rng.normal(size=(1, 384, 256)) / 16, jnp.bfloat16)
-    cotangent = jnp.asarray(rng.normal(size=(rows, 256)), jnp.bfloat16)
+    """The interpreted chain's GELU value and all gradients are bitwise the projections apart. On Hopper
+    the gradients are still bitwise; the value must hold Check 1, since Mosaic and XLA can evaluate tanh
+    differently. 384 rows exercise a partial final share of the transposed scale output."""
+    group_blocks = (rows // 128,)
+    sizes = jnp.asarray(group_blocks, jnp.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(8547 + seed)
+        return tuple(np.asarray(rng.normal(size=shape) * scale, dtype=jnp.bfloat16) for shape, scale in
+                     (((rows, 256), 1), ((1, 256, 384), 1 / 16), ((1, 384, 256), 1 / 16)))
 
     def chained(x, up, down):
         return projections.blockwise_chain(x, up, down, jax.nn.gelu, out_dtype=jnp.bfloat16,
                                            interpret_on_cpu=interpret)
 
     def apart(x, up, down):
-        hidden = projections.blockwise_fp8_projection(x, up, group_blocks, out_dtype=jnp.bfloat16,
+        hidden = projections.blockwise_fp8_projection(x, up, sizes, out_dtype=jnp.bfloat16,
                                                       interpret_on_cpu=interpret)
         return projections.blockwise_fp8_projection(jax.nn.gelu(hidden).astype(jnp.bfloat16), down,
-                                                    group_blocks, out_dtype=jnp.bfloat16,
+                                                    sizes, out_dtype=jnp.bfloat16,
                                                     interpret_on_cpu=interpret)
 
     assumed = generation.assumed("sm90") if interpret else contextlib.nullcontext()
     with assumed, generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
-        fused = jax.jit(with_gradients(chained))(x, up, down, cotangent)
-        separate = jax.jit(with_gradients(apart))(x, up, down, cotangent)
-    blockwise_matrix.assert_bitwise_leaves(("value", "d_x", "d_up", "d_down"), fused, separate)
+        if not interpret:
+            product = blockwise_matrix.recipe_truth(group_blocks)
+
+            def truth(x, up, down):
+                hidden = product(x.astype(jnp.bfloat16), up.astype(jnp.bfloat16)).astype(jnp.bfloat16)
+                activated = jax.nn.gelu(hidden.astype(jnp.float64)).astype(jnp.bfloat16)
+                return product(activated, down.astype(jnp.bfloat16))
+
+            assert_as_exact(jax.jit(chained), jax.jit(apart), draw, f"blockwise GELU chain ({rows} rows)",
+                            seeds=blockwise_matrix.SEEDS, truth_fn=jax.jit(truth))
+        args = draw(0)
+        cotangent = np.asarray(np.random.default_rng(8548).normal(size=(rows, 256)), dtype=jnp.bfloat16)
+        fused = jax.jit(with_gradients(chained))(*args, cotangent)
+        separate = jax.jit(with_gradients(apart))(*args, cotangent)
+    first = 0 if interpret else 1
+    blockwise_matrix.assert_bitwise_leaves(("value", "d_x", "d_up", "d_down")[first:], fused[first:],
+                                           separate[first:])
     assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
+
+
+@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
+def test_a_quantizing_epilogue_rounds_before_subtraction(gpu):
+    with generation.assumed(gpu):
+        a_quantizing_epilogue_rounds_before_subtraction(gpu, interpret=True)
+
+
+def a_quantizing_epilogue_rounds_before_subtraction(gpu: str, *, interpret: bool = False) -> None:
+    """(129/128)(127/128) is 1 - 2^-14: in bf16 the product rounds to 1, so subtracting 1 must encode
+    positive zero, not the negative residual of a fused multiply-add. Read the epilogue's raw code bytes,
+    before a down projection can hide a difference."""
+    from dew.nn.kernels.templates.gemm import quantized
+
+    def activate(x):
+        return x * (127 / 128) - 1
+
+    x = jnp.full((256, 256), 129 / 128, dtype=jnp.bfloat16)
+    fp4 = gpu == "sm100"
+    finish = (quantized.nvfp4_epilogue if fp4 else quantized.blockwise_fp8_epilogue)(activate)
+    sides = (Side(jnp.full(x.shape[:1], 2.0 ** -14, jnp.float32), ("rows",)),) if fp4 else ()
+    with generation.chosen(grouped_matmul="mosaic"), generation.routes() as routes:
+        rounded, codes, _ = gemm.gemm(x, jnp.eye(256, dtype=x.dtype), epilogue=Hook(finish, sides),
+                                      out_dtypes=(x.dtype, jnp.uint8, jnp.uint8 if fp4 else jnp.float32),
+                                      out_dtype=x.dtype, interpret_on_cpu=interpret)
+    assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}
+    np.testing.assert_array_equal(rounded, x)
+    np.testing.assert_array_equal(codes, np.uint8(0))
 
 
 def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
