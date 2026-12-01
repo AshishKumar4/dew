@@ -185,6 +185,7 @@ def test_a_runs_layer_is_read_and_written_at_its_row(view, form):
                 np.testing.assert_array_equal(leaf, jnp.full(leaf.shape, own))
 
 
+@pytest.mark.usefixtures("scanned_stacks")
 def test_a_pipelines_prefix_layer_reads_its_shapes_from_its_own_entry_not_a_stage_run_of_its_name():
     """A two-stage store of a decoder whose two first layers (gated delta nets) the stages replicate before
     the four attention layers they hold stacked under `stages`, a stage's run named within its stage as the
@@ -209,6 +210,29 @@ def test_a_pipelines_prefix_layer_reads_its_shapes_from_its_own_entry_not_a_stag
     shapes = model.bind(staged).layer_shapes()[0]["params"]
     assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes) == jax.tree.map(
         lambda leaf: (leaf.shape, leaf.dtype), params["layers_0"])
+
+
+@pytest.mark.parametrize("written", ["scanned", "plain"])
+def test_a_store_of_layers_beside_a_collection_stacked_by_stage_applies_off_its_stage_mesh(written):
+    """A store over two stages of four like layers, two a stage, whose parameters are held a layer at a time
+    beside another collection the stages hold stacked as a writer under either stack choice stacked it
+    (`other/stages/layers_0_1` scanned, a layer each unrolled), applied off its stage mesh under the
+    default: its logits are those of its parameters alone, the store's runs read from the collection that
+    holds them (train 1560's review, F1: the reader read the runs from `params` alone, which holds none)."""
+    from flax import linen as nn
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels import generation
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=4, num_heads=2, num_kv_heads=2,
+                              head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32")
+    tokens = jnp.ones((1, 4), jnp.int32)
+    params = nn.unbox(model.init(jax.random.key(0), tokens))["params"]
+    with generation.chosen(layer_scan=written):
+        (site,) = model.stage_sites({"params": params}, 2)
+        store = {"params": params, "other": site.view.stage_form("other", params, stacked_rows)}
+    np.testing.assert_array_equal(np.asarray(model.apply(store, tokens)),
+                                  np.asarray(model.apply({"params": params}, tokens)))
 
 
 def test_a_pipelines_layer_held_whole_beside_a_collection_its_stages_stack_reads_its_own_entry():

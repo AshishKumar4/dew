@@ -80,6 +80,8 @@ from dew.nn.protocols import (
     HEAD_SCOPE,
     WHOLE_LOGITS,
     AffineHead,
+    ComputesAt,
+    ComputesIn,
     HiddenStates,
     Lacks,
     LogitsFromHidden,
@@ -121,6 +123,28 @@ def _head_product(head: OutputTable, states) -> jax.lax.PrecisionLike:
     else exact fp32 at the head's precision."""
     compute = states.dtype if head.compute is None else head.compute
     return BF16 if rounds_to_bf16(compute, head.precision) else exact_float32(head.precision)
+
+
+def cotangent_operand_bytes(model, logits: jnp.dtype) -> int:
+    """The bytes per logit a tiled head holds its `logits`' cotangent in for its backward's products where
+    they take it in bf16 parts: the exact float32 products of the lowering's rule (`gemm_route.part_counts`,
+    three parts at IEEE float32), each part two bytes (`dew.nn.kernels.gemm._in_parts`), and where there are
+    several the leading one read whole beside its finite form (`gemm._bf16_parts`, `_finite`), and its
+    float32 form, which the product the partitioner takes whole reads; none where the head's product takes
+    its operands whole (`_head_product`: the bf16 algorithm's, a float32 one at the default precision),
+    or a float64 one, whose cotangent is the logits' own width. The model's compute dtype and precision are
+    its own (`ComputesIn`, `ComputesAt`), float32's and the default where it states none. What a fit search
+    prices a tiled head's call by
+    (`LMObjective.tiled_logits`; #5015, a compile-only H100 at IEEE float32: twelve bytes a logit at each
+    route's peak, four bf16 parts and their leading float32 form)."""
+    from dew.nn.kernels.gemm_route import part_counts
+
+    compute = (model.dtype if isinstance(model, ComputesIn) else None) or jnp.float32
+    precision = model.precision if isinstance(model, ComputesAt) else None
+    if rounds_to_bf16(compute, precision):
+        return 0
+    counts = part_counts(logits, logits, exact_float32(precision))
+    return 0 if counts is None else 4 + 2 * (counts[0] + (counts[0] > 1))
 
 
 def _logits_cotangent(cotangent, precision: jax.lax.PrecisionLike):
