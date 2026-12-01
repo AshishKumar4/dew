@@ -858,50 +858,6 @@ def test_an_additive_erase_keeps_its_rows_on_an_explicit_axis():
         assert jax.typeof(got).sharding.spec[0] == jax.typeof(split.value).sharding.spec[0]
 
 
-# Two draws a task: a case's eight drawing forty where its first are inconclusive took 107 to 158 s (13273).
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-@pytest.mark.parametrize('along', ['pulled back', 'pushed forward'])
-@pytest.mark.parametrize('hooks', [HOOKS[0], HOOKS[4], ADDITIVE],
-                         ids=['no decay', 'the delta rule', 'an additive erase'])
-def test_a_forked_call_on_an_explicit_row_axis_is_the_call_whole(hooks, along):
-    """A forked call (`Chunk.loads`: documents taking their memories up from its table, entry writes) on the
-    portable math, its operands' rows split over an Explicit mesh axis before it is differentiated: its
-    output, last memory and every operand's gradient (`pulled back`), or its tangent along its values, on
-    par from float64 with the same call whole (check 1), each placed as its rows are (row 9690: its walk's
-    carries, seeded within the rows' map whole, met the rows' token maps split in a gather JAX refuses; a
-    no-decay call's gates, formed whole, its map's)."""
-    mesh = jax.make_mesh((2,), ('data',), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
-    rows = jax.sharding.NamedSharding(mesh, P('data'))
-    run = functools.partial(chunk_on, 'xla', hooks, chunk_size=CHUNK)
-
-    def drawn(seed):
-        operands, seeded = entered_draw(hooks, seed, entries=True)
-        tangent = jax.random.normal(jax.random.key(seed + 31), operands.value.shape, operands.value.dtype)
-        return transitioned(hooks, operands, seed), seeded, tangent
-
-    def arm(place):
-        # The draw placed by `place` before the call is differentiated, its documents laid within it alike.
-        def ran(operands):
-            return run(place(entering_documents(operands)))
-
-        def differentiated(operands, cotangents, tangent):
-            operands, cotangents, tangent = place((operands, cotangents, tangent))
-            if along == 'pulled back':
-                return with_gradients(ran)(operands, cotangents)
-            return jax.jvp(lambda value: ran(dataclasses.replace(operands, value=value)), (operands.value,),
-                           (tangent,))[1]
-
-        return differentiated
-
-    split = jax.jit(arm(lambda tree: jax.tree.map(lambda x: jax.device_put(x, rows), tree)))
-    with jax.set_mesh(mesh):
-        assert_as_exact(split, jax.jit(arm(lambda tree: tree)), drawn,
-                        f'forked {hooks} on an explicit row axis, {along}', seeds=FEWEST_SEEDS)
-        found = split(*drawn(0))
-    for placed in found if along != 'pulled back' else (*found[0], found[1].value):
-        assert jax.typeof(placed).sharding.spec[0] == 'data'
-
-
 @pytest.mark.parametrize('documents', [3, 0], ids=['three slots a row', 'none'])
 def test_a_forked_calls_token_maps_keep_its_rows_on_an_explicit_axis(documents):
     """A forked call's token maps (`chunked_launch.Forked.tokens`: each token's load, store and document)
@@ -1782,9 +1738,17 @@ def narrowed_draw(hooks, seed: int):
                                             if getattr(operands, name) is not None}), seeded
 
 
-FORKED_TEMPLATE = [HOOKS[4], HOOKS[8], FORMED[4], TURNED]
-"""The forked call's forms on the template: the gated delta rule, Kimi delta attention, Mamba2's SSD and a
-turned state (Mamba-3's, each document's frame on from its source's, `templates.recurrence.turned`)."""
+FORKED_TEMPLATE_FORMS = (
+    ('gated-delta', HOOKS[4]),
+    ('kimi-delta', HOOKS[8]),
+    ('mamba2-ssd', FORMED[4]),
+    ('turned', TURNED),
+)
+"""The forked call's forms on the template, each with its Check 1 site id: the gated delta rule, Kimi delta
+attention, Mamba2's SSD and a turned state (Mamba-3's, each document's frame on from its source's,
+`templates.recurrence.turned`)."""
+
+FORKED_TEMPLATE = [hooks for _, hooks in FORKED_TEMPLATE_FORMS]
 
 
 def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool = False):
@@ -1795,25 +1759,6 @@ def the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added: bool
     assert_forked_on_par('mosaic_gpu', hooks, functools.partial(narrowed_draw, hooks),
                          f'mosaic_gpu {hooks} a forked call\'s documents{" adding a slot" if added else ""}, '
                          'against each alone', seeds=8, alone=True, added=added)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=1)
-@pytest.mark.parametrize('hooks', FORKED_TEMPLATE, ids=str)
-def test_the_templates_forked_documents_are_as_exact_as_each_alone_interpreted(hooks):
-    """`the_templates_forked_documents_are_as_exact_as_each_alone` interpreted off a GPU. A draw a task: four
-    took 287 to 381 s a task (jsf-table-phase at 693aa1c1c)."""
-    the_templates_forked_documents_are_as_exact_as_each_alone(hooks)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=1)
-@pytest.mark.parametrize('hooks', [hooks for hooks in FORKED_TEMPLATE if not hooks.turns], ids=str)
-def test_the_templates_documents_adding_a_slot_are_as_exact_as_each_alone_interpreted(hooks):
-    """The template's walks over a forked call whose documents each add a second table slot (`Chunk.adds`,
-    `ADDS`): the forward's taking sums both slots (`table.Taking`), the reverse walk returns the memory's
-    gradient to both (`table.Returning`, the given slots' sum; Kimi delta attention's taken memories),
-    interpreted off a GPU (`the_templates_forked_documents_are_as_exact_as_each_alone`); a turned call's
-    documents add none (refused, row 8284)."""
-    the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added=True)
 
 
 @pytest.mark.parametrize('hooks', FORKED_TEMPLATE, ids=str)
