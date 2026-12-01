@@ -68,6 +68,11 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
     walked = sum(block * block for first_q in range(0, padded, block) for first_k in range(0, keys, block)
                  if not causal or first_k < first_q + block)
     issued = 2 * rows * heads * walked * (width + width)
+    # The backward's key blocks read the query tiles holding any query alone (`attention_mosaic_program.
+    # read_tiles`): a tile wholly padding none.
+    read = sum(block * block for first_q in range(0, queries, block) for first_k in range(0, keys, block)
+               if not causal or first_k < first_q + block)
+    backward_issued = 2 * rows * heads * read * (width + width)
 
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
 
@@ -104,7 +109,8 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
     assert blocked == (whole[0], whole[1] + product)
     with _pinned(*pins):
         assert _counted(trained, query, key, key) == (forward, issued + product)
-        assert _counted(backward, query, key, key, query, residuals) == (2 * forward, 2 * issued + product)
+        assert _counted(backward, query, key, key, query, residuals) == (
+            2 * forward, 2 * backward_issued + backward_issued // 2)
 
 
 def test_a_common_walk_states_every_tile_each_holder_walks():
