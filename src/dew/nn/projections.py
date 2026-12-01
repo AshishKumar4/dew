@@ -424,6 +424,22 @@ def packed_owned(model: nn.Module, variables: Variables, *, banks: bool = False)
     return _held_apart(_joined(whole, groups, _handed_over), frozen, {**_flags(variables), **flags})
 
 
+def packed_like(model: nn.Module, variables: Variables, like: Variables) -> Variables:
+    """`variables`, host arrays held a layer at a time, each group unpacked, with the groups `like` holds
+    packed (a store held so, `layer_names.stored_layers`) packed alike on the host (`_concatenated`), the
+    rest as given: a load's saved weights as its device copy packs them, where a quantization reads them
+    (`dew.inference.tasks.TextGeneration.quantized`; a group whose members the copy splits on their last
+    axis stays apart in both, `_placed_alike`). The copy decided which groups pack, so none is judged again
+    here: members saved in dtypes of their own (a query fp32 beside its keys' bf16, alike once cast to the
+    copy's storage) pack in their widest (Sol's review of row 14338's head, P0)."""
+    whole = unfreeze(dict(variables))
+    if not _declares(model):
+        return whole
+    return _joined(whole, tuple(group for group, _ in _declared_sites(model, whole)
+                                if group.packed in _node(like, "params", group.path)
+                                and group.packed not in _node(whole, "params", group.path)))
+
+
 def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None) -> Variables:
     """`variables`, a tree its caller owns and gives up, with each run `model`'s scan on one stage reads
     stacked by stage as that scan reads it in place (`layer_names.scanned_store`), through the host

@@ -357,17 +357,27 @@ def test_a_store_its_layout_banks_in_host_memory_is_read_where_it_lies():
             for path, leaf in jax.tree_util.tree_leaves_with_path(placed)} == kinds
 
 
-def test_a_borrowed_training_split_stays_on_its_layers():
-    """A tree split for training (`dew.batch.freeze`: its frozen members held by their layers' paths in
-    `FROZEN`) served as it is held (`tasks.resident`, `projections.training_split`): no run of it stacked
-    into a bank its split would not keep, every leaf the caller's."""
-    from dew.batch import freeze
-    from dew.inference.tasks import resident
+def test_a_task_over_a_training_split_its_copies_and_its_server_read_it_where_it_lies():
+    """A task handed a tree split for training (`dew.batch.freeze`, as a trainer's snapshot binds it), which
+    it holds whole, a copy of it under other sampling (as an episode cohort serves its policy) and the
+    server built from that copy read every leaf where the caller holds it: no run of its frozen layers
+    stacked into a bank beside the caller's arrays (train 1536's review, F3: the task's whole view hid the
+    split from `tasks.resident`; its fix's review: a copy lost it, and the server placed the task's weights
+    again)."""
+    from dataclasses import replace
+
+    from dew.batch import freeze, thaw
+
+    def buffers(tree) -> dict[str, int]:
+        return {jax.tree_util.keystr(path): leaf.unsafe_buffer_pointer()
+                for path, leaf in jax.tree_util.tree_leaves_with_path(thaw(tree))}
 
     bound = hybrid_task(periodic_hybrid_model)
     split = freeze(bound.variables, lambda path: not any(key.startswith("layers_") for key in path))
-    placed = resident(bound.model, split)
-    assert [id(leaf) for leaf in jax.tree.leaves(placed)] == [id(leaf) for leaf in jax.tree.leaves(split)]
+    task = replace(bound.bind(split), sampling=Sampling(temperature=0, eos_token_ids=None))
+    assert buffers(task.placed) == buffers(split)
+    server = Server.from_task(task, slots=2, capacity=64)
+    assert buffers(server.variables) == buffers(split)
 
 
 def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over():
@@ -557,3 +567,34 @@ def test_a_server_over_a_stacked_store_reloads_weights_into_its_own_layout(case)
     alone = TextGeneration(model, other, RunProcessor(Digits()), sampling=sampling)
     for index, (prompt, budget) in enumerate(zip(PROMPTS[:2], BUDGETS[:2], strict=True)):
         assert_same_draws(server([prompt], budget, key=index)[0], alone(prompt, budget, key=index))
+
+
+def test_saved_weights_pack_as_their_served_copy_packs_them_whatever_their_dtypes():
+    """A run's saved weights, a query kernel kept fp32 beside its key and value kernels in bf16, pack as the
+    served copy that packed them alike once cast (`projections.packed_like`, what a loaded task's
+    quantization reads), the packed kernel each member's saved values in the widest of their dtypes (Sol's
+    second review of row 14338's head, P0: the saved tree was judged again and its mixed group left
+    unpacked, which the quantization looked up by the packed name)."""
+    from dew.nn.backbones.layer_names import stored_layers
+    from dew.nn.projections import packed_like, packed_owned
+
+    model = CausalTransformer(vocab_size=16, emb_features=16, num_layers=2, num_heads=2, mlp_features=32,
+                              max_seq_len=16, dtype="bfloat16")
+    drawn = jax.device_get(nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32))))
+    served = stored_layers(model, packed_owned(model, jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                                                                   drawn)))
+    unpacked = drawn["params"]["layers_0"]["self_attn"]
+    packed_names = set(served["params"]["layers_0"]["self_attn"]) - set(unpacked)
+    members = sorted(set(unpacked) - set(served["params"]["layers_0"]["self_attn"]))
+    assert packed_names and len(members) > 1
+    query = members[0]
+    saved = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: leaf if f"'{query}'" in jax.tree_util.keystr(path) else leaf.astype(jnp.bfloat16),
+        drawn)
+    attention = packed_like(model, saved, served)["params"]["layers_0"]["self_attn"]
+    # The same saved values, all fp32, packed by the load's own packing, which packs a group of one dtype.
+    widened = packed_owned(model, jax.tree.map(lambda leaf: np.asarray(leaf, np.float32), saved))
+    [name] = packed_names
+    expected = widened["params"]["layers_0"]["self_attn"][name]["kernel"]
+    assert attention[name]["kernel"].dtype == np.float32
+    np.testing.assert_array_equal(attention[name]["kernel"], expected)

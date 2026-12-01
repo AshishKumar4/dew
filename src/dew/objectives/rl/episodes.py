@@ -895,7 +895,7 @@ class _ServedTurns:
             # holds it (a one-stage trainer's runs stacked by stage); a tree a layer at a time has its runs
             # stacked into the server's banks (`Server.reload`), its other leaves borrowed.
             agreed("episode cohort server reload",
-                   lambda: held.reload(task.variables, task.progress, borrowed=True))
+                   lambda: held.reload(task.served, task.progress, borrowed=True))
             server = held
         else:
             server = agreed("episode cohort server", lambda: Server.from_task(
@@ -929,7 +929,7 @@ class _ServedTurns:
         task = replace(policy, sampling=sampling)
         # A slot a row of every process the weights' mesh spans (one pool's), as many as its row groups
         # divide.
-        mesh = mesh_of(task.variables)
+        mesh = task.mesh
         processes = 1 if mesh is None else len({device.process_index for device in mesh.devices.flat})
         groups = row_groups(mesh)
         slots = -(-rows * processes // groups) * groups
@@ -940,10 +940,12 @@ class _ServedTurns:
         # before it: train 1536's review, F2), the trace states its programs are traced and its host leaves
         # placed under (`_cache.trace_states`: the kernel choices, the PRNG its rows' keys are drawn by, the
         # default device among them) and the XLA options they compile with (`options.compiler_options`), and
-        # the snapshot's tree, each leaf's shape, dtype and placement, which choose its mesh, rows and
-        # storage; a snapshot holding a projection group packed (a loaded task's) is served by a server of
-        # its own, which `reload`, taking a tree as it is stored, does not take.
-        leaves, structure = jax.tree.flatten(task.variables)
+        # the snapshot's tree as a server takes it (`TextGeneration.served`: a load's device copy where its
+        # saved weights are held apart), each leaf's shape, dtype and placement, which choose its mesh, rows
+        # and storage, and whether it is a tree split for training, which a server serves where it lies
+        # (`borrowed`); a snapshot holding a projection group packed (a loaded task's) is served by a server
+        # of its own, which `reload`, taking a tree as it is stored, does not take.
+        leaves, structure = jax.tree.flatten(task.served)
         # The settings `Server.from_task` builds from, the model and processor by themselves (`_cache.Same`):
         # neither states an equality of its own to compare by (a processor's lookup arrays among its fields),
         # and a policy's `bind` keeps them; a subclass's fields of its own the server reads none of. The run's
@@ -953,10 +955,10 @@ class _ServedTurns:
         # numerics, and its pins as they hold where a server is made (`InItsForm.pinned`, a caller's own
         # choices over them), among the trace states.
         served = (_cache.Same(task.model), _cache.Same(task.processor), sampling, task.max_new_tokens,
-                  task.max_length, task.n, task.prefix, task.precision)
+                  task.max_length, task.n, task.prefix, task.precision, task.borrowed)
         with task.pinned():
             states = _cache.trace_states()
-        made_for = (None if holds_packed(task.model, task.variables) else
+        made_for = (None if holds_packed(task.model, task.served) else
                     (slots, capacity, collector.cache, served, states, compiler_options(),
                      structure,
                      tuple((np.shape(leaf), jnp.result_type(leaf), getattr(leaf, "sharding", None))
