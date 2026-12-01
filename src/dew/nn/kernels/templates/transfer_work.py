@@ -39,9 +39,11 @@ def issued(equation, control: multiprocessor.Control, sharers: int, *, skipped: 
     params = equation.params
     if equation.primitive is gpu.copy_smem_to_gmem_p:
         return int(not skipped) + int(params["commit_group"])
-    if skipped or not params["has_barrier"]:
+    if not params["has_barrier"]:
         return 0.0
-    instructions = 1 + control.arrival
+    # A user predicate gates the transfer and its arrival, not the convergent opaque-zero asm.
+    # A branch around the primitive instead never visits this site on the role that skips it.
+    instructions = 0.0 if skipped else 1 + control.arrival
     if params["oob_mode"] not in (None, OOBFillMode.ZEROS) and sharers == 1:
         return instructions
     tree = params["src_transforms_treedef"]
