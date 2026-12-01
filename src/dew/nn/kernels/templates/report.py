@@ -32,7 +32,7 @@ from dew import _cache, _facts, communicators
 from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested, deviceless, xla_flag
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import assemblers
+from dew.nn.kernels.templates import assemblers, lowerings
 from dew.nn.kernels.templates.assembled import (
     MOSAIC_TARGET,
     SERIALIZED,
@@ -657,38 +657,6 @@ _UNCERTIFIED: dict[tuple, str] = {}
 product: why."""
 
 
-@dataclasses.dataclass
-class _Lowering:
-    """A launch's certification lowered and compiled once a process, whichever path asks first (row 14442): a
-    block's capture replaying its call on the block's pool (`capture`), or a certification in turn
-    (`certified`: a replayed derivative's launch, a refusal's ladder), the other reading its `future` rather
-    than lowering the launch again (a B200 step's RMS norms lowered twice, a replay's derivative certifying
-    them in turn while their own captures waited on the pool). Run once (`run`), by the first thread to run
-    it: a capture still queued on the pool is run by the certification in turn that asks for it, so no pool
-    thread waits on a compile queued behind it."""
-
-    work: Callable[[], tuple[dict, str | None, bool]]
-    future: Future = dataclasses.field(default_factory=Future)
-    started: bool = False
-
-    def run(self) -> None:
-        """Its work run here, unless another thread began it: its kernels, their verdict's key and whether
-        that verdict was read (`replay.replayed`'s), or its error, its future's."""
-        with _GUARD:
-            if self.started:
-                return
-            self.started = True
-        try:
-            self.future.set_result(self.work())
-        except BaseException as error:
-            # Its readers raise it (`certified`, `_settled_aside`).
-            self.future.set_exception(error)
-
-
-_LOWERING: dict[tuple, _Lowering] = {}
-"""Each launch's certification being lowered (`_Lowering`), by `certified`'s key, until it is kept or found
-uncertified."""
-
 
 _PULLED: contextvars.ContextVar = contextvars.ContextVar("certified_pulled", default=False)
 """Whether a launch traced here runs as reverse mode runs it (`pulled`)."""
@@ -792,8 +760,28 @@ def _aside_block() -> Iterator[Aside]:
         token = _ASIDE.set(aside)
         try:
             yield aside
+        except BaseException:
+            # Its captures, which no settle keeps once its trace raised, withdrawn: the next asking lowers
+            # afresh.
+            for key, each in aside.pending.items():
+                if each.kernels is not None:
+                    lowerings.withdrawn(key, each.kernels)
+            raise
         finally:
             _ASIDE.reset(token)
+
+
+@contextlib.contextmanager
+def unblocked() -> Iterator[None]:
+    """Within it, none of a block's state (the launch tracing, its aside, its settle), as a launch's
+    certification traced alone holds (`_lowered_launch`, `replay.replayed`): its trace neither drains the
+    block's pending launches nor steps past its misses."""
+    tokens = [(variable, variable.set(None)) for variable in (_TRACING, _ASIDE, _SETTLING)]
+    try:
+        yield
+    finally:
+        for variable, token in reversed(tokens):
+            variable.reset(token)
 
 
 def _settled_aside(aside: Aside) -> frozenset[tuple]:
@@ -806,22 +794,28 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     refused = set()
     for key, each in list(aside.pending.items()):
         # A launch a derivation certified (a route's eligibility) and no trace called: no program holds it.
-        # One certified in turn meanwhile (a refusal's ladder, `tuning.KernelOp._certified`) is certified.
-        with _GUARD:
-            done = key in _CERTIFIED
-        if each.kernels is None or done:
+        if each.kernels is None:
             continue
         with _GUARD:
             aside.pending.pop(key, None)
-        try:
-            kernels, lowered, read = each.kernels.result()
-        except jax.errors.JaxRuntimeError as error:
-            _uncertified_launch(key, each.op, each.config, error)
-            continue
-        # Its verdict stored by its tree's key and, compiled here, its kernels' (`_lowered_verdict_key`).
-        stored = (each.stored,) if read else (each.stored, lowered)
-        spilling = _kept_certification(key, each.op, each.config, each.reverse, kernels, stored, each.device,
-                                       read=read).refused
+            # One certified meanwhile (a refusal's ladder, `tuning.KernelOp._certified`; another caller's
+            # drain): its verdict this block's to apply to its own scopes, which that caller's never held
+            # (the review of 5556c: a spill another lowering certified first left this one's scope unrefused).
+            done = _CERTIFIED.get(key)
+        if done is not None:
+            spilling = done.refused
+            if not spilling:
+                _progressed(key)
+        else:
+            try:
+                kernels, lowered, read = each.kernels.result()
+            except jax.errors.JaxRuntimeError as error:
+                _uncertified_launch(key, each.op, each.config, error)
+                continue
+            # Its verdict stored by its tree's key and, compiled here, its kernels' (`_lowered_verdict_key`).
+            stored = (each.stored,) if read else (each.stored, lowered)
+            spilling = _kept_certification(key, each.op, each.config, each.reverse, kernels, stored,
+                                           each.device, read=read).refused
         if spilling:
             refused.add(key)
             with _GUARD:
@@ -1040,11 +1034,16 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
         with contextlib.nullcontext() if judged is None else judged[1].compiling():
             return _launch_binaries(lowered, modules), lowered_key, False
 
-    # Lowered once whichever path asks first (`_Lowering`): a block's capture of it under way read, a queued
-    # one run here.
+    # Lowered once a process (`lowerings`): another's lowering under way read (a block's capture still queued
+    # run here), else this one's, reserved here before any other thread asks.
     with _GUARD:
-        lowering = _LOWERING.setdefault(key, _Lowering(lowered_here))
-    lowering.run()
+        if (held := _CERTIFIED.get(key)) is not None or key in _UNCERTIFIED:
+            return None if held is None else held.refused
+        lowering, mine = lowerings.reserved(key)
+    if mine:
+        lowerings.finished(key, lowering, lowered_here)
+    else:
+        lowerings.ran(key, lowering)
     try:
         kernels, lowered_key, read = lowering.future.result()
     except jax.errors.JaxRuntimeError as error:
@@ -1077,7 +1076,7 @@ def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception) -> N
                  type(op).__name__, config, str(error)[:200])
     with _GUARD:
         _UNCERTIFIED[key] = str(error)[:400]
-        _LOWERING.pop(key, None)
+        lowerings.withdrawn(key)
 
 
 def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels: dict,
@@ -1085,21 +1084,19 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
     """A launch's certification recorded once a process (`certifications`): its kernels `read` back from the
     picks' store, else compiled here (as the build judging them assembles them, `judging`), their verdict
     stored for the GPU model by each of `stored`'s keys that found none (None where no key states the
-    installation's code). Kept by its first keeper alone: a block's settle and a certification in turn that
-    read one lowering (`_Lowering`) keep it once, the later reading the earlier's."""
+    installation's code), each in its keeper's store before the process reads it. One lowering kept by
+    two (a settle and a certification in turn that read it, `lowerings`) is the first's."""
     from dew.nn.kernels import tuning
 
     if not read and (judged := _cache.KERNEL_JUDGED.value) is not None:
         kernels = judged[1](kernels)
-    found = Certification(type(op).__name__, config, reverse, kernels, read, device)
-    with _GUARD:
-        kept = _CERTIFIED.setdefault(key, found)
-        _LOWERING.pop(key, None)
-    if kept is not found:
-        return kept
     for each in stored:
         if each is not None:
             tuning.store_verdict(verdict_target(device), each, kernels)
+    found = Certification(type(op).__name__, config, reverse, kernels, read, device)
+    with _GUARD:
+        found = _CERTIFIED.setdefault(key, found)
+        lowerings.withdrawn(key)
     if not found.refused:
         _progressed(key)
     return found
@@ -1299,7 +1296,10 @@ def _lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable, d
         identity = _identity(op, arguments, generation.gpu_target())
         certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config,
                                                                           reverse)
-        lowered = owned_program(certified).trace(*specs).lower()
+        # Of no block (`unblocked`): its trace drains none of the block's captures while its caller holds
+        # its lowering (`lowerings`), which one of them may read.
+        with unblocked():
+            lowered = owned_program(certified).trace(*specs).lower()
     return lowered, *_lowered_kernels(lowered)
 
 
@@ -1372,13 +1372,7 @@ def capture(key: tuple, closed) -> None:
     assert aside is not None, "a capture is of a block's trace"
     with _GUARD:
         each = aside.pending.get(key)
-        done = key in _CERTIFIED
-        under_way = _LOWERING.get(key)
-    if each is None or each.kernels is not None or done:
-        return
-    if under_way is not None:
-        # Certified in turn meanwhile (a replayed derivative's launch): its one lowering this block's to read.
-        aside.pending[key] = dataclasses.replace(each, kernels=under_way.future)
+    if each is None or each.kernels is not None:
         return
     mesh = replay_mesh(closed, each.device)
     if mesh is None:
@@ -1396,13 +1390,16 @@ def capture(key: tuple, closed) -> None:
         with held():
             return replayed(closed, mesh, each.reverse, each.device, name)
 
-    # Queued on the block's pool, or run by a certification in turn that asks for it first (`_Lowering`).
-    lowering = _Lowering(functools.partial(contextvars.copy_context().run, replayed_held))
+    # A lowering under way read (`lowerings`), else this one queued on the block's pool, run by whichever
+    # thread asks first; none where the launch was certified meanwhile, as one its trace reached certified.
     with _GUARD:
-        lowering = _LOWERING.setdefault(key, lowering)
-    if not lowering.started:
-        aside.pool.submit(lowering.run)
-    aside.pending[key] = dataclasses.replace(each, kernels=lowering.future)
+        if key in _CERTIFIED:
+            return
+        work = functools.partial(contextvars.copy_context().run, replayed_held)
+        lowering, mine = lowerings.queued(key, work)
+        aside.pending[key] = dataclasses.replace(each, kernels=lowering.future)
+    if mine:
+        aside.pool.submit(lowerings.ran, key, lowering)
 
 
 def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tuple[str, "Binary"]]:
