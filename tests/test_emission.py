@@ -910,6 +910,45 @@ def test_a_layout_cast_to_its_operands_own_layout_takes_its_registers():
     assert role.live == 64 * 128 // 128, role.live
 
 
+def test_a_calls_output_it_returns_as_it_was_given_is_its_operands_registers():
+    """A tile passed through a call that returns it as it was given (a checkpoint of the identity, as a walk's
+    index passes through its stream's mark, `rings.stream_index`) and summed with itself: the call's output is
+    its operand's registers (`emission._passed`: a call's result that is its program's own parameter is its
+    operand's buffer), so the sum, written in place, holds one 64 x 128 fp32 tile, 64 registers a thread (row
+    14187: an sm90 fused dK/dV's marked indices and accumulators read as copies, 252 registers a thread at
+    d64 against its consumers' 240)."""
+    def body(out_gmem, staged):
+        del out_gmem
+        tile = staged[...]
+        staged[...] = tile + jax.checkpoint(lambda value: value)(tile)
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((64, 128), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
+def test_a_tiles_slices_are_its_registers_while_it_lives():
+    """A 64 x 128 fp32 tile read as four 64 x 32 column slices, each stored after all are taken: Mosaic GPU
+    slices a fragmented array by whole tiles of its registers (`FragmentedArray.__getitem__`), so the slices
+    hold none of their own while the tile lives and the walk holds one tile, 64 registers a thread (row 14187:
+    a fused backward's dQ and its 32-column slices read together, an sm90 d128 dK/dV at 275 registers a
+    thread against its consumers' 240)."""
+    def body(out_gmem, staged, parts):
+        del out_gmem
+        tile = staged[...] * 2.0
+        chunks = [tile[:, at:at + 32] for at in range(0, 128, 32)]
+        for at, chunk in enumerate(chunks):
+            parts[at] = chunk
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+        plgpu.SMEM((64, 128), jnp.float32), plgpu.SMEM((4, 64, 32), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == 64 * 128 // 128, role.live
+
+
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
     """Two works side by side (`Work.__add__`, built past its `__init__`), every field of each drawn
     nonzero: each unit the two's sum, field by field as `dataclasses.fields(Work)` lists them, its span the
