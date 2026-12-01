@@ -101,18 +101,18 @@ A run applies it too: on a machine with an NVIDIA GPU, `prepare_process`, or the
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.1.post6,<0.12.2`.
+Dew requires `jax>=0.12.2.post4,<0.12.3`.
 <!-- END JAX requirement -->
 
-It is the JAX release that requirement names, with fixes no JAX release has yet, built from [AshishKumar4/jax](https://github.com/AshishKumar4/jax) and served by Dew's package index, the one every install above names, which serves Dew's JAX build, dewml's releases and the forks Dew carries, Qwix's build among them (the `quantization` extra). The CUDA plugins the `cuda12` and `cuda13` extras install (`jax-cuda12-plugin`, `jax-cuda13-plugin`) and their PJRT plugins (`jax-cuda12-pjrt`, `jax-cuda13-pjrt`, where Mosaic GPU compiles a kernel's PTX) are Dew's builds of its native code, carrying the Mosaic GPU fixes below that live in them, and the index serves them too.
+It is upstream JAX's 0.12.2, which no JAX release has yet, with fixes no release has either, built from [AshishKumar4/jax](https://github.com/AshishKumar4/jax) and served by Dew's package index, the one every install above names, which serves Dew's JAX build, dewml's releases and the forks Dew carries, Qwix's build among them (the `quantization` extra). The CUDA plugins the `cuda12` and `cuda13` extras install (`jax-cuda12-plugin`, `jax-cuda13-plugin`) and their PJRT plugins (`jax-cuda12-pjrt`, `jax-cuda13-pjrt`, where Mosaic GPU compiles a kernel's PTX) are Dew's builds of its native code, carrying the Mosaic GPU fixes below that live in them, and the index serves them too.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
-Dew's CUDA and PJRT plugins are post4's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post4's. On Linux x86_64 and aarch64 jaxlib is Dew's build too, `jaxlib==0.12.1.post4`, whose client of a plugin reads that metadata, and libtpu 0.0.53 loads into it as into the stock one; elsewhere it is the stock `jaxlib==0.12.1`.
+Dew's CUDA and PJRT plugins are post4's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post4's. jaxlib is Dew's build too, `jaxlib==0.12.2.post4`, on Linux x86_64 and aarch64, macOS arm64 and Windows x86_64, as no JAX release has its version: its client of a plugin reads that metadata, and libtpu 0.0.53 loads into it as into the stock one.
 <!-- END Dew's JAX builds -->
 
 Each GPU lock (`locks/cuda12.txt`, `locks/cuda13.txt`) carries each machine's pins under its markers, so a GH200 installs the same file. Every other package comes from PyPI.
 
-The build is jax-v0.12.1 and eight commits over it, one a topic, with each post release's fixes to them as commits of their own, oldest first:
+The build is upstream jax main of 2026-11-30 (afba2e5757, version 0.12.2, its XLA c507f4fd2c) and nine commits over it, the eight topics the 0.12.1 builds carried with their fixes folded in and Mosaic GPU's predicated Blackwell matrix multiply as its own, with each post release's fixes to them as commits of their own, oldest first:
 
 - XLA: optimizer, precision and numerical correctness (an operation labeled `xla_no_contract` rounds on its own; a strength-reduced dot multiplies in its accumulator's type).
 - XLA: the GPU runtime, collectives and executable metadata (a compile under a memory limit stops with its bytes stated; a rank whose collective fails tells its peers).
@@ -123,11 +123,9 @@ The build is jax-v0.12.1 and eight commits over it, one a topic, with each post 
 - Pallas: primitive dispatch and the host interpreter.
 - Mosaic GPU and Pallas: deterministic emission, compiled facts, and the Mosaic GPU lowering cache.
 
-0.12.1.post2 adds four fixes to those topics: an XLA:CPU compile in a process whose backend options name a GPU target's (Dew's IEEE fp32 division) no longer ends the process; a compile whose arguments alone are past its memory limit stops before optimizing; a thread registering an effect type no longer breaks another's read of them; and the lowering cache's registry identity no longer resolves every loaded module's path. 0.12.1.post3 adds three more: a CPU program's output in pinned or unpinned host memory copies to device memory; a lowering's input avals leave out the constants hoisted ahead of its arguments; and a checkpoint name passes through its residual's reduce-precision anchor to the value it saves, which a fusion past the anchor no longer loses. 0.12.1.post4 adds three more: a GPU executable loaded from a cache states its buffer assignment; a CPU executable's fingerprint leaves out its source locations, so processes running one cross-process collective, one loading it from a cache, agree on it; and the lowering cache's primitive scan reads only the modules holding a primitive.
+0.12.2.post3 adds two: in a process driving more than one device, a command buffer's CUDA graph is created with its device idle; and XLA:CPU's loop-fusion operand budget holds for a fusion pass that may not duplicate alone, which split long elementwise chains into fusions recomputing their inputs.
 
-0.12.1.post5, over post4's native code, adds three: the lowering cache answers a primitive it found without its lock, admits a kernel body that is a frozen dataclass of a declared package's (keyed by its fields), and Mosaic GPU's global fp32 atomic adds take vectors of two and four.
-
-0.12.1.post6, over post4's native code too, adds one: Mosaic GPU's Blackwell matrix multiply (`tcgen05.mma`), and the single-CTA commit that tracks it, are predicated on their issuing lane rather than branched around, so their operands stay in uniform registers and a kernel issues them without a loop over the warp's lanes; a two-CTA (collective) commit keeps its branch.
+0.12.2.post4 adds two more: XLA:CPU's YNNPACK fusion keeps a bfloat16 rounding the program states where excess precision is off, rather than widening it back to float32; and XLA's deviceless CUB scratch-size estimates read tables for CUB 3.4.0, the CUB this build pins, on an A100, an H100 and a GH200, where every estimate fell back before.
 
 Each fix the build carries, the commits it was made of, what became of it in the fork's audit of 2026-11-26 and when it goes are in the fork's `dew` branch (`dew/stack_manifest.json`; `python dew/patch_stack.py fixes [--topic T] [--status S]` lists them). A fix goes from the build once a JAX release has it, and Dew then returns to that release.
 
