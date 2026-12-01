@@ -94,6 +94,7 @@ from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, read_out
 from dew.nn.kernels.templates.gemm.pricing import (
     dense_tail,
     family_of,
+    fixes_up,
     gmm_walk,
     row_grid,
     tail_workspace,
@@ -292,6 +293,10 @@ def _dense_tail(tiles: Tiles, dtype, extents: tuple, itemsizes: tuple, multiproc
     emitter make one decision (row 11945); else `stored` its outputs' bytes an element
     (`quantized.stored_bytes`), `plain` as `pricing.dense_tail`'s."""
     if isinstance(balanced, tail_of.Tail):
+        if not fixes_up(tiles, dtype):
+            # A ping-pong tile's consumers each finish their own tiles, a tcgen05 accumulator stays in tensor
+            # memory: no program adds another's partial of a tile there (`pricing.fixes_up`).
+            raise ValueError(f"a balanced tail is a tile's whose programs fix it up, not {tiles}'s")
         return balanced
     if not balanced:
         return None
@@ -1708,7 +1713,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     the rows that operand's rows at the table's entries, read where they lie (`gmm`'s `gather`: a mixture of
     experts' tokens, and a scattered product's cotangent at its slots, row 1376), on a ring family's
     producer, with no rows-contiguous layout, step scales or dense call. `registers`, `shared` and
-    `balanced` as `gmm`'s, its split's runs at the tile unsplit, as the launch prices them."""
+    `balanced` as `gmm`'s, its split's runs at the tile unsplit, as the launch prices them. A ping-pong tile
+    (`Tiles.pingpong`) is a call's whose stages are read as loaded (`_pingpong_refused`)."""
     block_m, block_k = tiles.block_m, tiles.block_k
     family = family_of(tiles, lhs.dtype)
     if k_major and (prologue is not None or tiles.splits > 1 or (step_scales is not None and (
@@ -1734,6 +1740,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     # A stage read as loaded (`rows_unstaged`), or rewritten by the family's own role (`rewrites`).
     unstaged = not k_major and rows_unstaged(dense=dense or whole_steps, prologue=prologue,
                                              tabled=any(table is not None for table in tables))
+    _pingpong_refused(tiles, unstaged)
     _pair_refused(tiles, family, transpose_lhs=False, exact_sums=exact_sums, scaled=step_scales is not None,
                   parts=(prologue, gather), rewritten=rewrites(family, k_major, unstaged))
     sizes = np.asarray([k], np.int32) if dense else group_sizes.astype(jnp.int32)  # `row_tiles.static`
@@ -1835,6 +1842,16 @@ def rows_unstaged(*, dense: bool, prologue, tabled: bool) -> bool:
     return dense and prologue is None and not tabled
 
 
+def _pingpong_refused(tiles: Tiles, unstaged: bool) -> None:
+    """Dew: `tgmm`'s refusal of a ping-pong tile (`Tiles.pingpong`: its two consumers taking alternate tiles
+    whole, one's epilogue under the other's products, cuBLAS's schedule for a GH200's dense kernel gradient)
+    but where its stages are read as loaded (`rows_unstaged`): a stage its consumers prepare is each one's
+    half of a tile's depth, met at its group's boundaries (`_staged_halves`); the planner's
+    `_pingpong_refuses` admits the one it takes."""
+    if tiles.pingpong and not unstaged:
+        raise ValueError(f"a kernel gradient's ping-pong tile reads its stages as loaded, not {tiles}'s here")
+
+
 def prologue_rewritten(family: mosaic.Family, prologue) -> bool:
     """Dew: whether `gmm`'s prologue rewrites each step's rows stage in its family's own role
     (`mosaic.Family.rewrites_in_persist`, tcgen05's rewriting warpgroup, `persist`'s `prepared`), the
@@ -1903,7 +1920,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                    step_scales=None, unstaged: bool = False, registers: int | None = None,
                    shared: int | None = None) -> jax.Array:
     """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its share of the depth
-    by all the columns, one MMA a step (two: CUTLASS's cooperative sm90 schedule), on its instruction family's
+    by all the columns, one MMA a step (two cooperative; ping-pong: a tile whole), on its instruction family's
     bundle (`family_of`), its streams running across the persistent loop's tiles where the family streams so
     (the next tile's first row blocks load while the consumers store this one, which a group's few rows, a
     tile's few steps, make most of the time). Each consumer reads its depth share of the rows' stage, which it
@@ -1923,7 +1940,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     rewritten = rewrites(family, k_major, unstaged)
     rows, m, n, g = shape
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
-    consumers, depth_half = tiles.warpgroups, block_m // tiles.warpgroups
+    consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
     grid = walk.grid  # `pricing.tgmm_walk`'s, which its planner prices too
@@ -1959,7 +1976,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                 g_i, depth, _, steps, start, _, _, head = tile
                 if tail is not None and not active:
                     return None  # past its program's range: another program walks the tile
-                mine_depth = pl.ds(wg * depth_half, depth_half)
+                mine_depth = pl.ds(tiles.share_row(wg), tiles.share)
                 mine_columns = (wg * atoms_each, atoms_each, atoms_each * consumers > block_n // atom)
                 fixed_refs = [smem.at[wg] for smem in fixed_smems]
                 group = (head, starts_gmem[g_i], ends_gmem[g_i], steps, block_k)
@@ -1994,16 +2011,17 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
             walks = (walk.slots,) if tail is None else (tail.segments, pairs)
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
-                           in_flight=family.in_flight, unrolled=unrolled,
+                           in_flight=family.in_flight, unrolled=unrolled, pingpong=tiles.pingpong,
                            producer=tiles.producers.of(TGMM), exchanged=allocations.exchanged,
                            chunks=tiles.stated(allocations.outputs, family), whole=allocations.whole,
                            **_summed(family, tiles, exact_sums, allocations.held),
                            **stage_rewrite(rewritten, family, starts_gmem, ends_gmem, block_k))
 
         family.scoped(scope, *allocations.staged,
-                      streams=family.streams(allocations.blocks, tiles.stages, consumers,
+                      streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared),
                                              swizzles=None if step_scales is None else scales_of.SWIZZLES,
+                                             joined=operand_streams(rewritten),
                                              **_tgmm_gathered(tables, allocations.blocks, bool(interpret))))
 
     out_type = _tgmm_declared(lhs, rhs, groups[0], (g, m, n), out_dtype, k_major)
@@ -2025,7 +2043,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     g_i, depth, columns, _, _, gathered, program, _ = tile
     if partials is not None and not active:
         return
-    place = _tgmm_place(m, depth.start + wg * (tiles.block_m // tiles.warpgroups), columns.start, tiles)
+    place = _tgmm_place(m, depth.start + tiles.share_row(wg), columns.start, tiles)
     out_gmem = o_gmem.at[g_i]
     if partials is None:
         _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place)
@@ -2053,7 +2071,7 @@ def _tgmm_place(m: int, start, column, tiles: Tiles) -> tuple:
     (`Family.persist`'s `store`): its rows within the depth `m` (`ragged_rows`: a partial last tile's), in
     `stores.store_rows`' ladder of the share's rows down to their least multiple the depth leaves; the share
     whole where the tile divides the depth."""
-    share = tiles.block_m // tiles.warpgroups
+    share = tiles.share
     if m % tiles.block_m == 0:
         return start, 0, share, column, share
     # The ladder's rungs are powers of two: the least the largest dividing every count it stores.
