@@ -136,7 +136,7 @@ def test_a_plan_states_a_rows_probe_only_miss_with_both_answers(
     probed.write_bytes(b"123456")
     capsys.readouterr()
     changed: dict[str, float] = {}
-    ci.reusable("3.12", rows, ci.shared("3.12"), {}, changed, {row_: 10.0 for row_ in rows}, {})
+    ci.reusable("3.12", rows, ci.shared("3.12"), {}, changed, dict.fromkeys(rows, 10.0), {})
     part = "probe:tests/fixtures/probed.bin"
     assert changed == {part: 10.0}
     [said] = [line for line in capsys.readouterr().err.splitlines() if "a probe alone changed" in line]

@@ -195,6 +195,54 @@ def changed_parts(kept: Mapping[str, str] | None, now: Mapping[str, str]) -> lis
         name for name in kept if name not in now]
 
 
+def tally_changes(rows_: Sequence[tuple[str, str]], changes: Mapping[tuple[str, str], list[list[str]]],
+                  weights: Mapping[tuple[str, str], float], changed: dict[str, float],
+                  alone: dict[str, float] | None) -> None:
+    """What changed since the last run of each of `rows_` (rows a plan did not keep), by the seconds of the
+    rows it reran (`weights`, one where none is given): every part that changed (`changes`, each row's first
+    class's, `changed_parts`) into `changed`, and the parts that alone changed into `alone`."""
+    for each in rows_:
+        if changes.get(each):
+            parts, weight = changes[each][0], weights.get(each, 1.0)
+            for part in parts:
+                changed[part] = changed.get(part, 0.0) + weight
+            # A change none can name (`UNRECORDED`) is no part's sole one.
+            if alone is not None and len(parts) == 1 and parts[0] != UNRECORDED:
+                alone[parts[0]] = alone.get(parts[0], 0.0) + weight
+
+
+PROBES_SAID = 3
+"""How many probe-only misses a plan states for each Python (`probe_misses`): bounded, a row each."""
+
+
+def probe_miss(changed: list[str], found: Mapping,
+               parts: Sequence[tuple[str, bytes]]) -> dict[str, str] | None:
+    """Where a row's lookup changed only a probe (`changed`, `changed_parts`): its part, the path it probes
+    normalized, what it answers here and what its record (`found`) kept answered (`probe_answers`; "not
+    kept" by a record written before its answers were), and its part's digest here and at the record; else
+    None."""
+    if len(changed) != 1 or not changed[0].startswith(followed.PROBED):
+        return None
+    part = changed[0]
+    return {"part": part, "path": os.path.normpath(part.removeprefix(followed.PROBED)),
+            "here": probe_answers(parts).get(part, "not probed here"),
+            "then": (found.get("probes") or {}).get(part, "not kept"),
+            "digest here": part_digests(parts).get(part, ""),
+            "digest then": (found.get("parts") or {}).get(part, "")}
+
+
+def probe_misses(python: str, rows_: Sequence[tuple[str, str]],
+                 probes: Mapping[tuple[str, str], list[dict[str, str]]]) -> list[str]:
+    """A plan's statement of the first `PROBES_SAID` of `rows_` a probe alone reran (`probe_miss`, their
+    first class's), each a line ending its own: the answer behind each digest and the record schema it was
+    read in, so such a miss is attributed from data (Main, 2026-12-01)."""
+    said = [(each, probes[each][0]) for each in rows_ if probes.get(each)][:PROBES_SAID]
+    return [f"plan: {python}: a probe alone changed for {rows.row(python, name, group)}: {miss['part']} "
+            f"(path {miss['path']}) answers {miss['here']!r} here and answered {miss['then']!r} at its "
+            f"record; its part {miss['digest here']} here, {miss['digest then']} recorded "
+            f"({records.CACHE_PREFIX}/{python})\n" for (name, group), miss in said]
+
+
 SHARED_PARTS: dict[str, dict[str, str]] = {}
 """What every row's run shares (ci.py's `shared`, `lane_inputs`, `prepare_shared`), by its hash: its parts'
 digests (`part_digests`), which a record keeps beside its own (`record`) for a lookup that finds no run on
