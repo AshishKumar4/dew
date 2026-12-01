@@ -1458,14 +1458,24 @@ def _tile_ranges(spec: algebra.Forward, tile_walk: TileWalk) -> list[tuple[int, 
     (queries, keys), (block_q, block_k) = tile_walk.extents, tile_walk.blocks
     query_tiles, causal = queries // block_q, spec.form == "causal"
     if tile_walk.keyed:
-        # A key block's readers, as its program finds the first (`first_reader`).
-        return [(first_reader(tile * block_k, block_q, query_tiles, spec.keys, causal, minimum=min,
-                              div=operator.floordiv, where=_chosen), query_tiles)
+        # A key block's readers, as its program finds the first (`first_reader`) and the last (`read_tiles`).
+        steps = read_tiles(spec.queries, block_q, query_tiles)
+        return [(first_reader(tile * block_k, block_q, steps, spec.keys, causal, minimum=min,
+                              div=operator.floordiv, where=_chosen), steps)
                 for tile in range(keys // block_k)]
     # A query block's key tiles, as its program walks them (`_Program.walked`).
     return [(0, min(key_tiles(spec.form, tile * block_q, block_q, block_k, spec.keys, minimum=min,
                               div=operator.floordiv)[1], keys // block_k))
             for tile in range(query_tiles)]
+
+
+def read_tiles(queries: int | None, block_q: int, q_steps: int) -> int:
+    """The query tiles of a call's `q_steps` (its padded queries') holding any of its `queries` (every one
+    where None, `algebra.Forward.queries`): a key block's readers end there, a tile wholly padding seeing no
+    key (`algebra.seen`'s rows), so none walks it (a 1,600-query backward padded to 1,664 for its 128-row
+    programs walked its last 64 rows of padding, ptxas dropping their logits' and output cotangents'
+    products as never read)."""
+    return q_steps if queries is None else min(-(-queries // block_q), q_steps)
 
 
 def first_reader(k_first, block_q: int, q_steps: int, keys: int, causal: bool, *,
@@ -1794,11 +1804,13 @@ class _Program[T: (Tiles, BackwardTiles)]:
     def readers(self, k_first, q_steps: int, spans: _Spans | None, row):
         """The query tiles reading a key block from `k_first`, `[lo, hi)` of the call's `q_steps`, and
         whether tile `index` sees it whole (`whole(index)`): a full or causal call's from its places, from
-        its diagonal and none for a block wholly past the keys; a spans call's from its block map, whole
-        where the ids of both blocks agree too (`reach`)."""
+        its diagonal and none for a block wholly past the keys, to its last tile holding any of its queries
+        (`read_tiles`); a spans call's from its block map, whole where the ids of both blocks agree too
+        (`reach`)."""
         if spans is None:
-            start, end = self._whole_run(k_first, q_steps)
-            return self._first_reader(k_first, q_steps), jnp.int32(q_steps), lambda index: (
+            steps = read_tiles(self.queries, self.tiles.block_q, q_steps)
+            start, end = self._whole_run(k_first, steps)
+            return self._first_reader(k_first, steps), jnp.int32(steps), lambda index: (
                 (index >= start) if end is None else (index >= start) & (index < end))
         block = lax.div(k_first, self.tiles.block_k)
         full_lo, full_hi = spans.full_lo, spans.full_hi
@@ -1822,10 +1834,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
         tiles around them masked, so no step chooses at run time, whose two branches' registers join
         (FlashAttention 3's masked and unmasked iterations); where `run[0]` is None (`forward_whole_run`),
         the unmasked run starts at `lo`, and where `run[1]` is None it ends at `hi`, so only two segments
-        emit; else one segment choosing a tile at a time. A segment no program walks is not emitted: a
-        causal call's masked tail where no query tile holds padding rows, which LLVM left in a 25-step
-        walk's program (64 x 64 at width 128, 1,600 queries) and ptxas then dropped its logits' and output
-        cotangents' products from, four warpgroup MMA left writing no register, each waited for alone."""
+        emit; else one segment choosing a tile at a time. A causal call's masked tail only where a query
+        tile its blocks read holds padding rows (`read_tiles`): none walks it elsewhere."""
         if run is None:
             return ((step, lo, hi),)
         raw_start, raw_end = run
@@ -1857,7 +1867,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
         keys); a causal call's whose query tiles hold no padding rows to its last reader, `(start, None)`."""
         if spans is not None or not (self.causal or self.padded_edges):
             return None
-        start, end = self._whole_run(k_first, q_steps)
+        start, end = self._whole_run(k_first, read_tiles(self.queries, self.tiles.block_q, q_steps))
         return (start, end) if self.causal else (None, end)
 
     @property
@@ -1878,10 +1888,11 @@ class _Program[T: (Tiles, BackwardTiles)]:
         return first_reader(k_first, self.tiles.block_q, q_steps, self.keys, self.causal)
 
     def _whole_run(self, k_first, q_steps: int) -> tuple[jax.Array, jax.Array | None]:
-        """`whole_run`'s of a full or causal call: from past the block's diagonal (a full call's from 0) to
-        the first query tile holding padding rows, which sees no block whole (`reach`); none if the block
-        holds padding keys (`[q_steps, q_steps)` causal, `[0, 0)` full). A causal call's end None where no
-        query tile holds padding rows: its run reaches its last reader."""
+        """`whole_run`'s of a full or causal call of `q_steps` query tiles read (`read_tiles`): from past the
+        block's diagonal (a full call's from 0) to the first query tile holding padding rows, which sees no
+        block whole (`reach`); none if the block holds padding keys (`[q_steps, q_steps)` causal, `[0, 0)`
+        full). A causal call's end None where no tile it reads holds padding rows: its run reaches its last
+        reader."""
         block_q, block_k = self.tiles.block_q, self.tiles.block_k
         rows = q_steps if self.queries is None else min(self.queries // block_q, q_steps)
         padded = k_first + block_k > self.keys
