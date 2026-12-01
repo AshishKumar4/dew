@@ -12,6 +12,7 @@ no model access.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from collections.abc import Callable, Sequence
 from typing import NamedTuple, Protocol
@@ -578,11 +579,15 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         worst = jnp.where(done.flag, jnp.min(done.score, axis=1, keepdims=True), DEAD)
         extending = carry.extending & jnp.any(live[:, :1] / jnp.power(reach, penalty) > worst,
                                 axis=-1, keepdims=True)
-        # The reparented rows' state written apart: their gather made it a buffer of its own, so the next
-        # state takes the buffer the loop carries, which the gather has read; stepped in place on the gathered
-        # rows, the loop copied them back into its carry each step (row 14271). A scanned run's bank, whose
-        # layers' slices the scan writes into the gathered bank, still is.
-        state = ops.advance(state, selected, real)
+        # The reparented rows' state: a scanned run's layers step their slices of its gathered bank in
+        # place (`donated_state`), the loop copying the whole bank into its carry once a step (row 14271,
+        # open); an unrolled stack's layers write their next states apart, into the buffers the loop
+        # carries, which their gather made states of their own, where stepped in place on the gathered rows
+        # the loop copied each back.
+        from dew.nn.backbones.decoder_stages import scanned
+
+        with donated_state() if scanned() else contextlib.nullcontext():
+            state = ops.advance(state, selected, real)
         drawn = gather_positions(grown, forward).reshape(prompts * width, budget)
         scored = gather_positions(traced, forward).reshape(prompts * width, budget)
         # The three are None together, where the search asks for no boundaries.
