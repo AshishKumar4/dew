@@ -588,10 +588,11 @@ def test_the_backward_from_the_kept_output_is_on_par_interpreted(call, form):
 
 
 @INTERPRETS
-@on_each_family_for("form", ["default", "fused"])
+@on_each_family_for("form", ["default", "fused", "fused-shared-dq"])
 @pytest.mark.parametrize("call", CALLS)
 def test_a_backward_over_a_part_real_last_query_tile_is_on_par_interpreted(call, form):
-    """The backward of 160 queries over 256 keys, in two launches and in one: its queries padded to 256
+    """The backward of 160 queries over 256 keys, in two launches and in one (its consumers sharing dQ, too,
+    its keys filling its pairs: `attention_mosaic_program.dq_shared`): its queries padded to 256
     for its 128-row programs, its third 64-row query tile 32 real rows and its fourth wholly padding, which
     no key block reads (`attention_mosaic_program.read_tiles`), its keys whole tiles and pairs (no step
     bounded by them): its dK, dV and its real queries' dQ within check 1 of the reference from float64."""
