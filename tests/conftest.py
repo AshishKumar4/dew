@@ -233,8 +233,8 @@ def pytest_runtest_makereport(item, call):
     # A GPU flow's counts (`gpu_flow.REPORTED`), the JUnit property `cells`: a flow none of whose cells ran is
     # unqualified on the GPU it ran for, never green.
     if call.when == "call" and flow is not None and flow.REPORTED:
-        counted = ("cells", json.dumps({key: sum(run[key] for run in flow.REPORTED)
-                                        for key in ("passed", "failed", "skipped")}
+        counted = ("cells", json.dumps({key: sum(run.get(key, 0) for run in flow.REPORTED)
+                                        for key in ("passed", "failed", "skipped", "deferred")}
                                        | {"device": flow.REPORTED[-1]["device"]}))
         flow.REPORTED.clear()
         outcome.get_result().user_properties.append(counted)

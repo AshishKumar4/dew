@@ -87,6 +87,22 @@ def test_a_flow_reports_its_counts_once_however_its_cells_nest():
     gpu_flow.REPORTED.clear()
 
 
+def test_a_prepares_flow_counts_the_cells_it_defers_to_its_run(monkeypatch):
+    """In a GPU tier part's prepare a cell with nothing to compile ahead (`Cell.at_run`) is deferred to its
+    run, and the flow's counts say so (`deferred`), so a prepare that ran none of its cells' sites reads as
+    deferred, never as a flow with no cells (2026-12-01: three test_gpu_attention flows read {0, 0, 0})."""
+    import tier_wire
+
+    monkeypatch.setattr(tier_wire, "preparing", lambda: True)
+    monkeypatch.setattr(tier_wire, "past_cap", lambda: False)
+    gpu_flow.REPORTED.clear()
+    run_cells([Cell("ahead", lambda: None), Cell("at its run", lambda: None, at_run="no check-1 site")])
+    keys = ("passed", "failed", "skipped", "deferred")
+    counted = [{key: run[key] for key in keys} for run in gpu_flow.REPORTED]
+    assert counted == [{"passed": 1, "failed": 0, "skipped": 0, "deferred": 1}]
+    gpu_flow.REPORTED.clear()
+
+
 def test_a_cell_failing_by_pytests_own_failures_ends_no_flow_and_is_counted():
     """A cell's `pytest.fail`, and a `pytest.raises` that saw nothing, are its failures (they derive from
     BaseException): each is kept and raised with the rest, the cells after it still run, and the flow's
