@@ -105,6 +105,10 @@ def a_shared_bias_step_repeats_bit_for_bit(bias_shape: tuple, kv_heads: int = 8)
 KERNEL_PARTS = 4
 """The kernels flow's parts (`in_parts`): 310 s whole on a GH200 (MAINGPU-709ddea7a)."""
 
+FINITE_AT_RUN = ("no check-1 site: the stability rule's finiteness (`stability.assert_finite`), its kernel "
+                 "run and its outputs held against the host's float64 truth, which a prepare's compile-only "
+                 "GPU cannot run")
+
 
 @in_parts(KERNEL_PARTS)
 def test_the_attention_kernels_run_on_this_gpu(part):
@@ -115,7 +119,7 @@ def test_the_attention_kernels_run_on_this_gpu(part):
         # race, attention_triton_stages).
         *cells_of(triton_stages.a_prescaled_tritons_backward_is_on_par_and_repeats_on_an_h100, "sm90"),
         *(Cell(f"the Pallas-Triton mainloop's default is finite at fp32's edges: {family}",
-               functools.partial(stability.default_is_finite, family, "triton"))
+               functools.partial(stability.default_is_finite, family, "triton"), at_run=FINITE_AT_RUN)
           for family in stability.GPU_TRITON_FAMILIES),
         # The stability cases whose kernel interpreted passes the CPU suite's target (`GPU_ONLY`), compiled.
         *(Cell(f"the accurate form is finite and as exact as the reference at fp32's edges: {family} {name}",
@@ -126,7 +130,7 @@ def test_the_attention_kernels_run_on_this_gpu(part):
         *(Cell(f"the Pallas-Triton backward reads a scaled forward's rows whatever its pass: {family}",
                functools.partial(
                    stability.test_the_frozen_triton_backward_reads_a_scaled_forwards_rows_whatever_its_pass,
-                   family))
+                   family), at_run=FINITE_AT_RUN)
           for family in sorted(stability.GPU_ONLY["frozen rows"])),
         *(Cell(f"decode is finite and as exact as the reference at fp32's edges: {family} {form}",
                functools.partial(stability.test_decode_is_finite_and_as_exact_as_the_reference_at_fp32s_edges,
@@ -137,10 +141,11 @@ def test_the_attention_kernels_run_on_this_gpu(part):
                                  "template_paged"), "sm90")
           for edge in contracts.EDGES),
         *(Cell(f"the Mosaic mainloop's default is finite at fp32's edges: {family}",
-               functools.partial(stability.default_is_finite, family, "mosaic"), "sm90")
+               functools.partial(stability.default_is_finite, family, "mosaic"), "sm90", at_run=FINITE_AT_RUN)
           for family in stability.mosaic_families()),
         *(Cell(f"the Mosaic backward in two launches is finite at fp32's edges: {family}",
-               functools.partial(stability.default_is_finite, family, "mosaic two launches"), "sm90")
+               functools.partial(stability.default_is_finite, family, "mosaic two launches"), "sm90",
+               at_run=FINITE_AT_RUN)
           for family in stability.hookless_families()),
         *(Cell(f"a step with a bias every row shares repeats bit for bit: {name}",
                functools.partial(a_shared_bias_step_repeats_bit_for_bit, shape, kv_heads),
