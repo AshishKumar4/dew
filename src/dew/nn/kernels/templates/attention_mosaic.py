@@ -2133,9 +2133,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     return streamed_statistics(family, at, padded_width, query.dtype, stages,
                                                reduced=reduced, allocations_of=_coop_allocations,
                                                anchored=anchored, target=target)
-                return fused_staging(family, at, padded_width, query.dtype, stages, reduced=reduced,
-                                     grouped=grouped, rounded=self.rounded, anchored=anchored,
-                                     target=target, keys=bounding_keys(self.form, self.keys)).streamed
+                return fused_staging(family, at, padded_width, query.dtype, stages, head=query.shape[3],
+                                     reduced=reduced, grouped=grouped, rounded=self.rounded,
+                                     anchored=anchored, target=target,
+                                     keys=bounding_keys(self.form, self.keys)).streamed
 
             base_stats = streamed_at(config.stages)
             while want > config.stages and streamed_at(want) < min(3, base_stats):
@@ -2312,10 +2313,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 allocs = _coop_allocations(family, config, width, dtype, q_stages, reduced=reduced,
                                            target=target)
             else:
-                allocs = fused_staging(family, config, width, dtype, q_stages, reduced=reduced,
-                                       grouped=query.shape[2] != key.shape[2], rounded=self.rounded,
-                                       anchored=ba.arguments["drop"] is not None, target=target,
-                                       keys=bounding_keys(self.form, self.keys)).allocations
+                allocs = fused_staging(family, config, width, dtype, q_stages, head=query.shape[-1],
+                                       reduced=reduced, grouped=query.shape[2] != key.shape[2],
+                                       rounded=self.rounded, anchored=ba.arguments["drop"] is not None,
+                                       target=target, keys=bounding_keys(self.form, self.keys)).allocations
             launches = [(family, config, allocs, config.shared_keys or fused_reduces(family, reduced),
                          False, True)]
         else:
