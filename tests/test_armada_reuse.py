@@ -107,8 +107,9 @@ def test_a_plan_names_what_changed_for_each_row_it_did_not_keep_by_their_seconds
     helper.write_text("VALUE = 2\n")
     test_a.write_text(test_a.read_text() + "\nCHANGED = 2\n")
     changed, alone = looked_up()
-    assert changed["tests/test_a.py::<file>"] == changed["tests/helper.py::<file>"] == 10.0
-    assert "tests/test_a.py::<file>" not in alone and "tests/helper.py::<file>" not in alone
+    [helper_part] = [part for part in changed if part.startswith("tests/helper.py")]
+    assert changed["tests/test_a.py::<file>"] == changed[helper_part] == 10.0
+    assert "tests/test_a.py::<file>" not in alone and helper_part not in alone
 
 
 def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_every_file(
