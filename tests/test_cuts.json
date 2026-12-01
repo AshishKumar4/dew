@@ -20,31 +20,31 @@
 "tests/test_algebra_bounds.py::test_every_stated_bound_holds_every_output_its_operands_reach[reduce_max-uint16-(0,)]"
 ],
 "tests/test_algebra_derive.py": [
-"tests/test_algebra_derive.py::test_a_stationary_weight_direction_cannot_erase_another_samples_tangent[weight-merge]",
-"tests/test_algebra_derive.py::test_a_stationary_weight_direction_cannot_erase_another_samples_tangent[weight-walk]",
-"tests/test_algebra_derive.py::test_chunked_covariance_balances_mixed_value_weight_derivatives[1-walk]",
+"tests/test_algebra_derive.py::test_a_stationary_weight_direction_cannot_erase_another_samples_tangent[merge]",
+"tests/test_algebra_derive.py::test_central_moment_derivation_checks_the_weight_domain_and_handles_extreme_ranges",
+"tests/test_algebra_derive.py::test_chunked_covariance_balances_odd_width_mixed_derivatives[1-walk]",
+"tests/test_algebra_derive.py::test_chunked_covariance_keeps_its_large_weight_tangents[1-walk]",
 "tests/test_algebra_derive.py::test_chunked_covariance_preserves_zero_weight_derivatives_and_extreme_anchors[merge]",
 "tests/test_algebra_derive.py::test_chunked_covariance_preserves_zero_weight_derivatives_and_extreme_anchors[walk]",
 "tests/test_algebra_derive.py::test_chunked_mean_balances_higher_weight_derivatives[1-walk]",
-"tests/test_algebra_derive.py::test_chunked_moment_value_gradient_keeps_its_mixed_zero_weight_direction[all-zero-variance-walk]",
-"tests/test_algebra_derive.py::test_chunked_moments_balanced_quotient_cotangent[1-merge]",
-"tests/test_algebra_derive.py::test_chunked_moments_balanced_quotient_direction_jvp[2-merge]",
-"tests/test_algebra_derive.py::test_chunked_moments_balances_unequal_scales_value_gradients_and_explicit_sharding",
-"tests/test_algebra_derive.py::test_chunked_moments_contract_broadcasts_promotes_scans_and_rejects_empty",
+"tests/test_algebra_derive.py::test_chunked_moment_value_gradient_keeps_its_mixed_zero_weight_direction[variance-merge]",
+"tests/test_algebra_derive.py::test_chunked_moments_handles_narrow_float16_and_bfloat16_inputs[merge-bfloat16]",
 "tests/test_algebra_derive.py::test_chunked_moments_handles_narrow_float16_and_bfloat16_inputs[walk-float16]",
+"tests/test_algebra_derive.py::test_chunked_moments_keep_weight_derivatives_at_the_range_edges[1-merge]",
+"tests/test_algebra_derive.py::test_chunked_moments_keep_weight_derivatives_at_the_range_edges[2-merge]",
+"tests/test_algebra_derive.py::test_chunked_moments_move_value_cotangents_along_weights[1-merge]",
 "tests/test_algebra_derive.py::test_chunked_moments_move_value_cotangents_along_weights[2-walk]",
-"tests/test_algebra_derive.py::test_chunked_moments_preserve_the_large_mean_cotangent[1-walk]",
-"tests/test_algebra_derive.py::test_chunked_moments_preserves_extreme_anchors[zero-prefix-walk]",
-"tests/test_algebra_derive.py::test_chunked_moments_preserves_zero_weight_derivatives[mean-vjp-2-walk]",
-"tests/test_algebra_derive.py::test_chunked_moments_preserves_zero_weight_derivatives[weight-jvp-2-walk]",
-"tests/test_algebra_derive.py::test_chunked_variance_cancels_joint_value_weight_directions[2-walk]",
-"tests/test_algebra_derive.py::test_direct_weighted_moment_forms_keep_zero_weight_jvp[one-zero-merge]",
-"tests/test_algebra_derive.py::test_mixed_covariance_in_a_constant_direction_is_zero[1-65536]",
-"tests/test_algebra_derive.py::test_the_derived_walk_computes_the_declared_function[products-walked]",
-"tests/test_algebra_derive.py::test_weighted_moments_exclude_nonfinite_zero_weight_samples_without_losing_finite_directions[direct]",
+"tests/test_algebra_derive.py::test_chunked_moments_move_weight_cotangents_along_values[2-walk]",
+"tests/test_algebra_derive.py::test_chunked_variance_cancels_joint_value_weight_directions[1-merge]",
+"tests/test_algebra_derive.py::test_chunked_variance_cancels_joint_value_weight_directions[2-merge]",
+"tests/test_algebra_derive.py::test_covariance_weight_jvp_stays_finite_when_the_centered_product_overflows[walk]",
+"tests/test_algebra_derive.py::test_scalar_weights_broadcast_before_subnormal_moment_dispatch[walk]",
+"tests/test_algebra_derive.py::test_weighted_covariance_derives_and_merges_over_tiles[walk]",
 "tests/test_algebra_derive.py::test_weighted_moments_exclude_nonfinite_zero_weight_samples_without_losing_finite_directions[walk]",
-"tests/test_algebra_derive.py::test_weighted_moments_keep_subnormal_mass_in_their_mean_variance_and_pullback[walk-vmapped]",
-"tests/test_algebra_derive.py::test_zero_mass_scaled_covariance_ad"
+"tests/test_algebra_derive.py::test_weighted_moments_keep_subnormal_mass_in_their_mean_variance_and_pullback[merge-vmapped]",
+"tests/test_algebra_derive.py::test_weighted_moments_keep_the_direction_when_dividing_first_would_flush[walk]",
+"tests/test_algebra_derive.py::test_zero_mass_scaled_covariance_ad_is_zero_in_orthogonal_directions",
+"tests/test_algebra_derive.py::test_zero_weighted_values_keep_zero_tangents_when_finite_weights_overflow_the_mass[merge]"
 ],
 "tests/test_algebra_fusion.py": [
 "tests/test_algebra_fusion.py::test_a_layer_under_the_pass_computes_what_it_does_as_written[sm80-named-biased]",
@@ -116,6 +116,9 @@
 "tests/test_algebra_scan.py::test_a_two_sided_decays_chunk_adjoint_is_the_token_scans_gradient[steep values-sm90]",
 "tests/test_algebra_scan.py::test_an_erase_along_its_own_vectors_chunks_compute_their_token_scan[a head's decay-sm90]",
 "tests/test_algebra_scan.py::test_the_delta_rules_carry_from_a_ranged_state_computes_its_token_scan[kimi_delta]"
+],
+"tests/test_aligned_sum.py": [
+"tests/test_aligned_sum.py::test_an_aligned_sum_reduces_a_term_before_its_value_broadcasts_it"
 ],
 "tests/test_architectures.py": [
 "tests/test_architectures.py::test_a_fit_on_a_layout_leaves_what_its_drawn_steps_leave[unet_3d-1-step-data-layout]",
@@ -260,9 +263,6 @@
 "tests/test_attention_gated.py": [
 "tests/test_attention_gated.py::test_a_wide_gated_launch_is_on_par_with_its_16_bit_gate_interpreted[sm80-width-reading]"
 ],
-"tests/test_attention_masked_rows.py": [
-"tests/test_attention_masked_rows.py::test_a_row_of_no_mass_reads_as_the_reference_path_on_every_mainloop[triton-masked]"
-],
 "tests/test_attention_metamorphic.py": [
 "tests/test_attention_metamorphic.py::test_a_far_short_rows_slices_merge_through_its_masked_rewalk_interpreted"
 ],
@@ -345,9 +345,9 @@
 "tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-cross-window-default]",
 "tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-documents-block-causal-window-accurate]",
 "tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-documents-causal-chunk-places-default]",
-"tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-documents-causal-valid-default]",
-"tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-documents-fused-shared-keys]",
-"tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-documents-lengths-default]",
+"tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-documents-default]",
+"tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-documents-fused]",
+"tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-documents-window-valid-places-accurate]",
 "tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-full-default]",
 "tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-full-fused]",
 "tests/test_attention_mosaic.py::test_the_backward_is_on_par_over_every_call_form_interpreted[sm90-lengths-starts-accurate]",
@@ -1115,8 +1115,8 @@
 "tests/test_check2.py::test_the_recurrence_step_witness_holds_a_decay_a_key_dimensions_fast_backward",
 "tests/test_check2.py::test_the_recurrence_step_witness_holds_a_packed_call[inside a chunk]",
 "tests/test_check2.py::test_the_recurrence_step_witness_holds_a_write_gate_on_the_keys_side_and_refuses_one_dropped",
-"tests/test_check2.py::test_the_recurrence_step_witness_holds_an_unbounded_steep_column[fp32 compensated]",
-"tests/test_check2.py::test_the_recurrence_step_witness_holds_the_fast_backward[fp32 under the delta rule]",
+"tests/test_check2.py::test_the_recurrence_step_witness_holds_the_fast_backward[bf16 under the accurate forms]",
+"tests/test_check2.py::test_the_recurrence_step_witness_holds_the_interpreted_mainloop[mild]",
 "tests/test_check2.py::test_the_recurrence_step_witness_holds_values_passed_in_parts_and_refuses_them_rounded",
 "tests/test_check2.py::test_the_recurrence_step_witness_refuses_a_backward_that_read_other_gradients",
 "tests/test_check2.py::test_the_recurrence_step_witness_refuses_a_dropped_carry_and_a_state_rounded_to_bf16",
@@ -1244,8 +1244,8 @@
 "tests/test_contracts_gemm.py": [
 "tests/test_contracts_gemm.py::test_a_quantized_convolution_holds_every_order_it_takes[1-near the largest]",
 "tests/test_contracts_gemm.py::test_a_softmaxs_derivative_keeps_a_small_entrys_result_beside_large_entries[expert-beside differences past the range]",
-"tests/test_contracts_gemm.py::test_a_symmetric_gram_and_polynomial_hold_every_reverse_order[near the least normal]",
-"tests/test_contracts_gemm.py::test_an_adapted_product_holds_every_reverse_order[normal]",
+"tests/test_contracts_gemm.py::test_a_ternary_weight_product_holds_every_order[near the largest]",
+"tests/test_contracts_gemm.py::test_an_embedding_lookup_holds_every_order[normal]",
 "tests/test_contracts_gemm.py::test_an_xla_projection_in_its_layer_holds_every_order[near the largest-dense]"
 ],
 "tests/test_contracts_moments.py": [
@@ -1337,6 +1337,9 @@
 "tests/test_contracts_recurrence.py::test_the_template_rule_holds_its_orders[primal and jvp]",
 "tests/test_contracts_recurrence.py::test_the_wkv4_scan_holds_its_orders[near the largest]",
 "tests/test_contracts_recurrence.py::test_the_wkv4_scan_holds_its_orders[normal]"
+],
+"tests/test_contracts_sampling.py": [
+"tests/test_contracts_sampling.py::test_a_tabled_steps_weights_tangent_keeps_the_small_product_its_large_ones_leave"
 ],
 "tests/test_counted_passes.py": [
 "tests/test_counted_passes.py::test_a_run_whose_cadences_read_no_pass_compiles_as_before_and_a_counting_one_steps_its_batches"
@@ -2103,6 +2106,9 @@
 ],
 "tests/test_gemm_scanned.py": [
 "tests/test_gemm_scanned.py::test_a_scanned_frozen_packed_layer_stacks_no_copy_of_its_weight[nvfp4 decoded]"
+],
+"tests/test_gemm_sides.py": [
+"tests/test_gemm_sides.py::test_a_per_group_side_operand_and_its_gradient_hold_check_1[sm90]"
 ],
 "tests/test_gemm_syrk.py": [
 "tests/test_gemm_syrk.py::test_syrk_derives_square_super_tiles_and_compiles_spill_free[sm80]"
@@ -2996,8 +3002,8 @@
 "tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[dense bf16, a user's-sm80]",
 "tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[dense bf16, the lane's-sm80]",
 "tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[dense fp32-sm90]",
-"tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[gated delta net and its short conv-sm90]",
-"tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[latent attention, a user's-sm90]",
+"tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[latent attention, a user's-sm80]",
+"tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[latent attention, the lane's-sm80]",
 "tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[lightning attention-sm80]",
 "tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[selective scan-sm90]",
 "tests/test_model_flows.py::test_a_flows_model_takes_the_routes_it_is_for_on_each_gpu[sinks, a user's-sm90]",
@@ -3122,7 +3128,8 @@
 ],
 "tests/test_multiprocess.py": [
 "tests/test_multiprocess.py::test_a_checkpoint_written_by_one_process_restores_in_a_pool",
-"tests/test_multiprocess.py::test_a_decision_release_partitioned_over_a_pool_publishes_its_readout",
+"tests/test_multiprocess.py::test_a_complex_leaf_a_process_lost_is_recovered_bit_for_bit_from_a_replica",
+"tests/test_multiprocess.py::test_a_field_no_step_reads_stays_on_the_host_across_processes",
 "tests/test_multiprocess.py::test_a_killed_pool_resumes_from_the_newer_local_checkpoint",
 "tests/test_multiprocess.py::test_a_killed_run_resumes_on_the_batch_after_its_checkpoint",
 "tests/test_multiprocess.py::test_a_local_save_that_fails_in_the_background_ends_the_pool",
@@ -3130,6 +3137,7 @@
 "tests/test_multiprocess.py::test_a_pass_only_root_is_asked_to_keep_runs_alike_on_every_rank",
 "tests/test_multiprocess.py::test_a_pipeline_whose_stages_are_each_one_processs_checkpoints_and_resumes",
 "tests/test_multiprocess.py::test_a_pipelines_stage_saves_and_restores_packed_matrices_its_other_rank_holds_none_of",
+"tests/test_multiprocess.py::test_a_pool_agrees_a_steps_fit_on_each_processs_own_read_and_a_failed_read_ends_every_check",
 "tests/test_multiprocess.py::test_a_pool_agrees_on_its_decoding_components_or_refuses_the_request",
 "tests/test_multiprocess.py::test_a_pool_agrees_one_validity_schema_when_only_some_ranks_padded",
 "tests/test_multiprocess.py::test_a_pool_bounded_in_examples_trains_its_bound_once_however_its_read_deals_it[order]",
@@ -3151,44 +3159,42 @@
 "tests/test_multiprocess.py::test_a_pool_serves_a_prefix_run_as_one_process_and_refuses_a_short_prompt_together",
 "tests/test_multiprocess.py::test_a_pool_that_mounts_its_records_at_different_paths_resumes_where_it_stopped",
 "tests/test_multiprocess.py::test_a_pool_trains_a_hybrid_split_over_the_sequence",
+"tests/test_multiprocess.py::test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_every_rank",
 "tests/test_multiprocess.py::test_a_pool_whose_processes_fetched_other_records_is_refused_before_it_trains",
-"tests/test_multiprocess.py::test_a_pooled_servers_step_failing_on_one_process_stops_it_on_every_one",
+"tests/test_multiprocess.py::test_a_pool_whose_shares_two_processes_each_read_counts_each_share_once",
 "tests/test_multiprocess.py::test_a_pools_cooldown_across_its_uneven_tail_reads_its_shares_as_its_run_does",
 "tests/test_multiprocess.py::test_a_pools_local_step_restores_into_a_template_holding_an_array_it_never_wrote[held]",
+"tests/test_multiprocess.py::test_a_pools_local_step_restores_its_packed_matrices_and_refuses_a_foreign_form[held]",
+"tests/test_multiprocess.py::test_a_pools_local_step_restores_its_packed_matrices_and_refuses_a_foreign_form[lost]",
 "tests/test_multiprocess.py::test_a_pools_observer_holds_every_processs_parameters_whole_at_each_observed_step",
 "tests/test_multiprocess.py::test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound_and_resumes_as_it_ran[records-False]",
 "tests/test_multiprocess.py::test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound_and_resumes_as_it_ran[records-True]",
 "tests/test_multiprocess.py::test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound_and_resumes_as_it_ran[shards-False]",
-"tests/test_multiprocess.py::test_a_process_that_lost_its_copy_of_a_key_of_another_implementation_recovers_it",
+"tests/test_multiprocess.py::test_a_preview_only_process_zeros_tracker_takes_is_refused_on_every_process",
 "tests/test_multiprocess.py::test_a_process_that_lost_its_local_copy_recovers_it_from_a_replica",
 "tests/test_multiprocess.py::test_a_profile_window_that_fails_on_one_rank_fails_the_pool_together",
 "tests/test_multiprocess.py::test_a_real_token_budget_agrees_across_processes_after_logging_ticks",
 "tests/test_multiprocess.py::test_a_schedule_ends_its_stage_at_one_step_on_every_process",
 "tests/test_multiprocess.py::test_a_survivors_newer_local_step_gives_way_to_the_one_its_resumed_pool_writes",
 "tests/test_multiprocess.py::test_a_tracker_failing_off_the_step_loop_stops_both_processes_at_one_tick",
-"tests/test_multiprocess.py::test_an_elastic_filtered_stream_resumes_on_another_process_count[1]",
 "tests/test_multiprocess.py::test_an_elastic_filtered_stream_resumes_on_another_process_count[4]",
 "tests/test_multiprocess.py::test_an_online_pool_trains_on_what_its_records_hold",
 "tests/test_multiprocess.py::test_composite_rejection_and_partial_restart_agree_across_processes",
+"tests/test_multiprocess.py::test_evaluation_counts_rows_once_across_replicated_process_axes[stage]",
 "tests/test_multiprocess.py::test_every_objective_scores_every_record_of_a_split_once_on_two_processes[0]",
 "tests/test_multiprocess.py::test_every_objective_scores_every_record_of_a_split_once_on_two_processes[1]",
 "tests/test_multiprocess.py::test_every_objective_scores_every_record_of_a_split_once_on_two_processes[2]",
 "tests/test_multiprocess.py::test_every_objective_scores_every_record_of_a_split_once_on_two_processes[3]",
 "tests/test_multiprocess.py::test_every_process_names_its_run_by_the_first_processs_clock",
 "tests/test_multiprocess.py::test_masked_task_preserves_pool_rows_and_coordinates_invalid_requests",
-"tests/test_multiprocess.py::test_processes_read_disjoint_shards_that_cover_the_corpus",
+"tests/test_multiprocess.py::test_process_placement_owns_its_reader_buffer",
+"tests/test_multiprocess.py::test_processes_read_disjoint_windows_of_one_packing",
 "tests/test_multiprocess.py::test_ranks_whose_clocks_differ_evaluate_at_roots",
 "tests/test_multiprocess.py::test_runs_average_across_a_pool_each_process_its_own_shards",
 "tests/test_multiprocess.py::test_the_front_door_answers_the_same_rows_on_a_pool",
 "tests/test_multiprocess.py::test_the_global_batch_is_the_union_of_the_process_slices",
-"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[dense-data4]",
-"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[dense-fsdp4]",
-"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[dense-replicas2_fsdp2]",
-"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[dense-replicas4]",
-"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[moe-data4]",
-"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[moe-fsdp4]",
-"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[moe-replicas2_fsdp2]",
-"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[moe-replicas4]",
+"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[dense]",
+"tests/test_multiprocess.py::test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_processes[moe]",
 "tests/test_multiprocess.py::test_the_mesh_covers_every_process_in_the_pool",
 "tests/test_multiprocess.py::test_two_preemptions_in_one_epoch_still_land_where_the_whole_run_did",
 "tests/test_multiprocess.py::test_two_processes_run_the_pipeline_one_process_runs",
@@ -3247,9 +3253,6 @@
 "tests/test_optim.py::test_every_objective_carries_live_qk_statistics_to_muonclip[diffusion]",
 "tests/test_optim.py::test_policy_steps_carry_live_qk_statistics_to_muonclip[dpo]",
 "tests/test_optim.py::test_rates_of_one_schedule_lower_to_one_update[constant-adam]"
-],
-"tests/test_outside_packages.py": [
-"tests/test_outside_packages.py::test_dew_pipeline_loads_a_packages_run_only_when_trusted"
 ],
 "tests/test_parallelism.py": [
 "tests/test_parallelism.py::test_accumulated_ema_matches_a_plain_run_at_equal_update_counts"
@@ -3370,6 +3373,9 @@
 ],
 "tests/test_plan_release.py": [
 "tests/test_plan_release.py::test_a_muon_step_short_of_more_than_parting_frees_recomputes_without_parting_first"
+],
+"tests/test_plan_resume.py": [
+"tests/test_plan_resume.py::test_a_resumed_run_continues_its_admitted_plan_without_timing"
 ],
 "tests/test_ppo.py": [
 "tests/test_ppo.py::test_actor_controls_leave_the_critics_normalization_and_gradient_unchanged[default]",
