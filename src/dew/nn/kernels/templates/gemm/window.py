@@ -59,7 +59,14 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
     def _spec(operand):
         return jax.ShapeDtypeStruct(jnp.shape(operand), jnp.result_type(operand))
 
-    bank_spec = jax.tree.unflatten(jax.tree.structure(window), [grouped_spec(words), grouped_spec(meta)])
+    # The bank planned and run alike: the call's own static fields (its form, its format) over its leaves, its
+    # tree's structure alone held (a rule closing over the bank's planes would fingerprint them on the host).
+    structure = jax.tree.structure(window)
+
+    def bank(words, meta):
+        return jax.tree.unflatten(structure, [words, meta])
+
+    bank_spec = bank(grouped_spec(words), grouped_spec(meta))
     bound = launch.bind(_spec(rows), bank_spec, _spec(sizes), (), (), None, None, None, out_dtype="float32",
                         trans_rhs=False, interpret=interpret_on_cpu, dense=dense, exact_sums=False)
     with xla_products.interpreted_context(interpret_on_cpu):
@@ -67,8 +74,7 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
                                    launched_whole(lhs, window, group_sizes))
         mosaic = selection.select(WINDOW, case).kernel == "mosaic"
     if mosaic:
-        rules = gemm._packed_weight_rules(launch, lambda w, m: Bf16Window(w, m, window.form),
-                                          interpret_on_cpu, dense=dense, finite=False)
+        rules = gemm._packed_weight_rules(launch, bank, interpret_on_cpu, dense=dense, finite=False)
         product = contracted("test_a_window_product_holds_every_order")(
             generation.linear_tangent(*rules, live_cotangents=True, kind=KernelGlue()))
         operands = (words, sizes, meta)
