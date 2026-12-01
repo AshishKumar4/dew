@@ -1377,9 +1377,6 @@
 "tests/test_decision_laya.py::test_padded_rows_score_as_they_do_alone",
 "tests/test_decision_laya.py::test_the_rule_catches_a_head_that_ignores_the_question_type"
 ],
-"tests/test_decision_letters_context.py": [
-"tests/test_decision_letters_context.py::test_a_slot_readout_pools_each_option_line_from_the_context_that_holds_it"
-],
 "tests/test_decision_objective.py": [
 "tests/test_decision_objective.py::test_a_held_out_row_fewer_than_a_batch_counts_once_in_the_loss_and_the_metrics",
 "tests/test_decision_objective.py::test_a_held_pass_packs_its_rows_and_scores_every_row_once",
@@ -1956,36 +1953,36 @@
 "tests/test_gemm_cells.py::test_a_steps_products_are_priced_at_the_rate_its_mma_issues[bfloat16-tensor]"
 ],
 "tests/test_gemm_degenerate.py": [
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[depth no step divides-hooked]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[depth no step divides-paired]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[depth no step divides-plain]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[narrow width-beside]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[narrow width-hooked]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[narrow width-paired]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[narrow width-plain]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[no rows-beside]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[no width-beside]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[no width-plain]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[odd rows-hooked]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[odd rows-paired]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one column-beside]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one column-hooked]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one column-paired]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one row-beside]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one row-hooked]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one row-paired]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one row-plain]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[rows no tile divides-beside]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[rows no tile divides-hooked]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[rows no tile divides-paired]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[shallow depth-beside]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[shallow depth-hooked]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[shallow depth-paired]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[shallow depth-plain]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-beside]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-hooked]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-paired]",
-"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-plain]"
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[depth no step divides-hooked-grouped]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[depth no step divides-plain-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[narrow width-beside-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[narrow width-hooked-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[narrow width-paired-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[narrow width-plain-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[no depth-beside-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[no rows-hooked-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[no width-hooked-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[odd rows-beside-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[odd rows-paired-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[odd rows-plain-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one column-hooked-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one column-paired-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one column-plain-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one row-hooked-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one row-paired-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[one row-plain-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[rows no tile divides-beside-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[rows no tile divides-hooked-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[rows no tile divides-paired-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[rows no tile divides-plain-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[shallow depth-hooked-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[shallow depth-paired-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[shallow depth-plain-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-beside-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-hooked-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-paired-dense]",
+"tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-plain-dense]",
+"tests/test_gemm_degenerate.py::test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host"
 ],
 "tests/test_gemm_formed.py": [
 "tests/test_gemm_formed.py::test_a_formed_operand_is_its_prologues_value_and_derivative[sm90]"
@@ -2020,9 +2017,6 @@
 "tests/test_gemm_paired.py::test_projections_side_by_side_are_on_par_with_their_gradients[grouped-xla]",
 "tests/test_gemm_paired.py::test_the_templates_paired_product_holds_check_1[dense-sm80]",
 "tests/test_gemm_paired.py::test_the_templates_paired_product_holds_check_1[grouped-sm80]"
-],
-"tests/test_gemm_sides.py": [
-"tests/test_gemm_sides.py::test_a_per_group_side_operand_and_its_gradient_hold_check_1[sm90]"
 ],
 "tests/test_gemm_tcgen05.py": [
 "tests/test_gemm_tcgen05.py::test_tcgen05s_epilogues_hold_check_1[bias-128x2]"
@@ -2228,7 +2222,7 @@
 ],
 "tests/test_in_backward.py": [
 "tests/test_in_backward.py::test_a_scanned_step_holds_no_more_than_a_layer_at_a_time[sm80-bfloat16-None]",
-"tests/test_in_backward.py::test_a_scanned_step_whose_loss_casts_its_weights_keeps_them_unrounded",
+"tests/test_in_backward.py::test_a_scanned_step_holds_no_more_than_a_layer_at_a_time[sm90-float32-None]",
 "tests/test_in_backward.py::test_an_accumulating_scanned_step_holds_no_extra_gradient_buffer[sm90-f32-dropout]"
 ],
 "tests/test_in_context_generation.py": [
@@ -4361,7 +4355,7 @@
 "tests/test_tier2_parts.py::test_one_load_of_local_remote_code_probes_it_once[release]"
 ],
 "tests/test_titans.py": [
-"tests/test_titans.py::test_the_mini_batches_run_in_a_checked_shard_map_whatever_varies[titans-rows, a replicated state]"
+"tests/test_titans.py::test_the_mini_batches_run_in_a_checked_shard_map_whatever_varies[titans-a state leaf]"
 ],
 "tests/test_tools.py": [
 "tests/test_tools.py::test_layout_parity_anchors_a_model_on_the_references_own_sample[dense_sft]",
@@ -4449,9 +4443,6 @@
 ],
 "tests/test_wan_vae.py": [
 "tests/test_wan_vae.py::test_an_image_is_the_one_frame_video"
-],
-"tests/test_weighed_check.py": [
-"tests/test_weighed_check.py::test_the_weighed_check_passes_the_reference_against_its_reformulation"
 ],
 "tests/test_whole_validation.py": [
 "tests/test_whole_validation.py::test_a_pass_scores_every_record_once_and_a_deterministic_loss_is_the_unbatched_one[diffusion]",
