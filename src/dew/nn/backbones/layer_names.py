@@ -117,6 +117,16 @@ class StoredRow:
     def ndim(self) -> int:
         return len(self.shape)
 
+    @property
+    def sharding(self) -> jax.sharding.Sharding:
+        """Where the row lies once read (`leading_row`), its device bank's sharding past the axes it
+        indexes."""
+        sharding = self.bank.sharding
+        if not isinstance(sharding, jax.sharding.NamedSharding):
+            return sharding
+        return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(
+            *tuple(sharding.spec)[len(self.index):]), memory_kind=sharding.memory_kind)
+
     def __getitem__(self, index: int) -> StoredRow:
         return StoredRow(self.bank, (*self.index, index))
 

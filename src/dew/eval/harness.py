@@ -310,9 +310,10 @@ class DewLM(TemplateLM):
                 [len(rows[index]) - len(requests[index][2]) for index in batch], self.task.prefix, share,
                 self.batch_size)
             scoring = program(_scored, static_argnums=(0,))
-            # Scored in the attention form the run trained in, as its generation is (`SavedRunTask.traced`).
+            # Scored in the attention form the run trained in, as its generation is (`SavedRunTask.traced`),
+            # over the weights its generation reads (`TextGeneration.placed`).
             with self.task.traced():
-                probabilities, argmax = scoring(self.task.model, self.task.variables, inputs)
+                probabilities, argmax = scoring(self.task.model, self.task.placed, inputs)
             # Each row's targets read from the windows' (`ForkedRows.targets`).
             values = np.asarray(forks.targets(probabilities))
             matched = np.asarray(forks.targets(argmax.astype(jnp.int32))) == 1

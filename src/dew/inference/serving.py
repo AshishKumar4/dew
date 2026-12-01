@@ -134,7 +134,6 @@ from dew.inference.tasks import (
     cache_sized,
     generation_budget,
     prepared_inputs,
-    resident,
     shape_bucket,
 )
 from dew.lora import adapter_names
@@ -734,8 +733,8 @@ def served_layout(task: TextGeneration, capacity: int, cache: ServedCache | None
 
 
 def _served_mesh(task: TextGeneration) -> Mesh | None:
-    """The mesh `task`'s weights lie on, which a server serves on."""
-    return mesh_of(task.variables)
+    """The mesh `task`'s served weights lie on (`TextGeneration.mesh`), which a server serves on."""
+    return task.mesh
 
 class Server:
     """Serves text requests with continuous batching over one resident KV cache.
@@ -756,9 +755,9 @@ class Server:
     refused at `submit`, with the error `TextGeneration` raises for a request
     over the model's context. Over a mesh, the slots and the admission split
     evenly over the groups of rows, and so do the pages of a paged pool. The
-    server holds the weights at their decoding storage
-    (`dew.interop.weights.decoding_storage`), to which `reload` casts the
-    weights it is handed.
+    server holds the weights its task's generations read (`TextGeneration.placed`,
+    at their decoding storage, `dew.interop.weights.decoding_storage`), to which
+    `reload` casts the weights it is handed.
     """
 
     def __init__(self, model: nn.Module, variables: Variables, processor: Processor | None, *,
@@ -776,7 +775,6 @@ class Server:
             prefix=isinstance(rows, PagedRows) and any(part.prefix_cache for part in rows.pages))
         if type(decode_steps) is not int or decode_steps < 1:
             raise ValueError("decode_steps must be a positive number of iterations per device call")
-        variables = resident(model, variables)
         self.mesh = mesh_of(variables)
         self.groups = row_groups(self.mesh)
         if slots % self.groups or admission % self.groups:
