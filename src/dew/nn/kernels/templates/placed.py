@@ -509,7 +509,7 @@ def issued(score: Callable, weigh: Callable, lo, hi) -> tuple[mosaic.Loop, ...]:
     first step's with its own logits too, then two steps a trip, an odd count's step before its last, and
     the last's weighted values alone. Each step's weighted values marked (`mosaic.stepped`): a count of its
     work by emission reads a step a mark, the first step's two logits and the last's none its steady
-    step's (`emission.Role.step`, the mean of its loops)."""
+    step's (`emitted.Role.step`, the mean of its loops)."""
     count = hi - lo
     ((weigh, _, _),) = mosaic.stepped(((weigh, lo, hi),))
 

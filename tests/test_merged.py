@@ -25,6 +25,7 @@ from dew.nn.kernels.templates import (
     attention_decode,
     cost,
     emission,
+    emitted,
     merged,
     merged_mosaic,
 )
@@ -692,7 +693,7 @@ def _mosaic_emitted_roles(spec, padded: jax.ShapeDtypeStruct, stacked: jax.Shape
                           queries: int, width: int, block: int, *, target: generation.GpuTarget,
                           out_dtype=None, out_heads: int | None = None, output_mod=None,
                           output_kinds: tuple[template.Kind, ...] = (),
-                          output_specs: tuple[jax.ShapeDtypeStruct, ...] = ()) -> tuple[emission.Role, ...]:
+                          output_specs: tuple[jax.ShapeDtypeStruct, ...] = ()) -> tuple[emitted.Role, ...]:
     """Emitted Mosaic GPU roles across block indices (`c_block == 0` vs `c_block >= 1`) from `emission`."""
     channels = 1 << (width - 1).bit_length()
     blocks = channels // block

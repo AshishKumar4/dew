@@ -2246,14 +2246,6 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     consumers: int
     """The compute roles a program may take (sm90 two warpgroups, sm80 one)."""
 
-    step_control: tuple[float, float] | None = None
-    """The instructions a consumer's warp issues a step of the attention forward's walk and a producer's warp
-    a tile it streams, beside its body's arithmetic and products: its loop's control, its ring's waits and
-    arrivals, its products' fences, descriptors and waits, as its lowering emits them, measured from that
-    launch's executed SASS (`attention_mosaic_program.stated`'s `control`, `cost.Work.control`); None where
-    unmeasured, its walks' control unpriced. Another template's walk (a GEMM's, a recurrence's) its own,
-    unmeasured."""
-
     @property
     def shared_consumers(self) -> int:
         """The most compute roles a launch may name (`consumers` where its derivation picks its own): a
@@ -2277,7 +2269,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
 
     @property
     def register_step(self) -> int:
-        """The allocator's registers per thread in one step (`generation.Multiprocessor.register_step`,
+        """The allocator's registers per thread in one step (`multiprocessor.Multiprocessor.register_step`,
         setmaxnreg's eight-register granularity). A compile gate tests admits at their actual cap, refusals
         one such step below it."""
         return resources.facts().register_step
