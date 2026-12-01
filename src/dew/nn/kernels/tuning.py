@@ -753,7 +753,7 @@ class KernelOp(tokamax.Op):
             if not self.pinnable(ba, pin):
                 raise Unpinnable(type(self).__name__, pin, self.unpinnable(ba, pin))
             return pin
-        pick = _pick(self.keyed(ba)) if _READING.get() else None
+        pick = _pick(self, self.keyed(ba)) if _READING.get() else None
         # A pick measured at another shape of its key the launch's own shapes cannot take is not taken.
         if pick is None or not self.pinnable(ba, pick.fastest_config):
             derived = self.remaining(ba)
@@ -1370,13 +1370,18 @@ def _mesh_kind(placed: Placement) -> str:
     return (placed.abstract.abstract_device or get_default_device()).device_kind
 
 
-def _pick(ba: tokamax.BoundArguments) -> Timings | None:
-    """The pick tokamax's cache holds for `ba` (its key's shapes) for the GPU in effect, read as tokamax
-    reads it (its ignore-cache setting holding none), where `ba`'s space there holds its fastest config;
-    any other is no pick."""
-    stored = ba.cached_autotuning_data
-    # Dew's own picks alone (`get_autotuning_cache`); tokamax's overlays hold none of Dew's launches.
-    return stored if isinstance(stored, Timings) and stored.fastest_config in ba.autotuning_configs else None
+def _live_bucket(op: KernelOp, keyed: tokamax.BoundArguments) -> tokamax.BoundArguments:
+    """The executable op on the key's shapes. Its persisted fingerprint names its hooks, but cannot
+    determine whether they fit at a candidate's tile."""
+    return tokamax.BoundArguments(op, keyed.arguments) if keyed.op is not op else keyed
+
+
+def _pick(op: KernelOp, keyed: tokamax.BoundArguments) -> Timings | None:
+    """Look up the persisted key, admitting its pick only in the live call's space at those shapes."""
+    stored = keyed.cached_autotuning_data
+    if isinstance(stored, Timings) and stored.fastest_config in _live_bucket(op, keyed).autotuning_configs:
+        return stored
+    return None
 
 
 @contextlib.contextmanager
@@ -1429,7 +1434,8 @@ def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
     serializes its warpgroup MMAs), each certified in turn, as a ladder's rungs are (`KernelOp._climbed`); a
     config certification cannot compile alone stays, its own compile the judge. Uncertified, a spilling config
     was timed, as slow as its spills, and could be chosen."""
-    return [config for config in ba.autotuning_configs if _timeable(op, ba, config)]
+    bucket = _live_bucket(op, ba)
+    return [config for config in bucket.autotuning_configs if _timeable(op, bucket, config)]
 
 
 def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> bool:
@@ -1465,14 +1471,14 @@ def _measurable(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observ
     takes as its pick (`_takes`) and may time (`_timeable`, a certification that may compile, asked of the
     configs the spaces and legality leave alone); of its space in the context where no call is given."""
     if not calls:
-        return [config for config in ba.autotuning_configs if _timeable(op, ba, config)]
+        return _candidates(op, ba)
     return [config for config in _takes(calls) if all(_timeable_at(call, config) for call in calls)]
 
 
 def _timeable_at(call: Observed, config: Hashable) -> bool:
     """`_timeable` of `call`'s keyed launch at its placement."""
     with _placed_in(call.placed):
-        return _timeable(call.op, call.keyed, config)
+        return _timeable(call.op, _live_bucket(call.op, call.keyed), config)
 
 
 def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
@@ -2160,7 +2166,7 @@ def _takes(calls: Sequence[Observed], configs: Sequence[Hashable] | None = None)
     spaces = []
     for call in calls:
         with _placed_in(call.placed):
-            spaces.append(list(call.keyed.autotuning_configs))
+            spaces.append(list(_live_bucket(call.op, call.keyed).autotuning_configs))
     held = [set(space) for space in spaces]
     common = [config for config in (spaces[0] if configs is None else configs)
               if all(config in space for space in held)]
@@ -2177,7 +2183,7 @@ def _effective(call: Observed) -> Hashable | None:
     """The pick `call` takes at its placement, as `KernelOp.taken` reads one (`_pick`, legal by its own
     arguments); None where it takes its own derivation."""
     with _placed_in(call.placed):
-        pick = _pick(call.keyed)
+        pick = _pick(call.op, call.keyed)
         return None if pick is None or not call.op.pinnable(call.arguments, pick.fastest_config) else (
             pick.fastest_config)
 
@@ -2266,7 +2272,7 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
                 (call for call in group if _chosen_for(call.placed, measuring.target)), None)
             if timing is not None and measuring is not None:
                 ordered = [timing, *(call for call in group if call is not timing)]
-                measured = measuring.measured(op, ba, ordered)
+                measured = measuring.measured(timing.op, _live_bucket(timing.op, timing.keyed), ordered)
                 if not measured.prune_errors():
                     _log.warning("no config of %s compiled or ran; it keeps its heuristic: %s",
                                  type(op).__name__, next(iter(measured.values()), None))
@@ -2280,13 +2286,13 @@ def _settle(found: Sequence[Observed], *, measurer: Measurer | None) -> int:
                 _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
                 # Stored at the placement they were measured at, its derivation theirs.
                 with _placed_in(timing.placed):
-                    timed[_launch_key(ba)] = _described(ba), fresh
+                    timed[_launch_key(ba)] = _described(_live_bucket(timing.op, timing.keyed)), fresh
                 fastest = _usable(timings, group)
             if fastest is None:
                 continue
             # Each entry made at its launch's placement, the derived config it carries its GPU's (`_entry`).
             with _placed_in(observed.placed):
-                decisions.append(_entry(ba, fastest))
+                decisions.append(_entry(_live_bucket(op, ba), fastest))
         if timed and measuring is not None:
             measuring.store(kind, timed)
         return _picks_json(kind, decisions)
