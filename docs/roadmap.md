@@ -8,10 +8,11 @@ This page is generated from the maintainers' findings ledger as each change land
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13592, 13734, 13740, 13743, 13751, 14208]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13734, 13740, 13743, 13751, 14208]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14326, 14350, 14370, 14462, 14493]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14326, 14370, 14462, 14493]
 - The kernel challenge's lessons in the templates. [5271]
+- XLA:CPU's YNNPACK fusion drops an explicit bfloat16 rounding. [14606]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 4519]
 - Performance measurements. [569, 1378]
@@ -19,7 +20,6 @@ This page is generated from the maintainers' findings ledger as each change land
 - The template beats FA2 and FA3, its resources the model's. [1299, 13509, 5284, 5285, 5293]
 - Inference through the templates. [3424, 3602]
 - Carried JAX fixes upstream. [5403, 10742]
-- The suite's wall. [5478, 14449]
 - Convolution repairs above their owner. [5665]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
@@ -52,22 +52,24 @@ This page is generated from the maintainers' findings ledger as each change land
 ## Models and interop
 
 - Every recurrence transition and state family. [1300, 1448, 1450, 1451, 1452, 1454, 1457, 1459, 1460, 1646]
+- The suite's wall. [5478, 14449, 14506]
 - Dew's per-destination publication lock (dew._files._publishing, theme 63c) is keyed by the destination's name as given. [13744]
 - The remaining releases' media towers. [851, 879]
 - Formats read and written. [871, 2548]
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
 - H-Net Cartesia presets and checkpoint interop. [12390]
+- Under the current JAX pin, XLA marks none of a remat'd block's recompute with HloInstruction.recomputed. [14609]
 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556]
+- A single process driving two H100s (Mesh fsdp=2, CUDA 12, driver 570.148.08, NCCL_RUNTIME_CONNECT=0, Dew's default XLA_FLAGS) deadlocks at the first execution…. [12714]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - CI time: every test within 120 seconds. [14444, 14445]
 - Distributed and memory training modes. [156, 873, 1306, 617]
 - A fact and a question for the step's owner. [6646]
 - Gradients held to an update placed after the backward are parameter-sized temporaries. [6698]
-- A single process driving two H100s (Mesh fsdp=2, CUDA 12, driver 570.148.08, NCCL_RUNTIME_CONNECT=0, Dew's default XLA_FLAGS) deadlocks at the first execution…. [12714]
 - The published schedulers' walks (SourceSchedule over Diffusers' own scheduler classes, tests/test_source_schedulers.py…. [13657]
 - Narrow copies at the Qwen3.5-4B decision step. [6638]
 - A program compiled ahead without its GPU that holds a convolution is refused and compiled on its GPU. [8527]
