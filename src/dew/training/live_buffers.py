@@ -774,10 +774,10 @@ def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Wr
                 instruction = instructions[caller.operand_ids[instruction.parameter_number]]
         return instruction
 
-    def viewed(instruction):
-        # The body's value `instruction` views, through bitcasts in a caller or out of it.
+    def through(instruction, opcode: str):
+        # The body's value `instruction` is, through each `opcode` in a caller or out of it.
         instruction = outside(instruction)
-        while instruction.opcode == "bitcast":
+        while instruction.opcode == opcode:
             instruction = outside(instructions[instruction.operand_ids[0]])
         return instruction
 
@@ -792,24 +792,18 @@ def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Wr
     if (steps != rows or list(update.shape.dimensions) != [1, *row]
             # The element itself, viewed through bitcasts alone, never one laid out again: a copy moves its
             # elements (a square's transpose's copy back).
-            or state(viewed(instructions[put.operand_ids[0]])) != element):
+            or state(through(instructions[put.operand_ids[0]], "bitcast")) != element):
         return None
     # The row each step writes, its other starts clamped to 0 as it is whole: the counter itself, or a copy
     # of it (XLA:GPU's scan writes its forward's stacks at a copy of the counter: a 4B start's 26.7 GiB of
     # them read in no rung's scope, every remat priced to free nothing), never one passed through another op
     # (a bitcast to a signed type of its width takes a large count negative).
-    def counted(instruction):
-        instruction = outside(instruction)
-        while instruction.opcode == "copy":
-            instruction = outside(instructions[instruction.operand_ids[0]])
-        return instruction
-
-    index = counted(instructions[put.operand_ids[2]])
+    index = through(instructions[put.operand_ids[2]], "copy")
     if index.opcode == "subtract":
-        last = counted(instructions[index.operand_ids[0]])
+        last = through(instructions[index.operand_ids[0]], "copy")
         if last.opcode != "constant" or _scalar(last) != rows - 1:
             return None
-        index = counted(instructions[index.operand_ids[1]])
+        index = through(instructions[index.operand_ids[1]], "copy")
     if state(index) != counter:
         return None
     initial = instructions[loop.operand_ids[0]]
