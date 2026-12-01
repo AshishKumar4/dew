@@ -572,7 +572,8 @@ def _mamba_ssm(regime: str, draws, seeds: int, *, gradients: bool):
     CUDA's grid z, at most 65,535 (a 512-seed block of `RATED_HEADS` 32,768; the staged 2,560 seeds' 163,840
     exceeded it). Its results are the port's tree: the output and final memory, and where `gradients`
     every operand's gradient, on the host: a block's every seed's held on a GPU filled a tier process's share
-    (a fading memory's 256 seeds, 4.09 GiB, run JS-8497-alone-cb07e38b5-sm90; row 6755's theme)."""
+    (a fading memory's 256 seeds, 4.09 GiB, run JS-8497-alone-cb07e38b5-sm90; row 6755's theme). With it the
+    draw its check takes (`upstream_arm`'s): `(arm, drawn)`."""
 
     def run_block(drawn):
         operands = [args[0] for args in drawn]
@@ -607,9 +608,10 @@ def the_ssd_port_stays_finite_and_exact_where_chunked_forms_break(regime):
     on par with mamba_ssm's own (`_mamba_ssm`) from that float64 truth (check 1)."""
     hooks = SITES['rated']
     draws, seeds = functools.partial(stressed, hooks, regime, value_heads=RATED_HEADS), PORT_SEEDS[regime]
+    upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=False)
     assert_finite_and_on_par(functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)),
-                             functools.partial(token_by_token, hooks), draws, f'the SSD port under {regime}',
-                             seeds=seeds, upstream=_mamba_ssm(regime, draws, seeds, gradients=False))
+                             functools.partial(token_by_token, hooks), drawn, f'the SSD port under {regime}',
+                             seeds=seeds, upstream=upstream)
 
 
 def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
@@ -618,9 +620,9 @@ def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
     declared seeds."""
     hooks = SITES['rated']
     draws, seeds = functools.partial(cotangents, hooks, regime), PORT_GRADIENT_SEEDS[regime]
+    upstream, drawn = _mamba_ssm(regime, draws, seeds, gradients=True)
     assert_finite_and_on_par(
         with_gradients(restarting(
             functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
-        with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), draws,
-        f"the SSD port's gradient under {regime}", seeds=seeds,
-        upstream=_mamba_ssm(regime, draws, seeds, gradients=True))
+        with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), drawn,
+        f"the SSD port's gradient under {regime}", seeds=seeds, upstream=upstream)
