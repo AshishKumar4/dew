@@ -168,9 +168,11 @@ def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
         direction = normal_draw([2661, seed], *shapes, scale=scale)
         (cotangent,) = normal_draw([2662, seed], shapes[0])
         if kernel == "template_paged":
-            primals, direction = ((*(x.astype(jnp.bfloat16) for x in drawn[:3]), drawn[3])
-                                  for drawn in (primals, direction))
-            cotangent = cotangent.astype(jnp.bfloat16)
+            # Rounded on the host, as drawn.
+            with ahead_on_the_host(wherever=True):
+                primals, direction = ((*(x.astype(jnp.bfloat16) for x in drawn[:3]), drawn[3])
+                                      for drawn in (primals, direction))
+                cotangent = cotangent.astype(jnp.bfloat16)
         return primals, direction, cotangent
 
     def paged(query, key, value, sinks):
