@@ -84,6 +84,12 @@ def stacked(scanned: bool):
     return generation.chosen(layer_scan="scanned" if scanned else "plain")
 
 
+def ids_beside(variables, vocab_size: int, shape: tuple[int, ...] = (2, 8)):
+    """A check-1 draw of a decoder's arms: seed `seed`'s `variables` and token ids of `shape` below
+    `vocab_size`, drawn by the seed."""
+    return lambda seed: (variables, jax.random.randint(jax.random.key(seed), shape, 0, vocab_size))
+
+
 def recorded_site(path: Path, site: str, inputs_of, truth_fn):
     """A summarized recording's `site` at `path` (`tools/recorded_references.record_case`): its draw,
     recorded reference and truth over its declared seeds, Dew's float64 run `truth_fn` its truth, held to
@@ -266,6 +272,13 @@ def as_stepped(forward: Callable[[jax.Array], jax.Array], sequence: jax.Array, p
     """`forward`'s outputs over `sequence` `[B, S, ...]` at the shapes a cached decode computes them
     (`stepped_outputs`)."""
     return stepped_outputs(lambda length: forward(sequence[:, :length]), sequence.shape[1], prefill)
+
+
+def prefixes_forward(model: nn.Module, prefill: int):
+    """`model`'s whole forward over each prefix of its tokens past `prefill`, at the shapes a cached decode
+    computes them (`as_stepped`), a function of the variables and the tokens: a cached decode's reference."""
+    forward = jax.jit(model.apply)
+    return lambda variables, ids: as_stepped(lambda held: forward(variables, held), ids, prefill)
 
 
 def float64_twin(model: nn.Module) -> nn.Module:
