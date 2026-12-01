@@ -1387,12 +1387,13 @@ def test_a_pooled_servers_host_tier_reads_each_processs_prefix_back_from_its_own
     (ledger 874)."""
     from pathlib import Path
 
-    from process_support import run_pool, run_worker
+    from process_support import run_pools
 
     worker = Path(__file__).with_name("serving_worker.py")
-    reports = run_pool("pooled_host_tier", tmp_path / "pool", 2, script=worker, devices=1, fsdp_size=2,
-                       timeout=300)
-    single = run_worker("pooled_host_tier", tmp_path / "single.json", script=worker, fsdp_size=1, devices=1)
+    reports, [single] = run_pools(
+        ("pooled_host_tier", tmp_path / "pool", 2, {"script": worker, "devices": 1, "fsdp_size": 2}),
+        ("pooled_host_tier", tmp_path / "single", 1, {"script": worker, "devices": 1, "fsdp_size": 1}),
+        timeout=300)
     assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
     assert [report["shared"] for report in reports] == [8, 8]
 
@@ -1620,13 +1621,15 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     kinds, refuses the pooled server (ledger 1423)."""
     from pathlib import Path
 
-    from process_support import run_pool, run_worker
+    from process_support import run_pools
 
     worker = Path(__file__).with_name("serving_worker.py")
-    reports = run_pool("pooled_server", tmp_path / "pool", 2, script=worker, devices=2, fsdp_size=4,
-                       paged=paged or None, timeout=300)
-    single = run_worker("pooled_server", tmp_path / "single.json", script=worker, fsdp_size=1, devices=1,
-                        paged=paged or None)
+    reports, [single] = run_pools(
+        ("pooled_server", tmp_path / "pool", 2,
+         {"script": worker, "devices": 2, "fsdp_size": 4, "paged": paged or None}),
+        ("pooled_server", tmp_path / "single", 1,
+         {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None}),
+        timeout=300)
     assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
     # The last process's second round read its first round's prefix pages and the states kept at them.
@@ -2149,11 +2152,12 @@ def test_a_pooled_server_that_prefills_on_a_mesh_of_its_own_draws_what_one_proce
     on one device and prefilling on another (ledger 875)."""
     from pathlib import Path
 
-    from process_support import run_pool, run_worker
+    from process_support import run_pools
 
     worker = Path(__file__).with_name("serving_worker.py")
-    reports = run_pool("pooled_prefill_apart", tmp_path / "pool", 2, script=worker, devices=2, timeout=300)
-    single = run_worker("pooled_prefill_apart", tmp_path / "single.json", script=worker, devices=2)
+    reports, [single] = run_pools(
+        ("pooled_prefill_apart", tmp_path / "pool", 2, {"script": worker, "devices": 2}),
+        ("pooled_prefill_apart", tmp_path / "single", 1, {"script": worker, "devices": 2}), timeout=300)
     assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
 
 
