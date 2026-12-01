@@ -136,10 +136,12 @@ def test_a_cached_draft_after_a_partly_accepted_block_is_on_par_with_its_whole_c
 
 
 @attending('reference')
+@pytest.mark.check1_shards(seeds=8, per_task=2)
 def test_a_replayed_block_drafts_as_a_prefill_of_its_history(source):
     """A speculative block's verified stretch replayed into the cache saved before it and recorded into the
     Markov drafter's windows, its rows keeping four tokens and fewer, drafts its next block as a fresh
-    prefill of each row's history does (row 13317; `speculative_support`)."""
+    prefill of each row's history does (row 13317; `speculative_support`). Its 8 seeds took 149 s whole on
+    armada, about 17 s each past its 15 s of setup: CI draws them in map tasks of 2 (row 14377)."""
     walk = greedy_walk(source.model, source.variables)
 
     def drawn(seed):
