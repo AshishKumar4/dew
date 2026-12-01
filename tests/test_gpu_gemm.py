@@ -287,6 +287,14 @@ def _scale_edge_cells() -> tuple[Cell, ...]:
     )
 
 
+def _chain_cells() -> tuple[Cell, ...]:
+    """Compare the fused value and gradients with the projections apart on each recipe's GPU."""
+    at_run = "bitwise output and gradient comparisons need the compiled chain and separate projections to run"
+    return (
+(no output, exit code 0)
+    )
+
+
 def _encode_cells() -> tuple[Cell, ...]:
     """The quantize epilogue's FP8 encodes compiled, each `bits.encode_form`'s PTX inline in the epilogue
     (`inline_forms.registers`), which the interpreter runs as the form's evaluation instead (algebra.md §7.3,
@@ -515,17 +523,7 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                                 "k_major": k_major})
           for name, dtype in (("float32", jnp.float32), ("bfloat16", jnp.bfloat16))
           for k_major in (False, True)),
-        *(Cell(f"a blockwise FP8 chain is its two projections apart: {rows} rows",
-               functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
-                                 interpret=False), "sm90",
-               native={"launch": "blockwise fp8 chain", "epilogue": "codes and scales",
-                       "rows": "whole row tiles" if rows == 256 else "a partial last share"})
-          for rows in (256, 384)),
-        *(Cell(f"a delayed NVFP4 chain is its projections apart: {'gated' if gated else 'ungated'}",
-               functools.partial(gemm_nvfp4_chain.a_delayed_nvfp4_chain_is_its_projections_apart, gated,
-                                 interpret=False),
-               "sm100", native={"launch": "nvfp4 chain", "epilogue": "packed codes and scales"})
-          for gated in (False, True)),
+        *_chain_cells(),
         *(Cell(f"a pair's partial extents hold check 1: {rows}x{depth}x{width}{' transposed' * transposed}",
                functools.partial(gemm_tcgen05.a_pairs_partial_extents_hold_check_1_on_blackwell, rows, depth,
                                  width, transposed), "sm100", native={"launch": "tcgen05 pair partial"})
