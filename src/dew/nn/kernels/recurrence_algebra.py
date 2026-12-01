@@ -1468,16 +1468,19 @@ def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, block
 
 
 def selective_decay(step, rate, kept=None):
-    """Mamba's selective scan's decay of a state by a token, `exp(dt A)` of its `rate` `A`, as `exp2((dt A)
-    log2(e))`, zero at a document's first token (`kept` 0, where given): the one decay form of the scan's
-    every path (the template's forward and backward, the portable scan), the token and adjoint functions'
-    `a` (`selective_token`, `selective_adjoint`), which the scan's schedules take a token or a block of
-    tokens at a time (`templates.recurrence.selective`). The rate is taken to base 2 after the step
-    multiplies it, so a rate past float32's range times a padded token's zero step is zero, not `0 * -inf`
-    (row 8491: A = -3 2^126 made `A log2(e)` -inf and a padded token's decay NaN), and a step past it times
-    a small rate its decay: the step taken to base 2 first, `dt = 3 2^126` overflowed, `A = -2^-126`
-    decaying to 0 for `exp(-3)` and `A = 0` to NaN for 1 (mamba1b's review)."""
-    decay = jnp.exp2((step * rate) * LOG2_E)
+    """Mamba's selective scan's decay of a state by a token, `exp(dt A)` of its `rate` `A`, zero at a
+    document's first token (`kept` 0, where given): the one decay form of the scan's every path (the
+    template's forward and backward, the portable scan), the token and adjoint functions' `a`
+    (`selective_token`, `selective_adjoint`), which the scan's schedules take a token or a block of tokens at
+    a time (`templates.recurrence.selective`). The step multiplies the rate before the exponential reads it,
+    so a rate past float32's range times a padded token's zero step is zero, not `0 * -inf` (row 8491: A = -3
+    2^126 made `A log2(e)` -inf and a padded token's decay NaN), and a step past it times a small rate its
+    decay (`dt = 3 2^126` with `A = -2^-126` is `exp(-3)`, mamba1b's review). Natural `exp`, not `exp2` of
+    `dt A log2(e)`, whose rounded argument put a decay the same at every token 2.3 times the recurrence's
+    distance from float64 where `exp2` is exact (JAX 0.12.1.post4's CPU, train 1533); a Mosaic GPU kernel
+    compiled with approx_math lowers both to the hardware's `ex2.approx` of `x log2(e)` alike, and one without
+    to libdevice's expf (`selective.Scan.approx_math`: a forked call's, row 14282)."""
+    decay = jnp.exp(jnp.multiply(step, rate))
     return decay if kept is None else decay * kept
 
 

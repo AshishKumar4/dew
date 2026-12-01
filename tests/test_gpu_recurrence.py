@@ -8,7 +8,9 @@ cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its
 - An A100's Nemotron-H 30B SSD training on the template, natively as exact as interpreted at its production
   widths, forward and every gradient: its cutover's check (BIBLE section 7; test_mamba_ssd).
 - A Mamba layer under the template's selective scan, packed and from a held state, as exact as under the
-  portable scan, on an H100 (test_selective_template).
+  portable scan, on an H100; the template against mamba_ssm run live, one sequence, packed documents and its
+  backward's hardest regimes, and over a forked call against the portable scan, on an H100 and an A100
+  (test_selective_template).
 - A two-role walk's training on an H100, its two consumers a launch no flow's widths reach
   (test_recurrence_mosaic_gradient).
 - The template over a forked call, its walks taking each document's memory from the call's table and storing
@@ -354,11 +356,29 @@ def selective_cells() -> list[Cell]:
                "sm90", native={"documents": "packed" if packed else "one", "state": str(held)})
           for packed, held in ((False, None), (True, None), (False, "through the template"))),
         # A forked call: its documents' states taken from and stored to its table across a program's chunks,
-        # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`).
-        *(Cell(f"the selective template is as exact over a forked call: {layout}",
+        # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`), held to the
+        # portable scan, as no upstream forks a call; its decays libdevice's expf
+        # (`selective.Scan.approx_math`: the hardware's ex2.approx put its gradients 2.5-2.8x the portable
+        # scan's distance on both, M-JS-332, row 14282). Kept by name on an H100 and an A100, as no
+        # covering's axis holds a fork.
+        *(Cell(f"the selective template is as exact over a forked call on an {target}: {layout}",
                functools.partial(selective_template.the_template_is_as_exact_over_a_forked_call, layout),
-               "sm90")
-          for layout in selective_template.FORKED),
+               target, mosaic=True, fault=FORKED)
+          for target in ("sm90", "sm80") for layout in selective_template.FORKED),
+        # An unforked call natively, its decays mamba_ssm's own ex2.approx, held to mamba_ssm run live
+        # (`selective_template.held_to`, a packed row's documents each a call from a zero state): one
+        # sequence, packed documents and the backward's hardest regimes in fp32, on an H100 and an A100
+        # (row 14282).
+        *(Cell(f"the selective template is as exact as mamba_ssm on an {target}: "
+               f"{'packed documents' if packed else 'one sequence'}",
+               functools.partial(selective_template.the_template_is_as_exact_as_its_reference, "interpreted",
+                                 packed),
+               target, mosaic=True, fault=NATIVE_ROUNDING)
+          for target in ("sm90", "sm80") for packed in (False, True)),
+        *(Cell(f"the selective template holds its hardest regime as mamba_ssm does on an {target}: {regime}",
+               functools.partial(selective_template.the_template_holds_its_hardest_regime, regime),
+               target, mosaic=True, fault=NATIVE_ROUNDING)
+          for target in ("sm90", "sm80") for regime in selective_template.REGIMES),
     ]
 
 

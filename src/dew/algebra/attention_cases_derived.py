@@ -43,7 +43,7 @@ from dew.algebra.shared_derived import (
     shared_component_36,
     shared_component_37,
     shared_component_38,
-    shared_component_47,
+    shared_component_46,
 )
 
 
@@ -352,9 +352,9 @@ def query_weights(*operands, policy: str = 'default', target: str = 'sm90'):
 
 _sink_state_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (((1, 32, 8), 'float32'),)):
-        functools.partial(shared_component_47, p1=(0, 2, 1), p2=(1, 8, 32), p3=(), p4=(1, 8, 32, 64)),
+        functools.partial(shared_component_46, p1=(0, 2, 1), p2=(1, 8, 32), p3=(), p4=(1, 8, 32, 64)),
     ('default', 'sm90', (((2, 64, 16), 'float32'),)):
-        functools.partial(shared_component_47, p1=(0, 2, 1), p2=(2, 16, 64), p3=(), p4=(2, 16, 64, 64)),
+        functools.partial(shared_component_46, p1=(0, 2, 1), p2=(2, 16, 64), p3=(), p4=(2, 16, 64, 64)),
 })
 
 
