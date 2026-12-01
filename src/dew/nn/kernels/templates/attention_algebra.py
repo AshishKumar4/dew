@@ -1596,9 +1596,10 @@ def _split_tile(keys: Keys, p: jax.Array, dtype, anchor: Argmax, multiplier: jax
                 ) -> tuple[Parts, Callable[[], jax.Array], jax.Array, Argmax]:
     """A training step's tile split at each row's `anchor` key (`anchor_split`): the other keys' weights as
     the parts of their product with the values (`dtype`), the other keys' narrowed weights' sum `[bq]` (a
-    function, which the step takes after the products) and the anchor's own weight, on a scaled tile
-    (`held`) at their rows' scale in two tiers (`at_scale`); under dropout (the tile's draw's `multiplier`)
-    the other keys' dropped weights at its `reach` (`kept_parts`), the anchor's undropped (`own`)."""
+    deferred reduction, which its step takes where it schedules it) and the anchor's own weight, on a
+    scaled tile (`held`) at their rows' scale in two tiers (`at_scale`); under dropout (the tile's draw's
+    `multiplier`) the other keys' dropped weights at its `reach` (`kept_parts`), the anchor's undropped
+    (`own`)."""
     at_anchor = keys.coords.k_pos == expand(anchor.key, keys.logits)
     small = None
     if held is not None:
@@ -1611,7 +1612,7 @@ def _split_tile(keys: Keys, p: jax.Array, dtype, anchor: Argmax, multiplier: jax
     lowered = () if small is None else small_parts(small, dtype)
 
     def rest() -> jax.Array:
-        # The other keys' narrowed weights' sum, after the products: a dropping call's as its products take
+        # The other keys' narrowed weights' sum: a dropping call's as its products take
         # them (`kept_parts`, every key's as a kept one's, so a kept key's cancels) over its reach, a scaled
         # tile's small ones' taken back beside it.
         if multiplier is None or small is not None:
@@ -1716,8 +1717,8 @@ def anchored_step(spec: Forward, carry: Carry, keys: Keys) -> Carry:
                                                     spec.reach)
         # The tile's fp32 weights' sum and its other keys' narrowed weights' sum taken before its products,
         # so neither the weights nor their narrowed copies widened back hold registers through them: taken
-        # after, an H100's 64 x 128 training forward at width 128 held 74 widened weights at its peak of
-        # 233 and spilled 12 bytes (row 14325).
+        # after, an H100's 64 x 128 training forward at width 128 spilled 12 bytes, 233 registers live at its
+        # peak, 74 of them defined by IMAD.U32's widening (row 14325).
         if held is None:
             total, others = state.total + p.sum(axis=-1), others_total + rest()
             accumulate = keys.accumulate
