@@ -2360,7 +2360,7 @@ def test_derived_walks_and_merges_match_declared_math_across_moment_boundaries()
     """Public `derive.derive` walks and split-half merges match their declared math (check 1) for a
     two-sum-and-division near-miss, a single-sum subtract-and-divide near-miss, and a real masked central
     moment over distinct tiles."""
-    rows, length, tile = 4, 24, 8
+    rows, length, tile = 8, 96, 32
 
     def _check_walk_and_merge(decl: derive.Reduction, draw_fn, label: str) -> None:
         forms = derive.derive(decl, accurate=False, saturation=SATURATION)
@@ -2384,8 +2384,8 @@ def test_derived_walks_and_merges_match_declared_math_across_moment_boundaries()
                                        shapes=part_shapes)
             return forms.finish(merged_state, values, shapes=part_shapes)
 
-        assert_as_exact(jax.jit(run_walk), jax.jit(decl.function), draw_fn, f"{label} walk", seeds=8)
-        assert_as_exact(jax.jit(run_merge), jax.jit(decl.function), draw_fn, f"{label} merge", seeds=8)
+        assert_as_exact(jax.jit(run_walk), jax.jit(decl.function), draw_fn, f"{label} walk", seeds=16)
+        assert_as_exact(jax.jit(run_merge), jax.jit(decl.function), draw_fn, f"{label} merge", seeds=16)
 
     def weighted_mean(x, w):
         w_pos = jnp.abs(w) + jnp.float32(0.25)
@@ -2416,7 +2416,7 @@ def test_derived_walks_and_merges_match_declared_math_across_moment_boundaries()
         rng = np.random.default_rng([14463, 3, seed])
         mask = rng.random((rows, length)) > 0.25
         mask[:, 0] = True
-        return (jnp.asarray(1e3 + rng.standard_normal((rows, length)), jnp.float32),
+        return (jnp.asarray(1e4 + rng.standard_normal((rows, length)), jnp.float32),
                 jnp.asarray(mask, jnp.bool_))
 
     _check_walk_and_merge(
