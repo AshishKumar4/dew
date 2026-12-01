@@ -247,6 +247,79 @@ def probe_misses(python: str, rows_: Sequence[tuple[str, str]],
             f"({records.CACHE_PREFIX}/{python})\n" for (name, group), miss in said]
 
 
+def kept_token(name: str, group: str, at: str) -> str:
+    """The token of file `name`'s row in `group` ("" for the whole file), kept where `at` says
+    (`session.KEPT_AT`)."""
+    return f"{name}{session.GROUP_AT + group if group else ''}{session.KEPT_AT}{at}"
+
+
+KEPT_BYTES = 64 * 1024
+"""The most bytes of tokens and row names a kept task holds: its entry travels whole as one environment
+string (armada's ARMADA_ITEM) and its tokens as one argument (--tests), each of which Linux starts no process
+with past 131,071 bytes (MAX_ARG_STRLEN); half of that, for the entry's other fields (2026-10-31: main
+de315f9a05's kept rows were one task, whose 149,515-byte argument started none)."""
+
+
+def kept_tasks(python: str, found: Mapping[tuple[str, str], str],
+               target: float) -> list[list[tuple[str, str]]]:
+    """The rows `found` kept (`reusable`), in tasks of at most the target's lookups, a lookup a row in
+    seconds, so no kept task outlasts the rest of the run, and at most `KEPT_BYTES` of their tokens and
+    names."""
+    tasks: list[list[tuple[str, str]]] = []
+    held: list[tuple[str, str]] = []
+    size = 0
+    for name, group in sorted(found):
+        # Its token, its row's name, and the JSON quotes and separators around them.
+        token = kept_token(name, group, found[(name, group)])
+        cost = len(f"{token} {rows.row(python, name, group)}".encode()) + 6
+        if held and (len(held) >= max(int(target), 1) or size + cost > KEPT_BYTES):
+            tasks.append(held)
+            held, size = [], 0
+        held.append((name, group))
+        size += cost
+    return tasks + ([held] if held else [])
+
+
+def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
+    """A task's `tests`, each a file's name, or a kept row's token, its file's name with its group where
+    it has one and where its green run is kept (`session.KEPT_AT`): the files the task runs whole, those
+    kept among them, and each kept row's class and key by its file and group."""
+    names, kept = [], {}
+    for test in tests:
+        # Where its green run is kept follows the last mark: a row's group may hold one of its own (a process
+        # variant's, `varied`).
+        at_row, _, at = test.rpartition(session.KEPT_AT) if session.KEPT_AT in test else (test, "", "")
+        name, _, group = at_row.partition(session.GROUP_AT)
+        if not group:
+            names.append(name)
+        if at:
+            held, _, key = at.partition(":")
+            kept[(name, group)] = (held, key)
+    return names, kept
+
+
+LIMIT_ONLY = "limit-only"
+"""What a plan's lookup candidate's kept token names as its key (`limit_candidates`, `kept_token`): no key,
+as the task's own execution limits are not the planner's; the task recomputes the row's whole key on its own
+reading (ci.py's `reused`), and a candidate it does not find is stale, never run in the lookup task (ci.py's
+`afforded`), so it runs again as a row of its own, at its own size and deadline."""
+
+
+def limit_candidates(rows_: Sequence[tuple[str, str]], changes: Mapping[tuple[str, str], list[list[str]]],
+                     held: str) -> dict[tuple[str, str], str]:
+    """Of `rows_` a plan did not keep, those whose last run on these shared inputs on its first class `held`
+    was green on inputs whose only changed parts are execution limits (`followed.LIMITS`: "limit:cpu",
+    "limit:memory"), which the planner reads of its own host and a task of its own (`digests.contents`):
+    each with its kept token's place (`LIMIT_ONLY`), looked up in a kept task rather than run in one of its
+    own. A green run's parts are its provenance whole (a red run keeps none, `changed_parts`'
+    `UNRECORDED`); its row, its group's membership and its isolation are its key's other parts, unchanged;
+    a check-1 site's row is none (its map tasks are never reused)."""
+    limits = set(followed.LIMITS.values())
+    return {each: f"{held}:{LIMIT_ONLY}" for each in rows_
+            if changes.get(each) and changes[each][0] and set(changes[each][0]) <= limits
+            and not session.SITE.fullmatch(each[1])}
+
+
 SHARED_PARTS: dict[str, dict[str, str]] = {}
 """What every row's run shares (ci.py's `shared`, `lane_inputs`, `prepare_shared`), by its hash: its parts'
 digests (`part_digests`), which a record keeps beside its own (`record`) for a lookup that finds no run on

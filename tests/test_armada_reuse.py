@@ -508,7 +508,7 @@ def test_a_kept_tasks_entry_stays_within_what_a_process_starts_with_however_high
     149,515-byte argument started none). Here at a bound of 4,096 bytes, which 40 files' rows pass: each file
     runs in a pytest of its own, and 300 files to pass the real bound took this test past its group's 120 s
     (row 12406)."""
-    monkeypatch.setattr(ci, "KEPT_BYTES", 4096)
+    monkeypatch.setattr(ci.run_keys, "KEPT_BYTES", 4096)
     verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     # Files of long names (beside a fetched fixture's manifest name, within a file system's 255 bytes), enough
     # that their kept rows' tokens and names pass the bound together.
@@ -524,8 +524,9 @@ def test_a_kept_tasks_entry_stays_within_what_a_process_starts_with_however_high
     assert sorted(row for entry in entries for row in entry["rows"]) == every
     assert all(ci.session.KEPT_AT in token for entry in entries for token in entry["tests"].split())
     assert len(entries) > 1
-    assert max(len(f"ARMADA_ITEM={json.dumps(entry)}".encode()) for entry in entries) <= 2 * ci.KEPT_BYTES
-    assert max(len(f"--tests={entry['tests']}".encode()) for entry in entries) <= ci.KEPT_BYTES
+    assert max(len(f"ARMADA_ITEM={json.dumps(entry)}".encode())
+               for entry in entries) <= 2 * ci.run_keys.KEPT_BYTES
+    assert max(len(f"--tests={entry['tests']}".encode()) for entry in entries) <= ci.run_keys.KEPT_BYTES
     rows = armada_task(ci, monkeypatch, verdict, target=100_000.0)
     assert sorted((row["name"], row["exitCode"]) for row in rows) == [(name, 0) for name in every]
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in "abc"] == [1, 1, 1]
@@ -563,6 +564,65 @@ def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest
     assert any("tests/test_c.py/1-of-3" in path for path in seen)
     assert kept_task(0.5, 600) == [(f"3.12:tests/test_c.py#{index}/3", 0, None) for index in (1, 2, 3)]
     assert all((tmp_path / f"runs-{name}").exists() for name in names)
+
+
+def test_a_row_only_an_execution_limit_changed_for_is_a_kept_lookup_and_stale_where_it_misses(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A row whose last green run's inputs differ from the plan's only in an execution limit, which the
+    planner reads of its own host (`run_keys.limit_candidates`), is looked up in a kept task rather than given
+    a task of its own: the task recomputes its whole key on its own limits and reuses it where that run is
+    found, and where it is not says it stale, never running it there (`run_keys.LIMIT_ONLY`), so it runs
+    again as a row of its own; a file genuinely changed and failing still runs and is red, and every row has
+    one verdict (Main, 2026-12-01: limit-only lookups batched, a CPU cost, keys unchanged)."""
+    cgroup = tmp_path.parent / f"{tmp_path.name}-cgroup"
+    cgroup.mkdir()
+    memory = cgroup / "memory.max"
+    memory.write_text("17179869184\n")
+    monkeypatch.setenv("DEW_CGROUP_ROOT", str(cgroup))
+    verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    for name in "ab":
+        written(tmp_path, {f"test_{name}.py": (
+            "import os\nfrom pathlib import Path\n"
+            f"def test_{name}():\n"
+            f"    with Path('runs-{name}').open('a') as runs: runs.write('x')\n"
+            "    assert Path(os.environ['DEW_CGROUP_ROOT'], 'memory.max').read_text()\n")})
+    armada_task(ci, monkeypatch, verdict)
+    # test_c genuinely changed and failing; a and b changed in nothing but the planner's memory limit.
+    (tmp_path / "tests/test_c.py").write_text("def test_c():\n    assert False\n")
+    command = json.loads((ROOT / ".armada.json").read_text())["task"]["command"]
+
+    def planned_then_run(worker: str) -> tuple[list[dict], list[dict]]:
+        memory.write_text("8589934592\n")
+        monkeypatch.setenv("DEW_TEST_CACHE", "on")
+        entries = [entry for entry in ci.plan(300.0, {}) if entry["python"] == "3.12"]
+        monkeypatch.delenv("DEW_TEST_CACHE")
+        memory.write_text(worker)
+        rows = []
+        for entry in entries:
+            values = {**entry, "out": verdict}
+            filled = [re.sub(r"\{(\w+)\}", lambda field, values=values: str(values[field[1]]), word)
+                      for word in command]
+            monkeypatch.setattr(sys, "argv", ["ci.py", *filled[2:]])
+            ci.main()
+            rows += json.loads(verdict.read_text())["rows"]
+        return entries, rows
+
+    # The candidates share one kept task, its tokens naming no key; c runs in its own.
+    entries, rows = planned_then_run("17179869184\n")
+    kept = sorted(held for entry in entries
+                  for held, (_, key) in ci.kept_of(entry["tests"].split())[1].items()
+                  if key == ci.run_keys.LIMIT_ONLY)
+    assert kept == [("tests/test_a.py", ""), ("tests/test_b.py", "")]
+    assert sorted((row["name"], row["exitCode"], "cached" in row) for row in rows) == [
+        ("3.12:tests/test_a.py", 0, True), ("3.12:tests/test_b.py", 0, True),
+        ("3.12:tests/test_c.py", 1, False)]
+    assert [len((tmp_path / f"runs-{name}").read_text()) for name in "ab"] == [1, 1]
+    # A worker of yet other limits finds neither candidate: each is stale, not run there; c is red again.
+    _, rows = planned_then_run("4294967296\n")
+    assert sorted((row["name"], row["exitCode"], row.get("kind")) for row in rows) == [
+        ("3.12:tests/test_a.py", 1, ci.STALE), ("3.12:tests/test_b.py", 1, ci.STALE),
+        ("3.12:tests/test_c.py", 1, None)]
+    assert [len((tmp_path / f"runs-{name}").read_text()) for name in "ab"] == [1, 1]
 
 
 def test_a_kept_task_reuses_its_rows_after_another_commit_changes_the_recorded_dependencies(
