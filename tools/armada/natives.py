@@ -17,6 +17,7 @@ none builds it, or no collector runs, the task says so and runs as before."""
 import functools
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -258,10 +259,40 @@ def read(pid: str, spy: Path, began: float) -> tuple[str, bool]:
     return "\n".join(said), False
 
 
+CAPTURED_BYTES = 65536
+"""How much of the end of each file a signalled process's stdout or stderr held a record keeps
+(`captured`)."""
+
+
+def captured(pid: str) -> str:
+    """What a signalled process's stdout and stderr held where each is a file, neither a pipe nor a
+    terminal: its last `CAPTURED_BYTES`, read through /proc while its handler holds it, the file's type read
+    before it is opened. pytest's fd capture holds a test's output, a native library's fatal message among
+    it, in a file the process's death removes unread (train 1583, 2026-12-01: an XLA worker's abort left no
+    diagnostic in the run's output, faulthandler's alone, written to pytest's own stderr)."""
+    said = []
+    for fd, stream in ((1, "stdout"), (2, "stderr")):
+        held = Path(f"/proc/{pid}/fd/{fd}")
+        try:
+            if not stat.S_ISREG(held.stat().st_mode):
+                continue
+            target = os.readlink(held)
+            with held.open("rb") as file:
+                size = os.fstat(file.fileno()).st_size
+                file.seek(max(0, size - CAPTURED_BYTES))
+                text = file.read(CAPTURED_BYTES).decode(errors="replace")
+        except OSError as error:
+            said.append(f"== its {stream} could not be read: {error}\n")
+            continue
+        said.append(f"== its {stream}, a file ({target}): its last {len(text)} of {size} bytes\n{text}\n")
+    return "".join(said)
+
+
 def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
     """The collector: each process that writes `<pid> <signal>` to `pipe` as a signal ends it (`SHIM`) gets
-    every thread's stack read (`read`), appended to `stacks`, then `done/done.<pid>`, its word that it may
-    die. Opened for reading and writing, so the pipe never reads its end between writers."""
+    every thread's stack read (`read`) and what its stdout and stderr held where those are files
+    (`captured`), appended to `stacks`, then `done/done.<pid>`, its word that it may die. Opened for reading
+    and writing, so the pipe never reads its end between writers."""
     with open(os.open(pipe, os.O_RDWR), encoding="ascii", errors="replace") as said:
         (done / "ready").touch()
         for line in said:
@@ -271,10 +302,11 @@ def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
                 continue
             pid, signum = parts
             frames, held = read(pid, spy, began)
+            output = captured(pid)
             with stacks.open("a") as out:
                 at = time.strftime("%H:%M:%SZ", time.gmtime())
                 header = HELD if held else UNREAD
-                out.write(f"== process {pid} ended by signal {signum} ({at}): {header}\n{frames}\n")
+                out.write(f"== process {pid} ended by signal {signum} ({at}): {header}\n{frames}\n{output}")
             (done / f"done.{pid}").touch()
 
 
