@@ -36,6 +36,7 @@ from dew.nn.kernels.options import (
     owned_program,
     program_key,
 )
+from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
 from dew.state import Accumulation, TrainState, apart, taken, together
 from dew.training._lowering import Routed, kernel_report, routed
@@ -119,6 +120,10 @@ class StepSettings[LossT, EffectsT]:
     """What the run's optimizer was made from: its config (`OptimConfig`), which states its code by the
     classes it holds, or the transformation a run handed in, whose code its functions are
     (`dew.training.rungs`)."""
+    gathered: bool = False
+    """Whether the step keeps each layer's gathered compute weights from its forward for its backward and
+    recompute (`dew.nn.residuals.keeping_gathered`), its plan's choice (`Rung.gathered`): gathered once a
+    step, not again in the recompute (row 14441)."""
 
     @property
     def optimizer(self) -> optax.GradientTransformation:
@@ -280,7 +285,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     # its kernels' derivation reads (a relowering after a spill reads its proposal's), and the context.
     key = None if stated is None else (
         stated, _shaped(shaped), _shaped(rows), _shaped(placement), replicated, split, narrow,
-        stepping.settings.ns_group, mesh,
+        stepping.settings.ns_group, stepping.settings.gathered, mesh,
         platforms, stepping.shape.rows,
         stepping.shape.split, stepping.shape.prefetch, stepping.shape.examples, held_context())
     if key is not None:
@@ -478,7 +483,7 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     moving, frozen = apart(shardings)
 
     def step(current, held, batch, part):
-        with newton_schulz.released(settings.ns_group):
+        with newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered):
             return stepped(current, held, batch, part)
 
     def stepped(current, held, batch, part):

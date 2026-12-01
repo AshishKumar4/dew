@@ -407,6 +407,12 @@ outside any, keyed on as `WHOLE` is: a projection mapped per shard reads it as i
 identity states it with JAX's trace context, and a program traced under one placement is never run under
 another."""
 
+GATHERED = _context(default_value=False)
+"""Whether the step traced keeps each layer's gathered weights for its backward
+(`dew.nn.residuals.keeping_gathered`), keyed on as `PLACING` is: its remat policies and its products'
+routes read it as they trace, so a program traced keeping them is never run where the plan gathers them
+again, nor the other way, a jitted callee's trace among them."""
+
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
 (`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a

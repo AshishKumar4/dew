@@ -45,7 +45,7 @@ from ..inspection import counted, current_component, current_positions, watched_
 from ..kernels import generation
 from ..kv_cache import cache_at_layer, cache_from_layer
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
-from ..residuals import RESIDUALS
+from ..residuals import RESIDUALS, with_gathered
 from ..sharding import (
     constrained,
     microbatched,
@@ -717,9 +717,10 @@ def _updates_in_backward(run: nn.Module, specs: Sequence[LayerSpec], *, train: b
 def _kept_without_a_rung(remat: RematPolicy | None) -> tuple[str, ...]:
     """Every named residual (`RESIDUALS`) a scanned run keeps where its block names no saving rung,
     dropping any `remat.recompute` asks the layers to recompute themselves, while recomputing the
-    elementwise values between them as XLA's fusions of a layer at a time do (row 4098)."""
+    elementwise values between them as XLA's fusions of a layer at a time do (row 4098), and the gathered
+    weights where the step's plan keeps them (`with_gathered`)."""
     recomputed = () if remat is None else remat.recompute
-    return tuple(name for name in RESIDUALS if name not in recomputed)
+    return with_gathered(name for name in RESIDUALS if name not in recomputed)
 
 
 def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematPolicy | None, first: int,
