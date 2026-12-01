@@ -71,3 +71,32 @@ def test_a_cluster_launch_takes_a_multi_wave_tail_where_a_receipt_timed_it_alone
             assert launch.balanced(bound, tile, gh200) is takes, width
     untimed = decided((9216, 2560, 8192))
     assert untimed is None, untimed
+
+
+def test_a_kernel_gradients_launch_states_its_timed_tail_at_the_width_it_was_called_at():
+    """The launch a GH200's Qwen3.5-4B up-projection kernel gradient emits (`MosaicTgmm._fwd`) takes the tail
+    its receipt timed at its 9,216 columns, its partials' workspace a slot each of its 66 pairs' programs and
+    one each of its 30 tail tiles (`pricing.tail_workspace`), and none at 9,215, which runs aligned to 9,216:
+    its statement is read from the call as called, not as padded (train 1544's review F1)."""
+    from jax.core import ShapedArray
+
+    from dew.nn import programs
+
+    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
+    gh200 = generation.built_target("sm90", device_kind="NVIDIA GH200 480GB")
+    launch = grouped_matmul.MosaicTgmm()
+
+    def workspaces(width: int) -> set[tuple[int, ...]]:
+        # The fp32 arrays of rank five its program creates: a balanced tail's workspace (`mosaic.workspace`).
+        with generation.assumed(gh200):
+            program = jax.make_jaxpr(lambda tokens, cotangent: launch._fwd(
+                tokens, cotangent, jnp.asarray([8192], jnp.int32), out_dtype="float32", interpret=False,
+                dense=True, config=tile))(jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16),
+                                          jax.ShapeDtypeStruct((8192, width), jnp.bfloat16))
+        avals = (var.aval for eqn in programs.equations(program.jaxpr) for var in eqn.outvars)
+        return {aval.shape for aval in avals
+                if isinstance(aval, ShapedArray) and aval.ndim == 5 and aval.dtype == jnp.float32}
+
+    assert workspaces(9216) == {(2, 66 + 30, 2, 64, 256)}
+    assert workspaces(9215) == set()
+

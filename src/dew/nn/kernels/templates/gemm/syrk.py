@@ -31,13 +31,14 @@ from dew.nn.kernels.templates import bundles, cost as unit_cost, mosaic, resourc
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams
-from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, walk_cost, walked_shares
+from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
     family_of,
     tile_columns,
     tile_rows,
+    tiled_walk,
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
@@ -514,8 +515,7 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
                            cluster=pair, resident=tiles.programs, scalars=1 if has_poly else 0,
                            registers=registers, producer=tiles.producers.of(SYRK), shared=shared, moves=MOVES,
                            model_flops=flops,
-                           cost=walk_cost(walked_shares(tiles, total_tiles), steps, *operands, out_type,
-                                          tiles=total_tiles))
+                           cost=tiled_walk(tiles, family, total_tiles, steps).stated(*operands, out_type))
     return kernel(*operands)
 
 

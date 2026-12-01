@@ -50,9 +50,21 @@ def cutlass_tile(architecture: str, out_dtype) -> tiling.Tiles:
 
     kernel = importlib.import_module('dew_cutlass').KERNELS[(architecture, jnp.dtype(out_dtype).name)]
     rows, columns, depth = kernel.tile
-    return tiling.Tiles(rows, columns, depth, kernel.stages, 1,
-                            warpgroups=kernel.consumers // resources.THREADS, cluster=kernel.cluster,
-                            family=kernel.instructions)
+    warpgroups = kernel.consumers // resources.THREADS
+    if kernel.cluster == 2 and warpgroups == 1 and kernel.instructions in PAIRED:
+        # One warpgroup's product spanning a pair of multiprocessors (`Family.pairs_product`, a B200 build's
+        # 2-SM tcgen05 MMA): its tile the pair's, each CTA's rows and the right operand's columns its half
+        # (`pricing.tile_rows`, `tile_columns` span them back).
+        return tiling.Tiles(rows // 2, columns // 2, depth, kernel.stages, 1, warpgroups=1, cluster=2,
+                            family=PAIRED[kernel.instructions])
+    return tiling.Tiles(rows, columns, depth, kernel.stages, 1, warpgroups=warpgroups, cluster=kernel.cluster,
+                        family=kernel.instructions)
+
+
+PAIRED = {'tcgen05': 'tcgen05.pair'}
+"""Dew's bundle whose products span a pair of multiprocessors for each instruction family a dew_cutlass
+build names (`cutlass_tile`): a B200 build's 2-SM kernel, its tile one warpgroup over a cluster of two, which
+Dew's `tcgen05` takes no product of (dew-cutlass-cu13 0.2.4's sm100 record refused by `Tiles`, 2026-12-01)."""
 
 
 def cutlass_built_for(generation_name: str) -> str | None:
@@ -176,9 +188,12 @@ class CutlassTgmm(_Cutlass):
 
     def tile(self, ba) -> tiling.Tiles | None:
         # Dew's record of a kernel gradient pairs no row tiles (`tiling.Tiles.cluster`: `tgmm` takes no
-        # pair), whatever cluster the binary's kernel runs on.
+        # pair), whatever cluster the binary's kernel runs on, but where one product spans the pair
+        # (`PAIRED`), the pair the product's own.
         tile = super().tile(ba)
-        return None if tile is None else dataclasses.replace(tile, cluster=1)
+        if tile is None or tile.family in PAIRED.values():
+            return tile
+        return dataclasses.replace(tile, cluster=1)
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), gather: tuple | None = None, *, out_dtype: str, interpret: bool,
