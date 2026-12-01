@@ -329,6 +329,33 @@ def _site(salt: int = 5461):
     return dew, reference, draw
 
 
+def test_a_flow_is_skipped_only_where_every_kind_published_and_none_claims(store, monkeypatch):
+    """A flow for native choices is skipped on a GPU where every one of its kinds' prepares published what
+    its own compile claims there and none claims one (`model_flows.unclaimed`): not while a kind has yet to
+    publish, not where one kind claims (its other kinds run beside it, the flow whole), and a record another
+    GPU wrote is refused (train 1549's review, F3: a kind claiming nothing compiled its others' arms again
+    to read their claims)."""
+    monkeypatch.setenv(tier_wire.TRUTHS, str(store))
+    flow = next(flow for flow in model_flows.FLOWS if any(flow.native.values()) and len(flow.kinds) > 1)
+    first, *others = flow.kinds
+
+    def published(kind: str, claimed: list[str], target: str = "sm90") -> None:
+        directory = model_flows.store_of(flow, kind)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / model_flows.CLAIMS).write_text(json.dumps(
+            {"stamp": model_flows.stamp(), "target": target, "claimed": claimed}))
+
+    published(first, [])
+    assert not model_flows.unclaimed(flow, "sm90")
+    for kind in others:
+        published(kind, [])
+    assert model_flows.unclaimed(flow, "sm90")
+    published(others[0], sorted(next(choices for choices in flow.native.values() if choices)))
+    assert not model_flows.unclaimed(flow, "sm90")
+    with pytest.raises(ValueError):
+        model_flows.unclaimed(flow, "sm100")
+
+
 def test_a_prepared_site_judges_as_one_that_computes_its_truth_and_refuses_a_missing_or_stale_one(tmp_path):
     """A site prepared (`compiled_truths(prepare=True)`) compiles its truth's programs and its arms' for every
     shape its stages' draws take and runs no arm; judged from that store it passes as it passes computing
