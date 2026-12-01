@@ -93,14 +93,15 @@ _INTERPRETED = contextvars.ContextVar("interpreted_on", default="sm90")
 FED = {"dkv_family": "wgmma.fed", "dkv_consumers": 2}
 """The dK/dV launch on an H100's layout whose consumers feed their rings, its two consumers splitting each
 slot's queries (`attention_mosaic_program.split_queries`), as the derivation takes it."""
-BACKWARD_FORMS = ("default", "fused", "fused-shared-dq", "fused-keys-first", "fused-shared-keys", "accurate")
+BACKWARD_FORMS = ("default", "fused", "fused-pairs", "fused-keys-first", "fused-shared-keys", "accurate")
 """The backward's forms (`_backward_form`): the fast in two launches and in one each way, and the
 accurate."""
-WGMMA_FORMS = ("fused", "fused-shared-dq", "fused-keys-first", "fused-shared-keys")
+WGMMA_FORMS = ("fused", "fused-pairs", "fused-keys-first", "fused-shared-keys")
 """The backward's forms on an H100's layouts alone: its one launch, whose tile of the call forms an A100's
 registers hold at no extent (64 x 64 holds 258 a thread, 32 x 128 in two column halves 258, et-a100bwd2),
-its two consumers sharing each tile's dQ by its columns, and `FED`'s fed consumers and its shared keys,
-which an A100's mma.sync, one warpgroup, takes none of."""
+of one consumer or two over a key pair (sharing each tile's dQ by its columns where its call admits it,
+`attention_mosaic_program.dq_shared`), and `FED`'s fed consumers and its shared keys, which an A100's
+mma.sync, one warpgroup, takes none of."""
 HOOKED_FORMS = ("default", "accurate")
 """The forms every hooked call takes: its fast form's one launch takes a hook of no parameters, an initial
 state or a draw alone."""
@@ -123,9 +124,9 @@ def _backward_form(form: str) -> tuple[bool, attention_mosaic.BackwardTiles | No
     beside a producer and the keys-first dK/dV launch two consumers sharing a key block (`FED`), the
     accurate form's at its derivation's tiles (None) or its sums in two column halves where it is
     `accurate-halves` (a width split's, `BackwardTiles.columns`); or the fast form's one launch (`fused`),
-    queries first on the dQ launch's layout, there two consumers sharing each tile's dQ by its columns over
-    both's keys (`fused-shared-dq`, `attention_mosaic_program.dq_shared`), or keys first on `FED`'s
-    (`fused-keys-first`), each consumer
+    queries first on the dQ launch's layout, of two consumers over a key pair (`fused-pairs`, each tile's dQ
+    shared by its columns where its call admits it: `attention_mosaic_program.dq_shared`), or keys first
+    on `FED`'s (`fused-keys-first`), each consumer
     64 of a slot's 128 queries, or queries first over keys its two consumers share on `FED`'s layout
     (`fused-shared-keys`); or the fast form at its derivation's tiles (`derived`)."""
     family = INTERPRETED_ON[_INTERPRETED.get()]
@@ -141,7 +142,7 @@ def _backward_form(form: str) -> tuple[bool, attention_mosaic.BackwardTiles | No
         return True, attention_mosaic.BackwardTiles(64, 64, 2, 1, columns=2, family=family, narrow=True)
     if form == "fused":
         return False, attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=True, family=WGMMA)
-    if form == "fused-shared-dq":
+    if form == "fused-pairs":
         return False, attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
     if form == "fused-shared-keys":
         return False, attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=FED["dkv_family"],
@@ -588,14 +589,15 @@ def test_the_backward_from_the_kept_output_is_on_par_interpreted(call, form):
 
 
 @INTERPRETS
-@on_each_family_for("form", ["default", "fused", "fused-shared-dq"])
+@on_each_family_for("form", ["default", "fused", "fused-pairs"])
 @pytest.mark.parametrize("call", CALLS)
 def test_a_backward_over_a_part_real_last_query_tile_is_on_par_interpreted(call, form):
-    """The backward of 160 queries over 256 keys, in two launches and in one (its consumers sharing dQ, too,
-    its keys filling its pairs: `attention_mosaic_program.dq_shared`): its queries padded to 256
-    for its 128-row programs, its third 64-row query tile 32 real rows and its fourth wholly padding, which
-    no key block reads (`attention_mosaic_program.read_tiles`), its keys whole tiles and pairs (no step
-    bounded by them): its dK, dV and its real queries' dQ within check 1 of the reference from float64."""
+    """The backward of 160 queries over 256 keys, in two launches and in one: its third 64-row query tile
+    32 real rows, which its key blocks read; where two consumers' programs pad its queries to 256
+    (`fused-pairs`, its consumers sharing dQ, its keys filling its pairs: `attention_mosaic_program.
+    dq_shared`), its fourth wholly padding, which none reads (`attention_mosaic_program.read_tiles`; one
+    consumer's pad them to 192, no fourth); its keys whole tiles and pairs (no step bounded by them): its dK,
+    dV and its real queries' dQ within check 1 of the reference from float64."""
     _check_backward(call, (1, 160, 2, 1), form=form, interpret=True, keys=256)
 
 
