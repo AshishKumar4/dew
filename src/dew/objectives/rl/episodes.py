@@ -953,9 +953,12 @@ class _ServedTurns:
         # task's own, set on its server as it is made and never by `reload`, so a policy bound to other ones
         # over the same model and tree is served by a server of its own (train 1539's review, F1): its
         # numerics, and its pins as they hold where a server is made (`InItsForm.pinned`, a caller's own
-        # choices over them), among the trace states.
+        # choices over them), among the trace states. Of the progress it draws at, the kind alone, the run's
+        # end or a run's progress, which a server serves as it was built (`Server.reload`); the updates a
+        # reload hands it.
         served = (_cache.Same(task.model), _cache.Same(task.processor), sampling, task.max_new_tokens,
-                  task.max_length, task.n, task.prefix, task.precision, task.borrowed)
+                  task.max_length, task.n, task.prefix, task.precision, task.borrowed,
+                  task.progress.updates is None)
         with task.pinned():
             states = _cache.trace_states()
         made_for = (None if holds_packed(task.model, task.served) else

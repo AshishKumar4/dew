@@ -71,10 +71,11 @@ def collector(model, variables, sampling, *, n: int = 1, **changes) -> EpisodeCo
                             RESPONSE, TURNS, sampling=sampling, **changes)
 
 
-def collected(collector: EpisodeCollector, variables, key: int = 23) -> dict[str, np.ndarray]:
-    """One cohort of `GROUPS` episodes of one task: every turn's context (right-padded with -1), action
-    (padded with -1) and both likelihoods, by episode and turn."""
-    snapshot = Snapshot(variables, 0, 0, jax.random.key(key))
+def collected(collector: EpisodeCollector, variables, key: int = 23, updates: int = 0
+              ) -> dict[str, np.ndarray]:
+    """One cohort of `GROUPS` episodes of one task, its snapshot after `updates` updates: every turn's
+    context (right-padded with -1), action (padded with -1) and both likelihoods, by episode and turn."""
+    snapshot = Snapshot(variables, updates, updates, jax.random.key(key))
     episodes = collector.episodes(snapshot, [Task("31")], GROUPS)
     shape = (len(episodes) * TURNS, RESPONSE)
     held = {"tokens": np.full(shape, -1, np.int32), "raw": np.zeros(shape, np.float64),
@@ -354,11 +355,12 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_
     later cohort's snapshot reloaded into it (`Server.reload`), and its cache, states and copy of the weights
     released when a cohort's collection returns (`Server.release`), which admits nothing until reloaded: a
     later cohort draws what a fresh collector's own server draws over the same snapshot, every action and
-    likelihood (row 14230: a server made a cohort was most of a served cohort's host time). A cohort whose
-    keys another PRNG draws, traced under other kernel choices (its stack run a layer at a time) or compiled
-    with other XLA options is served by a server made for it, as a fresh collector's is, each changed alone
-    from the server held before it (train 1531's review: a server made under other trace states or options
-    was reused)."""
+    likelihood (row 14230: a server made a cohort was most of a served cohort's host time), each later
+    cohort at a run's progress an update past the one before (row 14638: the progress a cohort draws at is
+    a reload's to hand the server). A cohort whose keys another PRNG draws, traced under other kernel choices
+    (its stack run a layer at a time) or compiled with other XLA options is served by a server made for it,
+    as a fresh collector's is, each changed alone from the server held before it (train 1531's review: a
+    server made under other trace states or options was reused)."""
     from contextlib import ExitStack
 
     from dew.nn.kernels.options import compiled_with
@@ -378,14 +380,15 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_
                "a stack a layer at a time": (lambda: generation.chosen(layer_scan="plain"),),
                "other XLA options": (lambda: compiled_with({"xla_dump_to": str(tmp_path)}),)}
     entered: tuple = ()
-    for label, change in changes.items():
+    for updates, (label, change) in enumerate(changes.items(), start=1):
         entered += change
         held = served.served.server
         with ExitStack() as stack:
             for context in entered:
                 stack.enter_context(context())
-            again = collected(served, second)
-            fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second)
+            again = collected(served, second, updates=updates)
+            fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second,
+                              updates=updates)
         assert served.served.server.released
         assert (served.served.server is held) == (label == "the same trace states"), label
         for name, expected in fresh.items():
@@ -393,24 +396,27 @@ def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_
 
 
 @pytest.mark.parametrize("bound", ["another model", "other numerics", "other kernel pins",
-                                   "the same arrays split for training"])
+                                   "the same arrays split for training", "the run's end"])
 def test_a_cohort_whose_policy_binds_its_snapshot_otherwise_is_served_as_it_is_bound(bound):
     """A policy whose `bind` hands a cohort's snapshot to another model over a tree of the same shapes (its
-    logits scaled otherwise), or to the same model under other numerics or kernel pins (`InItsForm`), is
-    served as it is bound, by a server made for it, as a fresh collector's policy bound so draws, every
-    action and likelihood: the server a cohort before was made for the policy before, which a reload of the
-    weights alone keeps (train 1536's review, F2; train 1539's, F1: a bind changing only numerics or pins
-    reused it); and a snapshot handed as the same arrays split for training, which a server serves where they
-    lie, by a server of its own, not the one that stacked a tree of them (Sol's second review of row
-    14338's head)."""
+    logits scaled otherwise), to the same model under other numerics or kernel pins (`InItsForm`), or at the
+    run's end in place of the run's progress the collection hands it, is served as it is bound, by a server
+    made for it, as a fresh collector's policy bound so draws, every action and likelihood: the server a
+    cohort before was made for the policy before, which a reload of the weights alone keeps, and a reload
+    refuses another kind of progress (train 1536's review, F2; train 1539's, F1: a bind changing only
+    numerics or pins reused it; row 14638: one changing the progress's kind was reloaded, and refused); and
+    a snapshot handed as the same arrays split for training, which a server serves where they lie, by a
+    server of its own, not the one that stacked a tree of them (Sol's second review of row 14338's head)."""
     from dew.batch import freeze
     from dew.nn.precision import Numerics
+    from dew.nn.progress import END
 
     model = attention_model()
     changed = {"another model": {"model": replace(model, logits_scaling=2.0)},
                "other numerics": {"precision": Numerics(forms="accurate")},
                "other kernel pins": {"kernels": (("layer_scan", "plain"),)},
-               "the same arrays split for training": {}}[bound]
+               "the same arrays split for training": {},
+               "the run's end": {"progress": END}}[bound]
     split = bound == "the same arrays split for training"
     variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     rebinding = {"on": False}
@@ -429,9 +435,10 @@ def test_a_cohort_whose_policy_binds_its_snapshot_otherwise_is_served_as_it_is_b
     rebinding["on"] = True
     again = collected(served, variables)
     assert served.served.server is not held
-    fresh = collected(EpisodeCollector(replace(TextGeneration(model, variables), **changed), conversations,
-                                       lambda episode: 1.0, PROMPT, RESPONSE, TURNS, sampling=GREEDY,
-                                       cache=PagedKV(page_size=2)), variables)
+    # A fresh collector's policy bound as the served one is now.
+    bound_so = EpisodeCollector(Rebinding(model, variables), conversations, lambda episode: 1.0, PROMPT,
+                                RESPONSE, TURNS, sampling=GREEDY, cache=PagedKV(page_size=2))
+    fresh = collected(bound_so, variables)
     for name, expected in fresh.items():
         np.testing.assert_array_equal(again[name], expected, err_msg=name)
 
