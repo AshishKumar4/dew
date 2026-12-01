@@ -657,7 +657,6 @@ _UNCERTIFIED: dict[tuple, str] = {}
 product: why."""
 
 
-
 _PULLED: contextvars.ContextVar = contextvars.ContextVar("certified_pulled", default=False)
 """Whether a launch traced here runs as reverse mode runs it (`pulled`)."""
 
@@ -775,9 +774,7 @@ def _aside_block() -> Iterator[Aside]:
         yield aside
     except BaseException:
         # Its captures, which no settle keeps once its trace raised, withdrawn: the next asking lowers afresh.
-        for key, each in aside.pending.items():
-            if each.kernels is not None:
-                lowerings.withdrawn(key, each.kernels)
+        _withdrawn_captures(aside.pending.items())
         raise
     finally:
         _ASIDE.reset(token)
@@ -806,8 +803,28 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     for that retry to record (`settling`, which every caller settles within). The keys of those refused."""
     settlement = _SETTLING.get()
     assert settlement is not None
+    captured = list(aside.pending.items())
+    try:
+        return _settled_captures(aside, captured, settlement)
+    except BaseException:
+        # Every capture it took withdrawn where it raised (a replay's ValueError): none holds its replay's
+        # closure, the next asking lowers afresh (kernel audit P2 14640: a trace leaves its block first).
+        _withdrawn_captures(captured)
+        raise
+
+
+def _withdrawn_captures(captured: Iterable[tuple[tuple, _AsideLaunch]]) -> None:
+    """Each of `captured` withdrawn where its lowering under way is its own (`lowerings.withdrawn`)."""
+    for key, each in captured:
+        if each.kernels is not None:
+            lowerings.withdrawn(key, each.kernels)
+
+
+def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], settlement: "_Settlement"
+                      ) -> frozenset[tuple]:
+    """`_settled_aside`'s keeping of each of `captured`, in order, the keys of those refused."""
     refused = set()
-    for key, each in list(aside.pending.items()):
+    for key, each in captured:
         # A launch a derivation certified (a route's eligibility) and no trace called: no program holds it.
         if each.kernels is None:
             continue
@@ -1938,7 +1955,6 @@ autotune cache beside the persistent cache (`--xla_gpu_per_fusion_autotune_cache
 write (the mode's default, UPDATE)."""
 
 _FOR_DEVICES: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_for_devices", default=False)
-
 
 
 @contextlib.contextmanager
