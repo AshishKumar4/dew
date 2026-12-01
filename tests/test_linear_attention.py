@@ -1293,6 +1293,11 @@ def test_the_fused_step_compiles_within_each_gpus_resources(target):
     assert found and not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
+FORKED_GRADIENT_SEEDS = {"permuted": 16, "one token each": 32, "tree": 32}
+"""Check 1's declared seeds for the gated delta net's gradients over forks by layout (`forks_support`), sized
+by `seeds_for` on armada."""
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_memory_and_history_as_their_own_rows_do(reference,
                                                                                            geometry, layout):
@@ -1302,4 +1307,4 @@ def test_documents_that_continue_another_read_its_memory_and_history_as_their_ow
     (`forked_conv`) and the recurrence starts from its parent's final memory (`forked_scan`), documents
     numbered out of their order in the row, one token each among them, and a chain three deep."""
     assert_forks_as_own_rows(layer(geometry), layer_params(reference), geometry["hidden_size"], layout,
-                               "gated delta net")
+                             "gated delta net", gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
