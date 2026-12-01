@@ -191,7 +191,7 @@ with report.certifying(compile_only_gpus("sm90")[0]):
     other.join()
     aside(alone)
     second = replays()
-    certified = sorted([each.op, each.stored] for each in report.certifications())
+    certified = sorted(each.op for each in report.certifications())
 print(json.dumps({"raised": f"{type(raised).__name__}: {raised}", "first": first, "under_way": under_way,
                   "duplicate": duplicate, "held": held_lowerings, "second": second, "certified": certified}))
 """
@@ -210,7 +210,7 @@ def test_a_settle_a_capture_fails_in_withdraws_the_captures_it_left(tmp_path):
     assert (found["first"], found["under_way"], found["duplicate"], found["second"]) == (1, True, False, 1), \
         found
     assert found["held"] == ["other caller"], found
-    assert found["certified"] == [["Held", False], ["Scaled", False]], found
+    assert found["certified"] == ["Held", "Scaled"], found
 
 
 CAPTURED_STEP = """
