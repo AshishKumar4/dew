@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Hopper launch pricing distinguishes tensor-load coordinate setup, store-group commits, and waits.
+  Batching several stores pays for one group commit rather than a flush per store.
+
 - The Mosaic GPU cost model counts each fully unrolled scan trip in its own register layouts, including
   the L2 requests of an atomic store whose input changes layout between trips.
 
