@@ -37,7 +37,7 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
     operations and its `reductions` the counting's (`emission`'s)."""
     facts = _Layouts(elementwise, reductions, _stated(jaxpr))
     root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
-    return Layouts(facts, root)
+    return root
 
 
 def indexed(jaxpr, elementwise: frozenset) -> frozenset:
@@ -78,28 +78,16 @@ class _Default:
     layout: fragments.WGStridedFragLayout
 
 
-@dataclasses.dataclass(frozen=True)
-class BodyLayouts:
-    """Layouts in one lowered body. A load with a default can still take a later use's layout."""
+class Layouts(dict):
+    """Register layouts in a region, its nested regions by call site, and its fully unrolled trips.
 
-    laid: dict
-    defaults: dict
+    Trips stop at the first stable carry: the last scope prices every remaining copy of the body.
+    """
 
-    def operand(self, atom):
-        return self.defaults.get(atom, self.laid.get(atom)) if isinstance(atom, jax_core.Var) else None
-
-
-@dataclasses.dataclass(frozen=True)
-class Layouts:
-    """Layout inference for one kernel, including its separately lowered unrolled trips."""
-
-    facts: "_Layouts"
-    root: BodyLayouts
-
-    def trips(self, equation, body: BodyLayouts):
-        given = [body.operand(atom) for atom in equation.invars]
-        for scope, _ in self.facts.unfold(equation.params, given):
-            yield scope
+    def __init__(self):
+        super().__init__()
+        self.regions: dict[int, Layouts] = {}
+        self.trips: list[Layouts] = []
 
 
 def congruences(jaxpr) -> dict:
@@ -141,25 +129,14 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
         self.elementwise, self.reductions, self.stated = elementwise, reductions, stated
         self.bodies: dict = {}
 
-    def body(self, jaxpr, given: tuple) -> tuple[BodyLayouts, list]:
-        # The same body with the same input layouts has the same transfer. Share it across trips and
-        # warpgroup counts, within this kernel only.
+    def body(self, jaxpr, given: tuple) -> tuple[Layouts, list]:
+        # Repeated copies with the same incoming layouts have the same transfer.
         key = (jaxpr, given)
         if key not in self.bodies:
-            found: dict = {}
-            out = _propagated(jaxpr, given, found, self)
-            defaults = {var: value for var, value in found.items() if isinstance(value, _Default)}
-            found.update((var, value.layout) for var, value in defaults.items())
-            self.bodies[key] = BodyLayouts(found, defaults), out
+            scope = Layouts()
+            out = _propagated(jaxpr, given, scope, self)
+            self.bodies[key] = scope, out
         return self.bodies[key]
-
-    def unfold(self, params, given):
-        consts, carried, xs = params["ft_in"].update(given).unpack()
-        scanned = (None,) * len(xs)
-        for _ in range(params["length"]):
-            scope, out = self.body(params["jaxpr"].jaxpr, (*consts, *carried, *scanned))
-            carried = out[:len(carried)]
-            yield scope, carried
 
     def leaf(self, equation, given: list, hint) -> list:
         primitive, params, outs = equation.primitive, equation.params, equation.outvars
@@ -271,7 +248,8 @@ def _propagated(jaxpr, given: Sequence, found: MutableMapping, facts: _Facts) ->
     def note(var, fact) -> None:
         if isinstance(var, jax_core.DropVar):
             return
-        found[var] = fact if var not in found else facts.join(found[var], fact)
+        stored = fact.layout if isinstance(found, Layouts) and isinstance(fact, _Default) else fact
+        found[var] = stored if var not in found else facts.join(found[var], stored)
         if fact is not None:
             known[var] = fact
 
@@ -297,6 +275,14 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
     else its own (`facts.leaf`)."""
     primitive, params, outs = equation.primitive, equation.params, equation.outvars
     unknown = [None] * len(outs)
+    inner = programs.called(equation)
+    if isinstance(found, Layouts) and (inner is not None or primitive in (
+            pallas.run_scoped_p, mpmd.mpmd_map_p, lax.cond_p, lax.while_p, lax.scan_p)):
+        # A shared callee's Vars are identical at every invocation. Its operands and unrolled trips
+        # belong to this call site, not to every call of the same Jaxpr.
+        region = Layouts()
+        found.regions[id(equation)] = region
+        found = region
     if primitive is pallas.run_scoped_p:
         # Its body's leading inputs its operands (`pallas.run_scoped`), the rest the refs it allocates.
         body = params["jaxpr"]
@@ -320,7 +306,12 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
         body = params["jaxpr"].jaxpr
         whole = unrolled(params)
         if whole and isinstance(facts, _Layouts):
-            for _, after in facts.unfold(params, given):
+            scanned = (None,) * len(xs)
+            for _ in range(params["length"]):
+                scope, out = facts.body(body, (*consts, *carried, *scanned))
+                if isinstance(found, Layouts):
+                    found.trips.append(scope)
+                after = out[:len(carried)]
                 if after == carried:
                     break
                 carried = after
@@ -329,7 +320,7 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
                                                       facts)[:len(held)],
                        carried, found, facts, params["length"] if whole else None)
         return kept + [None] * (len(outs) - len(kept))
-    if (inner := programs.called(equation)) is not None:
+    if inner is not None:
         # A call (a jit's, a custom rule's, a custom batching's): its program on its operands one for one.
         return _propagated(inner, given, found, facts)
     if primitive is lax.optimization_barrier_p:
