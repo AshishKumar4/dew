@@ -259,8 +259,8 @@ def test_a_chosen_reference_kernel_runs_a_window_band_on_the_reference_path(monk
 def test_a_split_kernel_named_takes_a_long_window_whole(implementation):
     """A bf16 window of 64 over 512 tokens (past two spans) named onto a split kernel, FlashAttention's or
     cuDNN's forward beside the template's training, on an H100: its arms both take the window as it is, so
-    the call runs whole, not banded under a mask, which the template's training refuses; its training traces
-    on the template alone."""
+    the call runs whole, not banded under a mask, which the template's training refuses (`KernelRefused`,
+    its mask), the split kernel its one route."""
 
     query = jax.ShapeDtypeStruct((1, 512, 4, 64), jnp.bfloat16)
 
@@ -269,7 +269,8 @@ def test_a_split_kernel_named_takes_a_long_window_whole(implementation):
 
     with generation.assumed("sm90"), generation.routes() as routes:
         jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), query, query, query)
-    assert {route.kernel for route in routes if route.choice is generation.Choice.ATTENTION} == {"template"}
+    kernels = {route.kernel for route in routes if route.choice is generation.Choice.ATTENTION}
+    assert kernels == {implementation}, kernels
 
 
 def test_memory_grows_with_the_window_not_the_square_of_the_sequence():
