@@ -14,19 +14,23 @@ import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 
 from dew._records import JSON, json_value
-from dew.data.analysis import _member_keys, _members, _name, _until, same_stage
+from dew.data.analysis import _drops, _member_keys, _members, _name, _until, same_stage
 from dew.data.lowering import _member_key
 from dew.data.mixing import Proportions, _weights
 from dew.data.ordering import place_of
 from dew.data.pipeline import (
     BatchStage,
     Combined,
+    Interleave,
     Mixture,
     Phases,
     Pipeline,
     Repeat,
+    Shuffle,
     Slice,
+    Stage,
     TokenBudget,
+    TokenSplit,
     with_children,
 )
 from dew.data.plan import fingerprint, identified, structured
@@ -84,30 +88,77 @@ def _order_keys(phases: Phases) -> Callable[[Pipeline], str]:
     mix's member's draws and shuffles are keyed by it, so a store read under two names is two corpora, and
     one read under one name in two phases one, continued past what the first trained; a later store of a
     name that reads another content, or an unnamed store alike in every stated field (two torch datasets of
-    one class, whose descriptions are their class's: train 1490's P-F7, 1504's F5), the name with its place
-    among them. Taken once, where a later phase first asks (its first phase prepared, so a store it
-    provisioned in place states its index for every copy, as a resume's does: taken before, a copy's facts
-    were held without it and its plan moved on resuming; the review of train 1504's F5), and looked up by
-    the store a chain reads and its name (`_reading`), so a store a later phase provisions keeps its key."""
+    one class, whose descriptions are their class's: train 1490's P-F7, 1504's F5), or one read in another
+    view of its places (`_view`, `_same_view`: the trained side of a token holdout beside the held, row
+    14641), the name with its place among them, an ordinal of the order the phases read them in, which a
+    saved key states with no object of the process. Taken once, where a later phase first asks (its first
+    phase prepared, so a store it provisioned in place states its index for every copy, as a resume's does:
+    taken before, a copy's facts were held without it and its plan moved on resuming; the review of train
+    1504's F5), and looked up by the store a chain reads, its name and its view (`_reading`), so a store a
+    later phase provisions keeps its key."""
     @functools.cache
-    def keys() -> dict[tuple[int, str], str]:
-        stores: dict[str, list[str]] = {}
-        held: dict[tuple[int, str], str] = {}
+    def keys() -> list[tuple[int, str, tuple[Stage, ...], str]]:
+        # By name, each content and view in the order the phases first read them, a view told from another
+        # by its steps' equivalence (`_same_view`), never by a description of them.
+        stores: dict[str, list[tuple[str, tuple[Stage, ...]]]] = {}
+        held: list[tuple[int, str, tuple[Stage, ...], str]] = []
         for pipeline in phases.pipelines:
             for chain in _corpora(pipeline):
-                name, content = _name(chain), _corpus_key(chain, local=True)
+                name, view, content = _name(chain), _view(chain), _corpus_key(chain, local=True)
                 contents = stores.setdefault(name, [])
-                if content not in contents:
-                    contents.append(content)
-                place = contents.index(content)
-                held.setdefault((_reading(chain), name),
-                                name if place == 0 else fingerprint({"name": name, "place": place}))
+                place = next((at for at, (stated, seen) in enumerate(contents)
+                              if stated == content and _same_view(seen, view)), None)
+                if place is None:
+                    place = len(contents)
+                    contents.append((content, view))
+                held.append((_reading(chain), name, view,
+                             name if place == 0 else fingerprint({"name": name, "place": place})))
         return held
 
     def key(chain: Pipeline) -> str:
-        return keys()[(_reading(chain), _name(chain))]
+        reading, name, view = _reading(chain), _name(chain), _view(chain)
+        return next(keyed for read, named, seen, keyed in keys()
+                    if read == reading and named == name and _same_view(seen, view))
 
     return key
+
+
+def _view(chain: Pipeline) -> tuple[Stage, ...]:
+    """The program that puts each of `chain`'s records where it places them for the phases that continue it
+    (`_placing`): its steps before those places through the last that puts a record at another place than
+    the one it read it at (`_moves`). Every step before that one shapes what it moves (a prefix before a
+    token holdout cuts another order's tokens, a step on each record their lengths), so all of them are the
+    view; the steps after it that keep every place (a prefix, a step on each record) and those after the
+    places (a batch, a repeat) are none of it: a prefix continues its whole (train 1504's F5 review). Places
+    count records, not tokens: a token holdout's either part is a view of its own, its records spans of the
+    store's documents (`dew.data.lowering._token_spans`: the one it cuts in two in each part, a document of
+    no tokens in neither), so the whole read after one part reads from its own start."""
+    placed = chain.stages[:_placing(chain)]
+    moved = [at for at, stage in enumerate(placed) if _moves(stage)]
+    return tuple(placed[:moved[-1] + 1]) if moved else ()
+
+
+def _same_view(left: tuple[Stage, ...], right: tuple[Stage, ...]) -> bool:
+    """Whether two views (`_view`) are one: step for step the same (`same_stage`), a step whose identity a
+    plan states wholly by its code and what it closes over (a function a factory made) equal to another's
+    alike, one it names by its kind alone (a lambda, a partial) the same only as the same object, so two
+    views no identity tells apart are two (train 1575's F1: told by a description that leaves out what a
+    function closes over, two of one factory's functions over other lengths were one)."""
+    return len(left) == len(right) and all(same_stage(made, kept) for made, kept in zip(left, right,
+                                                                                        strict=True))
+
+
+def _moves(stage: Stage) -> bool:
+    """Whether `stage` puts a record at another place than the one it reads it at: it drops or makes records
+    (`_drops`; a token holdout's spans, either part's), reorders them (a shuffle, an interleave) or skips
+    some first (a slice from past its start or by a stride)."""
+    match stage:
+        case Shuffle() | Interleave() | TokenSplit():
+            return True
+        case Slice(selection=selection):
+            return (selection.start or 0) != 0 or (selection.step or 1) != 1
+        case _:
+            return _drops(stage)
 
 
 def _reading(chain: Pipeline) -> int:
