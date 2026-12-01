@@ -738,7 +738,8 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
     """At Hopper Qwen3.5-4B width, fused MLP training compiles spill-free, uses plain down dX matching
     the standalone down-dX tile, and uses 1-accumulator `chained` gate+up dX matching the standalone
     gate-dX tile (never 2-accumulator `joined` or tile-shrinking pulled down dX)."""
-    from kernel_compile import KernelCase, compile_mosaic_kernels, lowered_for, mosaic_failures
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, lowered_for, mosaic_failures
 
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
     from dew.nn.kernels import gemm, tuning
@@ -905,8 +906,8 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
         h_op, h_ba = h_case.call.bound[grouped_matmul.MOSAIC.name]
         assert gemm_route._tile_waves(p_case, p_ba, wide_tile)[0] == 1
         assert gemm_route._tile_waves(h_case, h_ba, narrow_tile)[0] == 2
-        with tuning.pinned({(p_op, p_op.keyed(p_ba)): wide_tile,
-                            (h_op, h_op.keyed(h_ba)): narrow_tile}):
+        with tuning.pinned({(p_op, p_op.keyed(p_ba).autotuning_cache_key): wide_tile,
+                            (h_op, h_op.keyed(h_ba).autotuning_cache_key): narrow_tile}):
             assert not gemm_route._keeps_launch(
                 lhs_g, rhs_g, sizes_g, add_epilogue, (side_g,), (jnp.bfloat16,), (), options)
 
