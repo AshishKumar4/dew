@@ -775,9 +775,7 @@ def _aside_block() -> Iterator[Aside]:
         yield aside
     except BaseException:
         # Its captures, which no settle keeps once its trace raised, withdrawn: the next asking lowers afresh.
-        for key, each in aside.pending.items():
-            if each.kernels is not None:
-                lowerings.withdrawn(key, each.kernels)
+        _withdrawn_captures(aside.pending.items())
         raise
     finally:
         _ASIDE.reset(token)
@@ -806,8 +804,32 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     for that retry to record (`settling`, which every caller settles within). The keys of those refused."""
     settlement = _SETTLING.get()
     assert settlement is not None
+    # Every capture it settles, withdrawn where it raises (`_withdrawn_captures`): the settle owns them.
+    captured = list(aside.pending.items())
+    try:
+        return _settled_captures(aside, captured, settlement)
+    except BaseException:
+        # A capture's replay or its keeping raised (a ValueError draining one): each capture it took, kept or
+        # not, withdrawn where its own lowering is still under way, so none it left holds its replay's
+        # closure and constants, and the next asking lowers afresh (kernel audit P2 14640: a normal trace
+        # leaves its block before its settle, which no block's own withdrawal covers).
+        _withdrawn_captures(captured)
+        raise
+
+
+def _withdrawn_captures(captured: Iterable[tuple[tuple, _AsideLaunch]]) -> None:
+    """Each capture of `captured` withdrawn where its key's lowering under way is still its own future
+    (`lowerings.withdrawn`'s identity: one another caller made since is left to it)."""
+    for key, each in captured:
+        if each.kernels is not None:
+            lowerings.withdrawn(key, each.kernels)
+
+
+def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], settlement: "_Settlement"
+                      ) -> frozenset[tuple]:
+    """`_settled_aside`'s keeping of each of `captured`, in order, the keys of those refused."""
     refused = set()
-    for key, each in list(aside.pending.items()):
+    for key, each in captured:
         # A launch a derivation certified (a route's eligibility) and no trace called: no program holds it.
         if each.kernels is None:
             continue
