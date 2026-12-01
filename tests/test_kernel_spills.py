@@ -1137,6 +1137,38 @@ def test_a_launch_taken_in_two_recordings_of_one_aside_block_records_its_miss_in
     assert [tuple(recorded.missed) for recorded in queued] == [misses, misses], queued
 
 
+class UncountedMeanwhile(Uncounted):
+    """`Uncounted` as a launch of its own identity, certified first by another caller while a block holds
+    it queued aside."""
+
+
+@COMPILE_ONLY
+@lowers("sm90")
+def test_a_spill_another_caller_certified_first_is_refused_in_the_queueing_scope_too():
+    """A launch queued aside in one scope (`report.lowered_aside`) and certified meanwhile in turn by another
+    caller in a scope of its own, which publishes its spill first: the queueing block's drain applies that
+    verdict to its own scope, so its lowering is retried past the tile (the review of 5556c: the drain
+    skipped a launch certified meanwhile, its scope unrefused, and the spilling lowering was returned)."""
+    import contextvars
+
+    devices, lowered = _paired_step(UncountedMeanwhile())
+
+    def certified_elsewhere() -> None:
+        # Another caller: no block certifying aside, no settle, its own scope.
+        report._ASIDE.set(None)
+        report._SETTLING.set(None)
+        with report.refusals():
+            lowered()
+
+    def first():
+        value = lowered()
+        contextvars.copy_context().run(certified_elsewhere)
+        return value
+
+    misses, refused, retries = _aside(devices, first, lowered)
+    assert retries and refused, (misses, refused, retries)
+
+
 class SpillingOnly(Uncounted):
     """`Uncounted`'s first tile alone, which spills in every compile, and no tile once a compile refused it: a
     launch whose every legal config spills."""
