@@ -18,12 +18,15 @@ from flax.traverse_util import flatten_dict
 from map_judge import marked_seeds
 from reference_error import as_given, assert_as_exact, dew_path
 
-from dew.decision import Decide, DecisionInputs, Question, SegmentLayout
+from dew.decision import Decide, DecisionInputs, Question, Score, SegmentLayout
 
 TEMPLATE = Path(__file__).parent / "fixtures" / "glide" / "chat_template.jinja"
 """fastino/GLiDE-9B's chat template at ab54df5a, the release's own."""
-CODES = tuple(chr(code) for code in range(ord("A"), ord("Z") + 1))
+LETTERS = tuple(chr(code) for code in range(ord("A"), ord("Z") + 1))
+CODES = LETTERS
 """The tiny release's codes, one byte token each."""
+ALL_CODES = (*LETTERS, *(first + second for first in LETTERS for second in LETTERS))[:255]
+"""A release of GLiDE-9B's count of codes, 255: its letters, then pairs of them, each its own token."""
 SPECIALS = ("<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>")
 LAYERS = ("linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention",
           "full_attention")
@@ -38,14 +41,17 @@ ANSWER_SEEDS = 8
 `seeds_for` paired on armada."""
 DRAWN_REQUESTS = 2
 """The request sets a check-1 draw scores together (`drawn`)."""
+FULL_SCORES = 4
+"""The drawn scores of all 255 levels whose prompts are laid out token for token."""
 WORDS = ("refund", "cancel", "track", "other", "order", "charge", "pending", "gold", "late", "broken",
          "urgent", "a", "the", "was", "is", "not", "still", "customer", "ticket", "twice", "today", "low",
          "high")
 
 
-def _tokenizer_files(directory: Path) -> None:
-    """A byte-level tokenizer with no merges (every byte one token, so every code is one), the release's
-    special tokens and its chat template, written into `directory`."""
+def _tokenizer_files(directory: Path, codes: tuple[str, ...]) -> None:
+    """A byte-level tokenizer with no merges (every byte one token, so every one-letter code is one), each
+    longer code of `codes` a token of its own, the release's special tokens and its chat template, written
+    into `directory`."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 
     alphabet = pre_tokenizers.ByteLevel.alphabet()
@@ -55,6 +61,7 @@ def _tokenizer_files(directory: Path) -> None:
     tokenizer.decoder = decoders.ByteLevel()
     tokenizer.add_special_tokens(list(SPECIALS[:3]))
     tokenizer.add_tokens(list(SPECIALS[3:]))
+    tokenizer.add_tokens([code for code in codes if len(code) > 1])
     tokenizer.save(str(directory / "tokenizer.json"))
     (directory / "tokenizer_config.json").write_text(json.dumps({
         "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>",
@@ -81,17 +88,18 @@ def _config(vocab: int) -> dict:
 
 
 @functools.cache
-def release() -> Path:
-    """The tiny release, written once: its tokenizer, config, every weight drawn off its initializer
-    (matrices at their fan-in's scale, every vector off zero and one), stored as transformers saves a
-    Qwen 3.5 text model (`model.language_model.`) and with no head, its decision config and readout."""
+def release(codes: tuple[str, ...] = CODES) -> Path:
+    """The tiny release of `codes`, written once: its tokenizer, config, every weight drawn off its
+    initializer (matrices at their fan-in's scale, every vector off zero and one), stored as transformers
+    saves a Qwen 3.5 text model (`model.language_model.`) and with no head, its decision config and
+    readout."""
     import torch
     from safetensors.torch import save_file
     from transformers import AutoTokenizer, Qwen3_5TextConfig
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
 
     directory = Path(tempfile.mkdtemp(prefix="glide-tiny-"))
-    _tokenizer_files(directory)
+    _tokenizer_files(directory, codes)
     vocab = len(AutoTokenizer.from_pretrained(directory))
     config = _config(vocab)
     (directory / "config.json").write_text(json.dumps(config))
@@ -109,22 +117,22 @@ def release() -> Path:
         tensors[f"model.language_model.{name}"] = torch.from_numpy(drawn.astype(np.float32))
     save_file(tensors, str(directory / "model.safetensors"))
     written = AutoTokenizer.from_pretrained(directory)
-    ids = [written.encode(code, add_special_tokens=False)[0] for code in CODES]
+    ids = [written.encode(code, add_special_tokens=False)[0] for code in codes]
     (directory / "decision_config.json").write_text(json.dumps({
         "format_version": 1, "attention_mode": "noncausal_full_attention", "pooling": "last",
-        "prompt_format": "quick-empty-think-medium-v1", "codes": list(CODES), "token_ids": ids,
+        "prompt_format": "quick-empty-think-medium-v1", "codes": list(codes), "token_ids": ids,
         "temperature": 1.0, "midloop": MIDLOOP, "model_name": "glide-tiny"}))
-    readout = rng.normal(0.0, 1.0, (len(CODES), config["hidden_size"])) / np.sqrt(config["hidden_size"])
+    readout = rng.normal(0.0, 1.0, (len(codes), config["hidden_size"])) / np.sqrt(config["hidden_size"])
     save_file({"weight": torch.from_numpy(readout.astype(np.float32))},
               str(directory / "readout.safetensors"))
     return directory
 
 
 @functools.cache
-def decide() -> Decide:
-    """The tiny release, read by Dew."""
+def decide(codes: tuple[str, ...] = CODES) -> Decide:
+    """The tiny release of `codes`, read by Dew."""
     with jax.ensure_compile_time_eval():
-        return Decide.from_pretrained(release(), dtype="float32")
+        return Decide.from_pretrained(release(codes), dtype="float32")
 
 
 def requests(seed: int) -> list[tuple[object, dict]]:
@@ -157,6 +165,21 @@ def requests(seed: int) -> list[tuple[object, dict]]:
             (state, {"type": "score", "instructions": words(3), "criteria": levels})]
 
 
+def score_requests(seed: int) -> list[tuple[object, dict]]:
+    """A seed's scores of the counts and forms outside Jev's: one level, twelve levels, and an object keyed by
+    numeric level out of their order, under a drawn state, which the prompt is laid out of token for
+    token (the code logits' parity is the drawn requests', `requests`)."""
+    rng = np.random.default_rng([15050, seed])
+
+    def words(count: int) -> str:
+        return " ".join(str(word) for word in rng.choice(WORDS, count))
+
+    state = words(int(rng.integers(3, 12)))
+    return [(state, {"type": "score", "instructions": words(3), "criteria": levels})
+            for levels in ([words(1)], [words(1) for _ in range(12)],
+                           {"10": words(2), "2": words(1), "0.5": words(2), "2.0": words(1)})]
+
+
 def _options(question: dict) -> list[tuple[str, str]]:
     """The release's options of a question (glide/prompt.py `options_for`)."""
     kind, criteria = question["type"], question.get("criteria") or {}
@@ -164,7 +187,10 @@ def _options(question: dict) -> list[tuple[str, str]]:
         return [(name, str(criteria.get(name) or default))
                 for name, default in (("true", "Yes"), ("false", "No"))]
     if kind == "score":
-        return [(str(index), str(level)) for index, level in enumerate(criteria)]
+        # A list, or an object keyed by numeric level, its levels in the order of their numbers.
+        levels = criteria if isinstance(criteria, list) else [
+            criteria[key] for key in sorted(criteria, key=float)]
+        return [(str(index), str(level)) for index, level in enumerate(levels)]
     return [(key, value if isinstance(value, str) and value else
              json.dumps(value, ensure_ascii=False) if value not in (None, "") else key)
             for key, value in criteria.items()]
@@ -506,10 +532,14 @@ def test_a_glide_release_lays_out_its_prompt_token_for_token():
     """Every row of every seed's requests is the release's engine's prompt token for token, Dew's layout
     from the release's tokenizer and template (an empty system message renders nothing at medium effort),
     the empty thought closed and the answer's cue last, a choice's bare lines where a description is none
-    or its key, a noul's Yes and No, a score's levels, an object's instructions a line a field."""
+    or its key, a noul's Yes and No, a score's levels, an object's instructions a line a field; and so are
+    scores of one level, of twelve, and of levels keyed by number, read in their numbers' order."""
     for seed in range(PROMPTS):
         for encoded, expected in zip(dew_rows(seed), engine_rows(seed), strict=True):
             assert list(encoded.tokens) == expected, seed
+        scores = score_requests(seed)
+        laid = [list(row.tokens) for row in _laid(decide(), scores)]
+        assert laid == engine_prompt_ids(scores, release()), seed
 
 
 def _flat(codes: list[np.ndarray]) -> np.ndarray:
@@ -572,6 +602,55 @@ def test_a_glide_release_is_refused_what_its_engine_does_not_run():
             (directory / "readout.safetensors").unlink()
         with pytest.raises((ValueError, FileNotFoundError)):
             Decide.from_pretrained(directory, dtype="float32")
+
+
+def full_score(seed: int) -> list[tuple[object, dict]]:
+    """A seed's score of 255 levels under a drawn state, each level a drawn word or its own number (a line of
+    the number alone)."""
+    rng = np.random.default_rng([15050, seed])
+    state = " ".join(str(word) for word in rng.choice(WORDS, 6))
+    levels = [str(rng.choice(WORDS)) if rng.random() < 0.5 else index for index in range(len(ALL_CODES))]
+    return [(state, {"type": "score", "instructions": "rate the ticket", "criteria": levels})]
+
+
+def test_a_glide_release_lays_out_a_score_of_as_many_levels_as_its_codes():
+    """A release of GLiDE-9B's 255 codes, each longer one its tokenizer's own token, lays out a score of 255
+    levels token for token as its engine's prompt, its last level lettered by the last code: a score's
+    levels are as many as its layout's codes letter, not Jev's ten (`test_a_glide_release_answers_as_many_
+    levels_as_its_codes_and_refuses_one_more` answers it; its option logits' parity is the drawn requests'
+    site's, the readout one product over the answer state)."""
+    task, directory = decide(ALL_CODES), release(ALL_CODES)
+    for seed in range(FULL_SCORES):
+        laid = [list(row.tokens) for row in _laid(task, full_score(seed))]
+        assert laid == engine_prompt_ids(full_score(seed), directory), seed
+
+
+@pytest.mark.parametrize("codes", [ALL_CODES, CODES], ids=["255 codes", "26 codes"])
+def test_a_glide_release_answers_as_many_levels_as_its_codes_and_refuses_one_more(codes):
+    """A release answers a score of as many levels as its codes letter, the 255 of GLiDE-9B's count or the
+    26 of a smaller release, a probability each, and refuses one of a level more by the same call."""
+    task = decide(codes)
+    fits, over = (Score("rate", [f"level {index}" for index in range(count)])
+                  for count in (len(codes), len(codes) + 1))
+    assert len(task("a ticket", {"q": fits})["q"].probabilities) == len(codes)
+    with pytest.raises(ValueError):
+        task("a ticket", {"q": over})
+
+
+def test_a_glide_score_of_one_level_is_certain_and_eleven_are_answered_outside_jevs_bounds():
+    """A score of one level answers its only level, as Jev's own endpoint (`strict`) answers it too: an
+    expected level of 0 and Jev's confidence 1, an even spread over one level being none to divide by. One
+    of eleven levels, which the release's codes letter, answers each; Jev's endpoint refuses it (1 to 10)."""
+    one = {"state": "a ticket", "questions": {"q": {"type": "score", "instructions": "rate",
+                                                     "criteria": ["only"]}}}
+    levels = [str(level) for level in range(11)]
+    eleven = {**one, "questions": {"q": {**one["questions"]["q"], "criteria": levels}}}
+    for strict in (False, True):
+        answer = decide().systemone(one, strict=strict)["answers"]["q"]
+        assert (answer["score"], answer["confidence"], answer["probabilities"]) == (0.0, 1.0, {"0": 1.0})
+    assert list(decide().systemone(eleven)["answers"]["q"]["probabilities"]) == levels
+    with pytest.raises(ValueError):
+        decide().systemone(eleven, strict=True)
 
 
 def _released_with(change: dict) -> Path:
