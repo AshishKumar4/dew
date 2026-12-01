@@ -32,7 +32,6 @@ from dew.nn.kernels import (
     generation,
     grouped_matmul,
     grouped_quantized,
-    recurrence,
     tuning,
 )
 from dew.nn.kernels.templates import assembled, bundles, copies, report, resources, swizzling
@@ -69,7 +68,7 @@ def test_a_trace_finds_each_of_the_rules_launches(module):
     """The rule's forward and backward, traced (`tuning.seen`): each of its kernels is a launch; the
     gated delta rule's eight and the recurrence template's decay prefix, and Kimi delta attention's
     seven with the prefix and the memory kernels it shares."""
-    shared = {recurrence.ChunkLocalCumsum, *((fla_gdn.ChunkFwdH, fla_gdn.ChunkBwdDhu) if module is fla_kda
+    shared = {chunked_launch.ChunkLocalCumsum, *((fla_gdn.ChunkFwdH, fla_gdn.ChunkBwdDhu) if module is fla_kda
                                              else ())}
     assert {type(ba.op) for ba in rule_launches(module)} == shared | {
         type(op) for op in vars(module).values() if isinstance(op, chunked_launch._Launch)}

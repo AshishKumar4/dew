@@ -30,7 +30,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Sequence
-from typing import ClassVar, Literal, NamedTuple, overload
+from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -42,10 +42,10 @@ from dew._hashing import fmix32
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivatives import Protected, contracted, straight_through
 from dew.nn.float_bits import binade_of, raised_exactly
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation
 from dew.nn.kernels.templates import band, scaled_contraction
 from dew.nn.kernels.templates.axes import whole
-from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side, laid
+from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.narrowing import narrowing_settled
 from dew.nn.nested import nested
 from dew.nn.precision import (
@@ -70,6 +70,31 @@ ROWS = 32
 BLOCK = WARPS * ROWS
 """The most rows or keys a tile takes, the block a call pads to (`padded_call`): a warp's rows a warp
 (FlashAttention 2's 128 a program)."""
+
+
+def on_gpu() -> bool:
+    """Whether calls are chosen for a GPU of sm80 or later, where the GPU mainloops run (`bf16_dot_runs`):
+    the target's backend (`generation.backend`), which an assumed GPU answers for, so a step a Trainer or an
+    AOT lowering traces under `generation.assumed` compiles the mainloop the GPU runs, not the host's (audit
+    K5: the host's placement, `gpu_placed`, sent such a step to the plain-JAX mainloop)."""
+    return generation.backend() == 'gpu' and generation.bf16_dot_runs()
+
+
+DROPS_NOT = ("the template's GPU mainloops draw probability dropout over 16-bit operands alone (the Mosaic "
+             "dropping walk's, forward and backward; the Triton mainloop takes none): a dropping fp32 call "
+             "there would run the plain-JAX mainloop, so the selector leaves it to the reference path")
+"""Why 'auto' leaves a dropping call on a GPU to the reference path where the Mosaic walk does not draw it
+(`drops`)."""
+
+
+def drops(dtype) -> bool:
+    """Whether the route's own mainloop here draws probability dropout over operands of `dtype`: the plain-JAX
+    mainloop's off a GPU (or on one before sm80, where the GPU mainloops do not run, `on_gpu`), and the
+    Mosaic mainloop's dropping walk over bf16 or fp16 operands on an sm80 or later GPU, its forward and its
+    backward, at the call's own query and key places or a sequence slice's global ones (`DropPlaces`)
+    (`attention_mosaic_program.refused`: but for fp16 past a rate of 1 - 2^-16, whose dropped weights pass
+    its largest, which the plain-JAX one takes); fp32 there runs the plain-JAX one (`DROPS_NOT`)."""
+    return not on_gpu() or jnp.dtype(dtype).itemsize == 2
 
 
 @jax.tree_util.register_dataclass
@@ -833,11 +858,11 @@ def _spread_sinks(shape: tuple[int, int, int]) -> Callable:
 
 
 @dataclasses.dataclass(frozen=True)
-class Capped(tuning.FieldHook):
+class Capped(FieldHook):
     """Gemma 2's logit cap as a score hook, `softcap * tanh(logits / softcap)` on the scaled logits as
     `reference_attention` takes it, reading no position: equal for equal caps, so a launch built once for
     its static facts serves every layer of one cap (`tuning.lowered_once`), and its call reads its cap
-    alone, so one rebuilt each call shares its analysis (`tuning.FieldHook`). Of fp32 logits the quotient
+    alone, so one rebuilt each call shares its analysis (`FieldHook`). Of fp32 logits the quotient
     is the logits times the cap's fp32 reciprocal (`reciprocal`), the arithmetic every backend runs alike
     and its gradient's too: a division by a constant is XLA:CPU's multiply by its reciprocal, not correctly
     rounded (ledger 1402), and a kernel's division has no correctly rounded form every body lowers. Of any
@@ -861,14 +886,14 @@ class Capped(tuning.FieldHook):
 
 
 @dataclasses.dataclass(frozen=True)
-class Biased(tuning.FieldHook):
+class Biased(FieldHook):
     """`score_mod`'s logits (the scaled logits where None) plus a bias as a score hook, its parameters the
     bias's terms: the tile's keys' `[1, k]` (a `Kind.KEY` one: ALiBi's slope times each key's place), its
     entries' `[q, k]` (a `Kind.TILE` one: a dense bias), or its queries' `[q, 1]` and keys' `[1, k]` (a
     `Kind.QUERY` and a `Kind.KEY` one: `dew.nn.attention.SeparableBias`, FoX's prefix at the query less the
     key's). The terms are summed before the logits take them, so a logit adds their difference and not each
     one's magnitude, after a softcap as `reference_attention` adds its bias: equal for equal inner hooks
-    (`Capped`); its call reads its inner hook alone (`tuning.FieldHook`)."""
+    (`Capped`); its call reads its inner hook alone (`FieldHook`)."""
 
     score_mod: Callable | None = None
 
@@ -878,10 +903,10 @@ class Biased(tuning.FieldHook):
 
 
 @dataclasses.dataclass(frozen=True)
-class Banded(tuning.FieldHook):
+class Banded(FieldHook):
     """A score hook `score_mod(s, q, k, band)` of one band side (`Kind.BAND`) as the template calls it, the
     band's origins the side after it: `score_mod` of the band's tile alone, the origins its launch's, which
-    it reads the band by (`band.band_tile`). Its call reads its inner hook alone (`tuning.FieldHook`)."""
+    it reads the band by (`band.band_tile`). Its call reads its inner hook alone (`FieldHook`)."""
 
     score_mod: Callable
 
@@ -892,7 +917,7 @@ class Banded(tuning.FieldHook):
 
 
 @dataclasses.dataclass(frozen=True)
-class Filled(tuning.FieldHook):
+class Filled(FieldHook):
     """A masked logit as a score hook (`dew.nn.attention`'s `mask_fill`): `score_mod`'s logits (the scaled
     logits where None), its parameters the hook's first `inner`, at each key the query's spans show it
     (`within`), and the logit `fill` at every other, which the softmax weighs as the portable path's
@@ -900,7 +925,7 @@ class Filled(tuning.FieldHook):
     hook's, are the spans' bounds (`KeySpans.start` and `end`, each of its `runs` intervals' a `Kind.QUERY`
     one, starts first) and, where it packs `documents`, the queries' ids (`Kind.QUERY`) and the keys'
     (`Kind.KEY`), integers as the spans hold them, which take no derivative: equal for equal facts and inner
-    hooks (`tuning.FieldHook`)."""
+    hooks (`FieldHook`)."""
 
     fill: float
     runs: int
@@ -1871,110 +1896,6 @@ def differentiable(score_mod: Callable, q_pos, k_pos, params, floating: list[int
         return score_mod(s, q_pos, k_pos, *values)
 
     return hooked
-
-
-SITES = {"score_mod": ("queries", "keys"), "output_mod": ("queries", "width"),
-         "query_mod": ("queries", "width"), "key_mod": ("keys", "width")}
-"""Each hook site's tile by its axes, which its side operands are laid over (`hooks.laid`): the score tile's
-queries by keys, the output tile's and a query prologue's queries by width, a key prologue's keys by width."""
-
-
-def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], *,
-                 differentiated: bool = False, width: int = TRACED_TILE, operand: str = "float32"
-                 ) -> str | None:
-    """What a score, output or prologue hook computes, as its launch's picks key it (`tuning.program`): a
-    score hook traced at a `TRACED_TILE` square fp32 tile, an output hook at `TRACED_TILE` queries of the
-    call's padded value `width`, a prologue (`query_mod`, `key_mod`) at `TRACED_TILE` rows of the head
-    `width` in the `operand` dtype, the entries' indices and each side operand laid over its site's tile
-    (`SITES`, `hooks.laid`), in its dtype in the kernels (`dtypes`); `differentiated`, a score hook's
-    pullback too, so a hook whose derivative is its own rule (`jax.custom_vjp`) keys by that rule (a
-    prologue's pullback runs past the kernels, `jax.vjp` of `prologued`). None or a traced key as it is. One
-    trace a kernel call by its arguments and the trace's context (`tuning.once_a_call`; K-F1, K-F5)."""
-    if hook is None or isinstance(hook, str):
-        return hook
-
-    def traced() -> str | None:
-        tile = TRACED_TILE
-        extents = {"queries": tile, "keys": tile, "width": width}
-        params = [jax.ShapeDtypeStruct(laid(SITES[name], tiled(kind), extents), dtype)
-                  for kind, dtype in zip(kinds, dtypes, strict=True)]
-        positions = (jax.ShapeDtypeStruct((tile, 1), jnp.int32), jax.ShapeDtypeStruct((1, tile), jnp.int32))
-        square = jax.ShapeDtypeStruct((tile, tile), jnp.float32)
-        if name == "output_mod":
-            return tuning.program(hook, jax.ShapeDtypeStruct((tile, width), jnp.float32), *params)
-        if name in ("query_mod", "key_mod"):
-            return tuning.program(hook, jax.ShapeDtypeStruct((tile, width), operand),
-                                  jax.ShapeDtypeStruct((tile, 1), jnp.int32), *params)
-        if not differentiated:
-            return tuning.program(hook, square, *positions, *params)
-        floating = floating_params(params)
-
-        def pulled(s, q_pos, k_pos, *values):
-            hooked = differentiable(hook, q_pos, k_pos, values, floating)
-            out, pull = jax.vjp(hooked, s, *(values[index] for index in floating))
-            return out, pull(jnp.ones_like(out))
-
-        return tuning.program(pulled, square, *positions, *params)
-
-    source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    return tuning.once_a_call(source, ("hook_program", name, kinds, tuple(map(str, dtypes)), differentiated,
-                                       width, str(operand)), traced)
-
-
-class AttentionLaunch(tuning.KernelOp):
-    """What every launch of the template shares as the tuner sees it (ahead of the op's own bases): its hooks
-    keyed by what each computes (`tuning.KernelOp.traced`, `hook_program`), a score hook at its parameters'
-    kinds and dtypes (`score_kinds`, `score_dtypes`) and with its pullback where the launch differentiates
-    it (`DIFFERENTIATED`, a backward's), a forward's output hook at its parameters' and the padded value
-    width (`output_kinds`, `output_dtypes`, `output_width`), a forward's query prologue at its parameters'
-    and the query's width and dtype (`query_kinds`, `query_dtypes`, `query_width`, `query_dtype`); and its
-    timing operands' spans whole (`tuning.KernelOp.operands`, `spanned`), the spans' starts at `SPANS`."""
-
-    DIFFERENTIATED: ClassVar[bool] = False
-    SPANS: ClassVar[int] = 3
-    """The place of the spans' starts among the launch's array arguments, their ends the next, then the
-    queries' and keys' ids where the call has them (a forward's after its queries, keys and values)."""
-    score_kinds: tuple[Kind, ...] = ()
-    score_dtypes: tuple[str, ...] = ()
-    output_kinds: tuple[Kind, ...] = ()
-    output_dtypes: tuple[str, ...] = ()
-    output_width: int = TRACED_TILE
-    query_kinds: tuple[Kind, ...] = ()
-    query_dtypes: tuple[str, ...] = ()
-    query_width: int = TRACED_TILE
-    query_dtype: str = "float32"
-
-    def traced(self, name: str, value: Callable | str | None) -> str | None:
-        if name == "output_mod":
-            return hook_program(name, value, self.output_kinds, self.output_dtypes, width=self.output_width)
-        if name == "query_mod":
-            return hook_program(name, value, self.query_kinds, self.query_dtypes, width=self.query_width,
-                                operand=self.query_dtype)
-        return hook_program(name, value, self.score_kinds, self.score_dtypes,
-                            differentiated=self.DIFFERENTIATED)
-
-    def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
-        return spanned(specs, super().operands(specs, seed), self.SPANS)
-
-
-def spanned(specs: list[jax.ShapeDtypeStruct], arrays: list[jax.Array], first: int) -> list[jax.Array]:
-    """A launch's timing operands with its spans whole, so a timed launch visits every tile a dense call
-    does: its spans' starts and ends at `specs[first]` and the next (`[B, Q]`, or a call's runs `[B, Q, R]`),
-    each query's interval, or its first run, every key (`specs[1]` being the keys) and its other runs
-    empty past them; and its queries' and keys' ids where the call has them, the two integer arrays after
-    them, one document. Every other operand keeps its draw."""
-    keys = specs[1].shape[1]
-    start, end = specs[first], specs[first + 1]
-    runs = start.shape[2:]
-    opened = (jnp.arange(math.prod(runs)) == 0).reshape(runs)
-    arrays[first] = jnp.broadcast_to(jnp.where(opened, 0, keys), start.shape).astype(start.dtype)
-    arrays[first + 1] = jnp.full(end.shape, keys, end.dtype)
-    ids = [index for index in (first + 2, first + 3)
-           if index < len(specs) and jnp.issubdtype(specs[index].dtype, jnp.integer)]
-    if len(ids) == 2:
-        for index in ids:
-            arrays[index] = jnp.ones(specs[index].shape, specs[index].dtype)
-    return arrays
 
 
 class Split(NamedTuple):

@@ -40,6 +40,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 
+from dew.algebra.scan import RESET_DECAY
 from dew.batch import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, logical_spec, mesh_axes
 from dew.nn.dense import Dense, watched_or_owned
@@ -57,16 +58,7 @@ from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .joined import joined_dense, joins
 from .kernels import generation, recurrence_algebra
 from .kernels.generation import INHERENT, Choice
-from .kernels.recurrence_chunk import (
-    CHUNK_SIZE,
-    RESET_DECAY,
-    Chunk,
-    chunk,
-    chunk_gated_delta_rule,
-    entering_memory,
-    kernel_routed,
-    recurrent_delta_rule,
-)
+from .kernels.recurrence import CHUNK_SIZE
 from .kernels.selection import Kernel, Op, Requirement, select
 from .norms import gated_rms_normalized
 from .precision import L2NORM_EPS, asks_default_precision, at_least_fp32, compensated_sum, float32_dot_general
@@ -441,8 +433,8 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     forked call's table (`forked` its `(loads, stores, held)`, `held` its given memories,
     `recurrence_chunk.Chunk.loads`) in a state at least fp32 (`state_dtype` widened); a cached one starts
     from the cache and leaves it as it was. The scan's output is named as a remat keeps it
-    (`residuals.recurrence_output`) unless `named` is False: a scan whose op names its own output, before and
-    after an epilogue it fuses (`recurrence_chunk.chunk`'s gated norm), the scan's output its normed one."""
+    (`residuals.recurrence_output`) unless `named` is False: a scan whose op names its own output, the
+    output its gated norm reads (`recurrence_chunk.chunk`'s epilogue), the scan's output its normed one."""
     batch = mixed.shape[0]
     held = conv_state = None
     if decode:
@@ -791,8 +783,10 @@ def split_delta_rule(mixed, g, beta, segments, starts, valid, taps, *, widths, p
     (`entering_memory`, its transfer at the same `chunk_size`), each run reading the slice's `valid` tokens
     (`Chunk.valid`), its output named as `held_scan`'s. Its `epilogue` (the gated norm's `output`, `z`,
     `weight` and `dtype`, `chunk_gated_delta_rule`'s), where given, the run from that memory takes, its
-    output normed and named by the op (`recurrence_chunk.chunk`); the slice's summary from zero reads the
-    final memory alone."""
+    output normed by the op, which names the output its norm reads (`recurrence_chunk.chunk`); the slice's
+    summary from zero reads the final memory alone."""
+    from .kernels.recurrence_chunk import entering_memory
+
     query, key, value = (piece.reshape(*piece.shape[:2], -1, width) for piece, width in
                          zip(sequence_conv(mixed, taps, None, segments, valid, parts=parts, dtype=conv_dtype),
                              widths, strict=True))
@@ -1108,6 +1102,8 @@ the state in place and take their derivatives from the portable step (`recurrenc
 def recurrent_gated_delta_rule(query, key, value, g, beta, state=None):
     """`torch_recurrent_gated_delta_rule` (modeling_qwen3_next.py:456-506):
     the delta rule with one log decay per head, `g` `[B, S, H]`."""
+    from .kernels.recurrence_chunk import recurrent_delta_rule
+
     return recurrent_delta_rule(query, key, value, g[..., None], beta, state)
 
 
@@ -1353,6 +1349,7 @@ class GatedDeltaNet(nn.Module):
 
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
+        from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
         decode, attention_metadata = call.decode, call.metadata
         B, S, _ = x.shape
         tokens = coordinates_of(attention_metadata, B, S)
