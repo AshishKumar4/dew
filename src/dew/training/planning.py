@@ -1937,12 +1937,10 @@ class FitSearch[LossT, EffectsT]:
         places = self.placed(start, [rung for places in ladder for rung in places], self.copies)
         profiles = {split: live.profile for (rung, split), live in self.live.items()
                     if rung == begun and live.profile is not None}
-        # A tile priced by the product its head takes, the head bound over the start's own variables (train
-        # 1572 F2: a wrapper's own dtype and precision priced its wrapped decoder's head).
-        started = next((candidate for (_, rung), candidate in self.lowered.items() if rung == begun), None)
-        tiled = (functools.partial(self.objective.tiled_logits,
-                                   head=self.objective.bound_head(started.prepared.variables))
-                 if isinstance(self.objective, HeadedObjective) and started is not None else None)
+        # A tile priced by the product its head's trace took (`HeadedObjective.head_product`; trains 1572's F2
+        # and 1578's F3: a wrapper's own dtype, then the stored matrix's, priced another product).
+        tiled = (functools.partial(self.objective.tiled_logits, product=self.objective.head_product)
+                 if isinstance(self.objective, HeadedObjective) else None)
         # Each place and split read as fitting, by the quote that clears its shortfall most: what it frees,
         # the split the start missed at whose profile priced it, and what the start was short by there.
         quotes: dict[tuple[int, int], tuple[int, int, int]] = {}
