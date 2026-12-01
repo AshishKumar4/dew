@@ -38,6 +38,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
+from dew.objectives.lm.chunked import head_products
 from dew.state import Accumulation, TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
@@ -427,12 +428,15 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     # arguments, their shardings among them, telling its functions apart in the module.
     given = placed_shapes(batch, placement)
     # What its updates' joined stacks a plan's release would part hold by count, each trace's summed over
-    # its Muon transforms (`newton_schulz.joined_held`); a trace JAX's cache answered notes none.
+    # its Muon transforms (`newton_schulz.joined_held`), and the product its head took (`head_products`),
+    # each trace's; a trace JAX's cache answered notes neither.
     joined: list[int] = []
+    products: list[jax.lax.PrecisionLike | None] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
-        traced, count = newton_schulz.joined_held(trace)
+        (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
         joined.append(count)
+        products.append(product)
         return traced
 
     lower = Routed(functools.partial(
@@ -447,7 +451,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held, built, lowered, kernels,
-                          joined=max(joined, default=0))
+                          joined=max(joined, default=0), head_product=products[-1] if products else None)
     return dataclasses.replace(candidate, sampled=_sampled(stepping, candidate, batch, placement, replicated,
                                                            split, platforms))
 
