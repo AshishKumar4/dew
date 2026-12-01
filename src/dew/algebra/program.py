@@ -957,26 +957,8 @@ def stated(graph: EGraph, region: terms.Region, *registered,
     (`rules.sum_length`). Returns a map from each bound term's key to its depth-0 let handle."""
     binder = terms.Binder() if _binder is None else _binder
     bound = binder.bind
-    ints: dict[int, i64] = {}
-    strings: dict[str, String] = {}
-    shape_vecs: dict[tuple[int, ...], Vec[i64]] = {}
-
-    def int_(value: int) -> i64:
-        if (held := ints.get(value)) is None:
-            held = ints[value] = i64(value)
-        return held
-
-    def text_(value: str) -> String:
-        if (held := strings.get(value)) is None:
-            held = strings[value] = String(value)
-        return held
-
-    def shape_vec(extent: tuple[int, ...]) -> Vec[i64]:
-        if (held := shape_vecs.get(extent)) is None:
-            held = shape_vecs[extent] = Vec[i64](*(int_(size) for size in extent)) if extent else Vec[i64]()
-        return held
-
-    facts: list = [binder.shallow(item) if terms.is_term(item) else item for item in registered]
+    int_, text_, shape_vec = terms.int_lit, terms.str_lit, terms.shape_vec
+    facts: list = [binder.shallow(action) if terms.is_term(action) else action for action in registered]
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
         parameter = int_(index)
@@ -990,7 +972,7 @@ def stated(graph: EGraph, region: terms.Region, *registered,
             if len(missing) == 1 and laid == tuple(axis for axis in range(rank) if axis != missing[0]):
                 facts.append(rules.along(parameter, int_(missing[0])))
     facts += [set_(rules.stock(text_(name))).to(int_(index)) for name, index in region.stock.items()]
-    facts += _products(region, bound, int_, shape_vec)
+    facts += _products(region, bound)
     sizes = {size for _, extent in region.shapes for size in extent}
     facts += [set_(rules.log2_of(int_(size))).to(int_(max(size - 1, 0).bit_length()))
               for size in sorted(sizes)]
@@ -1086,13 +1068,13 @@ def counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int
             and 2 * length <= 2 ** min(limits.nmant + 1, limits.maxexp - 1))
 
 
-def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term],
-              int_: Callable[[int], i64], shape_vec: Callable[[tuple[int, ...]], Vec[i64]]) -> list:
+def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -> list:
     """The facts a region's products state, each of a mode whose rounding is stated
     (`terms.contraction_slack`): which compute in their operands' dtype (`rules.plain`: no
     accumulation wider than their operands they round back from), which of those are matrix products
     (`rules.matrix_product`), which values are matrices (`rules.matrix`), and the broadcasts of a vector to
     each matrix's extent along either axis (`rules.lifted`), their parameters added to the region's table."""
+    int_, shape_vec = terms.int_lit, terms.shape_vec
     facts: list = []
     for term, extent in region.shapes:
         if len(extent) == 2:

@@ -1011,12 +1011,6 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
 
         held: dict = {}
 
-        def reads_state(egraph: EGraph, value: Chunk) -> bool:
-            named = ("stateful", terms.key(value))
-            if named not in held:
-                held[named] = egraph.lookup_function_value(stateful(value)) is not None
-            return held[named]
-
         def marginal(egraph: EGraph, node) -> cost.Seconds:
             if terms.args_of(node, Chunk.solve) is not None:
                 return cost.Seconds(Work(), schedule, math.inf)
@@ -1024,7 +1018,8 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
             # state, which no equation of the program's language computes, so no carry split takes it
             # (`carry.split`): the `linear` identity's two solves are its form, the state's a product.
             substituted = terms.args_of(node, Chunk.substituted)
-            if substituted is not None and reads_state(egraph, substituted[1]):
+            if (substituted is not None
+                    and cost.fact_holds(egraph, stateful, substituted[1], "stateful", held)):
                 return cost.Seconds(Work(), schedule, math.inf)
             return cost.Seconds(_work(node, extents, lambda child: _shape_of(egraph, child, held), precision),
                                 schedule)

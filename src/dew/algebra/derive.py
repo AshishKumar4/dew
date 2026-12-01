@@ -683,17 +683,40 @@ def _may_have_moments(region: terms.Region) -> bool:
     has_div = has_sub = False
     for term, _ in region.shapes:
         made = terms.made_by(term)
-        if made == _REDUCE:
-            if (args := terms.args_of(term, Term.reduce)) is not None and terms.text(args[1]) == "sum":
-                sum_reduces.add(terms.key(term))
-        elif made == _BINARY:
-            if (args := terms.args_of(term, Term.binary)) is not None:
-                op = terms.text(args[1])
-                if op == "div":
-                    has_div = True
-                elif op == "sub":
-                    has_sub = True
+        if (made == _REDUCE and (args := terms.args_of(term, Term.reduce)) is not None
+                and terms.text(args[1]) == "sum"):
+            sum_reduces.add(terms.key(term))
+        elif made == _BINARY and (args := terms.args_of(term, Term.binary)) is not None:
+            op = terms.text(args[1])
+            if op == "div":
+                has_div = True
+            elif op == "sub":
+                has_sub = True
     return len(sum_reduces) >= 2 and has_div and has_sub
+
+
+def _walked_reductions(graph: EGraph, region: terms.Region, ref: Callable[[Term], Term]) -> tuple[Term, ...]:
+    """Walked `sum`/`max` reductions and walked-contracting products in `region`, in program order."""
+    found = []
+    seen: set[Hashable] = set()
+    for term, _ in region.shapes:
+        made = terms.made_by(term)
+        if made == _DOT:
+            named = terms.key(term)
+            if named not in seen and _holds(graph, summed(ref(term))):
+                seen.add(named)
+                found.append(term)
+        elif made == _REDUCE:
+            named = terms.key(term)
+            if named in seen:
+                continue
+            args = terms.args_of(term, Term.reduce)
+            monoid = None if args is None else terms.text(args[1])
+            if ((monoid == "sum" and _holds(graph, summed(ref(term))))
+                    or (monoid == "max" and _holds(graph, peaked(ref(term))))):
+                seen.add(named)
+                found.append(term)
+    return tuple(found)
 
 
 def _priced(region: terms.Region, schedule) -> DagCostModel[cost.Seconds]:
@@ -1034,26 +1057,7 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     graph.run(walking.saturate())
     _register_local_opaques(graph, region, walking, bound)
     graph.run(PLAIN.saturate())
-    found = []
-    seen_reductions: set[Hashable] = set()
-    for term, _ in region.shapes:
-        made = terms.made_by(term)
-        if made == _DOT:
-            named = terms.key(term)
-            if named not in seen_reductions and _holds(graph, summed(ref(term))):
-                seen_reductions.add(named)
-                found.append(term)
-        elif made == _REDUCE:
-            named = terms.key(term)
-            if named in seen_reductions:
-                continue
-            args = terms.args_of(term, Term.reduce)
-            monoid = None if args is None else terms.text(args[1])
-            if ((monoid == "sum" and _holds(graph, summed(ref(term))))
-                    or (monoid == "max" and _holds(graph, peaked(ref(term))))):
-                seen_reductions.add(named)
-                found.append(term)
-    reductions = tuple(found)
+    reductions = _walked_reductions(graph, region, ref)
     if moments:
         anchors = tuple(term for term in reductions if _holds(graph, anchored_first(ref(term))))
         scales = tuple(term for term in reductions if _holds(graph, scaled_second(ref(term))))
@@ -1486,8 +1490,9 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
         derive_moments.register_moment_resources(graph, region, reductions, walked, bound)
 
 
-def _param_move_facts(region: terms.Region, int_: Callable[[int], i64], *, moments: bool = True) -> list:
+def _param_move_facts(region: terms.Region, *, moments: bool = True) -> list:
     """Build facts for how each parameter in `region.params` moves, inserts, reduces, or contracts axes."""
+    int_ = terms.int_lit
     facts = []
     for index, (primitive, params) in enumerate(region.params):
         parameter = int_(index)
@@ -1501,13 +1506,12 @@ def _param_move_facts(region: terms.Region, int_: Callable[[int], i64], *, momen
             dims = tuple(int(d) for d in params["broadcast_dimensions"])
             after = tuple(int(s) for s in params["shape"])
             facts.extend(lays(parameter, int_(axis), int_(to)) for axis, to in enumerate(dims))
-            if moments:
-                if dims == tuple(range(len(after))):
-                    facts.append(identity_broadcast(parameter))
-                elif len(dims) == len(after) - 1:
-                    missing = [axis for axis in range(len(after)) if axis not in dims]
-                    if len(missing) == 1 and dims == tuple(p for p in range(len(after)) if p != missing[0]):
-                        facts.append(inserts_axis(parameter, int_(missing[0])))
+            if moments and dims == tuple(range(len(after))):
+                facts.append(identity_broadcast(parameter))
+            elif moments and len(dims) == len(after) - 1:
+                missing = [axis for axis in range(len(after)) if axis not in dims]
+                if len(missing) == 1 and dims == tuple(p for p in range(len(after)) if p != missing[0]):
+                    facts.append(inserts_axis(parameter, int_(missing[0])))
         elif primitive is jax.lax.transpose_p:
             permutation = list(params["permutation"])
             facts.extend(lays(parameter, int_(axis), int_(permutation.index(axis)))
@@ -1548,18 +1552,13 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
     """The facts the rules read that each parameter's own values state (the engine's, `program.stated`, and
     the derivation's own), and each input's walked axis."""
     bound = program.stated(graph, region)
-    ints: dict[int, i64] = {}
-
-    def int_(value: int) -> i64:
-        if (held := ints.get(value)) is None:
-            held = ints[value] = i64(value)
-        return held
+    int_ = terms.int_lit
 
     def ref(term: Term) -> Term:
         return bound.get(terms.key(term), term)
 
-    facts = _least_facts(region, bound, int_)
-    facts.extend(_param_move_facts(region, int_, moments=moments))
+    facts = _least_facts(region, bound)
+    facts.extend(_param_move_facts(region, moments=moments))
     # A scalar anchor's axis (`scales`' -1) is none, through every equation.
     none = int_(-1)
     for index in range(len(region.params)):
@@ -1591,24 +1590,23 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
             literal_array = np.asarray(value)
             if np.all(literal_array == 0):
                 facts.append(zero(literal))
-            elif moments:
-                if np.all(literal_array == 1):
-                    facts.extend((unit_array(literal), positive_guard(literal)))
-                elif (literal_array.dtype != np.bool_ and np.all(np.isfinite(literal_array))
-                      and np.all(literal_array > 0)):
-                    facts.append(positive_guard(literal))
+            elif moments and np.all(literal_array == 1):
+                facts.extend((unit_array(literal), positive_guard(literal)))
+            elif (moments and literal_array.dtype != np.bool_ and np.all(np.isfinite(literal_array))
+                  and np.all(literal_array > 0)):
+                facts.append(positive_guard(literal))
     if facts:
         graph.register(*facts)
     return bound
 
 
-def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term], int_: Callable[[int], i64]) -> list:
+def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
     """Each floating value's dtype's least finite value (`least`), stated of every value a walked maximum
     may anchor (its own, or one made from it: a broadcast, a difference), one literal a dtype: maxima of two
     dtypes are each corrected by their own, where one value for the whole program refused them."""
+    int_, empty = terms.int_lit, terms.shape_vec(())
     floors: dict[np.dtype, int] = {}
     facts = []
-    empty = Vec[i64]()
     seen: set[Hashable] = set()
     for term, _ in list(region.shapes):
         named = terms.key(term)
@@ -1626,6 +1624,7 @@ def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term], int_: Cal
             facts.append(set_(rules.shape(literal)).to(empty))
         facts.append(set_(least(bound.get(named, term))).to(int_(floors[dtype])))
     return facts
+
 
 def _inserted_reshape_axes(region: terms.Region, index: int) -> list[int]:
     """Every axis `a` that a `reshape` of parameters `index` inserts as size 1 across all terms using `index`,
