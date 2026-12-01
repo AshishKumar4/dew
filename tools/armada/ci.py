@@ -948,10 +948,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             (name, test) for name, held in marked.items() for test in held]
         missed: dict[str, int] = {}
         changed: dict[str, float] = {}
-        alone: dict[str, float] = {}
+        sole: dict[str, float] = {}
         weighed = {**{(name, ""): seconds or 0.0 for name, seconds in timed.items() if name not in groups},
                    **{(name, group): weight for name, cut in groups.items() for group, weight in cut}}
-        found = reusable(python, rows_of, shared(python), missed, changed, weighed, alone) \
+        found = reusable(python, rows_of, shared(python), missed, changed, weighed, sole) \
             if cache != "off" else {}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
             reach[python] = (rows_of, found if cache == "on" else None)
@@ -959,7 +959,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         # What changed since each row's last run, by the seconds of the rows it reran: every part that changed
         # (a row under each of its parts), and the parts that alone changed, whose cut would keep their rows
         # (Main, 2026-11-30; 2026-12-01: the first part alone blamed what sorts first).
-        for said, seconds_of in (("every changed input", changed), ("the sole changed input", alone)):
+        for said, seconds_of in (("every changed input", changed), ("the sole changed input", sole)):
             if seconds_of:
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
