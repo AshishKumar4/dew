@@ -43,6 +43,48 @@ width takes is the one judged whatever tile a derivation would pick (an A100's r
 at width 256, its derivation splitting the columns)."""
 
 
+def test_epilogue_registers_follow_last_uses_across_a_nested_hook():
+    """A serial chain of tile operations has the same peak at two and at twelve operations. A helper
+    retaining four BF16 siblings, with the outer FP32 tile still live, needs more space than that chain."""
+    from dew.nn.kernels.templates import attention_mosaic_registers as registers, resources
+
+    cfg = UNSPLIT["sm90"]
+    with generation.assumed("sm90"):
+        family = attention_mosaic_program.bundle_of(cfg, jnp.bfloat16)
+    rows, width = cfg.block_q, 256
+    carried = [(rows, width, jnp.float32)]
+
+    def price(hook):
+        plan = attention_mosaic_program.forward_block_plan(width, None, jnp.bfloat16, has_output_mod=True,
+                                                          training=False, output=(hook, (), ()), rows=rows)
+        return registers._epilogue_registers(family, carried, rows, width, jnp.bfloat16,
+                                             residuals=False, plan=plan), plan
+
+    def chain(x):
+        for _ in range(6):
+            x = jnp.sin(jnp.cos(x))
+        return x
+
+    @jax.jit
+    def siblings(x):
+        a, b, c, d = jnp.abs(x), -x, jnp.sin(x), jnp.cos(x)
+        return ((a + b) + (c + d)).astype(jnp.float32)
+
+    def branched(x):
+        outer = jnp.abs(x)
+        return outer + siblings(x.astype(jnp.bfloat16))
+
+    serial, plan = price(chain)
+    parallel, _ = price(branched)
+    chunk = plan.epilogue_chunk(family, width, jnp.bfloat16)
+    def required(*dtypes):
+        return (resources.live_registers(family, carried, [(rows, chunk, dt) for dt in dtypes])
+                + 2 * family.row_registers(rows, jnp.float32))
+
+    assert serial == price(jnp.sin)[0] == required(jnp.float32, jnp.float32)
+    assert parallel == required(jnp.float32, *([jnp.bfloat16] * 5)) > serial
+
+
 def _wide(queries: int, width: int):
     """A draw of a causal call's query, key and value `width` wide and a bf16 gate."""
     def draw(seed):

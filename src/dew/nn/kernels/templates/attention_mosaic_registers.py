@@ -141,20 +141,21 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
     """Wide (>128) inference epilogue's live registers (chunked, or whole-width finish + masked preserve):
     beside the sums carried, a chunk's quotient fp32 and, where its 16-bit output settles its overflow
     midpoint in registers unhooked (`algebra.settled_store`, `midpoint_settled`), the settle's compared
-    operand, its select written over the quotient; the chunk in its output's dtype; and a pointwise output
-    hook's tiles past its input at its chunk (the plan's `tile_dtypes`). A third fp32 tile priced an A100's
-    and an A10's one launch 256 wide 284 where ptxas held it spill-free at 255 under no hook, a causal mask
-    and a softcap alike, at 64 x 16 to 64 x 64 on an A100 and 64 x 32 on an A10 (probe oa6-epi, row 6216)."""
+    operand, its select written over the quotient; its store narrowed to the output dtype; or the peak live
+    tiles during a pointwise hook, including its quotient and sides, not in addition to them. A third fp32
+    tile priced an A100's and an A10's one launch 256 wide 284 where ptxas held it spill-free at 255 under
+    no hook, a causal mask and a softcap alike (probe oa6-epi, row 6216)."""
     if residuals or not family.budgets_registers or family.places_on_role or value_width <= 128:
         return 0
     block = plan or BlockPlan(split=False, out_dtype=None, output_hook=False)
     ed = dtype if block.out_dtype is None else block.out_dtype
     w = block.epilogue_chunk(family, value_width, dtype, training=residuals, masked=masked) or value_width
     r, live = family.row_registers(block_q, jnp.float32), resources.live_registers
-    hooked = [(block_q, w, jnp.dtype(kept)) for kept in block.tile_dtypes] if block.pointwise else []
+    hooked = [(block_q, w, jnp.dtype(kept)) for kept in block.live_dtypes]
     settles = jnp.dtype(ed).itemsize == 2 and not block.output_hook
-    finished = [(block_q, w, jnp.float32)] * (2 if settles else 1) + [(block_q, w, ed)]
-    fin = live(family, carried, finished + hooked) + 2 * r
+    result = block.program.out_avals[0].dtype if block.pointwise else jnp.float32
+    finished = [(block_q, w, result)] * (2 if settles else 1) + [(block_q, w, ed)]
+    fin = live(family, carried, finished, hooked) + 2 * r
     return max(fin, live(family, [], [(block_q, value_width, ed)] * 2) + r) if masked else fin
 
 
@@ -437,7 +438,7 @@ class ForwardRegisters:
     output: tuple | None = None
     """The output hook its consumers apply as they finish, `(hook, kinds, dtypes)` (`MosaicForward`'s), whose
     program at each candidate's own output tile decides and prices its epilogue
-    (`forward_block_plan`'s `tile_dtypes`, as the walk replays it there, `BlockPlan.sliced`); None where it
+    (`forward_block_plan`'s `live_dtypes`, as the walk replays it there, `BlockPlan.sliced`); None where it
     has none."""
 
     def at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool = False,
