@@ -877,14 +877,17 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "1024 causal and 48.9 against 110.3 at 1 x 4096")),
     ('sm120', CallKind.of(jnp.bfloat16)): Receipt(_G4, FLASH_INFERENCE, (
         "FlashAttention-2's forward measured faster than the template's on an RTX PRO 6000 (G4) at every "
-        "cell of M-NA-39b-g4 (main 3a0aa0967c, 8-seed check 1, five rounds, CUPTI medians), both holding "
-        "check 1: 1 x 4096 d64 full 420.7 against 543.1 us, d128 causal 485.7 against 534.3 and full 880.2 "
-        "against 992.9, d256 causal 899.0 against 1757.1 and full 1559.4 against 2978.7; 2 x 8192 d64 "
-        "1545.8 against 1792.2 causal and 2784.2 against 3916.2 full, d128 3199.2 against 3740.6 and 5983.3 "
-        "against 7252.9, d256 6365.7 against 12438.3 and 12513.6 against 23683.4 (1 x 4096 d64 causal 271.4 "
-        "against 311.0, M-NA-35-prefill-g4's sampled check). Its training step fails check 1 at every cell "
-        "(the third gradient's RMS 1.73 to 1.78 times the reference's), as do cuDNN's and xla's, the "
-        "template's the one holding it, so a differentiated call trains on the template")),
+        "cell of M-NA-39b-g4 (main 3a0aa0967c; check 1, its 8-seed stage and 40 draws; CUPTI, each the "
+        "median of a step's launches over five samples in each of five rounds), both holding check 1 at its "
+        "eleven cells run: 1 x 4096 d64 full 420.7 against 543.1 us, d128 causal 485.7 against 534.3 and "
+        "full 880.2 against 992.9, d256 causal 899.0 against 1757.1 and full 1559.4 against 2978.7; 2 x 8192 "
+        "d64 1545.8 against 1792.2 causal and 2784.2 against 3916.2 full, d128 3199.2 against 3740.6 and "
+        "5983.3 against 7252.9, d256 6365.7 against 12438.3 and 12513.6 against 23683.4; 1 x 4096 d64 causal "
+        "271.4 against 311.0, retained from M-NA-35-prefillb-g4, whose float64 check was sampled, not check "
+        "1's. At those eleven cells its training step fails check 1 (dK's RMS 1.74 to 1.78 times the "
+        "reference's), and cuDNN's fails it at seven and does not compile at width 256, xla's fails it at "
+        "five and plans past 40 GiB at 2 x 8192: the template's alone holds it, at all eleven, so a "
+        "differentiated call trains on the template")),
 }
 """Attention's receipts, by (device generation, kind of call) (`AttentionCase.cell`): the shapes each
 generation's receipts timed for a kind of call, exactly, and the old route they measured faster than the
@@ -911,9 +914,11 @@ faster than the template's (1.17 to 1.68 the forward, 1.31 to 1.78 the step).
 On an H100 and an A100 an fp32 call's: up to 1024 tokens, a training step's attention at Qwen3-8B's widths,
 1 x 1024 (CELLS-h100, CELLS-a100).
 On an RTX PRO 6000 a bf16 call's: 1 x 4096 and 2 x 8192, widths 64, 128 and 256, 32 query heads over 8,
-causal and full (M-NA-39b-g4): FlashAttention-2's forward holds check 1 at every one and runs 1.10 to 1.95
-times faster than the template's, and its training fails it at every one, so the cell's kernel infers on
-FlashAttention-2 and trains on the template ('flash_inference'), as an A100's."""
+causal and full (M-NA-39b-g4, its 1 x 4096 d64 causal call retained from M-NA-35-prefillb-g4's sampled
+check): FlashAttention-2's forward holds check 1 at the eleven it ran and runs 1.10 to 1.95 times faster than
+the template's at every one, and its training fails check 1 at those eleven, where the template's alone holds
+it, so the cell's kernel infers on FlashAttention-2 and trains on the template ('flash_inference'), as an
+A100's."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
 """Attention's declared cells (bible §4, owner 10-25; `Op.declared`), by (device generation, kind of call)
