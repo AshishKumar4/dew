@@ -181,46 +181,65 @@ def _abstractly(mesh: jax.sharding.AbstractMesh) -> tuning.Placement:
     return tuning.Placement(mesh, mesh_lib.empty_concrete_mesh)
 
 
-def test_a_persisted_wide_hook_tile_must_fit_each_live_call_at_its_placement(tmp_path, monkeypatch):
-    """A 64-row chunked output hook gives the live Hopper launch a wide K tile its fingerprint cannot
-    price. Its persisted timing selects that tile, unless a call of the same key lacks its shared memory."""
+def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_tile(tmp_path, monkeypatch):
+    """Hooks that agree at the 16-row lookup probe can disagree in legality or work on a real 64-row
+    tile. Only the measured program can use its timing, at every placement of the grouped launch."""
     from dew.nn.kernels.templates import attention_mosaic
     from dew.nn.kernels.templates.hooks import Hook, Side
-    from lane_environment import without_deterministic_ops
 
     monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
-    for name in ("_PICKS", "_TIMINGS", "_LOADED"):
-        monkeypatch.setattr(tuning, name, type(getattr(tuning, name))())
-    monkeypatch.setenv("XLA_FLAGS", without_deterministic_ops(os.environ.get("XLA_FLAGS", "")))
-
-    def gate(out, side):
-        return out * jnp.tanh(side) if out.shape[0] == 64 else out.T.reshape(out.shape) + side
-
     q = jnp.zeros((1, 128, 2, 256), jnp.bfloat16)
     k, spans = q[:, :, :1], attention.spans(128, 128, 1, causal=True)
-    hooks = attention.Hooks(output=Hook(gate, (Side(q, attention.Kind.OUTPUT),)))
     target = generation.gpu_target("sm90")
     mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
-    with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
+
+    def observe(activation):
+        def gate(out, side):
+            if out.shape[0] != 64 or activation is None:
+                return out.T.reshape(out.shape) + side
+            return out * activation(side)
+
+        hooks = attention.Hooks(output=Hook(gate, (Side(q, attention.Kind.OUTPUT),)))
         op, args = attention_mosaic._forward_call(q, k, k, spans, hooks, scale=None, natural=False)
         own = op.bind(*args, interpret=False, residuals=attention.Kept.NONE)
-        bucket = op.keyed(own)
-        wide = next(tile for tile in own.autotuning_configs if tile.block_k == 128 and tile.columns is None)
-        constrained = dataclasses.replace(target, shared_limit=op.staged_bytes(own, wide, target) - 1)
-        call = tuning.Observed(op, bucket, wide, own, None, tuning.Placement.current())
-        _merged_pick(target.device_kind, bucket, tuning.Timings({wide: _timed(1.0)}))
-        with tuning.reading():
-            assert op.taken(own) == wide
-        assert tuning._settle([call], measurer=None) == 0
-        assert tuning._effective(call) == wide
+        key = op.keyed(own)
+        return tuning.Observed(op, key, None, own, None, tuning.Placement.current(),
+                               tuning._admission(op, key, own, measure=False))
 
-    with generation.assumed(constrained), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, constrained)):
-        other = call._replace(placed=tuning.Placement.current())
-        assert tuning._effective(other) is None
+    with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
+        measured, rebuilt, different, unchunked = map(observe, (jnp.tanh, jnp.tanh, jnp.sin, None))
+        wide = next(tile for tile in measured.admission.programs if tile.block_k == 128 and tile.columns is None)
+        assert wide not in measured.keyed.autotuning_configs and wide not in unchunked.admission.programs
+        assert measured.admission.programs.keys() == different.admission.programs.keys()
+        assert tuning._distinct_key(measured) == tuning._distinct_key(different) == tuning._distinct_key(unchunked)
+        signature = measured.admission.programs[wide]
+        timing = dataclasses.replace(_timed(1.0), metadata={"program": signature})
+        _merged_pick(target.device_kind, measured.keyed, tuning.Timings({wide: timing}))
+        [(key, (_, saved))] = tuning._read(_cache.kernel_picks_path(target.device_kind))[0].items()
+        assert key == tuning._launch_key(rebuilt.keyed)
+        _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved})
         with tuning.reading():
-            assert op.taken(own) != wide
-    assert tuning._settle([call, other], measurer=None) == 1
-    assert tuning._effective(call) is None
+            assert rebuilt.op.taken(rebuilt.arguments) == wide
+            assert different.op.taken(different.arguments) != wide
+        assert tuning._settle([measured, rebuilt], measurer=None) == 0
+        assert tuning._effective(rebuilt) == wide
+        constrained = dataclasses.replace(target, shared_limit=rebuilt.op.staged_bytes(rebuilt.arguments,
+                                                                                       wide, target) - 1)
+
+    with (generation.assumed(constrained),
+          jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, constrained))):
+        limited = observe(jnp.tanh)
+        assert wide not in limited.admission.programs
+
+    # Each failure is independent, even when two programs have the very same set of candidate configs.
+    for incompatible in (limited, unchunked, different):
+        _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved})
+        assert tuning._settle([rebuilt, incompatible], measurer=None) == 1
+        assert tuning._effective(rebuilt) is None
+
+    _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: tuning.Timings({wide: _timed(1.0)})})
+    with tuning._placed_in(rebuilt.placed), tuning.reading():
+        assert rebuilt.op.taken(rebuilt.arguments) != wide
 
 
 def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch):
