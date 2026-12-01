@@ -4,7 +4,7 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping
-from typing import NamedTuple, Protocol, cast, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -298,7 +298,9 @@ def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
 
     rows, width = tile.share, pricing.tile_columns(tile, family)
     forms = quantized.forms_of(hooks.out_forms, dtypes)
-    epilogue = cast(Callable, hooks.after())
+    epilogue = hooks.after()
+    if not callable(epilogue):
+        raise TypeError("pricing a GEMM epilogue requires its live callable")
     columns = read_out(family, (rows, width), dtypes, forms, tile.staging, epilogue).columns
     shape = (rows, columns or family.chunk_columns(width))
     extents = {"rows": rows, "groups": rows, "columns": shape[1]}
