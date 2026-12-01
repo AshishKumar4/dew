@@ -219,11 +219,11 @@
 "tests/test_attention_decode_template.py::test_a_decode_step_of_no_split_is_priced_at_its_keys_reads",
 "tests/test_attention_decode_template.py::test_a_decode_step_over_a_quantized_cache_is_on_par_interpreted[sm90-16-int8]",
 "tests/test_attention_decode_template.py::test_a_decode_step_through_the_template_is_on_par_interpreted[sm80-bfloat16-mha-softcap]",
-"tests/test_attention_decode_template.py::test_a_decode_step_through_the_template_is_on_par_interpreted[sm90-bfloat16-mha-plain]",
-"tests/test_attention_decode_template.py::test_a_decode_step_whose_programs_fill_the_gpu_finishes_each_row_in_its_walk_interpreted[plain]",
+"tests/test_attention_decode_template.py::test_a_decode_step_through_the_template_is_on_par_interpreted[sm90-bfloat16-one-query-softcap]",
+"tests/test_attention_decode_template.py::test_a_decode_step_whose_programs_fill_the_gpu_finishes_each_row_in_its_walk_interpreted[far]",
 "tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm120-single]",
-"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm80-split]",
-"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm90-single]",
+"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm80-single]",
+"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm90-single-head]",
 "tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm90-split]",
 "tests/test_attention_decode_template.py::test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_steps",
 "tests/test_attention_decode_template.py::test_a_decode_steps_state_resumed_over_the_rest_of_its_keys_is_its_whole_softmax_interpreted[256-sinks]",
@@ -1765,9 +1765,6 @@
 "tests/test_diffusion_gemma_workflow.py::test_public_pretrained_text_workflow_and_checkpoint_readback",
 "tests/test_diffusion_gemma_workflow.py::test_transformers_reads_a_trained_image_reading_runs_export"
 ],
-"tests/test_diffusion_nft.py": [
-"tests/test_diffusion_nft.py::test_a_step_read_in_two_microbatches_trains_and_logs_its_reward"
-],
 "tests/test_diffusion_objective.py": [
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[Cosine-DPMSolverMultistep]",
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[EDM-DPMSolverSDE]",
@@ -1872,9 +1869,6 @@
 "tests/test_dreamer.py::test_dreamer_split_step_preserves_draws_percentiles_and_mid_window_resume",
 "tests/test_dreamer.py::test_each_replayed_step_draws_its_posterior_from_its_own_key",
 "tests/test_dreamer.py::test_pretraining_from_demonstrations_learns_the_world_and_clones_the_pilot"
-],
-"tests/test_dsa_kpool.py": [
-"tests/test_dsa_kpool.py::test_decode_cache_preserves_the_expanded_projection_storage_dtype"
 ],
 "tests/test_end_to_end.py": [
 "tests/test_end_to_end.py::test_a_repae_step_moves_the_running_statistics_as_train_repae_does",
@@ -2071,7 +2065,7 @@
 "tests/test_gemm_degenerate.py::test_a_degenerate_call_is_xlas[width no tile divides-plain]"
 ],
 "tests/test_gemm_formed.py": [
-"tests/test_gemm_formed.py::test_a_composed_mlps_training_step_compiles_within_its_resources[sm90]"
+"tests/test_gemm_formed.py::test_a_formed_operand_is_its_prologues_value_and_derivative[sm90]"
 ],
 "tests/test_gemm_gather.py": [
 "tests/test_gemm_gather.py::test_a_gathered_kernel_gradient_reads_each_operands_rows_where_its_table_says[sm90-2]",
@@ -2109,9 +2103,6 @@
 ],
 "tests/test_gemm_sides.py": [
 "tests/test_gemm_sides.py::test_a_per_group_side_operand_and_its_gradient_hold_check_1[sm90]"
-],
-"tests/test_gemm_syrk.py": [
-"tests/test_gemm_syrk.py::test_syrk_derives_square_super_tiles_and_compiles_spill_free[sm80]"
 ],
 "tests/test_gemm_tcgen05.py": [
 "tests/test_gemm_tcgen05.py::test_tcgen05s_epilogues_hold_check_1[bias-128x2]"
@@ -3877,9 +3868,6 @@
 ],
 "tests/test_rl_expert_balance.py": [
 "tests/test_rl_expert_balance.py::test_a_policy_run_moves_each_balancing_bias_by_its_pooled_load_once_per_committed_update[ppo]"
-],
-"tests/test_rl_methods.py": [
-"tests/test_rl_methods.py::test_each_method_is_its_papers_objective[grpo--]"
 ],
 "tests/test_router_kernel.py": [
 "tests/test_router_kernel.py::test_a_routers_choice_on_the_fused_kernel_is_on_par_with_xlas[sm90-128-8-normalized]",
