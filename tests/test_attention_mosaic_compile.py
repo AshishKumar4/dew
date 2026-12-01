@@ -1499,7 +1499,7 @@ def test_sm90_fused_and_coop_backward_pipeline_dq_dkv():
                     allocations_of=attention_mosaic_coop._coop_allocations) >= 2, (label, cfg)
             else:
                 assert attention_mosaic_fused.streamed_statistics(
-                    family, cfg, width, jnp.bfloat16, cfg.stages, reduced=0) >= 3, (label, cfg)
+                    family, cfg, width, jnp.bfloat16, cfg.stages, reduced=0, head=width) >= 3, (label, cfg)
             cases.append(KernelCase(label, lambda op=op, ba=ba, cfg=cfg: op.lowering(ba, cfg)))
         found = compile_mosaic_kernels(cases, "sm90")
         assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
@@ -2324,15 +2324,17 @@ def _dq_expected(form: str, queries: int, keys: int, width: int, config, *, shar
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("width", "form", "queries", "keys"), [
     (128, "causal", 512, 512), (128, "causal", 1600, 1664), (128, "causal", 1664, 1664),
-    (128, "causal", 1664, 1600), (128, "full", 1664, 1630), (64, "causal", 1664, 1664),
-    (64, "causal", 1664, 1600), (64, "full", 1664, 1630)], ids=lambda value: str(value))
+    (128, "causal", 1664, 1600), (128, "full", 1664, 1630), (96, "causal", 1664, 1664),
+    (64, "causal", 1664, 1664), (64, "causal", 1664, 1600), (64, "full", 1664, 1630)],
+    ids=lambda value: str(value))
 def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h100(width, form, queries, keys):
     """A training backward on an H100 (4 query heads over 2), derived and compiled by ptxas for a
     compile-only H100: at width 128 its fused launch's two consumers share each query tile's dQ by its
     columns (`attention_mosaic_program.dq_shared`) where its keys fill its key pairs, at an even and an odd
-    count of query steps; where they do not (a pair half padding keys, a full call's partial key tile), its
-    steps bounded by the call's keys, the parent's unshared launch, the shared one's measured implementation
-    spilling there (24 bytes over 1,600 keys, Train 1561's #4998); at width 64 the parent's alone (the shared
+    count of query steps, its own heads 128 wide (one of 96, staged as 128, not); where they do not (a pair
+    half padding keys, a full call's partial key tile), its steps bounded by the call's keys, the parent's
+    unshared launch, the shared one's measured implementation spilling there (24 bytes over 1,600 keys,
+    Train 1561's #4998); at width 64 the parent's alone (the shared
     one's 128 x 64 spilled 8 bytes over 1,664 tokens, its keys whole pairs or not); the derived config
     compiled as derived (pinned, so no build steps it down) on every build the gate judges, its fused launch
     spilling nothing, every warpgroup MMA's product read."""
@@ -2348,17 +2350,22 @@ def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h10
             natural=attention_mosaic.NATURAL, accurate=False)
         config = op.derived(op.bind(*args, interpret=False), h100)
     assert config is not None
-    shared = config.fused and dq_shared(bundle_of(config, jnp.bfloat16, target=h100), config, width,
-                                         jnp.bfloat16, keys=bounding_keys(form, keys))
-    assert shared == (width == 128 and keys % 128 == 0), config
-    if width == 128:
-        # Two consumers' fused launch over a key pair, configured so, sharing dQ where its keys fill its pairs
-        # as its emission reduces dQ: a query tile any key block of a pair reads (their union) once in full
-        # where shared, each key block's own readers' in full where not (`Work.bulk_reductions`; its key heads
-        # its query heads', so dK and dV are stored, not added).
+    # Its domain the call's own head width, its tiles staged at its family's columns (96 as 128).
+    family = bundle_of(config, jnp.bfloat16, target=h100)
+    unit = family.column_unit(jnp.bfloat16)
+    staged = -(-width // unit) * unit
+    expected = width == 128 and keys % 128 == 0
+    shared = config.fused and dq_shared(family, config, staged, jnp.bfloat16, head=width,
+                                         keys=bounding_keys(form, keys))
+    assert shared == expected, config
+    if width != 64:
+        # Two consumers' fused launch over a key pair, configured so, sharing dQ where its domain admits the
+        # call, as its emission reduces dQ: a query tile any key block of a pair reads (their union) once in
+        # full where shared, each key block's own readers' in full where not (`Work.bulk_reductions`, over its
+        # staged columns; its key heads its query heads', so dK and dV are stored, not added).
         pairs = attention_mosaic.BackwardTiles(64, 64, 3, 2, fused=True, family="wgmma")
         assert _dq_reduced(form, queries, keys, width, pairs) == _dq_expected(
-            form, queries, keys, width, pairs, shared=keys % 128 == 0)
+            form, queries, keys, staged, pairs, shared=expected)
 
     step = _training_attention(spans)
     with generation.assumed("sm90"), _pinned(backward=config):

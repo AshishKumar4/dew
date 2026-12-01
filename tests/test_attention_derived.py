@@ -737,11 +737,11 @@ def test_explicit_target_consistency_for_forward_decides_and_fused_backward_stag
         assert family is not None
         bwd_cfg = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=family.name)
         full_bytes = bwd_op.staged_bytes(bwd_ba, bwd_cfg, sm90)
-        full_plan = fused.fused_staging(family, bwd_cfg, 128, jnp.bfloat16, 2, reduced=0,
+        full_plan = fused.fused_staging(family, bwd_cfg, 128, jnp.bfloat16, 2, head=128, reduced=0,
                                         grouped=True, rounded=True, anchored=False, target=sm90)
         assert full_plan.buffers == 2
         tight = dataclasses.replace(sm90, shared_limit=full_bytes - 1)
-        tight_plan = fused.fused_staging(family, bwd_cfg, 128, jnp.bfloat16, 2, reduced=0,
+        tight_plan = fused.fused_staging(family, bwd_cfg, 128, jnp.bfloat16, 2, head=128, reduced=0,
                                          grouped=True, rounded=True, anchored=False, target=tight)
         assert tight_plan.buffers == 1
         tight_bytes = bwd_op.staged_bytes(bwd_ba, bwd_cfg, tight)
@@ -760,8 +760,8 @@ def test_explicit_target_consistency_for_forward_decides_and_fused_backward_stag
         deep96 = bwd96_op._deepened(bwd96_ba, bwd_cfg, sm90)
         assert bwd96_op.takes(bwd96_ba, deep96, sm90)
         assert bwd96_op.resident(bwd96_ba, deep96, sm90) == bwd96_op.resident(bwd96_ba, bwd_cfg, sm90)
-        padded_plan = fused.fused_staging(family, deep96, 128, jnp.bfloat16, deep96.stages, reduced=0,
-                                          grouped=True, rounded=True, anchored=False, target=sm90)
+        padded_plan = fused.fused_staging(family, deep96, 128, jnp.bfloat16, deep96.stages, head=96,
+                                          reduced=0, grouped=True, rounded=True, anchored=False, target=sm90)
         assert padded_plan.streamed >= 3, (deep96, padded_plan)
     # Cross-generation explicit-target backward queries resolve `bundle_of` on `sm90` under ambient `sm80`.
     with generation.assumed("sm80"):
