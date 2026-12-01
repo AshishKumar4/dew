@@ -105,6 +105,36 @@ def test_sm120_output_staging_admits_three_stage_128x256_and_compiles():
             assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
 
 
+@pytest.mark.parametrize("hook", [None, "centered rows", "column then row reduction"])
+def test_a_g4_epilogue_is_priced_at_its_emitted_shared_allocation(hook):
+    """The same two-consumer tile with no hook, a reducing hook, or two successive reductions.
+    Compare the plan to the assembled launch, including its rings and barriers. The row hook only
+    reduces at its real 64 x 256 readout, not at the square hook-admission probe."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels
+
+    def centered(acc):
+        if acc.shape != (64, 256):
+            return acc
+        return acc - jnp.mean(acc, axis=1, keepdims=True)
+
+    def reduced(acc):
+        return centered(acc + jnp.sum(acc, axis=0, keepdims=True))
+
+    gmm = grouped_matmul.MosaicGmm()
+    tile = tiling.Tiles(128, 256, 32, 3, 8, warpgroups=2, family="mma.sync.fed", staging=(64, 1))
+    operand = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    hooks = Hooks(epilogue={None: None, "centered rows": centered, "column then row reduction": reduced}[hook])
+    with generation.assumed("sm120"):
+        ba = gmm.bind(operand((8192, 9728)), operand((1, 9728, 2560)), jax.ShapeDtypeStruct((1,), jnp.int32),
+                      out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True, hooks=hooks)
+        shared = gmm.staged_bytes(ba, tile, generation.gpu_target())
+        case = KernelCase("fed epilogue scratch", lambda: gmm.lowering(ba, tile))
+        (record,) = compile_mosaic_kernels([case], "sm120")
+    (binary,) = record["binaries"]
+    assert binary["shared"] == shared and not binary["spilled"], binary
+
+
 def test_stated_output_staging_narrows_with_a_chained_replay_and_stays_off_syrk_and_linear_ce():
     """A Hopper 128-column tile staging its output in one 128-column chunk replays a chained launch of two
     products at 64 columns, its chunk narrowed alike, rather than at a tile its staging no longer divides; and
