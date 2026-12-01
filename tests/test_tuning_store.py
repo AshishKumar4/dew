@@ -181,6 +181,48 @@ def _abstractly(mesh: jax.sharding.AbstractMesh) -> tuning.Placement:
     return tuning.Placement(mesh, mesh_lib.empty_concrete_mesh)
 
 
+def test_a_persisted_wide_hook_tile_must_fit_each_live_call_at_its_placement(tmp_path, monkeypatch):
+    """A 64-row chunked output hook gives the live Hopper launch a wide K tile its fingerprint cannot
+    price. Its persisted timing selects that tile, unless a call of the same key lacks its shared memory."""
+    from dew.nn.kernels.templates import attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+    from lane_environment import without_deterministic_ops
+
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    for name in ("_PICKS", "_TIMINGS", "_LOADED"):
+        monkeypatch.setattr(tuning, name, type(getattr(tuning, name))())
+    monkeypatch.setenv("XLA_FLAGS", without_deterministic_ops(os.environ.get("XLA_FLAGS", "")))
+
+    def gate(out, side):
+        return out * jnp.tanh(side) if out.shape[0] == 64 else out.T.reshape(out.shape) + side
+
+    q = jnp.zeros((1, 128, 2, 256), jnp.bfloat16)
+    k, spans = q[:, :, :1], attention.spans(128, 128, 1, causal=True)
+    hooks = attention.Hooks(output=Hook(gate, (Side(q, attention.Kind.OUTPUT),)))
+    target = generation.gpu_target("sm90")
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
+    with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
+        op, args = attention_mosaic._forward_call(q, k, k, spans, hooks, scale=None, natural=False)
+        own = op.bind(*args, interpret=False, residuals=attention.Kept.NONE)
+        bucket = op.keyed(own)
+        wide = next(tile for tile in own.autotuning_configs if tile.block_k == 128 and tile.columns is None)
+        constrained = dataclasses.replace(target, shared_limit=op.staged_bytes(own, wide, target) - 1)
+        call = tuning.Observed(op, bucket, wide, own, None, tuning.Placement.current())
+        _merged_pick(target.device_kind, bucket, tuning.Timings({wide: _timed(1.0)}))
+        with tuning.reading():
+            assert op.taken(own) == wide
+        assert tuning._settle([call], measurer=None) == 0
+        assert tuning._effective(call) == wide
+
+    with generation.assumed(constrained), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, constrained)):
+        other = call._replace(placed=tuning.Placement.current())
+        assert tuning._effective(other) is None
+        with tuning.reading():
+            assert op.taken(own) != wide
+    assert tuning._settle([call, other], measurer=None) == 1
+    assert tuning._effective(call) is None
+
+
 def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch):
     """A launch's pick read once its trace has ended, under the mesh it traced in (`tuning._placed_in`,
     `Observed.placed`), as tokamax reads it: the A100's pick under an abstract A100's mesh, where this
@@ -192,8 +234,8 @@ def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch)
         jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)), "sm80"))
     with jax.default_device(jax.devices("cpu")[0]):
         with tuning._placed_in(placed):
-            assert tuning._pick(ba).fastest_config == other
-        assert tuning._pick(ba) is None
+            assert tuning._pick(ba.op, ba).fastest_config == other
+        assert tuning._pick(ba.op, ba) is None
 
 
 @pytest.mark.parametrize("caller", ["abstract-of-another-size", "concrete-cpu"])
@@ -215,7 +257,7 @@ def test_a_pick_is_read_under_its_launchs_mesh_whatever_its_callers_mesh(tmp_pat
             jax.sharding.AbstractMesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)))
     with held, tuning._placed_in(placed):
         assert generation.placed_device().device_kind == a100
-        assert tuning._pick(ba).fastest_config == other
+        assert tuning._pick(ba.op, ba).fastest_config == other
 
 
 def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_callers(tmp_path,
@@ -233,7 +275,7 @@ def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_
     empty = _abstractly(jax.sharding.AbstractMesh((), ()))
     with jax.default_device(host), jax.sharding.use_abstract_mesh(a100), tuning._placed_in(empty):
         assert tuning._mesh_kind(tuning.Placement.current()) == host.device_kind
-        assert tuning._pick(ba).fastest_config == derived
+        assert tuning._pick(ba.op, ba).fastest_config == derived
 
 
 def test_a_launch_traced_on_a_concrete_mesh_is_settled_on_its_devices():
