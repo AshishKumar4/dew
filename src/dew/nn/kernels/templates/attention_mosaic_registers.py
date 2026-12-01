@@ -438,10 +438,8 @@ class ForwardRegisters:
     out_dtype: Any = None
     has_output_mod: bool = False
     output: tuple | None = None
-    """The output hook its consumers apply as they finish, `(hook, kinds, dtypes)` (`MosaicForward`'s), whose
-    (`peak_hook_tiles`, as the walk replays it there, `BlockPlan.sliced`); None where it
-    (`forward_block_plan`'s `live_dtypes`, as the walk replays it there, `BlockPlan.sliced`); None where it
-    has none."""
+    """The output hook its consumers apply as they finish, `(hook, kinds, dtypes)`: each candidate prices
+    its own output program on the chunk its epilogue replays (`BlockPlan.sliced`)."""
 
     def at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool = False,
            columns: int | None = None, masked: bool = False) -> int | None:

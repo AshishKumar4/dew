@@ -66,7 +66,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.hooks import Side
-from dew.nn.programs import branches, called, equations, flattened, inlined, is_inlined_call, live, on_tile
+from dew.nn.programs import branches, called, equations, flattened, is_inlined_call, live, on_tile
 
 
 def few_rows(family: mosaic.Family, rows: int | None) -> bool:
@@ -2227,22 +2227,25 @@ def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chun
         body = called(eq)
         return None if body is None else (body, tuple(body.consts), eq.invars, None)
 
-    def visit(body, held):
+    def visit(body, held, aliases):
+        def together(values):
+            return held | {outer for v in values if isinstance(outer := aliases.get(v, v), jax_core.Var)}
         body, _, _ = flattened(body, opened)
         # A conditional may return several values of which its caller reads just one. Let JAX prune
         # the unused branch results and their producers before pricing the surviving program.
         body, _ = partial_eval.dce_jaxpr(body, used_outputs=True, instantiate=True)
-        take(held | tile_values(body.outvars, tile))
+        take(together(tile_values(body.outvars, tile)))
         for eq, before, across, during in tile_lifetimes(body, tile):
             if eq.primitive is lax.cond_p:
-                take(held | before)
+                take(together(before))
                 for branch in branches(eq):
-                    eqns, out = inlined(branch, eq.invars[1:], branch.consts)
-                    visit(branch.replace(eqns=eqns, outvars=out), held | across)
+                    mapped = {v: aliases.get(arg, arg) if isinstance(arg, jax_core.Var) else arg
+                              for v, arg in zip(branch.invars, eq.invars[1:], strict=True)}
+                    visit(branch, together(across), mapped)
             else:
-                take(held | during)
+                take(together(during))
 
-    visit(jaxpr, set())
+    visit(jaxpr, set(), {})
     return best
 
 
