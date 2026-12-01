@@ -1120,7 +1120,7 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
                      draw=None if hooked.drop is None else hooked.drop.draw(row, head), held=held)
     # A local dropout draw reduces these places to one word per query before hashing its keys. Without
     # the tile layout, Hopper's solver exhausts its search through that reduction and the hash.
-    if drawn or (training and score_places(hooks)[0]):
+    if (drawn and coords.drop_at is None) or (training and score_places(hooks)[0]):
         coords = coords._replace(q_pos=family.as_tile(coords.q_pos))
     kinds = kinds_of(hooks.score.sides)
     streamed = riding(family, kinds, "keys")
