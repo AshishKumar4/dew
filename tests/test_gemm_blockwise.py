@@ -535,8 +535,8 @@ def test_the_blockwise_product_gradient_and_gelu_chain_prepare_on_sm90(tmp_path,
     with prepared(store, stamp="blockwise-12062", target=generation_support.node_target()):
         blockwise_matrix.a_blockwise_fp8_product_is_on_par(blockwise_matrix.CASES[0])
         a_blockwise_kernel_gradient_is_on_par(interpret=False)
-        run_cells([Cell("blockwise GELU chain", functools.partial(a_blockwise_chain_is_its_two_projections_apart,
-                                                                 256, interpret=False), "sm90")])
+        chain = functools.partial(a_blockwise_chain_is_its_two_projections_apart, 256, interpret=False)
+        run_cells([Cell("blockwise GELU chain", chain, "sm90")])
     for record in (UNPREPARED, AT_RUN, DEFERRED):
         assert not (store / record).exists(), (store / record).read_text()
     arm_sites = [pickle.loads((s.parent / HELD).read_bytes()) for s in store.rglob(SITE)]
@@ -557,7 +557,7 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
     the gradients are still bitwise; the value must hold Check 1, since Mosaic and XLA can evaluate tanh
     differently. 384 rows exercise a partial final share of the transposed scale output."""
     group_blocks = (rows // 128,)
-    sizes = jnp.asarray(group_blocks, jnp.int32)
+    sizes = np.asarray(group_blocks, np.int32)
 
     def draw(seed):
         rng = np.random.default_rng(8547 + seed)
@@ -581,9 +581,9 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
             product = blockwise_matrix.recipe_truth(group_blocks)
 
             def truth(x, up, down):
-                hidden = product(x.astype(jnp.bfloat16), up.astype(jnp.bfloat16)).astype(jnp.bfloat16)
+                hidden = product(x, up).astype(jnp.bfloat16)
                 activated = jax.nn.gelu(hidden.astype(jnp.float64)).astype(jnp.bfloat16)
-                return product(activated, down.astype(jnp.bfloat16))
+                return product(activated.astype(jnp.float64), down)
 
             assert_as_exact(jax.jit(chained), jax.jit(apart), draw, f"blockwise GELU chain ({rows} rows)",
                             seeds=blockwise_matrix.SEEDS, truth_fn=jax.jit(truth))
