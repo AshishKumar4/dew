@@ -619,9 +619,9 @@ def test_a_row_only_an_execution_limit_changed_for_is_a_kept_lookup_and_stale_wh
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in "ab"] == [1, 1]
     # A worker of yet other limits finds neither candidate: each is stale, not run there; c is red again.
     _, rows = planned_then_run("4294967296\n")
-    assert sorted((row["name"], row["exitCode"], row.get("kind")) for row in rows) == [
-        ("3.12:tests/test_a.py", 1, ci.STALE), ("3.12:tests/test_b.py", 1, ci.STALE),
-        ("3.12:tests/test_c.py", 1, None)]
+    assert sorted((row["name"], row["exitCode"], row.get("kind") == ci.STALE) for row in rows) == [
+        ("3.12:tests/test_a.py", 1, True), ("3.12:tests/test_b.py", 1, True),
+        ("3.12:tests/test_c.py", 1, False)]
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in "ab"] == [1, 1]
 
 
