@@ -29,7 +29,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
 - Flax's dot_product_attention with force_fp32_for_softmax keeps the softmax's float32 probabilities into the PV product (a float32 output), a legitimate…. [4860]
-- Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [5327]
+- Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - A forked chunked call whose readout reads the memory entering its token or weighs its own write (recurrence.Hooks.reads 'before', Hooks.own_weight: RWKV6's)…. [6267]
 - Block-selected attention's other selections as mixers. [6301]
 - CuDNN's response to a non-finite K or V at a key a query does not see is unknown. [7190]
