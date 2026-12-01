@@ -1929,12 +1929,20 @@ class FitSearch[LossT, EffectsT]:
         later remat's whole head at another). None where some process prices none, none is common, or the
         common one was asked; why is recorded (`jump`). Its compile is the judge (XLA schedules each place
         anew and recomputes what it drops), the climb going on past a miss."""
+        # A jump asked before this one that missed: its place, quote and miss kept, whatever this one reads
+        # (train 1572 F3: a second jump that read no place recorded none, the first's miss lost).
+        missed = {"missed": self.jump} if self.jump is not None and self.jump.get("jumped") else {}
         ladder = self.ladder(start, narrow, ns_group, remat_set=self.remat_set, defaults=self.own_defaults())
         # Each place once where the step reads no copies (`placed`, row 14129).
         places = self.placed(start, [rung for places in ladder for rung in places], self.copies)
         profiles = {split: live.profile for (rung, split), live in self.live.items()
                     if rung == begun and live.profile is not None}
-        tiled = self.objective.tiled_logits if isinstance(self.objective, HeadedObjective) else None
+        # A tile priced by the product its head takes, the head bound over the start's own variables (train
+        # 1572 F2: a wrapper's own dtype and precision priced its wrapped decoder's head).
+        started = next((candidate for (_, rung), candidate in self.lowered.items() if rung == begun), None)
+        tiled = (functools.partial(self.objective.tiled_logits,
+                                   head=self.objective.bound_head(started.prepared.variables))
+                 if isinstance(self.objective, HeadedObjective) and started is not None else None)
         # Each place and split read as fitting, by the quote that clears its shortfall most: what it frees,
         # the split the start missed at whose profile priced it, and what the start was short by there.
         quotes: dict[tuple[int, int], tuple[int, int, int]] = {}
@@ -1958,11 +1966,11 @@ class FitSearch[LossT, EffectsT]:
         fitting = sorted([at, index, frees - short] for (at, index), (frees, _, short) in quotes.items())
         read = self.gather(fitting if profiles else None)
         if any(verdict is None for verdict in read):
-            self.jump = {"jumped": False, "why": "a process's start states no schedule"}
+            self.jump = {"jumped": False, "why": "a process's start states no schedule", **missed}
             return None
         common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
         if not common:
-            self.jump = {"jumped": False, "why": "no place every process reads as fitting"}
+            self.jump = {"jumped": False, "why": "no place every process reads as fitting", **missed}
             return None
         if start.tile is None:
             # A head's route the run left to the search: among the places of one recomputation (the same
@@ -1990,7 +1998,6 @@ class FitSearch[LossT, EffectsT]:
         jump = places[at]
         self.at(jump)
         frees, priced_at, short = quotes[(at, index)]
-        missed = {"missed": self.jump} if self.jump is not None and self.jump.get("jumped") else {}
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
                      "priced_at": priced_at, "short": short, "freed": frees, **missed}
         self.at(start)

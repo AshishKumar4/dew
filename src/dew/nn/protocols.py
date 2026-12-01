@@ -302,15 +302,6 @@ class ComputesIn(Protocol):
     def dtype(self) -> Dtype | None: ...
 
 
-@runtime_checkable
-class ComputesAt(Protocol):
-    """A model that states the precision its products run at (`precision`), a field of its own or its
-    decoder's (DiffusionGemma's), which its head's table multiplies at (`OutputTable.precision`)."""
-
-    @property
-    def precision(self) -> PrecisionLike: ...
-
-
 def computes_in(stated: DTypeLike | None, params) -> jnp.dtype:
     """The dtype a module computes in: `stated` where given (its `dtype`, `ComputesIn`), else what Flax
     promotes its float parameters (`params`, arrays or their shapes) to, as its products with an input of
