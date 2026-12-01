@@ -1160,26 +1160,26 @@
 "tests/test_contracts_algebra.py::test_the_convex_mean_holds_every_order[jvp of grad, scanned]"
 ],
 "tests/test_contracts_attention.py": [
-"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-near the largest-jvp of grad, remat]",
-"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-near the least normal-first orders]",
-"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-near the least normal-jvp of grad, scanned]",
+"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-near the largest-grad of grad]",
+"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-near the largest-jvp of grad]",
+"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-near the least normal-jvp of grad, nested jit]",
+"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-near the least normal-jvp of grad]",
 "tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-normal-first orders]",
+"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-normal-grad of grad]",
 "tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-normal-jvp of grad, nested jit]",
 "tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-normal-jvp of grad, remat]",
 "tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-normal-jvp of grad]",
 "tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[template-normal-second jvp, remat]",
-"tests/test_contracts_attention.py::test_a_giant_heads_clip_holds_every_order[grad of grad]",
-"tests/test_contracts_attention.py::test_a_giant_heads_clip_holds_every_order[second jvp]",
+"tests/test_contracts_attention.py::test_a_fused_attention_kernel_holds_every_order[tpu-normal]",
 "tests/test_contracts_attention.py::test_a_padded_merges_derivatives_are_the_laws[near the largest-jvp of grad, remat]",
-"tests/test_contracts_attention.py::test_a_padded_merges_derivatives_are_the_laws[near the least normal-first orders]",
-"tests/test_contracts_attention.py::test_a_padded_merges_derivatives_are_the_laws[near the least normal-jvp of grad, scanned]",
-"tests/test_contracts_attention.py::test_a_padded_merges_derivatives_are_the_laws[normal-first orders]",
+"tests/test_contracts_attention.py::test_a_padded_merges_derivatives_are_the_laws[near the least normal-grad of grad]",
+"tests/test_contracts_attention.py::test_a_padded_merges_derivatives_are_the_laws[near the least normal-second jvp, remat]",
 "tests/test_contracts_attention.py::test_a_padded_merges_derivatives_are_the_laws[normal-jvp of grad, nested jit]",
 "tests/test_contracts_attention.py::test_a_padded_merges_derivatives_are_the_laws[normal-jvp of grad]",
-"tests/test_contracts_attention.py::test_a_quantized_attention_holds_its_reverse_orders[normal]",
-"tests/test_contracts_attention.py::test_parallax_holds_every_order[near the least normal]",
-"tests/test_contracts_attention.py::test_the_narrowing_settle_holds_every_order[near the largest]",
-"tests/test_contracts_attention.py::test_the_sparse_latent_kernel_holds_every_order[normal]"
+"tests/test_contracts_attention.py::test_a_sink_softmax_holds_every_order[near the largest]",
+"tests/test_contracts_attention.py::test_parallax_holds_every_order[normal]",
+"tests/test_contracts_attention.py::test_the_sparse_latent_kernel_holds_every_order[near the largest-first orders]",
+"tests/test_contracts_attention.py::test_the_sparse_latent_kernel_holds_every_order[normal-first orders]"
 ],
 "tests/test_contracts_gemm.py": [
 "tests/test_contracts_gemm.py::test_a_quantized_convolution_holds_every_order_it_takes[1-near the largest]",
@@ -1376,6 +1376,9 @@
 "tests/test_decision_laya.py": [
 "tests/test_decision_laya.py::test_padded_rows_score_as_they_do_alone",
 "tests/test_decision_laya.py::test_the_rule_catches_a_head_that_ignores_the_question_type"
+],
+"tests/test_decision_letters_context.py": [
+"tests/test_decision_letters_context.py::test_a_slot_readout_pools_each_option_line_from_the_context_that_holds_it"
 ],
 "tests/test_decision_objective.py": [
 "tests/test_decision_objective.py::test_a_held_out_row_fewer_than_a_batch_counts_once_in_the_loss_and_the_metrics",
@@ -1637,6 +1640,12 @@
 "tests/test_delayed_nvfp4_parts.py::test_an_earlier_dews_checkpoint_resumes_where_an_update_applied_and_is_refused_partway",
 "tests/test_delayed_nvfp4_parts.py::test_an_optimizer_holding_updates_back_rolls_the_largest_of_every_call_it_held",
 "tests/test_delayed_nvfp4_parts.py::test_what_waits_rolls_once_an_update_applies_and_a_skipped_input_waits_for_none"
+],
+"tests/test_delayed_nvfp4_training.py": [
+"tests/test_delayed_nvfp4_training.py::test_a_split_step_rolls_the_largest_its_microbatches_recorded_into_each_history_once_an_update"
+],
+"tests/test_derived_catalogue.py": [
+"tests/test_derived_catalogue.py::test_a_step_compiled_ahead_asks_for_no_derivation_its_catalogue_lacks"
 ],
 "tests/test_derived_plan.py": [
 "tests/test_derived_plan.py::test_a_run_over_two_devices_that_sets_its_remat_derives_its_share_and_compiles_once",
@@ -3269,6 +3278,9 @@
 "tests/test_plan.py::test_a_step_compiled_ahead_is_profiled_on_a_trial_under_autopgle[two-microbatches]",
 "tests/test_plan.py::test_a_trainer_built_after_the_process_releases_its_programs_traces_its_step_again",
 "tests/test_plan.py::test_fit_keeps_an_explicit_policy_without_a_frontier_probe[minimal_with_context]"
+],
+"tests/test_plan_release.py": [
+"tests/test_plan_release.py::test_a_muon_step_short_of_more_than_parting_frees_recomputes_without_parting_first"
 ],
 "tests/test_ppo.py": [
 "tests/test_ppo.py::test_actor_controls_leave_the_critics_normalization_and_gradient_unchanged[default]",
