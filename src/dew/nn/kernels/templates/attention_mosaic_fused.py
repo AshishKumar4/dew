@@ -145,11 +145,12 @@ def _fit_streamed[A: tuple](family: mosaic.Family, limit: int | None, reduced: i
 
 def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                   reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
-                  target: generation.GpuTarget | None = None) -> FusedStaging:
+                  target: generation.GpuTarget | None = None, keys: int | None = None) -> FusedStaging:
     """Resolve the fused launch's staging plan once against `target`'s `shared_limit` (defaulting to
     `generation.gpu_target()`): double-buffered chunked dQ add stage when all active streamed statistics
     still fit, else the most streamed statistics that fit at single-buffered staging, and typed dK/dV
-    stores when ungrouped, rounded, and fitting within the same limit (rows 5272, 11996)."""
+    stores when ungrouped, rounded, and fitting within the same limit (rows 5272, 11996); its consumers
+    sharing dQ where the call of `keys` admits it (`dq_shared`)."""
     limit = (generation.gpu_target() if target is None else target).shared_limit
     reduces = fused_reduces(family, reduced)
 
@@ -160,24 +161,25 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
     held = family.adds_through_shared
     stage_width = stores.staged_columns(width, (jnp.float32,)) if held and width <= 128 else width
     # A consumer's add takes its share of dQ's columns where its program shares them (`dq_shared`).
-    added = width // config.consumers if dq_shared(family, config, width, dtype) else width
+    shared = dq_shared(family, config, width, dtype, keys=keys)
+    added = width // config.consumers if shared else width
     can_double = held and stage_width < added and max(config.block_q, config.block_k) == config.block_q
     buffers = 1
     allocs: tuple[list, dict, list] | None = None
     streamed = 0
     if can_double:
-        trial = _fused_allocations(family, config, width, dtype, stages,
+        trial = _fused_allocations(family, config, width, dtype, stages, shared=shared,
                                    streamed=len(active), typed=False, anchored=anchored, buffers=2)
         if fits(trial):
             buffers, streamed, allocs = 2, len(active), trial
     if allocs is None:
         streamed, allocs = _fit_streamed(
             family, limit, reduced, len(active),
-            lambda count: _fused_allocations(family, config, width, dtype, stages,
+            lambda count: _fused_allocations(family, config, width, dtype, stages, shared=shared,
                                              streamed=count, typed=False, anchored=anchored, buffers=1))
     typed = False
     if not grouped and rounded:
-        typed_allocs = _fused_allocations(family, config, width, dtype, stages,
+        typed_allocs = _fused_allocations(family, config, width, dtype, stages, shared=shared,
                                           streamed=streamed, typed=True, anchored=anchored, buffers=buffers)
         if fits(typed_allocs):
             typed, allocs = True, typed_allocs
@@ -232,7 +234,7 @@ def walked_sums(walk: _Backward, streams, views, reach: tuple, streamed: tuple, 
 
 
 def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
-                       streamed: int = 0, typed: bool = False, anchored: bool = True,
+                       shared: bool, streamed: int = 0, typed: bool = False, anchored: bool = True,
                        buffers: int = 1) -> tuple[list, dict, list]:
     """The fused launch's allocations as `Family.scoped` takes them, in `_fused_launch`'s order: its
     consumers' resident keys and values; a tile's weights and score cotangents staged for the transposed
@@ -255,7 +257,6 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
     barriers (`Family.exchange`, the last); the bytes the same."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     held = family.adds_through_shared
-    shared = dq_shared(family, config, width, dtype)
     # Double-buffer held chunked fp32 add stages (`stores.staged_columns`: 2 x 32 cols = 32 KB at d128) when
     # `fused_staging` budgets `buffers == 2`, so `RingFamily.added` overlaps consecutive chunks' TMA reduces
     # via `stores.buffer_waits` without `wait_smem_to_gmem(0)` stalls (row 5272).
@@ -470,7 +471,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     program, consumers = walk.program, walk.consumers
     family = program.family
     summed = dq_summed(family, consumers)
-    shared = dq_shared(family, program.tiles, width, query.dtype)
+    # The call's keys where they bound its steps (`dq_shared`'s admission), a spans call's none.
+    bounding = None if walk.spec.form == "spans" else walk.spec.keys
+    shared = dq_shared(family, program.tiles, width, query.dtype, keys=bounding)
     # A step of consumers sharing dQ holds its scores unsplit (`_Backward.overlapped`).
     walk = dataclasses.replace(walk, overlapped=not shared)
     columns = width // consumers if shared else width
@@ -549,14 +552,14 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
-                         grouped=grouped, rounded=walk.rounded, anchored=walk.dropped)
+                         grouped=grouped, rounded=walk.rounded, anchored=walk.dropped, keys=bounding)
     stats_streamed, typed = plan.streamed, plan.typed
     scoped, rings, after = plan.allocations
 
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after))
     launch, dq_shape = _fused_kernel(walk, entry, (query, key, value), reduced,
-                                     grouped=grouped, typed=typed)
+                                     grouped=grouped, typed=typed, shared=shared)
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
     operands = (query, key, value, dout, peak, total, anchor, delta, key_index, *leaves)
     dq, dk, dv = _fused_called(launch, operands, (shapes, groups), copies=consumers if walk.interpret else 1,
@@ -595,11 +598,12 @@ class _Held(NamedTuple):
 
 
 def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
-                  grouped: bool, typed: bool) -> tuple[Callable, tuple]:
+                  grouped: bool, typed: bool, shared: bool) -> tuple[Callable, tuple]:
     """`_fused_launch`'s kernel of `entry` over its `operands` (query, key and value), its warpgroups
     reserving `reduced`'s reduction scratch, its dK and dV its outputs
-    (`typed` as `fused_staging` says) unless key heads are shared (`grouped`: added into in place beside dQ);
-    and dQ's shape (`head_slice`'s order, its width last)."""
+    (`typed` as `fused_staging` says) unless key heads are shared (`grouped`: added into in place beside dQ),
+    its consumers walking every streamed step where they share dQ (`shared`); and dQ's shape
+    (`head_slice`'s order, its width last)."""
     query, key, value = operands
     batch, queries, heads, width = query.shape
     program, consumers = walk.program, walk.consumers
@@ -615,8 +619,7 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
         # (`modelled`): dQ's, dK's, dV's and dP's.
         cost=stated(walk.spec, batch, heads,
                     tile_walk=TileWalk((queries, keys_padded), (block_q, block_k), consumers, keyed=True,
-                                       common=family.walks_streamed or dq_shared(
-                                           family, program.tiles, width, query.dtype))),
+                                       common=family.walks_streamed or shared)),
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,
                              2 * width + 2 * value.shape[-1]))
     return launch, dq_shape
