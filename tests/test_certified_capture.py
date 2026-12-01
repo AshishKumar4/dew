@@ -37,15 +37,16 @@ def test_a_failed_lowering_raises_to_its_readers_and_the_next_asking_lowers_afre
     """A lowering whose work raised raises to each reader (`future`) and is withdrawn, so a later
     certification of the launch lowers it afresh rather than reading the failure (the review of row 14442's
     fix: an interrupted lowering re-raised forever)."""
-    key = ("row 14442", "failed")
+    key, failure = ("row 14442", "failed"), RuntimeError("refused alone")
 
     def refused() -> tuple[dict, str | None, bool]:
-        raise RuntimeError("refused alone")
+        raise failure
 
     lowering, mine = lowerings.reserved(key)
     lowerings.finished(key, lowering, refused)
-    with pytest.raises(RuntimeError, match="refused alone"):
+    with pytest.raises(RuntimeError) as raised:
         lowering.future.result()
+    assert raised.value is failure
     afresh, again = lowerings.reserved(key)
     assert mine and again and afresh is not lowering
     lowerings.withdrawn(key)

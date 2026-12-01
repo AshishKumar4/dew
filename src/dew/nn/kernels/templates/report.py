@@ -776,12 +776,13 @@ def unblocked() -> Iterator[None]:
     """Within it, none of a block's state (the launch tracing, its aside, its settle), as a launch's
     certification traced alone holds (`_lowered_launch`, `replay.replayed`): its trace neither drains the
     block's pending launches nor steps past its misses."""
-    tokens = [(variable, variable.set(None)) for variable in (_TRACING, _ASIDE, _SETTLING)]
+    tracing, aside, settling = _TRACING.set(None), _ASIDE.set(None), _SETTLING.set(None)
     try:
         yield
     finally:
-        for variable, token in reversed(tokens):
-            variable.reset(token)
+        _SETTLING.reset(settling)
+        _ASIDE.reset(aside)
+        _TRACING.reset(tracing)
 
 
 def _settled_aside(aside: Aside) -> frozenset[tuple]:
