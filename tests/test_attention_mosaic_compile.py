@@ -2311,10 +2311,10 @@ def test_a_d128_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_a
 def test_a_fused_backward_over_an_odd_count_of_query_steps_reads_every_product_on_an_h100():
     """A causal width-128 backward's fused launch on an H100 (64 x 64, three stages, two consumers; 4 query
     heads over 2) over 1,600 queries and 1,664 keys, 25 query steps, compiled by ptxas for a compile-only
-    H100: every warpgroup MMA's product read, nothing spilled. Its walk emitted a masked tail past its whole
-    tiles that no program walks (no query tile holds padding rows: `_Program.segmented`), which LLVM folded
-    at 26 steps and kept at 25 (its PTX 84 warpgroup MMA against 56), and ptxas dropped two of its products,
-    writing no register."""
+    H100: every warpgroup MMA's product read, nothing spilled. Its key blocks walked its last query tile,
+    wholly padding (its queries padded to 1,664 for its 128-row programs: `attention_mosaic_program.
+    read_tiles`), a masked step whose logits' and output cotangents' products ptxas dropped as never read,
+    two warpgroup MMA writing no register (its PTX 84 against 1,664 queries' 56)."""
     queries, keys, width = 1600, 1664, 128
     spans = template.spans(queries, keys, 1, causal=True)
     query = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.bfloat16)
