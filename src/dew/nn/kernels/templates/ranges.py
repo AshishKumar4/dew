@@ -2,12 +2,16 @@
 bounds, concrete where the count knows them (`known`), else the atom that gives them (`Same`), and a trip's
 place within it (`Place`), at which a step's guards on its place and its parity are read concretely: its
 steady trip and its ends (`PLACES`, `ENDS`), each at the parities it may take (`parities`) where its range
-may take it (`takes`)."""
+may take it (`takes`); and each role's share of a launch's walk steps where its loops' ranges establish it
+(`shares`)."""
 
 import dataclasses
+from collections.abc import Callable, Iterator, Sequence
 
 import numpy as np
 from jax import lax
+from jax._src import core as jax_core
+from jax._src.pallas.mosaic_gpu import primitives as gpu
 
 from dew.nn import programs
 
@@ -99,3 +103,101 @@ def takes(at: str, start: Bound, stop: Bound) -> bool:
     if lo is None or hi is None:
         return True
     return hi - lo == 1 if at == "only" else hi - lo >= 2
+
+
+type Walked = tuple | None
+"""A walk as a role's count found it (`emission._Counting.walked`): its loop's equation's identity, its
+range's start and stop as the count holds them (`Bound`; None for a loop over no range), the steps its
+steady trip marks and the steps its first and last trips mark past two steady ones'; a warpgroup's warps'
+walk `("warps", ...)` its walking warps' walks; None where the count found it otherwise (a data-decided
+conditional's arms' walks, a walk within a loop of no walk)."""
+
+
+def shares(walked: Sequence[tuple[Walked, ...]], decided: Callable[[], frozenset]
+           ) -> tuple[float, ...] | None:
+    """Each role's share of a launch's walk steps (`cost.Stated.steps`, its walking roles' together), its
+    walks `walked`, where the count establishes it: each its own where every walking role's ranges' bounds
+    are concrete (a role walking one step of four beside another walking three: the review of #4876, F1);
+    alike where every walking role walks the same loops over ranges no value a role's place may decide
+    bounds (`decided`); None where it establishes neither (`Emitted.read` then charges a buffer's reads no
+    more than any split of the steps makes)."""
+    walking = [walks for walks in walked if walks]
+    if not walking or any(walk is None for walks in walking for walk in walks):
+        return None
+    counts = [_steps(walks) for walks in walking]
+    if all(count is not None for count in counts) and (total := sum(counts)) > 0:
+        each = iter(count / total for count in counts)
+        return tuple(next(each) if walks else 0.0 for walks in walked)
+    if all(walks == walking[0] for walks in walking) and not set(_atoms(walking[0])) & decided():
+        return tuple(1 / len(walking) if walks else 0.0 for walks in walked)
+    return None
+
+
+def _steps(walks: Sequence[Walked]) -> int | None:
+    """The steps a program of a role walks its `walks` (`Walked`) where their ranges' bounds are concrete,
+    each loop's trips at the steps they mark; None where any is not (a warps' walk among them)."""
+    total = 0
+    for walk in walks:
+        if walk is None or walk[0] == "warps":
+            return None
+        _, start, stop, per, ends = walk
+        lo, hi = known(start), known(stop)
+        if lo is None or hi is None or (ends and hi - lo < 2):
+            return None
+        total += max(0, hi - lo) * per + (ends if hi > lo else 0)
+    return total
+
+
+def _atoms(walks: Sequence[Walked]) -> Iterator:
+    """The atoms giving `walks`' ranges' bounds where the count holds them unknown (`Same`)."""
+    for walk in walks:
+        if walk is None:
+            continue
+        if walk[0] == "warps":
+            yield from (atom for inner in walk[1] for atom in _atoms(inner))
+            continue
+        yield from (bound.atom for bound in walk[1:3] if isinstance(bound, Same))
+
+
+def decided(jaxpr: jax_core.Jaxpr, axes: frozenset) -> frozenset:
+    """The values of a kernel body `jaxpr` and of the jaxprs it nests that a role's place along `axes` may
+    decide: an index along one (`lax.axis_index`) and every value made from one, over-approximated (every
+    input of the jaxprs an equation nests where it takes or makes one), so a range none of them bounds steps
+    alike in every role (`shares`)."""
+    found: set = set()
+
+    def reads(atoms) -> bool:
+        return any(isinstance(atom, jax_core.Var) and atom in found for atom in atoms)
+
+    def walked(jaxpr: jax_core.Jaxpr) -> None:
+        for equation in jaxpr.eqns:
+            name = equation.params.get("axis_name")
+            taken = reads(equation.invars) or (
+                equation.primitive in (lax.axis_index_p, gpu.fresh_axis_index_p)
+                and (name[0] if isinstance(name, tuple) and len(name) == 1 else name) in axes)
+            inners = list(_nested(equation))
+            for inner in inners:
+                if taken:
+                    found.update(inner.invars, inner.constvars)
+                walked(inner)
+            if not taken and any(reads(inner.outvars) for inner in inners):
+                # A value made inside from a place (a loop's carry among them): every input decided.
+                taken = True
+                for inner in inners:
+                    found.update(inner.invars, inner.constvars)
+                    walked(inner)
+            if taken:
+                found.update(equation.outvars)
+
+    walked(jaxpr)
+    return frozenset(found)
+
+
+def _nested(equation) -> Iterator[jax_core.Jaxpr]:
+    """The jaxprs `equation` nests in its parameters (a loop's, a branch's, a scope's, a warps' body)."""
+    for value in equation.params.values():
+        for each in value if isinstance(value, tuple) else (value,):
+            if isinstance(each, jax_core.ClosedJaxpr):
+                yield each.jaxpr
+            elif isinstance(each, jax_core.Jaxpr):
+                yield each
