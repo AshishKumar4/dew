@@ -304,7 +304,7 @@ def gated_hook(activation: str, limit: float | None = None) -> Callable[[jax.Arr
 
     # Entrywise in its operands, so a GEMM reads its tile, or its derivative's, out a chunk of columns at a
     # time (`ColumnLocal`: the paired backward's pulled d_hidden, row 1958).
-    return ColumnLocal(hook)
+    return ColumnLocal(hook, rows_local=True)
 
 
 def rounded_gated(hook: Callable, dtype) -> Callable:

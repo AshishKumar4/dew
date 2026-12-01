@@ -60,6 +60,35 @@ def batch():
                                 jnp.int32)}
 
 
+def test_the_default_decoder_retains_a_named_gated_down_input():
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.residuals import Residual
+
+    plain = CausalTransformer(vocab_size=32, emb_features=16, num_layers=1, num_heads=2,
+                              num_kv_heads=1, mlp_features=32, max_seq_len=16)
+    tokens = batch()["text"][:2, :4]
+    params = plain.init(jax.random.key(9), tokens)["params"]
+    named = RematPolicy(save=(Residual.GATED_PRODUCT,))
+
+    def loss(policy):
+        model = plain.clone(remat=policy)
+        return unrolled(lambda weights: jnp.sum(model.apply({"params": weights}, tokens)))
+
+    kept = saved_residuals(loss(named), params)
+    dropped = saved_residuals(loss(RematPolicy()), params)
+    expected = (*tokens.shape, plain.mlp_features)
+    name = str(Residual.GATED_PRODUCT)
+    shapes = [aval.shape for aval, source in kept if isinstance(aval, ShapedArray) and name in source]
+    assert shapes == [expected]
+    assert not any(name in source for _, source in dropped)
+    for got, want in zip(jax.tree.leaves(jax.grad(loss(named))(params)),
+                         jax.tree.leaves(jax.grad(loss(RematPolicy()))(params)), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 def objective_for(model):
     sparse = model.mixture is not None
     return LMObjective(model, 8,
