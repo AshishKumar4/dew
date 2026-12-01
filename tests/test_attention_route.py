@@ -1270,6 +1270,28 @@ def test_flash_inference_infers_on_flashattention_and_trains_on_the_template():
     assert inferred == {"flash"} and trained == {"template"}, (inferred, trained)
 
 
+def test_an_rtx_pro_6000s_bf16_call_trains_on_the_template_and_infers_on_flashattention():
+    """A bf16 causal call an RTX PRO 6000's receipt timed (1 x 4096, 32 query heads over 8 of 64), through
+    the default route: differentiated, the template's kernels alone, forward and derivatives, as
+    FlashAttention-2's training (and cuDNN's and xla's) failed check 1 at every G4 cell of M-NA-39b-g4;
+    undifferentiated, FlashAttention's forward alone, faster there and holding check 1, where this host
+    lowers it for the target (`attention_kernels.flash_lowered`). The cell sent its training to
+    FlashAttention-2 (M-NA-35-prefill-g4's sampled check alone)."""
+    from dew.nn import attention_kernels
+
+    query = jax.ShapeDtypeStruct((1, 4096, 32, 64), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, 4096, 8, 64), jnp.bfloat16)
+
+    def call(query, key, value):
+        return scaled_dot_product_attention(query, key, value, causal=True)
+
+    with generation.assumed("sm120"):
+        inferred = _launches(call, query, key, key) if attention_kernels.flash_lowered() else {"flash"}
+        trained = _launches(jax.grad(lambda *x: jnp.sum(call(*x).astype(jnp.float32)), argnums=(0, 1, 2)),
+                            query, key, key)
+    assert inferred == {"flash"} and trained == {"template"}, (inferred, trained)
+
+
 def test_flash_inference_takes_a_call_under_deterministic_ops_that_flash_refuses(monkeypatch):
     """Under --xla_gpu_deterministic_ops, which FlashAttention's backward's atomic dQ sum does not keep
     (`attention_kernels.FLASH_BACKWARD`), a bf16 causal call named onto 'flash' on an A100 is refused, and
