@@ -118,7 +118,8 @@ def test_its_taps_and_draft_are_on_par_with_the_releases(source, site, dtype, le
     def drawn(seed):
         return draw(int(stored['draft.draw_keys'][seed])) if site == 'draft' else draw(seed)
     recorded, reference, truth = indexed_recording(
-        stored, site, seeds, truth_fn=lambda inputs: {leaf: truth_of(inputs)}, inputs_of=drawn, leaves=(leaf,))
+        stored, site, seeds, truth_fn=lambda inputs: {leaf: truth_of(inputs)}, inputs_of=drawn,
+        leaves=(leaf,))
     run = jax.jit(lambda inputs: drafted(narrow.model, narrow.variables, inputs)[leaf])
     assert_as_exact(lambda index, inputs: {leaf: run(inputs)}, reference, recorded,
                     f'Inkling 2 draft ({dtype})', seeds=seeds, truth_fn=truth)
