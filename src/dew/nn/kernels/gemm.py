@@ -946,7 +946,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
     whole: in the wider of their dtypes (a wider cotangent never rounded to the rows')."""
     from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.gemm_route import _part_counts, _parts_launched
+    from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
     dense = group_sizes is None
     compute = jnp.promote_types(lhs.dtype, rhs.dtype)
@@ -958,7 +958,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
         # An fp32 product asked above the default precision runs as its operands' bf16 parts (`_in_parts`),
         # each operand's values its own dtype's.
-        counts = _part_counts(lhs.dtype, rhs.dtype, precision)
+        counts = part_counts(lhs.dtype, rhs.dtype, precision)
         parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
         sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
         # A prologue rewrites the rows as they are, so the rows run whole, one part: their own 16 bits.
@@ -1743,7 +1743,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     the route a caller's selection of the call found (`_one_launch`'s), run and reported as it is
     (`grouped_matmul.launched`'s)."""
     from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.gemm_route import _part_counts, _parts_launched
+    from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                joined, beside, chained, *, interpret):
@@ -1751,7 +1751,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # takes them (`_in_parts`); the matrix's values are `rhs`'s where the rows' dtype holds them, else
         # theirs rounded to it, as the product multiplies them.
         holds = jnp.promote_types(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
-        counts = _part_counts(lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
+        counts = part_counts(lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, joined, beside, chained)
         if (counts is not None and prologue is None and paired is None and scatter is None and not several

@@ -1,7 +1,7 @@
 """Which launch and route a dense or grouped product's call takes (`gemm`'s): whether its pieces run as one
 launch (`_one_launch`, `_keeps_launch`, `_prologue_keeps_launch`), the route Mosaic GPU's grouped launch takes
 it by (`_launch_route`, `_mosaic_route`, a pin's refusal `_pin_refuses`), and whether its bf16 parts are
-launched (`_part_counts`, `_parts_launched`). A launch-side module: it reads the grouped launches
+launched (`part_counts`, `_parts_launched`). A launch-side module: it reads the grouped launches
 (`grouped_matmul`), which `gemm`'s callers import where a call decides, so a model's import of the product's
 front door loads no launch machinery (row 5556)."""
 
@@ -101,7 +101,7 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     gradient, `_input_cotangents`)."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes
-    if _part_counts(lhs.dtype, rhs.dtype, options['precision']) is not None:
+    if part_counts(lhs.dtype, rhs.dtype, options['precision']) is not None:
         lhs, rhs = lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16)
     kernels = []
     side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
@@ -152,7 +152,7 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
     return kernels[0] == kernels[1]
 
 
-def _part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
+def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
     """The bf16 parts each operand of a product is multiplied as on a family's launch, its operands' values
     `lhs_dtype`'s and `rhs_dtype`'s: where the product is fp32's and asked whole above the default precision,
     which the families' tensor cores multiply only in TF32, each operand's bf16 parts

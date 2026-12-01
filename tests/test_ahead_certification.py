@@ -155,7 +155,7 @@ from dew.training import Inspection, MeshSpec
 from dew.training.ahead import compile_ahead
 
 gen, sms, mem, share = "sm80", 108, 40 * 2**30, 0.75
-with chosen(attention="xla"):
+with chosen(attention="xla", layer_scan="scanned"):
     target = MeshSpec().build(compile_only_gpus(gen, 1, mem, multiprocessors=sms, share=share))
     trainer = fine_tune(target, split=2, inspection=Inspection(every=2), dtype="bfloat16")
     validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}

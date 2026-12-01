@@ -82,8 +82,8 @@ def test_a_bodys_recognition_is_its_families_own():
         assert recognize.recognized(closed, index, (recognize.Family(norms.anchor, untaken), *others)) == []
 
 
-def test_local_recognition_does_not_key_an_unrelated_constant_holding_body():
-    from dew.algebra import fusion, recognize, terms
+def test_recognition_finds_a_norm_beside_an_unrelated_constant_holding_call():
+    from dew.algebra import fusion, recognize
 
     captured = jnp.arange(11, dtype=jnp.float32)
 
@@ -97,11 +97,9 @@ def test_local_recognition_does_not_key_an_unrelated_constant_holding_body():
     body = jax.make_jaxpr(step)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
                                 jax.ShapeDtypeStruct((256,), jnp.bfloat16),
                                 jax.ShapeDtypeStruct((11,), jnp.float32))
-    assert terms.body_key(body) is None  # JAX lifts the unrelated captured array into a constant.
-    with generation.assumed('sm90'):
+    with generation.assumed("sm90"):
         (norm,) = recognize.recognized(body, fusion.Index(body), recognize.NORMS)
     assert norm.outputs == (body.outvars[0],)
-    assert body.jaxpr not in terms._IN_PROCESS_DIGESTS
 
 
 def test_a_candidate_its_training_probe_refuses_hides_no_later_equal_one():

@@ -198,6 +198,8 @@ fold = _loaded(HERE / "fold.py")
 command_line = _loaded(HERE / "arguments.py")
 row, parsed_row, row_place, key_parts = rows.row, rows.parsed_row, rows.row_place, rows.key_parts
 grouped_rows = rows.grouped_rows
+# How a plan hands a task the rows it kept (run_keys.py's `kept_token`, `kept_tasks`, `kept_of`).
+kept_token, kept_tasks, kept_of = run_keys.kept_token, run_keys.kept_tasks, run_keys.kept_of
 # The test cache's records (records.py), by the names this file and its tests read them.
 (store, record_key, green_key, main_key, baseline_key, epoch_key, Unread, UNREAD, epoch, begun, standing,
  recorded, record_of, written, listed, CACHE_PREFIX, RECORD_TRIES, epochs_of, EPOCH_SECONDS, MAINLINE,
@@ -417,7 +419,8 @@ def pinned_classes() -> list[str]:
 
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
              changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
-             alone: dict[str, float] | None = None) -> dict[tuple[str, str], str]:
+             alone: dict[str, float] | None = None,
+             candidates: dict[tuple[str, str], str] | None = None) -> dict[tuple[str, str], str]:
     """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
     inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
     which a task of theirs could land on, read at plan time with the cache's read token (`READ_TOKEN`): a
@@ -440,11 +443,12 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
     misses: dict[tuple[str, str], list[str]] = {}
     changes: dict[tuple[str, str], list[list[str]]] = {}
+    probes: dict[tuple[str, str], list[dict[str, str]]] = {}
     def hit(each_row: tuple[str, str]) -> str | None:
         name, group = each_row
         for each in held:
-            found = green_record(python, name, group, common, token, [each], reading,
-                                 misses.setdefault(each_row, []), changes.setdefault(each_row, []))
+            found = green_record(python, name, group, common, token, [each], reading, misses.setdefault(
+                each_row, []), changes.setdefault(each_row, []), probes.setdefault(each_row, []))
             # Kept only where its green run is kept by its key, as the task reads it.
             if found is not None and recorded(
                     green_key(python, row(python, name, group), each, found[0]["key"]), token) is not None:
@@ -457,14 +461,11 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
         found = {each: kept for each, kept in zip(rows, pool.map(hit, rows), strict=True) if kept}
     missed.update(Counter(misses[e][0] for e in rows if e not in found))
     if changed is not None:
-        for each in rows:
-            if each not in found and changes[each]:
-                parts, weight = changes[each][0], (weights or {}).get(each, 1.0)
-                for part in parts:
-                    changed[part] = changed.get(part, 0.0) + weight
-                # A change none can name (`run_keys.UNRECORDED`) is no part's sole one.
-                if alone is not None and len(parts) == 1 and parts[0] != run_keys.UNRECORDED:
-                    alone[parts[0]] = alone.get(parts[0], 0.0) + weight
+        unkept = [each for each in rows if each not in found]
+        run_keys.tally_changes(unkept, changes, weights or {}, changed, alone)
+        print(*run_keys.probe_misses(python, unkept, probes), sep="", end="", file=sys.stderr)
+        if candidates is not None and held:
+            candidates.update(run_keys.limit_candidates(unkept, changes, held[0]))
     return found
 
 
@@ -487,59 +488,10 @@ def eager_sites(python: str, sites: Sequence[tuple[str, str]]) -> set[tuple[str,
         return {site for site, later in zip(sites, pool.map(needed, sites), strict=True) if later}
 
 
-def kept_token(name: str, group: str, at: str) -> str:
-    """The token of file `name`'s row in `group` ("" for the whole file), kept where `at` says
-    (`session.KEPT_AT`)."""
-    return f"{name}{session.GROUP_AT + group if group else ''}{session.KEPT_AT}{at}"
-
-
-KEPT_BYTES = 64 * 1024
-"""The most bytes of tokens and row names a kept task holds: its entry travels whole as one environment
-string (armada's ARMADA_ITEM) and its tokens as one argument (--tests), each of which Linux starts no process
-with past 131,071 bytes (MAX_ARG_STRLEN); half of that, for the entry's other fields (2026-10-31: main
-de315f9a05's kept rows were one task, whose 149,515-byte argument started none)."""
-
-
-def kept_tasks(python: str, found: Mapping[tuple[str, str], str],
-               target: float) -> list[list[tuple[str, str]]]:
-    """The rows `found` kept (`reusable`), in tasks of at most the target's lookups, a lookup a row in
-    seconds, so no kept task outlasts the rest of the run, and at most `KEPT_BYTES` of their tokens and
-    names."""
-    tasks: list[list[tuple[str, str]]] = []
-    held: list[tuple[str, str]] = []
-    size = 0
-    for name, group in sorted(found):
-        # Its token, its row's name, and the JSON quotes and separators around them.
-        cost = len(f"{kept_token(name, group, found[(name, group)])} {row(python, name, group)}".encode()) + 6
-        if held and (len(held) >= max(int(target), 1) or size + cost > KEPT_BYTES):
-            tasks.append(held)
-            held, size = [], 0
-        held.append((name, group))
-        size += cost
-    return tasks + ([held] if held else [])
-
-
-def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:
-    """A task's `tests`, each a file's name, or a kept row's token, its file's name with its group where
-    it has one and where its green run is kept (`session.KEPT_AT`): the files the task runs whole, those
-    kept among them, and each kept row's class and key by its file and group."""
-    names, kept = [], {}
-    for test in tests:
-        # Where its green run is kept follows the last mark: a row's group may hold one of its own (a process
-        # variant's, `varied`).
-        at_row, _, at = test.rpartition(session.KEPT_AT) if session.KEPT_AT in test else (test, "", "")
-        name, _, group = at_row.partition(session.GROUP_AT)
-        if not group:
-            names.append(name)
-        if at:
-            held, _, key = at.partition(":")
-            kept[(name, group)] = (held, key)
-    return names, kept
-
-
 def green_record(python: str, name: str, split: str, common: str, token: str, classes: list[str],
                  reading: "Reading | None", why: list[str],
-                 changed: list[list[str]] | None = None) -> tuple[dict, str] | None:
+                 changed: list[list[str]] | None = None,
+                 probed: list[dict] | None = None) -> tuple[dict, str] | None:
     """The record of test file `name`'s row (in `split`'s group) that ran green on exactly these inputs on one
     of `classes`, the first found, with its class; else None. The plan (`reusable`) and a task (`reused`) read
     it alike, from one reading of the inputs (`Reading`). A row's key hashes the inputs its run executed, so
@@ -552,7 +504,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
     its units among them, holds here what it held then. A miss says why in `why`, a class at a time
     (records.py's `MISSED`), and, where `changed` is given, what changed since its last run: every one of its
     key's parts that differ (`run_keys.changed_parts`), or of what every row shares where no run on these
-    shared inputs is found, `shared: ` before its name."""
+    shared inputs is found, `shared: ` before its name; and in `probed`, a probe its sole change, both answers
+    stated (`run_keys.probe_miss`)."""
     reading = run_keys.Reading() if reading is None else reading
     place = row(python, name, split)
     for each in classes:
@@ -585,6 +538,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         why.append(records.missed(found, key, current))
         if changed is not None and found is not None and why[-1] == records.MISSED["inputs"]:
             changed.append(run_keys.changed_parts(found.get("parts"), run_keys.part_digests(parts)))
+            if probed is not None and (miss := run_keys.probe_miss(changed[-1], found, parts or [])):
+                probed.append(miss)
         if key is not None:
             if found["key"] is not None and found["key"] == key and standing(found, current):
                 return found, each
@@ -624,7 +579,7 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         return None
     place = row(python, name, split)
-    if kept is not None:
+    if kept is not None and kept[1] != run_keys.LIMIT_ONLY:
         found, current = recorded(green_key(python, place, *kept), token), None
         try:
             current = epoch(python, place, kept[0], common, token)[0]
@@ -960,11 +915,15 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         sole: dict[str, float] = {}
         weighed = {**{(name, ""): seconds or 0.0 for name, seconds in timed.items() if name not in groups},
                    **{(name, group): weight for name, cut in groups.items() for group, weight in cut}}
-        found = reusable(python, rows_of, shared(python), missed, changed, weighed, sole) \
+        candidates: dict[tuple[str, str], str] = {}
+        found = reusable(python, rows_of, shared(python), missed, changed, weighed, sole, candidates) \
             if cache != "off" else {}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
             reach[python] = (rows_of, found if cache == "on" else None)
-        print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
+        print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}; of those, looked up "
+              f"in kept tasks as an execution limit alone changed: {len(candidates)}", file=sys.stderr)
+        # Those candidates are kept tasks' lookups (`run_keys.limit_candidates`), keyed on their tasks' own.
+        found = {**found, **candidates}
         # What changed since each row's last run, by the seconds of the rows it reran: every part that changed
         # (a row under each of its parts), and the parts that alone changed, whose cut would keep their rows
         # (Main, 2026-11-30; 2026-12-01: the first part alone blamed what sorts first).
@@ -1090,7 +1049,7 @@ def stale_cost(name: str, group: str, reading: "Reading") -> float:
     return sum(own.get(node, 0.0) for node in nodes) + COLD_SECONDS
 
 
-def afforded(python: str, tests: list[str], group: str, kept: Container[str],
+def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple[str, str]],
              left: float) -> tuple[list[str], list[dict]]:
     """Of `tests` a task still has to run, those it runs and the rows of those it does not: a row its plan
     kept (`kept`) that this task did not find (its record replaced since) runs here only where what it costs
@@ -1100,6 +1059,11 @@ def afforded(python: str, tests: list[str], group: str, kept: Container[str],
     another)."""
     fitting, stale_rows, reading = [], [], run_keys.Reading()
     for name in tests:
+        # A lookup candidate not found on this worker's own key (`run_keys.LIMIT_ONLY`) is never run here.
+        if name in kept and kept[name][1] == run_keys.LIMIT_ONLY:
+            stale_rows.append(stale_row(python, name, group,
+                                        f"{KEPT_UNFOUND}an execution limit alone changed"))
+            continue
         cost = stale_cost(name, group, reading)
         if name in kept and cost > left:
             stale_rows.append(stale_row(python, name, group,

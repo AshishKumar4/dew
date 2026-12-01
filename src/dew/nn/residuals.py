@@ -8,6 +8,8 @@ import enum
 
 from jax.ad_checkpoint import checkpoint_name
 
+from dew import _cache
+
 
 class Residual(enum.StrEnum):
     """A value a block names as it runs (`checkpoint_name`), each after the projection that
@@ -65,6 +67,35 @@ MEMORY_RESIDUALS = (Residual.MEMORY_CARRY, Residual.MEMORY_CHUNK)
 RESIDUALS = tuple(Residual)
 """Every name a block marks (`Residual`): a remat policy picks from these, a name off them a typo that would
 otherwise recompute silently."""
+GATHERED_WEIGHTS = 'gathered_weights'
+"""A layer's compute weight gathered whole from its shards where a product reads it (`sharding.on_shards`'
+`gathered` operands, `dew.nn.moe`'s expert banks), named on the gathered value itself. No `Residual`, so no
+remat policy names it: a step saves it only where its plan keeps gathered weights (`keeping_gathered`), the
+forward's copy read by the backward's recompute and products at the cost of holding every layer's across the
+step; otherwise the recompute gathers it again."""
+
+@contextlib.contextmanager
+def keeping_gathered(kept: bool = True):
+    """Trace the step inside with each layer's gathered weights kept for its backward or not
+    (`dew._cache.GATHERED`, which JAX keys its traces on): every block's remat saves them beside its rung's
+    names (`with_gathered`), a launch's product per shard gathering its weight in its map
+    (`dew.nn.kernels.projections.mapped_shards`) and the partitioner's reading its weight gathered whole
+    before it (`dew.nn.kernels.projections.held_whole`), each gathered value named (`GATHERED_WEIGHTS`)."""
+    with _cache.GATHERED(new_value=kept):
+        yield
+
+
+def keeps_gathered() -> bool:
+    """Whether the step traced keeps each layer's gathered weights for its backward (`keeping_gathered`)."""
+    return bool(_cache.GATHERED.value)
+
+
+def with_gathered(names) -> tuple[str, ...]:
+    """`names` a remat saves, with the gathered weights' where the step traced keeps them
+    (`keeps_gathered`)."""
+    return (*names, GATHERED_WEIGHTS) if keeps_gathered() else tuple(names)
+
+
 ATTENTION_CONTEXT_RESIDUALS = (*ATTENTION_RESIDUALS, Residual.CONTEXT)
 """An attention mixer's names, its projections and its context."""
 DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_RESIDUALS)
@@ -113,18 +144,39 @@ def recomputing(names: tuple[str, ...], *, retained: tuple[str, ...] = ()):
         RECOMPUTED.reset(token)
 
 
-def memory_chunks(body, carry, xs):
-    """`body(carry, x) -> (carry, outputs)` over `xs` in turn (`lax.scan`) with an in-context memory's remat
-    seams (`MEMORY_RESIDUALS`): each chunk's entering carry named its carry (`Residual.MEMORY_CARRY`), the
-    carry it leaves with its outputs its chunk's own values (`Residual.MEMORY_CHUNK`), and where the run's
-    rung recomputes the chunks (`RECOMPUTED`, read at the call) each chunk recomputed from the carry it
-    entered with. One driver for every memory's chunks (`dew.nn.memory`'s, the mini-batched forms',
-    `dew.nn.kernels.recurrence_inner`)."""
+def memory_chunks(laid, *operands):
+    """An in-context memory's chunks in turn (`lax.scan`) from its call's own `operands`: `laid(*operands)`
+    gives `(body, carry, xs)`, its pure layout of them into chunks (pads, transposes, casts, its entering
+    carry) and `body(carry, x) -> (carry, outputs)`, run over `xs` with the memory's remat seams
+    (`MEMORY_RESIDUALS`): each chunk's entering carry named its carry (`Residual.MEMORY_CARRY`), the carry it
+    leaves with its outputs its chunk's own values (`Residual.MEMORY_CHUNK`). Where the run's rung recomputes
+    the chunks (`RECOMPUTED`, read at the call) the layout and the scan are one recompute region over the
+    operands, saving each chunk's entering carry and what the rung itself keeps (`RETAINED`), so the backward
+    lays the chunks out again from the operands and recomputes each from the carry it entered with: laid out
+    before the region, the scan kept its chunk-laid copies of a call's queries, keys and values, three fp32
+    copies a call's size (row 14639). One driver for every memory's chunks (`dew.nn.memory`'s, the
+    mini-batched forms', `dew.nn.kernels.recurrence_inner`)."""
     import jax
     from jax.ad_checkpoint import checkpoint_name
 
-    def named(carry, x):
-        return checkpoint_name(body(checkpoint_name(carry, Residual.MEMORY_CARRY), x), Residual.MEMORY_CHUNK)
+    recomputed = Residual.MEMORY_CHUNK in RECOMPUTED.get()
 
-    step = jax.checkpoint(named, prevent_cse=False) if Residual.MEMORY_CHUNK in RECOMPUTED.get() else named
-    return jax.lax.scan(step, carry, xs)
+    def walked(*operands):
+        body, carry, xs = laid(*operands)
+
+        def chunk(entered, x):
+            return checkpoint_name(body(entered, x), Residual.MEMORY_CHUNK)
+
+        # Each chunk recomputed from the carry it entered with where the rung recomputes them, that carry
+        # named outside the chunk's own recompute, so the region's policy keeps it.
+        step = jax.checkpoint(chunk, prevent_cse=False) if recomputed else chunk
+
+        def named(carry, x):
+            return step(checkpoint_name(carry, Residual.MEMORY_CARRY), x)
+
+        return jax.lax.scan(named, carry, xs)
+
+    if not recomputed:
+        return walked(*operands)
+    policy = jax.checkpoint_policies.save_only_these_names(Residual.MEMORY_CARRY, *RETAINED.get())
+    return jax.checkpoint(walked, policy=policy)(*operands)

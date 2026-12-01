@@ -133,17 +133,18 @@ def ttt_by_token(query, key, value, weight, bias, eta, state=None, *, chunk: int
                      eps).astype(dtype), (memory, offset)
 
 
-def operands(form: str, dtype):
-    """A seed's operands of `form`, queries, keys and values in `dtype` (`hosted`): unit queries and keys,
+def operands(form: str, dtype, length: int = LENGTH):
+    """A seed's operands of `form` over `length` tokens, queries, keys and values in `dtype` (`hosted`): unit
+    queries and keys,
     the inner loss's affine near the identity, a learning rate below a tenth (Titans': its rate, forgetting a
     sigmoid's below one half and momentum one's above; TTT's: a rate a token), entering states (Titans'
     memory and momentum, TTT's memory and bias; zero at an even seed, so its first mini-batch's readouts are
     constant rows), and the cotangents of the output and both final states."""
     def at(seed):
         normal = np.random.default_rng([1449 if form == 'titans' else 1448, seed]).standard_normal
-        gates = (ROWS, LENGTH, HEADS)
-        q, k = (unit(normal((ROWS, LENGTH, HEADS, WIDTH))) for _ in range(2))
-        v = normal((ROWS, LENGTH, HEADS, WIDTH))
+        gates = (ROWS, length, HEADS)
+        q, k = (unit(normal((ROWS, length, HEADS, WIDTH))) for _ in range(2))
+        v = normal((ROWS, length, HEADS, WIDTH))
         weight, bias = 1.0 + 0.1 * normal((HEADS, WIDTH)), 0.1 * normal((HEADS, WIDTH))
         rates = (0.1 * sigmoid(normal(gates)),)
         shapes = ((ROWS, HEADS, WIDTH, WIDTH), (ROWS, HEADS, WIDTH if form == 'titans' else 1, WIDTH))
@@ -493,6 +494,24 @@ def test_titans_write_coefficient_is_one_factor_of_its_product():
 
 
 @pytest.mark.parametrize('form', sorted(FORMS))
+def test_the_mini_batches_recomputed_under_the_rung_are_as_exact(form):
+    """Under the rung recomputing the memory's chunks (`residuals.memory_chunks`: laid out again from the
+    call's operands and each recomputed from the states its mini-batch entered with, row 14639), the
+    mini-batched memory's output, final states and the gradients of every operand, the entering states'
+    included, the last mini-batch part of one, are on par with this file's token recurrence from float64
+    (check 1)."""
+    from dew.nn.residuals import MEMORY_RESIDUALS, recomputing
+
+    def recomputed(*arguments):
+        with recomputing((MEMORY_RESIDUALS[1],)):
+            return with_gradients(functools.partial(FORMS[form][0], chunk=CHUNK))(*arguments)
+
+    stepped = jax.jit(with_gradients(functools.partial(FORMS[form][1], chunk=CHUNK)))
+    assert_as_exact(jax.jit(recomputed), stepped, operands(form, jnp.float32), f'{form} recomputed',
+                    seeds=SEEDS)
+
+
+@pytest.mark.parametrize('form', sorted(FORMS))
 def test_a_memorys_mini_batches_are_recomputed_where_the_rung_recomputes_the_chunks(form):
     """Each mini-batched memory's residuals for its gradient (`jax.ad_checkpoint.saved_residuals`) fewer bytes
     where the run's rung recomputes the memory's chunks (`residuals.memory_chunks`, as `dew.nn.memory`'s),
@@ -522,15 +541,52 @@ def test_a_memorys_mini_batches_are_recomputed_where_the_rung_recomputes_the_chu
     assert recomputed_bytes < stored_bytes, (recomputed_bytes, stored_bytes)
 
 
-@pytest.mark.parametrize('form', sorted(FORMS))
-def test_a_memorys_readout_is_recomputed_with_its_chunks(form):
-    """Where the run's rung recomputes the memory's chunks (`residuals.memory_chunks`), the residuals its
-    gradient saves past its arguments (`model_support.saved_past_arguments`) hold none of its readout's
-    LayerNorm over the call's own tokens: the readout is formed in each mini-batch's step, recomputed with
-    it, every value of it laid on the mini-batches' padded tokens (train 1498's review: formed after the walk,
-    its normalized readouts and roots over the call's tokens were kept for the backward)."""
+def _recomputed_bytes(form: str, length: int, chunk: int, retained=None) -> int:
+    """The bytes the gradient of `form`'s memory over `length` tokens at mini-batch `chunk` saves past its
+    arguments (`model_support.saved_past_arguments`) where the run's rung recomputes the memory's chunks
+    (`residuals.memory_chunks`); with `retained`, a function of the queries whose value is added to the
+    loss, its own residuals too (a full activation the witness must see)."""
     from model_support import saved_past_arguments
 
+    from dew.nn.residuals import MEMORY_RESIDUALS, recomputing
+
+    *given, states, _ = operands(form, jnp.float32, length)(1)
+    memory = functools.partial(FORMS[form][0], chunk=chunk)
+
+    def total(*arguments):
+        extra = 0.0 if retained is None else jnp.sum(retained(arguments[0]))
+        return sum(jnp.sum(x) for x in jax.tree.leaves(memory(*arguments))) + extra
+
+    with recomputing((MEMORY_RESIDUALS[1],)):
+        return sum(aval.size * aval.dtype.itemsize for aval in saved_past_arguments(total, *given, states))
+
+
+ONE_ACTIVATION = ROWS * LENGTH * HEADS * WIDTH * 2
+"""The bytes one activation of the memory's width over the shorter call's real tokens adds as its length
+doubles, `[rows, tokens, heads, width]` at two bytes an element, the narrowest a residual is kept in."""
+
+
+def _scans(jaxpr) -> list[bool]:
+    """Each scan in `jaxpr` and the jaxprs within it, its `reverse` flag."""
+    found = []
+    for eqn in jaxpr.eqns:
+        if eqn.primitive is jax.lax.scan_p:
+            found.append(eqn.params['reverse'])
+        for value in eqn.params.values():
+            for item in value if isinstance(value, (tuple, list)) else (value,):
+                inner = getattr(item, 'jaxpr', item)
+                if hasattr(inner, 'eqns'):
+                    found += _scans(inner)
+    return found
+
+
+@pytest.mark.parametrize('form', sorted(FORMS))
+def test_a_memorys_recomputed_pullback_replays_no_forward_scan(form):
+    """Where the run's rung recomputes the memory's chunks (`residuals.memory_chunks`), its pullback walks
+    the mini-batches once, in reverse, each recomputed from the carry the forward kept: no forward scan
+    replays them to make those carries again (row 14639: the layout and scan one recompute region without
+    each chunk's own recompute replayed it, three scans in the step, its compiled temporaries 6 to 13
+    times)."""
     from dew.nn.residuals import MEMORY_RESIDUALS, recomputing
 
     *given, states, _ = operands(form, jnp.float32)(1)
@@ -540,8 +596,37 @@ def test_a_memorys_readout_is_recomputed_with_its_chunks(form):
         return sum(jnp.sum(x) for x in jax.tree.leaves(memory(*arguments)))
 
     with recomputing((MEMORY_RESIDUALS[1],)):
-        kept = [aval.shape for aval in saved_past_arguments(total, *given, states)]
-    assert LENGTH % CHUNK and not [shape for shape in kept if LENGTH in shape], kept
+        pullback = jax.vjp(total, *given, states)[1]
+        scans = _scans(jax.make_jaxpr(pullback)(1.0).jaxpr)
+    assert scans == [True], scans
+
+
+@pytest.mark.parametrize('form', sorted(FORMS))
+def test_a_memorys_readout_is_recomputed_with_its_chunks(form):
+    """Where the run's rung recomputes the memory's chunks (`residuals.memory_chunks`), what its gradient
+    saves past its arguments is its chunk boundaries' states, not an activation over its tokens: at the same
+    number of mini-batches (three, the last padded), each twice as long, the saved bytes grow by less than one
+    activation of the memory's width over the shorter call's tokens (`ONE_ACTIVATION`), whatever its shape
+    (padded, `[chunks, C]`, any spelling), where boundary states stay the same and each per-token scalar grows
+    by a width's fraction of it; with one such bf16 activation kept beside the memory (a nonlinear term of its
+    queries), the same growth reaches the bound. The readout is formed in each mini-batch's step and
+    recomputed with it (train 1498's review: formed after the walk, its normalized readouts and roots over
+    the call's tokens were kept for the backward; row 14639: the shape-spelled witness before this let a
+    padded or `[N, C]` readout through, and the scan kept the chunk-laid copies of the queries, keys and
+    values, 39360 bytes of a Titans call's growth here)."""
+    assert LENGTH % CHUNK
+
+    def growth(retained=None):
+        shorter, longer = (_recomputed_bytes(form, scale * LENGTH, scale * CHUNK, retained)
+                           for scale in (1, 2))
+        return longer - shorter
+
+    def kept(query):
+        return jnp.sin(query.astype(jnp.bfloat16))
+
+    alone, beside = growth(), growth(kept)
+    assert alone < ONE_ACTIVATION <= beside, (alone, beside)
+
 
 
 def test_a_memorys_residual_survives_an_affine_its_bias_cancels():

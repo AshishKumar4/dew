@@ -36,7 +36,9 @@ from dew.nn.kernels.options import (
     owned_program,
     program_key,
 )
+from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
+from dew.objectives.lm.chunked import head_products
 from dew.state import Accumulation, TrainState, apart, taken, together
 from dew.training._lowering import Routed, kernel_report, routed
 from dew.training.diloco import group_of, windowed
@@ -119,6 +121,10 @@ class StepSettings[LossT, EffectsT]:
     """What the run's optimizer was made from: its config (`OptimConfig`), which states its code by the
     classes it holds, or the transformation a run handed in, whose code its functions are
     (`dew.training.rungs`)."""
+    gathered: bool = False
+    """Whether the step keeps each layer's gathered compute weights from its forward for its backward and
+    recompute (`dew.nn.residuals.keeping_gathered`), its plan's choice (`Rung.gathered`): gathered once a
+    step, not again in the recompute (row 14441)."""
 
     @property
     def optimizer(self) -> optax.GradientTransformation:
@@ -280,7 +286,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     # its kernels' derivation reads (a relowering after a spill reads its proposal's), and the context.
     key = None if stated is None else (
         stated, _shaped(shaped), _shaped(rows), _shaped(placement), replicated, split, narrow,
-        stepping.settings.ns_group, mesh,
+        stepping.settings.ns_group, stepping.settings.gathered, mesh,
         platforms, stepping.shape.rows,
         stepping.shape.split, stepping.shape.prefetch, stepping.shape.examples, held_context())
     if key is not None:
@@ -399,12 +405,15 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     # arguments, their shardings among them, telling its functions apart in the module.
     given = placed_shapes(batch, placement)
     # What its updates' joined stacks a plan's release would part hold by count, each trace's summed over
-    # its Muon transforms (`newton_schulz.joined_held`); a trace JAX's cache answered notes none.
+    # its Muon transforms (`newton_schulz.joined_held`), and the product its head took (`head_products`),
+    # each trace's; a trace JAX's cache answered notes neither.
     joined: list[int] = []
+    products: list[jax.lax.PrecisionLike | None] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
-        traced, count = newton_schulz.joined_held(trace)
+        (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
         joined.append(count)
+        products.append(product)
         return traced
 
     lower = Routed(functools.partial(
@@ -419,7 +428,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held, built, lowered, kernels,
-                          joined=max(joined, default=0))
+                          joined=max(joined, default=0), head_product=products[-1] if products else None)
     return dataclasses.replace(candidate, sampled=_sampled(stepping, candidate, batch, placement, replicated,
                                                            split, platforms))
 
@@ -478,7 +487,7 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     moving, frozen = apart(shardings)
 
     def step(current, held, batch, part):
-        with newton_schulz.released(settings.ns_group):
+        with newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered):
             return stepped(current, held, batch, part)
 
     def stepped(current, held, batch, part):

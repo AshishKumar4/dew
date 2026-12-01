@@ -54,7 +54,6 @@ from dew.decision.layout import (
     Layout,
     Specials,
     per_question,
-    render,
     with_context,
 )
 from dew.decision.model import DecisionModel
@@ -70,6 +69,7 @@ from dew.decision.questions import (
     ScoreAnswer,
 )
 from dew.decision.shared_state import fork_depth, joint
+from dew.decision.values import render
 from dew.inference import scoring
 from dew.inference.tasks import (
     InItsForm,

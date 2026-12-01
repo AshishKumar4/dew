@@ -8,6 +8,7 @@ import functools
 import importlib
 import importlib.util
 import math
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import jax
@@ -252,26 +253,31 @@ class AttentionCase:
         declared FlashAttention-2 for every mma.sync GPU, a G4's among them, 2026-11-26 audit). A call
         outside the shapes its generation's receipts timed for its kind (`MEASURED`) is a cell of its own,
         which none declares: a receipt is evidence for the shapes it measured alone, and past them the call
-        takes the template (rows 5283, 5285)."""
+        takes the template (rows 5283, 5285). Where a kind's receipts measured different routes at different
+        head widths, its cell is the part of them its width lies in (`CallKind.widths`)."""
         if decodes(self):
             return device_generation(), CallKind.of(self.dtype, decode=True)
         where, kind = device_generation(), CallKind.of(self.dtype)
+        parts = MEASURED.get((where, kind))
         # A kind no receipt declares on its generation (float64's) has no cell to leave.
-        measured = MEASURED.get((where, kind))
-        if measured is not None and not measured.holds(self):
-            kind = kind._replace(measured=False)
-        return where, kind
+        if parts is None:
+            return where, kind
+        held = next((part for part, timed in parts if timed.holds(self)), None)
+        return (where, held) if held is not None else (where, kind._replace(measured=False))
 
 
 class CallKind(NamedTuple):
     """A call as its declared receipts measure it (`AttentionCase.cell`): its operands' `dtype`, bf16 standing
     for both 16-bit dtypes, whose receipts timed them alike (`SIXTEEN_BIT`); whether it is a `decode` step;
     and whether it lies within the shapes its kind's receipts timed (`measured`, `MEASURED`), a call outside
-    them a cell none declares."""
+    them a cell none declares; and the head widths its cell parts them to (`widths`), where they measured
+    different routes at different widths (an RTX PRO 6000's 16-bit forward: cuDNN's fastest at 128 wide,
+    FlashAttention-2's at 64 and 256), its receipts' own widths, else None."""
 
     dtype: np.dtype
     decode: bool = False
     measured: bool = True
+    widths: tuple[int, ...] | None = None
 
     @classmethod
     def of(cls, dtype, *, decode: bool = False) -> "CallKind":
@@ -806,16 +812,24 @@ A100's, M-NA-44). Its backward's refusals (`FLASH_BACKWARD`: deterministic ops) 
 template taking every derivative (row 13535)."""
 
 
+CUDNN_INFERENCE = Kernel[AttentionCase]('cudnn_inference', (*CUDNN_NEEDS, *TEMPLATE_SUPPORTS))
+"""cuDNN for a call no derivative is taken of and the template for one differentiated, its forward and
+derivatives the template's: where cuDNN's forward holds check 1 and measured fastest and its training does
+not hold it (an RTX PRO 6000's at width 128, M-NA-39b-g4)."""
+
+
 def primal_alone(kernel: str, dtype, width: int, causal: bool) -> tuple[str, str] | None:
     """The kernels a split kernel runs (`dew.nn.attention.forward_differentiable`'s `primal_alone`): one for
     a call no derivative is taken of and one for a differentiated call, its forward and derivatives that
     one's; None for every other kernel. 'inference' infers on the template where it measured faster
-    (`template_infers`) and trains on xla's attention; 'flash_inference' infers on FlashAttention and trains
-    on the template."""
+    (`template_infers`) and trains on xla's attention; 'flash_inference' and 'cudnn_inference' infer on
+    FlashAttention and on cuDNN and train on the template."""
     if kernel == INFERENCE.name:
         return ('template' if template_infers(dtype, width, causal) else 'xla'), 'xla'
     if kernel == FLASH_INFERENCE.name:
         return 'flash', 'template'
+    if kernel == CUDNN_INFERENCE.name:
+        return 'cudnn', 'template'
     return None
 
 
@@ -836,9 +850,15 @@ _M_NA_44 = Timed(1024, 32768, (64, 128), (4,), windows=False, documents=False, h
 _FP32_STEPS = Timed(0, 1024)
 _B200 = Timed(256, 32768, (64, 128, 256), (4,), causal=True, windows=False,
               documents=Timed(12288, 12288, (256,), (4,), causal=True, windows=False))
-# Its one call, exactly: its full training no receipt timed (the template's failed to compile there).
-_G4 = Timed(4096, 4096, (64,), (4,), causal=True, windows=False, documents=False, rows=(1,), heads=((32, 8),),
-            dtypes=("bfloat16",))
+_G4_FLASH = Timed(4096, 8192, (64, 256), (4,), windows=False, documents=False, heads=((32, 8),),
+                  dtypes=("bfloat16",), pairs=((1, 4096), (2, 8192)))
+"""M-NA-39b-g4's grid at widths 64 and 256, an RTX PRO 6000's exactly: 1 x 4096 and 2 x 8192, 32 query
+heads over 8, causal and full."""
+_G4_CUDNN = dataclasses.replace(_G4_FLASH, widths=(128,))
+"""M-NA-39b-g4's grid at width 128."""
+_G4_PARTS = {timed: CallKind.of(jnp.bfloat16)._replace(widths=timed.widths)
+             for timed in (_G4_FLASH, _G4_CUDNN)}
+"""An RTX PRO 6000's 16-bit kinds, parted by width (`CallKind.widths`)."""
 
 RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
     ('sm90', CallKind.of(jnp.bfloat16)): Receipt(_M_NA_44, FLASH, (
@@ -888,10 +908,33 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "attention 5.94 against 226.4 ms at 1 x 1024 causal and 6.00 against 373.0 full, 102.3 against "
         "3002.7 at 1 x 4096 causal and 101.6 against 5832.6 full; its forward 3.13 against 8.26 ms at 1 x "
         "1024 causal and 48.9 against 110.3 at 1 x 4096")),
-    ('sm120', CallKind.of(jnp.bfloat16)): Receipt(_G4, FLASH, (
-        "FlashAttention-2 measured faster than the template on an RTX PRO 6000 (G4) at 1 x 4096, 32 query "
-        "heads over 8 of 64, bf16, CUPTI medians (M-NA-35-prefill-g4): its forward 420.9 against 537.5 us "
-        "full and 271.4 against 311.0 causal, the causal training step 935.6 against 1501.1")),
+    ('sm120', _G4_PARTS[_G4_FLASH]): Receipt(_G4_FLASH, FLASH_INFERENCE, (
+        "FlashAttention-2's forward, holding check 1, measured fastest of the qualified forwards on an RTX "
+        "PRO 6000 (G4) at widths 64 and 256 (M-NA-39b-g4, main 3a0aa0967c; check 1, its 8-seed stage and 40 "
+        "draws; CUPTI, each the median of a step's launches over five samples in each of five rounds), "
+        "against the template's and cuDNN's where it ran: 1 x 4096 d64 full 422.1 against 544.5 us, d256 "
+        "causal 899.0 against 1756.5 and 1846.0, full 1559.3 against 2978.7 and 3348.3; 2 x 8192 d64 causal "
+        "1545.8 against 1792.3 and 1674.5, full 2783.0 against 3916.2 and 3074.2, d256 causal 6369.5 against "
+        "12438.3 and 13670.6, full 12533.9 against 23683.4 and 26273.3; 1 x 4096 d64 causal 271.4 against "
+        "311.0, retained from M-NA-35-prefillb-g4, whose float64 check was sampled, not check 1's. Its "
+        "training step fails check 1 at the seven cells run (dK's RMS 1.74 to 1.78 times the reference's), "
+        "as do cuDNN's at width 64 and xla's where it plans within 40 GiB; cuDNN's does not compile at width "
+        "256. The template's training holds check 1 at all seven, its qualified timing at width 64 alone "
+        "(2528.3, 19802.6 and 10068.0 us); at width 256 no arm's training holds a qualified timing "
+        "(FlashAttention-2's and xla's were timed and failed check 1, the template's passed it untimed): a "
+        "differentiated call trains on the template, the default, not a timed route there")),
+    ('sm120', _G4_PARTS[_G4_CUDNN]): Receipt(_G4_CUDNN, CUDNN_INFERENCE, (
+        "cuDNN's forward, holding check 1, measured fastest of the qualified forwards on an RTX PRO 6000 "
+        "(G4) at width 128 (M-NA-39b-g4, as above), its median against FlashAttention-2's and the "
+        "template's: 1 x 4096 causal 474.9 against 485.5 and 534.3 us, full 861.2 against 880.9 and 992.9; 2 "
+        "x 8192 causal 3127.8 against 3199.4 and 3740.6, full 5835.3 against 5982.8 and 7252.3. Its five "
+        "rounds' medians lie apart from FlashAttention-2's at 2 x 8192 (its slowest 3130.6 and 5837.2 "
+        "against their fastest 3198.6 and 5973.8) and overlap them at 1 x 4096 (474.2 to 503.6 against 484.8 "
+        "to 516.6, 810.3 to 866.0 against 829.6 to 884.3), the medians there deciding, as the A100's 0.7% "
+        "did (its median time 0.9753 to 0.9781 of FlashAttention-2's, 2.2 to 2.5% less, at the four). Its "
+        "training fails check 1 at all four (dK 1.74 to 1.78 times the reference's error), as "
+        "FlashAttention-2's does, which takes nothing from its forward; the template's holds it, its step "
+        "3191.1, 5845.1, 23957.3 and 45738.4 us, so a differentiated call trains on the template")),
 }
 """Attention's receipts, by (device generation, kind of call) (`AttentionCase.cell`): the shapes each
 generation's receipts timed for a kind of call, exactly, and the old route they measured faster than the
@@ -917,12 +960,14 @@ rounds): FlashAttention-3's forward and training step hold check 1 at every one 
 faster than the template's (1.17 to 1.68 the forward, 1.31 to 1.78 the step).
 On an H100 and an A100 an fp32 call's: up to 1024 tokens, a training step's attention at Qwen3-8B's widths,
 1 x 1024 (CELLS-h100, CELLS-a100).
-On an RTX PRO 6000 a bf16 call's: 1 x 4096 at width 64, 32 query heads over 8, causal, its forward and its
-training step, exactly (M-NA-35-prefill-g4: FlashAttention-2 against the template, causal 271.4 against
-311.0 us, the causal step 935.6 against 1501.1; its full forward 420.9 against 537.5, its full training no
-receipt timing, as a kernel is chosen for both before the call is differentiated); a step at
-width 256 measured faster on FlashAttention-2 (G4-ET-ATT-SCOREBOARD, 2.72 against 4.55 ms) states no shape
-of its call and declares none."""
+On an RTX PRO 6000 a bf16 call's: 1 x 4096 and 2 x 8192, widths 64, 128 and 256, 32 query heads over 8,
+causal and full (M-NA-39b-g4, its 1 x 4096 d64 causal call retained from M-NA-35-prefillb-g4's sampled
+check), parted by width (`CallKind.widths`): the fastest qualified forward infers, FlashAttention-2's at 64
+and 256 wide (its time 0.512 to 0.873 of the template's), cuDNN's at 128 (its median time 0.9753 to 0.9781 of
+FlashAttention-2's, 2.2 to 2.5% less); every reference's training fails check 1, does not compile or plans
+past 40 GiB at every cell run, the template's holds it, so a differentiated call trains on the template
+('flash_inference', 'cudnn_inference'), its training's qualified timing at 64 and 128 wide, by default at
+256, where no arm's training holds a qualified timing."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
 """Attention's declared cells (bible §4, owner 10-25; `Op.declared`), by (device generation, kind of call)
@@ -930,9 +975,21 @@ DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIP
 Every other call takes the template (`_attention_preferred`). Nothing is ranked at runtime: the
 list shrinks as the template wins."""
 
-MEASURED = {cell: receipt.timed for cell, receipt in RECEIPTS.items()}
-"""The shapes each declared cell's receipts timed (`RECEIPTS`); a call outside them is a cell none declares
-(`AttentionCase.cell`), which takes the template."""
+def _parts(receipts: Mapping[tuple[str | None, CallKind], Receipt]
+           ) -> dict[tuple[str | None, CallKind], tuple[tuple[CallKind, Timed], ...]]:
+    """`receipts`' timed shapes by generation and kind of call, each part of them (`CallKind.widths`) with
+    the cell it declares."""
+    parts: dict[tuple[str | None, CallKind], tuple[tuple[CallKind, Timed], ...]] = {}
+    for (where, kind), receipt in receipts.items():
+        base = (where, kind._replace(widths=None))
+        parts[base] = (*parts.get(base, ()), (kind, receipt.timed))
+    return parts
+
+
+MEASURED = _parts(RECEIPTS)
+"""The shapes each kind's receipts timed by generation (`RECEIPTS`), each part of them its own cell's
+(`CallKind.widths`); a call outside them is a cell none declares (`AttentionCase.cell`), which takes the
+template."""
 
 
 def template_infers(dtype, width: int, causal: bool) -> bool:
@@ -1033,6 +1090,7 @@ ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
     Kernel[AttentionCase]('template', TEMPLATE_SUPPORTS),
     INFERENCE,
     FLASH_INFERENCE,
+    CUDNN_INFERENCE,
 ), _attention_preferred, unlowered, DECLARED)
 """Attention's selector: a declared cell's old route where it takes the call (`DECLARED`), else the call's
 kernel (`_attention_preferred`: the template on a GPU or a TPU, xla on a CPU), then flash, triton, cuDNN,
@@ -1042,8 +1100,9 @@ decode call keeps its own kernels whatever the form (`DECODE`). The template com
 reference path, which takes every call, so it runs where the preference names it or a call names it; and
 'inference' after it, the template for a call no derivative is taken of and xla's attention for one
 differentiated (`dew.nn.attention.forward_differentiable`'s `primal_alone`), where a cell declares it or
-a dense bias's preference names it; 'flash_inference' last, FlashAttention for a call no derivative is
-taken of and the template for one differentiated, where a cell declares it (`primal_alone`)."""
+a dense bias's preference names it; 'flash_inference' and 'cudnn_inference' last, FlashAttention or cuDNN
+for a call no derivative is taken of and the template for one differentiated, where a cell declares it
+(`primal_alone`)."""
 
 
 
@@ -1132,7 +1191,7 @@ def keeps_reference_rows(kernel: str, *, masked: bool, filled: bool, sunk: bool,
         return True
     if kernel in ('xla', 'inference'):
         return not masked
-    return kernel in ('flash', 'flash_inference', 'cudnn') and not biased
+    return kernel in ('flash', 'flash_inference', 'cudnn', 'cudnn_inference') and not biased
 
 
 def reverse_only(kernel: str) -> bool:

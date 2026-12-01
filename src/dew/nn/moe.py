@@ -53,7 +53,7 @@ from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_tangents_formed_at
 from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
 from dew.nn.kernels.templates.hooks import Hook, Side
-from dew.nn.residuals import Residual
+from dew.nn.residuals import GATHERED_WEIGHTS, Residual
 
 from .activations import (
     GatedActivation,
@@ -1347,9 +1347,11 @@ def _dispatched[Parameters](
                 # A gathered kernel is a new array whatever is read: its layer's alone is gathered.
                 parameter = jax.lax.dynamic_index_in_dim(parameter.stack, parameter.layer, keepdims=False)
                 spec = layer_spec
-            for dimension, axes in gathers(spec):
+            if not (taken := gathers(spec)):
+                return parameter
+            for dimension, axes in taken:
                 parameter = jax.lax.all_gather(parameter, axes, axis=dimension, tiled=True)
-            return parameter
+            return checkpoint_name(parameter, GATHERED_WEIGHTS)
 
         projected, observed = inner(x, indices, jax.tree.map(gathered, parameters, held, is_leaf=_layered),
                                     input_weights)

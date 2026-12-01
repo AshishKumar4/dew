@@ -15,11 +15,11 @@ for a causal backbone. `SegmentLayout.joint_row` lays every question of a reques
 one row, each option a span of its own.
 """
 
+import bisect
 import dataclasses
 import functools
 import itertools
 import json
-import re
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, get_args
@@ -33,7 +33,25 @@ from dew._records import EARLIER_LAYOUTS, JSON
 from dew.data.text import HFTokenizer, Offsets, Tokenizer, taken_back
 from dew.data.tokens import share_tokens
 from dew.decision.questions import Choice, Noul, Question, Score, kind_of
-from dew.decision.renderer import Chunk, Point, Rendered, Unit, render as rendered_chunks, stream_point
+from dew.decision.renderer import (
+    Chunk,
+    Point,
+    Rendered,
+    Starting,
+    Unit,
+    render as rendered_chunks,
+    stream_point,
+)
+from dew.decision.values import (
+    LABEL_LIKE,
+    alike,
+    compact,
+    empty_value,
+    normalized,
+    render,
+    rendered,
+    written_state,
+)
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -195,7 +213,8 @@ class Encoded:
     (`Schema.stream`), rather than in the row."""
     blocks: tuple[int, ...] | None = None
     """Each token's block (`SegmentLayout.blocks`): 0 on the row before its question, 1 from the
-    question to the row's end, which a backbone that reads blocks attends to whole within each
+    question to the row's end, or a packed joint row's each question its own from 1 on
+    (`SegmentLayout.split`'s `each`), which a backbone that reads blocks attends to whole within each
     (`AttentionMetadata.block_groups`); None for a row read in order."""
     streams: tuple[int, ...] | None = None
     """Each token's stream, its index in the layout's (`stream_names`), which its reads say what each
@@ -227,9 +246,11 @@ class Encoded:
         return {**found, "options_alike": 0} if self.options_alike else found
 
 
-def _blocked(row: Encoded, boundary: int) -> Encoded:
-    """`row` with its tokens before `boundary` block 0 and the rest block 1 (`Encoded.blocks`)."""
-    return dataclasses.replace(row, blocks=(0,) * boundary + (1,) * (len(row.tokens) - boundary))
+def _blocked(row: Encoded, *boundaries: int) -> Encoded:
+    """`row` with its tokens before the first of `boundaries` block 0, and from each the next block on
+    (`Encoded.blocks`)."""
+    return dataclasses.replace(row, blocks=tuple(bisect.bisect_right(boundaries, at)
+                                                 for at in range(len(row.tokens))))
 
 
 OPTIONS: Literal["options"] = "options"
@@ -301,15 +322,11 @@ MEDIA_MARK = ("media",)
 
 INSTRUCTIONS_MARK = "instructions"
 """The part of a question's mark that its instructions take, beside its options' slots."""
-
-
-def render(value: JSON) -> str:
-    """Return a value as the model reads it: text as it is, and anything structured as JSON."""
-    match value:
-        case str():
-            return value
-        case _:
-            return json.dumps(value, ensure_ascii=False)
+CUE_MARK = "cue"
+"""The mark of a question's answer cue in a packed joint row, at whose last token its labels are read."""
+QUESTION_POINT = "question"
+"""The point, under `Starting`, where a packed joint row's question opens its block
+(`SegmentLayout.split`)."""
 
 
 class ContextReader:
@@ -407,7 +424,8 @@ def _slots(count: int, order: Sequence[int] | None) -> list[int]:
 class Bounds:
     """The most rows (`segments`), questions and options one packed window holds;
     `options` is None where the layout trims a question's options to share a
-    budget rather than giving each tokens of its own (`SegmentLayout`)."""
+    budget rather than giving each tokens of its own (`SegmentLayout`), or lays
+    them on each question's grid uncompacted (a packed joint row's)."""
 
     segments: int
     questions: int
@@ -426,6 +444,12 @@ class Layout:
     @property
     def joint(self) -> bool:
         """Whether every question of a request shares one row, rather than one row each."""
+        return False
+
+    @property
+    def packed(self) -> bool:
+        """Whether its joint row writes each question by its own segments, read at its own cue
+        (`SegmentLayout.packed`)."""
         return False
 
     @property
@@ -524,7 +548,13 @@ class Layout:
         tokens (`DecisionInputs.context_segments`), the window's contexts at most `context_window` (one
         row's where none is given): a window holds as many rows as its tokens hold, and as many questions
         and options as its contexts do, a context's schema of one question taking the place a row's
-        tokens take along them."""
+        tokens take along them.
+
+        A packed joint row (`SegmentLayout.packed`) writes each question's place and its options' labels in
+        its text, which a vocabulary can merge at any question, so no question's tokens say what a later
+        one's take: its questions are bounded by what holds of every row, each read at a token of its own
+        (`Laid.readout`, its cue's last), so a window holds no more questions than tokens; its options lie
+        on each question's grid, as a question row's do, which no window compacts (`options` None)."""
         roomy = dataclasses.replace(self, max_len=1 << 30)
         empty = self.state(encoder, specials, "")
         probe = roomy.rows(encoder, specials, "", {"q": Choice("x", ["0"])}, tokens=empty)
@@ -541,6 +571,8 @@ class Layout:
             raise ValueError(f"max_len={self.max_len} holds no row of a {type(self).__name__}, whose "
                              f"shortest is {row} tokens")
         most = self.max_len // row if segments is None else min(segments, self.max_len // row)
+        if self.packed:
+            return Bounds(most, self.max_len, None)
         if in_context:
             assert context_length is not None
             if held > context_length:
@@ -667,9 +699,13 @@ QUESTION_ROW = "question row"
 """The metadata mark of a `SegmentLayout` field only a row a question reads, which a joint row holds at its
 default (`SegmentLayout.joint_row`)."""
 
-type SplitAt = Literal["part", "question", "whole"]
-"""Where a question row splits into the blocks its backbone reads (`SegmentLayout.split`): at its second
-part, at its question, or nowhere, the whole row one block."""
+NUMBER = " {}"
+"""A packed joint row's question's place as its segments write it by default (`SegmentLayout.number`)."""
+
+type SplitAt = Literal["part", "question", "whole", "each"]
+"""Where a row splits into the blocks its backbone reads (`SegmentLayout.split`): a question row at its
+second part, at its question, or nowhere, the whole row one block; a packed joint row nowhere, or at each
+question (`each`)."""
 
 type OptionText = Literal["named", "described"]
 """How a question row writes a choice's option (`SegmentLayout.option_text`): its key beside its
@@ -747,8 +783,10 @@ class SegmentLayout(Layout):
     """Where a row in `blocks` splits: at its second part (`part`, a row of segments' own law: a
     state-first row's question from its header on, a question-first row's state from its first token
     on), at its question's first token (`question`, the built-in rows'), or nowhere, the whole row one
-    block its backbone reads both ways (`whole`); None takes the layout's own law. A row read in order
-    (`blocks` off) splits nowhere, so it states none."""
+    block its backbone reads both ways (`whole`); a packed joint row (`packed`) at each question
+    (`each`, its own law: the parts every question shares one block, then each question one, a token in
+    the block its first character is in, each block reading the earlier ones in order) or nowhere. None
+    takes the layout's own law. A row read in order (`blocks` off) splits nowhere, so it states none."""
 
     order: "RowOrder | None" = dataclasses.field(default=None, metadata={QUESTION_ROW: True})
     """The order the layout's own row writes its parts in (`built_in`), each part as the built-in row
@@ -768,6 +806,11 @@ class SegmentLayout(Layout):
     option's text, which a fresh head reads (`default_layout`), so a key that only identifies the
     option (`option_0`) writes nothing the row reads. An option with no description is its key."""
 
+    number: str = dataclasses.field(default=NUMBER, repr=False,
+                                    metadata={JOINT_ROW: True, _records.ADDED: True})
+    """What `{number}` writes in a packed joint row's question segments (`packed`: its text, its
+    instructions' headers and its cue): this, filled with the question's place in the row from 1, where
+    the row asks several questions, and nothing where it asks one."""
     shared_state: int | None = dataclasses.field(default=None, repr=False,
                                                  metadata={QUESTION_ROW: True, _records.ADDED: True})
     """The most questions a row asks over one copy of their request's state (`dew.decision.shared_state`):
@@ -785,6 +828,8 @@ class SegmentLayout(Layout):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.number != NUMBER and not self.packed:
+            raise ValueError("number writes a packed joint row's questions' places; this row writes none")
         if self.joint:
             self._joint_post_init()
             return
@@ -834,6 +879,9 @@ class SegmentLayout(Layout):
             raise ValueError(f"split={self.split!r} says where a row in blocks splits; this layout's rows "
                              "are read in order, as a backbone whose attention reads no blocks reads them "
                              "(a block_bidirectional --source.attention lays a run's rows in blocks)")
+        if self.split == "each":
+            raise ValueError("split='each' splits a packed joint row at each of its questions; a row a "
+                             "question splits at its second part, at its question or nowhere")
         if self.order is not None and self.segments is not None:
             raise ValueError("order= writes the layout's own row in an order; segments= write a row of their "
                              "own, in the order they are given")
@@ -841,6 +889,13 @@ class SegmentLayout(Layout):
             raise ValueError("a row's reads say what each of its tokens reads, as parallel options and "
                              "blocks do; a row takes one")
         _streamed(self.written, self.reads)
+
+    @property
+    def packed(self) -> bool:
+        """Whether its joint row writes each question by question segments of its own (`Instructions`,
+        `OptionLines`, `AnswerCue`), read under labels at its own cue, rather than in a schema (`Schema`):
+        the packed joint row (`joint_row`)."""
+        return self.joint and any(isinstance(segment, OptionLines) for segment in self.segments or ())
 
     @property
     def written(self) -> "tuple[RowSegment, ...]":
@@ -960,7 +1015,7 @@ class SegmentLayout(Layout):
         slots = {name: self._slots_of(question, orders.get(name)) for name, question in questions.items()}
         # A question row's one question, which its question segments write.
         asked = None if self.joint else _Asked.of(self, *next(iter(questions.items())), slots, specials)
-        split = self.split or ("question" if self.segments is None else "part")
+        split = self.split or ("each" if self.packed else "question" if self.segments is None else "part")
         parts = [segment for segment in segments if isinstance(segment, (State, Instructions))]
         question_first = bool(parts) and isinstance(parts[0], Instructions) and any(
             isinstance(segment, State) for segment in parts)
@@ -1021,9 +1076,16 @@ class SegmentLayout(Layout):
         assert len(written) == len(context), "a question's context holds no state"
         marked = (rendered_chunks(written, _Pieces(encoder) if unit == "pieces" else encoder, unit)
                   if in_context else laid)
+        # A packed joint row reads each question at its own cue's last token.
+        cues = {name: marked.marks[(name, CUE_MARK)] for name in questions} if self.packed else {}
+        if any(end <= start for start, end in cues.values()):
+            raise ValueError("a packed joint row reads each question at its cue's last token; this cue "
+                             "writes none")
         rows = tuple(Laid(name, kind_of(question), marked.marks[(name, INSTRUCTIONS_MARK)],
                           tuple(marked.marks[(name, number)] for number in range(len(slots[name]))),
-                          tuple(slots[name]), readout=len(row_tokens) - 1 if labels is not None else None,
+                          tuple(slots[name]),
+                          readout=(None if labels is None else cues[name][1] - 1 if self.packed
+                                   else len(row_tokens) - 1),
                           label_ids=labels.ids(encoder, len(slots[name])) if labels is not None else None)
                      for name, question in questions.items())
         positions, option_slots = (_parallel(_option_groups(laid, len(rows[0].options)), len(row_tokens))
@@ -1044,6 +1106,8 @@ class SegmentLayout(Layout):
                           streams=streams)
         if not self.blocks:
             return encoded
+        if split == "each":
+            return _blocked(encoded, *(laid.points[Starting((QUESTION_POINT, name))] for name in questions))
         # The prefix is the tokens that end at or before the suffix's first character (serve.patch
         # `token_layout`).
         boundary = (laid.points["suffix"] if split == "part" else rows[0].span[0] if split == "question"
@@ -1077,10 +1141,11 @@ class SegmentLayout(Layout):
         """The option each of `question`'s slots shows: the order a request gives, else the row's own: a
         joint row's (a choice's by key, a noul's true first, `_joint_order`), a question row's (a noul's
         true first where its lines say so, else the question's)."""
-        count = len(_joint_options(question) if self.joint else question.options)
+        schema = self.joint and not self.packed
+        count = len(_joint_options(question) if schema else question.options)
         if order is not None:
             return _slots(count, order)
-        if self.joint:
+        if schema:
             return _joint_order(question)
         if isinstance(question, Noul) and self._lines.noul_first == "true":
             return [1, 0]
@@ -1099,25 +1164,19 @@ class SegmentLayout(Layout):
         option in its `slots`, and `media` its images' place (`Media`). `request` holds every question the
         request asks (`RequestSummary`), and `size` the tokens of the state's longest copy before a cut,
         which a repetition conditioned on it reads (`Again.over`)."""
+        if self.packed:
+            self._packed_chunks(chunks, specials, request=request, questions=questions, slots=slots,
+                                media=media)
+            return None, None, [], []
         head_at, cue_at, line_at, labelled = None, None, [], []
         current = "row"
         for segment in self.written:
             # Where the row turns to another of its streams, its tokens are marked there (`Reads`).
             current = (stream_point(chunks, segment_stream(segment, self.written), current) if self.reads
                        else current)
-            if isinstance(segment, Text):
-                chunks.append(Chunk(segment.text))
-            elif isinstance(segment, Special):
-                ids = tuple(_begin(specials) if segment.token == "begin" else (specials.separator,))
-                # A begin token the tokenizer has none of writes nothing, so text around it reads as one.
-                if ids:
-                    chunks.append(Chunk(ids=ids))
-            elif isinstance(segment, State):
-                chunks.append(segment)
-            elif isinstance(segment, Media):
-                # The images' place, empty in a request that has none.
-                chunks.append(Chunk(ids=tuple(media), marks=((MEDIA_MARK, 0, len(media)),) if media else ()))
-            elif isinstance(segment, Schema):
+            if self._shared_chunk(chunks, segment, specials, media):
+                continue
+            if isinstance(segment, Schema):
                 # Every question of the row, its pieces encoded apart as one piece of ids, its marks theirs.
                 schema = rendered_chunks(_schema_chunks(questions, slots), _Pieces(encoder), "pieces")
                 written = Chunk(ids=schema.tokens,
@@ -1150,19 +1209,98 @@ class SegmentLayout(Layout):
             stream_point(chunks, "row", current)
         return head_at, cue_at, line_at, labelled
 
+    def _packed_chunks(self, chunks: "list[Chunk | State]", specials: Specials, *,
+                       request: Mapping[str, Question], questions: Mapping[str, Question],
+                       slots: Mapping[str, Sequence[int]], media: Sequence[int]) -> None:
+        """Append a packed joint row's chunks to `chunks` (`packed`): the parts its questions share before
+        their run, then each question as the run writes it (its instructions, its option lines and its
+        cue, marked as a question row's are, its cue at `CUE_MARK`), `{number}` its place (`number`),
+        then the parts after it. Each question is a piece of its own, the first read with the text before
+        it: a chunk of no ids opens each later one (`dew.decision.renderer.render`), and a point opens
+        each question's block (`Starting`, `split`'s `each`)."""
+        from dew.decision.packed import question_run
+
+        written = self.written
+        first, last = question_run(written)
+
+        def shared(segment: "RowSegment") -> None:
+            written_alike = self._shared_chunk(chunks, segment, specials, media)
+            if not written_alike and isinstance(segment, RequestSummary):
+                chunks.append(Chunk(self._summary(segment, request, None, specials)))
+
+        for segment in written[:first]:
+            shared(segment)
+        several = len(questions) > 1
+        for index, (name, question) in enumerate(questions.items()):
+            asked = _Asked.of(self, name, question, slots, specials)
+            number = self.number.format(index + 1) if several else ""
+            opened = ((Starting((QUESTION_POINT, name)), 0),)
+            if index:
+                chunks.append(Chunk(ids=(), points=opened))
+            start = len(chunks)
+            for segment in written[first:last + 1]:
+                if isinstance(segment, Text):
+                    chunks.append(Chunk(segment.text.replace("{number}", number)))
+                elif isinstance(segment, Instructions):
+                    _instruction_chunks(chunks, segment, question, specials, (), name=name, number=number)
+                elif isinstance(segment, OptionLines):
+                    self._option_chunks(chunks, segment, asked, specials)
+                elif isinstance(segment, AnswerCue):
+                    # The cue's template formatted once, its place and its labels written as they are.
+                    template = segment.template if len(asked.names) <= segment.at else segment.many
+                    cue = template.format(number=number, labels=segment.join.join(asked.names))
+                    chunks.append(Chunk(cue, marks=(((name, CUE_MARK), 0, len(cue)),)))
+            if not index:
+                held = chunks[start]
+                assert isinstance(held, Chunk), "a question's run opens with its own text"
+                chunks[start] = dataclasses.replace(held, points=(*held.points, *opened))
+        for segment in written[last + 1:]:
+            shared(segment)
+
     @staticmethod
-    def _summary(segment: "RequestSummary", request: Mapping[str, Question], name: str,
+    def _shared_chunk(chunks: "list[Chunk | State]", segment: "RowSegment", specials: Specials,
+                      media: Sequence[int]) -> bool:
+        """Append the chunk of a part every row writes alike, whatever it asks (`_chunked`, `_packed_chunks`):
+        its text, a special token, the state's placeholder or the request's images; whether `segment` is
+        one."""
+        if isinstance(segment, Text):
+            chunks.append(Chunk(segment.text))
+        elif isinstance(segment, Special):
+            ids = tuple(_begin(specials) if segment.token == "begin" else (specials.separator,))
+            # A begin token the tokenizer has none of writes nothing, so text around it reads as one.
+            if ids:
+                chunks.append(Chunk(ids=ids))
+        elif isinstance(segment, State):
+            chunks.append(segment)
+        elif isinstance(segment, Media):
+            # The images' place, empty in a request that has none.
+            chunks.append(Chunk(ids=tuple(media), marks=((MEDIA_MARK, 0, len(media)),) if media else ()))
+        else:
+            return False
+        return True
+
+    @staticmethod
+    def _summary(segment: "RequestSummary", request: Mapping[str, Question], name: str | None,
                  specials: Specials) -> str:
-        """`segment`'s lines, one for each question of the `request` in its order: `line` filled with the
-        question's place, name, kind, instructions and option names (`Values.names`), `current` for the
-        row's own question (`name`) where that is given."""
+        """`segment`'s lines, one for each question of the `request` in its order: its kind's line (`kinds`,
+        else `line`) filled with the question's place, name, kind, instructions and options, its names
+        (`Values.names`), each described or each description; `current` for the row's own question
+        (`name`, none in a packed joint row) where that is given."""
         lines = []
         for index, (key, asked) in enumerate(request.items(), start=1):
-            template = segment.current if key == name and segment.current is not None else segment.line
-            options = segment.options_join.join(normalized(option, segment.values.names)
-                                                for option in asked.options)
+            template = (segment.current if key == name and segment.current is not None
+                        else (segment.kinds or {}).get(asked.kind, segment.line))
+            texts = [rendered(description, segment.render, specials, segment.values)
+                     for description in asked.descriptions]
+            names = [normalized(option, segment.values.names) for option in asked.options]
+            options = segment.options_join.join(names)
+            pairs = list(zip(names, texts, strict=True))
+            described = segment.options_join.join(own if not text or text == own else f"{own}: {text}"
+                                                   for own, text in pairs)
+            descriptions = segment.options_join.join(text or own for own, text in pairs)
             lines.append(template.format(
                 index=index, name=key, kind=asked.kind, count=len(asked.options), options=options,
+                described=described, descriptions=descriptions,
                 instructions=rendered(asked.instructions, segment.render, specials, segment.values)))
         return segment.join.join(lines)
 
@@ -1190,6 +1328,10 @@ class SegmentLayout(Layout):
         line_at, labelled = [], []
         question, described, slots, names, texts = (asked.question, asked.described, asked.slots, asked.names,
                                                      asked.texts)
+        unnamed = (segment.unnamed if segment.unnamed is not None and isinstance(question, Choice)
+                   and all(LABEL_LIKE.match(key) and not empty_value(description)
+                           for key, description in described)
+                   else None)
         for index, (label, slot) in enumerate(zip(names, slots, strict=True)):
             key, description = described[slot]
             option = (segment.level.format(key) if isinstance(question, Score)
@@ -1198,7 +1340,9 @@ class SegmentLayout(Layout):
             given = (segment.criteria.get(key) if isinstance(question, Noul) and description is None
                      else description)
             text = rendered(given, segment.render, specials, segment.values)
-            template = segment.line if text else segment.bare
+            if segment.alike and unnamed is None and alike(text, option):
+                text = ""
+            template = unnamed or (segment.line if text else segment.bare)
             fields = {"label": label, "name": option, "text": text,
                       "option": texts[slot].replace(specials.marker_text, " ")}
             labelled.append(_label_text(template, fields))
@@ -1379,8 +1523,8 @@ class SegmentLayout(Layout):
             before, after = self.framing.around(encoder)
             framed = [Chunk(before), *chunks, Chunk(after)]
             # A joint row reads the turn's markup and the text beside it as one piece each, as the joint
-            # release writes its turn.
-            return _joined_text(framed) if self.joint else framed
+            # release writes its turn; a packed joint row's pieces are its own (`_packed_chunks`).
+            return _joined_text(framed) if self.joint and not self.packed else framed
         content, marks, points, at = "", [], [], 0
         for chunk in chunks:
             marks.extend((key, at + start, at + end) for key, start, end in chunk.marks)
@@ -1394,9 +1538,9 @@ class SegmentLayout(Layout):
                                                  where=encoder.name, thinking=self.framing.thinking,
                                                  chat_template=self.framing.chat_template,
                                                  options=self.framing.options)
-        if any(chunk.ids for chunk in chunks):
-            # The template trims the text at the content's ends, which special tokens and markers keep
-            # their places between.
+        if any(chunk.ids is not None for chunk in chunks):
+            # The template trims the text at the content's ends, which special tokens, markers and the
+            # boundaries of pieces encoded apart (a chunk of no ids) keep their places between.
             held = _trimmed(chunks, dropped, len(content) - dropped - kept)
             return [Chunk(text[:start]), *held, Chunk(text[start + kept:] + self.framing.prefill)]
         moved = tuple((key, start + min(max(first - dropped, 0), kept),
@@ -1458,17 +1602,25 @@ class SegmentLayout(Layout):
     def _joint_post_init(self) -> None:
         """The joint row's own checks (`joint_row`): its question-row fields refused, its turn's segments and
         framing given where it states none."""
+        from dew.decision.packed import PACKED_FIELDS, checked
+
+        packed = self.packed
         asked = {field.name for field in dataclasses.fields(self)
-                 if field.metadata.get(QUESTION_ROW) and vars(self)[field.name] != field.default}
+                 if field.metadata.get(QUESTION_ROW) and vars(self)[field.name] != field.default
+                 and not (packed and field.name in PACKED_FIELDS)}
         if asked:
             raise ValueError(f"{sorted(asked)} lay out a row a question; the joint row of every question "
-                             "takes none of them")
+                             "takes none of them"
+                             + (f" but {sorted(PACKED_FIELDS)}, packed" if packed else ""))
+        if self.max_state_tokens is not None:
+            _least("max_state_tokens", self.max_state_tokens, 0)
+        if packed:
+            checked(self)
+            return
         if self.segments is None:
             object.__setattr__(self, "segments", JOINT_SEGMENTS)
         if self.framing is None:
             object.__setattr__(self, "framing", Framing())
-        if self.max_state_tokens is not None:
-            _least("max_state_tokens", self.max_state_tokens, 0)
         kinds = [type(segment) for segment in (self.segments or ())]
         others = sorted({type(segment).__name__ for segment in (self.segments or ())
                      if not isinstance(segment, JOINT_KINDS)})
@@ -1618,47 +1770,27 @@ class Values:
     as `empty` where that is given; and a choice's option names as `names` writes them: as they are,
     as words (split at their separators, `_` and `-`, and their lower-to-upper camel-case humps), or
     those in lower case. `indexed` and `empty` serve a state, instructions and descriptions alike;
-    `names` an option line's `{name}` and a summary's options."""
+    `names` an option line's `{name}` and a summary's options. `positions`, where given, writes every list
+    of at least that many entries in a JSON value with each entry's place in it, from 0: an object's as its
+    first key `_index`, any other entry (an object of an `_index` of its own too) as `{"_index": place,
+    "value": entry}`, so a reader finds an entry by its place rather than counting to it."""
 
     indexed: int | None = None
     item: str = "[{index}] {value}"
     start: int = 0
     empty: str | None = None
     names: Literal["as_is", "words", "lower"] = "as_is"
+    positions: int | None = dataclasses.field(default=None, repr=False, metadata={_records.ADDED: True})
 
     def __post_init__(self) -> None:
         if self.indexed is not None:
             _least("indexed", self.indexed, 1)
+        if self.positions is not None:
+            _least("positions", self.positions, 1)
         try:
             self.item.format(index=0, value="")
         except (KeyError, IndexError, ValueError) as error:
             raise ValueError(f"Values.item fills {{index}} and {{value}} alone: {error}") from error
-
-
-_WORDS = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[\s_\-]+")
-
-
-def normalized(name: str, policy: Literal["as_is", "words", "lower"]) -> str:
-    """An option's `name` as `policy` writes it (`Values.names`): `words` splits it at its separators and
-    camel-case humps, `lower` also lowers it; a name of separators alone stays as it is."""
-    if policy == "as_is":
-        return name
-    words = " ".join(word for word in _WORDS.split(name) if word)
-    return (words.lower() if policy == "lower" else words) or name
-
-
-def empty_value(value: JSON) -> bool:
-    """Whether `value` is empty, as `Values.empty` reads it: None, a string of whitespace, or a list or
-    mapping holding nothing."""
-    match value:
-        case None:
-            return True
-        case str():
-            return not value.strip()
-        case list() | dict():
-            return not value
-        case _:
-            return False
 
 
 @dataclass(frozen=True)
@@ -1773,14 +1905,18 @@ def _as_ids(chunk: "Chunk | State", ids: Sequence[int]) -> Chunk:
 
 def _instruction_chunks(chunks: "list[Chunk | State]", segment: "Instructions", question: Question,
                         specials: Specials, points: Sequence[Point], marked: bool = True,
-                        name: str = "") -> int:
+                        name: str = "", number: str | None = None) -> int:
     """Append `question`'s instructions under its kind's header to `chunks`, the header opening at
     `points`: one piece of both where the question's span is the header's (`Instructions.span`), else
-    the header's halves around the instructions, the span the instructions'. Return where the piece the
-    question's budget cuts stands in `chunks`. Unmarked (`Again`), the text alone in one piece."""
+    the header's halves around the instructions, the span the instructions'; a packed joint row's
+    question's place (`number`) written into its halves where they say `{number}`, as it is. Return where
+    the piece the question's budget cuts stands in `chunks`. Unmarked (`Again`), the text alone in one
+    piece."""
     instructions = (rendered(question.instructions, segment.render, specials, segment.values)
                     or segment.defaults.get(question.kind, ""))
     head, tail = segment.headers[question.kind].split("{}")
+    if number is not None:
+        head, tail = head.replace("{number}", number), tail.replace("{number}", number)
     if not marked:
         chunks.append(Chunk(head + instructions + tail))
         return len(chunks) - 1
@@ -1800,8 +1936,8 @@ def _trimmed(chunks: Sequence[Chunk], leading: int, trailing: int) -> list[Chunk
     after their last, as a chat template trims its turn's content around them, each mark and point in
     what is left where it stood; a trim that reaches past an id has no place to keep it, and is
     refused."""
-    opening = next(at for at, chunk in enumerate(chunks) if chunk.ids)
-    closing = max(at for at, chunk in enumerate(chunks) if chunk.ids)
+    opening = next(at for at, chunk in enumerate(chunks) if chunk.ids is not None)
+    closing = max(at for at, chunk in enumerate(chunks) if chunk.ids is not None)
     if (leading > sum(len(chunk.text) for chunk in chunks[:opening])
             or trailing > sum(len(chunk.text) for chunk in chunks[closing + 1:])):
         raise ValueError("the chat template trims its turn's content past a special token or marker, which "
@@ -1811,8 +1947,8 @@ def _trimmed(chunks: Sequence[Chunk], leading: int, trailing: int) -> list[Chunk
         # The chunk's characters from `start` to `end`, its marks and points moved and held within them.
         def held(at: int) -> int:
             return min(max(at - start, 0), end - start)
-        return Chunk(chunk.text[start:end], marks=tuple((key, held(first), held(last))
-                                                        for key, first, last in chunk.marks),
+        return Chunk(chunk.text[start:end], ids=chunk.ids,
+                     marks=tuple((key, held(first), held(last)) for key, first, last in chunk.marks),
                      points=tuple((key, held(at)) for key, at in chunk.points))
 
     trimmed = list(chunks)
@@ -2058,7 +2194,13 @@ class OptionLines:
     `marker` writes the layout's marker token before or after each line, where the option is read at
     its marker (Laya's markers before, a causal row's after) and its span is the marker's; `none` reads
     the options under labels at the answer cue. They are read where their question's instructions are
-    (`Instructions.stream`)."""
+    (`Instructions.stream`).
+
+    `alike` writes the `bare` line where an option's description reads as its name: alike once each is
+    lowered and its runs of spaces, `_` and `-` are one space. `unnamed`, where given, writes each line of
+    a choice whose every option is named by a label of its own (a letter or a number of up to three
+    digits, in brackets or before `)` or `.`, or `option` or `opt` and a number) and described: filled with
+    `{label}` and `{text}` alone, the names left out, which would read as a second label."""
 
     line: str = "{label}. {name}: {text}"
     bare: str = "{label}. {name}"
@@ -2072,6 +2214,8 @@ class OptionLines:
     values: Values = dataclasses.field(default=Values(), repr=False, metadata={_records.ADDED: True})
     """How a line's name and description are written beside `render` (`Values`): a choice's names
     normalized (`{name}`), an empty description substituted, a long list indexed."""
+    alike: bool = dataclasses.field(default=False, repr=False, metadata={_records.ADDED: True})
+    unnamed: str | None = dataclasses.field(default=None, repr=False, metadata={_records.ADDED: True})
 
 
 @dataclass(frozen=True)
@@ -2087,12 +2231,15 @@ class AnswerCue:
 
 @dataclass(frozen=True)
 class RequestSummary:
-    """Every question of the request, one line each, written in the row of each question: `line` filled
-    with the question's place in the request (`{index}`, from 1), its `{name}` (the key the request gives
-    it), `{kind}`, `{instructions}` (written by `render`), `{options}` (its option names, as
-    `values.names` writes them, joined by `options_join`) and `{count}`, the lines joined by `join`; the
-    row's own question by `current` where that is given. The summary is text, none of the row's spans,
-    markers or option groups, and never cut, as the question is not."""
+    """Every question of the request, one line each, written in the row of each question (or once, before
+    a packed joint row's questions): its kind's line (`kinds`, else `line`) filled with the question's
+    place in the request (`{index}`, from 1), its `{name}` (the key the request gives it), `{kind}`,
+    `{instructions}` (written by `render`), `{options}` (its option names, as `values.names` writes them,
+    joined by `options_join`), `{described}` (each option as `name: description`, its name alone where it
+    has no description or its description is its name), `{descriptions}` (each option's description, its
+    name where it has none) and `{count}`, the lines joined by `join`; the row's own question by `current`
+    where that is given. The summary is text, none of the row's spans, markers or option groups, and never
+    cut, as the question is not."""
 
     line: str = "{index}. {name} ({kind}): {instructions}"
     current: str | None = None
@@ -2100,14 +2247,22 @@ class RequestSummary:
     options_join: str = ", "
     render: Render = "entry"
     values: Values = Values()
+    kinds: Mapping[str, str] | None = dataclasses.field(default=None, repr=False,
+                                                         metadata={_records.ADDED: True})
+    """A kind's own line (`choice`, `noul`, `score`), in place of `line` for its questions."""
 
     def __post_init__(self) -> None:
-        for template in (self.line, *(() if self.current is None else (self.current,))):
+        kinds = self.kinds or {}
+        unknown = sorted(set(kinds) - {"choice", "noul", "score"})
+        if unknown:
+            raise ValueError(f"RequestSummary.kinds names the kinds choice, noul and score, not {unknown}")
+        for template in (self.line, *kinds.values(), *(() if self.current is None else (self.current,))):
             try:
-                template.format(index=1, name="", kind="", instructions="", options="", count=0)
+                template.format(index=1, name="", kind="", instructions="", options="", described="",
+                                descriptions="", count=0)
             except (KeyError, IndexError, ValueError) as error:
-                raise ValueError("RequestSummary.line fills {index}, {name}, {kind}, {instructions}, "
-                                 "{options} and "
+                raise ValueError("RequestSummary's lines fill {index}, {name}, {kind}, {instructions}, "
+                                 "{options}, {described}, {descriptions} and "
                                  f"{{count}} alone: {error}") from error
 
 
@@ -2146,60 +2301,6 @@ type RowSegment = (Text | Special | Media | State | Schema | Instructions | Opti
 
 
 
-def rendered(value: JSON, policy: Render, specials: Specials, values: Values | None = None) -> str:
-    """`value` as a segment writes it: `question`, a question layout's text (`render`) without the
-    marker's text; `compact`, a joint row's sorted compact JSON; `entry`, a release's entry (a string
-    stripped, any other value indented JSON, None nothing); `state`, a release's state (a string as
-    it is, any other value indented JSON, None nothing). `values` first (`Values`): an empty value as
-    its substitute, a list of more entries than it indexes as one indexed line each, each entry
-    written by `policy`."""
-    if values is not None and values.empty is not None and empty_value(value):
-        return values.empty
-    match value:
-        case list() if values is not None and values.indexed is not None and len(value) > values.indexed:
-            return "\n".join(values.item.format(index=at, value=rendered(entry, policy, specials))
-                             for at, entry in enumerate(value, start=values.start))
-    if policy == "question":
-        return render(value).replace(specials.marker_text, " ")
-    if policy == "compact":
-        return _compact(value)
-    match value:
-        case None:
-            return ""
-        case str():
-            return value.strip() if policy == "entry" else value
-        case _:
-            return json.dumps(value, ensure_ascii=False, indent=2)
-
-
-def turned(value: JSON, turns: Turns, values: Values, specials: Specials) -> str:
-    """`value`, a conversation, as `turns` writes it, its turns one after another: nothing for an empty
-    state, or `values.empty` where that is given; a state that is no list of `{"role", "content"}` turns
-    is refused (ValueError)."""
-    if empty_value(value):
-        return "" if values.empty is None else values.empty
-    match value:
-        case list() if all(isinstance(turn, dict) and {"role", "content"} <= turn.keys() for turn in value):
-            written = []
-            for turn in value:
-                assert isinstance(turn, dict)
-                role = turns.roles.get(str(turn["role"]), str(turn["role"]))
-                content = rendered(turn["content"], turns.content, specials)
-                written.append(turns.open.format(role=role) + content + turns.close.format(role=role))
-            return "".join(written)
-        case _:
-            raise ValueError("a state written as turns is a list of {'role': ..., 'content': ...} turns, "
-                             f"not {json.dumps(value, ensure_ascii=False)[:80]}")
-
-
-def written_state(value: JSON, segment: State, specials: Specials) -> str:
-    """`value`, the state, as `segment` writes it: as chat turns where it has them (`State.turns`), else
-    by its `render` (`rendered`), either under its `values`."""
-    if segment.turns is not None:
-        return turned(value, segment.turns, segment.values, specials)
-    return rendered(value, segment.render, specials, segment.values)
-
-
 JOINT_SEGMENTS: tuple[Segment, ...] = (Text("STATE:\n"), Media(), State(), Schema(), Text("\n"))
 """The joint row's user turn as the Laya joint release lays it out: the state's heading, the
 images, the state, the schema, and a line break before the turn's end."""
@@ -2234,7 +2335,7 @@ def _schema_chunks(questions: Mapping[str, Question], slots: Mapping[str, Sequen
     instructions marked `(name, INSTRUCTIONS_MARK)` and the option it shows n-th `(name, n)`."""
     chunks = [Chunk("\n\nSCHEMA FIELDS:\n")]
     for index, (name, question) in enumerate(questions.items()):
-        instructions = _compact(question.instructions)
+        instructions = compact(question.instructions)
         chunks += [Chunk(f"\nFIELD {index + 1}\nID: {name}\nTYPE: {question.kind}\nINSTRUCTION: "),
                    Chunk(instructions, marks=(((name, INSTRUCTIONS_MARK), 0, len(instructions)),)),
                    Chunk("\nALLOWED OPTIONS:\n")]
@@ -2244,7 +2345,7 @@ def _schema_chunks(questions: Mapping[str, Question], slots: Mapping[str, Sequen
             semantics: dict[str, JSON] = {"option_id": key}
             if description is not None:
                 semantics["description"] = description
-            text = _compact(semantics)
+            text = compact(semantics)
             chunks += [Chunk(f"OPTION {number + 1}: "), Chunk(text, marks=(((name, number), 0, len(text)),)),
                        Chunk("\n")]
         chunks.append(Chunk("END FIELD\n"))
@@ -2348,16 +2449,6 @@ def default_layout(causal: bool, one_question: bool) -> Layout:
     if causal:
         return SegmentLayout.state_first_row(option_text="described")
     return SegmentLayout.marker_row(option_text="described")
-
-
-def _compact(value: JSON) -> str:
-    """A value as the joint layout renders it: text as it is, anything else as compact JSON with
-    sorted keys."""
-    match value:
-        case str():
-            return value
-        case _:
-            return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
 def _begin(specials: Specials) -> list[int]:

@@ -868,23 +868,35 @@ def test_an_infllm_decoder_below_its_cut_is_the_dense_decoder():
 
 
 def test_infllm_v2s_cut_counts_the_keys_its_ids_and_validity_both_hold():
-    """An InfLLM-V2 decoder row of 64 slots, 48 of one document (its ids, padding 0) and a validity hiding
-    one of those and none of the padding: its real keys 47, below the cut of 56, so it attends densely, its
-    real queries' logits the dense decoder's, where the validity alone counted 63 and took the selection."""
-    tokens = jax.random.randint(jax.random.key(0), (1, 64), 0, VOCAB)
-    segments = (jnp.arange(64) < 48).astype(jnp.int32)[None]
-    valid = jnp.ones((1, 64), bool).at[0, 10].set(False)
+    """An InfLLM-V2 decoder row of 128 slots, 96 of one document (its ids, padding 0) and a validity hiding
+    one of those and none of the padding, its real keys 95, compiled. Under a cut of 96 it attends densely:
+    its real queries' logits are, bit for bit, those of the program cut at 128, which takes the dense branch
+    at any count of this row; where the validity alone counted 127, or the ids alone 96, it took the
+    selection. Over a cut of 80 it reads its selection, blocks of 16, three a query, which leaves out real
+    keys the dense call reads, so its logits differ from the dense call's and are those of the program cut
+    at 16. No cut passes the row's 128 slots, so every program is one form, its branch taken by the row's
+    count."""
+    slots, ids = 128, 96
+    tokens = jax.random.randint(jax.random.key(0), (1, slots), 0, VOCAB)
+    segments = (jnp.arange(slots) < ids).astype(jnp.int32)[None]
+    valid = jnp.ones((1, slots), bool).at[0, 10].set(False)
     rows = coordinates(segments=segments, valid=valid, max_segments=1, right_padded=True)
+    real = np.flatnonzero(np.asarray(segments[0]) & np.asarray(valid[0]))
 
     def decoder(dense_below):
         return tiny(mixer=mixers.build("block_sparse_attention", selection="infllm", block=16, top_k=3,
                                        dense_below=dense_below), dtype="float32")
 
-    params = decoder(56).init(jax.random.key(1), tokens)
-    real = np.flatnonzero(np.asarray(segments[0]) & np.asarray(valid[0]))
-    cut = np.asarray(decoder(56).apply(params, tokens, coordinates=rows))[0, real]
-    dense = np.asarray(decoder(1 << 20).apply(params, tokens, coordinates=rows))[0, real]
-    np.testing.assert_array_equal(cut, dense)
+    params = decoder(slots).init(jax.random.key(1), tokens)
+
+    def logits(dense_below):
+        compiled = jax.jit(lambda params: decoder(dense_below).apply(params, tokens, coordinates=rows))
+        return np.asarray(compiled(params))[0, real]
+
+    dense, selected = logits(slots), logits(16)
+    assert (selected != dense).any()
+    np.testing.assert_array_equal(logits(96), dense)
+    np.testing.assert_array_equal(logits(80), selected)
 
 
 def test_an_msa_decoder_selects_by_its_index_branch_and_trains_it_by_its_own_loss_alone():

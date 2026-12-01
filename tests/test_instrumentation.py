@@ -771,3 +771,88 @@ def test_a_cpu_programs_memory_is_read_under_a_jaxlib_that_states_no_stop(monkey
     memory = compiled_memory(compiled)
     assert memory is not None and not memory.stopped
     assert (memory.argument, memory.temp) == (stats.argument_size_in_bytes, stats.temp_size_in_bytes)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize(("saved", "again"), [(False, 128), (True, 0)], ids=["recomputed", "saved"])
+def test_a_modules_weight_gathers_are_its_arguments_in_its_forward_and_its_backward(saved, again):
+    """A product of a weight split over two devices and gathered whole per device, its loss and gradients
+    taken under a remat: the weight's whole 128 bytes gathered in the forward, and gathered again in the
+    backward where its remat recomputes the gathered copy for the input's gradient, never where the remat
+    saves it; the gather of an activation beside it counts in neither (`weight_gathers`)."""
+    from jax.ad_checkpoint import checkpoint_name
+
+    from dew.telemetry.instrumentation import weight_gathers
+
+    mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
+    rows = P("fsdp", None)
+    weight = jax.ShapeDtypeStruct((8, 4), jnp.float32, sharding=NamedSharding(mesh, rows))
+    inputs = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=NamedSharding(mesh, rows))
+
+    def local(weight, inputs):
+        whole = checkpoint_name(jax.lax.all_gather(weight, "fsdp", axis=0, tiled=True), "whole")
+        return jnp.sum(jax.lax.all_gather(inputs @ whole, "fsdp", axis=0, tiled=True))
+
+    policy = (jax.checkpoint_policies.save_only_these_names("whole") if saved
+              else jax.checkpoint_policies.nothing_saveable)
+    # The gathered sum is the same on every device, which shard_map cannot infer of an all_gather.
+    layer = jax.checkpoint(jax.shard_map(local, mesh=mesh, in_specs=(rows, rows), out_specs=P(),
+                                         check_vma=False), policy=policy)
+    # The loss beside its gradients, as a step's is: its forward runs, not only the recompute a remat runs.
+    compiled = jax.jit(jax.value_and_grad(layer, argnums=(0, 1))).trace(weight, inputs).lower().compile()
+    assert weight_gathers(compiled) == {"forward": 128, "backward": again, "unknown": 0}
+
+
+GATHERS = """HloModule step
+
+%wrapped (p: f32[4,8]) -> f32[8,8] {
+  %p = f32[4,8]{1,0} parameter(0)
+  ROOT %gathered = f32[8,8]{1,0} all-gather(%p), channel_id=1, replica_groups={{0,1}}, dimensions={0}, \
+use_global_device_ids=true
+}
+
+%fused (q: f32[4,8]) -> f32[8,8] {
+  %q = f32[4,8]{1,0} parameter(0)
+  ROOT %gathered.1 = f32[8,8]{1,0} all-gather(%q), channel_id=2, replica_groups={{0,1}}, dimensions={0}, \
+use_global_device_ids=true, metadata={op_name="jit(step)/transpose(jvp(layer))/all_gather"}
+}
+
+ENTRY %main (w0: f32[4,8], w1: f32[4,8], bank: f32[3,4,8], index: s32[], w2: f32[4,8]) -> f32[] {
+  %w0 = f32[4,8]{1,0} parameter(0)
+  %w1 = f32[4,8]{1,0} parameter(1)
+  %bank = f32[3,4,8]{2,1,0} parameter(2)
+  %index = s32[] parameter(3)
+  %w2 = f32[4,8]{1,0} parameter(4)
+  %start = ((f32[4,8]{1,0}), f32[8,8]{1,0}, s32[]) async-start(%w0), calls=%wrapped, \
+metadata={op_name="jit(step)/jvp(layer)/all_gather"}
+  %done = f32[8,8]{1,0} async-done(%start)
+  %zero = s32[] constant(0)
+  %slice = f32[1,4,8]{2,1,0} dynamic-slice(%bank, %index, %zero, %zero), dynamic_slice_sizes={1,4,8}
+  %member = f32[4,8]{1,0} reshape(%slice)
+  %combined = (f32[8,8]{1,0}, f32[8,8]{1,0}) all-gather(%w1, %member), channel_id=3, replica_groups={{0,1}}, \
+dimensions={0}, use_global_device_ids=true, metadata={op_name="jit(step)/jvp(layer)/all_gather"}
+  %first = f32[8,8]{1,0} get-tuple-element(%combined), index=0, \
+metadata={op_name="jit(step)/transpose(jvp(layer))/all_gather"}
+  %second = f32[8,8]{1,0} get-tuple-element(%combined), index=1
+  %viewed = f32[4,8]{1,0} bitcast(%w2)
+  %fusion = f32[8,8]{1,0} fusion(%viewed), kind=kCustom, calls=%fused
+  %activation = f32[4,8]{1,0} add(%w0, %w1)
+  %other = f32[8,8]{1,0} all-gather(%activation), channel_id=4, replica_groups={{0,1}}, dimensions={0}, \
+use_global_device_ids=true
+  ROOT %out = f32[] constant(0)
+}
+"""
+"""A step's module gathering each of five weights' 128-byte shards whole, 256 bytes each: one through XLA's
+generic async wrapping of its gather, in its forward; two combined into one gather, the first's element
+named in the backward, the second (a bank's member, a dynamic slice of it) in neither; one in a fusion that
+gathers, in its backward; and an activation's sum of two of them, which no weight gathers."""
+
+
+def test_a_modules_weight_gathers_are_read_through_async_combined_and_fused_gathers():
+    """`weight_gathers` reads a weight's gather wherever XLA puts it: wrapped in a generic async op, combined
+    with another's into one variadic gather, each by its own tuple element's phase and in neither where its
+    element says none, and inside a fusion through the fusion's parameters; a bank's member through its
+    dynamic slice; never an activation's (`GATHERS`)."""
+    from dew.telemetry.instrumentation import weight_gathers
+
+    assert weight_gathers(GATHERS) == {"forward": 256, "backward": 512, "unknown": 256}

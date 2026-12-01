@@ -455,11 +455,11 @@ class Trainer(Generic[Loss, Effects]):
         """What this trainer states of the step it compiles, as it stands (`StepSettings`): the one place a
         compile reads them from."""
         return StepSettings(self.objective if objective is None else objective, self._optimizer, self.layout,
-                            self.device_mesh, self.accumulation,
-                            self.step, self.dynamic_scale, self.diloco, self.tune_kernels, self.inspection,
-                            self.microbatches, self.record, self.lower_for, self.state_mesh,
-                            self.skip_nonfinite, self._compiler.ns_group,
-                            self._config if self._config is not None else self._given)
+                            self.device_mesh, self.accumulation, self.step, self.dynamic_scale, self.diloco,
+                            self.tune_kernels, self.inspection, self.microbatches, self.record,
+                            self.lower_for, self.state_mesh, self.skip_nonfinite, self._compiler.ns_group,
+                            self._config if self._config is not None else self._given,
+                            gathered=self._compiler.gathered)
 
     # ------------------------------------------------------------------ The state
     # ------------------------------------------------------------------

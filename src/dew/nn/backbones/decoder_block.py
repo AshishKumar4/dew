@@ -69,7 +69,15 @@ from ..protocols import (
     partitioned_routes,
     routed_children,
 )
-from ..residuals import ATTENTION_RESIDUALS, MLP_RESIDUALS, QKV_RESIDUALS, RESIDUALS, Residual, recomputing
+from ..residuals import (
+    ATTENTION_RESIDUALS,
+    MLP_RESIDUALS,
+    QKV_RESIDUALS,
+    RESIDUALS,
+    Residual,
+    recomputing,
+    with_gathered,
+)
 from ..sharding import RESIDUAL, constrain, declared
 from ..short_conv_site import ShortConvSite
 
@@ -528,14 +536,16 @@ class RematPolicy:
                 f"a residual is saved on device or offloaded to the host, not both: {both}")
 
     def checkpoint_policy(self):
-        """Return the policy that `nn.remat` runs the block under, or None to recompute everything."""
+        """Return the policy that `nn.remat` runs the block under, or None to recompute everything: `save`
+        on device, and the gathered weights beside it where the step's plan keeps them (`with_gathered`)."""
+        save = with_gathered(self.save)
         if self.offload:
             return jax.checkpoint_policies.save_and_offload_only_these_names(
-                names_which_can_be_saved=self.save,
+                names_which_can_be_saved=save,
                 names_which_can_be_offloaded=self.offload,
                 offload_src='device', offload_dst='pinned_host')
-        if self.save:
-            return jax.checkpoint_policies.save_only_these_names(*self.save)
+        if save:
+            return jax.checkpoint_policies.save_only_these_names(*save)
         return None
 
 

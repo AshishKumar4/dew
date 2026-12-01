@@ -342,19 +342,23 @@ def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool
 
 
 def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defaults: bool, *,
-                                 narrow: bool, ns_group: int | None = None) -> dict[str, JSON]:
+                                 narrow: bool, ns_group: int | None = None, gathered: bool = False
+                                 ) -> dict[str, JSON]:
     """The rung of the fit ladder a step compiles at, as a checkpoint records
     it: the objective's head tile and whether that head is fused, its trained
     modules' remat (`recompute_record`), whether the step keeps XLA's
     default options, beside each head (`dew.training.planning.FitSearch.ladder`),
     whether it reads the parameters through narrow copies
     (`dew.training.narrow`), and the stacks of one shape its Newton-Schulz joins at a time where the run
-    states none (`ns_group`, `dew.newton_schulz.released`: None joins them all). Each decides the program a
-    step runs."""
+    states none (`ns_group`, `dew.newton_schulz.released`: None joins them all), and, where it does, that it
+    keeps each layer's gathered compute weights from its forward for its backward (`gathered`,
+    `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it). Each decides
+    the program a step runs."""
     tile = head_tile_of(objective)
-    return {'head_tile': None if tile is None else list(tile), 'head_fused': head_fused_of(objective),
-            'remat': recompute_record(objective), 'xla_defaults': xla_defaults, 'narrow': narrow,
-            'ns_group': ns_group}
+    found: dict[str, JSON] = {'head_tile': None if tile is None else list(tile),
+                              'head_fused': head_fused_of(objective), 'remat': recompute_record(objective),
+                              'xla_defaults': xla_defaults, 'narrow': narrow, 'ns_group': ns_group}
+    return {**found, 'gathered': True} if gathered else found
 
 
 def step_headroom(executable: jax.stages.Compiled, devices: Sequence, held: int = 0,

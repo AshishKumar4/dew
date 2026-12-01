@@ -243,7 +243,7 @@ Cached autoregressive generation decodes whole sequences: a task's call and a se
 
 ## Layer scan and pipeline
 
-A decoder groups compatible consecutive layers, and a stack's repeating period of unlike layers, into a Flax scan by its structure, and the stored variables stay per layer (a text task that loads its own weights, `dew.pipeline` or `from_run`, holds each run stacked as the scan reads it, under `stages`, as a one-stage training state does; `dew.nn.backbones.layer_names.stored_layers` reads any such store per layer): a periodic stack such as Qwen3.5's (three delta nets and an attention layer, repeated) lowers its period once, not its every layer (112k operations unrolled). A routed stack's layers read their experts' kernels in place, by the layer's index, rather than a copy of each layer's. This is the default; `dew.kernels.use(layer_scan="plain")` runs every layer as its own program instead. Scanning adds stacking and loop overhead, so measure both at the model size and on the backend you plan to use.
+A decoder groups compatible consecutive layers, and a stack's repeating period of unlike layers, into a Flax scan by its structure, and the stored variables stay per layer (a text task that loads its own weights, `dew.pipeline` or `from_run`, holds each run stacked as the scan reads it, under `stages`, as a one-stage training state that scans its stack does; `dew.nn.backbones.layer_names.stored_layers` reads any such store per layer): a periodic stack such as Qwen3.5's (three delta nets and an attention layer, repeated) lowers its period once, not its every layer (112k operations unrolled). A routed stack's layers read their experts' kernels in place, by the layer's index, rather than a copy of each layer's. `dew.kernels.use(layer_scan="scanned")` runs a stack so; the default runs every layer as its own program. Scanning compiles faster but adds stacking and loop overhead: on a 4B decision fit over two H100s it ran 3.8% slower and held 4.3 GiB more, because XLA:GPU copies each saved residual into its stack and out again. Measure both at the model size and on the backend you plan to use.
 
 Either way, `init` draws each run of two or more like layers under one scan, so its program has one draw per run instead of one per layer. At a given seed those layers get new values from the same distribution, and the draw depends on `bank_layers`, which splits the runs. So a run recorded with a Dew version that initialized layer by layer starts from different weights at the same seed. Init under a stage mesh or with `decode=True` still runs the plain loop.
 
@@ -280,7 +280,7 @@ h100s = MeshSpec(fsdp=8).build(compile_only_gpus("sm90", 8, 80 * 10**9))
 trainer = Trainer(LMObjective(model, seq_len=64), OptimConfig(lr=1e-3), key=0, mesh=h100s,
                   accumulation=4)
 report = trainer.validate({"text": rows}, steps=400)
-print(report.leaves["variables/params/stages/layers_0_1/mlp/up_proj/kernel"])
+print(report.leaves["variables/params/layers_0/mlp/up_proj/kernel"])
 print(max(report.device_bytes.values()), "bytes on the fullest device")
 print(report.batch_axes, report.collectives, report.unbound)
 ```

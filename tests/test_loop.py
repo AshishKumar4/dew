@@ -1123,6 +1123,7 @@ def test_a_scanned_block_loop_serves_with_a_per_pass_cache(rng):
                                       alone.tokens[0, alone.prompt_width:])
 
 
+@pytest.mark.usefixtures("scanned_stacks")
 @attending("xla")
 @pytest.mark.parametrize("gathered", [False, True], ids=["read", "gathered"])
 @pytest.mark.parametrize("shared_cache", [False, True], ids=["per-pass", "shared"])
