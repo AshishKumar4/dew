@@ -40,7 +40,7 @@ class Tiles:
     a multiprocessor runs at once (`programs`, at most its family's, `mosaic.Family.programs`), each in its
     share of the multiprocessor's shared memory (`resources.program_shared`); and the slices a kernel
     gradient's contraction splits into (`splits`, `tgmm`: each group's rows in that many runs of whole steps,
-    each run's fp32 partial summed after), where its output tiles underfill a wave (`pricing.split_count`);
+    each run's fp32 partial summed after), where its output tiles underfill a wave (`pricing.best_splits`);
     and whether a dense product runs swapped (`swapped`, CUTLASS's and cuBLAS's swap of A and B): its matrix
     the MMA's rows and the call's rows its columns, `block_m` then the matrix's and `block_n` the call's
     rows, where those are fewer than a role's (`grouped_matmul.MosaicGmm.derived`); and whether its two

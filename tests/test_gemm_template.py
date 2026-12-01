@@ -761,7 +761,7 @@ def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs)
 def test_an_amperes_decode_product_splits_its_depth_over_the_wave(rows, transpose_rhs):
     """An A100 decode step's dense product over a 2048 x 2048 matrix (row 483's input gradient), the matrix
     lying either way, derives a legal tile, swapped or not as its walk prices, whose depth splits until its
-    programs fill most of the wave (`pricing.split_count` pricing the matrix's stream): its steps priced
+    programs fill most of the wave (`pricing.best_splits` pricing the matrix's stream): its steps priced
     at their MMA alone, it walked 12 programs on 108 multiprocessors at 2.8-3.0x XLA's time (M-NS-12)."""
     launch = grouped_matmul.MosaicGmm()
     bound = launch.bind(jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16),
@@ -1086,8 +1086,9 @@ def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic()
     cooperative = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, family="wgmma")
     tensor = cost.rates(h100, device=False).tensor
     assert pricing.step_seconds(cooperative, h100, (2, 2), issued=jnp.bfloat16) == 2 * 128 * 256 * 64 / tensor
-    walk = pricing.split_walk(pair, groups=1, rows=24576, depth=9216, width=2560, itemsizes=(2, 2), stored=2,
-                                 multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
+    walk = pricing.gmm_walk(pair, pricing.family_of(pair, jnp.bfloat16), rows=9216, called=9216, width=2560,
+                            depth=24576, groups=None).priced(operand_bytes=0, held=9216, width=2560, stored=2,
+        itemsizes=(2, 2), multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
     assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
 
 

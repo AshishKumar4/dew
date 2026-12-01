@@ -39,6 +39,7 @@ from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition
+from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation, launches, multiprocessor
@@ -59,6 +60,7 @@ from dew.nn.kernels.templates.cost import (
 )
 from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean
 from dew.nn.kernels.templates.product import product_mode
+from dew.telemetry.instrumentation import BOUNDED
 
 
 class Unpriced(ValueError):
@@ -2088,16 +2090,19 @@ def costed(launch: Callable, cost: pl.CostEstimate | Stated | None) -> Callable:
     """`launch` (a family's, `mosaic.Family.kernel`, built `built_with` its `cost`), its kernel's cost (its
     `pallas_call`'s `cost_estimate`, which XLA and Dew's FLOP count read) counted from its emission where
     the launch states its walk (`Stated`): traced once, its kernel's estimate filled (`_filled`), then bound
-    as traced. Any other cost is the launch's own."""
+    as traced, its call declaring that estimate a bound's where its walk is the most its data takes
+    (`Stated.bounded`, `instrumentation.BOUNDED`). Any other cost is the launch's own."""
     if not isinstance(cost, Stated):
         return launch
+    declared = {BOUNDED: "1"} if cost.bounded else {}
 
     @functools.wraps(launch)
     def counted(*operands):
         traced, shape = jax.make_jaxpr(launch, return_shape=True)(*operands)
         filled = _filled(traced, cost)
-        return jax.tree.unflatten(jax.tree.structure(shape),
-                                  jax_core.eval_jaxpr(filled, filled.consts, *jax.tree.leaves(operands)))
+        with set_xla_metadata(**declared):
+            return jax.tree.unflatten(jax.tree.structure(shape),
+                                      jax_core.eval_jaxpr(filled, filled.consts, *jax.tree.leaves(operands)))
 
     return counted
 
