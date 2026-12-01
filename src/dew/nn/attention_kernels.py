@@ -916,8 +916,9 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "x 8192 causal 3127.8 against 3199.4 and 3740.6, full 5835.3 against 5982.8 and 7252.3. Its five "
         "rounds' medians lie apart from FlashAttention-2's at 2 x 8192 (its slowest 3130.6 and 5837.2 "
         "against their fastest 3198.6 and 5973.8) and overlap them at 1 x 4096 (474.2 to 503.6 against 484.8 "
-        "to 516.6, 810.3 to 866.0 against 829.6 to 884.3), the medians there deciding as the A100's 1.007 "
-        "did. Its training fails check 1 at all four (dK 1.74 to 1.78 times the reference's error), as "
+        "to 516.6, 810.3 to 866.0 against 829.6 to 884.3), the medians there deciding, as the A100's 0.7% "
+        "did (its median time 0.9753 to 0.9781 of FlashAttention-2's, 2.2 to 2.5% less, at the four). Its "
+        "training fails check 1 at all four (dK 1.74 to 1.78 times the reference's error), as "
         "FlashAttention-2's does, which takes nothing from its forward; the template's holds it, its step "
         "3191.1, 5845.1, 23957.3 and 45738.4 us, so a differentiated call trains on the template")),
 }
@@ -948,11 +949,11 @@ On an H100 and an A100 an fp32 call's: up to 1024 tokens, a training step's atte
 On an RTX PRO 6000 a bf16 call's: 1 x 4096 and 2 x 8192, widths 64, 128 and 256, 32 query heads over 8,
 causal and full (M-NA-39b-g4, its 1 x 4096 d64 causal call retained from M-NA-35-prefillb-g4's sampled
 check), parted by width (`CallKind.widths`): the fastest qualified forward infers, FlashAttention-2's at 64
-and 256 wide (1.15 to 1.95 times faster than the template's), cuDNN's at 128 (1.022 to 1.025 times faster
-than FlashAttention-2's by median); every reference's training fails check 1 or does not compile at every
-cell run, the template's holds it, so a differentiated call trains on the template ('flash_inference',
-'cudnn_inference'), its training's qualified timing at 64 and 128 wide, by default at 256, where no arm's
-training holds a qualified timing."""
+and 256 wide (its time 0.512 to 0.873 of the template's), cuDNN's at 128 (its median time 0.9753 to 0.9781 of
+FlashAttention-2's, 2.2 to 2.5% less); every reference's training fails check 1, does not compile or plans
+past 40 GiB at every cell run, the template's holds it, so a differentiated call trains on the template
+('flash_inference', 'cudnn_inference'), its training's qualified timing at 64 and 128 wide, by default at
+256, where no arm's training holds a qualified timing."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
 """Attention's declared cells (bible §4, owner 10-25; `Op.declared`), by (device generation, kind of call)
