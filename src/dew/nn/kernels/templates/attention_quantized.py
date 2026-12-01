@@ -20,10 +20,9 @@ import jax.numpy as jnp
 from dew._cache import unintercepted
 from dew._facts import traced_fact
 from dew.nn.derivatives import KernelGlue, contracted, declared_derivative, with_gradients_formed
-from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import attention_route
 from dew.nn.kernels.templates.attention import Hooks, KeySpans, Kind, dense, score_modded
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import FieldHook, Hook, Side
 from dew.nn.precision import float32_einsum, products_quantized
 
 
@@ -95,10 +94,10 @@ def codes(x: jax.Array, axis: int) -> tuple[jax.Array, jax.Array]:
 
 
 @dataclasses.dataclass(frozen=True)
-class Scaled(tuning.FieldHook):
+class Scaled(FieldHook):
     """A quantized model's logits as a score hook: the products of the query's and keys' codes times each
     query's and key's scale (a `Kind.QUERY` and a `Kind.KEY` parameter), then `score_mod` and its own
-    parameters (a softcap's, a bias's) on them: equal for equal inner hooks (`tuning.FieldHook`)."""
+    parameters (a softcap's, a bias's) on them: equal for equal inner hooks (`FieldHook`)."""
 
     score_mod: Callable | None = None
 

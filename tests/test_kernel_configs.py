@@ -32,7 +32,6 @@ from dew.nn.kernels import (
     generation,
     grouped_matmul,
     grouped_quantized,
-    recurrence,
     tuning,
 )
 from dew.nn.kernels.templates import assembled, bundles, copies, report, resources, swizzling
@@ -69,7 +68,7 @@ def test_a_trace_finds_each_of_the_rules_launches(module):
     """The rule's forward and backward, traced (`tuning.seen`): each of its kernels is a launch; the
     gated delta rule's eight and the recurrence template's decay prefix, and Kimi delta attention's
     seven with the prefix and the memory kernels it shares."""
-    shared = {recurrence.ChunkLocalCumsum, *((fla_gdn.ChunkFwdH, fla_gdn.ChunkBwdDhu) if module is fla_kda
+    shared = {chunked_launch.ChunkLocalCumsum, *((fla_gdn.ChunkFwdH, fla_gdn.ChunkBwdDhu) if module is fla_kda
                                              else ())}
     assert {type(ba.op) for ba in rule_launches(module)} == shared | {
         type(op) for op in vars(module).values() if isinstance(op, chunked_launch._Launch)}
@@ -2302,7 +2301,7 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
 def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
     """Each arm of a decoder's q/k/v step on a GH200 (M-EM-70d: each projection apart on the template, their
     kernels joined, or side by side, `beside`, its input gradient three products chained through their fp32
-    output), priced as the walk prices each launch (`pricing.split_walk`, its output's store at its outputs'
+    output), priced as the walk prices each launch (`pricing.Walk.priced`, its output's store at its outputs'
     and read operands' bytes an element) at the template's 128 x 256 tile, the joined arm's copies at the
     memory's rate: side by side cheaper than joined where it ran faster (1 x 2048 rows of the 4B's and 8B's
     widths), dearer where it ran slower (4 x 3072 of the 8B's), as measured (0.613 against 0.744 ms, 0.545
@@ -2313,10 +2312,11 @@ def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
     step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)
 
     def launch(contraction: int, depth: int, width: int, stored: float) -> float:
-        walk = pricing.split_walk(tile, groups=1, rows=contraction, depth=depth, width=width,
-                                  itemsizes=(2, 2), stored=stored, multiprocessors=target.multiprocessors,
-                                  step_seconds=step,
-                                  bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
+        walk = pricing.gmm_walk(tile, pricing.family_of(tile, jnp.bfloat16), rows=depth, called=depth,
+                                width=width, depth=contraction, groups=None).priced(
+            operand_bytes=contraction * (depth + width) * 2, held=depth, width=width, stored=stored,
+            itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
+            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
         return walk.seconds(1) + target.launch_seconds
 
     def arms(rows: int, hidden: int, widths: tuple[int, ...]) -> dict[str, float]:
@@ -2339,10 +2339,10 @@ def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
 
 def test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype():
     """A decode step's 4096 x 4096 product on an H100 at the derived tile, as the launch prices its walk
-    (`MosaicGmm._contraction`, `pricing.walk_seconds`): its output stored at its dtype's bytes, a second
+    (`MosaicGmm._priced`, `SplitWalk.seconds`): its output stored at its dtype's bytes, a second
     fp32 output's and an fp32 residual its epilogue reads adding theirs, each the walk's store of `rows` x
     `width` elements at the memory's rate; and a kernel gradient split into fp32 partials stores its output
-    at the call's own bf16, half its fp32 partials' pass (`MosaicTgmm._walk`)."""
+    at the call's own bf16, half its fp32 partials' pass (`MosaicTgmm._priced`)."""
     s = jax.ShapeDtypeStruct
     with generation.assumed("sm90"):
         target = generation.gpu_target()
@@ -2361,10 +2361,16 @@ def test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype(
         two = launch.bind(tokens, kernel, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
                           dense=True, hooks=Hooks(epilogue=lambda acc: (acc, acc),
                                                   out_dtypes=("bfloat16", "float32")))
-        priced = {name: launch._contraction(ba, tile, target) for name, ba in
+        priced = {name: launch._priced(ba, tile, target) for name, ba in
                   (("plain", plain), ("added", added), ("two", two))}
-        assert [priced[name]["stored"] for name in ("plain", "added", "two")] == [2, 6, 6]
-        seconds = {name: pricing.walk_seconds(tile, contraction) for name, contraction in priced.items()}
+        # Its output's store at 2 bytes an element; 6 with an fp32 residual read, or a second fp32 output:
+        # each walk's stored steps its held elements' bytes over the device's bandwidth and step, its held
+        # elements its partials' (4 bytes an element, `SplitWalk.passes`, the same rows and width).
+        def stored_bytes(walk) -> float:
+            return 4 * walk.stored / walk.passes
+
+        assert [round(stored_bytes(priced[name]), 9) for name in ("plain", "added", "two")] == [2, 6, 6]
+        seconds = {name: walk.seconds(tile.splits) for name, walk in priced.items()}
         assert seconds["plain"] < seconds["added"] == seconds["two"]
 
         gradient = grouped_matmul.MosaicTgmm()
@@ -2372,7 +2378,7 @@ def test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype(
                            out_dtype="bfloat16", interpret=False, dense=True)
         unsplit = gradient.derived(ba, target)
         # The split's output stored as the unsplit call's (bf16), its fp32 partials' passes apart.
-        walks = {count: gradient._walk(ba, dataclasses.replace(unsplit, splits=count), target)
+        walks = {count: gradient._priced(ba, dataclasses.replace(unsplit, splits=count), target)
                  for count in (1, 4)}
         assert walks[4].stored == walks[1].stored
         assert walks[4].stored * 2 == walks[4].passes

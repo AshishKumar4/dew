@@ -21,7 +21,14 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew.nn.kernels.templates import assembled
-from dew.telemetry.instrumentation import LAUNCH, MODEL_FLOPS, call_weights, counted_trips, custom_call_kind
+from dew.telemetry.instrumentation import (
+    BOUNDED,
+    LAUNCH,
+    MODEL_FLOPS,
+    call_weights,
+    counted_trips,
+    custom_call_kind,
+)
 
 Typed = tuple[tuple[int, ...], str]
 """An array as a kernel call reads or returns it: its shape and its element type."""
@@ -52,6 +59,9 @@ class KernelCall:
     """The arrays the call reads and those it returns (`typed`), each as its shape and element type, as its
     program reads them: a device's shard's where the call runs per shard (within a `shard_map`), the whole
     array's otherwise; what a device's call is, operand for operand and result for result."""
+    bounded: bool = False
+    """Whether a Pallas kernel declares the work it states the most its data takes, not its count
+    (`instrumentation.BOUNDED`, its launch's `bounded`: a grouped GEMM's)."""
     caller: str | None = None
     """The launch that traced a Mosaic GPU kernel, as its call's caller states it (`report.launch_metadata`),
     beside its name, or an FFI kernel, as its call's frontend attribute states it (`instrumentation.LAUNCH`);
@@ -400,11 +410,12 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
         # A call whose location names no kernel is named by its kernel's hash, apart from every other.
         return KernelCall(kind, named[0] if named else hashed, ir.StringAttr(config["module"]).value_bytes,
                           hashed, stated.get("flops"), named[1] if named else None, _model_flops(attributes),
-                          caller=caller)
+                          bounded=_frontend(attributes).get(BOUNDED) == "1", caller=caller)
     if kind == "mosaic_tpu":
         config = json.loads(ir.StringAttr(attributes["backend_config"]).value)["custom_call_config"]
         return KernelCall(kind, ir.StringAttr(attributes["kernel_name"]).value, config["body"].encode(), "",
-                          config.get("cost_estimate", {}).get("flops"), None, _model_flops(attributes))
+                          config.get("cost_estimate", {}).get("flops"), None, _model_flops(attributes),
+                          bounded=_frontend(attributes).get(BOUNDED) == "1")
     # Another's (an FFI kernel's) launch its frontend attribute's (`instrumentation.LAUNCH`).
     return KernelCall(kind, target, b"", "", None, caller=_frontend(attributes).get(LAUNCH))
 

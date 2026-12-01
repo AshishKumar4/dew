@@ -70,9 +70,10 @@ def test_a_packed_flow_takes_its_packed_experts_and_the_templates_attention_in_e
                                                                                            monkeypatch):
     """The packed experts' flow (a user's sinks flow) takes, in each of its programs on an A100 and an
     H100, whose kernels claim both, its experts' NVFP4 products and its attention off the reference path,
-    each independently of the other (row 14329); named onto the reference path for either, it holds
-    neither (`model_flows.held_routes`, train 1537's review: the flow's attention named back onto the
-    reference path passed)."""
+    each independently of the other (row 14329); named onto the reference path for either, or for every
+    route it is for, its prepare refuses it (`model_flows.held_pins`, train 1537's review: the flow's
+    attention named back onto the reference path passed; train 1539's, F2: a flow so named was recorded
+    portable and skipped before the refusal)."""
     flow = model_flows.flow_named("sinks, a user's")
     assert isinstance(flow, model_flows.Flow) and flow.packed
     monkeypatch.setenv("XLA_FLAGS", model_flows.flow_flags(flow))
@@ -88,12 +89,14 @@ def test_a_packed_flow_takes_its_packed_experts_and_the_templates_attention_in_e
             for choice in ("attention", "nvfp4"):
                 assert choice in claimed[kind] and taken[choice] - generic[choice], (target, kind, taken)
         reference = model_flows.reference_kernels()
+        every = {choice: reference[choice] for choices in flow.native.values() for choice in choices}
         for side in ({"attention": reference["attention"], "decode": reference["decode"]},
-                     {"nvfp4": reference["nvfp4"]}):
+                     {"nvfp4": reference["nvfp4"]}, every):
             named = dataclasses.replace(flow, chosen={kind: {**flow.chosen.get(kind, {}), **side}
                                                       for kind in flow.kinds})
+            # Refused at its prepare's admission, before one finding no native claim records it portable.
             with pytest.raises(model_flows.Unreached):
-                model_flows.held_routes(named, found, target)
+                model_flows.prepare(named, "train")
 
 
 def test_a_training_step_on_the_templates_plain_jax_mainloop_does_not_reach_its_route(monkeypatch):
@@ -230,7 +233,8 @@ def test_a_flow_holds_in_a_process_of_its_variant_alone(lane):
     assert ran.returncode == 0, ran.output[-3000:]
 
 
-def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_its_nodes_gpu(store,
+@pytest.mark.parametrize("kind", model_flows.flow_named("dense fp32").kinds)
+def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_its_nodes_gpu(kind, store,
                                                                                           monkeypatch):
     """A GPU part's prepare as its node's CPU runs it (`DEW_TIER_PREPARE=1`): a flow prepared in a process
     of its own (`model_flows.prepared_apart`) over the node's serialized topology (here a compile-only
@@ -238,7 +242,8 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
     and its truths' programs compiled into the tier's store, and what it took reported. The dense fp32
     decoder's flow, the cheapest of two kinds to prepare: with the selective scan's this test took 120 s on
     CI at main 4f7110c66 and 117 s at 84cba23c0, against a 120 s group target (row 9709); prepared apart
-    on armada, the dense fp32 flow took 77 s and the selective scan's 152."""
+    on armada, the dense fp32 flow took 77 s and the selective scan's 152. Each of the flow's programs is a
+    prepare of its own (`model_flows.prepare`; train 1543's review, F1: its decode loop's went unchecked)."""
 
 
     topology = node_topology(store / "topology.bin")
@@ -248,12 +253,11 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
     flow = model_flows.flow_named("dense fp32")
     # A prepare's flag set for the prepare alone: left set, the suite reads this test's failed assertions
     # below as a prepare's and reports them skipped (tests/conftest.py's report hook; a review of 353a09053).
-    # The flow's training step, each of its programs a prepare of its own (`model_flows.prepare`).
     with monkeypatch.context() as preparing:
         preparing.setenv(tier_wire.PREPARE, "1")
-        took = model_flows.prepared_apart(flow, "train")
+        took = model_flows.prepared_apart(flow, kind)
     assert not tier_wire.preparing()
-    store = model_flows.store_of(flow, "train")
+    store = model_flows.store_of(flow, kind)
     assert took is not None and took["written_bytes"] > 0 and took["seconds"] > 0
     assert (store / "dew.programs").is_file() and (store / "reference.programs").is_file()
     assert (store.parent / model_flows.PARAMS).is_file()
@@ -277,13 +281,15 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
     assert all(": truth " in label or ": terms " in label for label in labels[len(named):]), labels
 
 
-def test_a_flows_prepare_leaves_a_convolution_to_its_run_and_says_so(store, monkeypatch):
+@pytest.mark.parametrize("kind", model_flows.flow_named("UNet denoiser fp32").kinds)
+def test_a_flows_prepare_leaves_a_convolution_to_its_run_and_says_so(kind, store, monkeypatch):
     """A flow whose programs hold convolutions (the UNet denoiser's), prepared over a compile-only A100's
     topology, prepares none of them: a convolution compiled without its GPU leaves its algorithm to run
     time (`report.CompiledOnDevice`), so its store names each program its run compiles on its GPU by the
     refusal's reason (`model_flows.ON_DEVICE`) and holds none of them, its truths compiled all the same;
     its run names each in the run's summary as its prepare declared (`truths_ahead.AT_RUN`), as an at-run
-    site's truths are (row 8636)."""
+    site's truths are (row 8636). Each of its programs is a prepare of its own (`model_flows.prepare`; train
+    1543's review, F1: its forward's went unchecked)."""
 
 
     topology = node_topology(store / "topology.bin")
@@ -292,15 +298,14 @@ def test_a_flows_prepare_leaves_a_convolution_to_its_run_and_says_so(store, monk
     monkeypatch.setenv(tier_wire.PREPARE, "1")
     monkeypatch.setenv(tier_wire.UNIT, "a UNet's unit")
     flow = model_flows.flow_named("UNet denoiser fp32")
-    # Its training step, each of its programs a prepare of its own (`model_flows.prepare`).
-    assert model_flows.prepared_apart(flow, "train") is not None
-    held = model_flows.store_of(flow, "train")
+    assert model_flows.prepared_apart(flow, kind) is not None
+    held = model_flows.store_of(flow, kind)
     on_device = json.loads((held / model_flows.ON_DEVICE).read_text())["programs"]
-    assert sorted(on_device) == ["train dew", "train reference"]
+    assert sorted(on_device) == [f"{kind} dew", f"{kind} reference"]
     assert all("convolution compiled without its GPU" in why for why in on_device.values())
     assert not (held / "dew.programs").exists() and not (held / "reference.programs").exists()
     assert len(list((held / "truths").iterdir())) == 1
-    assert sorted(model_flows.loaded(flow, "train")) == sorted(on_device)
+    assert sorted(model_flows.loaded(flow, kind)) == sorted(on_device)
     named = json.loads((held / "truths" / AT_RUN).read_text())["reasons"]
     assert sorted(reason["error"] for reason in named) == sorted(
         f"{flow.name} {name}: {why}" for name, why in on_device.items())
@@ -322,6 +327,33 @@ def _site(salt: int = 5461):
         return jnp.dot(*narrow)
 
     return dew, reference, draw
+
+
+def test_a_flow_is_skipped_only_where_every_kind_published_and_none_claims(store, monkeypatch):
+    """A flow for native choices is skipped on a GPU where every one of its kinds' prepares published what
+    its own compile claims there and none claims one (`model_flows.unclaimed`): not while a kind has yet to
+    publish, not where one kind claims (its other kinds run beside it, the flow whole), and a record another
+    GPU wrote is refused (train 1549's review, F3: a kind claiming nothing compiled its others' arms again
+    to read their claims)."""
+    monkeypatch.setenv(tier_wire.TRUTHS, str(store))
+    flow = next(flow for flow in model_flows.FLOWS if any(flow.native.values()) and len(flow.kinds) > 1)
+    first, *others = flow.kinds
+
+    def published(kind: str, claimed: list[str], target: str = "sm90") -> None:
+        directory = model_flows.store_of(flow, kind)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / model_flows.CLAIMS).write_text(json.dumps(
+            {"stamp": model_flows.stamp(), "target": target, "claimed": claimed}))
+
+    published(first, [])
+    assert not model_flows.unclaimed(flow, "sm90")
+    for kind in others:
+        published(kind, [])
+    assert model_flows.unclaimed(flow, "sm90")
+    published(others[0], sorted(next(choices for choices in flow.native.values() if choices)))
+    assert not model_flows.unclaimed(flow, "sm90")
+    with pytest.raises(ValueError):
+        model_flows.unclaimed(flow, "sm100")
 
 
 def test_a_prepared_site_judges_as_one_that_computes_its_truth_and_refuses_a_missing_or_stale_one(tmp_path):

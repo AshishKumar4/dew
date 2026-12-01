@@ -119,6 +119,7 @@ from arm_arithmetic import ahead_on_the_host
 from flax import linen as nn
 from interop_support import (
     assert_decodes_as_it_scores,
+    assert_same_stored_tensors,
     fixture_ids,
     respelled,
     transformers_arms,
@@ -921,14 +922,12 @@ def test_nemotron_h_fused_experts_export_the_source_layout(name, tmp_path):
     save_file(packed, source / "model.safetensors")
     loaded = Pretrained.load(source, dtype="float32")
     expected = Pretrained.load(FIXTURES / name, dtype="float32")
+    held = flat_tree(loaded.variables)
     for path, tensor in flat_tree(expected.variables).items():
-        np.testing.assert_array_equal(tensor, flat_tree(loaded.variables)[path])
+        np.testing.assert_array_equal(tensor, held[path])
     destination = tmp_path / "export"
     loaded.save(destination)
-    exported = load_shards(destination)
-    assert exported.keys() == packed.keys()
-    for key, tensor in packed.items():
-        np.testing.assert_array_equal(tensor, exported[key])
+    assert_same_stored_tensors(load_shards(destination), packed)
     theirs, truth = transformers_arms(transformers_model(FIXTURES / name), causal_logits)
     assert_as_exact(lambda ids: loaded.model.apply(loaded.variables, ids), theirs,
                     fixture_ids(FIXTURES / name), f"{name} packed logits", seeds=HYBRID_SEEDS, truth_fn=truth)
@@ -947,10 +946,7 @@ def test_nemotron_h_export_preserves_the_source_config_weights_and_logits(name, 
     destination = tmp_path / "nemotron-h"
     loaded.save(destination)
     assert json.loads((destination / "config.json").read_text()) == fixture_config(name)
-    source, exported = load_shards(directory), load_shards(destination)
-    assert source.keys() == exported.keys()
-    for name, tensor in source.items():
-        np.testing.assert_array_equal(tensor, exported[name])
+    assert_same_stored_tensors(load_shards(destination), load_shards(directory))
     restored = Pretrained.load(destination, dtype="float32")
     ids = np.load(directory / "input_ids.npy")
     np.testing.assert_array_equal(loaded.model.apply(loaded.variables, ids),

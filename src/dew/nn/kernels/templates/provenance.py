@@ -44,7 +44,7 @@ def indexed(jaxpr, elementwise: frozenset) -> frozenset:
     """The arrays of a kernel's body (`jaxpr`, its nested bodies' too) its threads' places and constants alone
     decide: an `iota`'s, a scalar's or a constant's broadcast, and the `elementwise` operations over those and
     scalars (a causal mask's coordinates and its comparisons with a row's bound), which ptxas holds as each
-    register's constant beside a thread's few lane terms, no array of registers (`emission._words`)."""
+    register's constant beside a thread's few lane terms, no array of registers (`liveness.words`)."""
     held: set = set()
     for equation in programs.equations(jaxpr):
         primitive = equation.primitive

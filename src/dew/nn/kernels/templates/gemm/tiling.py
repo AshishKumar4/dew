@@ -4,13 +4,16 @@ kernels' names, which a tile's producer registers are kept by. Light at import: 
 type (a selector's launch, `grouped_matmul`) reads no toolkit module until a tile is made."""
 
 import dataclasses
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 from jax import numpy as jnp
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import base, resources, stores
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates import mosaic
 
 GMM = "dew_gmm"
 """The name of a product's kernel (`gmm`), its producer's registers `Tiles.producers`' by it."""
@@ -37,7 +40,7 @@ class Tiles:
     a multiprocessor runs at once (`programs`, at most its family's, `mosaic.Family.programs`), each in its
     share of the multiprocessor's shared memory (`resources.program_shared`); and the slices a kernel
     gradient's contraction splits into (`splits`, `tgmm`: each group's rows in that many runs of whole steps,
-    each run's fp32 partial summed after), where its output tiles underfill a wave (`pricing.split_count`);
+    each run's fp32 partial summed after), where its output tiles underfill a wave (`pricing.best_splits`);
     and whether a dense product runs swapped (`swapped`, CUTLASS's and cuBLAS's swap of A and B): its matrix
     the MMA's rows and the call's rows its columns, `block_m` then the matrix's and `block_n` the call's
     rows, where those are fewer than a role's (`grouped_matmul.MosaicGmm.derived`); and whether its two
@@ -191,6 +194,29 @@ class TilesTemplate(base.Template[Tiles]):
 
     def candidate(self, ba, config: Tiles, target) -> bool:
         raise NotImplementedError
+
+    def _plain_family(self, ba, config: Tiles, target, blocks) -> "mosaic.Family | None":
+        """The family a one-pass tile of a plain GEMM-family launch (`MosaicSyrk`, `MosaicLinearCE`) runs on,
+        where it admits `config`: not refused on `target` (`report.refused`), its named bundle among the
+        target's for the operand dtype, within its family's cluster and pair rule (`mosaic_gpu.pair_takes`),
+        unsplit, no ping-pong or swap, a pair's product never interpreted, and its stream blocks
+        (`blocks(family)`) granular (`pricing.granular_tile`); None elsewhere."""
+        from dew.nn.kernels.templates import bundles, report
+
+        from . import mosaic_gpu, pricing
+
+        dtype = self._operand_dtype(ba)
+        if report.refused(self, ba, config, target):
+            return None
+        groups = bundles.groups(target.generation, dtype, stated=True, tpu=generation.tpu(target))
+        family = next((each for group in groups for each in group if each.name == config.family), None)
+        if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
+                or config.splits != 1 or config.pingpong or config.swapped
+                or (family.pairs_product and ba.arguments["interpret"])):
+            return None
+        granular = pricing.granular_tile(family, config, dtype, target=target,
+                                         stream_blocks=lambda: blocks(family))
+        return family if granular else None
 
     def launch_of(self, ba, config: Tiles, target=None) -> resources.Launch:
         raise NotImplementedError

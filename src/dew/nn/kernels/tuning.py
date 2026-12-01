@@ -86,6 +86,7 @@ from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 
 from . import generation
 from .templates import assembled, report
+from .templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
 
@@ -571,13 +572,6 @@ _TRACED: dict[Hashable, tuple[tuple[weakref.ref, ...], str | None]] = {}
 callables' identities (`_held_key`), beside weak references to those callables: an entry leaves with the
 first of them collected, and a lookup whose references no longer reach its callables (an identity a new
 object took) is none."""
-
-
-class FieldHook:
-    """A hook whose call reads its class's code and its frozen dataclass fields alone, which its type
-    promises by subclassing this: one rebuilt each call with equal fields (a softcap's `Capped`) shares its
-    analysis by its class and fields (`_held_key`). Any other callable keys by its identity, whatever its
-    layout: a class's slots, constructor or init-only values may hold state its fields do not."""
 
 
 def _held_key(value, leaves: list, path: frozenset = frozenset()) -> Hashable:

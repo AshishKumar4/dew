@@ -450,6 +450,23 @@ def biases(key: str, *, default: bool) -> ConfigPart[CausalTransformer]:
     return ConfigPart(read, lambda model: {key: model.attention_bias}, keys=(key,))
 
 
+def full_heads(read: tuple[str, ...], written: str, default: int, *,
+               whole: bool = True) -> ConfigPart[CausalTransformer]:
+    """A classic decoder's query heads, read from the first of the keys `read` its config states (`default`
+    where none) and written under `written`, each head its own key/value head, as wide as the residual over
+    their count: refused where the residual does not divide into whole heads (`whole`: GPT-2's and BLOOM's
+    references), else floored, as OPT's reference floors it."""
+    def heads(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
+        used.update(read)
+        count = _records.integer(next((hf_config[key] for key in read if key in hf_config), default), written)
+        hidden = _records.integer(record['emb_features'], 'hidden_size')
+        if whole and hidden % count:
+            refuse(f'hidden_size/{written}', 'the hidden width must divide into whole attention heads')
+        record.update(num_heads=count, num_kv_heads=count, head_dim=hidden // count)
+        return record
+    return ConfigPart(heads, lambda model: {written: model.num_heads})
+
+
 def four_wide(key: str) -> ConfigPart[CausalTransformer]:
     """The MLP's width under `key`, four times the model's where the config states none (GPT-2's `n_inner`,
     Falcon's `ffn_hidden_size`), both ways."""

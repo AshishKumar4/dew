@@ -27,6 +27,7 @@ from reference_error import assert_as_exact, equations, with_gradients
 
 from dew.nn.kernels import (
     gemm,
+    gemm_route,
     generation,
     grouped_cutlass,
     grouped_launch,
@@ -232,8 +233,7 @@ def test_an_expert_projection_runs_the_implementation_chosen_for_it_on_the_cpu(g
 
     with generation.assumed(generation_name), generation.chosen(grouped_matmul=implementation):
         operands_ = (jnp.asarray(x, jnp.bfloat16), jnp.asarray(w, jnp.float32))
-        # Mosaic's interpreter's ordered callbacks run eagerly: a jitted `linear_call` cannot carry them.
-        y, dx, dw = (products if implementation == "mosaic" else jax.jit(products))(*operands_)
+        y, dx, dw = jax.jit(products)(*operands_)
     assert (y.dtype, dx.dtype, dw.dtype) == (jnp.bfloat16, jnp.bfloat16, jnp.float32)
     routed(y, group, forward_products(x[:sum(sizes)], w, sizes), BFLOAT16, "y")
     routed(dx, group, input_gradient_products(dy[:sum(sizes)], w, sizes), BFLOAT16, "dx")
@@ -595,8 +595,8 @@ def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain
                for d, m in zip(cotangents, (first, second), strict=True))
     for generation_name in ("sm90", "sm80"):
         with generation.assumed(generation_name):
-            assert gemm._keeps_launch(cotangents[1], second, sizes, gemm._added, (prior,), (jnp.bfloat16,),
-                                      (jnp.bfloat16,), options), generation_name
+            assert gemm_route._keeps_launch(cotangents[1], second, sizes, gemm._added, (prior,),
+                                            (jnp.bfloat16,), (jnp.bfloat16,), options), generation_name
         # Interpreted on the host's CPU, whatever GPU it has (row 7130).
         with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
               jax.default_device(jax.devices("cpu")[0])):
@@ -701,7 +701,6 @@ def test_a_gpu_no_one_measured_runs_the_tiles_its_facts_give_exactly(unseen):
                                                              precision="default",
                                                              interpret_on_cpu=True))(x, w, dy)
 
-    # Eagerly: the Mosaic interpreter's ordered callbacks are not a jitted `linear_call`'s to carry.
     with tuning.seen() as launches:
         assert_as_exact(through_mosaic, jax.jit(with_gradients(projection())), ragged_draw,
                         f"unseen {unseen}", seeds=SEEDS, truth_fn=with_gradients(projection(jnp.float64)))
@@ -730,7 +729,6 @@ def test_a_frozen_matrix_forms_no_kernel_gradient():
             return with_gradients(frozen(lambda x, w: gemm.gemm(x, w, group_sizes, out_dtype=jnp.bfloat16,
                                                                     interpret_on_cpu=True)))(x, w, dy)
 
-    # Eagerly: the Mosaic interpreter's ordered callbacks are not a jitted `linear_call`'s to carry.
     assert_as_exact(through_mosaic, jax.jit(with_gradients(projection())), ragged_draw, "frozen matrix",
                     seeds=SEEDS, truth_fn=with_gradients(projection(jnp.float64)))
 
@@ -886,7 +884,7 @@ def test_a_row_scales_gradient_reads_the_accumulator_summed_at_its_own_width(ker
 
 def test_a_kernel_gradient_of_no_rows_on_a_hopper_is_its_groups_zeros():
     """A kernel gradient contracting no rows on an H100 (a step whose experts received no tokens): its
-    selection derives no split of an empty contraction (`pricing.split_count`, which took the least of
+    selection derives no split of an empty contraction (`pricing.best_splits`, which took the least of
     no counts) and the gradient is its group's zero block."""
     lhs, rhs = jnp.ones((0, 128), jnp.bfloat16), jnp.ones((0, 128), jnp.bfloat16)
     with generation.assumed("sm90"):
@@ -1269,7 +1267,6 @@ def test_a_blackwells_projection_and_its_gradients_hold_check_1(sizes, out):
                                                      precision=precision, interpret_on_cpu=True))(x, w, dy)
 
     with generation.assumed("sm100"):
-        # Mosaic's interpreter's ordered callbacks run eagerly: a jitted `linear_call` cannot carry them.
         assert_as_exact(on_the_template, jax.jit(with_gradients(on_xla())), draw, f"sm100 {sizes} into {out}",
                         seeds=SEEDS, truth_fn=with_gradients(on_xla(jnp.float64)))
 
@@ -1319,8 +1316,8 @@ def test_mosaic_completed_starts_unstarted_gathered_b200_producer():
 
 
 def test_mosaic_tgmm_split_pricing_preserves_final_output_dtype():
-    """`MosaicTgmm._contraction` and `_walk` price split walks using each bound call's final `out_dtype`
-    rather than fp32 partials' width (rows 8296, 11888, 11947)."""
+    """`MosaicTgmm._priced` prices split walks using each bound call's final `out_dtype` rather than fp32
+    partials' width (rows 8296, 11888, 11947)."""
     launch = grouped_matmul.MosaicTgmm()
     target = generation.gpu_target("sm90")
     ba_bf16 = launch.bind(jax.ShapeDtypeStruct((8192, 128), jnp.bfloat16),
@@ -1334,12 +1331,12 @@ def test_mosaic_tgmm_split_pricing_preserves_final_output_dtype():
     split_tile = tiling.Tiles(64, 128, 64, 3, 1, warpgroups=1, family="wgmma", splits=2)
     with generation.assumed("sm90"):
         assert launch.legal(ba_bf16, split_tile, target) and launch.legal(ba_fp32, split_tile, target)
-        assert launch._contraction(ba_bf16, split_tile, target)["stored"] == 2
-        assert launch._contraction(ba_fp32, split_tile, target)["stored"] == 4
-        w_bf16 = launch._walk(ba_bf16, split_tile, target)
-        w_fp32 = launch._walk(ba_fp32, split_tile, target)
-        w_partials = launch._walk(launch._partials(ba_bf16), split_tile, target)
+        w_bf16 = launch._priced(ba_bf16, split_tile, target)
+        w_fp32 = launch._priced(ba_fp32, split_tile, target)
+        w_partials = launch._priced(launch._partials(ba_bf16), split_tile, target)
         assert w_bf16 is not None and w_fp32 is not None and w_partials is not None
+        # Its output's store at its own dtype's bytes, 2 and 4 an element: its partials' 4 (`passes`).
+        assert [round(4 * walk.stored / walk.passes, 9) for walk in (w_bf16, w_fp32)] == [2, 4]
         assert w_bf16.stored < w_fp32.stored and w_bf16.stored < w_partials.stored
         assert w_bf16.seconds(split_tile.splits) < w_fp32.seconds(split_tile.splits)
 

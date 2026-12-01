@@ -15,7 +15,8 @@ from dew.nn.sharding import grouped_heads, manual_map, varying
 
 from . import generation, recurrence
 from .generation import INHERENT, Choice
-from .recurrence_chunk import _VARYING, CHUNK_SIZE, Chunk, _per_product, chunk
+from .recurrence import CHUNK_SIZE
+from .recurrence_chunk import _VARYING, Chunk, _per_product, chunk
 from .selection import Kernel, Op, Requirement, select
 from .templates import scan as block_scan
 

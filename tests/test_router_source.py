@@ -60,15 +60,10 @@ def margins(logits: np.ndarray, bias: np.ndarray, config: dict) -> np.ndarray:
     selection = scores + bias.astype(np.float64)
     groups = selection.reshape(len(selection), config["num_expert_group"], -1)
     grouped = np.sort(groups, -1)[..., -2:].sum(-1) if config["bias"] else groups.max(-1)
-    ranked = -np.sort(-grouped, -1)
-    gaps = [np.full(len(selection), np.inf)]
-    if config["topk_group"] < config["num_expert_group"]:
-        gaps.append(ranked[:, config["topk_group"] - 1] - ranked[:, config["topk_group"]])
     kept = np.argsort(-grouped, -1)[:, :config["topk_group"]]
     within = np.take_along_axis(groups, kept[..., None], 1).reshape(len(selection), -1)
-    ordered = -np.sort(-within, -1)
-    gaps.append(ordered[:, config["topk"] - 1] - ordered[:, config["topk"]])
-    return np.min(gaps, 0)
+    return np.minimum(selection_margins.top_margin(grouped, config["topk_group"], relative=False),
+                      selection_margins.top_margin(within, config["topk"], relative=False))
 
 
 def drawing(case: str):

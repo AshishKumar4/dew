@@ -1241,45 +1241,37 @@ def test_chunked_moments_handles_narrow_float16_and_bfloat16_inputs(dtype, mode)
     """Same-dtype float16 and bfloat16 inputs work in weighted, masked, and covariance chunked moments in
     both walk and merge modes, returning the input floating dtype and matching float64 truth (Check 1)."""
     from dew.algebra import moments
+    shape = (2, 16)  # Four tiles; two independent rows also check the last-axis reduction.
+
+    def same_dtype(out, _):
+        assert all(value.dtype == jnp.dtype(dtype) for value in jax.tree.leaves(out))
 
     def draw_weighted(seed):
         rng = np.random.default_rng([9041, seed])
-        return ((10.0 + rng.standard_normal((4, 32))).astype(dtype),
-                rng.uniform(0.25, 2.0, (4, 32)).astype(dtype))
+        return ((10.0 + rng.standard_normal(shape)).astype(dtype),
+                rng.uniform(0.25, 2.0, shape).astype(dtype))
 
     def draw_masked(seed):
         rng = np.random.default_rng([9042, seed])
-        mask = rng.random((4, 32)) > 0.25
+        mask = rng.random(shape) > 0.25
         mask[:, 0] = True
-        return (10.0 + rng.standard_normal((4, 32))).astype(dtype), mask
+        return (10.0 + rng.standard_normal(shape)).astype(dtype), mask
 
     def draw_cov(seed):
         rng = np.random.default_rng([9043, seed])
-        return ((10.0 + rng.standard_normal((4, 32))).astype(dtype),
-                (-5.0 + rng.standard_normal((4, 32))).astype(dtype),
-                rng.uniform(0.25, 2.0, (4, 32)).astype(dtype))
+        return ((10.0 + rng.standard_normal(shape)).astype(dtype),
+                (-5.0 + rng.standard_normal(shape)).astype(dtype),
+                rng.uniform(0.25, 2.0, shape).astype(dtype))
 
-    x0, w0 = draw_weighted(0)
-    mean_w, var_w = moments.chunked_moments(x0, w0, tile=8, mode=mode)
-    assert mean_w.dtype == jnp.dtype(dtype) and var_w.dtype == jnp.dtype(dtype)
-    assert_as_exact(
-        jax.jit(lambda x_, w_, kind=mode: moments.chunked_moments(x_, w_, tile=8, mode=kind)),
-        jax.jit(moments.weighted_moments), draw_weighted, f"narrow weighted {dtype} ({mode})", seeds=8)
-
-    xm0, m0 = draw_masked(0)
-    mean_m, var_m = moments.chunked_moments(xm0, m0, tile=8, mode=mode)
-    assert mean_m.dtype == jnp.dtype(dtype) and var_m.dtype == jnp.dtype(dtype)
-    assert_as_exact(
-        jax.jit(lambda x_, m_, kind=mode: moments.chunked_moments(x_, m_, tile=8, mode=kind)),
-        jax.jit(moments.masked_moments), draw_masked, f"narrow masked {dtype} ({mode})", seeds=8)
-
-    xc0, yc0, wc0 = draw_cov(0)
-    mx_c, my_c, cov_c = moments.chunked_covariance(xc0, yc0, wc0, tile=8, mode=mode)
-    assert mx_c.dtype == jnp.dtype(dtype) and my_c.dtype == jnp.dtype(dtype)
-    assert cov_c.dtype == jnp.dtype(dtype)
-    assert_as_exact(
-        jax.jit(lambda x_, y_, w_, kind=mode: moments.chunked_covariance(x_, y_, w_, tile=8, mode=kind)),
-        jax.jit(moments.weighted_covariance), draw_cov, f"narrow cov {dtype} ({mode})", seeds=8)
+    weighted = functools.partial(moments.chunked_moments, tile=4, mode=mode)
+    covariance = functools.partial(moments.chunked_covariance, tile=4, mode=mode)
+    for name, run, reference, draw in (
+        ("weighted", weighted, moments.weighted_moments, draw_weighted),
+        ("masked", weighted, moments.masked_moments, draw_masked),
+        ("covariance", covariance, moments.weighted_covariance, draw_cov),
+    ):
+        assert_as_exact(jax.jit(run), jax.jit(reference), draw,
+                        f"narrow {name} {dtype} ({mode})", seeds=8, held=same_dtype)
 
 
 def test_direct_weighted_broadcast_keeps_marginal_shapes_and_counts_each_weight_once():
@@ -1382,7 +1374,12 @@ def test_weighted_moments_exclude_nonfinite_zero_weight_samples_without_losing_f
     np.testing.assert_array_equal(moved, [1.5, 3, 8])
 
 
-def _moment_weight_order(function, projection):
+@functools.cache
+def moment_weight_order(mode, tile, projection):
+    from dew.algebra import moments
+
+    function = moments.weighted_moments if mode == "direct" else functools.partial(
+        moments.chunked_moments, tile=tile, mode=mode)
     if projection is None:
         def forward(x, w, dw):
             return jax.jvp(lambda weights: function(x, weights), (w,), (dw,))
@@ -1396,14 +1393,9 @@ def _moment_weight_order(function, projection):
     return jax.jit(jax.grad(projected, argnums=1))
 
 
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize("tile", [1, 2])
-@pytest.mark.parametrize("projection", [None, 0, 1], ids=["weight-jvp", "mean-vjp", "variance-vjp"])
-def test_chunked_moments_preserves_zero_weight_derivatives(mode, tile, projection):
-    from dew.algebra import moments
-
-    run = _moment_weight_order(functools.partial(moments.chunked_moments, tile=tile, mode=mode), projection)
-    plain = _moment_weight_order(moments.weighted_moments, projection)
+def check_zero_weight(mode, tile, projection):
+    run = moment_weight_order(mode, tile, projection)
+    plain = moment_weight_order("direct", 1, projection)
     dw = jnp.ones((1, 2), jnp.float32)
     for x_vals, w_vals in (([0.0, 2.0], [1.0, 0.0]), ([10.0, 12.0], [1.0, 0.0]),
                            ([12.0, 10.0], [0.0, 1.0]), ([2.0 ** 70, 2.0 ** 70], [1.0, 0.0]),
@@ -1423,18 +1415,13 @@ def test_chunked_moments_preserves_zero_weight_derivatives(mode, tile, projectio
         np.testing.assert_array_equal(zero, x_zero if projection == 0 else x_zero ** 2)
 
 
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize("anchor", ["zero-prefix", "opposite-sign-jvp", "opposite-sign-vjp"])
-def test_chunked_moments_preserves_extreme_anchors(mode, anchor):
-    from dew.algebra import moments
-
-    run = _moment_weight_order(functools.partial(moments.chunked_moments, tile=1, mode=mode),
-                               None if anchor == "opposite-sign-jvp" else 1)
+def check_extreme_anchors(mode, anchor):
+    run = moment_weight_order(mode, 1, None if anchor == "opposite-sign-jvp" else 1)
     if anchor == "zero-prefix":
         x = jnp.asarray([[10.0, 20.0, 30.0]], jnp.float32)
         w = jnp.asarray([[0.0, 0.0, 1.0]], jnp.float32)
         dw = jnp.ones_like(w)
-        plain = _moment_weight_order(moments.weighted_moments, 1)
+        plain = moment_weight_order("direct", 1, 1)
         np.testing.assert_array_equal(run(x, w, dw), plain(x, w, dw))
         return
 
@@ -1498,20 +1485,20 @@ def test_chunked_covariance_preserves_zero_weight_derivatives_and_extreme_anchor
             assert float(mx[0]) == 0.0 and float(my[0]) == 0.0 and float(cov[0]) == float(big)
 
 
-def _moment_weight_jvp(mode, tile):
-    from dew.algebra import moments
-
-    @jax.jit
-    def directed(x, w, dw):
-        return jax.jvp(lambda weights: moments.chunked_moments(x, weights, tile=tile, mode=mode), (w,), (dw,))
-
-    return directed
-
-
 @pytest.mark.parametrize("mode", ["walk", "merge"])
 @pytest.mark.parametrize("tile", [1, 2])
-def test_chunked_moments_preserves_scaled_tangent_under_large_total_weight(mode, tile):
-    directed = _moment_weight_jvp(mode, tile)
+def test_chunked_moments_keep_weight_derivatives_at_the_range_edges(mode, tile):
+    for projection in (None, 0, 1):
+        check_zero_weight(mode, tile, projection)
+    if tile == 1:
+        for anchor in ("zero-prefix", "opposite-sign-jvp", "opposite-sign-vjp"):
+            check_extreme_anchors(mode, anchor)
+    directed = moment_weight_order(mode, tile, None)
+    check_scaled_tangents(directed)
+    check_balanced_quotients(directed)
+
+
+def check_scaled_tangents(directed):
 
     x_u = jnp.asarray([[0.0, np.float32(2.0 ** -60)]], jnp.float32)
     w_u = jnp.asarray([[0.0, np.float32(2.0 ** 100)]], jnp.float32)
@@ -1546,7 +1533,7 @@ def test_chunked_moments_preserves_scaled_tangent_under_large_total_weight(mode,
 
 @pytest.mark.parametrize("mode", ["walk", "merge"])
 def test_a_minimum_normal_weight_keeps_zero_moment_tangents(mode):
-    directed = _moment_weight_jvp(mode, 1)
+    directed = moment_weight_order(mode, 1, None)
 
     x_z = jnp.asarray([[0.0]], jnp.float32)
     w_z = jnp.asarray([[np.finfo(np.float32).tiny]], jnp.float32)
@@ -1665,10 +1652,7 @@ def test_chunked_covariance_keeps_weight_cotangents_finite(mode, tile):
     assert float(gw_cw[0, 0]) == float(np.float32(2.0 ** -120)) and float(gw_cw[0, 1]) == 0.0
 
 
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize("tile", [1, 2])
-def test_chunked_moments_balanced_quotient_direction_jvp(mode, tile):
-    directed = _moment_weight_jvp(mode, tile)
+def check_balanced_quotients(directed):
 
     x_jvp = jnp.asarray([[1.0, 0.0]], jnp.float32)
     w_lo = jnp.asarray([[0.0, np.float32(1.5 * 2.0 ** -100)]], jnp.float32)
@@ -1837,29 +1821,28 @@ def test_chunked_covariance_retains_small_value_tangent(mode):
 
 
 @pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize("inner", ["weight", "value"])
-def test_a_stationary_weight_direction_cannot_erase_another_samples_tangent(mode, inner):
+def test_a_stationary_weight_direction_cannot_erase_another_samples_tangent(mode):
     from dew.algebra import moments
 
-    x = jnp.asarray([[-1.0, 1.0, 0.0]], jnp.float32)
-    w = jnp.asarray([[0.5, 0.5, 0.0]], jnp.float32)
-    dw = jnp.asarray([[2.0 ** 125, 0.0, 2.0 ** -40]], jnp.float32)
+    @jax.jit
+    def orders(x, w, dw):
+        def variance(x, w):
+            return moments.chunked_moments(x, w, tile=1, mode=mode)[1]
 
-    def variance(x, w):
-        return moments.chunked_moments(x, w, tile=1, mode=mode)[1]
-
-    if inner == "weight":
-        def directed(x):
+        def along_weights(x):
             return jax.jvp(lambda q: variance(x, q), (w,), (dw,))[1]
 
-        first, second = jax.jvp(directed, (x,), (x,))
-        np.testing.assert_array_equal(first, [-2.0 ** -40])
-    else:
-        def directed(w):
+        def along_values(w):
             return jax.jvp(lambda v: variance(v, w), (x,), (x,))[1]
 
-        _, second = jax.jvp(directed, (w,), (dw,))
-    np.testing.assert_array_equal(second, [-2.0 ** -39])
+        first, wx = jax.jvp(along_weights, (x,), (x,))
+        _, xw = jax.jvp(along_values, (w,), (dw,))
+        return first, wx, xw
+
+    x = np.asarray([[-1.0, 1.0, 0.0]], np.float32)
+    w = np.asarray([[0.5, 0.5, 0.0]], np.float32)
+    dw = np.asarray([[2.0 ** 125, 0.0, 2.0 ** -40]], np.float32)
+    np.testing.assert_array_equal(orders(x, w, dw), [[-2.0 ** -40], [-2.0 ** -39], [-2.0 ** -39]])
 
 
 @pytest.mark.parametrize("mode", ["walk", "merge"])
@@ -2034,39 +2017,28 @@ def test_covariance_weight_jvp_stays_finite_when_the_centered_product_overflows(
     np.testing.assert_array_equal(dc, [2.0 ** 70])
 
 
-def _value_gradients(mode, moment):
+@pytest.mark.parametrize("mode", ["walk", "merge"])
+@pytest.mark.parametrize("moment", [0, 1], ids=["mean", "variance"])
+def test_chunked_moment_value_gradient_keeps_its_mixed_zero_weight_direction(mode, moment):
     from dew.algebra import moments
 
-    def written(x, w):
-        return moments.weighted_moments(x, w)[moment].sum()
+    x = np.asarray([[0.0, 2.0]], np.float32)
+    dw = np.asarray([[0.0, 1.0]], np.float32)
 
-    def chunked(x, w):
-        return moments.chunked_moments(x, w, tile=1, mode=mode)[moment].sum()
+    def orders(fn):
+        grad = jax.grad(lambda x, w: fn(x, w)[moment].sum())
 
-    return jax.grad(written), jax.grad(chunked)
+        @jax.jit
+        def run(x, w, dw):
+            return jax.jvp(lambda q: grad(x, q), (w,), (dw,))
 
+        return run
 
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize("moment", [0, 1], ids=["mean", "variance"])
-@pytest.mark.parametrize("mass", [1.0, 0.0], ids=["one-zero", "all-zero"])
-def test_chunked_moment_value_gradient_keeps_its_mixed_zero_weight_direction(mode, moment, mass):
-    x = jnp.asarray([[0.0, 2.0]], jnp.float32)
-    w = jnp.asarray([[mass, 0.0]], jnp.float32)
-    dw = jnp.asarray([[0.0, 1.0]], jnp.float32)
-    plain, chunked = _value_gradients(mode, moment)
-    _, expected = jax.jvp(lambda q: plain(x, q), (w,), (dw,))
-    _, actual = jax.jvp(lambda q: chunked(x, q), (w,), (dw,))
-    np.testing.assert_array_equal(actual, expected)
-
-
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize("moment", [0, 1], ids=["mean", "variance"])
-@pytest.mark.parametrize("mass", [1.0, 0.0], ids=["one-zero", "all-zero"])
-def test_jitted_chunked_moment_value_gradient_matches_the_direct_zero_weight_gradient(mode, moment, mass):
-    x = jnp.asarray([[0.0, 2.0]], jnp.float32)
-    w = jnp.asarray([[mass, 0.0]], jnp.float32)
-    plain, chunked = _value_gradients(mode, moment)
-    np.testing.assert_array_equal(jax.jit(chunked)(x, w), plain(x, w))
+    ref = orders(moments.weighted_moments)
+    got = orders(functools.partial(moments.chunked_moments, tile=1, mode=mode))
+    for mass in (1.0, 0.0):
+        w = np.asarray([[mass, 0.0]], np.float32)
+        np.testing.assert_array_equal(got(x, w, dw), ref(x, w, dw))
 
 
 def _direct_moment_forms(x, mode):
@@ -2088,29 +2060,36 @@ def _direct_moment_forms(x, mode):
     return evaluate
 
 
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize(("values", "weights", "direction", "expected"), [
+ZERO_WEIGHT_CASES = (
     ([0.0, 2.0], [1.0, 0.0], [0.0, 1.0], (2.0, 4.0)),
     ([10.0, 12.0], [1.0, 0.0], [0.0, 1.0], (2.0, 4.0)),
     ([2.0 ** 70, 2.0 ** 70], [1.0, 0.0], [0.0, 1.0], (0.0, 0.0)),
     ([2.0 ** 70, 2.0 ** 70], [0.0, 1.0], [1.0, 0.0], (0.0, 0.0)),
     ([3.0, 5.0], [0.0, 0.0], [1.0, 2.0], (13.0, 59.0)),
-], ids=["one-zero", "shifted", "large-right-zero", "large-left-zero", "all-zero"])
-def test_direct_weighted_moment_forms_keep_zero_weight_jvp(mode, values, weights, direction, expected):
-    x, w, dw = (jnp.asarray([row], jnp.float32) for row in (values, weights, direction))
-    _, (dm, dv) = jax.jvp(_direct_moment_forms(x, mode), (w,), (dw,))
-    np.testing.assert_array_equal(dm, [expected[0]])
-    np.testing.assert_array_equal(dv, [expected[1]])
+)
 
 
 @pytest.mark.parametrize("mode", ["walk", "merge"])
-@pytest.mark.parametrize("weights", [[1.0, 0.0], [0.0, 1.0]], ids=["right-zero", "left-zero"])
-def test_direct_weighted_variance_pullback_is_zero_at_equal_large_values(mode, weights):
-    x = jnp.full((1, 2), 2.0 ** 70, jnp.float32)
-    w = jnp.asarray([weights], jnp.float32)
-    evaluate = _direct_moment_forms(x, mode)
-    dw = jax.grad(lambda q: evaluate(q)[1].sum())(w)
-    np.testing.assert_array_equal(dw, np.zeros((1, 2), np.float32))
+def test_direct_weighted_moment_forms_keep_zero_weight_jvp(mode):
+    @jax.jit
+    def verify(x, w, dw):
+        return jax.jvp(_direct_moment_forms(x, mode), (w,), (dw,))[1]
+
+    for values, weights, direction, expected in ZERO_WEIGHT_CASES:
+        x, w, dw = (np.asarray([row], np.float32) for row in (values, weights, direction))
+        np.testing.assert_array_equal(verify(x, w, dw), np.asarray(expected, np.float32)[:, None])
+
+
+@pytest.mark.parametrize("mode", ["walk", "merge"])
+def test_direct_weighted_variance_pullback_is_zero_at_equal_large_values(mode):
+    @jax.jit
+    def verify(x, w):
+        evaluate = _direct_moment_forms(x, mode)
+        return jax.grad(lambda q: evaluate(q)[1].sum())(w)
+
+    x = np.full((1, 2), 2.0 ** 70, np.float32)
+    for weights in ([1.0, 0.0], [0.0, 1.0]):
+        np.testing.assert_array_equal(verify(x, np.asarray([weights], np.float32)), np.zeros_like(x))
 
 
 def test_chunked_covariance_balances_unequal_scales():

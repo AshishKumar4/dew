@@ -99,6 +99,10 @@ def pop() -> None:
     sys.monitoring.restart_events()
 
 
+HARNESS = "tools/armada/"
+"""Where the harness's own modules are, which every key holds by their code (ci.py's `SHARED`, `boot`)."""
+
+
 def kept(read: str | None) -> None:
     # The durations record and the stored cuts are split.py's, which cuts a split file from them, read or
     # probed: the file's own entries are its groups' input (ci.py's `cache_key`, `members`), no other file's.
@@ -212,10 +216,15 @@ def boot() -> None:
     directory = path.with_name(f"{path.name}.children")
     directory.mkdir(exist_ok=True)
     children = str(directory)
+    # The modules loaded before it, the shared run's: the harness's own (tools/armada/, the recorder's among
+    # them) by their code (`followed.WHOLE`), as every key holds them (ci.py's `SHARED`), not by their bytes,
+    # which a comment or a docstring moves (2026-11-30: followed.py's and lifetime.py's 26 edits in three
+    # weeks keyed every row anew by their bytes, 13 of them no change of code); any other by its bytes.
     for name, module in list(sys.modules.items()):
         write(SHARED, followed.shadowing(name))
         if followed.checkout(file := getattr(module, "__file__", None) or "", root):
-            write(SHARED, file[len(root):])
+            own = file[len(root):]
+            write(SHARED, own + (followed.CODE + followed.WHOLE if own.startswith(HARNESS) else ""))
     importer = followed.imports(lambda item: write(owner(), item))
     sys.meta_path.insert(0, importer)
     sys.meta_path.append(followed.missed(lambda item: write(owner(), item), root))

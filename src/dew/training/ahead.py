@@ -1513,7 +1513,8 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
 
     phases = trainer.phase_passes.apart(passes)
     compiler = StepCompiler(phases.base, trainer._compiler.links(trainer.device_mesh), None, phases,
-                            trainer.fit_policy.remat, executables=trainer._compiler._executables)
+                            trainer.fit_policy.remat, executables=trainer._compiler._executables,
+                            remat_stated=trainer._compiler.remat_stated)
     stepping = dataclasses.replace(trainer._stepping(phases.base, compiler), shape=trainer._afresh_shape())
     try:
         compiler._plan(stepping, state, batch, None, provisional=True)

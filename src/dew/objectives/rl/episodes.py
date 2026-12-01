@@ -946,11 +946,18 @@ class _ServedTurns:
         leaves, structure = jax.tree.flatten(task.variables)
         # The settings `Server.from_task` builds from, the model and processor by themselves (`_cache.Same`):
         # neither states an equality of its own to compare by (a processor's lookup arrays among its fields),
-        # and a policy's `bind` keeps them; a subclass's fields of its own the server reads none of.
+        # and a policy's `bind` keeps them; a subclass's fields of its own the server reads none of. The run's
+        # numerics and kernel pins the server's steps trace under (`InItsForm`, `Server._context`) are the
+        # task's own, set on its server as it is made and never by `reload`, so a policy bound to other ones
+        # over the same model and tree is served by a server of its own (train 1539's review, F1): its
+        # numerics, and its pins as they hold where a server is made (`InItsForm.pinned`, a caller's own
+        # choices over them), among the trace states.
         served = (_cache.Same(task.model), _cache.Same(task.processor), sampling, task.max_new_tokens,
-                  task.max_length, task.n, task.prefix)
+                  task.max_length, task.n, task.prefix, task.precision)
+        with task.pinned():
+            states = _cache.trace_states()
         made_for = (None if holds_packed(task.model, task.variables) else
-                    (slots, capacity, collector.cache, served, _cache.trace_states(), compiler_options(),
+                    (slots, capacity, collector.cache, served, states, compiler_options(),
                      structure,
                      tuple((np.shape(leaf), jnp.result_type(leaf), getattr(leaf, "sharding", None))
                            for leaf in leaves)))

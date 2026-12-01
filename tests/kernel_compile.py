@@ -30,6 +30,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import apart_records
+import compile_evidence
 import jax
 import jax.experimental.topologies as topologies
 import jax.numpy as jnp
@@ -44,7 +45,7 @@ from dew._devices import cuda_builds, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, tuning
 from dew.nn.kernels.generation import TARGETS, assumed, capability, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_calls, triton_kernels, unsynced_commits
-from dew.nn.kernels.templates import assembled, report, resources
+from dew.nn.kernels.templates import assembled, report, resources, sass
 
 MOSAIC_REFUSED = re.compile(r"smem_bytes=(\d+) > max_smem_bytes=\d+")
 """Mosaic GPU's refusal, as it lowers, of a kernel whose shared memory a block of the GPU does not hold."""
@@ -887,13 +888,18 @@ the PTX as the GPU does: a container without nvJitLink compiles Mosaic's whole-p
 GPU ignores."""
 
 
+def _arch(generation: str) -> str:
+    """ptxas's target for the CUDA `generation`: its capability, architecture-specific from Hopper on."""
+    major, minor = capability(generation) or (0, 0)
+    return f"sm_{major}{minor}{'a' if major >= 9 else ''}"
+
+
 def _ptxas_text(ptx: str, generation: str, relocatable: bool, ptxas: Path | None = None, *,
                 output: Path | None = None) -> tuple[str, bool]:
     """ptxas's own report (`-v`) on the kernel `ptx` for the CUDA `generation`, compiled relocatably or
     whole-program (`relocatable`, `RELOCATABLE`) by `ptxas` (`assemblers`' first by default) into `output`
     (nowhere by default), and whether it took the kernel."""
-    major, minor = capability(generation) or (0, 0)
-    arch = f"sm_{major}{minor}{'a' if major >= 9 else ''}"
+    arch = _arch(generation)
     with tempfile.NamedTemporaryFile("w", suffix=".ptx") as source:
         source.write(ptx)
         source.flush()
@@ -1185,12 +1191,21 @@ def _assembly(module: str, generation: str, build: str) -> Assembly:
     cubin's binary (`assembled.binary_of`, decoded, its notes of a loss ptxas's), None where ptxas took
     none."""
     ptx = PTX[module]
-    text, cubin = _ptxas_cubin(ptx, generation, RELOCATABLE, ptxas_of(build))
+    ptxas, disassembler = ptxas_of(build), sass.disassembler()
+
+    def made() -> compile_evidence.Evidence:
+        text, cubin = _ptxas_cubin(ptx, generation, RELOCATABLE, ptxas)
+        return compile_evidence.Evidence(text, cubin, None if cubin is None else sass.sass_listing(cubin))
+
+    # What ptxas and nvdisasm say of it, kept by what decides it (`compile_evidence`): read where a run made
+    # it before, every check below reading it afresh.
+    text, cubin, listing = compile_evidence.evidence(
+        compile_evidence.key(ptx, _arch(generation), RELOCATABLE, ptxas, disassembler), made)
     entry = PTX_ENTRY.search(ptx)
     read = ptxas_read(text)
     if cubin is None or entry is None:
         return Assembly(read, None, text)
-    binary = assembled.binary_of(entry.group(1), cubin, decoded=True, spilled=read.spilled)
+    binary = assembled.binary_of(entry.group(1), cubin, decoded=True, spilled=read.spilled, listing=listing)
     return Assembly(read, dataclasses.replace(binary, notes=_notes(text)), text)
 
 

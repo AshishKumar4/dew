@@ -371,6 +371,12 @@ fitted to them, and a rule set ships only with measured receipts.
   whole decision and its facts; an incomplete or mismatched entry misses. A rewrite writes its new prices
   as one batch per target store and does not require write access to use its computed decisions. Writing the
   selected region still traces and type-checks the executable separately.
+  Within one fit, probes of an unchanged typed body share its graph, region discovery, structural keys,
+  and range proofs with constants treated as binders. The table has weak trace owners and shares reboxed
+  bodies only when their equation sequence and binders are the same. A changed graph gets its own analysis.
+  Constant contents, selection, and the written program still use their existing live facts and context.
+  Reboxed bodies also read the existing admitted digest from the live owner and a fit spells each plain
+  abstract value key once. Opaque parameters keep their original admission and exact identity checks.
   A region's written program, Dew's call traced over its inputs' types, is traced once a process for the region's
   identity in the context a kernel is chosen in (`fusion.choice_context`: the state a trace reads,
   `dew.nn.kernels.options.trace_context`, XLA's deterministic-ops flag among it, complete by default: a value it leaves

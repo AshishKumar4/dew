@@ -244,7 +244,7 @@ class LoRA:
 
         _refuse_unadaptable(model)
         # A draw boxes the parameters its modules declare the axes of; the adapter reads their values, each
-        # layer's own (`_layered`).
+        # layer's own (`model_tree`).
         variables = model_tree(model, unboxed(variables))
         if fp8_base is not None:
             model = fp8_base.joined(model)
