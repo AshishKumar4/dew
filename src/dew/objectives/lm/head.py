@@ -14,7 +14,6 @@ more (`dew.training.memory.recompute_more`), reading the head the objective repo
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Mapping, Sequence
 from typing import ClassVar, Literal
 
@@ -27,11 +26,13 @@ from dew.nn.protocols import AffineHead, LogitsWidth, OutputTable, StatesVocabul
 from dew.objectives.base import Effects, Loss, Objective, ProgramModule
 from dew.objectives.lm.chunked import (
     Terms,
+    chunked_cross_entropy,
     chunked_tile,
     cotangent_operand_bytes,
     fused_tokens,
     head_cross_entropy,
     reads_states,
+    taken_product,
     tile_columns,
 )
 
@@ -60,7 +61,9 @@ class HeadedObjective(Objective[Loss, Effects]):
     untraced: ClassVar[Mapping[str, str]] = {
         "_head_matrix": "the model its head's last trace read and whether it found its output table one "
                         "matrix (`_read_head`), whose fusing the key holds as its programs run it "
-                        "(`program_key`'s `head_fused`)"}
+                        "(`program_key`'s `head_fused`)",
+        "_head_product": "the product its head's last trace took (`traced`), which the trace's own "
+                         "dtypes and the head's precision decide"}
 
     head_fused: bool = True
     """Whether a tiled head scored for its weighted sums takes their gradient in its forward
@@ -80,6 +83,9 @@ class HeadedObjective(Objective[Loss, Effects]):
         # objective's copy (`substituted`) shares none of its readings (row 11741); a module is its
         # configuration alone, holding no parameters.
         self._head_matrix: tuple[nn.Module, bool] | None = None
+        # The product its head's tiles took where a trace last scored them (`chunked.taken_product`), which a
+        # fit search prices a tile's cotangent by (`tiled_logits`); None before any.
+        self._head_product: jax.lax.PrecisionLike | None = None
 
     def fuses_head(self) -> bool:
         """Whether this objective's training loss takes a tiled head's gradient in its forward
@@ -88,9 +94,24 @@ class HeadedObjective(Objective[Loss, Effects]):
 
     def head_terms(self, model, params, read, targets, **options) -> Terms:
         """The per-token terms of `targets` from `read`, what `model`'s `final_read` gave, through
-        its head under this policy (`chunked.head_cross_entropy`); `options` are its own."""
-        return head_cross_entropy(model, params, read, targets, self.head_chunks, tile=self.head_tile,
-                                  **options)
+        its head under this policy (`chunked.chunked_cross_entropy` where one matrix is its head, the
+        product it takes kept, `traced`; else `head_cross_entropy`'s exact logits); `options` are its own."""
+        table = head_table(model, params) if reads_states(model) else None
+        if table is None:
+            return head_cross_entropy(model, params, read, targets, self.head_chunks, tile=self.head_tile,
+                                      **options)
+        self.traced(table, read)
+        return chunked_cross_entropy(read, table, targets, self.head_chunks, tile=self.head_tile, **options)
+
+    def traced(self, table: OutputTable, hidden) -> None:
+        """Keep the product `table` takes the states `hidden` at as this trace scores them
+        (`chunked.taken_product`), what a fit search prices its tiles' cotangent by (`head_product`)."""
+        self._head_product = taken_product(table, hidden)
+
+    @property
+    def head_product(self) -> jax.lax.PrecisionLike | None:
+        """The product its head took where a trace last scored it (`traced`), None before any."""
+        return self._head_product
 
     def fused_head(self, params) -> OutputTable | None:
         """Its model's head as the one matrix a summed loss takes its gradient through in the forward
@@ -139,27 +160,24 @@ class HeadedObjective(Objective[Loss, Effects]):
         if read is not None and read[0] is before:
             self._head_matrix = (self.model, read[1])
 
-    def bound_head(self, variables: Variables) -> OutputTable | None:
-        """Its model's head as a step binds it over `variables` (`head_table`), traced over their shapes
-        alone: the product its tiles take, the compute dtype and precision its table states (a wrapped
-        decoder's own under a wrapper of another); None where no matrix alone is its head."""
-        return jax.eval_shape(functools.partial(head_table, self.model), variables)
-
     def tiled_logits(self, whole: tuple[int, int], tile: tuple[int, int], fused: bool, itemsize: int, *,
-                     head: OutputTable | None) -> int | None:
+                     product: jax.lax.PrecisionLike | None) -> int | None:
         """The bytes of logits, `itemsize` bytes each as the whole head's were (a tile's at least float32's),
         the head tiled at `tile`, `fused` or not, holds at once on a device whose whole head held logits of
         shape `whole` (`[tokens, columns]`), by the rules its route takes: a fused head scores a chunk of its
         tokens over every column it scores, the table gathered whole however the whole head's columns were
         split (`fused_tokens`); an unfused head a tile of tokens by its columns' width (`tile_columns`, over
-        `head_chunks`); each with the parts its backward takes the cotangent in by the product of `head`, the
-        bound head (`bound_head`; none where no matrix alone is its head). The columns a head scores are its
-        logits' width where it scores fewer than its table's rows (`LogitsWidth`: Inkling 2's 200058 of
-        201024), else its vocabulary (`StatesVocabulary`). None for a fused head where the model states
-        neither, or where the whole head's columns were a split of them: the whole route gathers its
+        `head_chunks`); each with the parts its backward takes the cotangent in by `product`, the one its
+        head's trace took (`head_product`). The columns a head scores are its logits' width where it scores
+        fewer than its table's rows (`LogitsWidth`: Inkling 2's 200058 of 201024), else its vocabulary
+        (`StatesVocabulary`). None where no trace took a product (no quote read off what the head stores),
+        and for a fused head where the model states neither, or where the whole head's columns were a split
+        of them: the whole route gathers its
         vocabulary group's tokens, where the fused route gathers the table and scores the device's own tokens
         alone. What a fit search prices a head's move from its whole logits by
         (`dew.training.planning.priced`; train 1406)."""
+        if product is None:
+            return None
         tokens, columns = whole
         # A tile forms its logits at least in float32 (`_tile_logits`' product), whatever the whole head
         # held (a single GPU's bf16 logits), a wider type its own.
@@ -168,7 +186,7 @@ class HeadedObjective(Objective[Loss, Effects]):
         # Where its backward takes the cotangent in parts, the forms it holds them in (`cotangent_operand_
         # bytes`): an unfused tile's beside its logits, a fused chunk's in their place, which it forms its
         # cotangent from within one fusion (#5015: 16 and 12 bytes a logit at each route's peak).
-        operand = 0 if head is None else cotangent_operand_bytes(head, logits)
+        operand = cotangent_operand_bytes(product, logits)
         if not fused:
             return ((width + operand) * min(tile[0], tokens)
                     * tile_columns(columns, self.head_chunks, tile[1]))

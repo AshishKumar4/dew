@@ -282,43 +282,63 @@ def test_a_heads_tile_holds_what_its_route_holds():
     # (`operand_precision`: an H100's), whatever this host runs.
     whole = objective()
     rounded = objective(dtype=jnp.bfloat16, precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
-    assert bound_tile(whole, (4096, 65536), fused=False, itemsize=4) == (4 + 12) * 1024 * 4096
-    assert bound_tile(whole, (4096, 32768), fused=False, itemsize=4) == (4 + 12) * 1024 * 2048
-    assert bound_tile(whole, (4096, 65536), fused=True, itemsize=4) == 12 * 1024 * 65536
-    assert bound_tile(whole, (4096, 65536), fused=True, itemsize=8) == 8 * 1024 * 65536
-    assert bound_tile(rounded, (4096, 65536), fused=False, itemsize=4) == 4 * 1024 * 4096
-    assert bound_tile(rounded, (4096, 65536), fused=True, itemsize=4) == 4 * 1024 * 65536
+    assert traced_tile(whole, (4096, 65536), fused=False, itemsize=4) == (4 + 12) * 1024 * 4096
+    assert traced_tile(whole, (4096, 32768), fused=False, itemsize=4) == (4 + 12) * 1024 * 2048
+    assert traced_tile(whole, (4096, 65536), fused=True, itemsize=4) == 12 * 1024 * 65536
+    assert traced_tile(whole, (4096, 65536), fused=True, itemsize=8) == 8 * 1024 * 65536
+    assert traced_tile(rounded, (4096, 65536), fused=False, itemsize=4) == 4 * 1024 * 4096
+    assert traced_tile(rounded, (4096, 65536), fused=True, itemsize=4) == 4 * 1024 * 65536
     # A tile's logits at least float32's, whatever the whole head held (a single GPU's bf16 logits).
-    assert bound_tile(rounded, (4096, 65536), fused=False, itemsize=2) == 4 * 1024 * 4096
-    assert bound_tile(whole, (4096, 32768), fused=True, itemsize=4) is None
+    assert traced_tile(rounded, (4096, 65536), fused=False, itemsize=2) == 4 * 1024 * 4096
+    assert traced_tile(whole, (4096, 32768), fused=True, itemsize=4) is None
     scoring = objective(output_vocab=65000)
-    assert bound_tile(scoring, (4096, 65000), fused=True, itemsize=4) == 12 * 1024 * 65000
-    assert bound_tile(scoring, (4096, 65536), fused=True, itemsize=4) is None
+    assert traced_tile(scoring, (4096, 65000), fused=True, itemsize=4) == 12 * 1024 * 65000
+    assert traced_tile(scoring, (4096, 65536), fused=True, itemsize=4) is None
 
 
-def bound_tile(objective, whole: tuple[int, int], *, fused: bool, itemsize: int) -> int | None:
+def traced_tile(objective, whole: tuple[int, int], *, fused: bool, itemsize: int, stored=None) -> int | None:
     """What `objective`'s head tiled at (1024, 8192) holds where its whole logits were `whole`, priced by the
-    product its head takes as a step binds it over its model's own variables (`bound_head`)."""
+    product its head took where its loss last traced (`head_product`), over its model's own variables' shapes,
+    each as `stored` holds it where given."""
+    from dew.batch import TEXT_KEY
+    from dew.objectives.base import Step
+
     variables = jax.eval_shape(objective.model.init, jax.random.key(0), jnp.ones((1, 8), jnp.int32))
+    if stored is not None:
+        variables = jax.tree_util.tree_map_with_path(stored, variables)
+    batch = {TEXT_KEY: jnp.zeros((1, 9), jnp.int32)}
+    jax.eval_shape(lambda held: objective.loss(held, batch, Step(step=jnp.asarray(0), key=jax.random.key(1),
+                                                                 ema=None)), variables)
     return objective.tiled_logits(whole, (1024, 8192), fused=fused, itemsize=itemsize,
-                                  head=objective.bound_head(variables))
+                                  product=objective.head_product)
 
 
-@pytest.mark.parametrize(("outer", "inner", "parts"), [("bf16", "float32", 12), ("float32", "bf16", 0)])
+@pytest.mark.parametrize(("outer", "inner", "parts"),
+                         [("bf16", "float32", 12), ("float32", "bf16", 0), ("float32", "stored bf16", 12)])
 def test_a_wrapped_decoders_tile_is_priced_by_the_product_its_own_head_takes(outer, inner, parts):
     """A multimodal wrapper over a decoder, each at its own compute dtype and precision: its unfused tile is
-    priced by the product the decoder's head takes (`bound_head`), the wrapper's own policy none of it: a
-    bf16 wrapper at the bf16 algorithm over a float32 decoder at its default precision holds the cotangent's
-    bf16 parts (12 bytes a logit beside its 4), a float32 wrapper over a bf16 decoder at the bf16 algorithm
-    none (train 1572 F2: priced by the wrapper's, the first was quoted none of them)."""
+    priced by the product the decoder's head took where its loss traced (`head_product`), the wrapper's own
+    policy and what the head stores none of it: a bf16 wrapper at the bf16 algorithm over a float32 decoder
+    at its default precision holds the cotangent's bf16 parts (12 bytes a logit beside its 4), a float32
+    wrapper over a bf16 decoder at the bf16 algorithm none (train 1572 F2: priced by the wrapper's, the
+    first was quoted none of them), and a decoder that states no compute dtype, its head's rows stored in
+    bf16 and its states float32, on an H100 at JAX's default precision, holds them: its product takes the
+    states' float32, exact (train 1578 F3: priced by the stored rows' bf16, the bf16 algorithm's, it was
+    quoted none of them)."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.generation import assumed
     from dew.nn.multimodal import MultimodalTransformer
     from dew.nn.vision import GemmaProjector, SiglipVision
     from dew.objectives.lm import LMObjective
 
     def policy(name: str) -> dict:
         rounded = {"dtype": jnp.bfloat16, "precision": jax.lax.DotAlgorithmPreset.BF16_BF16_F32}
-        return rounded if name == "bf16" else {"dtype": jnp.float32}
+        return {"bf16": rounded, "float32": {"dtype": jnp.float32}}.get(name, {"tie_embeddings": False})
+
+    def stored(path, leaf):
+        # Where the decoder states no compute dtype, its head's rows stored in bf16 (the rest float32).
+        rows = inner == "stored bf16" and "lm_head" in jax.tree_util.keystr(path)
+        return jax.ShapeDtypeStruct(leaf.shape, jnp.bfloat16) if rows else leaf
 
     decoder = CausalTransformer(vocab_size=65536, emb_features=8, num_layers=1, num_heads=1, mlp_features=16,
                                 max_seq_len=8, **policy(inner))
@@ -327,7 +347,11 @@ def test_a_wrapped_decoders_tile_is_priced_by_the_product_its_own_head_takes(out
                                   GemmaProjector(text_width=8, patches_per_side=2, tokens_per_side=1),
                                   family="gemma3", image_token_id=1, **policy(outer))
     objective = LMObjective(model, seq_len=8, head_chunks=16)
-    assert bound_tile(objective, (4096, 65536), fused=False, itemsize=4) == (4 + parts) * 1024 * 4096
+    # A user's run multiplies at JAX's default precision, where a bf16 product at none stated takes the
+    # bf16 algorithm (`operand_precision`), not the suite's 'highest' (`lane_environment`), where it does not.
+    with assumed("sm90"), jax.default_matmul_precision("default"):
+        held = traced_tile(objective, (4096, 65536), fused=False, itemsize=4, stored=stored)
+    assert held == (4 + parts) * 1024 * 4096
 
 
 def test_a_compiles_residuals_are_read_by_its_backward_where_it_holds_them():
