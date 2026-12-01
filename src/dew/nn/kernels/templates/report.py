@@ -657,7 +657,6 @@ _UNCERTIFIED: dict[tuple, str] = {}
 product: why."""
 
 
-
 _PULLED: contextvars.ContextVar = contextvars.ContextVar("certified_pulled", default=False)
 """Whether a launch traced here runs as reverse mode runs it (`pulled`)."""
 
@@ -804,22 +803,18 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     for that retry to record (`settling`, which every caller settles within). The keys of those refused."""
     settlement = _SETTLING.get()
     assert settlement is not None
-    # Every capture it settles, withdrawn where it raises (`_withdrawn_captures`): the settle owns them.
     captured = list(aside.pending.items())
     try:
         return _settled_captures(aside, captured, settlement)
     except BaseException:
-        # A capture's replay or its keeping raised (a ValueError draining one): each capture it took, kept or
-        # not, withdrawn where its own lowering is still under way, so none it left holds its replay's
-        # closure and constants, and the next asking lowers afresh (kernel audit P2 14640: a normal trace
-        # leaves its block before its settle, which no block's own withdrawal covers).
+        # Every capture it took withdrawn where it raised (a replay's ValueError): none holds its replay's
+        # closure, the next asking lowers afresh (kernel audit P2 14640: a trace leaves its block first).
         _withdrawn_captures(captured)
         raise
 
 
 def _withdrawn_captures(captured: Iterable[tuple[tuple, _AsideLaunch]]) -> None:
-    """Each capture of `captured` withdrawn where its key's lowering under way is still its own future
-    (`lowerings.withdrawn`'s identity: one another caller made since is left to it)."""
+    """Each of `captured` withdrawn where its lowering under way is its own (`lowerings.withdrawn`)."""
     for key, each in captured:
         if each.kernels is not None:
             lowerings.withdrawn(key, each.kernels)
@@ -1960,7 +1955,6 @@ autotune cache beside the persistent cache (`--xla_gpu_per_fusion_autotune_cache
 write (the mode's default, UPDATE)."""
 
 _FOR_DEVICES: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_for_devices", default=False)
-
 
 
 @contextlib.contextmanager
