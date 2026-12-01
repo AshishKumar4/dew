@@ -38,6 +38,7 @@ from dew.data.dataset import rows_of
 from dew.distributed.host import snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, explicit_axes, placed_bytes
 from dew.mesh import LayoutRefused
+from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import (
     OuterProgram,
     compiler_options,
@@ -52,7 +53,7 @@ from dew.objectives.base import RECORD, Objective, Pooled, head_fused_of, head_t
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, apart, together
 from dew.telemetry.compiles import Ledger
-from dew.telemetry.instrumentation import compiled_memory
+from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.profile import Profiler, active_profile
 from dew.training.ahead import handed
 from dew.training.distributed import batch_divisor
@@ -400,17 +401,31 @@ class Probe:
     """The terms the fit check admitted by (`memory.admission`: resident, beside, temporaries), the
     executable's whose fit it states (the sampled step's where it stands for the step, `FitSearch.measured`);
     None where it read none."""
+    weight_gathers: Mapping[str, float] | None = None
+    """The bytes one call of its step's executable, a microbatch's (an update calls it `split` times),
+    all-gathers of the step's weights in its forward, in its backward and in neither it can tell
+    (`dew.telemetry.instrumentation.weight_gathers`): read where its search is the offline frontier's
+    (`FitSearch.frontier`), of the step's own program, never an inspecting run's sampled twin; else None."""
 
     @classmethod
     def read(cls, split: int, candidate: Candidate, rung: Mapping[str, JSON], fit: bool,
-             headroom: int | None, executable: jax.stages.Compiled | None, held: int) -> Probe:
+             headroom: int | None, executable: jax.stages.Compiled | None, held: int, *,
+             gathers: Mapping[str, float] | None = None) -> Probe:
         """The compile of `candidate` at `rung`, its memory as XLA reads it where it compiled, `held` the
-        bytes its fit check held beside it (`FitSearch.fitting`)."""
+        bytes its fit check held beside it (`FitSearch.fitting`), and the weights its step gathers where they
+        were read (`gathers`, `weight_gathers`)."""
         stats = None if executable is None else compiled_memory(executable)
         beside = None if stats is None else placed_beside(stats, held)
         return cls(split, rows_of(candidate.micro), rung, fit, headroom,
                    None if stats is None else stats.temp, None if stats is None else stats.argument,
-                   beside=beside)
+                   beside=beside, weight_gathers=gathers)
+
+    def regathered(self) -> float | None:
+        """The bytes its backward gathers of the step's weights (`weight_gathers`), None where none were read
+        or some gather's phase was not (its `unknown` bytes)."""
+        if self.weight_gathers is None or self.weight_gathers.get("unknown", 0) > 0:
+            return None
+        return self.weight_gathers["backward"]
 
     def record(self) -> dict[str, JSON]:
         return {"split": self.split, "rows": self.rows, **self.rung, "fits": self.fits,
@@ -418,7 +433,8 @@ class Probe:
                 "ahead": self.ahead,
                 "compile_seconds": self.compile_seconds,
                 "beside": self.beside, "admitted": None if self.admitted is None else list(self.admitted),
-                "spent": dict(self.spent)}
+                "spent": dict(self.spent),
+                **({} if self.weight_gathers is None else {"weight_gathers": dict(self.weight_gathers)})}
 
     def named(self) -> str:
         tile = ("" if self.rung["head_tile"] is None else ", the head tiled" if self.rung["head_fused"]
@@ -483,20 +499,25 @@ class PlanRefused(RuntimeError):
 class Rung:
     """A place on the fit ladder (`FitSearch.ladder`): the modules the objective runs (their remat), its
     head's tile and fusion, whether the step compiles under XLA's defaults (`required` alone) and whether it
-    reads narrow copies, all `FitSearch.at` puts the objective and the search at."""
+    reads narrow copies, all `FitSearch.at` puts the objective and the search at; and whether its step keeps
+    each layer's gathered compute weights for its backward (`gathered`, `StepSettings.gathered`), a place
+    the offline frontier alone asks (`FitSearch.above`)."""
     modules: tuple[nn.Module, ...]
     tile: tuple[int, int] | None
     fused: bool
     xla_defaults: bool
     narrow: bool
     ns_group: int | None = None
+    gathered: bool = False
 
     @staticmethod
-    def of(objective, xla_defaults: bool, narrow: bool, ns_group: int | None = None) -> Rung:
-        """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, and joining
-        its Newton-Schulz stacks `ns_group` at a time (all where None)."""
+    def of(objective, xla_defaults: bool, narrow: bool, ns_group: int | None = None,
+           gathered: bool = False) -> Rung:
+        """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, joining
+        its Newton-Schulz stacks `ns_group` at a time (all where None), and keeping its gathered weights or
+        not."""
         return Rung(tuple(entry.module for entry in objective.program_key()), head_tile_of(objective),
-                    head_fused_of(objective), xla_defaults, narrow, ns_group)
+                    head_fused_of(objective), xla_defaults, narrow, ns_group, gathered)
 
     def put(self, objective) -> None:
         """`objective` at this rung: its modules and its head's tile and fusion. The options and copies are
@@ -991,10 +1012,12 @@ class Jump(NamedTuple):
 
 
 class Lower(Protocol):
-    """A search's step at a split, whether it keeps its narrow copies and the Newton-Schulz stacks it joins at
-    a time (`ns_group`), at the objective's rung, lowered (`FitSearch.lower`)."""
+    """A search's step at a split, whether it keeps its narrow copies, the Newton-Schulz stacks it joins at
+    a time (`ns_group`) and whether it keeps its gathered weights (`gathered`), at the objective's rung,
+    lowered (`FitSearch.lower`)."""
 
-    def __call__(self, split: int, narrow: bool, ns_group: int | None) -> Candidate: ...
+    def __call__(self, split: int, narrow: bool, ns_group: int | None, gathered: bool = False
+                 ) -> Candidate: ...
 
 
 @contextlib.contextmanager
@@ -1069,6 +1092,8 @@ class FitSearch[LossT, EffectsT]:
     ns_group: int | None
     base: tuple[int, int] | None
     resumed: JSON
+    gathered: bool = False
+    """Whether the step it lowers keeps each layer's gathered compute weights (`Rung.gathered`)."""
     remat: Remat = "auto"
     """What the step may recompute (`FitPolicy.remat`): "auto" its whole ladder, "selective" short of each
     module's whole recomputation, "none" and "full" its start's remat alone, its head's rungs above it."""
@@ -1132,6 +1157,10 @@ class FitSearch[LossT, EffectsT]:
     """Whether a narrow rung's step reads narrow copies at all (`dew.training._candidates.copies_narrow`),
     the same on every process: where it reads none, a rung and its copy-free form lower one program, and a
     frontier reads one of them (`below`)."""
+    frontier: bool = False
+    """Whether the search is the offline frontier's (`dew.training.ahead.compile_ahead`), which reads the
+    weights each compile gathers (`Probe.weight_gathers`): a module's text read for each, which a run's own
+    search spares its start."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline
     asks none of again (`below`)."""
@@ -1244,6 +1273,9 @@ class FitSearch[LossT, EffectsT]:
         objective is left at the last rung read, the run's to restore."""
         # A frontier rung that misses is no checkpoint's rung missing (`fits_here`).
         self.resumed = None
+        admitted, plan = self.rung_now(), self.current()
+        regathered = next((probe.regathered() for probe in reversed(self.probes)
+                           if probe.fits and probe.split == split and probe.rung == plan), None)
         fewer, found = list(candidates[:candidates.index(split)]), []
         top = (split, self.rung_now()) if offloads(self.objective) else None
         while fewer and recompute_more(self.objective, self.base) and not self.past_selective():
@@ -1258,6 +1290,16 @@ class FitSearch[LossT, EffectsT]:
         if top is not None:
             self.at(top[1])
             if remat_offloaded(self.objective) and self.fits_here(top[0]):
+                found.append(self.probes[-1])
+        if regathered and not decoder_stages.scanned():
+            # Where the plan's compile gathers weights again in its backward, the plan keeping each layer's
+            # gathered compute weights for it, at its split and rung: another program, its speed and room its
+            # compile's to tell (row 14441), listed where its backward is read to gather less, else holding
+            # more for no fewer gathers. An unrolled stack's alone: a scanned run's products are the
+            # partitioner's, which gather through no kept copy.
+            self.at(dataclasses.replace(admitted, gathered=True))
+            kept = self.probes[-1].regathered() if self.fits_here(split) else None
+            if kept is not None and kept < regathered:
                 found.append(self.probes[-1])
         return tuple(found)
 
@@ -1284,14 +1326,15 @@ class FitSearch[LossT, EffectsT]:
         from dew.nn.kernels.templates import report
 
         with spending() as spent:
-            lowered = report.lowered_aside(lambda: self.lower(split, self.narrow, self.ns_group),
+            lowered = report.lowered_aside(lambda: self.lower(split, self.narrow, self.ns_group,
+                                                              self.gathered),
                                            lambda: self.relowering(split),
                                            lambda candidate: candidate.program)
         return dataclasses.replace(lowered, spent=spent)
 
     def relowering(self, split: int) -> Candidate:
         """The step at `split` lowered afresh past a kernel that spilled (`Relowered`)."""
-        return self.lower(split, self.narrow, self.ns_group)
+        return self.lower(split, self.narrow, self.ns_group, self.gathered)
 
     def after(self, candidates: Sequence[int], index: int) -> int | None:
         """The split `forecast` asks after `candidates[index]` missed."""
@@ -1318,7 +1361,8 @@ class FitSearch[LossT, EffectsT]:
         return max(each[0] for each in read), all(each[1] for each in read)
 
     def current(self) -> dict[str, JSON]:
-        return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group)
+        return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
+                           gathered=self.gathered)
 
     def rung(self) -> str:
         return json.dumps(self.current(), sort_keys=True)
@@ -1451,7 +1495,9 @@ class FitSearch[LossT, EffectsT]:
         seconds = time.perf_counter() - began
         # Its memory the executable's whose fit it states, the sampled step's where it stood for the step:
         # one measurement its refusal, its diagnostics and its splits' forecast all read.
-        probe = Probe.read(split, candidate, self.current(), fit, headroom, judged, self.held(candidate))
+        probe = Probe.read(split, candidate, self.current(), fit, headroom, judged, self.held(candidate),
+                           gathers=(weight_gathers(executable) if self.frontier and executable is not None
+                                    else None))
         probe = dataclasses.replace(probe, ahead=taken, compile_seconds=seconds, spent=spent,
                                     admitted=admitted)
         return options, candidate, executable, probe, judged
@@ -1503,12 +1549,13 @@ class FitSearch[LossT, EffectsT]:
 
     def rung_now(self) -> Rung:
         """Where on the ladder the objective and the search stand (`Rung`)."""
-        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group)
+        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered)
 
     def at(self, rung: Rung) -> None:
         """Put the objective and the search at `rung`."""
         rung.put(self.objective)
-        self.xla_defaults, self.narrow, self.ns_group = rung.xla_defaults, rung.narrow, rung.ns_group
+        self.xla_defaults, self.narrow, self.ns_group, self.gathered = (rung.xla_defaults, rung.narrow,
+                                                                         rung.ns_group, rung.gathered)
 
     def own_defaults(self) -> tuple[bool, ...]:
         """Whether each place of the ladder is asked under the step's options alone, or under XLA's defaults

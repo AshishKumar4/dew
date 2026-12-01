@@ -1213,6 +1213,130 @@ def compiled_flops(compiled: jax.stages.Compiled) -> float | None:
     return None if flops is None else flops.hardware
 
 
+BACKWARD = "transpose(jvp("
+"""What a backward's op names hold (`weight_gathers`): JAX traces a gradient under its forward's transpose, a
+remat's recompute of the forward among it."""
+
+
+_CARRIES = frozenset({"bitcast", "bitcast-convert", "convert", "copy", "reshape", "transpose", "slice",
+                      "dynamic-slice", "optimization-barrier"})
+"""The ops a weight reaches a gather through, read by their first operand (`weight_gathers`): a view, a
+copy, a cast, a slice of it, a dynamic slice's array (its indices beside it)."""
+
+
+def _reads_arguments(computations: Mapping[str, _Computation], computation: _Computation, name: str, bound,
+                     element: int | None = None) -> bool:
+    """Whether `name` in `computation` (its parameters `bound` to its caller's operands, None for the entry
+    computation, whose parameters are the module's arguments) reads the module's arguments alone, `element`
+    of it where it is a tuple: through the ops that carry a weight (`_CARRIES`), a tuple's element, a
+    concatenation of weights, or a fusion's root through its parameters (`weight_gathers`)."""
+    instruction = computation.instructions.get(name)
+    if instruction is None:
+        return False
+    op, operands = instruction.op, instruction.operands
+    if op == "parameter":
+        return True if bound is None else bound(instruction.parameter)
+    if op == "tuple" and element is not None:
+        return _reads_arguments(computations, computation, operands[element], bound)
+    if op == "get-tuple-element":
+        return _reads_arguments(computations, computation, operands[0], bound, instruction.tuple_index)
+    if op in _CARRIES and operands:
+        return _reads_arguments(computations, computation, operands[0], bound,
+                                element if op == "optimization-barrier" else None)
+    if op == "concatenate":
+        return all(_reads_arguments(computations, computation, each, bound) for each in operands)
+    if op == "fusion" and element is None and instruction.called:
+        body = computations[instruction.called[0]]
+        return body.root is not None and _reads_arguments(
+            computations, body, body.root, _bound(computations, computation, operands, bound))
+    return False
+
+
+def _bound(computations: Mapping[str, _Computation], computation: _Computation, operands: tuple[str, ...],
+           bound):
+    """A callee's parameters bound to `operands` in its caller `computation` (`_reads_arguments`)."""
+    return lambda number: number < len(operands) and _reads_arguments(computations, computation,
+                                                                      operands[number], bound)
+
+
+def _users(computation: _Computation) -> dict[str, list[_Instruction]]:
+    """Each value of `computation`'s instructions that read it, by its name."""
+    held: dict[str, list[_Instruction]] = {}
+    for instruction in computation.instructions.values():
+        for operand in instruction.operands:
+            held.setdefault(operand, []).append(instruction)
+    return held
+
+
+def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled) -> dict[str, float] | None:
+    """The bytes one call of an optimized module (`hlo_module`) all-gathers of its own arguments' floating
+    arrays (a step's parameters, gathered whole from their shards, as fully sharded data parallelism
+    gathers them), in its forward and in its backward (`BACKWARD` in the op names: a gradient's, and a
+    remat's recompute of the forward): `{"forward": bytes, "backward": bytes, "unknown": bytes}`, read in
+    its entry computation, which one call runs once, and the computations it runs there (a fusion's, a
+    generic async op's). A gather's operand is an argument's where it reads arguments alone, through the
+    ops that carry a weight (`_CARRIES`, a tuple's element, a concatenation of weights, a fusion's root
+    through its parameters); a gather of anything else (an activation, a loop's carry, an integer batch)
+    counts in none. Each operand's bytes are its gathered result's, in the phase its own op names say: a
+    gather of one operand by its own names, a combined gather's each by the names of the tuple element that
+    reads its result, `unknown` where none says (XLA's combiner joins gathers of both phases under one
+    name). None for a module of no entry computation."""
+    computations, entry = _read(source)
+    if entry is None:
+        return None
+    found = {"forward": 0.0, "backward": 0.0, "unknown": 0.0}
+
+    def phase(names: tuple[str, ...]) -> str:
+        return "backward" if any(BACKWARD in each for each in names) else "forward"
+
+    def counted(computation: _Computation, operands: tuple[str, ...], bound, gathered: _Instruction,
+                elements: list[_Instruction], named: tuple[str, ...]) -> None:
+        """Each weight operand of a gather (its `operands`, read in `computation` under `bound`) counted at
+        the bytes of the instruction holding its gathered arrays (`gathered`), in its phase: one operand's
+        by the gather's `named`, a combined gather's each by its tuple element's (`elements`)."""
+        for index, (operand, size, kind) in enumerate(zip(operands, gathered.buffers, gathered.arrays,
+                                                          strict=False)):
+            weighed = kind.startswith(("f", "bf")) and _reads_arguments(computations, computation, operand,
+                                                                         bound)
+            if not weighed:
+                continue
+            if len(operands) == 1:
+                found[phase(named)] += size
+                continue
+            said = [user.traced for user in elements if user.tuple_index == index and user.traced]
+            found[phase(said[0]) if said else "unknown"] += size
+
+    def walk(computation: _Computation, bound) -> None:
+        read = _users(computation)
+        # An asynchronous op's result is its `-done`'s, whose tuple elements read it.
+        done = {instruction.operands[0]: name for name, instruction in computation.instructions.items()
+                if instruction.op in ("all-gather-done", "async-done") and instruction.operands}
+
+        def elements(name: str) -> list[_Instruction]:
+            return [user for user in read.get(done.get(name, name), ()) if user.op == "get-tuple-element"]
+
+        for name, instruction in computation.instructions.items():
+            if instruction.op in ("all-gather", "all-gather-start"):
+                landed = computation.instructions[done.get(name, name)]
+                counted(computation, instruction.operands, bound, landed, elements(name), instruction.traced)
+            elif instruction.op == "async-start" and instruction.called:
+                # A generic async op over a computation holding the gather (XLA's async wrapping of a
+                # collective): the gather's operands are the start's, its result the wrapped root's.
+                body = computations[instruction.called[0]]
+                wrapped = body.instructions.get(body.root) if body.root is not None else None
+                if wrapped is not None and wrapped.op == "all-gather":
+                    inner = _bound(computations, computation, instruction.operands, bound)
+                    counted(body, wrapped.operands, inner, wrapped, elements(name),
+                            instruction.traced or wrapped.traced)
+            elif instruction.op == "fusion" and instruction.called:
+                # A fusion that gathers (XLA's collective fusion): its gathers' operands its own.
+                walk(computations[instruction.called[0]],
+                     _bound(computations, computation, instruction.operands, bound))
+
+    walk(computations[entry], None)
+    return found
+
+
 def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
     """Matmul and convolution FLOPs of one call of an optimized HLO module (`hlo_module`: a compiled
     executable's, or one written as text), read and weighted once: the forward a remat recomputes counted
