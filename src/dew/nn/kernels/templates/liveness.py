@@ -71,15 +71,15 @@ class Views:
     def __contains__(self, variable) -> bool:
         return variable in self.backed
 
-    def taken(self, equation, owner: Callable, dying: set) -> None:
-        """`equation`'s output a view where it is a slice of tiles (`viewed`) of a value living past it."""
+    def taken(self, equation, owner: Callable) -> None:
+        """`equation`'s output a view where it is a slice of tiles (`viewed`) of a value."""
         if not viewed(equation):
             return
         operand = equation.invars[0]
         backing = self.backed.get(operand, owner(operand))
-        if backing not in dying:
-            self.backed[equation.outvars[0]] = backing
-            self.of[backing].append(equation.outvars[0])
+        # One its value's last reader takes is its own from here (`released`, at once).
+        self.backed[equation.outvars[0]] = backing
+        self.of[backing].append(equation.outvars[0])
 
     def backing(self, dying: set, last: Mapping, at: int) -> set:
         """The values dying at `at` whose views are read past it."""
@@ -104,8 +104,10 @@ def viewed(equation) -> bool:
     reduction, is a value of its own)."""
     if equation.primitive is not lax.slice_p or not isinstance(operand := equation.invars[0], jax_core.Var):
         return False
-    shapes = zip(equation.outvars[0].aval.shape, operand.aval.shape, strict=True)
-    return all(size > 1 or whole == 1 for size, whole in shapes)
+    sliced, whole = equation.outvars[0].aval, operand.aval
+    if not isinstance(sliced, jax_core.ShapedArray) or not isinstance(whole, jax_core.ShapedArray):
+        return False
+    return all(size > 1 or full == 1 for size, full in zip(sliced.shape, whole.shape, strict=True))
 
 
 def passed(equation) -> list[tuple[jax_core.Var, jax_core.Var]]:
