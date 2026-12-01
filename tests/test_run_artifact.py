@@ -224,8 +224,9 @@ def assert_held_alike(model, copy, held, label: str) -> None:
 
     from dew.nn.projections import model_tree
 
+    tree = jax.device_get(model_tree(model, held))
     canonical = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(model_tree(model, copy))))
-    expected = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(model_tree(model, held))))
+    expected = dict(jax.tree_util.tree_leaves_with_path(tree))
     assert canonical.keys() == expected.keys()
     for path, leaf in canonical.items():
         assert leaf.dtype == expected[path].dtype, jax.tree_util.keystr(path)
@@ -238,7 +239,7 @@ def assert_held_alike(model, copy, held, label: str) -> None:
     @as_given
     def truth(ids):
         with jax.enable_x64(new_val=True):
-            return jax.device_get(wide.apply(widened(expected), jnp.asarray(ids)))
+            return jax.device_get(wide.apply(widened(tree), jnp.asarray(ids)))
 
     def over(variables):
         return jax.jit(lambda ids: model.apply(variables, ids))
