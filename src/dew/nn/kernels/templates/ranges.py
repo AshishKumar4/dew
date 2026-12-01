@@ -106,26 +106,26 @@ def takes(at: str, start: Bound, stop: Bound) -> bool:
 
 
 type Walked = tuple | None
-"""A walk as a role's count found it (`emission._Counting.walked`): its loop's equation's identity, its
-range's start and stop as the count holds them (`Bound`; None for a loop over no range), the steps its
-steady trip marks and the steps its first and last trips mark past two steady ones'; a warpgroup's warps'
-walk `("warps", ...)` its walking warps' walks; None where the count found it otherwise (a data-decided
-conditional's arms' walks, a walk within a loop of no walk)."""
+"""A walk as a role's count found it (`emission._Counting.walked`): its loop's range's start and stop as the
+count holds them (`Bound`; None for a loop over no range), the steps its steady trip marks and the steps
+its first and last trips mark past two steady ones' (what decides the steps it walks, whichever loop walks
+them); a warpgroup's warps' walk `("warps", ...)` its walking warps' walks; None where the count found it
+otherwise (a data-decided conditional's arms' walks, a walk within a loop of no walk)."""
 
 
 def shares(walked: Sequence[tuple[Walked, ...]], decided: Callable[[], frozenset]
            ) -> tuple[float, ...] | None:
     """Each role's share of a launch's walk steps (`cost.Stated.steps`, its walking roles' together), its
-    walks `walked`, where the count establishes it: each its own where every walking role's ranges' bounds
-    are concrete (a role walking one step of four beside another walking three: the review of #4876, F1);
-    alike where every walking role walks the same loops over ranges no value a role's place may decide
-    bounds (`decided`); None where it establishes neither (`Emitted.read` then charges a buffer's reads no
-    more than any split of the steps makes)."""
+    walks `walked`, where the count establishes it: each its own where every walking role's ranges'
+    bounds are concrete (a role walking one step of four beside another walking three: the review of
+    #4876, F1); alike where every walking role walks loops of the same ranges, marking alike, that no
+    value a role's place may decide bounds (`decided`); None where it establishes neither
+    (`Emitted.read` then charges a buffer's reads no more than any split of the steps makes)."""
     walking = [walks for walks in walked if walks]
     if not walking or any(walk is None for walks in walking for walk in walks):
         return None
-    counts = [_steps(walks) for walks in walking]
-    if all(count is not None for count in counts) and (total := sum(counts)) > 0:
+    counts = [count for walks in walking if (count := _steps(walks)) is not None]
+    if len(counts) == len(walking) and (total := sum(counts)) > 0:
         each = iter(count / total for count in counts)
         return tuple(next(each) if walks else 0.0 for walks in walked)
     if all(walks == walking[0] for walks in walking) and not set(_atoms(walking[0])) & decided():
@@ -138,9 +138,9 @@ def _steps(walks: Sequence[Walked]) -> int | None:
     each loop's trips at the steps they mark; None where any is not (a warps' walk among them)."""
     total = 0
     for walk in walks:
-        if walk is None or walk[0] == "warps":
+        if walk is None or isinstance(walk[0], str):
             return None
-        _, start, stop, per, ends = walk
+        start, stop, per, ends = walk
         lo, hi = known(start), known(stop)
         if lo is None or hi is None or (ends and hi - lo < 2):
             return None
@@ -153,10 +153,10 @@ def _atoms(walks: Sequence[Walked]) -> Iterator:
     for walk in walks:
         if walk is None:
             continue
-        if walk[0] == "warps":
+        if isinstance(walk[0], str):
             yield from (atom for inner in walk[1] for atom in _atoms(inner))
             continue
-        yield from (bound.atom for bound in walk[1:3] if isinstance(bound, Same))
+        yield from (bound.atom for bound in walk[:2] if isinstance(bound, Same))
 
 
 def decided(jaxpr: jax_core.Jaxpr, axes: frozenset) -> frozenset:
@@ -194,10 +194,9 @@ def decided(jaxpr: jax_core.Jaxpr, axes: frozenset) -> frozenset:
 
 
 def _nested(equation) -> Iterator[jax_core.Jaxpr]:
-    """The jaxprs `equation` nests in its parameters (a loop's, a branch's, a scope's, a warps' body)."""
+    """The jaxprs `equation` nests in its parameters (a loop's, a branch's, a scope's, a warps' body: on JAX
+    0.12 a jaxpr carries its own constants)."""
     for value in equation.params.values():
         for each in value if isinstance(value, tuple) else (value,):
-            if isinstance(each, jax_core.ClosedJaxpr):
-                yield each.jaxpr
-            elif isinstance(each, jax_core.Jaxpr):
+            if isinstance(each, jax_core.Jaxpr):
                 yield each
