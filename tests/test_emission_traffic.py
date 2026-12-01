@@ -448,23 +448,24 @@ def test_a_buffer_its_roles_read_is_reread_as_far_as_their_proven_steps_entail(t
     does not make. Both reading alike: four reads however the steps split, 1,536 bytes past it."""
     row, counted = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.int32)
 
-    def body(source, counts, out, staged, held, barrier, given):
+    def body(source, counts, out, staged, held, barriers, given):
         role = lax.axis_index("wg")
-        # The counts copied once, by the first, every role awaiting them.
+        # The counts copied once, by the first, every role awaiting them; each reader its own row and barrier,
+        # the first alone storing its row.
         pl.when(role == 0)(lambda: plgpu.copy_gmem_to_smem(counts, held, given))
         plgpu.barrier_wait(given)
 
         def step(index, carry):
             mosaic.step_index(index)
-            pl.when(role < readers)(lambda: _read(source, staged, barrier))
+            pl.when(role < readers)(lambda: _read(source, staged.at[role], barriers.at[role]))
             return carry
 
         lax.fori_loop(0, trips(role, held[0]), step, 0)
-        _stored(staged, out)
+        pl.when(role == 0)(lambda: _stored(staged.at[0], out))
 
     launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((4,), jnp.int32),
-                                         plgpu.Barrier(), plgpu.Barrier()])
+                          scratch_types=[plgpu.SMEM((2, 128), jnp.float32), plgpu.SMEM((4,), jnp.int32),
+                                         plgpu.Barrier(num_barriers=2), plgpu.Barrier()])
     (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row, counted).jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     assert emission.launch_work(kernel, Stated(steps=4)).l2_bytes == reread
