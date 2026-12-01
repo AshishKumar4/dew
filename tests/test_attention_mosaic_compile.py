@@ -2266,6 +2266,47 @@ def test_a_g4s_fused_backward_over_padded_tiles_lowers(call, without_determinist
     assert taken == [tiles], taken
 
 
+def _dq_reduced(form: str, queries: int, keys: int, width: int, config) -> float:
+    """The dQ bytes a backward of `form` over `queries` and `keys` (4 heads, `width` wide, its key heads its
+    query heads') at `config` reduces into dQ as its kernels' emission counts them
+    (`Work.bulk_reductions`)."""
+    from dew.nn import programs
+    from dew.nn.kernels.templates import emission
+
+    spans = template.spans(queries, keys, 1, causal=form == "causal")
+    query = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, keys, 4, width), jnp.bfloat16)
+    with generation.assumed("sm90"), _pinned(backward=config):
+        residuals = tuple(jax.eval_shape(lambda q, k: attention_mosaic.forward(
+            q, k, k, spans, residuals=template.Kept.SPLIT), query, key)[1:])
+        traced = jax.make_jaxpr(lambda q, k, d, r: attention_mosaic.backward(
+            q, k, k, spans, None, d, residuals=r, accurate=False))(query, key, query, residuals)
+    works = [work for equation in programs.equations(traced.jaxpr)
+             if equation.primitive in programs.NATIVE_KERNELS
+             and (work := emission.work_of(equation)) is not None]
+    return sum(work.bulk_reductions for work in works)
+
+
+def _dq_expected(form: str, queries: int, keys: int, width: int, config, *, shared: bool) -> int:
+    """`_dq_reduced`'s bytes counted from the call's geometry: each key block's readers (a causal call's from
+    its diagonal, every query tile holding a query, none for a block past the keys), a fp32 tile of
+    `config.block_q` rows a reader, the union of a pair's where its consumers share dQ."""
+    block_q, block_k, pair = config.block_q, config.block_k, config.consumers * config.block_k
+    read = -(-queries // block_q)
+    padded = -(-keys // pair) * pair
+
+    def readers(first: int) -> set[int]:
+        if first >= keys:
+            return set()
+        return set(range(min(first // block_q, read) if form == "causal" else 0, read))
+
+    blocks = [readers(first) for first in range(0, padded, block_k)]
+    per = config.consumers
+    tiles = (sum(len(set().union(*blocks[at:at + per])) for at in range(0, len(blocks), per)) if shared
+             else sum(len(each) for each in blocks))
+    return tiles * block_q * width * 4 * 4
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("width", "form", "queries", "keys"), [
     (128, "causal", 512, 512), (128, "causal", 1600, 1664), (128, "causal", 1664, 1664),
@@ -2296,7 +2337,14 @@ def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h10
     shared = config.fused and dq_shared(bundle_of(config, jnp.bfloat16, target=h100), config, width,
                                          jnp.bfloat16, keys=op.bounding_keys)
     if width == 128:
+        # Its two consumers' fused launch at every cell, sharing dQ where its keys fill its pairs, as its
+        # emission reduces dQ: a query tile any key block of a pair reads (their union) once in full where
+        # shared, each key block's own readers' in full where not (`Work.bulk_reductions`; its key heads its
+        # query heads', so dK and dV are stored, not added).
+        assert config.fused and config.consumers == 2 and not config.shared_keys, config
         assert shared == (keys % 128 == 0), config
+        assert _dq_reduced(form, queries, keys, width, config) == _dq_expected(
+            form, queries, keys, width, config, shared=shared), config
 
     def step(query, key, value, dout):
         _, *residuals = attention_mosaic.forward(query, key, value, spans, None,

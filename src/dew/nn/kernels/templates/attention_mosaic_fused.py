@@ -510,7 +510,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         pair_first = family.program_index("k_tiles") * pair
         reaches = [program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
                    for index in range(consumers)]
-        streamed = _read_envelope(reaches) if shared else _streamed(reaches)
+        # A spans call's empty reach is `[0, 0)` (a full or causal call's ends at its last reader as every
+        # other's does, `read_tiles`): a shared walk spans its consumers' nonempty reaches alone.
+        streamed = _read_envelope(reaches) if shared and spans is not None else _streamed(reaches)
         kv_views = functools.partial(_kv_views, family, (k_ref, v_ref), (row, key_head), pair_first,
                                      (block_k, width))
 
@@ -627,10 +629,10 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
 
 
 def _read_envelope(reaches: list) -> tuple:
-    """The tiles a program whose consumers share dQ streams and each of them walks (`dq_shared`): those any
-    consumer's keys' readers read (`[lo, hi)` each), a reach of none (a spans block map's `[0, 0)` for a block
-    no query reads) taking no part, so no consumer walks a tile only an empty reach spans; none where every
-    reach is empty."""
+    """The tiles a spans call's program whose consumers share dQ streams and each of them walks (`dq_shared`):
+    those any consumer's keys' readers read (`[lo, hi)` each), a reach of none (its block map's `[0, 0)` for
+    a block no query reads) taking no part, so no consumer walks a tile only an empty reach spans; none where
+    every reach is empty."""
     seen = [lo < hi for lo, hi in reaches]
     last = functools.reduce(jnp.maximum, [jnp.where(read, hi, 0) for read, (_, hi) in zip(seen, reaches,
                                                                                            strict=True)])
