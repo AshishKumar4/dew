@@ -31,7 +31,7 @@ from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
 from dew.nn.kernels.generation import INHERENT, Choice, device_generation, gpu_target
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.kernels.templates.gemm import launched_whole, quantized, wide
+from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual
@@ -71,6 +71,7 @@ class GatedCase:
     gather: jax.ShapeDtypeStruct | None = None
     scatter: jax.ShapeDtypeStruct | None = None
     layer: jax.ShapeDtypeStruct | None = None
+    names: tuple[str, str, str] | None = None
     placement: tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None = dataclasses.field(
         default=None, compare=False)
 
@@ -106,16 +107,15 @@ class GatedCase:
         gate, down = self.kernels
         if gate.shape[-1] % wide.GROUP:
             return False
-        saved = not _recomputes_gate_up()
         wide_kernel = jax.ShapeDtypeStruct((1, gate.shape[0], 2 * gate.shape[-1]), self.dtype)
         sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
         hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
-        epilogue = wide.Gated(self.hook, self.dtype, saved)
+        epilogue = _wide_epilogue(self.hook, self.dtype, _wide_labels(self.names))
         with generation.routes(alone=True):
             try:
                 call, product = gemm._gemm_call(
                     self.rows, wide_kernel, sizes, None, (), (), epilogue, (), (),
-                    (self.dtype,) * (1 + saved), several=True, transpose_rhs=False, interpret=False,
+                    (self.dtype,) * (1 + epilogue.saved), several=True, transpose_rhs=False, interpret=False,
                     precision=self.precision, dense=True, paired=None, first=None, gather=None,
                     scatter=None, summed_as=())
                 case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
@@ -133,6 +133,23 @@ def _recomputes_gate_up() -> bool:
     """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
     recomputed = RECOMPUTED.get()
     return Residual.GATE_PROJ in recomputed or Residual.UP_PROJ in recomputed
+
+
+def _wide_labels(names: tuple[str, str, str] | None) -> tuple[str, ...]:
+    """Checkpoint labels under which `wide_products` names its gate+up residual."""
+    return names[:2] if names is not None else (Residual.GATE_PROJ, Residual.UP_PROJ)
+
+
+def _exposes_wide_residual(labels: tuple[str, ...]) -> bool:
+    """Whether an enclosing remat rung retains a gate/up label while recomputing `Residual.GATED_PRODUCT`."""
+    return (not _recomputes_gate_up()
+            and Residual.GATED_PRODUCT in RECOMPUTED.get()
+            and any(label in RETAINED.get() for label in labels))
+
+
+def _wide_epilogue(hook: Callable, dtype: jnp.dtype, labels: tuple[str, ...]) -> wide.Gated:
+    """The `wide.Gated` epilogue shared by `GatedCase.wide_launched` and `wide_products`."""
+    return wide.Gated(hook, dtype, saved=not _recomputes_gate_up(), returned=_exposes_wide_residual(labels))
 
 
 def _grouped_stack(matrix: jax.ShapeDtypeStruct, dtype: jnp.dtype,
@@ -273,7 +290,7 @@ faster (`FUSED_CELLS`) or the block names it, and its requirements hold."""
 
 
 def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
-               limit: float | None = None) -> GatedCase:
+               limit: float | None = None, *, names: tuple[str, str, str] | None = None) -> GatedCase:
     """The `GatedCase` of a gated MLP's `projections_` (gate, up, down) over its input `x`, its gated product
     `activation`'s clamped at `limit`."""
     gate = projections_[0]
@@ -300,7 +317,8 @@ def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
         kernels=None if kernels is None else (jax.ShapeDtypeStruct(kernels[0].shape, dtype),
                                               jax.ShapeDtypeStruct(kernels[2].shape, dtype)),
         whole=placement is not None or launched_whole(x, kernels),
-        precision=gate.precision, hook=activations.gated_hook(activation, limit), placement=placement)
+        precision=gate.precision, hook=activations.gated_hook(activation, limit), names=names,
+        placement=placement)
 
 
 def _placement(x: jax.Array, projections_: Sequence[nn.Module], kernels: tuple[jax.Array, ...]):
@@ -388,7 +406,7 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
     to the projections themselves; the templates don't flatten or launch them."""
     if not x.size or projections_[0].is_initializing():
         return None
-    case = gated_case(x, projections_, activation, limit)
+    case = gated_case(x, projections_, activation, limit, names=names)
     form = select(GATED_MLP, case).kernel
     leaves = case.projections.leaves
     if form == 'apart' or leaves is None:
@@ -411,24 +429,6 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
     return on_shards(products, split, (inputs, *kernels), gathered=gathered)
 
 
-@dataclasses.dataclass(frozen=True)
-class _WideBoth:
-    """Wide gated epilogue returning both the rounded wide product and the narrowed gated product, so a
-    remat rung saving gate/up while recomputing `Residual.GATED_PRODUCT` keeps the wide product under its
-    checkpoint names and reconstructs the down input from it without re-running the wide GEMM."""
-
-    hook: Callable
-    dtype: jnp.dtype
-
-    def __call__(self, acc: jax.Array) -> tuple[jax.Array, jax.Array]:
-        rounded = acc.astype(self.dtype)
-        return rounded, self.hook(*wide.split(rounded)).astype(self.dtype)
-
-    @property
-    def out_forms(self) -> tuple:
-        return (None, quantized.Form(2, narrowed=wide.GROUP))
-
-
 def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
                   limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
                   interpret_on_cpu: bool = False) -> jax.Array:
@@ -444,11 +444,11 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
     hook = activations.gated_hook(activation, limit)
     if hook is None:
         raise ValueError(f"gated activation {activation!r} has no elementwise hook for wide_products")
-    saved = not _recomputes_gate_up()
-    labels = names[:2] if names is not None else (Residual.GATE_PROJ, Residual.UP_PROJ)
+    labels = _wide_labels(names)
+    epilogue = _wide_epilogue(hook, dtype, labels)
     combined = wide.interleaved(kernels[0], kernels[1])
-    if saved and kept_gated_product() is None:
-        rounded, hidden = gemm.gemm(rows, combined, None, epilogue=Hook(_WideBoth(hook, dtype)),
+    if epilogue.returned:
+        rounded, hidden = gemm.gemm(rows, combined, None, epilogue=Hook(epilogue),
                                     out_dtype=dtype, out_dtypes=(dtype, dtype), precision=precision,
                                     interpret_on_cpu=interpret_on_cpu)
         for label in labels:
@@ -458,7 +458,7 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
                         applied=hidden, applied_name=None, out_dtype=dtype, precision=precision,
                         interpret_on_cpu=interpret_on_cpu)
     else:
-        hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=saved, name=labels,
+        hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
                                     precision=precision, interpret_on_cpu=interpret_on_cpu)
         out = gemm.gemm(named_gated_product(hidden), kernels[2], out_dtype=dtype, precision=precision,
                         interpret_on_cpu=interpret_on_cpu)

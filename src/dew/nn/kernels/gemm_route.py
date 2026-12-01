@@ -7,11 +7,12 @@ front door loads no launch machinery (row 5556)."""
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Literal
 
 import jax.numpy as jnp
 
-from dew.nn.kernels import generation, grouped_matmul, selection, xla_products
+from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks
@@ -37,7 +38,7 @@ def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, w
         return None
     forms = []
     nonempty = [(d, matrix) for d, matrix in reached if d.shape[1]]
-    if len(nonempty) > 1 and options['first'] is None:
+    if len(nonempty) > 1:
         (d, matrix), *rest = nonempty[::-1]
         forms.append((d, matrix, {'chained': tuple(rest)}))
     if len(reached) == 2 and len({d.shape for d, _ in reached}) == len({w.shape for _, w in reached}) == 1:
@@ -133,10 +134,12 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 
 
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase) -> bool:
-    """Whether `hooked`'s Mosaic launch keeps `plain`'s family, residency, wave count, and ring depth on
-    multi-wave calls: pulling a multi-side epilogue into a compute-bound GEMM collapses Hopper's 128x256 s4
-    tile to 128x64 or 128x128 s3, multiplying waves and cutting tensor activity to 41-47% (M-NG-48d,
-    M-NG-56b, M-FS-55)."""
+    """Whether `hooked`'s Mosaic launch keeps `plain`'s family, residency, decode orientation/splits,
+    scheduled wave count, and ring depth on multi-wave calls: pulling a multi-side epilogue into a
+    compute-bound GEMM collapses Hopper's 128x256 s4 tile to 128x64 or 128x128 s3, multiplying waves and
+    cutting tensor activity to 41-47% (M-NG-48d, M-NG-56b, M-FS-55)."""
+    from dew.nn.kernels.templates.gemm import tiling
+
     mosaic = grouped_matmul.MOSAIC.name
     if mosaic not in plain.call.bound or mosaic not in hooked.call.bound:
         return True
@@ -145,21 +148,48 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
     if not (isinstance(p_template, grouped_matmul.MosaicGmm)
             and isinstance(h_template, grouped_matmul.MosaicGmm)):
         return True
-    p_tile = p_template.derived(p_ba, plain.call.target)
-    h_tile = h_template.derived(h_ba, hooked.call.target)
-    if p_tile is None or h_tile is None:
+    with generation.as_target(plain.call.target):
+        try:
+            p_tile = p_template.taken(p_ba)
+            h_tile = h_template.taken(h_ba)
+        except tuning.Unpinnable:
+            return False
+    if not (isinstance(p_tile, tiling.Tiles) and isinstance(h_tile, tiling.Tiles)):
         return False
-    if h_tile.family != p_tile.family or h_tile.programs < p_tile.programs:
+    if (h_tile.family != p_tile.family or h_tile.programs < p_tile.programs
+            or h_tile.swapped != p_tile.swapped or h_tile.splits < p_tile.splits):
         return False
-    rows, _, width = plain.extents
-    mps = plain.call.target.multiprocessors or 1
-    p_waves = -(-(-(-rows // p_tile.block_m) * -(-width // p_tile.block_n)) // (mps * p_tile.programs))
-    h_waves = -(-(-(-rows // h_tile.block_m) * -(-width // h_tile.block_n)) // (mps * h_tile.programs))
+    p_waves, p_area = _tile_waves(plain, p_ba, p_tile)
+    h_waves, h_area = _tile_waves(hooked, h_ba, h_tile)
     if h_waves > p_waves:
         return False
-    p_area = p_tile.block_m * p_tile.block_n
-    h_area = h_tile.block_m * h_tile.block_n
     return p_waves <= 1 or h_tile.stages >= p_tile.stages or h_area > p_area
+
+
+def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
+    """Scheduled wave count and per-CTA output area for `tile` on `case`'s actual Mosaic grid (groups,
+    clusters, splits, and swapped axes)."""
+    from dew.nn.kernels.templates import cost as unit_cost
+    from dew.nn.kernels.templates.gemm import pricing
+
+    target = case.call.target
+    unswapped = dataclasses.replace(tile, swapped=False)
+    family = pricing.family_of(unswapped, ba.arguments['tokens'].dtype, target)
+    rows, _, width = case.extents
+    if tile.swapped:
+        out_rows, out_cols, groups = width, rows, None
+    else:
+        out_rows, out_cols = rows, width
+        groups = None if bool(ba.arguments.get('dense')) else ba.arguments['sizes'].shape[0]
+    active = 1 if groups is None else min(groups, out_rows)
+    row_tiles = active * pricing.row_grid(unswapped, family, -(-out_rows // max(active, 1)))
+    col_tiles = -(-out_cols // pricing.tile_columns(unswapped, family))
+    ctas = unswapped.cluster * row_tiles * col_tiles * unswapped.splits
+    mps = target.multiprocessors or 1
+    waves = unit_cost.spread(ctas, unit_cost.wave(mps, unswapped.programs))
+    cta_area = (pricing.tile_rows(unswapped, family) * pricing.tile_columns(unswapped, family)
+                // unswapped.cluster)
+    return waves, cta_area
 
 
 def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,
