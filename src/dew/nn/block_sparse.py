@@ -541,18 +541,13 @@ def infllm_attention(query: jax.Array, key: jax.Array, value: jax.Array, *, bloc
         return scaled_dot_product_attention(query, key, value, causal=True, implementation=implementation,
                                             **numerics)
 
-    def sparse(short_rows=None):
+    def sparse(short_rows=None, own=None):
         selected = infllm_selection(query, key, block=block, top_k=top_k, kernel=kernel, stride=stride,
                                     initial=initial, local=local, key_valid=key_valid)
-        own = None
         if short_rows is not None:
             # A mixed batch uses the indexed walk for both kinds of row. The dense run is clipped
             # to each query's causal slot by selected_runs; key_valid still hides holes inside it.
             selected = jnp.where(short_rows[:, None, None, None], -1, selected)
-            last = jnp.max(jnp.where(key_valid, jnp.arange(keys, dtype=jnp.int32) + 1, 0), axis=-1, initial=0)
-            end = jnp.where(short_rows, last, 0)
-            own = jnp.broadcast_to(jnp.stack([jnp.zeros_like(end), end], axis=-1)[:, None],
-                                   (query.shape[0], query.shape[1], 2))
         return selected_attention(query, key, value, selected, block_runs(keys, block), own=own,
                                   implementation=implementation, **numerics)
 
@@ -561,9 +556,17 @@ def infllm_attention(query: jax.Array, key: jax.Array, value: jax.Array, *, bloc
     if key_valid is None:
         return sparse()
     # Only a mixed batch constructs dense runs. An all-short or all-long batch keeps its own kernel.
-    short = jnp.sum(jnp.broadcast_to(key_valid, (key.shape[0], keys)), axis=-1) < dense_below
-    return jax.lax.cond(jnp.all(short), dense, lambda: jax.lax.cond(
-        jnp.any(short), lambda: sparse(short), sparse))
+    valid = jnp.broadcast_to(key_valid, (key.shape[0], keys))
+    short = jnp.sum(valid, axis=-1) < dense_below
+
+    def mixed():
+        last = jnp.max(jnp.where(valid, jnp.arange(keys, dtype=jnp.int32) + 1, 0), axis=-1, initial=0)
+        end = jnp.where(short, last, 0)
+        own = jnp.broadcast_to(jnp.stack([jnp.zeros_like(end), end], axis=-1)[:, None],
+                               (query.shape[0], query.shape[1], 2))
+        return sparse(short, own)
+
+    return jax.lax.cond(jnp.all(short), dense, lambda: jax.lax.cond(jnp.any(short), mixed, sparse))
 
 
 def masked_selection(mask: jax.Array, block_q: int, *, queries: int, most: int) -> jax.Array:
