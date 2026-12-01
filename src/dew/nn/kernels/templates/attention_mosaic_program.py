@@ -1802,11 +1802,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
         return ((family.as_row(start), family.as_row(end)),), None
 
     def _entry(self, ref, index, *, row):
-        """A block map's entry `ref[row, index]` as the family reads a launch's scalar (`Family.scalar_of`: a
-        GPU thread's load, a TPU core's copy into its scalar memory, whose operands stay in HBM, where a load
-        lowers on no core: a v5e's documents call refused to lower, "ANY memory space can only be accessed
-        using async_copy")."""
-        return self.family.scalar_of(ref.at[row, pl.ds(index, 1)])
+        """Read the document table's indexed entry using the family's scalar-access layout."""
+        return self.family.entry_of(ref.at[row], index)
 
     def _sliced(self, lo, hi) -> tuple[jax.Array, jax.Array]:
         """`[lo, hi)` key tiles, this program's slice of them (`split`, `slice_of`); all of one slice's."""
