@@ -22,10 +22,11 @@ class Checkpoints(directory: str, *, keep: int | Keep = 2, local_directory: str 
   .kept(self) -> list[Kept]
   .latest: property -> int | None
   .local_path: property -> str
-  .materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *, step: int, param_dtype: jax.typing.DTypeLike | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
+  .materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *, step: int, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
   .path(self, step: int) -> str
   .pinned(self, step: int | str | None = None) -> int
-  .placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
+  .placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',))) -> Variables
+  .placement(self, step: int | str | None, *, mesh=None, layout=None) -> HostPlacement
   .position(self, step: int, share: DataPartition) -> bytes | None
   .posthoc_ema(self, std: float, step: int | None = None) -> Variables
   .profile_metadata(self, step: int) -> tuple[int, tuple[float, ...]]
@@ -41,7 +42,7 @@ class Checkpoints(directory: str, *, keep: int | Keep = 2, local_directory: str 
   .source(self, step: int) -> str
   .stored(self, step: int | str | None = None) -> Variables
   .training(self, step: int) -> JSON
-  .variables(self, *, step: int | str | None = None, ema: bool | None = None, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',)), unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables
+  .variables(self, *, step: int | str | None = None, ema: bool | None = None, mesh=None, layout=None, param_dtype: jax.typing.DTypeLike | Storage | None = None, parameter_roots: tuple[tuple[str, ...], ...] = (('params',), ('frozen',)), unread: tuple[tuple[str, ...], ...] = (), on_host: bool = False) -> Variables
   .wait(self) -> None
   .window_size(self, step: int) -> int
   .would_keep(self, ranking: Ranking | Sequence[Ranking]) -> bool

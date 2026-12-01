@@ -2049,14 +2049,17 @@ def _rules(spec: Quantization, training: bool) -> list:
             for pattern in spec.patterns]
 
 
-def _serving_parameters(parameters: Variables, shaped: Variables) -> Variables:
+def _serving_parameters(parameters: Variables, shaped: Variables, saved: Variables | None) -> Variables:
     """Quantize one kernel at a time, retaining its host or device placement. A parameter no rule quantizes
     (its shape a plain array's) stays as given: a run's row read as it is read (`layer_names.StoredRow`) is
-    still that, read only where a rule quantizes it."""
+    still that, read only where a rule quantizes it. Where `saved` holds the parameters at the precision
+    their run saved them in (`quantize_saved_for_serving`'s `saved`), a kernel quantizes from its saved
+    values, placed where the parameter lies while it quantizes."""
     from dew.nn.backbones.layer_names import StoredRow
 
     qwix = _qwix()
     shapes = flatten_dict(shaped)
+    held = None if saved is None else flatten_dict(saved)
     quantized = {}
     for path, parameter in flatten_dict(parameters).items():
         if isinstance(shapes[path], jax.ShapeDtypeStruct):
@@ -2064,12 +2067,15 @@ def _serving_parameters(parameters: Variables, shaped: Variables) -> Variables:
             continue
         # A row read as it is read (`layer_names.StoredRow`) is where its bank is.
         host = isinstance(parameter.bank if isinstance(parameter, StoredRow) else parameter, np.ndarray)
+        placed = parameter.sharding if isinstance(parameter, jax.Array | StoredRow) and not host else None
+        weight = (parameter if held is None else held[path] if placed is None
+                  else jax.device_put(held[path], placed))
         converted = qwix.quantize_params(
-            {"weight": parameter if isinstance(parameter, jax.Array) else jnp.asarray(parameter)},
+            {"weight": weight if isinstance(weight, jax.Array) else jnp.asarray(weight)},
             {"weight": shapes[path]})["weight"]
         quantized[path] = jax.device_get(converted) if host else converted
-        # Release a host kernel's device buffers before converting the next.
-        del converted
+        # Release a host kernel's device buffers, and a saved kernel's, before converting the next.
+        del converted, weight
     return unflatten_dict(quantized)
 
 
@@ -2099,7 +2105,22 @@ def quantize_for_serving(model: nn.Module, variables: Variables, spec: Quantizat
     bounded by one kernel, not the whole model. If one kernel will not fit,
     place the weights with a mesh and layout before quantizing. Resident
     JAX parameters keep their placement through Qwix's operations.
+
+    A loaded task's weights saved wider than it serves them quantize from
+    those (`quantize_saved_for_serving`).
     """
+    return quantize_saved_for_serving(model, variables, None, spec, *args, **kwargs)
+
+
+def quantize_saved_for_serving(model: nn.Module, variables: Variables, saved: Variables | None,
+                               spec: Quantization, *args: Conditioning,
+                               **kwargs: Conditioning | Mapping[str, jax.Array] | Coordinates
+                               ) -> tuple[nn.Module, Variables]:
+    """`quantize_for_serving`, where `saved` holds `variables`' parameters on the host at the precision their
+    run saved them in, wider than `variables` hold them (a loaded task's,
+    `dew.inference.tasks.TextGeneration.quantized`): the kernels quantize from those, each placed where its
+    parameter lies while it quantizes, and trace as those, so the quantization is the one the saved
+    weights get; None quantizes `variables` themselves."""
     # A draw boxes the parameters its modules declare the axes of; Qwix quantizes their values.
     variables = unboxed(variables)
     rules = _rules(spec, training=False)
@@ -2113,11 +2134,14 @@ def quantize_for_serving(model: nn.Module, variables: Variables, spec: Quantizat
                 scope.put_variable(collection, name, value)
         return served.clone(parent=scope)(*args, **kwargs)
 
-    # A leaf read as it is read (a run's row, `layer_names.StoredRow`) is traced by its shape alone.
+    # A leaf read as it is read (a run's row, `layer_names.StoredRow`) is traced by its shape alone, and
+    # parameters a run saved wider than `variables` hold them as saved.
+    traced = variables if saved is None else {**variables, "params": saved["params"]}
     shapes = jax.tree.map(lambda leaf: leaf if isinstance(leaf, jax.Array | np.ndarray | np.generic)
-                          else jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
+                          else jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), traced)
     _, abstracted = unboxed(abstract(core.init(initialized), jax.random.key(0), shapes))
-    parameters = _serving_parameters(variables["params"], abstracted["params"])
+    parameters = _serving_parameters(variables["params"], abstracted["params"],
+                                     None if saved is None else saved["params"])
     return served, {**variables, "params": parameters}
 
 
