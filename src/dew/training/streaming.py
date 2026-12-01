@@ -313,11 +313,12 @@ def laid_start(trainer, run, dataset, resume) -> Start:
     """A run's start (`Trainer._started`) in its layout. A run resuming a checkpoint trained in its
     checkpoint's layout (`resumed_layout`), laid out alike. A fresh one in the layout its step is cheaper in:
     the plan its devices hold of the given layout's step (`Trainer._planned_unplaced`, which the run's first
-    compile takes), priced, against the step that streams its parameters from the host, priced where its
-    devices hold it, over the run's first batch (`Trainer._primed_first`, which the run then reads as its
-    first), the choice every process's first's (`broadcast_from_process_zero`), said and kept
-    (`Trainer.layout_choice`). A run that states a layout (`Layout()` among them: `Trainer`'s argument
-    given, row 9016), or one the streamed step cannot run, keeps its layout, said by name."""
+    compile takes, the start's program compiling beside it), priced, against the step that streams its
+    parameters from the host, priced where its devices hold it (`_streamed_taken`), over the run's first
+    batch (`Trainer._primed_first`, which the run then reads as its first), the choice every process's
+    first's (`broadcast_from_process_zero`), said and kept (`Trainer.layout_choice`). A run that states a
+    layout (`Layout()` among them: `Trainer`'s argument given, row 9016), or one the streamed step cannot
+    run, keeps its layout, said by name."""
     stated = trainer._layout_stated
     # The step it resumes and its position, read once for the start (`Trainer._resumed`).
     known = trainer._resumed(run, resume)
@@ -349,14 +350,39 @@ def laid_start(trainer, run, dataset, resume) -> Start:
     # The step's phase the first batch's, as the run's first compile takes it (`Trainer._compiled_fresh`),
     # and its objective, at that phase's pass count, as it stands before the device plan's search climbs
     # its ladder: the streamed layout starts from it where it is taken, both plans priced at that count.
-    phases = trainer.phase_passes
-    active = phases.objective_for(phases.at(first))
+    active = trainer.phase_passes.objective_for(trainer.phase_passes.at(first))
     rung = Rung.of(active, xla_defaults=False, narrow=True)
     try:
-        start = trainer._started(known=known)
-        trainer._planned_unplaced(run, start, batch)
+        made: Start | None = trainer._started(known=known)
     except LayoutRefused:
-        start = None
+        made = None
+    start = made
+    if start is not None:
+        # Its program compiled beside the plan (`Trainer._start_compiling`), which its placement then takes
+        # (`Trainer._compiled_fresh`): begun after the plan, it compiled alone before the first step (a 4B
+        # decoder's 10.2 s on a cold GH200, M-UB-4).
+        trainer._start_compiling(run, start)
+        try:
+            trainer._planned_unplaced(run, start, batch)
+        except LayoutRefused:
+            start = None
+    streamed_start = _streamed_taken(trainer, run, known, given, start, active, rung, batch)
+    if streamed_start is not None:
+        return streamed_start
+    # The given layout's start, which its first compile takes the plan above over (the one its program
+    # compiles for, though its devices held no plan); or, its devices holding none, its refusal, as a run
+    # that streams nothing refuses.
+    return made if made is not None else trainer._started(known=known)
+
+
+def _streamed_taken(trainer, run, known, given: Layout, start: Start | None, active, rung: Rung, batch
+                    ) -> Start | None:
+    """The streamed layout's start where the run takes it (`laid_start`), chosen against the plan the given
+    layout's `start` holds (None where its devices hold none) as `laid_start` says, the run laid out
+    streamed, the given start's program compiling beside its plan let go (`FitRun.start_compiling`); else
+    None, the run laid out as `given` again at the device plan's rung (`active`'s), its compiler the one
+    holding that plan."""
+    phases = trainer.phase_passes
     plan = trainer._compiler.unplaced if start is not None else None
     # The device plan's search, released wherever the run turns from it: the streamed layout taken, or
     # the choice raising (`StepCompiler.abandoned`).
@@ -407,6 +433,7 @@ def laid_start(trainer, run, dataset, resume) -> Start:
         said(trainer.layout_choice)
         if trainer.layout_choice.streams:
             devices_compiler.abandoned()
+            run.start_compiling = None
             return laid
     except BaseException:
         devices_compiler.abandoned()
@@ -415,6 +442,4 @@ def laid_start(trainer, run, dataset, resume) -> Start:
     trainer._compiler = devices_compiler
     devices_rung.put(active)
     trainer._laid_out(given)
-    # The given layout's start, which its first compile takes the plan above over; or, its devices holding
-    # none, its refusal, as a run that streams nothing refuses.
-    return start if start is not None else trainer._started(known=known)
+    return None

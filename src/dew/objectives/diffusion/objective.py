@@ -158,20 +158,25 @@ def sampling_grid(process: Process, steps: int, grid: SourceGrid | None = None) 
 
 
 def check_solver(process, solver, steps: int, grid: SourceGrid | None = None) -> None:
-    """Trace a solver step on the objective's actual sampling grid (`sampling_grid`)."""
+    """Trace a solver's start and step on the objective's actual sampling grid (`sampling_grid`), by their
+    shapes alone, the grid read on the host: an objective made runs no program on the default device, so
+    one made where that device runs none (a GPU tier's prepare, over compile-only GPUs) is made as anywhere
+    (its MeanFlow arm's, train 1553: an eager zeros and a slice of the grid, compiled for a compile-only
+    GPU, which JAX could not run)."""
     if isinstance(solver, str):
         raise TypeError(f"solver={solver!r} names a solver; pass the solver itself, as Euler()")
-    x = jnp.zeros((1, 1), jnp.float32)
+    x = jax.ShapeDtypeStruct((1, 1), jnp.float32)
     process, times = sampling_grid(process, steps, grid)
-    state = solver.init(x, times, process, key=jax.random.PRNGKey(0))
+    state = jax.eval_shape(lambda x: solver.init(x, times, process, key=jax.random.PRNGKey(0)), x)
     if times.shape[0] < 2:
         return
-    t, t_next = times[:1], times[1:2]
+    with on_host():
+        t, t_next = times[:1], times[1:2]
     key = jax.ShapeDtypeStruct((2,), jnp.uint32)
     jax.eval_shape(
-        lambda x, key: solver.step(x, t, t_next, x, x, state, key, process,
-                                    lambda x_t, t_: (x_t, x_t)),
-        x, key)
+        lambda x, key, state: solver.step(x, t, t_next, x, x, state, key, process,
+                                           lambda x_t, t_: (x_t, x_t)),
+        x, key, state)
 
 
 def _check_end_to_end(end_to_end: EndToEnd | None, alignment: Alignment | None,
@@ -356,25 +361,20 @@ class DiffusionObjective(Objective[Ratio]):
                                     "of multiple condition geometries")
         if isinstance(model, RequiresText) and not self.inputs.conditions:
             raise MissingFlopsCount(f"{type(model).__name__} needs real text context lengths")
-        conditions = []
-        for condition in self.inputs.conditions.values():
+        # One condition at most (above): its encoder's work, once, where it is counted, its forward FLOPs
+        # those of the conditions it read, before any is dropped.
+        condition = next(iter(self.inputs.conditions.values()), None)
+        work, context, encoded = None, None, 0
+        if condition is not None:
             encoder = condition.encoder
             if not isinstance(encoder, CountedCondition):
                 raise MissingFlopsCount(f"{type(encoder).__name__} has no conditioning_flops(tokens)")
             work = encoder.conditioning_flops(batch[condition.field])
-            conditions.append(work)
-        encoded = sum(condition.flops for condition in conditions)
-        context = None
-        if conditions:
+            encoded = work.flops
             if not isinstance(model, CountedConditionLayout):
                 raise MissingFlopsCount(f"{type(model).__name__} has no condition_lengths layout declaration")
-            work = conditions[0]
             context = model.condition_lengths(work.lengths, work.spans)
             if self.unconditional_prob:
-                condition = next(iter(self.inputs.conditions.values()))
-                encoder = condition.encoder
-                if not isinstance(encoder, CountedCondition):
-                    raise MissingFlopsCount(f"{type(encoder).__name__} has no conditioning_flops(tokens)")
                 blank = encoder.conditioning_flops(encoder.tokenize([condition.unconditional]))
                 dropped = replace(work, lengths=np.broadcast_to(blank.lengths, work.lengths.shape))
                 blank_context = model.condition_lengths(dropped.lengths, dropped.spans)
@@ -383,11 +383,10 @@ class DiffusionObjective(Objective[Ratio]):
                 elif np.any(context != blank_context):
                     raise MissingFlopsCount("DiffusionObjective needs post-dropout context lengths; "
                                             "the host count does not know the conditioning-dropout draw")
-            conditions[0] = work
-        features = None if not conditions else conditions[0].features
+        features = None if work is None else work.features
         rows = np.shape(batch[self.inputs.sample.key])[0]
-        if isinstance(model, CountedConditionedSpatial) and conditions:
-            return model.conditioned_spatial_flops(self.latent_shape, rows, conditions[0]), encoded
+        if isinstance(model, CountedConditionedSpatial) and work is not None:
+            return model.conditioned_spatial_flops(self.latent_shape, rows, work), encoded
         if isinstance(model, CountedSpatial):
             return model.spatial_flops(self.latent_shape, rows, context, features), encoded
         if isinstance(model, CountedVideo):
@@ -399,12 +398,12 @@ class DiffusionObjective(Objective[Ratio]):
                                           if context is None else context,
                                           self.latent_shape[-1], features or 0), encoded
         if isinstance(model, CountedSequences):
-            if context is None or features is None:
+            if context is None or work is None or features is None:
                 raise MissingFlopsCount(f"{type(model).__name__} needs real text context lengths")
             lengths = model.image_lengths(self.latent_shape, rows)
             return model.multisequence_flops(lengths, context, input_channels=self.latent_shape[-1],
                                              text_features=features,
-                                             pooled_features=conditions[0].pooled_features), encoded
+                                             pooled_features=work.pooled_features), encoded
         if not isinstance(model, CountedImages):
             raise MissingFlopsCount(f"{type(model).__name__} has no declared image_flops geometry")
         return model.image_flops(model.image_lengths(self.latent_shape, rows),

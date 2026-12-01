@@ -8,6 +8,7 @@ not the ones we meant.
 
 
 import dataclasses
+import json
 
 import jax
 import jax.numpy as jnp
@@ -274,6 +275,46 @@ def test_prefetch_iterator_tracks_checkpointable_source_state():
         with DevicePrefetchIterator(iter(loader), mesh, depth=2,
                                     source_state=state) as resumed:
             assert np.array_equal(np.asarray(next(resumed)), expected)
+
+
+def test_a_prefetch_keeps_the_position_a_dew_streams_subclass_writes(tmp_path):
+    """A compiled loader's stream whose subclass writes its own position (the base's beside an offset of its
+    own) is saved and resumed by that position through the prefetch, its next batch the one the run would
+    have read, where the prefetch took the base's typed place and lost the subclass's own (row 5556's
+    cursor review)."""
+    from dew.data import presets
+    from dew.data.compile import compile
+    from dew.data.sources.tokens import TokenFiles
+
+    corpus = write_token_corpus(tmp_path / "tokens", np.concatenate([np.arange(1, 9), [0]] * 40), eos_id=0)
+    packed = TokenFiles(corpus.train).pipe(presets.lm, None, seq_len=8, batch=None, bins=2).shuffle(
+        0).repeat().batch(jax.device_count())
+    data = compile(packed, read="memory", seed=0, loading=Loading(workers=0))
+
+    def offset(stream):
+        base = type(stream)
+
+        class Offset(base):
+            def get_state(self):
+                return json.dumps({"base": base.get_state(self).decode(), "offset": 7}).encode()
+
+            def set_state(self, state):
+                held = json.loads(state)
+                assert held["offset"] == 7, held
+                base.set_state(self, held["base"].encode())
+
+        stream.__class__ = Offset
+        return stream
+
+    mesh = MeshSpec().build()
+    with DevicePrefetchIterator(offset(data.train(DataPartition())), mesh, depth=2) as it:
+        next(it)
+        state = it.source_state
+        expected = np.asarray(next(it)["text"])
+    assert json.loads(state)["offset"] == 7, state
+    with DevicePrefetchIterator(offset(data.train(DataPartition())), mesh, depth=2,
+                                source_state=state) as resumed:
+        np.testing.assert_array_equal(np.asarray(next(resumed)["text"]), expected)
 
 
 def test_prefetch_iterator_resumes_a_packed_dataset_iterator(tmp_path):

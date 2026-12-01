@@ -173,9 +173,10 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
         return None
 
     def continued() -> int | None:
-        step, held = checkpoints.resumed(resume), max(checkpoints.committed(), default=None)
-        if (step is None and held is not None and resume == "auto"
-                and computation_differs(trainer, checkpoints, held)):
+        step = checkpoints.resumed(resume)
+        # The steps held listed only where an "auto" run starts afresh beside them.
+        held = max(checkpoints.committed(), default=None) if step is None and resume == "auto" else None
+        if held is not None and computation_differs(trainer, checkpoints, held):
             raise ValueError(f"resume='auto' starts a run afresh here, and {checkpoints.directory} holds "
                              f"another run's model at step {held}, which no run resumes; give the new run a "
                              "directory of its own")
