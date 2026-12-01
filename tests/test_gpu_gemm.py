@@ -291,12 +291,16 @@ def _chain_cells() -> tuple[Cell, ...]:
     """Compare the fused value and gradients with the projections apart on each recipe's GPU."""
     at_run = "bitwise output and gradient comparisons need the compiled chain and separate projections to run"
     return (
-        *(Cell(f"a blockwise FP8 chain is its two projections apart: {rows} rows",
+        *(Cell(f"a blockwise GELU chain holds Check 1 with exact gradients: {rows} rows",
                functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
-                                 interpret=False), "sm90", at_run=at_run,
+                                 interpret=False), "sm90",
                native={"launch": "blockwise fp8 chain", "epilogue": "codes and scales",
                        "rows": "whole row tiles" if rows == 256 else "a partial last share"})
           for rows in (256, 384)),
+        *(Cell(f"a quantizing epilogue rounds before subtraction on {gpu}",
+               functools.partial(gemm_blockwise.a_quantizing_epilogue_rounds_before_subtraction, gpu), gpu,
+               at_run=EXACT_CODES, fault="the compiled epilogue can contract its activation's multiply-add")
+          for gpu in ("sm90", "sm100")),
         *(Cell(f"a delayed NVFP4 chain is its projections apart: {'gated' if gated else 'ungated'}",
                functools.partial(gemm_nvfp4_chain.a_delayed_nvfp4_chain_is_its_projections_apart, gated,
                                  interpret=False),
