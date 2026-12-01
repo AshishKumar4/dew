@@ -25,8 +25,10 @@ from flax import linen as nn
 from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
+from jax.custom_derivatives import SymbolicZero
 
 from dew.nn import activations
+from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
 from dew.nn.kernels.generation import INHERENT, Choice, device_generation, gpu_target
@@ -131,7 +133,7 @@ class GatedCase:
 
 def _recomputes_gate_up() -> bool:
     """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
-    recomputed = RECOMPUTED.get()
+    recomputed = RECOMPUTED.get() or ()
     return Residual.GATE_PROJ in recomputed or Residual.UP_PROJ in recomputed
 
 
@@ -142,8 +144,9 @@ def _wide_labels(names: tuple[str, str, str] | None) -> tuple[str, ...]:
 
 def _exposes_wide_residual(labels: tuple[str, ...]) -> bool:
     """Whether an enclosing remat rung retains a gate/up label while recomputing `Residual.GATED_PRODUCT`."""
+    recomputed = RECOMPUTED.get() or ()
     return (not _recomputes_gate_up()
-            and Residual.GATED_PRODUCT in RECOMPUTED.get()
+            and Residual.GATED_PRODUCT in recomputed
             and any(label in RETAINED.get() for label in labels))
 
 
@@ -429,6 +432,59 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
     return on_shards(products, split, (inputs, *kernels), gathered=gathered)
 
 
+@dataclasses.dataclass(frozen=True)
+class _WideMinimalSpec:
+    """Static specification of a minimal-remat wide MLP call (`_wide_minimal_rule`)."""
+
+    hook: Callable
+    epilogue: wide.Gated
+    labels: tuple[str, ...]
+    dtype: jnp.dtype
+    precision: PrecisionLike
+    interpret_on_cpu: bool
+
+
+def _wide_minimal_primal(spec: _WideMinimalSpec, rows: jax.Array, combined: jax.Array,
+                         down: jax.Array) -> jax.Array:
+    """Forward-only primal of minimal-remat `wide_products`: writes only the narrowed hidden output."""
+    hidden = wide.gated_product(rows, combined, spec.hook, out_dtype=spec.dtype, saved=False, name=None,
+                                precision=spec.precision, interpret_on_cpu=spec.interpret_on_cpu)
+    return gemm.gemm(hidden, down, out_dtype=spec.dtype, precision=spec.precision,
+                     interpret_on_cpu=spec.interpret_on_cpu)
+
+
+def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
+    """Differentiated path of minimal-remat `wide_products`: writes `(rounded, hidden)` once, names `rounded`
+    under `spec.labels`, and feeds formed `hidden` into `down` so `jax.checkpoint` keeps `rounded` only."""
+    live = [index for index, tangent in enumerate(tangents) if not isinstance(tangent, SymbolicZero)]
+    if not live:
+        out = _wide_minimal_primal(spec, *primals)
+        return out, SymbolicZero(jax.typeof(out))
+
+    def differentiated(*moving):
+        args = list(primals)
+        for index, value in zip(live, moving, strict=True):
+            args[index] = value
+        rows, combined, down = args
+        rounded, hidden = gemm.gemm(rows, combined, None, epilogue=Hook(spec.epilogue), out_dtype=spec.dtype,
+                                    out_dtypes=(spec.dtype, spec.dtype), precision=spec.precision,
+                                    interpret_on_cpu=spec.interpret_on_cpu)
+        for label in spec.labels:
+            rounded = checkpoint_name(rounded, label)
+        gate, up = wide.deinterleaved(rounded)
+        return gemm.gemm(gate, down, prologue=Hook(spec.hook, (Side(up, ('rows', 'depth')),)),
+                         applied=hidden, applied_name=None, out_dtype=spec.dtype, precision=spec.precision,
+                         interpret_on_cpu=spec.interpret_on_cpu)
+
+    return jax.jvp(differentiated, tuple(primals[index] for index in live),
+                   tuple(tangents[index] for index in live))
+
+
+_wide_minimal_rule = contracted("test_a_minimal_remat_wide_mlp_holds_every_order")(
+    declared_tangent(KernelGlue(), _wide_minimal_primal, _wide_minimal_jvp, nondiff_argnums=(0,),
+                     symbolic_zeros=True))
+
+
 def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
                   limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
                   interpret_on_cpu: bool = False) -> jax.Array:
@@ -448,15 +504,8 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
     epilogue = _wide_epilogue(hook, dtype, labels)
     combined = wide.interleaved(kernels[0], kernels[1])
     if epilogue.returned:
-        rounded, hidden = gemm.gemm(rows, combined, None, epilogue=Hook(epilogue),
-                                    out_dtype=dtype, out_dtypes=(dtype, dtype), precision=precision,
-                                    interpret_on_cpu=interpret_on_cpu)
-        for label in labels:
-            rounded = checkpoint_name(rounded, label)
-        gate, up = wide.deinterleaved(rounded)
-        out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
-                        applied=hidden, applied_name=None, out_dtype=dtype, precision=precision,
-                        interpret_on_cpu=interpret_on_cpu)
+        spec = _WideMinimalSpec(hook, epilogue, labels, dtype, precision, interpret_on_cpu)
+        out = _wide_minimal_rule(spec, rows, combined, kernels[2])
     else:
         hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
                                     precision=precision, interpret_on_cpu=interpret_on_cpu)
