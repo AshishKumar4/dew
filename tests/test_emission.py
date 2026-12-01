@@ -913,7 +913,7 @@ def test_a_layout_cast_to_its_operands_own_layout_takes_its_registers():
 def test_a_calls_output_it_returns_as_it_was_given_is_its_operands_registers():
     """A tile passed through a call that returns it as it was given (a checkpoint of the identity, as a walk's
     index passes through its stream's mark, `rings.stream_index`) and summed with itself: the call's output is
-    its operand's registers (`emission._passed`: a call's result that is its program's own parameter is its
+    its operand's registers (`liveness.passed`: a call's result that is its program's own parameter is its
     operand's buffer), so the sum, written in place, holds one 64 x 128 fp32 tile, 64 registers a thread (row
     14187: an sm90 fused dK/dV's marked indices and accumulators read as copies, 252 registers a thread at
     d64 against its consumers' 240)."""
@@ -947,6 +947,27 @@ def test_a_tiles_slices_are_its_registers_while_it_lives():
     with generation.assumed("sm90"):
         (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
     assert role.live == 64 * 128 // 128, role.live
+
+
+def test_a_slice_of_a_slice_is_held_past_the_tile_it_views():
+    """A 64 x 32 slice of a 64 x 64 slice of a 64 x 128 fp32 tile, read after the tile's last reading while
+    another tile is held: a view of a view is backed by the tile (`liveness.Views`), so once the tile dies the
+    slice holds its own 16 registers a thread beside the next tile's 64 (the review of K01-102: the nested
+    slice was released with neither, read as holding none)."""
+    def body(out_gmem, staged, whole, part):
+        del out_gmem
+        tile = staged[...] * 2.0
+        narrow = tile[:, :64][:, :32]
+        whole[...] = tile
+        staged[...] = staged[...] * 3.0
+        part[...] = narrow
+
+    kernel = plgpu.kernel(body, out_type=_ROW, num_threads=1, thread_name="wg", scratch_types=[
+        plgpu.SMEM((64, 128), jnp.float32), plgpu.SMEM((64, 128), jnp.float32),
+        plgpu.SMEM((64, 32), jnp.float32)])
+    with generation.assumed("sm90"):
+        (role,) = emission.emitted(jax.make_jaxpr(kernel)(), 1, "wg", forms=emission.APPROXIMATE_FORMS).roles
+    assert role.live == (64 * 128 + 64 * 32) // 128, role.live
 
 
 def test_works_side_by_side_sum_every_unit_keep_the_longer_span_and_the_paths_none_outlasts():
