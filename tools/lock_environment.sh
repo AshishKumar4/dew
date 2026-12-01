@@ -21,10 +21,10 @@ RESOLVED=2026-10-12T00:00:00Z
 # Dew's own FlashAttention wheels resolve as they stood when 0.3.12 was published (PyPI's upload times,
 # 2026-11-15T00:58:08-00:58:16Z), past the pins the locks hold (-P); nothing else moves.
 FLASH=2026-11-15T00:59:00Z
-# What of JAX's own builds Dew's package index does not serve (libtpu) resolves as it stood when jaxlib
-# 0.12.1 was published (PyPI, 2026-11-18T13:58:54Z), whose libtpu (0.0.53.*, jax's setup.py) the jax build Dew
-# carries its patches on pins exactly; jaxlib and the CUDA plugins are the index's (`UNDATED`). Nothing else
-# moves.
+# What of JAX's own builds Dew's package index does not serve (libtpu), and ml-dtypes, whose 0.7.0 (PyPI,
+# 2026-11-16T16:20:26Z) jax 0.12.2 requires, resolve as they stood when jaxlib 0.12.1 was published (PyPI,
+# 2026-11-18T13:58:54Z), whose libtpu (0.0.53.*, jax's setup.py) the jax build Dew carries its patches on pins
+# exactly; jaxlib and the CUDA plugins are the index's (`UNDATED`). Nothing else moves.
 JAXLIB=2026-11-18T14:00:00Z
 # The agent environments' SDKs resolve as they stood when their adapters were written: OpenEnv
 # 0.9.0 and Daytona 0.225.0 with the API clients it pins to its own version.
@@ -59,7 +59,7 @@ resolve() {
     --exclude-newer-package "dew-flash-attn-cu13=$FLASH" -P dew-flash-attn-cu12 -P dew-flash-attn-cu13 \
     $(for package in $UNDATED; do echo --exclude-newer-package "$package=false"; done) \
     --exclude-newer-package "certifi=$CERTIFI" -P certifi --emit-index-url \
-    $(dated "$JAXLIB" jaxlib jax-cuda12-plugin jax-cuda12-pjrt jax-cuda13-plugin jax-cuda13-pjrt libtpu) \
+    $(dated "$JAXLIB" jaxlib jax-cuda12-plugin jax-cuda12-pjrt jax-cuda13-plugin jax-cuda13-pjrt libtpu ml-dtypes) \
     $(for package in openenv daytona daytona-api-client daytona-api-client-async daytona-toolbox-api-client \
         daytona-toolbox-api-client-async daytona-analytics-api-client daytona-analytics-api-client-async; do
       echo --exclude-newer-package "$package=$ENVIRONMENTS"; done) \
