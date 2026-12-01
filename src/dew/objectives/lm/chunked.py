@@ -34,6 +34,7 @@ chunks, the default tile runs the head forward and backward in 250 ms holding
 chunks.
 """
 
+import contextvars
 import functools
 import math
 from collections.abc import Callable
@@ -123,13 +124,6 @@ def _head_product(head: OutputTable, states) -> jax.lax.PrecisionLike:
     return BF16 if rounds_to_bf16(compute, head.precision) else exact_float32(head.precision)
 
 
-def taken_product(head: OutputTable, hidden) -> jax.lax.PrecisionLike:
-    """The product `head`'s tiles take the states `hidden` at (`_head_product`), those states as its table
-    reads them (`OutputTable.states`: past its projection and its input's quantizer), their dtype read off
-    the trace alone (`jax.eval_shape`), nothing of them computed."""
-    return _head_product(head, jax.eval_shape(head.states, hidden))
-
-
 def cotangent_operand_bytes(product: jax.lax.PrecisionLike, logits: jnp.dtype) -> int:
     """The bytes per logit a tiled head holds its `logits`' cotangent in for its backward's products where
     they take it in bf16 parts: the exact float32 products of the lowering's rule (`gemm_route.part_counts`,
@@ -137,14 +131,42 @@ def cotangent_operand_bytes(product: jax.lax.PrecisionLike, logits: jnp.dtype) -
     several the leading one read whole beside its finite form (`gemm._bf16_parts`, `_finite`), and its
     float32 form, which the product the partitioner takes whole reads; none where the head's `product`
     takes its operands whole (the bf16 algorithm's, a float32 one at the default precision) or its logits
-    are float64, whose cotangent is the logits' own width. `product` is the one the head's trace took
-    (`taken_product`), never one read off what the head stores. What a fit search prices a tiled head's call
-    by (`LMObjective.tiled_logits`; #5015, a compile-only H100 at IEEE float32: twelve bytes a logit at each
-    route's peak, four bf16 parts and their leading float32 form)."""
+    are float64, whose cotangent is the logits' own width. `product` is the one a step's trace took
+    (`head_products`), never one read off what the head stores. What a fit search prices a tiled head's
+    call by (`LMObjective.tiled_logits`; #5015, a compile-only H100 at IEEE float32: twelve bytes a logit at
+    each route's peak, four bf16 parts and their leading float32 form)."""
     from dew.nn.kernels.gemm_route import part_counts
 
     counts = part_counts(logits, logits, product)
     return 0 if counts is None else 4 + 2 * (counts[0] + (counts[0] > 1))
+
+
+_HEAD_PRODUCTS: contextvars.ContextVar[list[jax.lax.PrecisionLike | None] | None] = contextvars.ContextVar(
+    "head_products", default=None)
+
+
+def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None]:
+    """`trace()`'s result, and the product the head it scored took (`_head_product` over the states its
+    table reads, where `chunked_cross_entropy` or `fused_head_loss` decides it): None where it scored none
+    through a table (its exact logits, `head_cross_entropy`), scored heads at two products, or traced
+    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed."""
+    observed: list[jax.lax.PrecisionLike | None] = []
+    token = _HEAD_PRODUCTS.set(observed)
+    try:
+        traced = trace()
+    finally:
+        _HEAD_PRODUCTS.reset(token)
+    # A head scored through its exact logits notes None, which leaves no one product either way.
+    taken = set(observed)
+    return traced, next(iter(taken)) if len(taken) == 1 else None
+
+
+def _observed[P: jax.lax.PrecisionLike | None](product: P) -> P:
+    """`product`, which the head being traced takes, noted where a trace observes its head
+    (`head_products`)."""
+    if (held := _HEAD_PRODUCTS.get()) is not None:
+        held.append(product)
+    return product
 
 
 def _logits_cotangent(cotangent, precision: jax.lax.PrecisionLike):
@@ -945,7 +967,7 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     cap = None if head.softcap is None else jnp.asarray(head.softcap, at_least_fp32(hidden.dtype))
     held = head.scored_matrix()
     table = held if vocab_major else held.T
-    product = _head_product(head, hidden)
+    product = _observed(_head_product(head, hidden))
 
     def scored(hidden, table, targets, excluded, cap, columns, *, picked: bool = False,
                group: tuple[str, ...] = ()):
@@ -1134,7 +1156,7 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
     if hidden.shape[:-1] != targets.shape or weights.shape != targets.shape:
         raise ValueError(f"{hidden.shape[:-1]} states, {targets.shape} targets and {weights.shape} weights")
     states = head.states(hidden)
-    precision = _head_product(head, states)
+    precision = _observed(_head_product(head, states))
     held = head.scored_matrix()
     table = held if head.vocab_major else held.T
     columns = _Columns.of(head, at_least_fp32(states.dtype))
@@ -1178,6 +1200,7 @@ def head_cross_entropy(model, variables, read, targets, chunks: int, *, tile: tu
     if table is not None:
         return chunked_cross_entropy(read, table, targets, chunks, tile=tile, predict=predict,
                                      temperature=temperature, excluded=excluded)
+    _observed(None)
     return logits_cross_entropy(model_logits(model, variables, read), targets,
                                 predict=predict, temperature=temperature, excluded=excluded)
 
