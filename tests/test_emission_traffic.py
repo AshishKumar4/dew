@@ -426,34 +426,38 @@ def test_a_buffer_one_role_reads_takes_none_of_anothers_reads(copied, whole):
     assert emission.launch_work(kernel, Stated(steps=2)).l2_bytes == 0
 
 
-@pytest.mark.parametrize(("trips", "reread"), [
-    (lambda role, staged: jnp.where(role == 0, 1, 3), 0),
-    (lambda role, staged: staged[0].astype(jnp.int32), 512),
-    (lambda role, staged: staged[0].astype(jnp.int32) + role, 0),
-], ids=["one step of four", "alike", "a range its role decides"])
-def test_a_buffer_one_role_reads_is_reread_as_far_as_the_roles_steps_entail(trips, reread):
-    """Two warpgroups walking one loop of four steps together, the first copying its 512-byte row each step,
-    the second nothing: where its range gives the first one step and the second three, the row is read once,
-    no reread (Train 1536's review, F1: an equal split read it twice, 512 bytes past it); where one range of
-    the same bounds walks both (its data's, no role's), each walks two, the row read twice, 512 bytes past
-    it; where its role decides its range among its data, the split is unknown, and no reread is charged that
-    some split does not make."""
-    row = jax.ShapeDtypeStruct((128,), jnp.float32)
+@pytest.mark.parametrize(("trips", "readers", "reread"), [
+    (lambda role, given: jnp.where(role == 0, 1, 3), 1, 0),
+    (lambda role, given: jnp.where(role == 0, 3, given), 1, 1024),
+    (lambda role, given: given, 2, 1536),
+], ids=["one step of four", "three steps proven beside a step its data decides", "both reading alike"])
+def test_a_buffer_its_roles_read_is_reread_as_far_as_their_proven_steps_entail(trips, readers, reread):
+    """Two warpgroups walking four steps together, the first `readers` of them copying a 512-byte row each
+    step, the trips of each given by its range (a count read from an input, `given`, where its data decides
+    them). The first walking one step and the second three: the row read once, no reread (Train 1536's
+    review, F1: an equal split read it twice, 512 bytes past it). The first proven to walk three, the
+    second's its data's: the row read three times at least, 1,024 bytes past it. Both reading alike: four
+    reads however the steps split, 1,536 bytes past it."""
+    row, counted = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.int32)
 
-    def body(source, out, staged, barrier):
+    def body(source, counts, out, staged, held, barrier, given):
         role = lax.axis_index("wg")
+        # The counts copied once, by the first, every role awaiting them.
+        pl.when(role == 0)(lambda: plgpu.copy_gmem_to_smem(counts, held, given))
+        plgpu.barrier_wait(given)
 
         def step(index, carry):
             mosaic.step_index(index)
-            pl.when(role == 0)(lambda: _read(source, staged, barrier))
+            pl.when(role < readers)(lambda: _read(source, staged, barrier))
             return carry
 
-        lax.fori_loop(0, trips(role, staged), step, 0)
+        lax.fori_loop(0, trips(role, held[0]), step, 0)
         _stored(staged, out)
 
     launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg",
-                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.SMEM((4,), jnp.int32),
+                                         plgpu.Barrier(), plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row, counted).jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     assert emission.launch_work(kernel, Stated(steps=4)).l2_bytes == reread
 
