@@ -456,8 +456,7 @@ def _statistics(family: mosaic.Family, refs: list, row, head, block_q: int, *, s
 
 @tuning.lowered_once(("walk",))
 def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
-                  drop: Dropout | None, *, walk: _Backward, head: int
-                  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                  drop: Dropout | None, *, walk: _Backward) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The fast form's one launch of a call whose score hook, if any, takes no parameters
     (`BackwardTiles.fused`), dropping where `drop` draws (under the dropping call's D, the forward's dropped
     split sums', `gradient.split_delta`), on the dQ launch's layout: each consumer's `block_k` keys of a query
@@ -471,7 +470,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     paired over element-wise adds (`dq_summed`), each query tile's dQ is the consumers' sum, added once
     (`_dq_summed`); where its consumers share dQ by its columns (`dq_shared`), each walks every step any of
     them reads and adds its share of the columns over every consumer's keys (`DqShare`), as the call's own
-    head width admits (`head`, before its operands pad to the family's columns). Returns dQ
+    head width admits (its register facts', `BackwardRegisters.width`, before any padding). Returns dQ
     `[B, Qp, H, D]`, dK and dV `[B, Kp, KV, D]`: dQ fp32, dK and dV the keys' and values' dtype where it
     stores them so (`stores_typed`), fp32 otherwise."""
     batch, queries, heads, width = query.shape
@@ -487,7 +486,8 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
                          grouped=heads != kv_heads, rounded=walk.rounded, anchored=walk.dropped,
-                         head=head, keys=bounding_keys(walk.spec.form, walk.spec.keys))
+                         head=None if walk.registered is None else walk.registered.width,
+                         keys=bounding_keys(walk.spec.form, walk.spec.keys))
     stats_streamed, typed, shared = plan.streamed, plan.typed, plan.shared
     scoped, rings, after = plan.allocations
     # A step of consumers sharing dQ holds its scores unsplit (`_Backward.overlapped`).
@@ -517,7 +517,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
                    for index in range(consumers)]
         # Where every consumer walks every streamed tile (its walk common, as its cost states it), an empty
         # reach takes no part (`_streamed`): a spans block map's `[0, 0)` added masked steps no query reads.
-        streamed = _streamed(reaches, walked=family.walks_streamed or shared)
+        # A full or causal call's reaches end at one static last tile, an empty one's there too, so its
+        # bounds are the same either way and keep that static end.
+        streamed = _streamed(reaches, walked=(family.walks_streamed or shared) and spans is not None)
         kv_views = functools.partial(_kv_views, family, (k_ref, v_ref), (row, key_head), pair_first,
                                      (block_k, width))
 
