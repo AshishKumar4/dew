@@ -1371,7 +1371,11 @@ class OuterProgram:
         return executable, digest, weak_types, settled
 
     def lower(self, *args, **kwargs) -> jax.stages.Lowered:
-        return self.trace(*args, **kwargs).lower()
+        """The call's program lowered as its compile lowers it (`_lowered_aside`): its launches certified
+        aside while it traces, on the compile threads, and lowered afresh past a refused config. Traced and
+        lowered alone, each launch certified in turn on the tracing thread: a prepare's lowerings took 64 s
+        of a tiny GPT-OSS's 246 s that way (row 5556, `tests/test_gpu_flows.py` sinks, sinks-probe3)."""
+        return self._lowered_aside(args, kwargs, [])[0]
 
     def trace(self, *args, **kwargs) -> jax.stages.Traced:
         return self._snapshot_trace(args, kwargs)[0]
