@@ -90,6 +90,23 @@ def _kernels(part: int) -> None:
         # The Pallas-Triton dK/dV launch's prescaled query on an H100: right and repeating (the pipeliner's
         # race, attention_triton_stages).
         *cells_of(triton_stages.a_prescaled_tritons_backward_is_on_par_and_repeats_on_an_h100, "sm90"),
+        # Its longest compiles first, a part's first cell each (`parted`, every eighth): the template's paged
+        # decode at every order, a paged decode step of pages fewer than a key tile holds and a verify block,
+        # beside the Pallas-Triton prescaled cases above, so no part holds two of them past a third and each
+        # starts before its part's lighter cells (at four parts, the 16-key step began after an edge's orders
+        # and ran past its prepare's 495 s deadline). A cell's part is its place's: one placed between
+        # others moves every cell after it into another part, whose prepare record main's does not match
+        # (train 1482); a new cell goes last.
+        *(Cell(f"the template's paged decode holds every order: {edge}",
+               functools.partial(contracts.test_the_paged_decode_kernel_holds_every_order, edge,
+                                 "template_paged"), "sm90")
+          for edge in contracts.EDGES),
+        *(Cell(f"a paged decode step of {page}-key pages is on par",
+               functools.partial(decode_template.a_paged_decode_step_of_small_pages_is_on_par, page))
+          for page in decode_template.served_small_pages()),
+        *(Cell(f"a verify block of {drafts} through the route is on par",
+               functools.partial(decode_template.a_verify_block_through_the_route_is_on_par, drafts))
+          for drafts in (4, 8, 16)),
         *(Cell(f"the Pallas-Triton mainloop's default is finite at fp32's edges: {family}",
                functools.partial(stability.default_is_finite, family, "triton"), at_run=FINITE_AT_RUN)
           for family in stability.GPU_TRITON_FAMILIES),
@@ -108,10 +125,6 @@ def _kernels(part: int) -> None:
                functools.partial(stability.test_decode_is_finite_and_as_exact_as_the_reference_at_fp32s_edges,
                                  family, form))
           for family, form in sorted(stability.GPU_ONLY["decode"])),
-        *(Cell(f"the template's paged decode holds every order: {edge}",
-               functools.partial(contracts.test_the_paged_decode_kernel_holds_every_order, edge,
-                                 "template_paged"), "sm90")
-          for edge in contracts.EDGES),
         *(Cell(f"the Mosaic mainloop's default is finite at fp32's edges: {family}",
                functools.partial(stability.default_is_finite, family, "mosaic"), "sm90", at_run=FINITE_AT_RUN)
           for family in stability.mosaic_families()),
@@ -137,14 +150,6 @@ def _kernels(part: int) -> None:
              decode.attention_the_decode_kernel_takes_differentiates_as_the_folded_attention),
         Cell("a decode call naming cuDNN differentiates under deterministic ops",
              decode.a_decode_call_naming_cudnn_differentiates_under_deterministic_ops),
-        *(Cell(f"a verify block of {drafts} through the route is on par",
-               functools.partial(decode_template.a_verify_block_through_the_route_is_on_par, drafts))
-          for drafts in (4, 8, 16)),
-        *(Cell(f"a paged decode step of {page}-key pages is on par",
-               functools.partial(decode_template.a_paged_decode_step_of_small_pages_is_on_par, page))
-          for page in decode_template.served_small_pages()),
-        # A new cell goes last: a cell's part is its place's (`parted`), and one placed between others moves
-        # every cell after it into another part, whose prepare record main's does not match (train 1482).
         Cell("a decode step's value tangent is finite past its raw products",
              decode.a_decode_steps_value_tangent_is_finite_past_its_raw_products,
              at_run="no check-1 site: one tangent its run computes and compares exactly"),
