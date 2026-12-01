@@ -667,13 +667,30 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
             return jax.jvp(jax.grad(loss), (r,), (tangent,))
         return run
 
-    with generation.assumed(generation_name, interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+    # Checkpointed AD (value, gradients, and forward-over-reverse) through the real `jax.checkpoint`
+    # boundary (CPU Mosaic interpreter emits OrderedIOEffect which remat rejects, tested directly below).
+    with generation.assumed(generation_name), generation.chosen(grouped_matmul="xla"):
         apart, truth = (with_gradients(_apart("swiglu", None, truth=t)) for t in (False, True))
         assert_as_exact(with_gradients(rematted), jax.jit(apart), _draw,
-                        f"wide swiglu minimal remat on {generation_name}", seeds=SEEDS, truth_fn=truth)
+                        f"wide swiglu minimal remat checkpoint on {generation_name}", seeds=SEEDS,
+                        truth_fn=truth)
         assert_as_exact(hvp(rematted), jax.jit(hvp(_apart("swiglu", None))), _draw,
-                        f"wide swiglu minimal remat hvp on {generation_name}", seeds=SEEDS,
+                        f"wide swiglu minimal remat checkpoint hvp on {generation_name}", seeds=SEEDS,
                         truth_fn=hvp(_apart("swiglu", None, truth=True), wide=True))
+
+    def minimal_wide(r, g, u, d):
+        with recomputing(recomp, retained=retained):
+            return wide_products(r, (g, u, d), "swiglu", interpret_on_cpu=True)
+
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+          generation.routes() as routes):
+        assert_as_exact(with_gradients(minimal_wide), jax.jit(apart), _draw,
+                        f"wide swiglu minimal remat mosaic on {generation_name}", seeds=SEEDS,
+                        truth_fn=truth)
+        assert_as_exact(hvp(minimal_wide), jax.jit(hvp(_apart("swiglu", None))), _draw,
+                        f"wide swiglu minimal remat mosaic hvp on {generation_name}", seeds=SEEDS,
+                        truth_fn=hvp(_apart("swiglu", None, truth=True), wide=True))
+    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
 
 
 @COMPILES_ON_CPU
@@ -716,6 +733,7 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
                                       ("down", (hidden, depth)))}}
     with generation.chosen(gated_mlp="wide", grouped_matmul="mosaic"):
         launches = kernel_launches(lowered_for(pullback, (params, x, x), target))
+        eval_launches = kernel_launches(lowered_for(rematted, (params, x), target))
         decode_launches = kernel_launches(lowered_for(minimal_decode, (params, x), target))
     wide_fwd_runs = sum(times for c, times in launches if c.kind == "mosaic_gpu"
                         and (TOKENS, depth) in c.operands and (1, depth, 2 * hidden) in c.operands)
@@ -726,11 +744,13 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
     assert sum(times for _, times in down_dx) == 1, down_dx
     assert all(c.operands.count((TOKENS, hidden)) == 0 for c, _ in down_dx), down_dx
     assert all(c.signature is not None and len(c.signature[1]) == 1 for c, _ in down_dx), down_dx
-    wide_decode = [(c, times) for c, times in decode_launches if c.kind == "mosaic_gpu"
-                   and (TOKENS, depth) in c.operands and (1, depth, 2 * hidden) in c.operands]
-    assert sum(times for _, times in wide_decode) == 1, wide_decode
-    assert wide_decode[0][0].signature is not None
-    assert wide_decode[0][0].signature[1] == (((TOKENS, hidden), "bf16"),), wide_decode[0][0].signature
+    for label, fwd_launches in (("minimal-eval", eval_launches), ("minimal-decode", decode_launches)):
+        wide_fwd = [(c, times) for c, times in fwd_launches if c.kind == "mosaic_gpu"
+                    and (TOKENS, depth) in c.operands and (1, depth, 2 * hidden) in c.operands]
+        assert sum(times for _, times in wide_fwd) == 1, (label, wide_fwd)
+        assert wide_fwd[0][0].signature is not None
+        assert wide_fwd[0][0].signature[1] == (((TOKENS, hidden), "bf16"),), (
+            label, wide_fwd[0][0].signature)
 
 
 @COMPILES_ON_CPU
@@ -886,9 +906,9 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
     options = {"transpose_rhs": True, "interpret_on_cpu": False, "precision": None, "dense": False,
                "first": None, "gather": None}
     lhs_g = jax.ShapeDtypeStruct((512, 128), jnp.bfloat16)
-    rhs_g = jax.ShapeDtypeStruct((16, 2048, 128), jnp.bfloat16)
+    rhs_g = jax.ShapeDtypeStruct((16, 1024, 128), jnp.bfloat16)
     sizes_g = jax.ShapeDtypeStruct((16,), jnp.int32)
-    side_g = jax.ShapeDtypeStruct((512, 2048), jnp.bfloat16)
+    side_g = jax.ShapeDtypeStruct((512, 1024), jnp.bfloat16)
     wide_tile = tiling.Tiles(64, 256, 64, 4, 8, warpgroups=1, cluster=1, family="wgmma")
     narrow_tile = tiling.Tiles(64, 128, 64, 4, 8, warpgroups=1, cluster=1, family="wgmma")
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
@@ -915,17 +935,18 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
         # shared legal pin accepted by both plain and hooked keeps the epilogue.
         dense_opts = {**options, "dense": True}
         lhs_d = jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16)
-        rhs_d = jax.ShapeDtypeStruct((9216, 2560), jnp.bfloat16)
+        rhs_d = jax.ShapeDtypeStruct((1, 9216, 2560), jnp.bfloat16)
+        sizes_d = jax.ShapeDtypeStruct((1,), jnp.int32)
         gate_d = jax.ShapeDtypeStruct((8192, 9216), jnp.bfloat16)
         up_d = jax.ShapeDtypeStruct((8192, 9216), jnp.bfloat16)
 
         def pulled(acc, g, u):
-            return acc * jax.nn.silu(g) + u, acc * u
+            return acc * activations.silu(g) + u, acc * u
 
         assert not gemm_route._keeps_launch(
-            lhs_d, rhs_d, None, pulled, (gate_d, up_d), (jnp.bfloat16, jnp.bfloat16), (), dense_opts)
+            lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (jnp.bfloat16, jnp.bfloat16), (), dense_opts)
         h_dense_call, h_dense_prod = gemm._gemm_call(
-            lhs_d, rhs_d, jax.ShapeDtypeStruct((1,), jnp.int32), None, (), (), pulled, (gate_d, up_d),
+            lhs_d, rhs_d, sizes_d, None, (), (), pulled, (gate_d, up_d),
             (("rows", "columns"), ("rows", "columns")), (jnp.bfloat16, jnp.bfloat16), several=True,
             transpose_rhs=True, interpret=False, precision=None, dense=True, paired=None, first=None,
             gather=None, scatter=None, summed_as=())
@@ -936,4 +957,4 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
         assert shared_tile is not None
         with tuning.pinned({grouped_matmul.MosaicGmm: shared_tile}):
             assert gemm_route._keeps_launch(
-                lhs_d, rhs_d, None, pulled, (gate_d, up_d), (jnp.bfloat16, jnp.bfloat16), (), dense_opts)
+                lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (jnp.bfloat16, jnp.bfloat16), (), dense_opts)

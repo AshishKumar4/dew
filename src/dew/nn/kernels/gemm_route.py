@@ -167,24 +167,23 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
 
 
 def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
-    """Scheduled wave count and per-CTA output area for `tile` on `case`'s actual Mosaic grid (groups,
-    clusters, splits, and swapped axes)."""
+    """Scheduled wave count and per-CTA output area for `tile` on `case`'s `pricing.gmm_walk` grid
+    (group boundaries, clusters, splits, and swapped axes)."""
     from dew.nn.kernels.templates import cost as unit_cost
     from dew.nn.kernels.templates.gemm import pricing
 
     target = case.call.target
     unswapped = dataclasses.replace(tile, swapped=False)
     family = pricing.family_of(unswapped, ba.arguments['tokens'].dtype, target)
-    rows, _, width = case.extents
+    rows, depth, width = case.extents
     if tile.swapped:
-        out_rows, out_cols, groups = width, rows, None
+        walk = pricing.gmm_walk(unswapped, family, rows=width, called=None, width=rows, depth=depth,
+                                groups=None)
     else:
-        out_rows, out_cols = rows, width
         groups = None if bool(ba.arguments.get('dense')) else ba.arguments['sizes'].shape[0]
-    active = 1 if groups is None else min(groups, out_rows)
-    row_tiles = active * pricing.row_grid(unswapped, family, -(-out_rows // max(active, 1)))
-    col_tiles = -(-out_cols // pricing.tile_columns(unswapped, family))
-    ctas = unswapped.cluster * row_tiles * col_tiles * unswapped.splits
+        walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
+                                groups=groups)
+    ctas = unswapped.cluster * walk.walked * unswapped.splits
     mps = target.multiprocessors or 1
     waves = unit_cost.spread(ctas, unit_cost.wave(mps, unswapped.programs))
     cta_area = (pricing.tile_rows(unswapped, family) * pricing.tile_columns(unswapped, family)
