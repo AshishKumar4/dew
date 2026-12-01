@@ -905,20 +905,21 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
 
     options = {"transpose_rhs": True, "interpret_on_cpu": False, "precision": None, "dense": False,
                "first": None, "gather": None}
-    lhs_g = jax.ShapeDtypeStruct((512, 128), jnp.bfloat16)
-    rhs_g = jax.ShapeDtypeStruct((16, 1024, 128), jnp.bfloat16)
-    sizes_g = jax.ShapeDtypeStruct((16,), jnp.int32)
-    side_g = jax.ShapeDtypeStruct((512, 1024), jnp.bfloat16)
+    bf16 = jnp.dtype(jnp.bfloat16)
+    lhs_g = jax.ShapeDtypeStruct((512, 128), bf16)
+    rhs_g = jax.ShapeDtypeStruct((26, 512, 128), bf16)
+    sizes_g = jax.ShapeDtypeStruct((26,), jnp.int32)
+    side_g = jax.ShapeDtypeStruct((512, 512), bf16)
     wide_tile = tiling.Tiles(64, 256, 64, 4, 8, warpgroups=1, cluster=1, family="wgmma")
     narrow_tile = tiling.Tiles(64, 128, 64, 4, 8, warpgroups=1, cluster=1, family="wgmma")
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         plain_call, plain_prod = gemm._gemm_call(
-            lhs_g, rhs_g, sizes_g, None, (), (), None, (), (), (jnp.bfloat16,), several=False,
+            lhs_g, rhs_g, sizes_g, None, (), (), None, (), (), (bf16,), several=False,
             transpose_rhs=True, interpret=False, precision=None, dense=False, paired=None, first=None,
             gather=None, scatter=None, summed_as=())
         hooked_call, hooked_prod = gemm._gemm_call(
             lhs_g, rhs_g, sizes_g, None, (), (), add_epilogue, (side_g,), (("rows", "columns"),),
-            (jnp.bfloat16,), several=False, transpose_rhs=True, interpret=False, precision=None,
+            (bf16,), several=False, transpose_rhs=True, interpret=False, precision=None,
             dense=False, paired=None, first=None, gather=None, scatter=None, summed_as=())
         p_case = grouped_matmul.grouped_case(*plain_call, product=plain_prod, whole=True)
         h_case = grouped_matmul.grouped_case(*hooked_call, product=hooked_prod, whole=True)
@@ -929,25 +930,25 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
         with tuning.pinned({(p_op, p_op.keyed(p_ba).autotuning_cache_key): wide_tile,
                             (h_op, h_op.keyed(h_ba).autotuning_cache_key): narrow_tile}):
             assert not gemm_route._keeps_launch(
-                lhs_g, rhs_g, sizes_g, add_epilogue, (side_g,), (jnp.bfloat16,), (), options)
+                lhs_g, rhs_g, sizes_g, add_epilogue, (side_g,), (bf16,), (), options)
 
         # On Qwen3.5-4B down dX, unpinned multi-side epilogue shrinks the tile and is refused, whereas a
         # shared legal pin accepted by both plain and hooked keeps the epilogue.
         dense_opts = {**options, "dense": True}
-        lhs_d = jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16)
-        rhs_d = jax.ShapeDtypeStruct((1, 9216, 2560), jnp.bfloat16)
+        lhs_d = jax.ShapeDtypeStruct((8192, 2560), bf16)
+        rhs_d = jax.ShapeDtypeStruct((1, 9216, 2560), bf16)
         sizes_d = jax.ShapeDtypeStruct((1,), jnp.int32)
-        gate_d = jax.ShapeDtypeStruct((8192, 9216), jnp.bfloat16)
-        up_d = jax.ShapeDtypeStruct((8192, 9216), jnp.bfloat16)
+        gate_d = jax.ShapeDtypeStruct((8192, 9216), bf16)
+        up_d = jax.ShapeDtypeStruct((8192, 9216), bf16)
 
         def pulled(acc, g, u):
             return acc * activations.silu(g) + u, acc * u
 
         assert not gemm_route._keeps_launch(
-            lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (jnp.bfloat16, jnp.bfloat16), (), dense_opts)
+            lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (bf16, bf16), (), dense_opts)
         h_dense_call, h_dense_prod = gemm._gemm_call(
             lhs_d, rhs_d, sizes_d, None, (), (), pulled, (gate_d, up_d),
-            (("rows", "columns"), ("rows", "columns")), (jnp.bfloat16, jnp.bfloat16), several=True,
+            (("rows", "columns"), ("rows", "columns")), (bf16, bf16), several=True,
             transpose_rhs=True, interpret=False, precision=None, dense=True, paired=None, first=None,
             gather=None, scatter=None, summed_as=())
         hd_case = grouped_matmul.grouped_case(*h_dense_call, product=h_dense_prod, whole=True)
@@ -957,4 +958,4 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
         assert shared_tile is not None
         with tuning.pinned({grouped_matmul.MosaicGmm: shared_tile}):
             assert gemm_route._keeps_launch(
-                lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (jnp.bfloat16, jnp.bfloat16), (), dense_opts)
+                lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (bf16, bf16), (), dense_opts)

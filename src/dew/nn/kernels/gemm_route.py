@@ -183,7 +183,7 @@ def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
         groups = None if bool(ba.arguments.get('dense')) else ba.arguments['sizes'].shape[0]
         walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
                                 groups=groups)
-    ctas = unswapped.cluster * walk.walked * unswapped.splits
+    ctas = unswapped.cluster * walk.slots
     mps = target.multiprocessors or 1
     waves = unit_cost.spread(ctas, unit_cost.wave(mps, unswapped.programs))
     cta_area = (pricing.tile_rows(unswapped, family) * pricing.tile_columns(unswapped, family)
