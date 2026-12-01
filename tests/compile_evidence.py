@@ -17,6 +17,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -30,6 +31,8 @@ SCHEMA = 1
 """The form of a kept evidence's body: a change to it takes the next, so no reader reads another's."""
 PREFIX = f"{records.CACHE_PREFIX}/compile-evidence/"
 """Where the test cache keeps compile evidence, beside rows' records."""
+BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+"""A kept cubin's form, strict base64 (its length a multiple of four besides), which decodes without fail."""
 WRITE_TOKEN, READ_TOKEN = "DEW_XLA_CACHE_TOKEN", "DEW_XLA_CACHE_READ_TOKEN"
 """The test cache's tokens: a run that may write keeps what it makes; one that may only read reads."""
 
@@ -67,12 +70,22 @@ def _token(writing: bool) -> str | None:
     return os.environ.get(WRITE_TOKEN) or (None if writing else os.environ.get(READ_TOKEN))
 
 
-def _read(found: dict) -> Evidence | None:
-    """A kept body read, None where it is not this schema's."""
-    if found.get("schema") != SCHEMA or not isinstance(found.get("text"), str):
+def _read(found: object) -> Evidence | None:
+    """A kept body read, None (a miss, made again) where it is not this schema's whole form: an object of
+    this schema, ptxas's report a string, its cubin present as null (a refusal, kept as one) or as strict
+    base64, and nvdisasm's listing present as null or a string, none beside a refusal (14494: a body missing
+    its cubin read as a kept refusal, and one whose cubin did not decode failed the gate)."""
+    if not (isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("text"), str)
+            and "cubin" in found and "listing" in found):
         return None
-    cubin = found.get("cubin")
-    return Evidence(found["text"], None if cubin is None else base64.b64decode(cubin), found.get("listing"))
+    cubin, listing = found["cubin"], found["listing"]
+    if listing is not None and not isinstance(listing, str):
+        return None
+    if cubin is None:
+        return Evidence(found["text"], None, None) if listing is None else None
+    if not (isinstance(cubin, str) and len(cubin) % 4 == 0 and BASE64.fullmatch(cubin)):
+        return None
+    return Evidence(found["text"], base64.b64decode(cubin, validate=True), listing)
 
 
 def evidence(stated_key: str, made: Callable[[], Evidence]) -> Evidence:
