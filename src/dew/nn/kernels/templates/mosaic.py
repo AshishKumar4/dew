@@ -991,9 +991,9 @@ class Issuer[Accumulator](abc.ABC):
 
     def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = (), held: tuple = ()) -> tuple:
         """The `(shape, dtype)` stand-ins of the values it keeps in scratch memory beside a program's
-        allocations (`gemm.mosaic_gpu.Allocations.scope`): its operand `blocks` held once more, its `outputs`'
-        accumulators carried as values, `summed` the outputs a launch sums its products into in place, `held`
-        the accumulators a persistent launch holds in scratch memory itself (`Family.persist`'s
+        allocations (`gemm.allocations.Allocations.scope`): its operand `blocks` held once more, its
+        `outputs`' accumulators carried as values, `summed` the outputs a launch sums its products into in
+        place, `held` the accumulators a persistent launch holds in scratch memory itself (`Family.persist`'s
         `accumulators`): none where they live in registers."""
         del blocks, outputs, summed, held
         return ()
@@ -1769,6 +1769,12 @@ class Transport[Allocated, Opened](abc.ABC):
     """Whether its copies' rows start at whole tiles of its layout (a TPU core's DMAs: 8 sublanes of 32-bit
     words), so a GEMM tiles from such rows and stores whole tiles of them (`gemm.row_tiles.row_unit`)."""
 
+    def tiled_rows(self, dtype) -> int:
+        """The rows of `dtype` a tile of its layout holds, where its copies start at whole tiles of it
+        (`copies_tiled_rows`: 8 sublanes of 32-bit words, 16 rows of bf16): the one statement its stores
+        (`mosaic_tpu.VmemRings.persist`) and a GEMM's row tiles (`gemm.row_tiles.row_unit`) read."""
+        return 8 * 4 // jnp.dtype(dtype).itemsize
+
     feeds_itself: bool = False
     """Whether its consumers issue their own rings' loads, no producer beside them (`ConsumerFed`): every
     consumer walks every step, so a template may split a step's work between them (attention's dK and dV:
@@ -2023,7 +2029,7 @@ class Transport[Allocated, Opened](abc.ABC):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Allocated | None = None) -> None:
+                once: Allocated | None = None, whole: bool = False) -> None:
         """A persistent kernel's tiles, the grid `tiles` spread over the launch's programs along `axis`, its
         streams (`streams`, as `scoped` hands them) running on across them: `schedule(index)` gives a tile's
         `persistent.Scheduled`, whether it streams anything, its step count, each stream's view (`viewed`: a
@@ -2051,7 +2057,10 @@ class Transport[Allocated, Opened](abc.ABC):
         with; a family without a producer role takes none. With `pingpong`, on a family that takes it
         (`takes_pingpong`), its two consumers take alternate tiles whole, their products in turn
         (`persistent.consumed`'s `turns`), each consumer's tile its own share
-        (`gemm.tiling.Tiles.pingpong`)."""
+        (`gemm.tiling.Tiles.pingpong`). `whole` states, as the launch's tiling decides it, that every store
+        `finish` makes is a whole tile from its window's first row (`first` 0, `stored` its rows): none shifts
+        its window back from the output's end, so a family that would read such a window back before a store
+        stages each output once (`output_staging`'s `whole`)."""
 
     @abc.abstractmethod
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
@@ -2137,11 +2146,14 @@ class Transport[Allocated, Opened](abc.ABC):
         tiles' and its reads' (`schedule`)."""
         return [self.schedule(consumers), self.schedule(consumers)]
 
-    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None) -> list:
+    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
+                       whole: bool = False) -> list:
         """The shared memory `persist` stages each of `outputs` (`(shape, dtype)`, a tile's) in, which a
         template's allocations count as its own (`resources.Scope`): the whole tile, where a family stages
-        it whole, which takes no `chunks` (chunk columns and buffers, `stores.output_staging`'s `staging`)."""
-        del consumers
+        it whole, which takes no `chunks` (chunk columns and buffers, `stores.output_staging`'s `staging`).
+        `whole`, `persist`'s: every store of the launch a whole tile from its window's first row, which its
+        tiling decides; a family staging no window it reads back stages the same either way."""
+        del consumers, whole
         return [plgpu.SMEM(shape, dtype) for shape, dtype in refuse_staging(self, chunks, outputs)]
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,

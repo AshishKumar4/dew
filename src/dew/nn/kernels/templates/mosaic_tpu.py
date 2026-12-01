@@ -127,16 +127,17 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         """VMEM scratch stand-ins for the operand `blocks` a product holds once more beside its rings (a left
         operand read as its block's transpose, which the MXU contracts over its columns alone, and a product's
         left block, which a v5e's matmul lowering holds 0.32 to 0.85 of at four tiles, a v6e's none:
-        `gemm.mosaic_gpu.Allocations.copied`; every other block its rings' double buffer holds as loaded),
+        `gemm.allocations.Allocations.copied`; every other block its rings' double buffer holds as loaded),
         fp32 `outputs` tiles a walk carries as values (each `VALUES` copies), and fp32 accumulators a
         persistent launch holds in VMEM in place (`held`, each once). An output a launch sums its products
         into in place (`summed`: a kernel gradient's fp32 tile, `tgmm`) holds one fp32 tile more. A
         compile-only TPU's scoped VMEM, bisected over its limit with its accumulators held, held a product's
         buffers and accumulator exactly on a v6e, and at most a left block more on a v5e (four tiles of
         Qwen3.5-4B's up and down projections, 3.00 to 16.96 MiB); a dense kernel gradient's within its
-        statement (five tiles, 5.33 to 22.66 MiB); a grouped one's, whose boundary steps zero their
-        neighbours' rows, up to 0.48 MiB past it at 512 x 512 x 1024 (rows 10152, 14266, 14318;
-        probe/gemm-40-v4). Every other caller passes none, its scratch unchanged."""
+        statement (five tiles, 5.33 to 22.66 MiB); a grouped one's, whose walk rewrites its stages, one fp32
+        tile more at every tile, which its statement counts in `summed` (`gemm.allocations.Allocations.apart`;
+        rows 10152, 14266, 14318, 14327; probe/gemm-40-v4, gemm-41g). Every other caller passes none, its
+        scratch unchanged."""
         operands = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in blocks.values())
         values = tuple(jax.ShapeDtypeStruct(shape, jnp.float32)
                        for shape, _ in outputs for _ in range(VALUES))
@@ -372,11 +373,14 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         del steps
         return tuple(ring['slots'] for ring in streams.values()), ()
 
-    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None) -> list:
-        # Each output's tile staged in VMEM twice its rows: a store's window shifted back to the output's
-        # last rows holds the tile at the shift (`persist`'s `store`), whole, in no chunks.
+    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
+                       whole: bool = False) -> list:
+        # Each output's tile staged in VMEM, whole, in no chunks: at its rows where every store of the launch
+        # is a whole tile from its window's first row (`whole`), else twice them, a store's window shifted
+        # back to the output's last rows holding the tile at the shift beside the window read back
+        # (`persist`'s `store`): 2 MiB of a 1024 x 1024 bf16 forward's 12 (row 14327).
         _one(consumers)
-        return [pltpu.VMEM((2 * shape[0], *shape[1:]), dtype)
+        return [pltpu.VMEM(((1 if whole else 2) * shape[0], *shape[1:]), dtype)
                 for shape, dtype in mosaic.refuse_staging(self, chunks, outputs)]
 
     def opened(self, allocated, views: dict | None = None):
@@ -395,7 +399,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None) -> None:
+                once: dict | None = None, whole: bool = False) -> None:
         del producer  # no producer role of its own
         self.pingponged(pingpong)
         # A launch's tiles round-robin over its programs, each tile's outputs staged in VMEM and copied out
@@ -410,7 +414,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         for extent in tiles:
             total *= extent
 
-        staging_of = self.output_staging(outputs, consumers, chunks)
+        staging_of = self.output_staging(outputs, consumers, chunks, whole=whole)
 
         def run(*allocated):
             staging, homes = allocated[:len(staging_of)], allocated[len(staging_of):]
@@ -424,7 +428,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 # `gemm.mosaic_gpu._walked_rows`).
                 row_start, first, stored, column, *_ = place
                 staged = staging[output]
-                rows, unit = staged.shape[0] // 2, 8 * 4 // staged.dtype.itemsize
+                rows, unit = staged.shape[0] // (1 if whole else 2), self.tiled_rows(staged.dtype)
                 if ref.shape[0] % unit:
                     # A window shifted back to the output's end would start off its layout's tiles, and
                     # a launch's outputs are whole tiles of it (`gemm.row_tiles.output_rows`, `_aligned`).
@@ -434,10 +438,10 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                     # A tile storing every row of its window (a dense call's whole tile) stages and copies it
                     # whole, nothing read back, its value written as computed: where a read-back ran first,
                     # the value waited for it beside it in VMEM, its tile once more (probe/gemm-39tail2).
-                    whole = ref.at[pl.ds(pl.multiple_of(row_start, unit), rows),
-                                   pl.ds(column, staged.shape[1])]
+                    into = ref.at[pl.ds(pl.multiple_of(row_start, unit), rows),
+                                  pl.ds(column, staged.shape[1])]
                     staged[:rows] = value.astype(staged.dtype)
-                    pltpu.sync_copy(staged.at[:rows], whole)
+                    pltpu.sync_copy(staged.at[:rows], into)
                     return
                 start = pl.multiple_of(jnp.minimum(row_start, ref.shape[0] - rows), unit)
                 shift = pl.multiple_of(row_start - start, unit)
