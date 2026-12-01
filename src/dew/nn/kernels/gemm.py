@@ -1742,9 +1742,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     output (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient, `_input_cotangents`); `selected`,
     the route a caller's selection of the call found (`_one_launch`'s), run and reported as it is
     (`grouped_matmul.launched`'s)."""
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
+    @tuning.one_call
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                joined, beside, chained, *, interpret):
         # An fp32 product asked above the default precision runs as its operands' bf16 parts where a launch

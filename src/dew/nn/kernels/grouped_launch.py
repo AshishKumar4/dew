@@ -76,6 +76,9 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     # tokamax serializes a launch's arguments into the program by their types.
     HOOKS: ClassVar[tuple[str, ...]] = ('hooks',)
 
+    # A direct call, like gemm's full route, reuses hook analyses between legality and emission.
+    __call__ = tuning.one_call(base.Template.__call__)
+
     def bind(self, *args, **kwargs):
         """tokamax's binding, its hooks stating the dtypes a kernel traces them at where the call left them
         unstated (a launch called itself): the prologue's at the tokens' and its side operands' dtypes, the
@@ -124,8 +127,12 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         epilogue each prepared, an explicit caller's and an inferred fusion's alike (`tuning.prepared`)."""
         if not isinstance(value, Hooks):
             return super().prepared(name, value)
-        return dataclasses.replace(value, prologue=tuning.prepared(value.prologue),
-                                   epilogue=tuning.prepared(value.epilogue))
+        def prepare(hook):
+            if hook is None or isinstance(hook, tuning.Prepared):
+                return hook
+            return tuning.once_a_call(hook, ("prepared_grouped_hook",), lambda: tuning.prepared(hook))
+
+        return dataclasses.replace(value, prologue=prepare(value.prologue), epilogue=prepare(value.epilogue))
 
     def traced(self, name: str, value: Callable | str | None) -> str | None:
         """The launch's `Hooks` as its picks key them (`tuning.KernelOp.traced`): each hook by what it

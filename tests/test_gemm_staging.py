@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS, lowers
+from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
@@ -105,6 +105,7 @@ def test_sm120_output_staging_admits_three_stage_128x256_and_compiles():
             assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
 
 
+@COMPILES_ON_CPU
 @pytest.mark.parametrize("hook", [None, "centered rows", "column then row reduction"])
 def test_a_g4_epilogue_is_priced_at_its_emitted_shared_allocation(hook):
     """The same two-consumer tile with no hook, a reducing hook, or two successive reductions.
@@ -124,13 +125,22 @@ def test_a_g4_epilogue_is_priced_at_its_emitted_shared_allocation(hook):
     gmm = grouped_matmul.MosaicGmm()
     tile = tiling.Tiles(128, 256, 32, 3, 8, warpgroups=2, family="mma.sync.fed", staging=(64, 1))
     operand = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    hooks = Hooks(epilogue={None: None, "centered rows": centered, "column then row reduction": reduced}[hook])
+    functions = {None: None, "centered rows": centered, "column then row reduction": reduced}
+    hooks = Hooks(epilogue=functions[hook])
     with generation.assumed("sm120"):
         ba = gmm.bind(operand((8192, 9728)), operand((1, 9728, 2560)), jax.ShapeDtypeStruct((1,), jnp.int32),
                       out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True, hooks=hooks)
         shared = gmm.staged_bytes(ba, tile, generation.gpu_target())
         case = KernelCase("fed epilogue scratch", lambda: gmm.lowering(ba, tile))
         (record,) = compile_mosaic_kernels([case], "sm120")
+        # At n160 only the column-reducing hook still reduces. Its scratch puts the five-stage
+        # ring past the real G4 limit, which the unhooked and shape-conditioned finishes still fit.
+        edge = dataclasses.replace(tile, block_n=160, stages=5, staging=(32, 1))
+        assert gmm.legal(ba, edge, generation.gpu_target()) is (hook != "column then row reduction")
+        if hook == "column then row reduction":
+            (refused,) = compile_mosaic_kernels([KernelCase("over budget", lambda: gmm.lowering(ba, edge))],
+                                                "sm120")
+            assert refused["shared"] == gmm.staged_bytes(ba, edge, generation.gpu_target())
     (binary,) = record["binaries"]
     assert binary["shared"] == shared and not binary["spilled"], binary
 
