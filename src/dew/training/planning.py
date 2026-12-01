@@ -1126,6 +1126,8 @@ class FitSearch[LossT, EffectsT]:
     placed state serves an unplaced one."""
     parting: Parting | None = None
     """How its search parted its joined Newton-Schulz stacks (`searched`), None before it climbed."""
+    jumping: Rung | None = None
+    """The place a jump is asking (`asked_jump`), whose miss's whole schedule is read as the start's is."""
     copies: bool = True
     """Whether a narrow rung's step reads narrow copies at all (`dew.training._candidates.copies_narrow`),
     the same on every process: where it reads none, a rung and its copy-free form lower one program, and a
@@ -1468,9 +1470,10 @@ class FitSearch[LossT, EffectsT]:
         if not fit and headroom is not None and probe.temp is not None:
             # The live set of the executable its probe's memory is (`measured`'s `judged`), as its shortfall
             # (row 11833: the step's own, beside its sampled twin's miss).
-            # The start's whole schedule read beside, which its jump prices (`jumped`); no later miss's.
-            live = None if judged is None else LiveSet.of(judged, batch_rows(candidate),
-                                                          profiled=not self.asked)
+            # The start's whole schedule read beside, which its jump prices (`jumped`), and its jump's,
+            # which prices the places past it where it misses; no later miss's.
+            live = None if judged is None else LiveSet.of(
+                judged, batch_rows(candidate), profiled=not self.asked or self.rung_now() == self.jumping)
             # Its temporaries a microbatch's rows scale, as its live set states them, those it states no
             # provenance of among them (the most a split can free of them); every one where it states none.
             scaled = probe.temp if live is None else live.scaled + live.unknown
@@ -1607,13 +1610,10 @@ class FitSearch[LossT, EffectsT]:
         # owner's 2026-11-26 ruling: the fitting place in the second compile), before the start's stacks
         # parted by their count alone; the climb on past it where it misses, its splits left untried
         # asked at the search's end (`untried`), and the start's finer splits its first miss left.
-        jumped: list[Rung] = []
-        if (jump := self.jumped(start, narrow, group, candidates, named[0])) is not None:
-            split = self.asked_jump(jump, candidates, named, ask) or parted(jump.rung)
-            if split is not None:
-                self.said(named)
-                return split
-            jumped.append(jump.rung)
+        split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
+        if split is not None:
+            self.said(named)
+            return split
         if resumed is not None:
             # On from where the start's walk stopped: its next split, down past a fit to the one after its
             # miss, as its walk would have gone on.
@@ -1664,13 +1664,40 @@ class FitSearch[LossT, EffectsT]:
         self.said(named)
         return split
 
+    def jumps(self, start: Rung, narrow: bool, group: int | None, candidates: Sequence[int], named: list[str],
+              ask: Callable[[Rung, str, int], int | None], parted: Callable[[Rung], int | None]
+              ) -> tuple[int | None, list[Rung]]:
+        """The split the place `start`'s schedule reads as fitting fits at (`jumped`, `asked_jump`), asked
+        joined and then parted (`parted`), and where it misses, the next place past it that its own
+        schedule reads as fitting, once; with the places asked, the objective left at `start` where both
+        missed. Its compile states the schedule the start's priced, with what it moved, against what it
+        fell short by (#5015: the fused tile, priced off the start as clearing it, missed by 485,888 B on
+        its own heap; past it, the unfused tile, which fitted)."""
+        jumped: list[Rung] = []
+        jump = self.jumped(start, narrow, group, candidates, named[0])
+        if jump is None:
+            return None, jumped
+        if (split := self.asked_jump(jump, candidates, named, ask) or parted(jump.rung)) is not None:
+            return split, jumped
+        jumped.append(jump.rung)
+        again = self.jumped(jump.rung, narrow, group, candidates, named[self.asked.index(jump.rung)])
+        self.at(start)
+        if again is None:
+            return None, jumped
+        if (split := self.asked_jump(again, candidates, named, ask) or parted(again.rung)) is not None:
+            return split, jumped
+        jumped.append(again.rung)
+        return None, jumped
+
     def asked_jump(self, jump: Jump, candidates: Sequence[int], named: list[str],
                    ask: Callable[[Rung, str, int], int | None]) -> int | None:
         """The split `jump`'s place fits at, asked from the split it was read at (`ask`, `named` naming
         each rung asked), None where it fits at none; where its own split misses, what its assumption
         moved, recorded beside it (`moved`, `jump`'s `missed_by`), whatever compile follows."""
+        self.jumping = jump.rung
         split = ask(jump.rung, "the step does not fit the devices; compiling it again at the place its "
                     "schedule reads as fitting, %s", jump.first)
+        self.jumping = None
         at = named[self.asked.index(jump.rung)]
         if (missed := self.shortfall_at(at, candidates[jump.first])) is not None:
             self.jump["missed_by"] = missed
@@ -1927,21 +1954,45 @@ class FitSearch[LossT, EffectsT]:
                     if (short is not None and frees is not None and frees >= short
                             and (held is None or frees - short > held[0] - held[2])):
                         quotes[(at, index)] = (frees, split, short)
-        fitting = sorted([at, index] for at, index in quotes)
+        # Each place and split read as fitting with what its quote clears the shortfall by.
+        fitting = sorted([at, index, frees - short] for (at, index), (frees, _, short) in quotes.items())
         read = self.gather(fitting if profiles else None)
         if any(verdict is None for verdict in read):
             self.jump = {"jumped": False, "why": "a process's start states no schedule"}
             return None
-        common = sorted(set.intersection(*({tuple(pair) for pair in verdict} for verdict in read)))
+        common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
         if not common:
             self.jump = {"jumped": False, "why": "no place every process reads as fitting"}
             return None
-        at, index = common[0]
+        if start.tile is None:
+            # A head's route the run left to the search: among the places of one recomputation (the same
+            # remat, split, copies, options and Newton-Schulz group), the one whose quote clears the
+            # shortfall by most on the process that reads it least first, no compile having told their
+            # speeds apart (#5015: a fused tile cleared it by 88 MB and missed on XLA's heap by 485,888 B
+            # where the unfused one cleared it by 0.85 GB and fitted). Classes stay in the ladder's order.
+            least = {pair: min(clear for verdict in read for *read_at, clear in verdict
+                               if tuple(read_at) == pair) for pair in common}
+            # Each class numbered in the order its first place stands, told apart by equality: a module's
+            # configuration may hold lists, as a checkpoint's config gives a decoder's layer kinds, which
+            # no hash holds.
+            classes: list[tuple] = []
+            numbered: dict[tuple[int, int], int] = {}
+            for pair in common:
+                place = places[pair[0]]
+                stated = (place.modules, place.narrow, place.xla_defaults, place.ns_group, pair[1])
+                if stated not in classes:
+                    classes.append(stated)
+                numbered[pair] = classes.index(stated)
+            common = sorted(common, key=lambda pair: (numbered[pair], -least[pair]))
+        # The first place every process reads as fitting that no compile asked, a jump's miss among them.
+        unasked = [(at, index) for at, index in common if places[at] not in self.asked]
+        at, index = unasked[0] if unasked else common[0]
         jump = places[at]
         self.at(jump)
         frees, priced_at, short = quotes[(at, index)]
+        missed = {"missed": self.jump} if self.jump is not None and self.jump.get("jumped") else {}
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
-                     "priced_at": priced_at, "short": short, "freed": frees}
+                     "priced_at": priced_at, "short": short, "freed": frees, **missed}
         self.at(start)
         if jump in self.asked:
             self.jump["why"] = "asked already"
