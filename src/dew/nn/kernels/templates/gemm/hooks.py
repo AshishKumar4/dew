@@ -4,7 +4,7 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping
-from typing import NamedTuple, Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, cast, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -298,10 +298,10 @@ def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
 
     rows, width = tile.share, pricing.tile_columns(tile, family)
     forms = quantized.forms_of(hooks.out_forms, dtypes)
-    epilogue = hooks.after()
+    epilogue = cast(Callable, hooks.after())
     columns = read_out(family, (rows, width), dtypes, forms, tile.staging, epilogue).columns
     shape = (rows, columns or family.chunk_columns(width))
-    extents = dict(rows=rows, groups=rows, columns=shape[1])
+    extents = {"rows": rows, "groups": rows, "columns": shape[1]}
     acc = jax.ShapeDtypeStruct(shape, jnp.float32)
     sides = tuple(jax.ShapeDtypeStruct(tuple(extents[axis] for axis in axes), dtype)
                   for axes, dtype in zip(hooks.epilogue_axes, hooks.epilogue_dtypes[1:], strict=True))
@@ -317,9 +317,9 @@ def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
         return lowering._estimate_resources(ctx, program.jaxpr).smem_scratch_bytes
 
     with generation.assumed(target):
-        return tuning.once_a_call(hooks.epilogue, ("epilogue_scratch", arguments, hooks.epilogue_broadcast,
-                                                  layout, params.lowering_semantics, family.reduction_scratch),
-                                  scratch)
+        key = ("epilogue_scratch", arguments, hooks.epilogue_broadcast, layout,
+               params.lowering_semantics, family.reduction_scratch)
+        return tuning.once_a_call(hooks.epilogue, key, scratch)
 
 
 def hook_lowers(hook, tiles: tuple, target) -> bool:
