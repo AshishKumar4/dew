@@ -32,7 +32,7 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from arm_arithmetic import Truth
+from arm_arithmetic import Truth, ahead_on_the_host
 from attention_oracle import anchored_softmax, exact_attention
 from generation_support import here, interprets
 from reference_error import (
@@ -117,8 +117,10 @@ def _normal_drawn(seed, shapes: tuple) -> list:
 
 def _normal(seed: int, *shapes) -> list[np.ndarray]:
     """Standard-normal fp32 arrays of `shapes`, one stream each: one compiled program a set of shapes,
-    where op by op the draws took a third of a family's test (ledger 3902)."""
-    return [np.array(drawn, np.float32) for drawn in _normal_drawn(seed, tuple(map(tuple, shapes)))]
+    where op by op the draws took a third of a family's test (ledger 3902), on the host (a GPU tier
+    prepare's compile-only GPU computes nothing, `arm_arithmetic.ahead_on_the_host`)."""
+    with ahead_on_the_host(wherever=True):
+        return [np.array(drawn, np.float32) for drawn in _normal_drawn(seed, tuple(map(tuple, shapes)))]
 
 
 @functools.partial(jax.jit, static_argnums=3)
@@ -127,8 +129,10 @@ def _uniform_drawn(seed, low, high, shape: tuple):
 
 
 def _uniform(seed: int, low: float, high: float, shape=()) -> np.ndarray:
-    """fp32 draws uniform in `[low, high)`, compiled as `_normal`'s."""
-    return np.asarray(_uniform_drawn(seed, low, high, (shape,) if isinstance(shape, int) else tuple(shape)))
+    """fp32 draws uniform in `[low, high)`, compiled and drawn as `_normal`'s."""
+    shape = (shape,) if isinstance(shape, int) else tuple(shape)
+    with ahead_on_the_host(wherever=True):
+        return np.asarray(_uniform_drawn(seed, low, high, shape))
 
 
 ROWS = 32

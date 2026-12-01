@@ -85,7 +85,7 @@ def _share_scores(walk: _Backward, share: int, resident: tuple, rows_of, coords_
     keys, columns = tiles.block_k // consumers, k_smem.shape[-1] // consumers
     q_first = index * tiles.block_q
     own = pl.ds(share * keys, keys)
-    coords = coords_of(q_first, read=walk.places_read(masked=masked))
+    coords = functools.partial(coords_of, q_first, read=walk.places_read(masked=masked))
     scores = _tile_scores(walk, (slots["queries"], slots["douts"]), (k_smem.at[own], v_smem.at[own]),
                           rows_of(slots, q_first), coords, whole(index), (tiles.block_q, keys),
                           masked=masked, whole_operands=whole_operands)
