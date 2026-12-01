@@ -122,6 +122,26 @@ def test_equal_shares_blockwise_reference_and_truth_hold_check_1_on_this_cpu():
     assert taken == {"xla"}, taken
 
 
+def test_the_receipt_reference_sums_each_experts_scaled_blocks_in_order():
+    """The middle unit is lost between +2^28 and -2^28 in fp32. What remains identifies the final
+    block's expert, row, column and scale group; summing in float64 would retain the middle unit."""
+    from generation_support import on_the_host
+
+    rows = np.zeros((4, 512), dtype=jnp.float8_e4m3fn)
+    matrices = np.zeros((2, 4, 512), dtype=jnp.float8_e4m3fn)
+    rows[:, ::128] = 1
+    matrices[:, :, ::128] = (1, 1, -1, 1)
+    matrices[1, :, 384] = (2, 3, 4, 5)
+    by_rows = np.ones((4, 4), np.float32)
+    by_rows[[0, 2]] = 2**28
+    by_rows[3] = (1, 2, 3, 4)
+    by_columns = np.ones((2, 4, 2), np.float32)
+    by_columns[:, 3] = ((2, 3), (4, 5))
+    with on_the_host():
+        got = jax.jit(cublaslt_shares)(rows.view(np.uint8), matrices.view(np.uint8), by_rows, by_columns)
+    np.testing.assert_array_equal(got, [[2, 2, 3, 3], [4, 4, 6, 6], [24, 36, 60, 75], [32, 48, 80, 100]])
+
+
 @pytest.mark.parametrize("cell", RECEIPT_CELLS.values(), ids=RECEIPT_CELLS)
 def test_the_receipt_reference_fits_without_another_expert_bank(cell):
     """At both routed extents, the sm90 reference still calls cuBLASLt's FP8 GEMM and its temporaries fit
