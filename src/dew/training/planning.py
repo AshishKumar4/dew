@@ -178,6 +178,11 @@ class Candidate:
     """What the Newton-Schulz stacks of one shape its updates join two or more of where its run states no
     group hold by count (`dew.newton_schulz.joined_held`), every Muon transform's together, 0 where they
     join none: an estimate that orders its plan's release (`Parting`) and rules none out."""
+    head_product: jax.lax.PrecisionLike | None = None
+    """The product its head took as its step traced (`dew.objectives.lm.chunked.head_products`: the
+    states its table reads, past its projection and input quantizer), by which a tile is priced off its
+    schedule (`FitSearch.tiled`); None where it scored no head through a table, two at other products, or
+    its trace was JAX's cache's."""
     resident: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
     """The bytes the state it was lowered from held on each of this process's devices as it was lowered
     (`resident_on`), read off the placed arrays before their shapes stood for them (`prepared`): the
@@ -1736,6 +1741,15 @@ class FitSearch[LossT, EffectsT]:
         jumped.append(again.rung)
         return None, jumped
 
+    def tiled(self, candidate: Candidate | None) -> Tiled | None:
+        """What a head tiled holds as priced off `candidate`'s schedule: by the product its head took as it
+        traced (`Candidate.head_product`); None, its tile priced by none, where the objective tiles no head
+        or the trace stated no one product (no table, two, or none observed)."""
+        if (not isinstance(self.objective, HeadedObjective) or candidate is None
+                or candidate.head_product is None):
+            return None
+        return functools.partial(self.objective.tiled_logits, product=candidate.head_product)
+
     def asked_jump(self, jump: Jump, candidates: Sequence[int], named: list[str],
                    ask: Callable[[Rung, str, int], int | None]) -> int | None:
         """The split `jump`'s place fits at, asked from the split it was read at (`ask`, `named` naming
@@ -1984,16 +1998,15 @@ class FitSearch[LossT, EffectsT]:
         places = self.placed(start, [rung for places in ladder for rung in places], self.copies)
         profiles = {split: live.profile for (rung, split), live in self.live.items()
                     if rung == begun and live.profile is not None}
-        # A tile priced by the product its head's trace took (`HeadedObjective.head_product`; trains 1572's F2
-        # and 1578's F3: a wrapper's own dtype, then the stored matrix's, priced another product).
-        tiled = (functools.partial(self.objective.tiled_logits, product=self.objective.head_product)
-                 if isinstance(self.objective, HeadedObjective) else None)
         # Each place and split read as fitting, by the quote that clears its shortfall most: what it frees,
         # the split the start missed at whose profile priced it, and what the start was short by there.
         quotes: dict[tuple[int, int], tuple[int, int, int]] = {}
         for split, profile in profiles.items():
             short = self.shortfall_at(begun, split)
             candidate = self.lowered.get((split, begun))
+            # A tile priced by the product the head took in this profile's own trace (train 1580: one
+            # product kept for the search priced every split's profile by whichever traced last).
+            tiled = self.tiled(candidate)
             # The copies' bank is no temporary, which the shortfall's units scale (`MemoryMiss.shortfall`).
             bank = (0 if candidate is None or candidate.prepared.compute is None
                     else placed_bytes(candidate.prepared.compute) // self.factor)
