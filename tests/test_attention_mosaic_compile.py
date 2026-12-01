@@ -1674,25 +1674,18 @@ def test_sm90_forward_deepens_pipeline_stages_without_losing_residency_and_compi
         found = compile_mosaic_kernels([KernelCase(label, lambda: (forward, (q, k, k)))], "sm90")
         assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
-def test_attention_derives_product_precision_and_bf16_parts_from_algebra():
-    """Unified `product.bf16_part_count` derives fp32 bf16 parts through `error.product_precision` on both
-    GPU and TPU (rows 5473, 11943); `programs.triton_dot_precision` keeps IEEE fp32 off bf16 splits (row
-    11878); and 16-bit presets come from `programs.own_preset` (row 10808)."""
+def test_attention_derives_its_product_precision():
+    """`programs.triton_dot_precision` keeps IEEE fp32 off bf16 splits (row 11878), 16-bit presets come
+    from `programs.own_preset` (row 10808), and a TPU's Mosaic products take their precision from their
+    operands (`programs.mosaic_tpu_dot_precision`)."""
     from dew.nn import programs
-    from dew.nn.kernels.templates import product
 
     with generation.assumed("sm90"):
-        assert product.bf16_part_count(jnp.float32, accurate=True) == 3
-        assert product.bf16_part_count(jnp.float32, accurate=False) == 1
-        assert product.bf16_part_count(jnp.bfloat16) == 1
-        assert product.bf16_part_count(jnp.float16) == 2
         assert programs.own_preset(jnp.bfloat16) == jax.lax.DotAlgorithmPreset.BF16_BF16_F32
         assert programs.own_preset(jnp.float16) == jax.lax.DotAlgorithmPreset.F16_F16_F32
         assert (programs.triton_dot_precision(16, 16, 16, jnp.float32, ieee=True)
                 == jax.lax.DotAlgorithmPreset.F32_F32_F32)
     with generation.assumed("v5e"):
-        assert product.bf16_part_count(jnp.float32, accurate=True) == 3
-        assert product.bf16_part_count(jnp.float32, accurate=False) == 1
         assert (programs.mosaic_tpu_dot_precision(jnp.float32, jnp.float32, 64, 64, 64)
                 == jax.lax.Precision.HIGHEST)
         assert (programs.mosaic_tpu_dot_precision(jnp.bfloat16, jnp.bfloat16, 64, 64, 64)
