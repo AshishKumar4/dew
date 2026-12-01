@@ -1108,13 +1108,15 @@ def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype,
     (`shared_swizzle`), which the products read sliced. An H100's fused dK/dV at width 128 reduced 17.99
     GB of dQ where FlashAttention 3's reduced 9.26, at the same L2 reduction rate (73.7 and 71.9 sectors a
     nanosecond), and ran 1.90 times its time (M-NA-28-gh200; M-NA-66: 0.558G reduced sectors, 53% of L2's
-    peak, in 6.95 ms, row 5272). Its measured implementation at width 128 on an H100's warpgroup MMA takes
-    a call whose `keys` fill its key pairs alone (`bounded_by_keys`; the parent's unshared launch takes the
-    rest): a step bounded by the call's keys spilled 24 bytes past its 240 registers there (1,664 queries
-    over 1,600 keys at 64 x 64, three stages; the bound's own 16 of them), where its pair-complete calls
-    hold 237. That is its implementation's limit, not attention's; no other width or family measured so."""
+    peak, in 6.95 ms, row 5272). Its measured implementation's domain, the parent's unshared launch taking
+    every other call: width 128 on an H100's warpgroup MMA, where it ran a GH200's step 7.2% faster causal
+    and 10.0% full (M-NA-70), at a call whose `keys` fill its key pairs (`bounded_by_keys`): a step bounded
+    by the call's keys spilled 24 bytes past its 240 registers (1,664 queries over 1,600 keys at 64 x 64,
+    three stages; the bound's own 16 of them), where its pair-complete calls hold 237. At width 64 it ran
+    flat (M-NA-70) and its derived 128 x 64, two stages, spilled 8 bytes over 1,664 tokens, its parent
+    none; at 256 flat. Those are its implementation's limits, not attention's."""
     consumers = config.consumers
-    if width == 128 and family.name == "wgmma" and bounded_by_keys(config, keys):
+    if width != 128 or family.name != "wgmma" or bounded_by_keys(config, keys):
         return False
     if (consumers < 2 or not config.queries_first or config.shared_keys
             or not (family.adds_through_shared and streams_operands(family))
