@@ -804,6 +804,15 @@ class ExitPasses(NamedTuple):
 
 
 @runtime_checkable
+class Headed(Protocol):
+    """A decoder that may keep no vocabulary head (`CausalTransformer.vocab_head`): its release's readout
+    reads its final states, and no writer holds it without one."""
+
+    @property
+    def vocab_head(self) -> bool: ...
+
+
+@runtime_checkable
 class Looped(Protocol):
     """A decoder whose layer stack may run a block of its layers over its own output (`Loop`), None
     where it runs it once, and, where every pass of its loop exits (`Loop.exiting`), what a forward with

@@ -45,7 +45,7 @@ from dew.interop.decoder_parts import (
     specified_layer_types,
     spelled,
 )
-from dew.interop.layouts import ConfigLayout, ConfigPart, Routes, Table, constant, unread
+from dew.interop.layouts import ConfigLayout, ConfigPart, Routes, Spelled, Table, constant, unread
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
@@ -316,6 +316,14 @@ QWEN3_5_MOE_TEXT = DecoderFamily(
     prediction_counts=('mtp_num_hidden_layers',),
 )
 
+_WRAPPER_NESTED: Renames = (('model.language_model', 'model'),)
+"""A Qwen 3.5 text checkpoint's names under its wrapper's language-model nesting onto the decoder's own:
+transformers reads a `qwen3_5_text` checkpoint so (conversion_mapping.py, `PrefixChange(prefix_to_remove=
+"language_model", model_prefix="model")` at v5.17.0) and its Qwen3_5ForCausalLM saves one so, as
+fastino/GLiDE-9B's are stored."""
+
+_QWEN35_TEXT_ROUTES = qwen_mtp_routes(DECODER_ROUTES)
+
 QWEN3_5_TEXT = DecoderFamily(
     (QWEN35,),
     QWEN35_TEXT,
@@ -324,7 +332,9 @@ QWEN3_5_TEXT = DecoderFamily(
     ),
     QWEN35,
     'Qwen3_5ForCausalLM',
-    routes=qwen_mtp_routes(DECODER_ROUTES), prediction_depth=qwen_mtp_depth,
+    # Either spelling reads; a save writes the decoder's own (`model.`), which transformers reads too.
+    routes=Table(_QWEN35_TEXT_ROUTES, Spelled(_WRAPPER_NESTED, _QWEN35_TEXT_ROUTES)),
+    prediction_depth=qwen_mtp_depth,
     preserve_source_layout=True,
     padding_idx=True,
     defaults={'max_position_embeddings': 32768},

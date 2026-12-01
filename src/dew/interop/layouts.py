@@ -727,6 +727,26 @@ CROSSING_UNWRITTEN = ("the source's format holds no cross-attention layers; a ru
 """Why a decoder that reads a context through cross-attention is written in no family's layout."""
 
 
+LOOPED_UNWRITTEN = ("no family's format holds a loop over several blocks or of damped Euler passes (fastino "
+                    "GLiDE's recurrence, which its release states beside its config); a run's checkpoint "
+                    "keeps it")
+"""Why a decoder looping several blocks or by Euler passes is written in no family's layout."""
+
+
+def _unheld(decoder: nn.Module) -> str | None:
+    """Why no family's format holds `decoder`'s head or loop (`unwritten_extension`): it keeps no vocabulary
+    head (`HEADLESS`), or loops several blocks or by Euler passes (`LOOPED_UNWRITTEN`)."""
+    from dew.nn.backbones.decoder_head import HEADLESS
+    from dew.nn.protocols import Headed, Looped
+
+    if isinstance(decoder, Headed) and not decoder.vocab_head:
+        return HEADLESS
+    if isinstance(decoder, Looped) and decoder.loop is not None and (decoder.loop.blocks is not None
+                                                                     or decoder.loop.euler):
+        return LOOPED_UNWRITTEN
+    return None
+
+
 def unwritten_extension(model: nn.Module, family: DecoderFamily | None = None) -> str | None:
     """Why no family's format holds `model`, where it extends its source with what none does, read off the
     model alone: cross-attention (`CROSSING_UNWRITTEN`), a loop's cross-pass messages
@@ -740,6 +760,8 @@ def unwritten_extension(model: nn.Module, family: DecoderFamily | None = None) -
     from dew.nn.protocols import CrossAttending, Looped, MediaWrapper, MixesDepth
 
     decoder = model.language_model if isinstance(model, MediaWrapper) else model
+    if (reason := _unheld(decoder)) is not None:
+        return reason
     if any(isinstance(each, CrossAttending) and each.cross_attention is not None
            for each in (model, decoder)):
         return CROSSING_UNWRITTEN

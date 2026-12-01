@@ -492,6 +492,9 @@ def test_backbone_composes_layers_loop_passes_and_a_separate_lm_head():
     assert model.model_flops(LENGTHS) == 3 * layer
     assert model.logits_flops(LENGTHS) == 2 * 8 * 64 * 7
     assert model.clone(loop=Loop(3, layers=(1, 3))).model_flops(LENGTHS) == 7 * layer
+    # Two blocks of one layer, three passes each, the layer between them once.
+    euler = Loop(3, step_norm=False, euler=True, blocks=((0, 1), (2, 3)))
+    assert model.clone(loop=euler).model_flops(LENGTHS) == 7 * layer
     assert model.clone(remat=RematPolicy()).model_flops(LENGTHS) == 3 * layer
     assert model.clone(tie_embeddings=False).logits_flops(LENGTHS) == model.logits_flops(LENGTHS)
 
@@ -920,8 +923,9 @@ GATED_NORM_SITES = (NormSite.EMBEDDING, NormSite.FINAL, NormSite.INPUT, NormSite
     {"loop": Loop(3, layers=(0, 2), exit_gate=True)},
     {"loop": Loop(3, exit_gate=True), "final_norm": False},
     {"loop": Loop(3, step_norm=False, layers=(1, 2), messages=CrossPass(block_size=1, rank=2))},
+    {"loop": Loop(3, step_norm=False, euler=True, blocks=((0, 1), (1, 2)))},
 ], ids=["projected-lookup", "reinjecting-loop", "stepped-loop-unnormed-end", "gated-loop", "gated-loop-coda",
-        "gated-loop-unnormed-end", "messages"])
+        "gated-loop-unnormed-end", "messages", "euler-blocks"])
 def test_gated_norms_count_each_run_at_its_width(fields):
     """A norm gated by a low-rank map of its own output (`NormSpec.gate_rank`, A.X-K2's) counts its gate's
     two maps each time a call runs it, at its width: the embedding's at the lookup's where it norms the

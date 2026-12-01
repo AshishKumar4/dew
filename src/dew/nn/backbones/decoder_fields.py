@@ -171,7 +171,7 @@ def _messaged_blocks(model: CausalTransformer, messages: CrossPass) -> None:
         raise ValueError("under attention residuals a pass's state is the depth state, which only the last "
                          "pass collapses through the output site: a loop passing messages over them exits at "
                          "its last pass alone (no exit gate or exits)")
-    first, _ = loop.layers or (0, model.num_layers)
+    first, _ = loop.span(model.num_layers)
     if residuals is not None and (first % residuals.block_size
                                   or messages.block_size != residuals.block_size):
         raise ValueError(f"under attention residuals a message block's summary is its depth block's partial "
@@ -202,8 +202,8 @@ def _plain_between_passes(model: CausalTransformer, name: str) -> bool:
     hc = model.hyper_connections
     if name != "hyper_connections" or hc is None or hc.hc_layers is None or model.loop is None:
         return False
-    first, end = model.loop.layers or (0, model.num_layers)
-    bounds = (0, first, end, model.num_layers)
+    schedule = model.loop.schedule(model.num_layers)
+    bounds = (0, *(bound for block in schedule for bound in block), model.num_layers)
     start, stop = hc.hc_layers
     return any(left <= start and stop <= right for left, right in itertools.pairwise(bounds))
 
@@ -239,8 +239,9 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
                          "others beside it; a model with them runs its stack once (loop=None)")
     if messages is not None:
         _messaged_blocks(model, messages)
-    if model.loop is not None and model.loop.layers is not None and model.loop.layers[1] > model.num_layers:
-        raise ValueError(f"the loop's block {model.loop.layers} ends past layer {model.num_layers}")
+    if model.loop is not None and model.loop.schedule(model.num_layers)[-1][1] > model.num_layers:
+        raise ValueError(f"the loop's block {model.loop.schedule(model.num_layers)[-1]} ends past layer "
+                         f"{model.num_layers}")
     if model.num_heads % model.kv_heads:
         raise ValueError(
             f"num_heads ({model.num_heads}) must be a multiple of num_kv_heads "
@@ -390,6 +391,8 @@ def _streams(model: CausalTransformer):
             raise ValueError("a model drafts with DSpark or with MTP depths, not both")
     if model.block_draft is not None:
         _check_block_draft(model)
+    if not model.vocab_head:
+        _check_headless(model)
     if hc is not None and hc.single_pass and model.mtp_hyper_connections:
         raise ValueError("Single-Pass mHC carries the next sublayer's collapse beside the "
                          "streams, which no stream prediction depth reads")
@@ -445,6 +448,20 @@ def settle_fields(model: CausalTransformer) -> None:
         raise ValueError("a continuum level reads the final norm's states, which a normalized "
                          "transformer (ngpt) does not have")
     object.__setattr__(model, "remat", remat_policy(model.remat))
+
+
+def _check_headless(model: CausalTransformer) -> None:
+    """Raise `ValueError` for a decoder keeping no vocabulary head (`vocab_head`) that would read one: tied
+    to its embeddings (its head is that table), or scoring the vocabulary past or beside its final states
+    (prediction depths, a drafter, a head transform, continuum levels, a head bias or softcap)."""
+    reading = {"tie_embeddings": model.tie_embeddings,
+               "prediction depths": bool(model.num_nextn_predict_layers),
+               "dspark": model.dspark is not None, "block_draft": model.block_draft is not None,
+               "head_transform": model.head_transform is not None, "continuum": model.continuum is not None,
+               "head_bias": model.head_bias, "final_logit_softcap": model.final_logit_softcap is not None}
+    if any(reading.values()):
+        raise ValueError(f"a decoder keeping no vocabulary head reads none: "
+                         f"{sorted(name for name, held in reading.items() if held)}")
 
 
 def _check_block_draft(model: CausalTransformer) -> None:
