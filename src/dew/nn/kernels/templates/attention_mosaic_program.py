@@ -1743,7 +1743,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
         if spans is None:
             start, end = self._whole_run(k_first, q_steps)
             return self._first_reader(k_first, q_steps), jnp.int32(q_steps), lambda index: (
-                (index >= start) & (index < end))
+                (index >= start) if end is None else (index >= start) & (index < end))
         block = lax.div(k_first, self.tiles.block_k)
         full_lo, full_hi = spans.full_lo, spans.full_hi
         assert full_lo is not None and full_hi is not None, "a key block's walk reads its block map"
@@ -1759,13 +1759,17 @@ class _Program[T: (Tiles, BackwardTiles)]:
         assert spans.q_lo is not None and spans.q_hi is not None, "a key block's walk reads its readers"
         return at(spans.q_lo, block), at(spans.q_hi, block), seen_whole
 
-    def segmented(self, step: Callable, run: tuple[jax.Array | None, jax.Array] | None, lo, hi) -> tuple:
+    def segmented(self, step: Callable, run: tuple[jax.Array | None, jax.Array | None] | None, lo, hi
+                  ) -> tuple:
         """A key block's walk of query tiles `[lo, hi)` as `Family.walk`'s segments, `step` each: where its
         whole tiles run unbroken (`run`, `whole_run`), those one segment of their own, unmasked, and the
         tiles around them masked, so no step chooses at run time, whose two branches' registers join
         (FlashAttention 3's masked and unmasked iterations); where `run[0]` is None (`forward_whole_run`),
-        the unmasked run starts at `lo` so only two segments emit; else one segment choosing a tile at a
-        time."""
+        the unmasked run starts at `lo`, and where `run[1]` is None it ends at `hi`, so only two segments
+        emit; else one segment choosing a tile at a time. A segment no program walks is not emitted: a
+        causal call's masked tail where no query tile holds padding rows, which LLVM left in a 25-step
+        walk's program (64 x 64 at width 128, 1,600 queries) and ptxas then dropped its logits' and output
+        cotangents' products from, four warpgroup MMA left writing no register, each waited for alone."""
         if run is None:
             return ((step, lo, hi),)
         raw_start, raw_end = run
@@ -1774,13 +1778,16 @@ class _Program[T: (Tiles, BackwardTiles)]:
             return ((functools.partial(step, masked=False), lo, end),
                     (functools.partial(step, masked=True), end, hi))
         start = jnp.clip(raw_start, lo, hi)
+        if raw_end is None:
+            return ((functools.partial(step, masked=True), lo, start),
+                    (functools.partial(step, masked=False), start, hi))
         end = jnp.clip(jnp.maximum(raw_end, raw_start), lo, hi)
         return ((functools.partial(step, masked=True), lo, start),
                 (functools.partial(step, masked=False), start, end),
                 (functools.partial(step, masked=True), end, hi))
 
     def whole_run(self, k_first, q_steps: int, spans: _Spans | None
-                  ) -> tuple[jax.Array | None, jax.Array] | None:
+                  ) -> tuple[jax.Array | None, jax.Array | None] | None:
         """The query tiles `[a, b)` that see the key block from `k_first` whole (`readers`' `whole`), one run
         of them: a causal call's, from its diagonal to its first tile holding padding rows, and a padded full
         call's, before its first tile holding padding rows, none where the block holds padding keys; None
@@ -1791,7 +1798,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
         5090's (sm120) one-warpgroup fused backward over 333 keys (row 14034); paired holders keep theirs
         (`attention_mosaic_fused._walked_run`). A full call's whole tiles a prefix of its readers, `(None,
         end)` (`segmented`'s two segments, its masked body traced once; `end` 0 where the block holds padding
-        keys)."""
+        keys); a causal call's whose query tiles hold no padding rows to its last reader, `(start, None)`."""
         if spans is not None or not (self.causal or self.padded_edges):
             return None
         start, end = self._whole_run(k_first, q_steps)
@@ -1814,19 +1821,20 @@ class _Program[T: (Tiles, BackwardTiles)]:
         """The first query tile that sees the key block from `k_first` (`first_reader`)."""
         return first_reader(k_first, self.tiles.block_q, q_steps, self.keys, self.causal)
 
-    def _whole_run(self, k_first, q_steps: int) -> tuple[jax.Array, jax.Array]:
+    def _whole_run(self, k_first, q_steps: int) -> tuple[jax.Array, jax.Array | None]:
         """`whole_run`'s of a full or causal call: from past the block's diagonal (a full call's from 0) to
         the first query tile holding padding rows, which sees no block whole (`reach`); none if the block
-        holds padding keys (`[q_steps, q_steps)` causal, `[0, 0)` full)."""
+        holds padding keys (`[q_steps, q_steps)` causal, `[0, 0)` full). A causal call's end None where no
+        query tile holds padding rows: its run reaches its last reader."""
         block_q, block_k = self.tiles.block_q, self.tiles.block_k
-        end = jnp.int32(q_steps if self.queries is None else min(self.queries // block_q, q_steps))
+        rows = q_steps if self.queries is None else min(self.queries // block_q, q_steps)
         padded = k_first + block_k > self.keys
         if not self.causal:
-            return jnp.int32(0), jnp.where(padded, 0, end)
+            return jnp.int32(0), jnp.where(padded, 0, jnp.int32(rows))
         lo = self._first_reader(k_first, q_steps)
         start = jnp.minimum(pl.cdiv(k_first + block_k - 1, block_q), q_steps)
         start = jnp.where(padded, q_steps, jnp.maximum(start, lo))
-        return start, jnp.maximum(end, start)
+        return start, None if rows == q_steps else jnp.maximum(jnp.int32(rows), start)
 
 
 def _per_span(spec: algebra.Forward, spans: _Spans | None) -> int:
