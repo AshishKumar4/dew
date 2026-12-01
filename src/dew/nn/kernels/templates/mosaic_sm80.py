@@ -131,13 +131,14 @@ def _depth(pipeline: "Pipeline", steps: int | None) -> int:
     return pipeline.stages if steps is None else min(pipeline.stages, steps)
 
 
-def _ring(pipeline: "Pipeline", steps: int | None) -> tuple:
+def _ring(pipeline: "Pipeline", steps: int | None, *, interpret: bool = False) -> tuple:
     """The shared memory a walk of `steps` steps over `pipeline`'s streams scopes (`_streamed`, which runs it,
     and `CpAsync.lifetimes`, which prices it): `_depth`'s slots of each stream's block, its tile staged for
     the copies that fill it (a gathered walk's at the swizzle its rows' copy tiles, `gathered.swizzled`;
     another's swizzled for ldmatrix, `_staging`); and, where several consumers run the walk together, the
-    two barriers they meet at in turn, so none arrives at a barrier's next phase before every one has seen
-    its last."""
+    barrier they meet at (`_Walk.meet`): a named hardware barrier of the block (`plgpu.CtaBarrier`, one
+    BAR.SYNC a meet, no shared memory), interpreted the two shared barriers they meet at in turn, so none
+    arrives at a barrier's next phase before every one has seen its last."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
     depth = _depth(pipeline, steps)
@@ -148,17 +149,20 @@ def _ring(pipeline: "Pipeline", steps: int | None) -> tuple:
         slots = tuple(plgpu.SMEM((depth, *shape), dtype,
                                  transforms=_staging((shape, dtype), pipeline.swizzles.get(name)))
                       for name, (shape, dtype) in pipeline.blocks.items())
-    meets = () if pipeline.consumers == 1 else (plgpu.Barrier(num_arrivals=pipeline.consumers,
-                                                             num_barriers=2),)
-    return slots + meets
+    if pipeline.consumers == 1:
+        return slots
+    if interpret:
+        return (*slots, plgpu.Barrier(num_arrivals=pipeline.consumers, num_barriers=2))
+    return (*slots, plgpu.CtaBarrier(num_arrivals=pipeline.consumers))
 
 
 def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool) -> None:
     """Each stream's block of the walk's `trip` (`sources[name]`: its `[S, D]` operand and its block indices
     at a trip) copied into its `slot`: by cp.async, each copy a group of its own, every consumer its share of
     the block's rows (whole 8-row tiles of each of a warpgroup's four warps; a vector's whole 16-byte
-    chunks) where several run the walk (the calling one's read where it copies, held live no longer);
-    interpreted, loaded and stored by one consumer alone, so no two write one row. Each
+    chunks), or of a block too short for that its columns (whole swizzled rows), where several run the walk
+    (the calling one's read where it copies, held live no longer); interpreted, loaded and stored by one
+    consumer alone, so no two write one row. Each
     read inside its operand: the launch extends every operand its rows read past (`bounded_loads`,
     `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked."""
     for name, (shape, _) in pipeline.blocks.items():
@@ -180,17 +184,27 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
             continue
         rows, threads = shape[0], pipeline.consumers
         granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
-        if rows % (threads * granule):
+        # A block too short to share by rows (a 32-deep step's [32, n] block among two consumers) shared by
+        # whole swizzled rows of its columns instead, each consumer every row of its columns, where its slot
+        # is tiled at a swizzle each share's copy tiles (`swizzling.copy_tiles`): a plain slot's subview is
+        # no tile, its copy's linear offsets overlapping its neighbour's (the review of K01-97).
+        swizzle = swizzling.swizzle_of(destination)
+        unit = swizzling.swizzle_columns(destination.dtype, swizzle) if swizzle else 0
+        by_columns = (len(shape) > 1 and rows % (threads * granule) != 0 and unit
+                      and shape[-1] % (threads * unit) == 0
+                      and swizzling.copy_tiles((rows, shape[-1] // threads), destination.dtype, swizzle))
+        if rows % (threads * granule) and not by_columns:
             raise NotImplementedError(f"a block of {rows} rows splits into no {threads} shares of whole "
-                                      f"{granule}-row chunks")
-        part = rows // threads
-        thread = lax.axis_index("wg")
-        for share in range(threads):
-            @pl.when(thread == share)
-            def _(share=share, source=source, destination=destination, part=part):
-                rows_of = pl.ds(share * part, part)
-                plgpu.copy_gmem_to_smem(source.at[rows_of], destination.at[rows_of], None,
-                                        oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+                                      f"{granule}-row chunks, nor its {shape[-1]} columns into tiled "
+                                      f"shares at its {swizzle}-byte swizzle")
+        part = (shape[-1] if by_columns else rows) // threads
+        # Each consumer's share at its own offset, one copy every consumer issues: a branch a share issued
+        # each share's copy apart, which ptxas outlined into a call of 116 instructions a step on an A100
+        # (M-NG-97, row 14427).
+        taken = pl.ds(pl.multiple_of(lax.axis_index("wg") * part, part), part)
+        at = (slice(None), taken) if by_columns else (taken,)
+        plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None,
+                                oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
 
 
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
@@ -234,7 +248,7 @@ def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, bo
         return lax.cond(trips > 0, functools.partial(walk.run, body), lambda carried: jax.tree.map(
             lambda value, aval: lax.convert_element_type(value, aval.dtype), carried, typed), carry)
 
-    return swizzling.run_scoped(scoped, *_ring(pipeline, trips if known else None),
+    return swizzling.run_scoped(scoped, *_ring(pipeline, trips if known else None, interpret=interpret),
                                 collective_axes="wg" if pipeline.consumers > 1 else ())
 
 
@@ -273,10 +287,18 @@ class _Walk:
         return self.copier.groups(self.pipeline)
 
     def meet(self) -> None:
-        if self.meets is not None:
-            for barrier in (self.meets.at[0], self.meets.at[1]):
-                plgpu.barrier_arrive(barrier)
-                plgpu.barrier_wait(barrier)
+        """The consumers' rendezvous: on a GPU their named hardware barrier (`plgpu.CtaBarrier`, one
+        BAR.SYNC); interpreted, the two shared barriers in turn. As shared-memory barriers an A100 lowered
+        each to a phase load, a fence, an atomic arrival and a polling loop, four a step taking 23% of a
+        two-consumer GEMM's samples where cuBLAS meets once on BAR.SYNC (M-NG-97, row 14427)."""
+        if self.meets is None:
+            return
+        if not self.interpret:
+            plgpu.barrier_arrive_and_wait(self.meets)
+            return
+        for barrier in (self.meets.at[0], self.meets.at[1]):
+            plgpu.barrier_arrive(barrier)
+            plgpu.barrier_wait(barrier)
 
     def landed(self, count: int) -> None:
         """This step's copies landed, each consumer's share of them, the later steps' `count` in flight."""
@@ -366,8 +388,10 @@ class _Walk:
             if not called:
                 raise ValueError("a walk's body with a prefetch calls its boundary: the next step does not "
                                  "wait for its slots")
-        # Every consumer has read the slot before any refills it, and before the slots leave scope.
-        self.meet()
+        if not self.lead or self.own:
+            # Every consumer has read the slot before any refills it: past the body where the next fill
+            # comes before the next meeting (a fetch after the body, or a one-slot walk's own fetch first).
+            self.meet()
         if not self.lead:
             self.fetched(index, ahead, fill_slot)
         return (self.wrapped(trip), self.wrapped(ahead), carried, self.following(slot),
@@ -409,9 +433,16 @@ class _Walk:
                                                                next_wait=in_flight), state)
             state = lax.fori_loop(steady, self.trips, functools.partial(self.step, body, wait=0, next_wait=0),
                                   state)
-        # No copy outlives the walk's scope: every group its fills committed retired as the scope ends.
+        # No copy outlives the walk's scope: every group its fills committed retired as the scope ends, and
+        # every consumer's reads of its slots done before any reuses their memory. A step fetching ahead of
+        # its body needs no meeting past it: its slot is refilled a step later, past the next meeting (its
+        # wait's, or its boundary's), which no consumer reaches before its reads of the slot (CUTLASS's one
+        # barrier a step; a meeting at every step's end took a third of an A100 two-consumer GEMM's barrier
+        # stalls, M-NG-98).
         if not self.interpret:
             plgpu.wait_gmem_to_smem(0)
+        if self.lead and not self.own:
+            self.meet()
         return state[2]
 
 
@@ -1195,8 +1226,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Pipeline | None = None, whole: bool = False) -> None:
-        del producer, whole  # no producer role of its own; its stores read no window back
+                once: Pipeline | None = None, whole: bool = False, exchanged: bool = False) -> None:
+        # No producer role of its own; its stores read no window back; no TMA moves a partial in bulk.
+        del producer, whole, exchanged
         self.pingponged(pingpong)
         if once is not None:
             # As its plain walk: a once block folded into its pipeline's stages exceeds its plan's one-deep
@@ -1276,7 +1308,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
             return persistent.PersistentWalk(walk)
 
-        persistent.consumed(self, tiles, schedule, issue, finished, store, index, walking, axis=axis)
+        persistent.consumed(self, tiles, schedule, issue, finished, stores.Stores(store), index, walking,
+                            axis=axis)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
@@ -1387,14 +1420,14 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         del wait
         for part, view in zip(parts, views, strict=True):
             if smem is None or len(smem.shape) == 1:
-                if isinstance(part, mosaic.StagedWriter):
+                if isinstance(part, stores.StagedWriter):
                     part.write(None)
                 elif len(view.shape) == 1 and not launches.interpreting():
                     plgpu.store(view, part.astype(view.dtype), optimized=False)
                 else:
                     view[...] = part.astype(view.dtype)
                 continue
-            if isinstance(part, mosaic.StagedWriter):
+            if isinstance(part, stores.StagedWriter):
                 part.write(smem)
             else:
                 self.stage_output(part, smem)

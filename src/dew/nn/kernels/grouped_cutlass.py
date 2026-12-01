@@ -113,20 +113,19 @@ class _Cutlass(_GroupedLaunch[tiling.Tiles]):
                 and not ba.arguments.get('exact_sums')
                 and not ba.arguments['interpret'])
 
-    def space(self, ba) -> tuple[tiling.Tiles, ...]:
-        tile = self.tile(ba)
-        return () if tile is None else (tile,)
-
-    def offering(self, ba, target) -> tuple[tiling.Tiles, ...]:
-        # Its build's kernel is the one it runs (`cutlass_tile`), sized to every part of its architecture.
-        return self.space(ba)
+    def derived(self, ba, target) -> tiling.Tiles | None:
+        # Its build's kernel for `target` (`tile` there), sized to every part of its architecture; none for a
+        # call its kernels do not take (`in_contract`), so no fit of a tile it cannot run is asked.
+        if not self.in_contract(ba):
+            return None
+        with generation.as_target(target):
+            return self.tile(ba)
 
     def legal(self, ba, config: tiling.Tiles, target) -> bool:
-        """Whether `config` runs the call: its build's one kernel (`space`), which CUTLASS sized to every part
-        of its architecture, its shared memory and registers its own; a pin or a tuned pick names it, of a
-        call its kernels take (`in_contract`)."""
-        del target
-        return config in self.space(ba) and self.in_contract(ba)
+        """Whether `config` runs the call on `target`: its build's one kernel there (`derived`), which CUTLASS
+        sized to every part of its architecture, its shared memory and registers its own; a pin or a tuned
+        pick names it, of a call its kernels take."""
+        return config == self.derived(ba, target)
 
 
 def _formed(tokens: jax.Array, prologue_operands: tuple, hooks: Hooks) -> jax.Array:

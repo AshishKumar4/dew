@@ -7,7 +7,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 from jax import numpy as jnp
@@ -15,6 +15,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels.templates import copies, swizzling
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.rings import Ref
 
 
 @dataclasses.dataclass(frozen=True)
@@ -228,6 +231,94 @@ def column_spans(columns: int, width: int) -> list[tuple[int, int]]:
     if width >= columns:
         return [(0, columns)]
     return [(first, min(width, columns - first)) for first in range(0, columns, width)]
+
+
+def chunked(value: jax.Array, view, smem) -> list[tuple[jax.Array, "Ref"]]:
+    """`value` and its `view` a chunk of `smem`'s columns at a time (`column_chunks`)."""
+    width = smem.shape[-1]
+    if width >= value.shape[-1]:
+        return [(value, view)]
+    return [(piece, view.at[..., pl.ds(first, width)]) for first, piece in column_chunks(value, width)]
+
+@dataclasses.dataclass(frozen=True)
+class StagedWriter:
+    """A staged epilogue writer passed to `stored` / `Family.stored` in place of a register array:
+    `write(smem)` populates the shared staging buffer `smem` (or writes directly when `smem is None`)."""
+
+    write: Callable[["Ref | None"], None]
+
+
+def stored(parts, views, *, smem, wait: bool = True) -> None:
+    """Each of `parts` (a register array or a `StagedWriter`) written whole to its view of `views` through
+    the shared buffer `smem`, in turn, a chunk of its columns at a time where `smem` is narrower (`chunked`),
+    the buffer reused once its copy has read it; the last copy waited for unless `wait` is false, when it
+    stays in flight, one store group (`Family.store_wait`)."""
+    pieces = [piece for part, view in zip(parts, views, strict=True)
+              for piece in ([(part, view)] if isinstance(part, StagedWriter) else chunked(part, view, smem))]
+    last = len(pieces) - 1
+    for index, (part, view) in enumerate(pieces):
+        if isinstance(part, StagedWriter):
+            part.write(smem)
+        else:
+            smem[...] = part.astype(smem.dtype)
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(smem, view)
+        if index < last:
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+        elif wait:
+            plgpu.wait_smem_to_gmem(0)
+
+
+EXCHANGED_COLUMNS = 32
+"""An fp32 partial's columns a chunk of its bulk exchange moves (`PartialBuffers`): 128 bytes a row, the
+widest TMA swizzle's, whose box a row of it fills."""
+
+
+class PartialBuffers(NamedTuple):
+    """A consumer's shared buffers a tile's fp32 partial moves through in bulk (`Family.fixed_up`'s exchange,
+    a balanced tail's): two chunks of `EXCHANGED_COLUMNS` of its rows (`smem`, swizzled as TMA copies them)
+    and a barrier each, which a chunk's load from the workspace arrives on: the consumers' barriers
+    (`barriers`) from its own first (`base`), a barrier array taking one index."""
+
+    smem: Any
+    barriers: Any
+    base: Any
+
+
+@dataclasses.dataclass(frozen=True)
+class Stores:
+    """A consumer's `store(output, value, ref, place, within=None)` (what a persistent launch's `finish`
+    takes, `Family.persist`), and the buffers its tile's partial moves through in bulk (`partials`,
+    `Family.fixed_up`'s `exchange`), None where its family moves partials as its threads' loads and stores."""
+
+    write: Callable
+    partials: PartialBuffers | None = None
+
+    def __call__(self, output, value, ref, place, within=None):
+        return self.write(output, value, ref, place, within=within)
+
+
+def exchanged_staging(staging, consumers: int, rows: int):
+    """`staging`, a launch's first output's chunk buffers (`output_staging`'s, `[consumers, ...]`), allocated
+    with the fp32 partial's exchange chunks (`plgpu.RefUnion`: an exchange and its consumer's stores never
+    live at once, the exchange done before its tile's stores and after its last tile's), where a consumer's
+    staging is exactly a consumer's chunks' bytes, so each consumer's exchange lies in its own staging, not a
+    neighbour's (the review of K01-96: a pinned wider staging put consumer 1's chunks in consumer 0's), and
+    its shared memory is as its planner sized it; None where it is not (the partials then moved by the
+    threads' loads and stores)."""
+    chunks = plgpu.SMEM((consumers, 2, rows, EXCHANGED_COLUMNS), jnp.float32,
+                        transforms=swizzling.swizzle_transforms(jnp.float32, 128))
+    # A packed dtype's bytes as its allocator counts them (two 4-bit elements a byte, the review of K01-96).
+    held = math.prod(staging.shape[1:]) * jax.dtypes.itemsize_bits(staging.dtype) // 8
+    if staging.shape[0] != consumers or held != 2 * rows * EXCHANGED_COLUMNS * 4:
+        return None
+    return plgpu.RefUnion(staging, chunks)
+
+
+def exchange_barriers(consumers: int):
+    """The exchange's barriers (`PartialBuffers.barriers`), a pair a consumer, which a persistent launch of a
+    family moving partials in bulk scopes (`RingFamily.persist_scratch`, `persist`)."""
+    return plgpu.Barrier(num_barriers=2 * consumers)
 
 
 def column_chunks(value: jax.Array, width: int) -> list[tuple[int, jax.Array]]:

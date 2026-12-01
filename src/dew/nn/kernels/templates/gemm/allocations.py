@@ -65,6 +65,10 @@ class Allocations:
     """Whether every store its launch makes is a whole tile from its window's first row (`Family.persist`'s
     and `output_staging`'s `whole`), as its tiling decides it (`stores_whole`): its planner's scope and its
     kernel's persist read it alike, a family reading a store's window back first staging each output once."""
+    exchanged: bool = False
+    """Whether its launch's balanced tail moves its partials in bulk (`Family.persist`'s and
+    `persist_scratch`'s `exchanged`, `RingFamily.fixed_up`'s exchange): its planner's scope and its kernel's
+    persist read it alike, the exchange's barriers in both."""
     apart: bool = False
     """Whether a core holding its values in scratch memory holds a step's product beside its accumulators
     (`Issuer.value_scratch`'s `summed`), not added into them in place: a kernel gradient whose stages its
@@ -90,7 +94,8 @@ class Allocations:
         consumers = tiles.warpgroups
         staging = tuple(family.output_staging(self.outputs, consumers, tiles.staging, whole=self.whole))
         rewrites = tuple(tiles.stages for _ in self.blocks) if rewritten else ()
-        persisted, addresses = family.persist_scratch(consumers, rewrites, pingpong=tiles.pingpong)
+        persisted, addresses = family.persist_scratch(consumers, rewrites, pingpong=tiles.pingpong,
+                                                      exchanged=self.exchanged)
         streams = family.streams(self.blocks, tiles.stages, tiles.sharing,
                                  multicast=multicast(tiles, family, self.shared), gathered=self.gathered,
                                  joined=operand_streams(rewritten))
@@ -189,7 +194,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                        quantized.outputs(part, dtypes, forms), ((part, jnp.float32),) * count,
                        tuple(name for name in ('matrix', 'paired') if name in blocks),
                        GATHERED_STREAMS if gathered and not interpret else (),
-                       copied=tuple(name for name in ('rows', JOINED) if name in blocks), whole=whole)
+                       copied=tuple(name for name in ('rows', JOINED) if name in blocks), whole=whole,
+                       exchanged=True)
 
 
 def _scale_tiles(block_m: int, block_n: int, block_k: int, dtype) -> dict:
@@ -235,7 +241,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
                        ((part, jnp.dtype(out_dtype)),), ((part, jnp.float32),),
                        () if gathered[1] else ('ring_1',), () if interpret else gathered_rings(gathered),
-                       summed=True, copied=('ring_0',), whole=whole, apart=not unstaged)
+                       summed=True, copied=('ring_0',), whole=whole, apart=not unstaged, exchanged=True)
 
 
 def stores_whole(rows: int, row_tile: int, *, dense: bool = True, scattered: bool = False) -> bool:
