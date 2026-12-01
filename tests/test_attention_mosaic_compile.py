@@ -2267,21 +2267,23 @@ def test_a_g4s_fused_backward_over_padded_tiles_lowers(call, without_determinist
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("form", "queries", "keys"), [
-    ("causal", 512, 512), ("causal", 1600, 1664), ("causal", 1664, 1664), ("causal", 1664, 1600),
-    ("full", 1664, 1630)], ids=lambda value: str(value))
-def test_a_d128_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h100(form, queries, keys):
-    """A width-128 training backward on an H100 (4 query heads over 2), derived and compiled by ptxas for a
-    compile-only H100: its fused launch's two consumers share each query tile's dQ by its columns
-    (`attention_mosaic_program.dq_shared`) where its keys fill its key pairs, at an even and an odd count of
-    query steps; where they do not (a pair half padding keys, a full call's partial key tile), its steps
-    bounded by the call's keys, the parent's unshared launch, the shared one's measured implementation
-    spilling there (24 bytes over 1,600 keys, Train 1561's #4998); the derived config compiled as derived
+@pytest.mark.parametrize(("width", "form", "queries", "keys"), [
+    (128, "causal", 512, 512), (128, "causal", 1600, 1664), (128, "causal", 1664, 1664),
+    (128, "causal", 1664, 1600), (128, "full", 1664, 1630), (64, "causal", 1664, 1600),
+    (64, "full", 1664, 1630)], ids=lambda value: str(value))
+def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h100(width, form, queries, keys):
+    """A training backward on an H100 (4 query heads over 2), derived and compiled by ptxas for a
+    compile-only H100: at width 128 its fused launch's two consumers share each query tile's dQ by its
+    columns (`attention_mosaic_program.dq_shared`) where its keys fill its key pairs, at an even and an odd
+    count of query steps; where they do not (a pair half padding keys, a full call's partial key tile), its
+    steps bounded by the call's keys, the parent's unshared launch, the shared one's measured implementation
+    spilling there (24 bytes over 1,600 keys, Train 1561's #4998); at width 64 its derived launch shares
+    them wherever it is a fused one of two consumers, bounded or not; the derived config compiled as derived
     (pinned, so no build steps it down) on every build the gate judges, its fused launch spilling nothing,
     every warpgroup MMA's product read."""
     from dew.nn.kernels.templates.attention_mosaic_program import bundle_of, dq_shared
 
-    h100, width = generation.gpu_target("sm90"), 128
+    h100 = generation.gpu_target("sm90")
     spans = template.spans(queries, keys, 1, causal=form == "causal")
     query = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((1, keys, 2, width), jnp.bfloat16)
@@ -2293,7 +2295,8 @@ def test_a_d128_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_a
     assert config is not None
     shared = config.fused and dq_shared(bundle_of(config, jnp.bfloat16, target=h100), config, width,
                                          jnp.bfloat16, keys=op.bounding_keys)
-    assert shared == (keys % 128 == 0), config
+    if width == 128:
+        assert shared == (keys % 128 == 0), config
 
     def step(query, key, value, dout):
         _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
