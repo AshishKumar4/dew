@@ -156,6 +156,8 @@ Comparison includes every output and gradient the flow touches. A failure is inv
 
 With fp32 parameters, Adam's two moments and a frozen fp32 reference, persistent state costs 16 bytes per parameter before activations and the generation cache. A roughly 596M-parameter decoder needs about 9.5 GB (8.9 GiB); a 7B model needs 112 GB (104 GiB). FSDP shards the persistent trees; a reduced-precision checkpoint does not remove the optimizer's fp32 state.
 
+A served task keeps one persistent device copy of its weights, at the storage decoding reads (`placed`), which everything that runs the model reads; a run saved wider than it decodes keeps its saved weights on the host as the task's `variables`, which export, adapters and quantization read, and a path that needs the saved precision on the device borrows the caller's arrays, as a task over a trainer's split does, or holds one leaf there at a time while it reads it.
+
 ## 10. External generation engines
 
 A remote `Rollout` posts generation requests and returns the same session layout the native collector produces. A `Rollout` that posts prompts to a vLLM server and returns token ids is one implementation of the protocol in §4, and the weights it serves come from `Pretrained.save` (over `Pretrained.export`), which writes the HF layout verl and vLLM already consume (`dew/interop/pretrained`, `dew/interop/hf_decoders`). Weight publication and generation do not change the trainer, objective or checkpoint schema.
