@@ -9,10 +9,11 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import jax.core
 import numpy as np
 from jax.extend import core as jax_core
 
-from dew import _cache
+from dew import _cache, _facts
 from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import generation
@@ -102,24 +103,33 @@ class Admission(NamedTuple):
 class _Recipes(NamedTuple):
     target: generation.GpuTarget
     graphs: dict[str, jax_core.Jaxpr]
+    epoch: object
 
 
 _RECIPES: contextvars.ContextVar[_Recipes | None] = _cache.untraced(
     contextvars.ContextVar("tune_recipes", default=None))
-# A held rewritten region must produce its graphs once for this run, not replay metadata from another.
-# Its trace key (options.trace_context) sees only this marker, never the graph owner or its contents.
-_RECORDING_RUN: contextvars.ContextVar[object] = contextvars.ContextVar("tune_recording_run")
+@_facts.traced_fact
+def _capture_epoch():
+    owner = _RECIPES.get()
+    return None if owner is None else owner.epoch
+
+
+@_facts.traced_fact
+def observing():
+    # A held region that contains a tile-dependent launch needs fresh evidence in a different
+    # measurement run. No unrelated hookless region reads this fact or gets a different trace key.
+    from dew.nn.kernels.tuning import reads_picks
+
+    _capture_epoch()
+    return reads_picks()
 
 
 @contextlib.contextmanager
 def measuring(target: generation.GpuTarget | None):
-    token = _RECIPES.set(None if target is None else _Recipes(target, {}))
-    marker = None if target is None else _RECORDING_RUN.set(object())
+    token = _RECIPES.set(None if target is None else _Recipes(target, {}, object()))
     try:
         yield
     finally:
-        if marker is not None:
-            _RECORDING_RUN.reset(marker)
         _RECIPES.reset(token)
 
 
@@ -157,6 +167,7 @@ def admission(op, bucket, own) -> Admission:
         if op.pinnable(own, config):
             closed = candidate(op, bucket, config)
             digest = digests[config] = fingerprint(closed)
-            if hold and recipes is not None and digest not in recipes.graphs and not _captures_tracer(closed.jaxpr):
+            if (hold and recipes is not None and digest not in recipes.graphs
+                    and not _captures_tracer(closed.jaxpr)):
                 recipes.graphs[digest] = closed
     return Admission(digests, bucket.heuristics_config)
