@@ -1403,7 +1403,8 @@ class _Counting:
         work = dataclasses.replace(mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
         found = _Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams)
         bounds = (None, None) if ranged is None else ranged[1:3]
-        self.ended(found, walks=True, walked=(id(equation), *bounds, steady.loops[-1].marks, 0))
+        walked = (*bounds, steady.loops[-1].marks)
+        self.ended(found, walks=True, walked=(*walked, 0))
         if corrected:
             # Each end's trip in place of a steady one's, apart from the work outside its walks: a program's
             # walk of two trips or more takes its first and last trips' (`ends`), one of one its one trip's
@@ -1424,7 +1425,7 @@ class _Counting:
             both = corrections["first"] + corrections["last"]
             self.fixed = self.fixed + Work(chains=both.chains)
             trips = (marks_at("first") + marks_at("last") - 2 * per, per)
-            self.walked[-1] = (*self.walked[-1][:-1], trips[0])
+            self.walked[-1] = (*walked, trips[0])
             self.joined(_past(both, Work()), _past(corrections["only"], Work()), trips, len(self.walks) - 1)
 
     def joined(self, ends: Work, only: Work, trips: tuple[float, float] | None, walk: int | None) -> None:
