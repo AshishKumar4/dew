@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Checkpointed expert layers reuse a gated activation requested by the forward's remat policy when
+  computing the down projection's weight gradient, even if its pullback is traced outside that policy.
 - A memory learned at test time a mini-batch at a time is its own chunked form,
   `recurrence_inner.chunk(form, recurrence_inner.MiniBatch(...))`, its form TTT-Linear's (`recurrence_inner.TTT`)
   or Titans' linear memory's (`recurrence_inner.Titans`), each state's two leaves apart; `recurrence.Hooks.inner`,

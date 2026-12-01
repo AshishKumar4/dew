@@ -103,7 +103,7 @@ DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_R
 the delta rule's three."""
 
 
-RECOMPUTED: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("recomputed", default=())
+RECOMPUTED: contextvars.ContextVar[tuple[str, ...] | None] = contextvars.ContextVar("recomputed", default=None)
 """The residuals a decoder block's remat rung has the layers that compute them recompute, the block
 keeping every other (`dew.nn.backbones.decoder_block.RematPolicy.recompute`): a delta rule traced
 inside recomputes its memory in its backward where this names 'delta_memory'
@@ -129,12 +129,12 @@ def recomputed_memory() -> bool:
     template's call takes it as an argument (`template.mosaic_rule`'s `recomputed`), so the selectors' binds
     (`port_kernel`, `scan_kernel`) and the run's (`template_rule`) read it alike, and a launch a compile
     refused under the rung is the one the route judges (row 4133)."""
-    return Residual.DELTA_MEMORY in RECOMPUTED.get()
+    return Residual.DELTA_MEMORY in (RECOMPUTED.get() or ())
 
 
 @contextlib.contextmanager
-def recomputing(names: tuple[str, ...], *, retained: tuple[str, ...] = ()):
-    """Install a rung's recomputed and explicitly saved or offloaded names while tracing its layers."""
+def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = ()):
+    """Install a rung's recomputed and retained names; None restores a trace with no rung."""
     token = RECOMPUTED.set(names)
     saved = RETAINED.set(retained)
     try:
@@ -159,7 +159,7 @@ def memory_chunks(laid, *operands):
     import jax
     from jax.ad_checkpoint import checkpoint_name
 
-    recomputed = Residual.MEMORY_CHUNK in RECOMPUTED.get()
+    recomputed = Residual.MEMORY_CHUNK in (RECOMPUTED.get() or ())
 
     def walked(*operands):
         body, carry, xs = laid(*operands)
