@@ -8,6 +8,7 @@ score hook's lowering. The mainloop's values are tests/test_attention_mosaic.py'
 
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -2266,6 +2267,19 @@ def test_a_g4s_fused_backward_over_padded_tiles_lowers(call, without_determinist
     assert taken == [tiles], taken
 
 
+def _training_attention(spans) -> Callable:
+    """A training step's attention over `spans`, `(query, key, value, dout) -> (dQ, dK, dV)`: the forward
+    keeping its split sums, then the fast backward from them, each launch at its derivation's config or a
+    pin's, which a compile witness compiles."""
+    def step(query, key, value, dout):
+        _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
+                                                 residuals=template.Kept.SPLIT)
+        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
+                                         accurate=False)
+
+    return step
+
+
 def _dq_reduced(form: str, queries: int, keys: int, width: int, config) -> float:
     """The dQ bytes a backward of `form` over `queries` and `keys` (4 heads, `width` wide, its key heads its
     query heads') at `config` reduces into dQ as its kernels' emission counts them
@@ -2346,12 +2360,7 @@ def test_a_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h10
         assert _dq_reduced(form, queries, keys, width, config) == _dq_expected(
             form, queries, keys, width, config, shared=shared), config
 
-    def step(query, key, value, dout):
-        _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
-                                                 residuals=template.Kept.SPLIT)
-        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
-                                         accurate=False)
-
+    step = _training_attention(spans)
     with generation.assumed("sm90"), _pinned(backward=config):
         found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
                                        "sm90")
@@ -2377,12 +2386,7 @@ def test_a_fused_backward_over_an_odd_count_of_query_steps_reads_every_product_o
     key = jax.ShapeDtypeStruct((1, keys, 2, width), jnp.bfloat16)
     config = attention_mosaic.BackwardTiles(64, 64, 3, 2, fused=True, family="wgmma")
 
-    def step(query, key, value, dout):
-        _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
-                                                 residuals=template.Kept.SPLIT)
-        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
-                                         accurate=False)
-
+    step = _training_attention(spans)
     with generation.assumed("sm90"), _pinned(backward=config):
         found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
                                        "sm90")
@@ -2406,12 +2410,7 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
     query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
 
-    def step(query, key, value, dout):
-        _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
-                                                 residuals=template.Kept.SPLIT)
-        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
-                                         accurate=False)
-
+    step = _training_attention(spans)
     with generation.assumed("sm90"):
         found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
                                        "sm90")
