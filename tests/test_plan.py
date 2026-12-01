@@ -1424,6 +1424,19 @@ def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1
                               checkpoints=Checkpoints(str(directory / "run"))))
 
 
+def test_runs_of_one_window_shape_build_its_empty_window_with_one_program(tmp_path):
+    """Two runs of one model, split and window build their empty windows with one program
+    (`_windows._WINDOWS`): the second run traces none, where each built, lowered and compiled one aside (a
+    drawn scenario's laid case: one for each of its 514 draws, 18 s of its 101)."""
+    from dew.telemetry.compiles import Compiles
+
+    corpus = token_files(tmp_path)
+    for name in ("first", "second"):
+        with Compiles("built") as heard:
+            windowed(tmp_path / name, 2, accumulation=2, num_layers=3).fit(windows(corpus), steps=2)
+        assert bool(heard.programs) == (name == "first"), (name, heard.programs)
+
+
 def test_a_split_plan_does_not_compile_or_time_an_optional_faster_sibling(monkeypatch):
     """A batch that needs two microbatches keeps the first fitting plan, without compiling a
     different remat to ask whether it is faster. Even explicitly supplied timing trials are not run:
