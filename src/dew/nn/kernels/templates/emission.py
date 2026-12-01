@@ -948,7 +948,7 @@ class _Counting:
         last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
         words = functools.partial(liveness.words, laid=self.scope, threads=self.threads,
                                   indexed=self.shared.indexed)
-        around = self.around
+        around, enclosing = self.around, self.scope
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
         # `owned`): its other inputs are its caller's, held there, which no reading of them here frees.
         kept = {variable for variable in own if variable in last}
@@ -980,7 +980,6 @@ class _Counting:
             freed = dying - views.backing(dying, last, at)
             self.handing, handed_words = self.handed(equation, freed, owner, words)
             self.around = around + holding - handed_words
-            enclosing = self.scope
             if enclosing.regions:
                 self.scope = enclosing.regions.get(id(equation), enclosing)
             try:
