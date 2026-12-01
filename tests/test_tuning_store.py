@@ -184,6 +184,7 @@ def _abstractly(mesh: jax.sharding.AbstractMesh) -> tuning.Placement:
 def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_tile(tmp_path, monkeypatch):
     """Hooks that agree at the 16-row lookup probe can disagree in legality or work on a real 64-row
     tile. Only the measured program can use its timing, at every placement of the grouped launch."""
+    from dew.nn.kernels import tuning_evidence
     from dew.nn.kernels.templates import attention_mosaic
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -204,14 +205,15 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
         own = op.bind(*args, interpret=False, residuals=attention.Kept.NONE)
         key = op.keyed(own)
         return tuning.Observed(op, key, None, own, None, tuning.Placement.current(),
-                               tuning._admission(op, key, own, measure=False))
+                               tuning_evidence.admission(op, tuning._live_bucket(op, key), own))
 
     with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
         measured, rebuilt, different, unchunked = map(observe, (jnp.tanh, jnp.tanh, jnp.sin, None))
-        wide = next(tile for tile in measured.admission.programs if tile.block_k == 128 and tile.columns is None)
+        wide = next(tile for tile in measured.admission.programs if isinstance(tile, attention_mosaic.Tiles)
+                    and tile.block_k == 128 and tile.columns is None)
         assert wide not in measured.keyed.autotuning_configs and wide not in unchunked.admission.programs
         assert measured.admission.programs.keys() == different.admission.programs.keys()
-        assert tuning._distinct_key(measured) == tuning._distinct_key(different) == tuning._distinct_key(unchunked)
+        assert len({tuning._distinct_key(c) for c in (measured, different, unchunked)}) == 1
         signature = measured.admission.programs[wide]
         timing = dataclasses.replace(_timed(1.0), metadata={"program": signature})
         _merged_pick(target.device_kind, measured.keyed, tuning.Timings({wide: timing}))
@@ -223,8 +225,8 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
             assert different.op.taken(different.arguments) != wide
         assert tuning._settle([measured, rebuilt], measurer=None) == 0
         assert tuning._effective(rebuilt) == wide
-        constrained = dataclasses.replace(target, shared_limit=rebuilt.op.staged_bytes(rebuilt.arguments,
-                                                                                       wide, target) - 1)
+        needed = measured.arguments.op.staged_bytes(measured.arguments, wide, target)
+        constrained = dataclasses.replace(target, shared_limit=needed - 1)
 
     with (generation.assumed(constrained),
           jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, constrained))):
@@ -237,9 +239,54 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
         assert tuning._settle([rebuilt, incompatible], measurer=None) == 1
         assert tuning._effective(rebuilt) is None
 
-    _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: tuning.Timings({wide: _timed(1.0)})})
+    # Displacement is allowed: A→B→A must miss rather than use B's distinct program at the same config.
+    other_time = dataclasses.replace(_timed(1.0), metadata={"program": different.admission.programs[wide]})
+    _merged_pick(target.device_kind, different.keyed, tuning.Timings({wide: other_time}))
+    [(_, (_, saved_b))] = tuning._read(_cache.kernel_picks_path(target.device_kind))[0].items()
+    _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: saved_b})
+    with tuning._placed_in(rebuilt.placed), tuning.reading():
+        assert different.op.taken(different.arguments) == wide
+        assert rebuilt.op.taken(rebuilt.arguments) != wide
+
+    unverified = tuning.Timings({wide: _timed(1.0)})
+    _held_picks(monkeypatch, tmp_path, rebuilt.keyed, {target.device_kind: unverified})
     with tuning._placed_in(rebuilt.placed), tuning.reading():
         assert rebuilt.op.taken(rebuilt.arguments) != wide
+
+
+def test_a_nested_record_keeps_only_evidence_but_its_measuring_run_can_replay():
+    from jax.extend import core as jcore
+
+    from dew.algebra import fusion
+    from dew.nn.kernels import tuning_evidence
+    from dew.nn.kernels.templates import attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    q = jnp.zeros((1, 8, 2, 64), jnp.bfloat16)
+    k = q[:, :, :1]
+    v = jnp.ones_like(k)
+    gate = jnp.full_like(q, 0.5)
+    spans = attention.spans(8, 8, 1, causal=True)
+
+    def hooked(out, side):
+        return out * (side if jax.config.jax_threefry_partitionable else -side)
+
+    def run(q, k, v, g):
+        hooks = attention.Hooks(output=Hook(hooked, (Side(g, attention.Kind.OUTPUT),)))
+        return attention_mosaic.forward(q, k, v, spans, hooks, interpret=True)
+
+    target = generation.gpu_target("sm90")
+    with generation.assumed(target), tuning.reading(), tuning_evidence.measuring(target):
+        with jax.threefry_partitionable(True), tuning.seen() as found:
+            _, record = fusion.recorded(lambda: jax.make_jaxpr(run)(q, k, v, gate))
+            record.replay()
+        call = next(c for c in found if isinstance(c.op, attention_mosaic.MosaicForward) and not c.op.scaled)
+        digest = call.admission.programs[call.config]
+        graph = tuning_evidence.replay(digest)
+        with jax.threefry_partitionable(False):
+            value = jax.jit(jcore.jaxpr_as_fun(graph))(q, k, v, spans.start, spans.end, gate)[0]
+        np.testing.assert_array_equal(np.asarray(value), np.full(q.shape, 0.5))
+    assert tuning_evidence.replay(digest) is None
 
 
 def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch):
