@@ -13,7 +13,7 @@ giving the same bits (`gpu_flow.repeats_bit_for_bit`) under the lane's determini
 
 Each cell's programs run on its GPU, its bits its property: no check-1 site, so its part's prepare passes it
 by (`Cell.at_run`). The attention backward's ordered launches and the selective scan's owned backward repeat
-in their own flows (tests/test_gpu_attention.py's shared-bias steps; tests/test_selective_template.py)
+in their own flows (tests/test_gpu_attention_kernels.py's shared-bias steps; tests/test_selective_template.py)
 (row 6132).
 """
 

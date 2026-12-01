@@ -1247,8 +1247,8 @@ GPU_ONLY = {
     "decode": {("a decode step's weight at the exponent's edge on a large value, float32", "default")}}
 """The cases whose Pallas-Triton kernel interpreted on a CPU passes the suite's 120 s target (118 to 325 s on
 armada, train 281's and 283's CI, rows 2117, 2193, 2204), by test: each runs compiled on a GPU in its flow
-(tests/test_gpu_attention.py), which proves the kernel the route runs, in seconds, where the interpreter
-proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
+(tests/test_gpu_attention_kernels.py), which proves the kernel the route runs, in seconds, where the
+interpreter proves an interpreter (as `GPU_TRITON_FAMILIES`')."""
 
 
 ACCURATE_ARMS = [(family, name) for family in TEMPLATE_FAMILIES
@@ -1610,7 +1610,7 @@ def test_a_share_in_bf16s_subnormal_band_is_on_par_with_every_references_form(fa
 @functools.cache
 def mosaic_families() -> tuple[str, ...]:
     """The template's families the Mosaic mainloop takes (`_mosaic_takes`), read where a GPU's run builds its
-    cells (tests/test_gpu_attention.py), so no CPU collection draws them."""
+    cells (tests/test_gpu_attention_kernels.py), so no CPU collection draws them."""
     return tuple(family for family in TEMPLATE_FAMILIES
                  if _mosaic_takes(FAMILIES[family], _drawn_first(family)))
 
@@ -1630,8 +1630,8 @@ GPU_TRITON_FAMILIES = ("a small weight on a large value, bfloat16",
                        "a resumed state beside an overflowing column",
                        "a resumed state of a large denominator")
 """The families whose Pallas-Triton default-form check runs on a GPU alone, compiled as its route runs it
-(tests/test_gpu_attention.py): their draws interpreted take past the CPU suite's 120 s target (123 to 257
-s, rows 1849, 2193, 4344, 5533; `GPU_ONLY`)."""
+(tests/test_gpu_attention_kernels.py): their draws interpreted take past the CPU suite's 120 s target (123
+to 257 s, rows 1849, 2193, 4344, 5533; `GPU_ONLY`)."""
 
 
 @pytest.mark.parametrize("family", [family for family in TEMPLATE_FAMILIES
