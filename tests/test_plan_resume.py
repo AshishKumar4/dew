@@ -118,3 +118,25 @@ def test_a_resumed_run_climbs_past_its_checkpoints_rung_where_its_step_needs_mor
     resumed = fitted(run(), 2)
     assert resumed.plan["remat"] != climbed.plan["remat"], (resumed.plan, climbed.plan)
     assert any(probe["fits"] for probe in resumed.plan["probes"]), resumed.plan
+
+
+def test_a_checkpoint_an_earlier_ladder_climbed_to_save_dot_except_mlp_resumes_at_that_rung(tmp_path):
+    """A checkpoint whose step trained at 'save_dot_except_mlp', a rung an earlier ladder climbed to that this
+    one holds in 'save_dot_except_mlpwi''s place (`RETIRED_RUNGS`), resumes in a run that leaves its remat
+    open at 'save_dot_except_mlp' itself, the rung its checkpoint records, and lands where the run it
+    continues lands: the resumed run computes what that run did (train 1564 F1: the resume read no rung of
+    the ladder in the record and started at none, silently)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+
+    corpus = token_files(tmp_path)
+    shape = {"seq_len": 32, "num_layers": 4}
+    retired = REMAT_POLICIES["save_dot_except_mlp"]
+    expected = windowed(tmp_path / "whole", 1, remat=retired, **shape).fit(
+        windows(corpus, seq_len=32), steps=4, checkpoint_every=2)
+    windowed(tmp_path / "earlier", 1, remat=retired, **shape).fit(
+        windows(corpus, seq_len=32), steps=2, checkpoint_every=2)
+    resumed = windowed(tmp_path / "earlier", 1, **shape)
+    landed = resumed.fit(windows(corpus, seq_len=32), steps=4, checkpoint_every=2)
+    assert resumed.plan["remat"] == "save_dot_except_mlp", resumed.plan
+    for left, right in zip(jax.tree.leaves(landed), jax.tree.leaves(expected), strict=True):
+        assert_same_leaf(left, right)

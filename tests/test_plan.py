@@ -2211,14 +2211,14 @@ def test_a_run_starting_from_a_saved_remat_rung_climbs_past_it_when_tight(monkey
         trainer = lm(**fields, **({} if remat is None else {"remat": REMAT_POLICIES[remat]}))
         return needs(monkeypatch, trainer, lambda: trained(trainer, steps=0, batch=LONG_BATCH))
 
-    none_need, middle_need, full_need = (measured(), measured("save_dot_except_mlp"), measured("full"))
+    none_need, middle_need, full_need = (measured(), measured("save_dot_except_mlpwi"), measured("full"))
     assert full_need < middle_need < none_need, (full_need, middle_need, none_need)
     trainer = lm(**fields)
     state, _, _ = trainer.place()
-    # First compile climbs to 'save_dot_except_mlp' and records it in `StepCompiler._plans`.
+    # First compile climbs to 'save_dot_except_mlpwi' and records it in `StepCompiler._plans`.
     free(monkeypatch, middle_need)
     trainer.compile(state, LONG_BATCH)
-    assert trainer.plan["remat"] == "save_dot_except_mlp", trainer.plan
+    assert trainer.plan["remat"] == "save_dot_except_mlpwi", trainer.plan
     # Second compile in tighter room starts from that saved plan and climbs past it to 'full'.
     free(monkeypatch, (middle_need + full_need) // 2)
     trainer.compile(state, LONG_BATCH)
