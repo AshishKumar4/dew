@@ -32,7 +32,7 @@ A mini-batch's gradients at once, then its steps: each rated step one exact prod
 (`aligned_sum`), the rate meeting its key and update before they multiply (keys of 2^70 and updates of 2^69
 under a rate of 2^-20 write 2^119: train 1470's review), their composition apart from the entering state
 (TTT's a prefix sum, Titans' the affine maps of `(S, M)` the general path composes, `momentum_walk`), each
-carried in scaled double-float coordinates (`_Triple`) through its application to the entering state so
+carried in common-scaled double-float coordinates through its application to the entering state so
 neither pairwise grouping nor large offsets overflow where the token recurrence stays finite (row 14200)
 and steps below the entering state's last place survive (79g's review: four steps of 0.98 into a memory of
 2^25 left it as it was). The inner LayerNorm's scaled quotient (`_scaled_ratio`) stays in range at every
@@ -54,7 +54,7 @@ import jax.numpy as jnp
 from dew.nn import sharding
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivatives import Protected, contracted, declared_tangent
-from dew.nn.float_bits import exact_power2, float_bits, split_bits
+from dew.nn.float_bits import float_bits, split_bits
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
 from dew.nn.norms import row_shift
@@ -210,16 +210,6 @@ def _titans(form: Titans, affine, entering, at):
     return (memories[:, :, -1], moments[:, :, -1]), read_out(reads, q, weight, bias, form.epsilon, real)
 
 
-class _Triple(NamedTuple):
-    """A float value `(hi + lo) * 2^exp` normalized so `|hi| in [1, 2)` or zero (`hi == 0, exp == 0`), with
-    non-finite values (`inf`, `NaN`) carried in `special` (zero where finite)."""
-
-    hi: jax.Array
-    lo: jax.Array
-    exp: jax.Array
-    special: jax.Array
-
-
 def _split_scale(operand: jax.Array, dtype) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Decompose `operand` in `dtype` into `(unit_mantissa, exp, is_finite_nonzero)` from its bits."""
     operand = jnp.asarray(operand, dtype)
@@ -234,65 +224,21 @@ def _split_scale(operand: jax.Array, dtype) -> tuple[jax.Array, jax.Array, jax.A
             jnp.where(nonzero, exponent.astype(jnp.int32), jnp.int32(0)), nonzero)
 
 
-def _to_triple(x: jax.Array) -> _Triple:
-    """Decompose `x` into a normalized `_Triple` directly from its bits (`float_bits`)."""
-    unit, exponent, nonzero = _split_scale(x, x.dtype)
-    finite = jnp.isfinite(x)
-    zeros = jnp.zeros_like(x)
-    return _Triple(jnp.where(nonzero, unit, zeros), zeros, exponent, jnp.where(finite, zeros, x))
+def _finite_peak(operand: jax.Array, axis: int | None = None) -> jax.Array:
+    """Largest finite magnitude of `operand` (along `axis` where given), zero where none is finite."""
+    magnitude = jnp.where(jnp.isfinite(operand), jnp.abs(operand), jnp.zeros((), operand.dtype))
+    return jnp.max(magnitude, axis=axis) if axis is not None else magnitude
 
 
-def _renormalize(hi: jax.Array, lo: jax.Array, exp: jax.Array, special: jax.Array) -> _Triple:
-    """Renormalize `(hi, lo)` so `|hi| in [1, 2)` (or zero), folding its binade shift into `exp`."""
-    limits = jnp.finfo(hi.dtype)
-    signed = jnp.dtype(f"int{limits.bits}")
-    sign, biased, fraction, normalized, delta = float_bits(hi)
+def _peak_exp(peak: jax.Array) -> jax.Array:
+    """Binary exponent `floor(log2(peak))` for positive finite `peak`, zero for zero."""
+    _, biased, fraction, _, exponent = float_bits(peak)
     nonzero = (biased != 0) | (fraction != 0)
-    one_exp = signed.type((limits.maxexp - 1) << limits.nmant)
-    unit = jax.lax.bitcast_convert_type(sign | one_exp | normalized, hi.dtype)
-    shift = jnp.where(nonzero, -delta.astype(jnp.int32), jnp.int32(0))
-    half = shift // 2
-    scaled_lo = (lo * exact_power2(half, hi.dtype)) * exact_power2(shift - half, hi.dtype)
-    zeros = jnp.zeros_like(hi)
-    return _Triple(jnp.where(nonzero, unit, zeros), jnp.where(nonzero, scaled_lo, zeros),
-                   jnp.where(nonzero, exp + delta.astype(jnp.int32), jnp.int32(0)), special)
+    return jnp.where(nonzero, exponent.astype(jnp.int32), jnp.int32(0))
 
 
-def _pow2_down(shift: jax.Array, dtype) -> jax.Array:
-    """Exact `2^shift` for `shift <= 0`, zero past double-float precision so no scale becomes subnormal."""
-    floor = -96 if jnp.finfo(dtype).nmant < 30 else -160
-    keep = shift >= floor
-    return jnp.where(keep, exact_power2(jnp.where(keep, shift, jnp.int32(0)), dtype), jnp.zeros((), dtype))
-
-
-def _triple_add(a: _Triple, b: _Triple) -> _Triple:
-    """Sum of two `_Triple` values in barrier-free scaled double-float arithmetic (`renormalized_sum`)."""
-    a_nz, b_nz = a.hi != 0, b.hi != 0
-    top = jnp.where(a_nz & b_nz, jnp.maximum(a.exp, b.exp), jnp.where(a_nz, a.exp, b.exp))
-    da = jnp.where(a_nz, a.exp - top, jnp.int32(0))
-    db = jnp.where(b_nz, b.exp - top, jnp.int32(0))
-    zero = jnp.zeros((), a.hi.dtype)
-    sa = jnp.where(a_nz, _pow2_down(da, a.hi.dtype), zero)
-    sb = jnp.where(b_nz, _pow2_down(db, b.hi.dtype), zero)
-    hi, lo = renormalized_sum((a.hi * sa, a.lo * sa), (b.hi * sb, b.lo * sb))
-    return _renormalize(hi, lo, top, a.special + b.special)
-
-
-def _triple_add3(a: _Triple, b: _Triple, c: _Triple) -> _Triple:
-    """Sum of three `_Triple` values, cancelling the two largest-exponent terms before adding the third."""
-    low = jnp.iinfo(jnp.int32).min
-    ea, eb, ec = (jnp.where(t.hi != 0, t.exp, low) for t in (a, b, c))
-    a_small = (ea <= eb) & (ea <= ec)
-    b_small = ~a_small & (eb <= ec)
-    first = _Triple(*(jnp.where(a_small, lb, la) for la, lb in zip(a, b, strict=True)))
-    second = _Triple(*(jnp.where(a_small | b_small, lc, lb) for lb, lc in zip(b, c, strict=True)))
-    third = _Triple(*(jnp.where(a_small, la, jnp.where(b_small, lb, lc))
-                      for la, lb, lc in zip(a, b, c, strict=True)))
-    return _triple_add(_triple_add(first, second), third)
-
-
-def _split_unit(operand: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Split a unit-binade float (`|operand| < 2`) into exact high and low halves without a barrier."""
+def _split_fp(operand: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Split a float into exact high and low significand halves without an optimization barrier."""
     unsigned, mask, low = split_bits(operand.dtype)
     bits = jax.lax.bitcast_convert_type(operand, unsigned)
     if (jnp.finfo(operand.dtype).nmant + 1) % 2 == 1:
@@ -301,40 +247,13 @@ def _split_unit(operand: jax.Array) -> tuple[jax.Array, jax.Array]:
     return high, operand - high
 
 
-def _triple_mul(a: _Triple, b: _Triple) -> _Triple:
-    """Product of two `_Triple` values in barrier-free scaled double-float arithmetic."""
-    nonzero = (a.hi != 0) & (b.hi != 0)
-    hi_a, lo_a = _split_unit(a.hi)
-    hi_b, lo_b = _split_unit(b.hi)
-    p_hi = a.hi * b.hi
-    p_err = ((hi_a * hi_b - p_hi) + hi_a * lo_b + lo_a * hi_b) + lo_a * lo_b
-    p_lo = p_err + a.hi * b.lo + a.lo * b.hi
-    hi = p_hi + p_lo
-    step = hi - p_hi
-    lo = (p_hi - (hi - step)) + (p_lo - step)
-    zeros = jnp.zeros_like(hi)
-    exp = jnp.where(nonzero, a.exp + b.exp, jnp.int32(0))
-    both_finite = jnp.isfinite(a.special) & jnp.isfinite(b.special)
-    signed_a = jnp.where(jnp.isfinite(a.special), jnp.sign(a.hi), a.special)
-    signed_b = jnp.where(jnp.isfinite(b.special), jnp.sign(b.hi), b.special)
-    special = jnp.where(both_finite, zeros, signed_a * signed_b)
-    return _renormalize(jnp.where(nonzero, hi, zeros), jnp.where(nonzero, lo, zeros), exp, special)
-
-
-def _from_triple(triple: _Triple) -> jax.Array:
-    """Round a normalized `_Triple` once back to `triple.hi.dtype`, preserving subnormals and specials."""
-    nonzero = triple.hi != 0
-    scaled = power2(triple.hi, jnp.where(nonzero, triple.exp, jnp.int32(0)))
-    finite = jnp.where(nonzero, scaled, jnp.zeros_like(triple.hi))
-    return jnp.where(jnp.isfinite(triple.special), finite, triple.special)
-
-
-def _expand_triple(triple: _Triple, extra: int) -> _Triple:
-    """Append `extra` trailing singleton axes to every leaf of `_Triple` `triple`."""
-    if extra == 0:
-        return triple
-    suffix = (1,) * extra
-    return _Triple(*(leaf.reshape(*leaf.shape, *suffix) for leaf in triple))
+def _pair_mul(gate: jax.Array, hi: jax.Array, lo: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Product of float `gate` and double-float `(hi, lo)` in barrier-free arithmetic."""
+    hi_g, lo_g = _split_fp(gate)
+    hi_x, lo_x = _split_fp(hi)
+    product = gate * hi
+    error = ((hi_g * hi_x - product) + hi_g * lo_x + lo_g * hi_x) + lo_g * lo_x
+    return product, error + gate * lo
 
 
 def _zeros_as(aval, *anchors) -> jax.Array:
@@ -354,12 +273,18 @@ def _match_like(value: jax.Array, target_aval) -> jax.Array:
 
 
 def _prefix_added_value(axis: int, entering: jax.Array, steps: jax.Array) -> jax.Array:
-    """`entering + cumsum(steps, axis)` in scaled double-float coordinates (`_Triple`, row 14200)."""
+    """`entering + cumsum(steps, axis)` in common-scaled double-float coordinates (row 14200)."""
     e_in, s_in = sharding.varied_alike([jnp.expand_dims(entering, axis), steps])
     joined = sharding.concatenated([e_in, s_in], axis=axis)
-    scanned = jax.lax.associative_scan(_triple_add, _to_triple(joined), axis=axis)
-    sliced = _Triple(*(jax.lax.slice_in_dim(leaf, 1, leaf.shape[axis], axis=axis) for leaf in scanned))
-    return _from_triple(sliced)
+    finite = jnp.isfinite(joined)
+    zeros = jnp.zeros_like(joined)
+    scale_bc = jnp.expand_dims(_peak_exp(_finite_peak(joined, axis=axis)), axis)
+    scaled = power2(jnp.where(finite, joined, zeros), -scale_bc)
+    hi, _ = jax.lax.associative_scan(renormalized_sum, (scaled, zeros), axis=axis)
+    special = jax.lax.associative_scan(jnp.add, jnp.where(finite, zeros, joined), axis=axis)
+    sliced = jax.lax.slice_in_dim(hi, 1, hi.shape[axis], axis=axis)
+    sliced_sp = jax.lax.slice_in_dim(special, 1, special.shape[axis], axis=axis)
+    return jnp.where(jnp.isfinite(sliced_sp), power2(sliced, scale_bc), sliced_sp)
 
 
 def _prefix_added_tangent(axis: int, primals: tuple[jax.Array, jax.Array],
@@ -398,46 +323,63 @@ _prefix_added = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_e
 
 
 def _compose_lower_tri(extra: int, first: tuple, second: tuple) -> tuple:
-    """Compose two lower-triangular 2x2 affine steps `(m00, m10, m11, s, w)` in `_Triple` arithmetic."""
-    m1_00, m1_10, m1_11, s1, w1 = first
-    m2_00, m2_10, m2_11, s2, w2 = second
-    m00 = _triple_mul(m2_00, m1_00)
-    m10 = _triple_add(_triple_mul(m2_10, m1_00), _triple_mul(m2_11, m1_10))
-    m11 = _triple_mul(m2_11, m1_11)
-    s = _triple_add(_triple_mul(_expand_triple(m2_00, extra), s1), s2)
-    w = _triple_add3(_triple_mul(_expand_triple(m2_10, extra), s1),
-                     _triple_mul(_expand_triple(m2_11, extra), w1), w2)
-    return m00, m10, m11, s, w
+    """Compose two lower-triangular 2x2 affine steps `(m00, m10, m11, s_hi, s_lo, w_hi, w_lo)`."""
+    m1_00, m1_10, m1_11, s1_hi, s1_lo, w1_hi, w1_lo = first
+    m2_00, m2_10, m2_11, s2_hi, s2_lo, w2_hi, w2_lo = second
+    m00 = m2_00 * m1_00
+    m10 = m2_10 * m1_00 + m2_11 * m1_10
+    m11 = m2_11 * m1_11
+    suffix = (1,) * extra
+    e00 = m2_00.reshape(*m2_00.shape, *suffix)
+    e10 = m2_10.reshape(*m2_10.shape, *suffix)
+    e11 = m2_11.reshape(*m2_11.shape, *suffix)
+    s_hi, s_lo = renormalized_sum(_pair_mul(e00, s1_hi, s1_lo), (s2_hi, s2_lo))
+    w_hi, w_lo = renormalized_sum(
+        renormalized_sum(_pair_mul(e10, s1_hi, s1_lo), _pair_mul(e11, w1_hi, w1_lo)),
+        (w2_hi, w2_lo))
+    return m00, m10, m11, s_hi, s_lo, w_hi, w_lo
 
 
 def _lower_tri_walk_value(m00, m10, m11, u0, u1, init0, init1) -> tuple[jax.Array, jax.Array]:
     """Lower-triangular 2-state affine walk `X_t = m00_t X_{t-1} + u0_t`,
-    `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + u1_t` carried in `_Triple` through the entering pair."""
+    `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + u1_t` in common-scaled double-float coordinates."""
     axis = m00.ndim - 1
     extra = u0.ndim - m00.ndim
     m00, m10, m11 = sharding.placed_alike(sharding.varied_alike([m00, m10, m11]), whole=(axis,))
-    u0, u1 = sharding.placed_alike(
-        sharding.varied_alike([sharding.varying_like(u0, m00), sharding.varying_like(u1, m00)]),
+    peak = jnp.maximum(jnp.maximum(_finite_peak(init0), _finite_peak(init1)),
+                       jnp.maximum(_finite_peak(u0, axis=axis), _finite_peak(u1, axis=axis)))
+    scale_e = _peak_exp(peak)
+    scale_bc = jnp.expand_dims(scale_e, axis)
+    u0_s = power2(u0, -scale_bc)
+    u1_s = power2(u1, -scale_bc)
+    u0_s, u1_s = sharding.placed_alike(
+        sharding.varied_alike([sharding.varying_like(u0_s, m00), sharding.varying_like(u1_s, m00)]),
         whole=(axis,))
     if sharding.explicit_placement(jax.typeof(m00)) is not None:
         lead_zero = jnp.zeros_like(m00).reshape(*m00.shape, *(1,) * extra)
-        u0, u1 = u0 + lead_zero, u1 + lead_zero
-    seed = (_to_triple(m00), _to_triple(m10), _to_triple(m11), _to_triple(u0), _to_triple(u1))
-    p00, p10, p11, moved, offset = jax.lax.associative_scan(
+        u0_s, u1_s = u0_s + lead_zero, u1_s + lead_zero
+    zeros = jnp.zeros_like(u0_s)
+    seed = (m00, m10, m11, u0_s, zeros, u1_s, zeros)
+    p00, p10, p11, moved_hi, moved_lo, offset_hi, offset_lo = jax.lax.associative_scan(
         functools.partial(_compose_lower_tri, extra), seed, axis=axis)
-    i0 = _Triple(*(jnp.expand_dims(leaf, axis) for leaf in _to_triple(init0)))
-    i1 = _Triple(*(jnp.expand_dims(leaf, axis) for leaf in _to_triple(init1)))
-    x_t = _triple_add(_triple_mul(_expand_triple(p00, extra), i0), moved)
-    y_t = _triple_add3(_triple_mul(_expand_triple(p10, extra), i0),
-                       _triple_mul(_expand_triple(p11, extra), i1), offset)
-    return _from_triple(x_t), _from_triple(y_t)
+    suffix = (1,) * extra
+    i0 = jnp.expand_dims(power2(init0, -scale_e), axis)
+    i1 = jnp.expand_dims(power2(init1, -scale_e), axis)
+    z0 = jnp.zeros_like(i0)
+    z1 = jnp.zeros_like(i1)
+    x_hi, _ = renormalized_sum(_pair_mul(p00.reshape(*p00.shape, *suffix), i0, z0), (moved_hi, moved_lo))
+    y_hi, _ = renormalized_sum(
+        renormalized_sum(_pair_mul(p10.reshape(*p10.shape, *suffix), i0, z0),
+                         _pair_mul(p11.reshape(*p11.shape, *suffix), i1, z1)),
+        (offset_hi, offset_lo))
+    return power2(x_hi, scale_bc), power2(y_hi, scale_bc)
 
 
 def _lower_tri_walk_tangent(primals: tuple, tangents: tuple) -> tuple:
     """Exact tangent and self-dual reverse lower-triangular adjoint transpose of `_lower_tri_walk`."""
     from jax.custom_derivatives import SymbolicZero
 
-    m00, m10, m11, u0, u1, init0, init1 = primals
+    m00, m10, m11, u0, _u1, init0, init1 = primals
     axis = m00.ndim - 1
     extra = u0.ndim - m00.ndim
     out_x, out_y = _lower_tri_walk(*primals)
@@ -526,8 +468,8 @@ def momentum_walk(mu, a, real, update, momentum, weights):
     """Each token's momentum and weights `(S, W)` of a memory stepped with momentum `mu` and kept share `a`
     a token (`[..., C]`, the tokens last), a token's affine step `S' = mu S + u`, `W' = a W + mu S + u` by its
     `update` `u` (`[..., C, *shape]`), from the entering `momentum` and `weights` (`[..., *shape]`): carried
-    in scaled double-float coordinates (`_lower_tri_walk`) through its application to the entering pair so
-    cancelling entering pairs stay finite (row 14200) and sub-ULP updates survive (row 14199), an absent
+    in common-scaled double-float coordinates (`_lower_tri_walk`) through its application to the entering pair
+    so cancelling entering pairs stay finite (row 14200) and sub-ULP updates survive (row 14199), an absent
     token's (`real` False) step the identity. The in-context memory's general path walks a chunk by it
     (`dew.nn.memory`), as Titans' form walks a mini-batch (`_titans`): one walk, one order of arithmetic."""
     mu_eff = jnp.where(real, mu, jnp.ones((), mu.dtype))
