@@ -591,7 +591,9 @@ def recomputed_inside(remat: RematPolicy | None) -> tuple[str, ...]:
         return ()
     if remat.recompute:
         return remat.recompute
-    return () if remat.save or remat.offload else (Residual.MEMORY_CHUNK,)
+    kept = (*remat.save, *remat.offload)
+    gated = () if Residual.GATED_PRODUCT in kept else (Residual.GATED_PRODUCT,)
+    return gated if kept else (*gated, Residual.MEMORY_CHUNK)
 
 
 def remat_policy(
@@ -1099,7 +1101,8 @@ class DecoderBlock(nn.Module):
         AltUp's copies, mHC's streams, the depth state), or single-pass mHC's `Carried`. `prior_bank` is
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
         # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at.
-        with recomputing(recomputed_inside(self.remat)), jax.named_scope(RUNG_SCOPE):
+        retained = () if self.remat is None or decode else (*self.remat.save, *self.remat.offload)
+        with recomputing(recomputed_inside(self.remat), retained=retained), jax.named_scope(RUNG_SCOPE):
             if self.remat is None or self.remat.recompute or self.is_initializing() or decode:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
                                      prediction_phase, prior_bank)
