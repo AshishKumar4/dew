@@ -96,6 +96,32 @@ def test_only_the_tensor_load_forms_opaque_coordinates(mode, coordinate_ops):
     assert work.control == 128 * 2 * (1 + 1 + coordinate_ops + 2)
 
 
+def test_a_user_predicate_does_not_branch_around_tensor_coordinate_setup():
+    """Both roles reach a predicated load, but only the producer transfers the row and arrives.
+    Branching around the load instead skips the coordinate workaround on the other role too."""
+    def work(*, branched):
+        def body(row, out, staged, ready):
+            producer = lax.axis_index("wg") == 0
+            if branched:
+                pl.when(producer)(lambda: plgpu.copy_gmem_to_smem(row, staged, ready))
+            else:
+                plgpu.copy_gmem_to_smem(row, staged, ready, predicate=producer)
+            plgpu.barrier_wait(ready)
+            pl.when(~producer)(lambda: out.__setitem__(..., staged[...]))
+
+        launch = plgpu.kernel(body, out_type=_ROW, num_threads=2, thread_name="wg",
+                              scratch_types=[plgpu.SMEM(_ROW.shape, _ROW.dtype), plgpu.Barrier()])
+        (kernel,) = [eq for eq in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
+                     if eq.primitive in programs.NATIVE_KERNELS]
+        return emission.launch_work(kernel, Stated(steps=0))
+
+    with generation.assumed("sm90"):
+        marked, branched = work(branched=False), work(branched=True)
+    assert marked.control - branched.control == 5 * 128
+    assert marked.shared_bytes == branched.shared_bytes == 512
+    assert marked.chains == branched.chains
+
+
 def test_a_tiles_reads_count_where_the_launch_states_its_tiles_and_an_end_trips_source_hides_none():
     """A launch's tile visits read where it states the tiles its programs visit (`Stated.tiles`), none where
     not, a program perhaps visiting none: a visit copying its 512-byte row twice, three stated, reads 2,560
