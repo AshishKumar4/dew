@@ -214,17 +214,16 @@ HELD_ALIKE_SEEDS = 8
 """The seeds of a load's copy against a task's over its host weights, logits from float64 (check 1)."""
 
 
-def assert_held_alike(model, copy, held, label: str) -> None:
-    """`copy` (a load's device copy, its groups packed and its runs stacked as a load holds them) and
-    `held` (a task's over the same host weights, held as given: `resident`, whose plain stack packs
-    nothing) are two forms of one tree: each layer's every weight alike, dtype and value, as `model`'s own
-    tree reads them (`model_tree`), and `model`'s logits over each on par, from the float64 run of the
-    canonical tree (check 1)."""
+def assert_held_alike(model, copy, saved, label: str) -> None:
+    """`copy`, a load's device copy (its groups packed and its runs stacked as a load owns them), holds the
+    run's `saved` weights (its host read, a layer at a time, the independent oracle): each layer's every
+    weight alike, dtype and value, once the copy is read as `model`'s own tree (`model_tree`), and
+    `model`'s logits over each on par, from the float64 run of the saved weights (check 1)."""
     from reference_error import as_given, assert_as_exact, widened
 
     from dew.nn.projections import model_tree
 
-    tree = jax.device_get(model_tree(model, held))
+    tree = jax.device_get(model_tree(model, saved))
     canonical = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(model_tree(model, copy))))
     expected = dict(jax.tree_util.tree_leaves_with_path(tree))
     assert canonical.keys() == expected.keys()
@@ -244,7 +243,7 @@ def assert_held_alike(model, copy, held, label: str) -> None:
     def over(variables):
         return jax.jit(lambda ids: model.apply(variables, ids))
 
-    assert_as_exact(over(copy), over(held), draw, label, seeds=HELD_ALIKE_SEEDS, truth_fn=truth)
+    assert_as_exact(over(copy), over(tree), draw, label, seeds=HELD_ALIKE_SEEDS, truth_fn=truth)
 
 
 @attending("xla")
@@ -255,9 +254,8 @@ def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tm
     load's device copy itself; over the model computing in fp32, which decodes from another, from a copy
     placed anew at fp32 from the saved weights, each leaf split on the load's mesh and layout as the load's
     copy is (train 1565's review, F1: the copy over another model was placed from the saved weights on the
-    default device), and the same weights as a task's over them, computing alike (`assert_held_alike`:
-    train 1578, the load's form packs its groups where a task's over host weights keeps a plain stack's
-    apart)."""
+    default device), and the saved weights, computing as they do (`assert_held_alike`: train 1578, a task
+    over host weights held a plain stack's groups apart where a load's copy packs them)."""
     import dataclasses
 
     from dew.inference import TextGeneration
@@ -277,8 +275,7 @@ def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tm
     assert floating == {jnp.dtype("float32")}
     for path, leaf in recast.items():
         assert leaf.sharding.is_equivalent_to(loaded[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
-    assert_held_alike(wide.model, wide.placed, TextGeneration(wide.model, task.variables).placed,
-                      "a load's copy recast to fp32 against a task's over its host weights")
+    assert_held_alike(wide.model, wide.placed, task.variables, "a load's copy recast to fp32")
 
 
 THIRDS = {**WIDE, 'emb_features': 24, 'mlp_features': 48, 'max_seq_len': 64}
@@ -293,7 +290,7 @@ def test_a_loaded_task_recast_after_its_step_is_pruned_serves_on_its_loads_mesh(
     the load's mesh before it places anything, and a server built from it, before its device copy was
     read, serves a copy placed anew at fp32 from the saved weights it holds, on that mesh, each leaf placed
     as the load's copy is (train 1569's review of #5037: the copy was placed by reopening the pruned step,
-    and the task named no mesh until it was), the same weights as a task's over them, computing alike
+    and the task named no mesh until it was), and the saved weights, computing as they do
     (`assert_held_alike`)."""
     import dataclasses
 
@@ -322,8 +319,7 @@ def test_a_loaded_task_recast_after_its_step_is_pruned_serves_on_its_loads_mesh(
     assert served.keys() == loaded.keys()
     for path, leaf in served.items():
         assert leaf.sharding.is_equivalent_to(loaded[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
-    assert_held_alike(recast.model, recast.placed, TextGeneration(recast.model, task.variables).placed,
-                      "a pruned load's copy recast to fp32 against a task's over its host weights")
+    assert_held_alike(recast.model, recast.placed, task.variables, "a pruned load's copy recast to fp32")
 
 
 @attending("xla")
