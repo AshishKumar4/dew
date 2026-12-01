@@ -2270,10 +2270,10 @@ def test_a_g4s_fused_backward_over_padded_tiles_lowers(call, without_determinist
 def test_a_training_forward_at_64_by_128_sums_its_weights_spill_free_on_an_h100():
     """The split training forward at width 128 on an H100 (2 rows of 2,048 tokens, 32 query heads over 8,
     causal) pinned to 64 x 128, two stages, two consumers (row 14325, M-FS-122b: 82.6 to 76.9 us a launch
-    against 64 x 64), compiled by ptxas for a compile-only H100: every launch spilling nothing. Its anchored
-    step (`attention_algebra.anchored_step`) summed its weights and their narrowed copies widened back after
-    its products, which ptxas held through them, 74 widened weights live at its peak of 233: 12 bytes
-    spilled."""
+    against 64 x 64), compiled by ptxas for a compile-only H100: every launch spilling nothing on every build
+    the gate judges. Its parent spilled 12 bytes, its anchored step (`attention_algebra.anchored_step`)
+    summing its weights and their narrowed copies widened back after its products (nvdisasm: 233 registers
+    live at its peak, 74 of them defined by IMAD.U32's widening)."""
     tokens, width = 2048, 128
     spans = template.spans(tokens, tokens, 1, causal=True)
     query = jax.ShapeDtypeStruct((2, tokens, 32, width), jnp.bfloat16)
