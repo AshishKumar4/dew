@@ -148,13 +148,14 @@ def _fit_streamed[A: tuple](family: mosaic.Family, limit: int | None, reduced: i
 
 
 def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
-                  reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
+                  head: int, reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
                   target: generation.GpuTarget | None = None, keys: int | None = None) -> FusedStaging:
     """Resolve the fused launch's staging plan once against `target`'s `shared_limit` (defaulting to
     `generation.gpu_target()`): double-buffered chunked dQ add stage when all active streamed statistics
     still fit, else the most streamed statistics that fit at single-buffered staging, and typed dK/dV
     stores when ungrouped, rounded, and fitting within the same limit (rows 5272, 11996); its consumers
-    sharing dQ where the call of `keys` admits it (`dq_shared`)."""
+    sharing dQ where the call of `keys` and its own head width (`head`; `width` the one it stages) admits it
+    (`dq_shared`)."""
     limit = (generation.gpu_target() if target is None else target).shared_limit
     reduces = fused_reduces(family, reduced)
 
@@ -165,7 +166,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
     held = family.adds_through_shared
     stage_width = stores.staged_columns(width, (jnp.float32,)) if held and width <= 128 else width
     # A consumer's add takes its share of dQ's columns where its program shares them (`dq_shared`).
-    shared = dq_shared(family, config, width, dtype, keys=keys)
+    shared = dq_shared(family, config, width, dtype, head=head, keys=keys)
     added = width // config.consumers if shared else width
     can_double = held and stage_width < added and max(config.block_q, config.block_k) == config.block_q
     buffers = 1
@@ -192,13 +193,15 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
 
 def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                         reduced: int, allocations_of: Callable[..., tuple[list, dict]] | None = None,
-                        anchored: bool = True, target: generation.GpuTarget | None = None) -> int:
+                        anchored: bool = True, target: generation.GpuTarget | None = None,
+                        head: int | None = None) -> int:
     """How many of its query tiles' statistics (`streamed_statistics_order`, `peak`/`total`/`delta` first) a
-    fused or shared-keys launch at `config` streams beside them (`_fit_streamed`, row 11996)."""
+    fused or shared-keys launch at `config` streams beside them (`_fit_streamed`, row 11996), the fused one's
+    plan its consumers' dQ unshared where its caller states no head width (`head`, `dq_shared`)."""
     if not family.copies_vectors:
         return 0
     if allocations_of is None:
-        return fused_staging(family, config, width, dtype, stages, reduced=reduced,
+        return fused_staging(family, config, width, dtype, stages, head=head, reduced=reduced,
                              grouped=True, rounded=False, anchored=anchored, target=target).streamed
     limit = (generation.gpu_target() if target is None else target).shared_limit
     active = streamed_statistics_order(anchored=anchored)
@@ -453,7 +456,8 @@ def _statistics(family: mosaic.Family, refs: list, row, head, block_q: int, *, s
 
 @tuning.lowered_once(("walk",))
 def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
-                  drop: Dropout | None, *, walk: _Backward) -> tuple[jax.Array, jax.Array, jax.Array]:
+                  drop: Dropout | None, *, walk: _Backward, head: int
+                  ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The fast form's one launch of a call whose score hook, if any, takes no parameters
     (`BackwardTiles.fused`), dropping where `drop` draws (under the dropping call's D, the forward's dropped
     split sums', `gradient.split_delta`), on the dQ launch's layout: each consumer's `block_k` keys of a query
@@ -466,7 +470,8 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     (`_fused_called`), else stored (their zeros cost an ungrouped D64 step 1.7%). Where the consumers walk
     paired over element-wise adds (`dq_summed`), each query tile's dQ is the consumers' sum, added once
     (`_dq_summed`); where its consumers share dQ by its columns (`dq_shared`), each walks every step any of
-    them reads and adds its share of the columns over every consumer's keys (`DqShare`). Returns dQ
+    them reads and adds its share of the columns over every consumer's keys (`DqShare`), as the call's own
+    head width admits (`head`, before its operands pad to the family's columns). Returns dQ
     `[B, Qp, H, D]`, dK and dV `[B, Kp, KV, D]`: dQ fp32, dK and dV the keys' and values' dtype where it
     stores them so (`stores_typed`), fp32 otherwise."""
     batch, queries, heads, width = query.shape
@@ -482,7 +487,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
                          grouped=heads != kv_heads, rounded=walk.rounded, anchored=walk.dropped,
-                         keys=bounding_keys(walk.spec.form, walk.spec.keys))
+                         head=head, keys=bounding_keys(walk.spec.form, walk.spec.keys))
     stats_streamed, typed, shared = plan.streamed, plan.typed, plan.shared
     scoped, rings, after = plan.allocations
     # A step of consumers sharing dQ holds its scores unsplit (`_Backward.overlapped`).
@@ -510,9 +515,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         pair_first = family.program_index("k_tiles") * pair
         reaches = [program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
                    for index in range(consumers)]
-        # A spans call's empty reach is `[0, 0)` (a full or causal call's ends at its last reader as every
-        # other's does, `read_tiles`): a shared walk spans its consumers' nonempty reaches alone.
-        streamed = _read_envelope(reaches) if shared and spans is not None else _streamed(reaches)
+        # Where every consumer walks every streamed tile (its walk common, as its cost states it), an empty
+        # reach takes no part (`_streamed`): a spans block map's `[0, 0)` added masked steps no query reads.
+        streamed = _streamed(reaches, walked=family.walks_streamed or shared)
         kv_views = functools.partial(_kv_views, family, (k_ref, v_ref), (row, key_head), pair_first,
                                      (block_k, width))
 
@@ -626,19 +631,6 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries,
                              2 * width + 2 * value.shape[-1]))
     return launch, dq_shape
-
-
-def _read_envelope(reaches: list) -> tuple:
-    """The tiles a spans call's program whose consumers share dQ streams and each of them walks (`dq_shared`):
-    those any consumer's keys' readers read (`[lo, hi)` each), a reach of none (its block map's `[0, 0)` for
-    a block no query reads) taking no part, so no consumer walks a tile only an empty reach spans; none where
-    every reach is empty."""
-    seen = [lo < hi for lo, hi in reaches]
-    last = functools.reduce(jnp.maximum, [jnp.where(read, hi, 0) for read, (_, hi) in zip(seen, reaches,
-                                                                                           strict=True)])
-    first = functools.reduce(jnp.minimum, [jnp.where(read, lo, last) for read, (lo, _) in zip(seen, reaches,
-                                                                                              strict=True)])
-    return first, last
 
 
 def _out_refs(refs: Sequence, groups) -> tuple:

@@ -1093,7 +1093,7 @@ def bounded_by_keys(config: "Tiles | BackwardTiles", keys: int | None) -> bool:
     return keys is not None and (keys % config.block_k != 0 or _padded(1, keys, config)[1] > keys)
 
 
-def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype, *,
+def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype, *, head: int | None,
               keys: int | None = None) -> bool:
     """Whether a fused launch's consumers share each query tile's dQ by its columns
     (`attention_mosaic_fused.DqShare`): each its `width / consumers` of them over every consumer's keys,
@@ -1114,9 +1114,12 @@ def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype,
     by the call's keys spilled 24 bytes past its 240 registers (1,664 queries over 1,600 keys at 64 x 64,
     three stages; the bound's own 16 of them), where its pair-complete calls hold 237. At width 64 it ran
     flat (M-NA-70) and its derived 128 x 64, two stages, spilled 8 bytes over 1,664 tokens, its parent
-    none; at 256 flat. Those are its implementation's limits, not attention's."""
+    none; at 256 flat. Those are its implementation's limits, not attention's. Its domain reads the call's
+    own head width (`head`: its queries', keys' and values', which a fused launch holds equal; None where
+    the caller holds none, its launch unshared), its staged tiles the width they pad to (`width`, the
+    family's column unit's: a width of 96 stages 128)."""
     consumers = config.consumers
-    if width != 128 or family.name != "wgmma" or bounded_by_keys(config, keys):
+    if head != 128 or family.name != "wgmma" or bounded_by_keys(config, keys):
         return False
     if (consumers < 2 or not config.queries_first or config.shared_keys
             or not (family.adds_through_shared and streams_operands(family))
@@ -1433,7 +1436,7 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) ->
             # Each holder's slice first, then the tiles any of them reads, as the kernel streams them
             # (`_Program.reach`, `_streamed`): a common walk's every holder walks them all.
             reaches = [slice_of(lo, hi, split, splits, operator.floordiv) for lo, hi in program]
-            lo, hi = _streamed(reaches, min, max)
+            lo, hi = _streamed(reaches, min, max, _chosen, walked=tile_walk.common)
             walked = [(lo, hi)] * len(program) if tile_walk.common else reaches
             steps += sum(stop - start for start, stop in walked)
             seen += sum(max(0, min(count, stop) - start) for (start, stop), count in zip(walked, counts,
@@ -1921,11 +1924,22 @@ def _per_span(spec: algebra.Forward, spans: _Spans | None) -> int:
     return spec.queries // spans.start.shape[1]
 
 
-def _streamed(reaches: list, minimum: Callable = jnp.minimum, maximum: Callable = jnp.maximum) -> tuple:
+def _streamed(reaches: list, minimum: Callable = jnp.minimum, maximum: Callable = jnp.maximum,
+              where: Callable = jnp.where, *, walked: bool = False) -> tuple:
     """The tiles a program streams: those any of its consumers' `reaches` (`[lo, hi)` each) reads, by
-    `minimum` and `maximum` (a traced walk's; a price's integers' `min` and `max`, `walks`)."""
-    return (functools.reduce(minimum, [lo for lo, _ in reaches]),
-            functools.reduce(maximum, [hi for _, hi in reaches]))
+    `minimum`, `maximum` and `where` (a traced walk's; a price's integers' `min`, `max` and `_chosen`,
+    `walks`). Where its consumers walk every one of them (`walked`: a common walk's, a shared dQ program's),
+    an empty reach (a spans block map's `[0, 0)` for a block no query reads) takes no part, `(0, 0)` where
+    every one is empty; elsewhere each consumer passes the tiles past its own reach (`Family.walk_own`), an
+    empty reach's bounds among the program's."""
+    if not walked:
+        return (functools.reduce(minimum, [lo for lo, _ in reaches]),
+                functools.reduce(maximum, [hi for _, hi in reaches]))
+    seen = [lo < hi for lo, hi in reaches]
+    paired = list(zip(seen, reaches, strict=True))
+    last = functools.reduce(maximum, [where(read, hi, 0) for read, (_, hi) in paired])
+    first = functools.reduce(minimum, [where(read, lo, last) for read, (lo, _) in paired])
+    return first, last
 
 
 def slice_of(lo, hi, split, splits: int, div: Callable = lax.div) -> tuple:
