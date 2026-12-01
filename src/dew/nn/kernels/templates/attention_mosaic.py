@@ -107,6 +107,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     backward_bundle,
     backward_family,
     backward_layouts,
+    bounding_keys,
     bundle,
     bundle_of,
     extents,
@@ -2134,7 +2135,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                                anchored=anchored, target=target)
                 return fused_staging(family, at, padded_width, query.dtype, stages, reduced=reduced,
                                      grouped=grouped, rounded=self.rounded, anchored=anchored,
-                                     target=target).streamed
+                                     target=target, keys=bounding_keys(self.form, self.keys)).streamed
 
             base_stats = streamed_at(config.stages)
             while want > config.stages and streamed_at(want) < min(3, base_stats):
@@ -2313,7 +2314,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             else:
                 allocs = fused_staging(family, config, width, dtype, q_stages, reduced=reduced,
                                        grouped=query.shape[2] != key.shape[2], rounded=self.rounded,
-                                       anchored=ba.arguments["drop"] is not None, target=target).allocations
+                                       anchored=ba.arguments["drop"] is not None, target=target,
+                                       keys=bounding_keys(self.form, self.keys)).allocations
             launches = [(family, config, allocs, config.shared_keys or fused_reduces(family, reduced),
                          False, True)]
         else:
@@ -2380,7 +2382,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         params = tuple(zip(self.score_kinds, (kept_dtype(param.dtype) for param in score_params),
                            strict=True))
         return BackwardRegisters(query.dtype, query.shape[-1], value.shape[-1], self.accurate, params,
-                                 self.score_slopes, drop is not None, config.queries_first, self.score_reads)
+                                 self.score_slopes, drop is not None, config.queries_first, self.score_reads,
+                                 bounding_keys(self.form, self.keys))
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
         # A backward takes its ranking's first legal config, the assembler judging its registers and its

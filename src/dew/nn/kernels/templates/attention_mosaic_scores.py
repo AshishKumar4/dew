@@ -80,6 +80,11 @@ class _Backward:
     not, the fused launch stores them fp32 (`attention_mosaic_fused.stores_typed`)."""
     registered: BackwardRegisters | None = None
     """The call's facts its launches' registers read (`BackwardRegisters`), none where None."""
+    overlapped: bool = True
+    """Whether its step may overlap S's weights with dP's product (`_splits_scores`): not where its launch's
+    consumers share dQ (`attention_mosaic_fused.DqShare`), whose S, dP and weights live at once beside the
+    shared tile's exchange spilled 80 bytes at 240 registers, and unsplit none (compile-only H100, width
+    128, 64 x 64, three stages, two consumers)."""
 
     def registers(self, *, dq: bool) -> int | None:
         """A consumer's registers in its launch at its program's tiles, the dQ launch's (`dq`) or a dK/dV
@@ -167,8 +172,8 @@ def _splits_scores(walk: _Backward) -> bool:
     `_score_cotangents` (rows 11707, 11715): undropped fast-form walks without score-hook parameters on
     overlapping shared-memory issuers (keeping synchronous issuers on `_scores`)."""
     family = walk.program.family
-    return (family.products_overlap and not family.operands_in_registers and not walk.interpret
-            and not walk.accurate and not walk.dropped and not walk.kinds)
+    return (walk.overlapped and family.products_overlap and not family.operands_in_registers
+            and not walk.interpret and not walk.accurate and not walk.dropped and not walk.kinds)
 
 
 def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
@@ -362,7 +367,8 @@ def _parts_dq(walk: _Backward, refs: tuple, keys, shape: tuple[int, int], expone
                                     exponent)
 
 
-def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq) -> None:
+def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq, *,
+              columns: tuple[pl.Slice, int] | None = None) -> None:
     """A fused dK/dV consumer's tile `dq` added into dQ at its queries from `q_first` (`place` its row and
     head), through its output stage, free until its dK and dV are stored (None where the family's adds read
     no stage, `Transport.adds_through_shared`); interpreted, into a copy of the consumer's own
@@ -372,9 +378,14 @@ def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, d
     dQ reduce runs off the consumers' path."""
     row, head = place
     rows = dq.shape[0]
+    # Its share of the head's columns where its program's consumers share dQ (`columns`: the share and the
+    # head's width).
+    share, width = (None, dq.shape[1]) if columns is None else columns
     view = dq_ref.at[index if walk.interpret else 0,
                      *head_slice(walk.program.family, row, head, pl.ds(q_first, rows), dq_ref.dtype,
-                                 width=dq.shape[1])]
+                                 width=width)]
+    if share is not None:
+        view = view.at[:, share]
     if out_smem is None:
         walk.program.family.added(dq, view, walk.interpret, smem=None)
         return
