@@ -42,7 +42,15 @@ from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation, launches, multiprocessor
-from dew.nn.kernels.templates import inline_work, liveness, provenance, ranges, report, resources, transfer_work
+from dew.nn.kernels.templates import (
+    inline_work,
+    liveness,
+    provenance,
+    ranges,
+    report,
+    resources,
+    transfer_work,
+)
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -855,16 +863,6 @@ class _Counting:
             committed = Chain(products=len(self.issued), columns=sum(self.issued))
             self.landing[barrier(0)] = self.landing.get(barrier(0), Chain()).then(committed)
             self.issued = []
-        elif primitive is gpu.copy_gmem_to_smem_p and equation.params.get("has_barrier"):
-            depth, size = _ring_depth(equation.invars[2]), _copied(equation)
-            copied = (Chain(copies=1, copy_bytes=size, stages=depth) if depth > 1
-                      else Chain(whole_copies=1, whole_copy_bytes=size))
-            self.landing[barrier(2)] = self.landing.get(barrier(2), Chain()).then(copied)
-            params = equation.params
-            start = (3 + params["src_transforms_treedef"].num_leaves
-                     + params["dst_transforms_treedef"].num_leaves)
-            named = _slot(equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
-            self.slots.setdefault(barrier(2), set()).add(named)
         elif primitive is gpu.barrier_arrive_and_wait_p:
             # A named hardware barrier's rendezvous (`plgpu.CtaBarrier`): every arriving warpgroup's work
             # before it, one barrier in the chain.
@@ -1253,6 +1251,17 @@ class _Counting:
             # reduction priced). An implicitly committed store still closes its group.
             return Work(control=issue)
         copied = _copied(equation)
+        params = equation.params
+        if equation.primitive is gpu.copy_gmem_to_smem_p and params["has_barrier"]:
+            depth = _ring_depth(equation.invars[2])
+            landed = (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
+                      else Chain(whole_copies=1, whole_copy_bytes=copied))
+            barrier = values[2] if isinstance(values[2], _Barrier) else equation.invars[2]
+            self.landing[barrier] = self.landing.get(barrier, Chain()).then(landed)
+            start = (3 + params["src_transforms_treedef"].num_leaves
+                     + params["dst_transforms_treedef"].num_leaves)
+            named = _slot(equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
+            self.slots.setdefault(barrier, set()).add(named)
         moved = copied / sharers
         surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.
