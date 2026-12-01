@@ -102,9 +102,9 @@ def recognized(jaxpr: jcore.Jaxpr, index: fusion.Index, families: Sequence[Famil
     Nested control bodies are searched separately, not anchored at their enclosing equation."""
     if _bound(jaxpr).isdisjoint(family.anchor for family in families):
         return []
-    anchors = tuple(tuple(place for place, equation in enumerate(jaxpr.eqns)
-                          if place not in held and equation.outvars and _holds(equation, family.anchor))
-                    for family in families)
+    anchors = tuple(_anchors(index, family.anchor) for family in families)
+    if held:
+        anchors = tuple(tuple(place for place in places if place not in held) for places in anchors)
     if not any(anchors):
         return []
     base = fusion.base_context() if _base is None else _base
@@ -136,6 +136,15 @@ _HELD_BODIES: collections.OrderedDict[Hashable, Held[list]] = collections.Ordere
 """Recognitions by an already keyed body's structure, its families and the context it was weighed in,
 positioned (`_positioned`) and held with the facts its probes read. Recognition never keys an entire
 body on its own: unrelated nested calls can dominate hashing even for a body with no candidates."""
+
+
+def _anchors(index: fusion.Index, primitive: jcore.Primitive) -> tuple[int, ...]:
+    """All syntactic anchors before a rung's selected products exclude some of them."""
+    cached = index.analysis.anchors
+    if (found := cached.get(primitive)) is None:
+        found = cached[primitive] = tuple(place for place, eqn in enumerate(index.jaxpr.eqns)
+                                          if eqn.outvars and _holds(eqn, primitive))
+    return found
 
 
 def _values(jaxpr: jcore.Jaxpr) -> list[jcore.Var]:
@@ -222,7 +231,7 @@ def _region_key(jaxpr: jcore.Jaxpr, index: fusion.Index, family: Family, places:
     inputs = fusion.region_inputs(jaxpr, places)
     held = tuple(_digest(index.consts[var]) if var in index.consts else None for var in inputs)
     candidate_keys = tuple(candidate.key for candidate in members)
-    structure = program.structure_of(inputs, [jaxpr.eqns[place] for place in places], outputs)
+    structure = index.structure(inputs, places, outputs)
     return _family_key(family), structure, held, candidate_keys, accurate, fusion.choice_context_of(_base)
 
 
@@ -669,11 +678,11 @@ def _constants(index: fusion.Index) -> frozenset[jcore.Var]:
 
 def _barriers(index: fusion.Index) -> frozenset[int]:
     """Places of equations no recognized region may hold (effects or `BARRIERS`), cached once on `index`."""
-    if index.barriers is None:
-        index.barriers = frozenset(
+    if index.analysis.barriers is None:
+        index.analysis.barriers = frozenset(
             place for place, equation in enumerate(index.jaxpr.eqns)
             if equation.effects or _binds(equation, BARRIERS))
-    return index.barriers
+    return index.analysis.barriers
 
 
 _UNIT_LAYOUTS = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p)
@@ -712,12 +721,12 @@ def _entrywise_eqn(equation: jcore.JaxprEqn) -> bool:
 
 def _entrywise_places(index: fusion.Index) -> frozenset[int]:
     """Places of single-output, barrier-free elementwise equations (`_entrywise_eqn`), cached on `index`."""
-    if index.entrywise is None:
+    if index.analysis.entrywise is None:
         barriers = _barriers(index)
-        index.entrywise = frozenset(
+        index.analysis.entrywise = frozenset(
             place for place, equation in enumerate(index.jaxpr.eqns)
             if place not in barriers and _entrywise_eqn(equation))
-    return index.entrywise
+    return index.analysis.entrywise
 
 
 def _scalar_anchor(index: fusion.Index, place: int) -> bool:

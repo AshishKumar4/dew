@@ -22,6 +22,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import communicators
 from dew._coordination import agreed, agreed_count, from_every_process
 from dew._records import JSON, boolean, integer, json_value, listed, record
+from dew.algebra.fusion import fit_analysis
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature
@@ -1239,7 +1240,9 @@ class StepCompiler[L, E]:
         shaped = self.at_base_rung(batch)
         resumed, self._resumed_rung = self._resumed_rung if shaped is None else shaped, None
         try:
-            with stepping.traced_on(mesh, links) as schedule, held_objects():
+            # A fit's rungs lower alternatives of one trace: the algebra's binder-level analysis of it is
+            # shared among them while the search runs (`fusion.fit_analysis`), and released with it.
+            with stepping.traced_on(mesh, links) as schedule, held_objects(), fit_analysis():
                 planned, flops, plan, validation, keep = self._planned(
                     stepping, state, batch, mesh, schedule, resumed, trials, frontier, unplaced,
                     provisional or unplaced is not None, placed)
