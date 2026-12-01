@@ -626,7 +626,7 @@ def remat_policy(
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     None, REMAT_POLICIES['all_but_delta_memory'], REMAT_POLICIES['minimal_with_scan_and_conv'],
     REMAT_POLICIES['minimal_with_conv'], REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'],
-    REMAT_POLICIES['save_dot_except_mlp'], REMAT_POLICIES['full'])
+    REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
 weakest first; each rung is slower and holds less (docs/performance.md). On
 Qwen 3.5-0.8B at 8 x 3072 on an A100, 'minimal' cost 14.7% a token over none
@@ -641,8 +641,11 @@ docs/performance.md); 'minimal_with_conv' keeps the conv alone.
 'save_dot_except_mlpwi' keeps attention's residuals and the MLP's down
 projection's output, a [tokens, width] value, and recomputes its gate and up
 projections, two [tokens, width] x [width, hidden] dots, whose [tokens,
-hidden] outputs are the MLP's largest; 'save_dot_except_mlp' recomputes the
-down projection's dot too for that one [tokens, width] value. A decoder
+hidden] outputs are the MLP's largest: it holds what 'save_dot_except_mlp'
+holds (Qwen3.5-4B's step on two compile-only H100s, 14,251,110,400 B of
+temporaries at either, 6,523,069,184 B under 'minimal'), whose down
+projection's dot it does not recompute, so the ladder climbs to it in that
+one's place. A decoder
 without a recurrence skips both, as it would compile 'minimal''s step. A
 decoder's own remat is where it starts, and it moves up one rung at a time
 (`CausalTransformer.recompute_more`),
