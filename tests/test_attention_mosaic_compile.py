@@ -2424,6 +2424,27 @@ def test_a_training_forward_at_64_by_128_sums_its_weights_spill_free_on_an_h100(
 
 
 @COMPILES_ON_CPU
+@pytest.mark.parametrize("kept", [template.Kept.NONE, template.Kept.SPLIT])
+def test_a_dropping_bf16_forward_compiles_its_draw_at_the_query_tile_layout(kept):
+    """The stability suite's short BF16 call over keys of unequal weights (sm90 rows 14653–55).
+    A draw needs the query coordinates even with no score hook. Exercise the inference and training
+    forwards as certified, rather than the interpreter, which does not infer GPU layouts."""
+    from test_attention_stability import FAMILIES, _cast, _dropping, _spans
+
+    family = FAMILIES["a small weight on a large value, bfloat16"]
+    query, key, value, *_ = _cast(family, family.draw)(0)
+    operands = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (query, key, value))
+
+    def forward(q, k, v):
+        return attention_mosaic.forward(q, k, v, _spans(family, q, k), _dropping(q), residuals=kept)
+
+    with generation.assumed("sm90"):
+        found = compile_mosaic_kernels([KernelCase("dropout", lambda: (forward, operands))], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
 def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on_an_h100():
     """Qwen3.5-4B's training attention backward on an H100 (row 12844): width 256, 16 query heads over 4,
     causal, its 4096 tokens packed as four documents (segment ids), derived and compiled by ptxas for a
