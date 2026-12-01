@@ -38,12 +38,11 @@ from jax._src.pallas.triton import core as triton_core
 from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
-from jax.experimental.mosaic.gpu.launch_context import CopyPartition
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import derivatives, division, programs
 from dew.nn.kernels import generation, launches, multiprocessor
-from dew.nn.kernels.templates import inline_work, liveness, provenance, ranges, report, resources
+from dew.nn.kernels.templates import inline_work, liveness, provenance, ranges, report, resources, transfer_work
 from dew.nn.kernels.templates.cost import (
     ISSUED_UNITS,
     Chain,
@@ -214,7 +213,7 @@ class _Shared:
     consumer's share issues its products (`Stated.issued`'s, `_Counting.cond`), each expanded equation's
     expansion as first traced (`_Counting.expanded`), the buffers its accesses take (`Emitted.touched`),
     and the cluster its program is (each axis's CTAs, `emitted`'s: a multicast load's sharers,
-    `_multicast`)."""
+    `transfer_work.multicast`)."""
 
     forms: Mapping | None
     arrivals: _Arrivals
@@ -415,7 +414,7 @@ both (`_Counting.run`; row 14187: a forward's scores and their reshard read as t
 
 _CONTROLS = frozenset({gpu.barrier_wait_p, gpu.barrier_arrive_p, gpu.barrier_arrive_and_wait_p,
                        gpu.wgmma_wait_p, gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p,
-                       gpu.commit_smem_p})
+                       gpu.commit_smem_p, gpu.commit_group_p, gpu.wait_smem_to_gmem_p})
 """Synchronization that moves and computes nothing whose lowering issues instructions its architecture states
 (`Control`, `_Counting.controlled`): its waits, arrivals, product waits and accumulator reads and stores, and
 fences of shared memory."""
@@ -710,21 +709,6 @@ def _copied(equation) -> int:
     shaped = _transformed(avals[0 if side == "src" else 1], params[f"{side}_transforms_treedef"],
                           leaves[side])
     return resources.stored_bytes(shaped.shape, shaped.dtype)
-
-
-def _multicast(equation, cluster: Mapping[str, int]) -> int:
-    """The CTAs a copy into shared memory is multicast among: a collective load not partitioned (a ring's
-    `multicast`, or one its leader tracks replicated), each CTA along its `collective_axes` loading its share
-    of the block into every one's shared memory, as Mosaic GPU's launch context splits it
-    (`LaunchContext._prepare_tma`), along the axes a count's `cluster` holds; 1 for any other copy (a
-    partitioned one's destination each CTA's own part; the review of K01-88: a replicated one is
-    multicast)."""
-    params = equation.params
-    if (equation.primitive is not gpu.copy_gmem_to_smem_p
-            or isinstance(params.get("leader_tracked"), CopyPartition.PARTITIONED)):
-        return 1
-    axes = params.get("collective_axes") or ()
-    return math.prod(cluster.get(axis, 1) for axis in ((axes,) if isinstance(axes, str) else axes))
 
 
 def _smem_to_tmem_bytes(equation) -> int:
@@ -1128,7 +1112,7 @@ class _Counting:
             acc, lhs = equation.invars[0].aval, equation.invars[1].aval
             self.add(_tensor(lhs.dtype, 2 * acc.shape[0] * acc.shape[1] * lhs.shape[1]))
         elif primitive in _COPIES:
-            self.add(self.copy(equation, values) + self.controlled(equation))
+            self.add(self.copy(equation, values))
         elif primitive in _TO_TENSOR_MEMORY:
             self.add(Work(shared_bytes=_smem_to_tmem_bytes(equation)))
         elif primitive is tpu.dma_start_p:
@@ -1172,7 +1156,7 @@ class _Counting:
         `_Shared.control`), every warp of the role issuing them (`Work.control`): a barrier wait's, its
         ring slot's turn beside it where a walk's counter picks the slot (`picked`); an arrival's; a
         warpgroup product's wait's or its accumulator's read's; a call's (`_called`) or its accumulator's
-        store's; a TMA copy's, a load's or a store's; a fence of shared memory's writes. None where the
+        store's; a store group's commit or wait; a fence of shared memory's writes. None where the
         architecture states no lowering, or for another primitive."""
         control, primitive = self.shared.control, equation.primitive
         if control is None:
@@ -1187,8 +1171,10 @@ class _Counting:
             issued = control.product
         elif primitive is gpu.wgmma_ref_p:
             issued = control.product + _called(equation, control, self.picked)
-        elif primitive in _COPIES:
-            issued = control.copy
+        elif primitive is gpu.commit_group_p:
+            issued = 1  # One UTMACMDFLUSH for the outstanding group, independent of its stores.
+        elif primitive is gpu.wait_smem_to_gmem_p:
+            issued = 2  # await_async_copy: wait_group (DEPBAR), then the issuing role's sync.
         elif primitive is gpu.commit_smem_p:
             issued = control.commit
         else:
@@ -1256,14 +1242,18 @@ class _Counting:
         into shared memory where every path its data may take reads them, as its source's
         (`Work.device_reads`): a copy its own predicate guards reads where the predicate holds, surely where
         it is known true."""
-        skipped = programs.integral_scalar(values[-1]) and not values[-1]
-        if equation.params.get("has_user_predicate") and skipped:
+        skipped = bool(equation.params.get("has_user_predicate") and programs.integral_scalar(values[-1])
+                       and not values[-1])
+        sharers = transfer_work.multicast(equation, self.shared.cluster)
+        control = self.shared.control
+        issue = (transfer_work.issued(equation, control, sharers, skipped=skipped) * self.threads
+                 if control is not None else 0.0)
+        if skipped:
             # A copy its predicate is known to skip moves nothing (the review of K01-90: a disabled TMA
-            # reduction priced).
-            return Work()
+            # reduction priced). An implicitly committed store still closes its group.
+            return Work(control=issue)
         copied = _copied(equation)
-        # A load a cluster's CTAs multicast its share of to each other (`_multicast`) moves its share alone.
-        moved = copied / _multicast(equation, self.shared.cluster)
+        moved = copied / sharers
         surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.
         named = isinstance(values[0], _Buffer)
@@ -1271,7 +1261,7 @@ class _Counting:
         # A store reducing into its destination (a TMA reduction) takes L2's reduction input whole sectors
         # at a time (`Work.bulk_reductions`, row 14290).
         reduced = copied if equation.params.get("reduction_op") is not None else 0.0
-        return Work(device_bytes=moved, shared_bytes=copied, bulk_reductions=reduced,
+        return Work(control=issue, device_bytes=moved, shared_bytes=copied, bulk_reductions=reduced,
                     device_reads=(0.0,) * values[0].at + (moved,) if reads else ())
 
     def marked(self, params, values: list, given: list[bool]) -> list:
