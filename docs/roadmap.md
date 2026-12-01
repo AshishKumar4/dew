@@ -25,6 +25,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
 - Every consumer runs the template's program. [13741]
 - The recurrence suite's wall: every case within CI's group target. [14410, 14446]
+- Attention tests to the bible's §6 and §7 test rules. [14628]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
@@ -101,6 +102,10 @@ This page is generated from the maintainers' findings ledger as each change land
 - One token layout, and every layout and placement trains and serves. [1903]
 - Every model comparison on check 1. [2300, 3722, 5212]
 - TFDS decoder identity, derived source preparation, cache close cancellation, conventional fields, prepared-dataset concatenation, and export/tokenizer contracts. [5778]
+
+## Decision
+
+- A decision run's config cannot select a packed joint row. [14631]
 
 ## Tutorials and docs
 
