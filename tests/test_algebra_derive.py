@@ -2356,29 +2356,76 @@ def test_term_clamp_preserves_explicit_sharding():
         assert explicit_spec(got_out) == explicit_spec(ref_out)
 
 
-def test_core_and_full_derivation_rulesets_agree_on_non_moment_declarations():
-    """A non-moment declaration (`_may_have_moments` false) derived on the core rulesets matches one derived
-    on the full `WALKING`/`SHAPES`/`DECOUPLED` rulesets in extracted steps, merges, finishes, and floors."""
-    from dew.algebra import program, rules, terms
+def test_derived_walks_and_merges_match_declared_math_across_moment_boundaries():
+    """Public `derive.derive` walks and split-half merges match their declared math (check 1) for a
+    two-sum-and-division near-miss, a single-sum subtract-and-divide near-miss, and a real masked central
+    moment over distinct tiles."""
+    rows, length, tile = 4, 24, 8
 
-    decl = declared(attention)
-    names = tuple(decl.operands)
-    walked = {name: axes.index(decl.walked) for name, axes in decl.operands.items() if decl.walked in axes}
-    shapes = {"q": ((8, WIDTH), jnp.float32), "k": ((8, WIDTH), jnp.float32), "v": ((8, WIDTH), jnp.float32),
-              "rows": ((8,), jnp.int32), "keys": ((8,), jnp.int32)}
-    admitted = rules.admitted(accurate=False)
-    closed_core, region_core = derive._traced(decl, names, shapes)
-    assert not derive._may_have_moments(region_core)
-    core_forms = derive._derived_afresh(decl, names, walked, closed_core, region_core, admitted,
-                                        SATURATION, 0.0)
-    closed_full, region_full = derive._traced(decl, names, shapes)
-    with program.fresh_graph(derive.WALKING, derive.PLAIN, rules.FACTS, derive.SHAPES, derive.FLOORED,
-                             derive.DECOUPLED.ruleset, *(s.ruleset for s in admitted)) as graph:
-        full_forms = derive._derived_on(graph, decl, names, walked, closed_full, region_full, admitted,
-                                        SATURATION, 0.0, derive.WALKING, derive.DECOUPLED, derive.SHAPES,
-                                        moments=True)
-    assert [terms.key(t) for t in core_forms.steps] == [terms.key(t) for t in full_forms.steps]
-    assert [terms.key(t) for t in core_forms.merges] == [terms.key(t) for t in full_forms.merges]
-    assert [None if t is None else terms.key(t) for t in core_forms.finishes] == [
-        None if t is None else terms.key(t) for t in full_forms.finishes]
-    assert core_forms.floors == full_forms.floors
+    def _check_walk_and_merge(decl: derive.Reduction, draw_fn, label: str) -> None:
+        forms = derive.derive(decl, accurate=False, saturation=SATURATION)
+        names = tuple(decl.operands)
+        walked_keys = {name for name, axes in decl.operands.items() if decl.walked in axes}
+
+        def _tiles(values: dict[str, jax.Array]) -> list[dict[str, jax.Array]]:
+            return [{name: value[:, start:start + tile] if name in walked_keys else value
+                     for name, value in values.items()} for start in range(0, length, tile)]
+
+        def run_walk(*args):
+            values = dict(zip(names, args, strict=True))
+            tiles = _tiles(values)
+            return forms.finish(walked(forms, tiles), values, shapes=shaped(tiles[0]))
+
+        def run_merge(*args):
+            values = dict(zip(names, args, strict=True))
+            tiles = _tiles(values)
+            part_shapes = shaped(tiles[0])
+            merged_state = forms.merge(walked(forms, tiles[:1]), walked(forms, tiles[1:]),
+                                       shapes=part_shapes)
+            return forms.finish(merged_state, values, shapes=part_shapes)
+
+        assert_as_exact(jax.jit(run_walk), jax.jit(decl.function), draw_fn, f"{label} walk", seeds=8)
+        assert_as_exact(jax.jit(run_merge), jax.jit(decl.function), draw_fn, f"{label} merge", seeds=8)
+
+    def weighted_mean(x, w):
+        w_pos = jnp.abs(w) + jnp.float32(0.25)
+        return jnp.sum(w_pos * x, axis=-1) / jnp.sum(w_pos, axis=-1)
+
+    def shifted_scaled_sum(x, shift, scale):
+        return jnp.sum((x - shift[:, None]) / scale[:, None], axis=-1)
+
+    def masked_variance(x, mask):
+        count = jnp.sum(mask.astype(x.dtype), axis=-1)
+        safe = jnp.where(count > 0, count, jnp.ones_like(count))
+        mean = jnp.sum(jnp.where(mask, x, jnp.zeros_like(x)), axis=-1) / safe
+        centered = jnp.where(mask, x - mean[:, None], jnp.zeros_like(x))
+        return jnp.sum(jnp.square(centered), axis=-1) / safe
+
+    def draw_weighted(seed):
+        rng = np.random.default_rng([14463, 1, seed])
+        return (jnp.asarray(rng.standard_normal((rows, length)), jnp.float32),
+                jnp.asarray(rng.standard_normal((rows, length)), jnp.float32))
+
+    def draw_shifted(seed):
+        rng = np.random.default_rng([14463, 2, seed])
+        return (jnp.asarray(rng.standard_normal((rows, length)), jnp.float32),
+                jnp.asarray(rng.standard_normal((rows,)), jnp.float32),
+                jnp.asarray(rng.uniform(0.5, 2.0, (rows,)), jnp.float32))
+
+    def draw_masked(seed):
+        rng = np.random.default_rng([14463, 3, seed])
+        mask = rng.random((rows, length)) > 0.25
+        mask[:, 0] = True
+        return (jnp.asarray(1e3 + rng.standard_normal((rows, length)), jnp.float32),
+                jnp.asarray(mask, jnp.bool_))
+
+    _check_walk_and_merge(
+        derive.Reduction(weighted_mean, {"x": ("rows", "keys"), "w": ("rows", "keys")}, walked="keys"),
+        draw_weighted, "weighted mean near-miss")
+    _check_walk_and_merge(
+        derive.Reduction(shifted_scaled_sum,
+                         {"x": ("rows", "keys"), "shift": ("rows",), "scale": ("rows",)}, walked="keys"),
+        draw_shifted, "shifted scaled sum near-miss")
+    _check_walk_and_merge(
+        derive.Reduction(masked_variance, {"x": ("rows", "keys"), "mask": ("rows", "keys")}, walked="keys"),
+        draw_masked, "masked central moment")

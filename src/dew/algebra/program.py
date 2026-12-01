@@ -919,7 +919,7 @@ def graphed(region: terms.Region, graph: EGraph) -> tuple[terms.Term, list[terms
     literals are powers of two or one, the primitives a stable rule writes): its roots bundled and the roots,
     the facts saturated."""
     roots = region.roots()
-    binder = terms.Binder()
+    binder = terms.Binder(graph)
     bound_roots = [binder.bind(root) for root in roots]
     bundle = terms.Term.bundle(Vec[terms.Term](*bound_roots) if bound_roots else Vec[terms.Term].empty())
     stated(graph, region, bundle, _binder=binder)
@@ -955,10 +955,10 @@ def stated(graph: EGraph, region: terms.Region, *registered,
     reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
     (`rules.least`), each extent's power of two (`rules.log2_of`) and each reduction's length's
     (`rules.sum_length`). Returns a map from each bound term's key to its depth-0 let handle."""
-    binder = terms.Binder() if _binder is None else _binder
+    binder = terms.Binder(graph, pending=registered) if _binder is None else _binder
     bound = binder.bind
     int_, text_, shape_vec = terms.int_lit, terms.str_lit, terms.shape_vec
-    facts: list = [binder.shallow(action) if terms.is_term(action) else action for action in registered]
+    facts: list = []
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
         parameter = int_(index)
@@ -1024,9 +1024,8 @@ def stated(graph: EGraph, region: terms.Region, *registered,
         narrowest = max((dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)),
                         key=lambda dtype: jnp.finfo(dtype).minexp)
         facts.append(set_(rules.least()).to(int_(int(jnp.finfo(narrowest).minexp))))
-    actions = [*binder.actions, *facts]
-    if actions:
-        graph.register(*actions)
+    if binder.actions or facts or registered:
+        graph.register(*binder.actions, *facts, *registered)
     return binder.handles
 
 

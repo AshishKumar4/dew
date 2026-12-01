@@ -2167,9 +2167,14 @@ def test_shared_divisor_fanout_stays_bounded_and_proven_matches_region_on_chaine
     assert p_apart == reg.apart
 
 
-def test_let_bound_stated_preserves_facts_and_extracts_pure_terms_on_shared_dags():
-    """`program.stated` and `program.graphed` bind shared `Term` DAGs as depth-1 `let` actions without
-    changing extracted terms, costs, or repeated calls on the same e-graph."""
+def test_let_bound_stated_preserves_facts_order_and_existing_graph_symbols():
+    """`program.stated` and `program.graphed` bind shared `Term` DAGs without changing extracted terms,
+    reordering caller actions over bodyless Term functions, or colliding with prepopulated graph lets."""
+    from egglog import Vec, function, i64, set_
+
+    @function(merge=lambda old, _new: old)
+    def held_slot() -> terms.Term: ...
+
     def diamond(x):
         a = x
         for _ in range(18):
@@ -2180,12 +2185,20 @@ def test_let_bound_stated_preserves_facts_and_extracts_pure_terms_on_shared_dags
     region = terms.region(closed)
     schedule = cost.fused(cost.target())
     with program.fresh_graph(algebra.rules.FACTS) as graph:
+        pre = graph.let("_t0", terms.Term.leaf(i64(99)))
         bundle, roots = program.graphed(region, graph)
         chosen, price = program.extracted(graph, bundle, cost.model(region, schedule), checked=True)
         assert len(chosen) == len(roots) == 1
         assert terms.key(chosen[0]) == terms.key(roots[0])
         assert price.value > 0.0
-        # A second `stated` call on the same e-graph must not collide on let names.
-        second = program.stated(graph, region)
+        assert graph.extract(pre) == terms.Term.leaf(i64(99))
+        # Caller actions run in order after region facts (setting a bodyless Term function before reading it),
+        # and a second `stated` call on the same e-graph avoids all already-registered let symbols.
+        second = program.stated(
+            graph, region,
+            set_(held_slot()).to(terms.Term.leaf(i64(0))),
+            terms.Term.bundle(Vec[terms.Term](held_slot())),
+        )
         assert terms.key(roots[0]) in second
+        assert graph.lookup_function_value(held_slot()) == terms.Term.leaf(i64(0))
         assert graph.lookup_function_value(algebra.rules.shape(roots[0])) is not None

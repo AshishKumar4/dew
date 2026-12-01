@@ -38,6 +38,7 @@ from egglog import (
     var,
     vars_,
 )
+from egglog.egraph import UnstableCombinedRuleset
 from jax.typing import DTypeLike
 
 from dew._cache import ALGEBRA
@@ -345,7 +346,7 @@ class Rules:
 
     name: str
     rounding: Literal["exact", "reorders", "bounded"]
-    ruleset: Ruleset
+    ruleset: Ruleset | UnstableCombinedRuleset
     receipt: str
     families: tuple[RuleFamily, ...] = ()
     """Its rewrites, every rule of its ruleset one of theirs where it is `declared`: a registered set's
