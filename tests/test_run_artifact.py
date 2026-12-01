@@ -210,15 +210,52 @@ def test_a_loaded_task_over_another_cache_serves_from_its_one_device_copy(tmp_pa
     assert offloaded.placed is task.placed
 
 
+HELD_ALIKE_SEEDS = 8
+"""The seeds of a load's copy against a task's over its host weights, logits from float64 (check 1)."""
+
+
+def assert_held_alike(model, copy, saved, label: str) -> None:
+    """`copy`, a load's device copy (its groups packed and its runs stacked as a load owns them), holds the
+    run's `saved` weights (its host read, a layer at a time, the independent oracle): each layer's every
+    weight alike, dtype and value, once the copy is read as `model`'s own tree (`model_tree`), and
+    `model`'s logits over each on par, from the float64 run of the saved weights (check 1)."""
+    from reference_error import as_given, assert_as_exact, widened
+
+    from dew.nn.projections import model_tree
+
+    tree = jax.device_get(model_tree(model, saved))
+    canonical = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(model_tree(model, copy))))
+    expected = dict(jax.tree_util.tree_leaves_with_path(tree))
+    assert canonical.keys() == expected.keys()
+    for path, leaf in canonical.items():
+        assert leaf.dtype == expected[path].dtype, jax.tree_util.keystr(path)
+        np.testing.assert_array_equal(leaf, expected[path], err_msg=jax.tree_util.keystr(path))
+    wide = model.clone(dtype=jnp.float64)
+
+    def draw(seed):
+        return (np.random.default_rng([0x1578, seed]).integers(0, model.vocab_size, (2, 8)),)
+
+    @as_given
+    def truth(ids):
+        with jax.enable_x64(new_val=True):
+            return jax.device_get(wide.apply(widened(tree), jnp.asarray(ids)))
+
+    def over(variables):
+        return jax.jit(lambda ids: model.apply(variables, ids))
+
+    assert_as_exact(over(copy), over(tree), draw, label, seeds=HELD_ALIKE_SEEDS, truth_fn=truth)
+
+
 @attending("xla")
 @pytest.mark.mesh(devices=2)
 def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tmp_path):
     """A bf16 run stored in fp32, loaded as a task on a mesh that splits its weights, then held over another
     model: over the model at other logits' scaling, which decodes from the same storage, it serves from the
     load's device copy itself; over the model computing in fp32, which decodes from another, from a copy
-    placed anew at fp32 from the saved weights, split on the load's mesh and layout as the load's copy is
-    (train 1565's review, F1: the copy over another model was placed from the saved weights on the default
-    device)."""
+    placed anew at fp32 from the saved weights, each leaf split on the load's mesh and layout as the load's
+    copy is (train 1565's review, F1: the copy over another model was placed from the saved weights on the
+    default device), and the saved weights, computing as they do (`assert_held_alike`: train 1578, a task
+    over host weights held a plain stack's groups apart where a load's copy packs them)."""
     import dataclasses
 
     from dew.inference import TextGeneration
@@ -232,14 +269,13 @@ def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tm
     scaled = dataclasses.replace(task, model=task.model.clone(logits_scaling=0.5))
     assert scaled.variables is task.variables and scaled.placed is task.placed
     wide = dataclasses.replace(task, model=task.model.clone(dtype="float32"))
-    saved = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(
-        TextGeneration(wide.model, task.variables).placed)))
     recast = dict(jax.tree_util.tree_leaves_with_path(wide.placed))
-    assert recast.keys() == loaded.keys() == saved.keys()
+    assert recast.keys() == loaded.keys()
+    floating = {leaf.dtype for leaf in recast.values() if jnp.issubdtype(leaf.dtype, jnp.floating)}
+    assert floating == {jnp.dtype("float32")}
     for path, leaf in recast.items():
-        assert leaf.dtype == saved[path].dtype, jax.tree_util.keystr(path)
-        np.testing.assert_array_equal(np.asarray(leaf), saved[path], err_msg=jax.tree_util.keystr(path))
         assert leaf.sharding.is_equivalent_to(loaded[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
+    assert_held_alike(wide.model, wide.placed, task.variables, "a load's copy recast to fp32")
 
 
 THIRDS = {**WIDE, 'emb_features': 24, 'mlp_features': 48, 'max_seq_len': 64}
@@ -254,7 +290,8 @@ def test_a_loaded_task_recast_after_its_step_is_pruned_serves_on_its_loads_mesh(
     the load's mesh before it places anything, and a server built from it, before its device copy was
     read, serves a copy placed anew at fp32 from the saved weights it holds, on that mesh, each leaf placed
     as the load's copy is (train 1569's review of #5037: the copy was placed by reopening the pruned step,
-    and the task named no mesh until it was)."""
+    and the task named no mesh until it was), and the saved weights, computing as they do
+    (`assert_held_alike`)."""
     import dataclasses
 
     from dew.inference import TextGeneration
@@ -278,14 +315,11 @@ def test_a_loaded_task_recast_after_its_step_is_pruned_serves_on_its_loads_mesh(
     floating = {leaf.dtype for leaf in weights if jnp.issubdtype(leaf.dtype, jnp.floating)}
     assert floating == {jnp.dtype("float32")}
     assert all(leaf.sharding.device_set == set(mesh.devices.flat) for leaf in weights)
-    expected = dict(jax.tree_util.tree_leaves_with_path(jax.device_get(
-        TextGeneration(recast.model, task.variables).placed)))
     served = dict(jax.tree_util.tree_leaves_with_path(recast.placed))
-    assert served.keys() == loaded.keys() == expected.keys()
+    assert served.keys() == loaded.keys()
     for path, leaf in served.items():
-        assert leaf.dtype == expected[path].dtype, jax.tree_util.keystr(path)
-        np.testing.assert_array_equal(np.asarray(leaf), expected[path], err_msg=jax.tree_util.keystr(path))
         assert leaf.sharding.is_equivalent_to(loaded[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
+    assert_held_alike(recast.model, recast.placed, task.variables, "a pruned load's copy recast to fp32")
 
 
 @attending("xla")
