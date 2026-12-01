@@ -578,7 +578,7 @@ def _dq_registers(family: mosaic.Family, config: BackwardTiles, width: int, valu
 def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
                         accurate: bool, dq: bool, split: bool = False, params: tuple = (),
                         slopes: int = 0, dropped: bool = False,
-                        hooked: tuple[bool, bool] = (False, False)) -> int:
+                        hooked: tuple[bool, bool] = (False, False), keys: int | None = None) -> int:
     """The registers a backward launch's consumer holds at `config` (`resources.live_registers`): a dQ
     consumer's dQ sums `[bq, D]` fp32 carried (and the accurate form's keyed sums) and its per-query rows,
     beside a step's logits and output cotangents' products fp32, then its score cotangents fp32 and one part
@@ -597,7 +597,8 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     pullback's `slopes` tiles fp32 that vary (`varying_slopes`: its output and its slopes along its
     differentiated inputs) beside its output cotangents' product once the logits' is spent, a phase of their
     own (dQ under a temperature at 128 x 64, width 64, spilled 4316 bytes, its SASS's spills their float
-    chains, FMUL, FADD and FSEL, the products' and dQ's accumulators live beside them)."""
+    chains, FMUL, FADD and FSEL, the products' and dQ's accumulators live beside them). A fused launch's dQ
+    tile its share of the columns where the call of `keys` admits its consumers sharing it (`dq_shared`)."""
     block_q, block_k = config.block_q, config.block_k
     if family.places_on_role:
         # A compute warpgroup of a walk whose products a role issues (`placed.Tcgen05Walked`): its resident
@@ -640,7 +641,7 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
         # Its dQ tile, its share of the columns over every consumer's keys where its program's consumers
         # share it (`dq_shared`).
-        sharers = config.consumers if dq_shared(family, config, width, dtype) else 1
+        sharers = config.consumers if dq_shared(family, config, width, dtype, keys=keys) else 1
         dq_tile = [(block_q, width // sharers, jnp.float32)]
         # Its products' fragments where they read registers (`_products`): the logits' and the output
         # cotangents', then dV's, dK's and dQ's of the weights and score cotangents it stages.
@@ -735,7 +736,8 @@ class BackwardRegisters:
     and value heads' widths, its form (`accurate`), its score hook's parameters' kinds and kept dtypes and
     the tiles its pullback varies in the dQ launch and the dK/dV launch (`slopes`), whether it drops
     entries, whether its config walks queries first (`BackwardTiles.queries_first`), and the places its
-    score hook reads, its queries' and its keys' (`hooked`, `score_places`)."""
+    score hook reads, its queries' and its keys' (`hooked`, `score_places`); and the call's keys where they
+    bound its steps (a full or causal call's: `dq_shared`'s admission), None for a spans call's."""
     dtype: Any
     width: int
     value_width: int
@@ -745,6 +747,7 @@ class BackwardRegisters:
     dropped: bool
     queries_first: bool
     hooked: tuple[bool, bool]
+    keys: int | None
 
     def at(self, tiles: BackwardTiles, *, dq: bool,
            target: generation.GpuTarget | None = None) -> int:
@@ -755,5 +758,5 @@ class BackwardRegisters:
         return backward_registers(family, tiles, width, value_width, self.dtype, accurate=self.accurate,
                                   dq=dq, split=split_queries(family) and not self.queries_first,
                                   params=self.params, slopes=self.slopes[0 if dq else 1],
-                                  dropped=self.dropped, hooked=self.hooked)
+                                  dropped=self.dropped, hooked=self.hooked, keys=self.keys)
 

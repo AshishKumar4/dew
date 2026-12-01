@@ -1080,7 +1080,15 @@ def staged_parts(dtype) -> int:
     return 2 if jnp.dtype(dtype) == jnp.dtype(jnp.float16) else 1
 
 
-def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype) -> bool:
+def bounded_by_keys(config: "Tiles | BackwardTiles", keys: int | None) -> bool:
+    """Whether a launch's steps at `config` are bounded by the call's `keys` (`algebra.seen`'s bound, a
+    full or causal call's; None a spans call's, bounded by its intervals): a tile reaches past them, or its
+    walk's keys padded to its programs' blocks do (`algebra.Forward.walked_keys`, `_padded`)."""
+    return keys is not None and (keys % config.block_k != 0 or _padded(1, keys, config)[1] > keys)
+
+
+def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype, *,
+              keys: int | None = None) -> bool:
     """Whether a fused launch's consumers share each query tile's dQ by its columns
     (`attention_mosaic_fused.DqShare`): each its `width / consumers` of them over every consumer's keys,
     their score cotangents staged into one tile they exchange (`mosaic.Exchange`), each adding its share
@@ -1094,8 +1102,14 @@ def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype)
     (`shared_swizzle`), which the products read sliced. An H100's fused dK/dV at width 128 reduced 17.99
     GB of dQ where FlashAttention 3's reduced 9.26, at the same L2 reduction rate (73.7 and 71.9 sectors a
     nanosecond), and ran 1.90 times its time (M-NA-28-gh200; M-NA-66: 0.558G reduced sectors, 53% of L2's
-    peak, in 6.95 ms, row 5272)."""
+    peak, in 6.95 ms, row 5272). Its measured implementation at width 128 on an H100's warpgroup MMA takes
+    a call whose `keys` fill its key pairs alone (`bounded_by_keys`; the parent's unshared launch takes the
+    rest): a step bounded by the call's keys spilled 24 bytes past its 240 registers there (1,664 queries
+    over 1,600 keys at 64 x 64, three stages; the bound's own 16 of them), where its pair-complete calls
+    hold 237. That is its implementation's limit, not attention's; no other width or family measured so."""
     consumers = config.consumers
+    if width == 128 and family.name == "wgmma" and bounded_by_keys(config, keys):
+        return False
     if (consumers < 2 or not config.queries_first or config.shared_keys
             or not (family.adds_through_shared and streams_operands(family))
             or staged_parts(dtype) > 1 or width % consumers):

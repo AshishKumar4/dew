@@ -2267,6 +2267,47 @@ def test_a_g4s_fused_backward_over_padded_tiles_lowers(call, without_determinist
 
 
 @COMPILES_ON_CPU
+@pytest.mark.parametrize(("form", "queries", "keys"), [
+    ("causal", 512, 512), ("causal", 1600, 1664), ("causal", 1664, 1664), ("causal", 1664, 1600),
+    ("full", 1664, 1630)], ids=lambda value: str(value))
+def test_a_d128_backward_shares_dq_where_its_keys_fill_its_pairs_spill_free_on_an_h100(form, queries, keys):
+    """A width-128 training backward on an H100 (4 query heads over 2), derived and compiled by ptxas for a
+    compile-only H100: its fused launch's two consumers share each query tile's dQ by its columns
+    (`attention_mosaic_program.dq_shared`) where its keys fill its key pairs, at an even and an odd count of
+    query steps; where they do not (a pair half padding keys, a full call's partial key tile), its steps
+    bounded by the call's keys, the parent's unshared launch, the shared one's measured implementation
+    spilling there (24 bytes over 1,600 keys, Train 1561's #4998); each launch spilling nothing, every
+    warpgroup MMA's product read."""
+    from dew.nn.kernels.templates.attention_mosaic_program import bundle_of, dq_shared
+
+    h100, width = generation.gpu_target("sm90"), 128
+    spans = template.spans(queries, keys, 1, causal=form == "causal")
+    query = jax.ShapeDtypeStruct((1, queries, 4, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, keys, 2, width), jnp.bfloat16)
+    with generation.assumed("sm90"):
+        op, args = attention_mosaic._backward_call(
+            query, key, key, spans, None, query, residuals=_residuals(query.shape), scale=None,
+            natural=attention_mosaic.NATURAL, accurate=False)
+        config = op.derived(op.bind(*args, interpret=False), h100)
+    assert config is not None
+    shared = config.fused and dq_shared(bundle_of(config, jnp.bfloat16, target=h100), config, width,
+                                         jnp.bfloat16, keys=op.bounding_keys)
+    assert shared == (keys % 128 == 0), config
+
+    def step(query, key, value, dout):
+        _, *residuals = attention_mosaic.forward(query, key, value, spans, None,
+                                                 residuals=template.Kept.SPLIT)
+        return attention_mosaic.backward(query, key, value, spans, None, dout, residuals=tuple(residuals),
+                                         accurate=False)
+
+    with generation.assumed("sm90"):
+        found = compile_mosaic_kernels([KernelCase("backward", lambda: (step, (query, key, key, query)))],
+                                       "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
 def test_a_fused_backward_over_an_odd_count_of_query_steps_reads_every_product_on_an_h100():
     """A causal width-128 backward's fused launch on an H100 (64 x 64, three stages, two consumers; 4 query
     heads over 2) over 1,600 queries and 1,664 keys, 25 query steps, compiled by ptxas for a compile-only
