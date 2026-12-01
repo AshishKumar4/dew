@@ -21,6 +21,7 @@ import dataclasses
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
+import numpy as np
 from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 
@@ -39,7 +40,7 @@ def row_unit(family: mosaic.Family, dtype) -> int:
     (`TMA_ROWS`), or where a family's copies start at whole tiles of its layout
     (`mosaic.Transport.copies_tiled_rows`: a TPU core's 8 sublanes of 32-bit words, 16 rows of bf16), the rows
     of `dtype` they hold."""
-    return 8 * 4 // jnp.dtype(dtype).itemsize if family.copies_tiled_rows else TMA_ROWS
+    return family.tiled_rows(dtype) if family.copies_tiled_rows else TMA_ROWS
 
 
 def output_rows(rows: int, tiles: "Tiles", family: mosaic.Family, dtype) -> int:
@@ -205,50 +206,75 @@ def _columned(column: jax.Array, values: TileGroup) -> tables.Column:
     return last
 
 
-def _ceil_divided(values: jax.Array, divisor: int) -> jax.Array:
+def _ceil_divided(values: jax.Array | np.ndarray, divisor: int) -> jax.Array | np.ndarray:
     """Non-negative int32 `values` over `divisor`, rounded up: by a shift where `divisor` is a power of two,
-    which XLA fuses into the sums reading it, where it keeps an integer division apart (row 14177)."""
+    which XLA fuses into the sums reading it, where it keeps an integer division apart (row 14177); on the
+    host where `values` are (`static`)."""
     raised = values + (divisor - 1)
+    if static(values):
+        return raised // divisor
     if divisor & (divisor - 1) == 0:
         return lax.shift_right_logical(raised, jnp.int32(divisor.bit_length() - 1))
     return lax.div(raised, jnp.int32(divisor))
 
 
-def prefix_sums(values: jax.Array) -> jax.Array:
+def prefix_sums(values: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
     """`values`' inclusive prefix sums, as one sum over a lower-triangular mask: a group count's square is
     a few hundred thousand integers at most, which XLA fuses into the table's own kernels, where
     `jnp.cumsum` lowers to reduce-window kernels of its own. The table so took 6.4 to 7.2 us against 18 to
-    20 at 129 and 257 groups, decode to training rows (row 3622, FS-3622-TABLE1-h100), the same table."""
+    20 at 129 and 257 groups, decode to training rows (row 3622, FS-3622-TABLE1-h100), the same table. On
+    the host (`static`), NumPy's running sum."""
+    if static(values):
+        return np.cumsum(values, dtype=values.dtype)
     count = values.shape[0]
     held = jnp.arange(count)[None, :] <= jnp.arange(count)[:, None]
     return jnp.sum(jnp.where(held, values[None, :], 0), axis=1, dtype=values.dtype)
 
 
-def sliced(group_sizes: jax.Array, block_k: int, splits: int, origin: int) -> jax.Array:
+def static(values) -> bool:
+    """Whether a call's group sizes are known as it traces (a dense call's one group of every row,
+    `mosaic_gpu.tgmm`), so their tables are computed on the host, constants of the launch: traced, a dense
+    split's three runs' tables took a sort and a fused reduction of 2.4 us beside its 62 us kernel on a GH200
+    (the 4B key projection's kernel gradient, M-NG-90)."""
+    return isinstance(values, np.ndarray)
+
+
+def sliced(group_sizes: jax.Array | np.ndarray, block_k: int, splits: int,
+           origin: int) -> jax.Array | np.ndarray:
     """Dew: each group's rows as `splits` consecutive runs (group-major, a run's size each): the group's
     `block_k`-row steps, from its first step's (`group_blocks`' at `origin`), shared out in whole steps as
     evenly as they divide, the first run starting at the group's first row and the last ending at its last;
     a run of a group with fewer steps than runs is empty."""
+    xp = np if static(group_sizes) else jnp
     starts, ends, blocks, block_starts = group_blocks(group_sizes, block_k, origin)
-    shares = jnp.arange(1, splits)[None, :] * blocks[:, None] // splits
-    inner = jnp.clip(block_starts[:, None] + shares * block_k, starts[:, None], ends[:, None])
-    bounds = jnp.concatenate([starts[:, None], inner, ends[:, None]], axis=1)
-    return jnp.diff(bounds, axis=1).reshape(-1).astype(jnp.int32)
+    shares = xp.arange(1, splits)[None, :] * blocks[:, None] // splits
+    inner = xp.clip(block_starts[:, None] + shares * block_k, starts[:, None], ends[:, None])
+    bounds = xp.concatenate([starts[:, None], inner, ends[:, None]], axis=1)
+    return xp.diff(bounds, axis=1).reshape(-1).astype(np.int32)
 
 
-def group_blocks(group_sizes: jax.Array, block_k: int, origin: int) -> tuple:
+def group_blocks(group_sizes: jax.Array | np.ndarray, block_k: int, origin: int) -> tuple:
     """Each group's first row, end, count of `block_k`-row steps, and its first step's first row, from the
     groups' one prefix sum (`prefix_sums`, as `grouped_table` reads them): a group's steps from its first row
     rounded down to `origin` (a multiple of it dividing `block_k`), whole steps on to its end, so a step
     holds fewer than `origin` of a neighbouring group's rows before its own and its last step alone runs
     past it (`boundaries.step_origin`: a TMA copy's 8 rows, or a whole step, the block grid)."""
-    group_sizes = group_sizes.astype(jnp.int32)
+    group_sizes = group_sizes.astype(np.int32)
     group_ends = prefix_sums(group_sizes)
     group_starts = group_ends - group_sizes
-    group_block_starts = lax.bitwise_and(group_starts, jnp.int32(-origin)) if origin & (origin - 1) == 0 \
-        else group_starts // origin * origin
+    group_block_starts = group_starts // origin * origin if static(group_sizes) or origin & (origin - 1) \
+        else lax.bitwise_and(group_starts, jnp.int32(-origin))
     steps = _ceil_divided(group_ends - group_block_starts, block_k) * (group_sizes > 0)
     return group_starts, group_ends, steps, group_block_starts
+
+
+def walk_tables(group_sizes: jax.Array | np.ndarray, block_k: int, origin: int) -> tuple:
+    """A kernel gradient's group tables (`mosaic_gpu.tgmm`'s walk): the sizes, `group_blocks`' starts, ends,
+    steps and first steps' rows, and the groups' walking order, longest first (`mosaic_gpu._segmented`), a
+    group's tiles their steps, ties in their order; on the host where the sizes are (`static`)."""
+    starts, ends, steps, block_starts = group_blocks(group_sizes, block_k, origin)
+    order = (np.argsort(-steps, kind='stable') if static(steps) else jnp.argsort(-steps)).astype(np.int32)
+    return group_sizes, starts, ends, steps, block_starts, order
 
 
 def row_extent(rows: int, row_tile: int, unit: int = TMA_ROWS) -> int:
