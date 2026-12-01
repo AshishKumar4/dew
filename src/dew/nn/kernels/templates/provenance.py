@@ -25,7 +25,7 @@ from jax.extend.mlir import ir
 from dew.nn import programs
 
 
-def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> dict:
+def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
     """Each array value of a Mosaic GPU kernel's body (`jaxpr`, its nested bodies' too) whose register layout
     its provenance names, as Mosaic GPU's layout inference assigns it (row 12889): a warpgroup product's
     accumulator (WGMMA's, `wgmma_accumulator_deref`; mma.sync's, `mma`'s by its split), a stated layout
@@ -35,9 +35,9 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> dict:
     yield (`_carried`) and any call's program (`programs.called`). A value of any other provenance is not
     among them: its layout is inference's choice from its uses, which no rule here reads. Its `elementwise`
     operations and its `reductions` the counting's (`emission`'s)."""
-    found: dict = {}
-    _propagated(jaxpr, [None] * len(jaxpr.invars), found, _Layouts(elementwise, reductions, _stated(jaxpr)))
-    return {var: layout.layout if isinstance(layout, _Default) else layout for var, layout in found.items()}
+    facts = _Layouts(elementwise, reductions, _stated(jaxpr))
+    root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
+    return Layouts(facts, root)
 
 
 def indexed(jaxpr, elementwise: frozenset) -> frozenset:
@@ -78,6 +78,30 @@ class _Default:
     layout: fragments.WGStridedFragLayout
 
 
+@dataclasses.dataclass(frozen=True)
+class BodyLayouts:
+    """Layouts in one lowered body. A load with a default can still take a later use's layout."""
+
+    laid: dict
+    defaults: dict
+
+    def operand(self, atom):
+        return self.defaults.get(atom, self.laid.get(atom)) if isinstance(atom, jax_core.Var) else None
+
+
+@dataclasses.dataclass(frozen=True)
+class Layouts:
+    """Layout inference for one kernel, including its separately lowered unrolled trips."""
+
+    facts: "_Layouts"
+    root: BodyLayouts
+
+    def trips(self, equation, body: BodyLayouts):
+        given = [body.operand(atom) for atom in equation.invars]
+        for scope, _ in self.facts.unfold(equation.params, given):
+            yield scope
+
+
 def congruences(jaxpr) -> dict:
     """Each integer scalar of a kernel's body (`jaxpr`, its nested bodies' too) by the residues it may take,
     `(offset, step)`: every value it holds is `offset` plus a multiple of `step` (a constant's step 0; a
@@ -115,6 +139,27 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
 
     def __init__(self, elementwise: frozenset, reductions: frozenset, stated: Mapping):
         self.elementwise, self.reductions, self.stated = elementwise, reductions, stated
+        self.bodies: dict = {}
+
+    def body(self, jaxpr, given: tuple) -> tuple[BodyLayouts, list]:
+        # The same body with the same input layouts has the same transfer. Share it across trips and
+        # warpgroup counts, within this kernel only.
+        key = (jaxpr, given)
+        if key not in self.bodies:
+            found: dict = {}
+            out = _propagated(jaxpr, given, found, self)
+            defaults = {var: value for var, value in found.items() if isinstance(value, _Default)}
+            found.update((var, value.layout) for var, value in defaults.items())
+            self.bodies[key] = BodyLayouts(found, defaults), out
+        return self.bodies[key]
+
+    def unfold(self, params, given):
+        consts, carried, xs = params["ft_in"].update(given).unpack()
+        scanned = (None,) * len(xs)
+        for _ in range(params["length"]):
+            scope, out = self.body(params["jaxpr"].jaxpr, (*consts, *carried, *scanned))
+            carried = out[:len(carried)]
+            yield scope, carried
 
     def leaf(self, equation, given: list, hint) -> list:
         primitive, params, outs = equation.primitive, equation.params, equation.outvars
@@ -274,6 +319,12 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
         consts, carried, xs = map(list, params["ft_in"].update(given).unpack())
         body = params["jaxpr"].jaxpr
         whole = unrolled(params)
+        if whole and isinstance(facts, _Layouts):
+            for _, after in facts.unfold(params, given):
+                if after == carried:
+                    break
+                carried = after
+            return carried + [None] * (len(outs) - len(carried))
         kept = _looped(lambda held, into: _propagated(body, [*consts, *held, *([None] * len(xs))], into,
                                                       facts)[:len(held)],
                        carried, found, facts, params["length"] if whole else None)

@@ -2224,7 +2224,7 @@ def test_a_loop_carry_from_zeros_holds_the_layout_its_trips_yield():
             y, plgpu.Layout.WGMMA)))
 
     traced = jax.make_jaxpr(walked)(tile, tile).jaxpr
-    laid = emission.layouts(traced)
+    laid = emission.layouts(traced).root.laid
     acc, other = traced.outvars
     assert laid[acc] == plgpu.Layout.WGMMA.to_mgpu() and laid.get(other) is None
     (loop,) = [equation for equation in traced.eqns if equation.primitive in (lax.scan_p, lax.while_p)]
@@ -2251,7 +2251,7 @@ def test_a_scan_unrolled_whole_carries_each_trips_layouts_in_turn():
         return lax.scan(trip, held, None, length=2, unroll=True)[0]
 
     traced = jax.make_jaxpr(shifted)(row, row, row).jaxpr
-    laid = emission.layouts(traced)
+    laid = emission.layouts(traced).root.laid
     assert [laid.get(each) for each in traced.outvars] == [
         plgpu.Layout.WG_STRIDED((256,), vec_size=2).to_mgpu(), narrow.to_mgpu(), narrow.to_mgpu()]
 
@@ -2316,7 +2316,7 @@ def test_a_load_an_inlined_body_takes_holds_the_layout_its_arguments_state():
     traced = jax.make_jaxpr(launch)(tile).jaxpr
     loads = [equation.outvars[0] for equation in programs.equations(traced)
              if equation.primitive.name == "get"]
-    laid = emission.layouts(traced)
+    laid = emission.layouts(traced).root.laid
     assert loads and all(laid[each] == plgpu.Layout.WGMMA.to_mgpu() for each in loads)
 
 
