@@ -104,10 +104,12 @@ def _marked_functions(text: str, mark: str) -> dict[str, int]:
     whole = any(isinstance(node, ast.Assign)
                 and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
                 and any(_is_mark(each, mark) for each in ast.walk(node.value)) for node in tree.body)
-    names = {target.id: node.value for node in tree.body
-             for target in (node.targets if isinstance(node, ast.Assign) else
-                            [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None else [])
-             if isinstance(target, ast.Name)}
+    names: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names |= {target.id: node.value for target in node.targets if isinstance(target, ast.Name)}
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            names[node.target.id] = node.value
 
     def tests(body: list[ast.stmt], held: bool, prefix: str, outer: int) -> dict[str, int]:
         found = {}
@@ -144,9 +146,13 @@ def _count(node: ast.expr, names: Mapping[str, ast.expr], depth: int) -> int | N
     if isinstance(node, ast.Name):
         return _count(names[node.id], names, depth + 1) if node.id in names else None
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        counts = [_count(each.value, names, depth + 1) if isinstance(each, ast.Starred) else 1
-                  for each in node.elts]
-        return None if None in counts else sum(counts)
+        total = 0
+        for each in node.elts:
+            count = _count(each.value, names, depth + 1) if isinstance(each, ast.Starred) else 1
+            if count is None:
+                return None
+            total += count
+        return total
     if (isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and len(node.generators) == 1
             and not node.generators[0].ifs and not node.generators[0].is_async):
         return _count(node.generators[0].iter, names, depth + 1)
@@ -154,8 +160,12 @@ def _count(node: ast.expr, names: Mapping[str, ast.expr], depth: int) -> int | N
         if node.func.id in ("list", "tuple", "sorted") and len(node.args) == 1:
             return _count(node.args[0], names, depth + 1)
         if node.func.id == "range" and 1 <= len(node.args) <= 3:
-            bounds = [_integer(each, names, depth + 1) for each in node.args]
-            return None if None in bounds or bounds[2:] == [0] else len(range(*bounds))
+            bounds: list[int] = []
+            for each in node.args:
+                if (bound := _integer(each, names, depth + 1)) is None:
+                    return None
+                bounds.append(bound)
+            return None if bounds[2:] == [0] else len(range(*bounds))
     return None
 
 
