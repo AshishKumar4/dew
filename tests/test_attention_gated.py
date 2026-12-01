@@ -14,7 +14,12 @@ from jax.core import Tracer
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_mosaic_program
+from dew.nn.kernels.templates import (
+    attention as template,
+    attention_launch,
+    attention_mosaic,
+    attention_mosaic_program,
+)
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -285,9 +290,9 @@ def _read_context(out):
 def test_a_hooks_programs_in_one_call_are_each_contexts_own(first, second):
     """A hook that reads what it is traced for, built within one kernel call (`tuning.one_call`) under two
     assumptions, two GPUs or one GPU interpreted and native, then under the first again: its launch's key
-    (`attention.hook_program`) and its epilogue's program (`attention_mosaic_program.output_program`) each
-    its context's own, the program computing as that context reads the hook, and the first context's again
-    the first's (`tuning.once_a_call`), where a call's table held by the hook's arguments alone gave the
+    (`attention_launch.hook_program`) and its epilogue's program (`attention_mosaic_program.output_program`)
+    each its context's own, the program computing as that context reads the hook, and the first context's
+    again the first's (`tuning.once_a_call`), where a call's table held by the hook's arguments alone gave the
     second the first's (K-F1: a GH200's forward priced as the canonical H100; K-F5: the epilogue's program,
     which `BlockPlan.whole` replays)."""
     tile = (8, 16)
@@ -297,7 +302,7 @@ def test_a_hooks_programs_in_one_call_are_each_contexts_own(first, second):
         found = []
         for target, interpreted in (first, second, first):
             with generation.assumed(target, interpreted=interpreted):
-                found.append((template.hook_program("output_mod", _read_context, (), ()),
+                found.append((attention_launch.hook_program("output_mod", _read_context, (), ()),
                               attention_mosaic_program.output_program(_read_context, (), (), tile)))
         return found
 

@@ -375,8 +375,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     def unhooked():
         # The bare product's call as its unfused path makes it, weighed and its routes no program's; one the
-        # call's named kernel refuses unhooked has no launch to weigh (as `gemm._keeps_launch` reads a call a
-        # chosen kernel refuses).
+        # call's named kernel refuses unhooked has no launch to weigh (as `gemm_route._keeps_launch` reads a
+        # call a chosen kernel refuses).
         try:
             with generation.routes(alone=True), grouped_matmul.weighed() as found:
                 bare()
