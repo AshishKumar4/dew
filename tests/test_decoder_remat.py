@@ -417,3 +417,37 @@ def test_named_policies_train_the_same_model_as_full(policy, scan):
         full, draw, reference, truth = against_full(scan)
         assert_as_exact(gradient_step(full.clone(remat=policy)), reference, draw,
                         f"{policy} against full, scan {scan}", seeds=POLICY_SEEDS, truth_fn=truth)
+
+
+@pytest.mark.parametrize("scan", ["plain", "scanned"])
+def test_a_recomputed_steps_model_flops_are_its_unrecomputed_steps(scan):
+    """A decoder's step compiled for a compile-only H100 with its blocks recomputed whole ('full') counts the
+    model FLOPs its step recomputing nothing counts, its backward's products among them (at least the
+    objective's own count of a training step's, three forwards), and its recompute's products in its
+    hardware FLOPs alone, which exceed the model's by them (`hlo_flops`: the recompute read off the program
+    by its `rematted_computation` scope; row 14609: read as unmarked under the pin, which a compile of
+    either stack shows not)."""
+    from test_compile_ahead import gpus
+
+    from dew.nn.kernels import generation
+    from dew.training import Trainer
+    from dew.training.ahead import compile_ahead
+
+    seq, rows, vocab = 128, 8, 512
+    text = {"text": (np.arange(rows * (seq + 1)).reshape(rows, seq + 1) * 7 % vocab).astype(np.int32)}
+
+    def compiled(remat: str | None):
+        model = CausalTransformer(vocab_size=vocab, emb_features=128, num_layers=4, num_heads=2,
+                                  mlp_features=512, max_seq_len=seq,
+                                  **({} if remat is None else {"remat": remat}))
+        trainer = Trainer(LMObjective(model, seq_len=seq), optax.sgd(1e-2), key=jax.random.key(0),
+                          mesh=MeshSpec().build(gpus("sm90")), split=1)
+        with generation.chosen(layer_scan=scan):
+            flops = compile_ahead(trainer, text).flops
+        assert flops is not None
+        return flops, trainer.objective.training_flops(model, text)
+
+    (whole, counted), (recomputed, _) = compiled(None), compiled("full")
+    assert recomputed.model == whole.model >= counted, (recomputed, whole, counted)
+    assert recomputed.hardware > whole.hardware, (recomputed, whole)
+
