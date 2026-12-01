@@ -426,6 +426,38 @@ def test_a_buffer_one_role_reads_takes_none_of_anothers_reads(copied, whole):
     assert emission.launch_work(kernel, Stated(steps=2)).l2_bytes == 0
 
 
+@pytest.mark.parametrize(("trips", "reread"), [
+    (lambda role, staged: jnp.where(role == 0, 1, 3), 0),
+    (lambda role, staged: staged[0].astype(jnp.int32), 512),
+    (lambda role, staged: staged[0].astype(jnp.int32) + role, 0),
+], ids=["one step of four", "alike", "a range its role decides"])
+def test_a_buffer_one_role_reads_is_reread_as_far_as_the_roles_steps_entail(trips, reread):
+    """Two warpgroups walking one loop of four steps together, the first copying its 512-byte row each step,
+    the second nothing: where its range gives the first one step and the second three, the row is read once,
+    no reread (Train 1536's review, F1: an equal split read it twice, 512 bytes past it); where one range of
+    the same bounds walks both (its data's, no role's), each walks two, the row read twice, 512 bytes past
+    it; where its role decides its range among its data, the split is unknown, and no reread is charged that
+    some split does not make."""
+    row = jax.ShapeDtypeStruct((128,), jnp.float32)
+
+    def body(source, out, staged, barrier):
+        role = lax.axis_index("wg")
+
+        def step(index, carry):
+            mosaic.step_index(index)
+            pl.when(role == 0)(lambda: _read(source, staged, barrier))
+            return carry
+
+        lax.fori_loop(0, trips(role, staged), step, 0)
+        _stored(staged, out)
+
+    launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32), plgpu.Barrier()])
+    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
+                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
+    assert emission.launch_work(kernel, Stated(steps=4)).l2_bytes == reread
+
+
 def test_a_launch_stating_no_bytes_moves_its_blocked_buffers_whole_and_an_aliased_one_once():
     """A call of two programs, each a 4 KiB block of a 8 KiB input and output (`BlockSpec`), stating no
     bytes, moves both whole, 16 KiB, not a program's blocks (the review of k01-86); its output aliased to its

@@ -30,6 +30,11 @@ class Emitted:
     """The share of a walk's steps each segment of a walking warpgroup's walk takes, in the order it walks
     them, each an equal run of its loops (`cost.Stated.segments`), None where its loops step alike
     (`stepped`)."""
+    shares: tuple[float, ...] | None = None
+    """Each warpgroup's share of a launch's walk steps (`cost.Stated.steps`, its walking warpgroups'
+    together) where its count establishes it (`ranges.shares`: its loops' concrete ranges, or the same loops
+    every walking warpgroup walks), none a warpgroup's that walks none; None where it establishes no split
+    (`read`, `ended`)."""
 
     @functools.cached_property
     def fixed(self) -> Work:
@@ -100,25 +105,27 @@ class Emitted:
 
     def ended(self, unit: Callable[[Work], float], steps: float, programs: int) -> float:
         """Its `programs`' walks' end trips in `unit` (`Role.endings`), each program walking a walking
-        warpgroup's equal share of `steps` (`read`'s), each loop its segment's share of them, its trips as
-        the loop marks them (`Ending.trips`): a program of two trips or more its first and last trips'
-        (`ends`), of one its one trip's (`only`), of none none; at a share between, the programs of the
+        warpgroup's share of `steps` (`shares`, else an equal one), each loop its segment's share of them, its
+        trips as the loop marks them (`Ending.trips`): a program of two trips or more its first and last
+        trips' (`ends`), of one its one trip's (`only`), of none none; at a share between, the programs of the
         counts about it in proportion (row 14298: both ends' corrections taken from a program's one step, a
         walk of one trip a program priced below its one trip's work, below none)."""
         if not (self.walking and programs):
             return 0.0
-        each = steps / (programs * self.walking)
 
-        def corrected(role: Role, ending: "Ending | Choice") -> float:
+        def corrected(role: int, ending: "Ending | Choice") -> float:
             if isinstance(ending, Choice):
                 held = [unit(work) for work in ending.held]
-                return (ending.combined([own + sum(corrected(role, each) for each in arm)
+                return (ending.combined([own + sum(corrected(role, inner) for inner in arm)
                                          for own, arm in zip(held, ending.arms, strict=True)])
                         - ending.combined(held))
             # A loop's steps a program: its segment's share of its walk's (a causal walk's masked tiles, one
-            # trip a program where its whole ones walk many: Train 1536's review, F3), else the walk's.
-            walked, segments = each, self.segments
-            loops = len(role.walks) // len(segments) if segments else 0
+            # trip a program where its whole ones walk many: Train 1536's review, F3), else the walk's, the
+            # role's share of `steps` (`shares`), else an equal one.
+            share = 1 / self.walking if self.shares is None else self.shares[role]
+            walked = each = steps * share / programs
+            segments = self.segments
+            loops = len(self.roles[role].walks) // len(segments) if segments else 0
             if segments and loops and ending.walk is not None:
                 walked = each * segments[ending.walk // loops]
             offset, per = ending.trips
@@ -127,21 +134,30 @@ class Emitted:
             one = min(max(trips, 0.0), 1.0) - both
             return unit(ending.ends) * both + unit(ending.only) * one
 
-        return programs * sum(corrected(role, ending) for role in self.roles for ending in role.endings)
+        return programs * sum(corrected(at, ending) for at, role in enumerate(self.roles)
+                              for ending in role.endings)
 
     def read(self, at: int, steps: float, programs: int, tiles: float) -> float:
         """The bytes a launch's copies read of the buffer at `at` (`Work.device_reads`): its walk's reads,
-        each walking warpgroup's reads of it a step its own steps' times, its equal share of `steps`
-        (`cost.Stated` counts every consumer's steps, its walking warpgroups' together), so a role copying a
-        buffer another does not adds none of its reads or steps to it (the review of k01-86; Train 1527's
-        review, K-F2: the busiest role's reads at every step, shared by the roles' read ratio, read a 512-byte
-        row one role copied once a step as 683 bytes); its producers' stream's reads as often as they stream
-        (`streams`), its reads outside its walks each of its `programs`', and a tile's its `tiles` times."""
+        each walking warpgroup's reads of it a step its own steps' times, its share of `steps` (`cost.Stated`
+        counts every consumer's steps, its walking warpgroups' together; `shares`), so a role copying a buffer
+        another does not adds none of its reads or steps to it (the review of k01-86; Train 1527's review,
+        K-F2: the busiest role's reads at every step, shared by the roles' read ratio, read a 512-byte row one
+        role copied once a step as 683 bytes); where the count establishes no share, the least any split of
+        the steps among them reads (every step the least reading warpgroup's: Train 1536's review, F1, a role
+        walking one step of four read at two, a 512-byte row read twice); its producers' stream's reads as
+        often as they stream (`streams`), its reads outside its walks each of its `programs`', and a tile's
+        its `tiles` times."""
         def of(work: Work) -> float:
             return work.device_reads[at] if at < len(work.device_reads) else 0.0
 
-        stepped = [step for step in self.stepped if step is not None]
-        walked = sum(map(of, stepped)) * steps / len(stepped) if stepped else 0.0
+        stepped = [(role, step) for role, step in enumerate(self.stepped) if step is not None]
+        if not stepped:
+            walked = 0.0
+        elif self.shares is None:
+            walked = min(of(step) for _, step in stepped) * steps
+        else:
+            walked = sum(of(step) * self.shares[role] for role, step in stepped) * steps
         return (walked + of(self.fixed) * programs + of(self.streamed) * self.streams(steps, programs)
                 + of(self.tiled) * tiles)
 
