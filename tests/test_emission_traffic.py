@@ -426,18 +426,26 @@ def test_a_buffer_one_role_reads_takes_none_of_anothers_reads(copied, whole):
     assert emission.launch_work(kernel, Stated(steps=2)).l2_bytes == 0
 
 
+def _three_or_given(role, given):
+    """Three trips for the first warpgroup, a branch its place decides; its count, `given`, for any other."""
+    return lax.cond(role == 0, lambda count: jnp.int32(3), lambda count: count, given)
+
+
 @pytest.mark.parametrize(("trips", "readers", "reread"), [
     (lambda role, given: jnp.where(role == 0, 1, 3), 1, 0),
-    (lambda role, given: jnp.where(role == 0, 3, given), 1, 1024),
+    (_three_or_given, 1, 1024),
+    (lambda role, given: given + 2 * role, 1, 0),
     (lambda role, given: given, 2, 1536),
-], ids=["one step of four", "three steps proven beside a step its data decides", "both reading alike"])
+], ids=["one step of four", "three steps proven beside its data's", "steps its data decides",
+        "both reading alike"])
 def test_a_buffer_its_roles_read_is_reread_as_far_as_their_proven_steps_entail(trips, readers, reread):
     """Two warpgroups walking four steps together, the first `readers` of them copying a 512-byte row each
     step, the trips of each given by its range (a count read from an input, `given`, where its data decides
     them). The first walking one step and the second three: the row read once, no reread (Train 1536's
     review, F1: an equal split read it twice, 512 bytes past it). The first proven to walk three, the
-    second's its data's: the row read three times at least, 1,024 bytes past it. Both reading alike: four
-    reads however the steps split, 1,536 bytes past it."""
+    second its data's one: the row read three times at least, 1,024 bytes past it. Each walking steps its
+    data decides (one and three, its count one): no split is proven, so no reread is charged that some split
+    does not make. Both reading alike: four reads however the steps split, 1,536 bytes past it."""
     row, counted = jax.ShapeDtypeStruct((128,), jnp.float32), jax.ShapeDtypeStruct((4,), jnp.int32)
 
     def body(source, counts, out, staged, held, barrier, given):

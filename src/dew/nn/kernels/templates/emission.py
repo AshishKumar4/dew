@@ -813,7 +813,7 @@ class _Counting:
         self.fixed = Work()
         self.walks: list[Work] = []
         # The steps a program walks each walk where the count proves them (`_proven`), else None.
-        self.proven: list[int | None] = []
+        self.proven: list[float | None] = []
         self.tiled = Work()
         # Its stream's step's work (`Role.streamed`), a producer's.
         self.streamed = Work()
@@ -1500,7 +1500,7 @@ class _Counting:
         self.ended(self.loops.pop(), walks=False)
         return [*carried, *([None] * (len(body.outvars) - len(carried)))]
 
-    def ended(self, found: _Loop, *, walks: bool, proven: int | None = None) -> None:
+    def ended(self, found: _Loop, *, walks: bool, proven: float | None = None) -> None:
         """A loop counted (`found`): its work and marks its enclosing loop's, else a walk where it `walks`
         steps (the steps a program walks it where `proven`), a tile's where it visits tiles, a stream's step
         where it streams, else the program's own work."""
@@ -1714,7 +1714,7 @@ def _ranged(params, values: list) -> tuple[int, ranges.Bound, ranges.Bound, int]
     return carry.index(counter), carried[carry.index(counter)], carried[carry.index(stop)], carry.index(stop)
 
 
-def _proven(params, ranged, marks: int) -> int | None:
+def _proven(params, ranged, marks: float) -> float | None:
     """The steps a program walks a loop over a range (`_ranged`) whose every trip marks `marks` steps: its
     trips, a range of concrete bounds stepped by one with its stop carried unchanged (`fori_loop`'s), times
     its marks; None for any other (a bound its data decides, a stride or a stop its body moves: the review of
@@ -1736,9 +1736,10 @@ def _proven(params, ranged, marks: int) -> int | None:
     return max(0, hi - lo) * marks
 
 
-def _summed(proven: Sequence[int | None]) -> int | None:
+def _summed(proven: Sequence[float | None]) -> float | None:
     """A role's steps a program, its walks' together, where the count proves every one (`_proven`)."""
-    return None if not proven or any(steps is None for steps in proven) else sum(proven)
+    known = [steps for steps in proven if steps is not None]
+    return sum(known) if proven and len(known) == len(proven) else None
 
 
 def _placed(primitive, values: list):

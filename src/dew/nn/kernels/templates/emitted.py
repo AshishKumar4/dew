@@ -255,7 +255,7 @@ class Role:
     streamed: Work = dataclasses.field(default_factory=Work)
     """One step of the stream it loads its consumers' rings by (`derivatives.Streamed` marks, a producer's
     `rings.streamed`), its loads' reads and control a step (`Emitted.streams`)."""
-    proven: int | None = None
+    proven: float | None = None
     """The steps a program of it walks, where its count proves them (`emission._proven`: every walk a range
     of concrete bounds stepped by one, each trip marking alike); None where it does not."""
 
