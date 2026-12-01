@@ -16,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from egglog import EGraph, String, Unit, Vec, eq, function, i64, rewrite, rule, set_, union, var, vars_
 
-from dew.algebra import rules, terms
+from dew.algebra import _bind, rules, terms
 from dew.algebra.terms import Term
 
 
@@ -716,7 +716,7 @@ def _inserted_reshape_axes(region: terms.Region, index: int) -> list[int]:
 
 def moment_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
     """Parameter, term, and literal facts read exclusively by `moment_walking`."""
-    int_ = terms.int_lit
+    int_ = _bind.int_lit
 
     def ref(term: Term) -> Term:
         return bound.get(terms.key(term), term)

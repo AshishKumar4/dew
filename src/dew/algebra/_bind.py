@@ -1,7 +1,4 @@
-"""Bottom-up egglog DAG binding and cached atom helpers for `dew.algebra.terms`.
-
-Split from `dew.algebra.terms` along the egglog lowering seam so `Term` declarations,
-provenance proofs, and DAG let-binding stay modular."""
+"""Bottom-up egglog `Term` DAG binding and cached atom helpers for `dew.algebra`."""
 
 from __future__ import annotations
 
@@ -12,15 +9,21 @@ from egglog import ActionLike, BaseExpr, EGraph, String, Vec, bindings, i64
 from egglog.declarations import (
     CallDecl,
     Declarations,
+    HasDeclarations,
     InitRef,
-    JustTypeRef,
     LetDecl,
     LetRefDecl,
     TypedExprDecl,
     is_callable_decl_constructor,
 )
 from egglog.egraph import Action, to_runtime_expr
+from egglog.egraph_state import _collect_explicit_backend_names
 from egglog.runtime import RuntimeClass, RuntimeExpr, RuntimeFunction
+
+from dew.algebra.terms import Term, declarations
+
+_TERM_DECLS = declarations(Term)
+_TERM_TYPE = to_runtime_expr(Term.leaf(i64(0))).__egg_typed_expr__.tp
 
 
 def callable_ref(callable_obj) -> Hashable | None:
@@ -59,8 +62,13 @@ def shape_vec(extent: tuple[int, ...]) -> Vec[i64]:
     return Vec[i64](*(int_lit(size) for size in extent)) if extent else Vec[i64]()
 
 
+def _reserve_name(occupied: set[str], name: str) -> None:
+    occupied.add(name)
+    occupied.add(name.removeprefix("$") if name.startswith("$") else f"${name}")
+
+
 def _occupied_names(graph: EGraph, pending: Iterable[ActionLike]) -> set[str]:
-    """Symbol names already registered on `graph` or reserved by `pending` top-level `let` actions."""
+    """Symbol names registered on `graph` or declared/bound by `pending` actions in the current batch."""
     state = graph._state
     occupied: set[str] = set(state.pending_let_names)
     occupied.update(state.egg_fn_to_callable_refs)
@@ -69,59 +77,61 @@ def _occupied_names(graph: EGraph, pending: Iterable[ActionLike]) -> set[str]:
     occupied.update(state._explicit_backend_names)
     for decl, egg_expr in state.expr_to_egg_cache.items():
         if isinstance(decl, LetRefDecl) and isinstance(egg_expr, bindings.Var):
-            occupied.add(egg_expr.name)
-            occupied.add(egg_expr.name.removeprefix("$"))
+            _reserve_name(occupied, egg_expr.name)
     for entry in pending:
         if isinstance(entry, Action) and isinstance(entry.action, LetDecl):
-            name = entry.action.name
-            occupied.add(name)
-            occupied.add(name if name.startswith("$") else f"${name}")
+            _reserve_name(occupied, entry.action.name)
+        if isinstance(entry, HasDeclarations):
+            for backend_name in _collect_explicit_backend_names(entry.__egg_decls__):
+                _reserve_name(occupied, backend_name)
     return occupied
 
 
-class Binder[Node: BaseExpr]:
-    """Bind constructor DAGs of sort `Node` once in bottom-up topological order as depth-1 `let` actions.
+def _as_term(decls: Declarations, te: TypedExprDecl) -> Term:
+    expr = RuntimeExpr.__from_values__(decls, te)
+    if not isinstance(expr, Term):
+        raise TypeError(f"{expr!r} is no Term")
+    return expr
 
-    Names are allocated per `graph`, avoiding every existing backend symbol and every pending top-level `let`
-    in the current registration batch. Only constructor calls (never bodyless table functions) are bound."""
 
-    def __init__(self, graph: EGraph, sort: type[Node], decls: Declarations, tp: JustTypeRef,
-                 pending: Iterable[ActionLike] = ()) -> None:
-        self._sort = sort
-        self._decls = decls
-        self._tp = tp
+class Binder:
+    """Bind ground `Term` constructor DAGs once bottom-up as depth-1 `let` actions for one `EGraph`.
+
+    Names are allocated per graph, avoiding every committed backend symbol and every symbol or explicit
+    `egg_fn` introduced by pending batch actions. Only constructor calls are bound."""
+
+    def __init__(self, graph: EGraph, pending: Iterable[ActionLike] = ()) -> None:
         self._occupied = _occupied_names(graph, pending)
         self._next = 0
         self.actions: list[Action] = []
-        self.handles: dict[Hashable, Node] = {}
-        self._refs: dict[TypedExprDecl, TypedExprDecl] = {}
+        self.handles: dict[Hashable, Term] = {}
 
     def _fresh_name(self) -> str:
         while True:
             name = f"_t{self._next}"
             self._next += 1
-            normalized = f"${name}"
-            if name not in self._occupied and normalized not in self._occupied:
-                self._occupied.add(name)
-                self._occupied.add(normalized)
+            if name not in self._occupied and f"${name}" not in self._occupied:
+                _reserve_name(self._occupied, name)
                 return name
 
-    def _as_node(self, decls: Declarations, te: TypedExprDecl) -> Node:
-        expr = RuntimeExpr.__from_values__(decls, te)
-        if not isinstance(expr, self._sort):
-            raise TypeError(f"{expr!r} is not {self._sort.__name__}")
-        return expr
+    def _ref_of(self, node: TypedExprDecl) -> TypedExprDecl | None:
+        held = self.handles.get(node)
+        return None if held is None else to_runtime_expr(held).__egg_typed_expr__
 
-    def _lower(self, root: TypedExprDecl, decls: Declarations, *, bind_root: bool) -> TypedExprDecl:
-        if bind_root and (held := self._refs.get(root)) is not None:
+    def bind(self, term: Term) -> Term:
+        """Bind `term` and its `Term` constructor descendants, returning its depth-0 handle."""
+        runtime = to_runtime_expr(term)
+        root = runtime.__egg_typed_expr__
+        if (held := self.handles.get(root)) is not None:
             return held
         if not isinstance(root.expr, CallDecl):
-            return root
+            return term
+        decls = runtime.__egg_decls__
         rebuilt: dict[TypedExprDecl, TypedExprDecl] = {}
         stack: list[tuple[TypedExprDecl, bool]] = [(root, False)]
         while stack:
             node, expanded = stack.pop()
-            if (node is not root and node in self._refs) or node in rebuilt:
+            if node in self.handles or node in rebuilt:
                 continue
             if not isinstance(node.expr, CallDecl):
                 rebuilt[node] = node
@@ -129,44 +139,25 @@ class Binder[Node: BaseExpr]:
             if not expanded:
                 stack.append((node, True))
                 stack.extend((arg, False) for arg in reversed(node.expr.args)
-                             if isinstance(arg.expr, CallDecl) and arg not in self._refs
+                             if isinstance(arg.expr, CallDecl) and arg not in self.handles
                              and arg not in rebuilt)
                 continue
             call = node.expr
-            new_args = tuple(self._refs.get(arg, rebuilt.get(arg, arg)) for arg in call.args)
+            new_args = tuple(ref if (ref := self._ref_of(arg)) is not None else rebuilt.get(arg, arg)
+                             for arg in call.args)
             shallow_call = (call if new_args == call.args
                             else CallDecl(call.callable, new_args, call.bound_tp_params))
             shallow_te = node if shallow_call is call else TypedExprDecl(node.tp, shallow_call)
-            bindable = (node.tp == self._tp and (bind_root or node is not root)
-                        and is_callable_decl_constructor(decls, decls.get_callable_decl(call.callable)))
-            if bindable:
+            if node.tp == _TERM_TYPE and is_callable_decl_constructor(
+                decls, decls.get_callable_decl(call.callable)
+            ):
                 name = self._fresh_name()
                 ref_te = TypedExprDecl(node.tp, LetRefDecl(name))
                 self.actions.append(Action(decls, LetDecl(name, shallow_te)))
-                self._refs[node] = ref_te
-                self.handles[node] = self._as_node(self._decls, ref_te)
+                self.handles[node] = _as_term(_TERM_DECLS, ref_te)
             else:
                 rebuilt[node] = shallow_te
-        return self._refs.get(root, rebuilt.get(root, root))
-
-    def bind(self, term: Node) -> Node:
-        """Bind `term` and its constructor descendants, returning its depth-0 handle."""
-        runtime = to_runtime_expr(term)
-        te = runtime.__egg_typed_expr__
-        if (held := self.handles.get(te)) is not None:
+        if (held := self.handles.get(root)) is not None:
             return held
-        if not isinstance(te.expr, CallDecl):
-            return term
-        lowered = self._lower(te, runtime.__egg_decls__, bind_root=True)
-        if (held := self.handles.get(te)) is not None:
-            return held
-        return term if lowered is te else self._as_node(runtime.__egg_decls__, lowered)
-
-    def shallow(self, term: Node) -> Node:
-        """Bind `term`'s constructor descendants while keeping `term`'s own top-level `CallDecl`."""
-        runtime = to_runtime_expr(term)
-        te = runtime.__egg_typed_expr__
-        if not isinstance(te.expr, CallDecl):
-            return term
-        lowered = self._lower(te, runtime.__egg_decls__, bind_root=False)
-        return term if lowered is te else self._as_node(runtime.__egg_decls__, lowered)
+        lowered = rebuilt.get(root, root)
+        return term if lowered is root else _as_term(decls, lowered)

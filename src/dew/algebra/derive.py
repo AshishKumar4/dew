@@ -63,7 +63,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, Held, recording, replay
-from dew.algebra import cost, derive_moments, extract, program, rules, stored, terms
+from dew.algebra import _bind, cost, derive_moments, extract, program, rules, stored, terms
 from dew.algebra.cost import Work
 from dew.algebra.derive_moments import (
     MOMENT_SSA,
@@ -1465,7 +1465,7 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
 
 def _param_move_facts(region: terms.Region) -> list:
     """Build facts for how each parameter in `region.params` moves, reduces, or contracts axes."""
-    int_ = terms.int_lit
+    int_ = _bind.int_lit
     facts = []
     for index, (primitive, params) in enumerate(region.params):
         parameter = int_(index)
@@ -1513,7 +1513,7 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
     """The facts the rules read that each parameter's own values state (the engine's, `program.stated`, and
     the derivation's own), and each input's walked axis."""
     bound = program.stated(graph, region)
-    int_ = terms.int_lit
+    int_ = _bind.int_lit
 
     def ref(term: Term) -> Term:
         return bound.get(terms.key(term), term)
@@ -1553,7 +1553,7 @@ def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
     """Each floating value's dtype's least finite value (`least`), stated of every value a walked maximum
     may anchor (its own, or one made from it: a broadcast, a difference), one literal a dtype: maxima of two
     dtypes are each corrected by their own, where one value for the whole program refused them."""
-    int_, empty = terms.int_lit, terms.shape_vec(())
+    int_, empty = _bind.int_lit, _bind.shape_vec(())
     floors: dict[np.dtype, int] = {}
     facts = []
     seen: set[Hashable] = set()
