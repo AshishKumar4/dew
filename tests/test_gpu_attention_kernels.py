@@ -83,6 +83,33 @@ FINITE_AT_RUN = ("no check-1 site: the stability rule's finiteness (`stability.a
                  "GPU cannot run")
 
 
+def _heaviest_apart() -> list[Cell]:
+    """The kernels flow's longest compiles in the order that leaves its four heaviest a part alone and pairs
+    the rest (every eighth, after the Pallas-Triton prescaled cases at its parts 0 to 2), by their sm90
+    prepare's measured seconds (trains 1577's #1/8 to #8/8 and e87953729's per-cell timings): the template's
+    paged decode at every order, about 140 to 210 s an edge, and the verify block of 16 drafts, which beside
+    the normal edge left itself and two lighter cells to its run by its prepare's cell cap (part 3: 369 s,
+    against 122 to 242 s for the other seven parts), alone; the paged decode steps of 16 and 4 keys a page
+    (part 6: 134 s, part 7: 122 s) together; the 1-key step and the verify blocks of 4 and 8 drafts with the
+    prescaled cases, as before."""
+    held = contracts.test_the_paged_decode_kernel_holds_every_order
+    every_order = {edge: Cell(f"the template's paged decode holds every order: {edge}",
+                              functools.partial(held, edge, "template_paged"), "sm90")
+                   for edge in contracts.EDGES}
+    pages = [Cell(f"a paged decode step of {page}-key pages is on par",
+                  functools.partial(decode_template.a_paged_decode_step_of_small_pages_is_on_par, page))
+             for page in decode_template.served_small_pages()]
+    verify = [Cell(f"a verify block of {drafts} through the route is on par",
+                   functools.partial(decode_template.a_verify_block_through_the_route_is_on_par, drafts))
+              for drafts in (4, 8, 16)]
+    if not pages:
+        return [*every_order.values(), *verify]
+    sixteen, four, one = pages
+    largest, least, normal = (every_order[edge] for edge in ("near the largest", "near the least normal",
+                                                             "normal"))
+    return [sixteen, largest, least, normal, verify[2], one, verify[0], verify[1], four]
+
+
 def _kernels(part: int) -> None:
     """Part `part` of every kernel cell below on this GPU (`gpu_flow.run_cells`), each one's failure kept and
     all raised together, a part's share of them (`parted`); the Mosaic cells on an H100 alone."""
@@ -90,23 +117,11 @@ def _kernels(part: int) -> None:
         # The Pallas-Triton dK/dV launch's prescaled query on an H100: right and repeating (the pipeliner's
         # race, attention_triton_stages).
         *cells_of(triton_stages.a_prescaled_tritons_backward_is_on_par_and_repeats_on_an_h100, "sm90"),
-        # Its longest compiles first, a part's first cell each (`parted`, every eighth): the template's paged
-        # decode at every order, a paged decode step of pages fewer than a key tile holds and a verify block,
-        # beside the Pallas-Triton prescaled cases above, so no part holds two of them past a third and each
-        # starts before its part's lighter cells (at four parts, the 16-key step began after an edge's orders
-        # and ran past its prepare's 495 s deadline). A cell's part is its place's: one placed between
-        # others moves every cell after it into another part, whose prepare record main's does not match
-        # (train 1482); a new cell goes last.
-        *(Cell(f"the template's paged decode holds every order: {edge}",
-               functools.partial(contracts.test_the_paged_decode_kernel_holds_every_order, edge,
-                                 "template_paged"), "sm90")
-          for edge in contracts.EDGES),
-        *(Cell(f"a paged decode step of {page}-key pages is on par",
-               functools.partial(decode_template.a_paged_decode_step_of_small_pages_is_on_par, page))
-          for page in decode_template.served_small_pages()),
-        *(Cell(f"a verify block of {drafts} through the route is on par",
-               functools.partial(decode_template.a_verify_block_through_the_route_is_on_par, drafts))
-          for drafts in (4, 8, 16)),
+        # Its longest compiles first, a part's first cell each (`parted`, every eighth), its four heaviest a
+        # part alone and the lighter paired (`_heaviest_apart`). A cell's part is its place's: one placed
+        # between others moves every cell after it into another part, whose prepare record main's does not
+        # match (train 1482); a new cell goes last.
+        *_heaviest_apart(),
         *(Cell(f"the Pallas-Triton mainloop's default is finite at fp32's edges: {family}",
                functools.partial(stability.default_is_finite, family, "triton"), at_run=FINITE_AT_RUN)
           for family in stability.GPU_TRITON_FAMILIES),
