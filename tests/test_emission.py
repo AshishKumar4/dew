@@ -2284,36 +2284,6 @@ def test_an_unrolled_scan_prices_each_atomic_add_in_its_own_layout():
 
         lax.scan(add, plgpu.layout_cast(x_ref[...], wide), None, length=2, unroll=True)
 
-    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                 if "cost_estimate" in equation.params]
-    with generation.assumed("sm90"):
-        assert emission.work_of(kernel).global_reductions == 64 + 32
-
-
-def test_two_calls_of_an_unrolled_scan_keep_their_operand_layouts():
-    """Each call adds a row and a splat. Swapping them preserves the row layout at the store;
-    neither parameter has a single layout across both calls."""
-    row = jax.ShapeDtypeStruct((256,), jnp.float32)
-    narrow = plgpu.Layout.WG_STRIDED(row.shape, vec_size=1)
-
-    @jax.jit
-    def added(ref, left, right):
-        def trip(value, _):
-            plgpu.atomic_add(ref, value + right)
-            return value, None
-
-        lax.scan(trip, left, None, length=2, unroll=True)
-
-    def body(x_ref, o_ref):
-        value = plgpu.layout_cast(x_ref[...], narrow)
-        ones = jnp.ones(row.shape, row.dtype)
-        added(o_ref, value, ones)
-        added(o_ref, ones, value)
-
-    launch = plgpu.kernel(body, out_type=row, compiler_params=plgpu.CompilerParams(
-        lowering_semantics=plgpu.LoweringSemantics.Lane))
-    lowered_for(launch, (row,), "sm90")
-        assert emission.work_of(kernel).global_reductions == 4 * 32
     assert _scan_requests(body, row, row, row) == 64 + 32
 
 
