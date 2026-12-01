@@ -416,8 +416,8 @@ def pinned_classes() -> list[str]:
 
 
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
-             changed: dict[str, float] | None = None,
-             weights: Mapping[tuple[str, str], float] | None = None) -> dict[tuple[str, str], str]:
+             changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
+             alone: dict[str, float] | None = None) -> dict[tuple[str, str], str]:
     """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
     inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
     which a task of theirs could land on, read at plan time with the cache's read token (`READ_TOKEN`): a
@@ -439,7 +439,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     reading = run_keys.Reading()
 
     misses: dict[tuple[str, str], list[str]] = {}
-    changes: dict[tuple[str, str], list[str]] = {}
+    changes: dict[tuple[str, str], list[list[str]]] = {}
     def hit(each_row: tuple[str, str]) -> str | None:
         name, group = each_row
         for each in held:
@@ -459,8 +459,11 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     if changed is not None:
         for each in rows:
             if each not in found and changes[each]:
-                first = changes[each][0]
-                changed[first] = changed.get(first, 0.0) + (weights or {}).get(each, 1.0)
+                parts, weight = changes[each][0], (weights or {}).get(each, 1.0)
+                for part in parts:
+                    changed[part] = changed.get(part, 0.0) + weight
+                if alone is not None and len(parts) == 1:
+                    alone[parts[0]] = alone.get(parts[0], 0.0) + weight
     return found
 
 
@@ -535,7 +538,7 @@ def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[st
 
 def green_record(python: str, name: str, split: str, common: str, token: str, classes: list[str],
                  reading: "Reading | None", why: list[str],
-                 changed: list[str] | None = None) -> tuple[dict, str] | None:
+                 changed: list[list[str]] | None = None) -> tuple[dict, str] | None:
     """The record of test file `name`'s row (in `split`'s group) that ran green on exactly these inputs on one
     of `classes`, the first found, with its class; else None. The plan (`reusable`) and a task (`reused`) read
     it alike, from one reading of the inputs (`Reading`). A row's key hashes the inputs its run executed, so
@@ -546,8 +549,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
     2026-11-14: a walk over each row's earlier sets found it, at about seven reads a row, 139 s of a plan;
     two reads now). A hit is sound: its key equals a green run's only where every input that run executed,
     its units among them, holds here what it held then. A miss says why in `why`, a class at a time
-    (records.py's `MISSED`), and, where `changed` is given, what changed since its last run: the first of its
-    key's parts that differs (`run_keys.first_changed`), or of what every row shares where no run on these
+    (records.py's `MISSED`), and, where `changed` is given, what changed since its last run: every one of its
+    key's parts that differ (`run_keys.changed_parts`), or of what every row shares where no run on these
     shared inputs is found, `shared: ` before its name."""
     reading = run_keys.Reading() if reading is None else reading
     place = row(python, name, split)
@@ -561,8 +564,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
             why.append(records.MISSED["shared"])
             if changed is not None:
                 last = recorded(record_key(python, place, each), token) or {}
-                changed.append("shared: " + run_keys.first_changed(last.get("shared"),
-                                                                   run_keys.SHARED_PARTS.get(common, {})))
+                changed.append(["shared: " + part for part in run_keys.changed_parts(
+                    last.get("shared"), run_keys.SHARED_PARTS.get(common, {}))])
             continue
         found = recorded(record_key(python, place, each, common), token)
         # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
@@ -572,7 +575,7 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         key = None if parts is None else run_keys.hashed(common, parts)
         why.append(records.missed(found, key, current))
         if changed is not None and found is not None and why[-1] == records.MISSED["inputs"]:
-            changed.append(run_keys.first_changed(found.get("parts"), run_keys.part_digests(parts)))
+            changed.append(run_keys.changed_parts(found.get("parts"), run_keys.part_digests(parts)))
         if key is not None:
             if found["key"] is not None and found["key"] == key and standing(found, current):
                 return found, each
@@ -945,18 +948,22 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             (name, test) for name, held in marked.items() for test in held]
         missed: dict[str, int] = {}
         changed: dict[str, float] = {}
+        alone: dict[str, float] = {}
         weighed = {**{(name, ""): seconds or 0.0 for name, seconds in timed.items() if name not in groups},
                    **{(name, group): weight for name, cut in groups.items() for group, weight in cut}}
-        found = reusable(python, rows_of, shared(python), missed, changed, weighed) if cache != "off" else {}
+        found = reusable(python, rows_of, shared(python), missed, changed, weighed, alone) \
+            if cache != "off" else {}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
             reach[python] = (rows_of, found if cache == "on" else None)
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
-        # What changed since each row's last run, the first of its key's parts, by the seconds of the rows it
-        # reran: the inputs that rerun the suite, named from data (Main, 2026-11-30).
-        if changed:
-            ranked = sorted(changed.items(), key=lambda item: -item[1])
-            print(f"plan: {python}: first changed input of the rows not kept, by their seconds: "
-                  + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
+        # What changed since each row's last run, by the seconds of the rows it reran: every part that changed
+        # (a row under each of its parts), and the parts that alone changed, whose cut would keep their rows
+        # (Main, 2026-11-30; 2026-12-01: the first part alone blamed what sorts first).
+        for said, seconds_of in (("every changed input", changed), ("the sole changed input", alone)):
+            if seconds_of:
+                ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
+                print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
+                      + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
         # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups.
         tasks: list[tuple[list[tuple[str, str]], float]] = [
             (held, float(len(held))) for held in kept_tasks(python, found, target)]
