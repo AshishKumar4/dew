@@ -737,23 +737,26 @@ def test_mamba1s_forked_scan_holds_no_more_than_its_packed_row(bound, depth):
 
 
 @pytest.mark.parametrize("counter", ["sm80", "sm90"], ids=["an A100's routes", "an H100's routes"])
-@pytest.mark.parametrize("depth", [1, 3], ids=["a state and its questions", "a chain three deep"])
 @pytest.mark.parametrize("documents", [6, 173], ids=["the windows' own", "a loose bound"])
 @pytest.mark.parametrize("layer", ["gated delta net", "SSD"])
-def test_a_forked_recurrence_on_a_gpu_costs_its_packed_row(layer, documents, depth, counter):
+def test_a_forked_recurrence_on_a_gpu_costs_its_packed_row(layer, documents, counter):
     """A forked call's recurrence (`forked_scan`) on a GPU's routes (the template's documents laid as its
     packed row, varlen) costs, in its gradient's temporaries and FLOPs, at most twice what its packed row
     costs laid one chunk longer a document, beside its table of stored finals and their cotangents, fp32, an
-    operation an element, whatever its depth: compiled with no device, every launch at the work it states
-    (`_compiled_cost`). The GPU's walk in place, each document taken up mid-chunk as the portable walk takes
-    it, is row 5353's remaining half."""
-    call, layout, operands, chunk, stored = _recurrence_call(layer, FORKED_LENGTH, documents, depth)
-    temporaries, flops = _compiled_cost(call, layout, operands, counter)
-    packed, packed_layout, packed_operands, _, _ = _recurrence_call(layer, FORKED_LENGTH + documents * chunk,
-                                                                    documents)
-    bound, work = _compiled_cost(packed, packed_layout, packed_operands, counter)
-    assert temporaries <= 2 * bound + 4 * 4 * stored, (temporaries, bound, flops, work, stored)
-    assert flops <= 2 * work + 4 * stored, (temporaries, bound, flops, work, stored)
+    operation an element, whatever its depth (a state and its questions, a chain three deep): compiled with
+    no device, every launch at the work it states (`_compiled_cost`), the packed row's compiled once for
+    both. The GPU's walk in place, each document taken up mid-chunk as the portable walk takes it, is row
+    5353's remaining half."""
+    bound = work = None
+    for depth in (1, 3):
+        call, layout, operands, chunk, stored = _recurrence_call(layer, FORKED_LENGTH, documents, depth)
+        temporaries, flops = _compiled_cost(call, layout, operands, counter)
+        if bound is None:
+            packed, packed_layout, packed_operands, _, _ = _recurrence_call(
+                layer, FORKED_LENGTH + documents * chunk, documents)
+            bound, work = _compiled_cost(packed, packed_layout, packed_operands, counter)
+        assert temporaries <= 2 * bound + 4 * 4 * stored, (depth, temporaries, bound, flops, work, stored)
+        assert flops <= 2 * work + 4 * stored, (depth, temporaries, bound, flops, work, stored)
 
 
 def test_a_forked_conv_reads_each_documents_real_tokens_past_its_holes():
