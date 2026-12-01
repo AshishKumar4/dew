@@ -21,7 +21,7 @@ from dew.distributed.batches import shard_batch
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.options import program
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, rounding_alone
 from dew.objectives.base import Objective, Ratio
 from dew.objectives.lm import LMObjective
 from dew.optim import AdamW, OptimConfig, ParamGroup
@@ -292,9 +292,10 @@ def test_a_scanned_step_updating_in_its_backward_trains_as_a_layer_at_a_time(opt
     # No average beside them: an EMA two steps old is its draw's, whose rounding both arms share.
     initial = initials(plain, optimizer, ema=None)
     one_stage = MeshSpec(fsdp=2)
-    updating = stepped(scanned, optimizer, one_stage, 2, initial, ema=None)
-    # The steps a layer at a time (`unrolled`), the plain loop's.
-    whole = unrolled(stepped(plain, optimizer, one_stage, 2, initial, ema=None))
+    # Hold the arithmetic fixed while changing where the step updates. CPU fusion
+    # may still combine operations, but cannot contract marked products into adds.
+    updating = rounding_alone()(stepped(scanned, optimizer, one_stage, 2, initial, ema=None))
+    whole = rounding_alone()(unrolled(stepped(plain, optimizer, one_stage, 2, initial, ema=None)))
     truth = unrolled(stepped(plain, optimizer, MeshSpec(), 1, initial, exact=True, ema=None))
     assert_as_exact(updating, whole, draw, "a scanned step updating in its backward", seeds=PLANNED_SEEDS,
                     truth_fn=truth)
@@ -640,8 +641,7 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
     def stepped(*, scan: bool, exact: bool = False):
         # Its stack scanned or a layer at a time, compiled and stepped under that choice (`stacked_as`); the
         # float64 truth as given, each other arm one of Dew's own programs, which the gate compiles beside the
-        # other as it compiles its own arms (`dew_programs`: without XLA:CPU's fusions, which JAX 0.12.1's
-        # rounds apart in each program; train 1533).
+        # other under the same CPU compiler options (`dew_programs`).
         compiled = []
 
         @(as_given if exact else dew_programs)

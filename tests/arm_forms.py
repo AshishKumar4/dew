@@ -160,32 +160,19 @@ check 1 between the two across PARITY by host; without the fusions the verdicts 
 of different instruction sets, though the bits still part with the host (docs/performance.md, "The
 SSD kernel's host check 1 without YNNPACK"); and XLA:CPU's fusion choices are not Dew's (rows 4520, 4522).
 The empty list, not the documented `-individual_dot`, because compiler options take no such spelling and
-that one leaves a scan's reductions fused. The switch takes it beside WITHOUT_FUSION; the census (`CENSUS`)
-compiles without either (`switched_off`)."""
-
-
-WITHOUT_FUSION = {"xla_disable_hlo_passes": "fusion"}
-"""XLA:CPU's compiler options with its instruction fusion off (the `fusion` pass): from JAX 0.12.1 it rounds
-one computation differently in each program it fuses it into (a square summed into its reduction or apart),
-so two Dew paths compiled apart part by an ulp a draw, and a paired check's ratio, its typical draw's 1.00,
-read tails a draw apart: test_in_backward's scanned step against its unrolled one was Inconclusive at 1280
-seeds (train 1533). Its fusions are XLA:CPU's choices, not Dew's, as YNNPACK's are (`WITHOUT_YNN`); each
-operation left unfused runs as a fusion of its own (XLA:CPU's fusion wrapper), so a program's count of
-fusions does not say whether this held. The census (`CENSUS`) compiles without it (`switched_off`)."""
+that one leaves a scan's reductions fused. The census (`CENSUS`) leaves YNNPACK enabled (`switched_off`)."""
 
 
 def switched_off() -> dict:
-    """WITHOUT_YNN and WITHOUT_FUSION, or none under the census (`CENSUS`), read when the gate compiles: each
+    """WITHOUT_YNN, or none under the census (`CENSUS`), read when the gate compiles: each
     but an option the run's own XLA_FLAGS names (`dew._devices.run_flag`, which Dew's policy setting there,
     `import dew`'s, is none of), as Dew's compile seam takes it (`options.compiler_options`), so an arm the
     gate compiles and an arm of Dew's own programs (`dew_programs`) compile with the same options."""
     from dew._devices import run_flag
-    from dew.nn.kernels.options import merged
 
     if os.environ.get(CENSUS):
         return {}
-    switch = merged(WITHOUT_YNN, WITHOUT_FUSION)
-    return {name: value for name, value in switch.items() if run_flag(name) is None}
+    return {name: value for name, value in WITHOUT_YNN.items() if run_flag(name) is None}
 
 
 def without_ynn(fn, **jit_options):

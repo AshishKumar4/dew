@@ -241,7 +241,7 @@ def stepped(model, optimizer, mesh: MeshSpec, devices: int, initial, *, variable
     once for every draw, returning the variables, optimizer state and EMA as a checkpoint holds them,
     every layer its own (`StageLocal.saved`). `exact` runs in float64 from the state widened, under the
     caller's float64, as given; else an arm of Dew's own programs (`dew_programs`), which the gate compiles
-    beside another as it compiles its own arms (without XLA:CPU's fusions). With `per_step`, each step's
+    beside another under the same CPU compiler options. With `per_step`, each step's
     loss (`losses`) and the optimizer state each step leaves (`moments`: an Adam step's first moment holds
     its gradient), so a run is held step by step, not by its end alone."""
     built = []
