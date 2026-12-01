@@ -148,7 +148,7 @@ def _fit_streamed[A: tuple](family: mosaic.Family, limit: int | None, reduced: i
 
 
 def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
-                  head: int, reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
+                  head: int | None, reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
                   target: generation.GpuTarget | None = None, keys: int | None = None) -> FusedStaging:
     """Resolve the fused launch's staging plan once against `target`'s `shared_limit` (defaulting to
     `generation.gpu_target()`): double-buffered chunked dQ add stage when all active streamed statistics
@@ -515,10 +515,8 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         pair_first = family.program_index("k_tiles") * pair
         reaches = [program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
                    for index in range(consumers)]
-        # Where every consumer walks every streamed tile (its walk common, as its cost states it), an empty
-        # reach takes no part (`_streamed`): a spans block map's `[0, 0)` added masked steps no query reads.
-        # A full or causal call's reaches end at one static last tile, an empty one's there too, so its
-        # bounds are the same either way and keep that static end.
+        # Where every consumer walks every streamed tile, a spans map's empty reach takes no part (a full or
+        # causal call's reaches end at one static tile, so their bounds hold it either way): `_streamed`.
         streamed = _streamed(reaches, walked=(family.walks_streamed or shared) and spans is not None)
         kv_views = functools.partial(_kv_views, family, (k_ref, v_ref), (row, key_head), pair_first,
                                      (block_k, width))
