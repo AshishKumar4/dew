@@ -294,16 +294,22 @@ def test_a_pytest_a_signal_ends_keeps_its_whole_output_and_its_native_stacks(ci,
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     interpreter(tmp_path, "3.12")
     written(tmp_path, {"test_any.py": "import os\n\n\ndef test_aborts():\n    print('before the abort')\n"
+                                      "    os.write(2, b'F1201 a native library: the reason it aborts\\n')\n"
                                       "    os.abort()\n"})
     ci.task("3.12", ["tests/test_any.py"], "", tmp_path / "aborted.json", 30.0, cache="off")
     [aborted] = json.loads((tmp_path / "aborted.json").read_text())["rows"]
     assert (aborted["exitCode"], aborted.get("signal")) == (1, 6)
     [kept] = aborted["artifacts"]
     record = (tmp_path / "artifacts" / kept).read_text()
-    # pytest's own output whole (its capture of the test's prints dies with the process): its Python stacks,
-    # then every signalled process's native stacks, read from outside it.
+    # pytest's own output whole: its Python stacks, then every signalled process's native stacks, read from
+    # outside it.
     assert "Fatal Python error: Aborted" in record and "test_any.py" in record
-    assert "ended by signal 6" in record.split("== native stacks", 1)[1]
+    natives = record.split("== native stacks", 1)[1]
+    assert "ended by signal 6" in natives
+    # What the test wrote to its stdout and stderr, which pytest's fd capture held in files its death removes:
+    # read through /proc while the handler held the process, a native library's fatal message among it (train
+    # 1583, 2026-12-01: an XLA worker's abort left faulthandler's stacks alone).
+    assert "before the abort" in natives and "F1201 a native library: the reason it aborts" in natives
     assert not list(scratch.glob("dew-capture-*"))
     # The row says its capture was armed and the stacks were read: what the land queue publishes a red that
     # does not repeat on (bible §88).
