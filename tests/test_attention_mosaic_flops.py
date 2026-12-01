@@ -68,6 +68,14 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
     walked = sum(block * block for first_q in range(0, padded, block) for first_k in range(0, keys, block)
                  if not causal or first_k < first_q + block)
     issued = 2 * rows * heads * walked * (width + width)
+    # The fused backward's two consumers share each query tile's dQ (`attention_mosaic_program.dq_shared`):
+    # each walks every query tile either key tile of its program reaches, a tile its own keys do not reach
+    # computed whole and masked, as FlashAttention 3's two warpgroups over one key block do.
+    reached = [{first_q for first_q in range(0, padded, block) if not causal or first_k < first_q + block}
+               for first_k in range(0, keys, block)]
+    paired = sum(consumers * len(set().union(*reached[first:first + consumers])) * block * block
+                 for first in range(0, len(reached), consumers))
+    shared = 2 * rows * heads * paired * (width + width)
 
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
 
@@ -104,7 +112,8 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
     assert blocked == (whole[0], whole[1] + product)
     with _pinned(*pins):
         assert _counted(trained, query, key, key) == (forward, issued + product)
-        assert _counted(backward, query, key, key, query, residuals) == (2 * forward, 2 * issued + product)
+        assert _counted(backward, query, key, key, query, residuals) == (2 * forward,
+                                                                         2 * shared + shared // 2)
 
 
 def test_a_common_walk_states_every_tile_each_holder_walks():
@@ -176,13 +185,13 @@ def test_an_fp32_forwards_launch_states_its_logical_calls_walk_and_model():
 
 @pytest.mark.parametrize(("generation_name", "pinned", "added"), [
     ("sm100", "placed", 1),
-    ("sm90", attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA), 2)],
-    ids=["b200-placed", "h100"])
+    ("sm90", attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA), 1)],
+    ids=["b200-placed", "h100-dq-shared"])
 def test_a_fused_backwards_reduced_dq_grows_with_the_tiles_its_walk_takes(generation_name, pinned, added):
     """The fused backward's dQ added by TMA reductions: its launch's reduced bytes (`Work.bulk_reductions`,
     counted from its kernel's emission) one fp32 tile of 64 queries a walked step a key block of 128 (a
-    B200's placed walk's one block a program, its reducer warps' adds; an H100's two consumers each its own
-    64 keys'), over a full call of 256 and of 512 tokens, four heads 64 wide (each its own
+    B200's placed walk's one block a program, its reducer warps' adds; an H100's two consumers each its
+    column share, `dq_shared`), over a full call of 256 and of 512 tokens, four heads 64 wide (each its own
     keys, so dK and dV are stored, not added): the bytes grow with the tiles the walk takes (row 14303: the
     placed reducer's loop counted its adds once a program, whatever its walk took)."""
     from test_attention_placed import KEYS_TILES
