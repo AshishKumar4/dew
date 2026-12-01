@@ -1714,22 +1714,26 @@ def anchored_step(spec: Forward, carry: Carry, keys: Keys) -> Carry:
     def split(held: Scaled | None) -> Carry:
         parts, rest, own_tile, anchor = _split_tile(keys, taken, value.dtype, arg, multiplier, held,
                                                     spec.reach)
+        # The tile's fp32 weights' sum and its other keys' narrowed weights' sum taken before its products,
+        # so neither the weights nor their narrowed copies widened back hold registers through them: taken
+        # after, an H100's 64 x 128 training forward at width 128 held 74 widened weights at its peak of
+        # 233 and spilled 12 bytes (row 14325).
         if held is None:
+            total, others = state.total + p.sum(axis=-1), others_total + rest()
             accumulate = keys.accumulate
             acc = (accumulate(state.acc, None, parts, value) if accumulate is not None
                    else state.acc + in_units(spec, summed_products(parts, value, keys.dot)))
-            return (Partial(acc, state.m, state.total + p.sum(axis=-1), scale), anchor, own + own_tile,
-                    others_total + rest())
+            return Partial(acc, state.m, total, scale), anchor, own + own_tile, others
         drop = held.drop
+        total = power2(state.total, drop) + power2(p.sum(axis=-1), -held.exponent, reach=TWO_FACTOR_REACH)
+        others = power2(others_total, drop) + rest()
         if keys.accumulate is None:
             acc = power2(state.acc, expand(drop, state.acc)) + in_units(spec, summed_products(parts, value,
                                                                                       keys.dot))
         else:
             rescale = Taken(keys.coords, None, held)
             acc = keys.accumulate(state.acc, rescale, parts, value)
-        total = power2(state.total, drop) + power2(p.sum(axis=-1), -held.exponent, reach=TWO_FACTOR_REACH)
-        return (Partial(acc, state.m, total, scale), anchor, power2(own, drop) + own_tile,
-                power2(others_total, drop) + rest())
+        return Partial(acc, state.m, total, scale), anchor, power2(own, drop) + own_tile, others
 
     raised = raised_weights(spec, keys.logits, lambda: state.m, keys.coords)
     return scaled_step(state, scale, split, raised=raised, branched=keys.accumulate is None)
