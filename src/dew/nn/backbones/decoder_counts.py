@@ -62,8 +62,9 @@ def _root_flops(decoder: CausalTransformer, lengths, depth_counter) -> float:
     if hc is not None and decoder.streams_end_stack and hc.head in ('weighted', 'gated'):
         count += stream_head(hc, decoder.emb_features, decoder.norm_eps, parent=None).model_flops(lengths)
     if decoder.attention_residuals is not None:
-        sources = decoder.attention_residuals.blocks(decoder.num_layers) + 1
-        count += depth_counter(DepthAttention(decoder.emb_features, parent=None), lengths, sources)
+        read = decoder.attention_residuals.output_read(decoder.emb_features, decoder.norm_eps,
+                                                       decoder.num_layers, parent=None)
+        count += depth_counter(read, lengths, read.sources)
     # The gated norms outside the layers (`NormSpec.gate_rank`): the embedding's once, at the lookup's
     # width where it norms the lookup, and the final one's each time a call runs it (`final_norm_runs`).
     lookup = decoder.embedding_features if decoder.embedding_norm_reads == 'lookup' else None

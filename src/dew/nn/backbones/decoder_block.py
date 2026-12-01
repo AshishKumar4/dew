@@ -23,7 +23,7 @@ from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
 
 from ..activations import GatedActivation, gated_product
-from ..attention_residuals import DepthAttention, ResidualSite, sources
+from ..attention_residuals import DepthAttention, ResidualSite, closed, sources
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
 from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
@@ -144,12 +144,15 @@ def decoder_norm(kind: Literal['rms', 'layer'], *, epsilon: float | None,
     (`RMSNorm.epsilon`); a layer norm states its own. `weight_dtype_reads` gives an RMS norm's output its
     weight's dtype where no `dtype` is set (`RMSNorm.weight_dtype_reads`)."""
 
-    def build(*, name: str) -> nn.Module:
-        # A site's own name, a plain string (`NormSite`'s value): the module's path holds no enum.
+    def build(*, name: str, spec_of: str | None = None) -> nn.Module:
+        # A site's own name, a plain string (`NormSite`'s value): the module's path holds no enum. A norm
+        # built as another site's (`spec_of`: a mixer site's own input norm, its layer's input norm's) takes
+        # that site's spec and gate under its own name.
         name = str(name)
-        spec = (specs or {}).get(name, NormSpec())
+        site = name if spec_of is None else str(spec_of)
+        spec = (specs or {}).get(site, NormSpec())
         eps = epsilon if spec.eps is None else spec.eps
-        gated = norm_gated(spec, name, routed)
+        gated = norm_gated(spec, site, routed)
         if kind == 'rms':
             norm = functools.partial(
                 RMSNorm, epsilon=eps, scale_offset=scale_offset if spec.offset is None else spec.offset,
@@ -702,7 +705,8 @@ class _Streams(NamedTuple):
 
 class _Depth(NamedTuple):
     """Kimi K3's depth state inside a block: the block slots `[B, S, blocks, D]`,
-    the partial sum `[B, S, D]` and how many slots are finished.
+    the partial sum `[B, S, D]` and how many slots are finished; and the query
+    site's read where the feed-forward reads it (`ResidualSite.query_fed`).
 
     `finished` is a Python int, static per layer (`ResidualSite.finished`), so
     a `_Depth` lives only inside one block's forward and never crosses a jax
@@ -711,6 +715,7 @@ class _Depth(NamedTuple):
     blocks: jax.Array
     partial: jax.Array
     finished: int
+    query: jax.Array | None = None
 
 
 _BlockState = _Plain | _Streams | _Depth
@@ -820,8 +825,8 @@ class DecoderBlock(nn.Module):
             site = HyperConnection(self.hyper_connections, self.emb_features, parent=None)
             count += (1 + (self.feedforward is not None)) * site.mixing_flops(lengths)
         if self.residual_site is not None:
-            count += DepthAttention(self.emb_features, parent=None).depth_parameter_flops(
-                lengths, self.residual_sources)
+            count += DepthAttention(self.emb_features, rectified=self.residual_site.rectified,
+                                    parent=None).value_flops(lengths, self.residual_sources)
         return count
 
     @nn.nowrap
@@ -831,11 +836,17 @@ class DecoderBlock(nn.Module):
 
     @property
     def residual_sources(self) -> int:
+        """The sources the layer's depth reads mix, summed over its reads: its attention's, once a site
+        under `depth_sites`, unless it takes the partial as it is, and its feed-forward's own unless the
+        feed-forward reads the query's read (`ResidualSite.query_fed`)."""
         site = self.residual_site
         if site is None:
             return 0
-        sources = site.finished + 1 if site.finished else 0
-        return sources + (site.finished + site.opens + 1 if self.feedforward is not None else 0)
+        mixer = self.mixer(parent=None) if self.depth_sites else None
+        reads = len(mixer.input_sites) if isinstance(mixer, InputSites) else 1
+        attention = 0 if site.reads_alone() else reads * site.attention_sources
+        return attention + (site.feedforward_sources if self.feedforward is not None
+                            and not site.query_fed else 0)
 
     @nn.nowrap
     def projections(self) -> dict[str, tuple[int, int]]:
@@ -869,6 +880,12 @@ class DecoderBlock(nn.Module):
                 count += counter(factory(parent=None), lengths)
         count += sum(projection_flops(lengths, *shape) for shape in self.projections().values())
         count += gate_flops(self.norms, self._built_norms(), self.emb_features, lengths, routed=self.routed)
+        if self.depth_sites and self.residual_site is not None and NormSite.INPUT in self._built_norms():
+            # Each mixer site past the first norms its own read as the input norm does, its gate among it.
+            mixer = self.mixer(parent=None)
+            later = len(mixer.input_sites) - 1 if isinstance(mixer, InputSites) else 0
+            count += later * gate_flops(self.norms, (NormSite.INPUT,), self.emb_features, lengths,
+                                        routed=self.routed)
         if self.laurel_rank is not None:
             count += LaurelBlock(self.emb_features, self.laurel_rank, parent=None).model_flops(lengths)
         if self.altup is not None:
@@ -1059,18 +1076,25 @@ class DecoderBlock(nn.Module):
                 "attention residuals run Kimi K3's block, a plain pre-norm block whose "
                 "residual is the depth mixture: no output norms, layer scalar, parallel "
                 "branch, altup, laurel, per-layer inputs, hyper-connections or residual multiplier")
-        site = functools.partial(DepthAttention, emb_features=self.emb_features,
-                                 norm_eps=self._stated_eps('attention residuals'),
+        eps = self._stated_eps('attention residuals')
+        if residual_site.windowed and eps is not None and eps <= 0:
+            raise ValueError(f"a window's unfilled slots are zero, which a read takes at unit RMS: its "
+                             f"epsilon is positive, got {eps} (none positive makes them NaN)")
+        site = functools.partial(DepthAttention, emb_features=self.emb_features, norm_eps=eps,
                                  normalize_values=residual_site.normalize_values,
-                                 scaled=residual_site.scaled, gained=residual_site.gained)
-        self.attention_res = site(name='attention_res')
+                                 scaled=residual_site.scaled, gained=residual_site.gained,
+                                 rectified=residual_site.rectified)
+        self.attention_res = site(name='attention_res', sources=residual_site.attention_sources)
         if self.depth_sites:
             # The first site's query and norm the layer's own (`attention_res`, `input_layernorm`).
             later = self._mixer_sites()[1:]
-            self.site_reads = {name: site(name=f'attention_res_{name}') for name in later}
-            self.site_norms = {name: norm(name=f'{NormSite.INPUT}_{name}') for name in later}
-        if self.feedforward is not None:
-            self.mlp_res = site(name='mlp_res')
+            self.site_reads = {name: site(name=f'attention_res_{name}',
+                                          sources=residual_site.attention_sources) for name in later}
+            # Each a norm as the layer's input norm is (its spec, its gate), under a name of its own.
+            self.site_norms = {name: norm(name=f'{NormSite.INPUT}_{name}', spec_of=NormSite.INPUT)
+                               for name in later}
+        if self.feedforward is not None and not residual_site.query_fed:
+            self.mlp_res = site(name='mlp_res', sources=residual_site.feedforward_sources)
 
     @nn.nowrap
     def _cross_pass_merges(self, spec: CrossPass) -> dict[str, CrossPassMerge]:
@@ -1087,11 +1111,12 @@ class DecoderBlock(nn.Module):
 
     def projection_groups(self) -> tuple[ProjectionGroup, ...]:
         """The packed groups its mixer and its feed-forward declare (`ProjectionSites`). A mixer whose
-        sites read inputs of their own in a looped pass (`cross_pass`) declares its group only where its
-        tree holds it packed already, so a server packs none anew (each later pass would run the packed
-        product once a site, `ProjectionGroup.apart`) and a packed tree still unpacks and reloads."""
+        sites read inputs of their own, in a looped pass (`cross_pass`) or each from the depth state
+        (`depth_sites`), declares its group only where its tree holds it packed already, so a server packs
+        none anew (each site would run the packed product, `ProjectionGroup.apart`) and a packed tree still
+        unpacks and reloads."""
         mixer = declared_groups(self.self_attn)
-        if self.cross_pass is not None and len(self._mixer_sites()) > 1:
+        if (self.cross_pass is not None or self.depth_sites) and len(self._mixer_sites()) > 1:
             held = self.self_attn.variables.get('params', {})
             mixer = tuple(group for group in mixer if group.packed in held)
         return (*mixer, *declared_groups(*([self.mlp] if self.feedforward is not None else [])))
@@ -1310,7 +1335,9 @@ class DecoderBlock(nn.Module):
             return state._replace(streams=constrain(streams, STREAMS))
 
         def mixture(partial):
-            if not state.finished:
+            # As the layer's attention reads the state (`ResidualSite.reads_alone`).
+            assert self.residual_site is not None
+            if self.residual_site.reads_alone():
                 return partial
             return self.attention_res(sources(state.blocks, state.finished, partial))
         return state._replace(partial=cross(state.partial, context, read=mixture))
@@ -1423,6 +1450,11 @@ class DecoderBlock(nn.Module):
                     mapped.read(by, state.streams), (post, comb))
         site_spec = self.residual_site
         assert site_spec is not None
+        if site == "mlp" and site_spec.query_fed:
+            # DCA's feed-forward reads the query's read and the attention output it added (Fig. 4's `Add &
+            # Norm`, its norm the block's own feed-forward input norm).
+            assert state.query is not None
+            return state, state.query + state.partial, None
         if site == "mlp":
             return state, self.mlp_res(sources(state.blocks, state.finished, state.partial)), None
         # The attention reads the mixture of the blocks finished before this
@@ -1431,7 +1463,7 @@ class DecoderBlock(nn.Module):
         # modeling_kimi_linear.py:973-1046).
         readers = {self._mixer_sites()[0]: self.attention_res,
                    **(self.site_reads if self.depth_sites else {})}
-        if not state.finished:
+        if site_spec.reads_alone():
             if self.is_initializing():
                 # Layer 0 carries the site like every layer and never reads it
                 # (the reference skips it on an empty block list, :987-993); the
@@ -1444,11 +1476,13 @@ class DecoderBlock(nn.Module):
             reads = {name: reader(held) for name, reader in readers.items()}
         # Each site's read under `depth_sites` (Inkling 2's full layers), else the one every site takes.
         read = reads if self.depth_sites else next(iter(reads.values()))
+        if site_spec.query_fed:
+            state = state._replace(query=next(iter(reads.values())))
         if site_spec.opens:
             # A layer that opens a block closes the partial it received into
-            # the next slot, and its attention output starts the new partial.
-            state = _Depth(state.blocks.at[:, :, state.finished].set(state.partial), state.partial,
-                           state.finished + 1)
+            # the next slot (or a window, `closed`), and its attention output starts the new partial.
+            state = state._replace(blocks=closed(state.blocks, state.partial, site_spec),
+                                   finished=state.finished + (not site_spec.windowed))
         return state, read, None
 
     def _ngpt_rates(self, ngpt: NGPT):

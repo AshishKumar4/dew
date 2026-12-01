@@ -17,11 +17,13 @@ from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
-    as_stepped,
     attending,
     compiled_apply,
     decode_steps,
+    decode_with,
+    ids_beside,
     model_draw,
+    prefixes_forward,
     with_logit_cotangent,
 )
 from reference_error import assert_as_exact, equations, with_gradients
@@ -386,22 +388,13 @@ def test_a_loop_passing_messages_decodes_as_it_prefills():
     (132 s whole in train 1180's CI, row 11793)."""
     looped = decoder("hybrid", steps=3)
     draw = gated_draw(looped, salt=0xC404)
-    made, step = decode_steps(looped)
+    steps = decode_steps(looped)
 
-    def decoded(variables, ids, prompt=4):
-        logits, cache = step(variables, made(variables, ids.shape[0]), ids[:, :prompt])
-        steps = [logits]
-        for position in range(prompt, ids.shape[1]):
-            logits, cache = step(variables, cache, ids[:, position:position + 1])
-            steps.append(logits)
-        return jnp.concatenate(steps, axis=1)
+    def decoded(variables, ids):
+        return decode_with(steps, variables, ids[:, :4], ids[:, 4:], prefilled=True)
 
-    def passes(model):
-        forward = jax.jit(model.apply)
-        return lambda variables, ids: as_stepped(lambda held: forward(variables, held), ids, 4)
-
-    assert_as_exact(decoded, passes(looped), draw, "decode", seeds=SEEDS["decode"],
-                    truth_fn=passes(looped.clone(dtype=jnp.float64)))
+    assert_as_exact(decoded, prefixes_forward(looped, 4), draw, "decode", seeds=SEEDS["decode"],
+                    truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), 4))
 
 
 @attending("reference")
@@ -540,13 +533,10 @@ def test_a_loaded_decoder_gains_messages_that_leave_it_as_it_was_and_train_fresh
     for (path, held), (_, was) in zip(jax.tree_util.tree_leaves_with_path(kept), loaded, strict=True):
         np.testing.assert_array_equal(np.asarray(held), np.asarray(was), err_msg=jax.tree_util.keystr(path))
 
-    def draw(seed):
-        ids = jax.random.randint(jax.random.key(seed), (2, 8), 0, source.model.vocab_size)
-        return looped.variables, ids
-
     def plain(dtype):
         return jax.jit(lambda _, ids: source.model.clone(dtype=dtype).apply(source.variables, ids))
 
+    draw = ids_beside(looped.variables, source.model.vocab_size)
     assert_as_exact(jax.jit(looped.model.apply), plain(jnp.float32), draw, "a loaded decoder retrofitted",
                     seeds=SEEDS["retrofitted"], truth_fn=plain(jnp.float64))
     with pytest.raises(ValueError):
