@@ -1345,8 +1345,9 @@ class _Counting:
                 counter, start, stop, bound = ranged
                 inputs[len(consts) + counter] = ranges.Place(at, start, stop, parity, consulted=consulted)
                 inputs[len(consts) + bound] = stop
-            trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops) + 1, lanes=self.lanes,
-                              hoisted=self.hoisted, sites=self.sites, guaranteed=self.guaranteed,
+            trial = _Counting(self.places, self.shared, self.scope, loops=len(self.loops) + 1,
+                              lanes=self.lanes, hoisted=self.hoisted, sites=self.sites,
+                              guaranteed=self.guaranteed,
                               issuing=self.issuing, around=self.around)
             trial.handing = handing
             trial.run(body, inputs, static=static)
