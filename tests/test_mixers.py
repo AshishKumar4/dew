@@ -803,7 +803,8 @@ def test_a_cross_attention_feed_forward_keeps_its_rungs_where_the_trunk_has_none
     """A decoder with no trunk MLP, Mamba-2's layout, marks its gated cross-attention's feed-forward
     (`marked_residuals`), and its climb from 'minimal', restored from its record, recomputes that
     feed-forward's outputs by degrees: it keeps all three of its projections' outputs, then its down
-    projection's alone, recomputing its gate and up projections, then none of them, the ladder's top."""
+    projection's alone, recomputing its gate and up projections, then none of them, the ladder's top. A
+    record of a rung an earlier ladder climbed to that keeps none of them is the top too."""
     fields, overrides = KIND_FIELDS["mamba2"]
     model = tiny(mixer=mixers.build("mamba2", **fields), max_seq_len=64, mlp_features=0,
                  cross_attention=CrossAttention(layer_ids=(0,), context_length=4, context_features=16,
@@ -815,6 +816,10 @@ def test_a_cross_attention_feed_forward_keeps_its_rungs_where_the_trunk_has_none
         climbed.append(stronger)
     kept = [frozenset(rung.remat.save) & outputs for rung in climbed]
     assert kept == [outputs, {Residual.DOWN_PROJ}, frozenset()], kept
+    # A record of the rung an earlier ladder climbed to ('save_dot_except_mlp', `RETIRED_RUNGS`), which keeps
+    # none of them, restores as itself and climbs no further: 'full' keeps what it keeps.
+    retired = model.restore_recompute("save_dot_except_mlp")
+    assert frozenset(retired.remat.save) & outputs == frozenset() and retired.recompute_more() is None
 
 
 def one_tap(kind):
