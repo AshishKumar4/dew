@@ -1074,6 +1074,48 @@ def streams_operands(family: mosaic.Family) -> bool:
     return any(role.name == "producer" for role in family.roles(1).roles)
 
 
+def staged_parts(dtype) -> int:
+    """The parts each of a fused step's left operands stages: fp16's two at a running scale
+    (`algebra.running_parts`), another 16-bit dtype's one."""
+    return 2 if jnp.dtype(dtype) == jnp.dtype(jnp.float16) else 1
+
+
+def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype) -> bool:
+    """Whether a fused launch's consumers share each query tile's dQ by its columns
+    (`attention_mosaic_fused.DqShare`): each its `width / consumers` of them over every consumer's keys,
+    their score cotangents staged into one tile they exchange (`mosaic.Exchange`), each adding its share
+    through its own stage, so a query tile's dQ is reduced once a program, not once a consumer
+    (FlashAttention 3's two MMA warpgroups over one 128-key block, hopper's
+    mainloop_bwd_sm90_tma_gmma_ws.hpp at AtomLayoutMdQ 1: dS shared at a named barrier, each warpgroup a
+    column half of dQ over the block's keys). Queries first, each consumer its own keys
+    (`BackwardTiles.queries_first`, no `shared_keys`), on a producer's layout whose adds are reductions
+    from a stage, at one part a staged tile (`staged_parts`: fp16's running scales are each consumer's
+    own), each consumer's keys and its share of the columns whole tiles of the swizzle they stage at
+    (`shared_swizzle`), which the products read sliced. An H100's fused dK/dV at width 128 reduced 17.99
+    GB of dQ where FlashAttention 3's reduced 9.26, at the same L2 reduction rate (73.7 and 71.9 sectors a
+    nanosecond), and ran 1.90 times its time (M-NA-28-gh200; M-NA-66: 0.558G reduced sectors, 53% of L2's
+    peak, in 6.95 ms, row 5272)."""
+    consumers = config.consumers
+    if (consumers < 2 or not config.queries_first or config.shared_keys
+            or not (family.adds_through_shared and streams_operands(family))
+            or staged_parts(dtype) > 1 or width % consumers):
+        return False
+    columns = swizzling.swizzle_columns(dtype, shared_swizzle(config, width, dtype))
+    return (width // consumers) % columns == 0 and config.block_k % columns == 0
+
+
+def shared_swizzle(config: "BackwardTiles", width: int, dtype) -> int:
+    """The swizzle a fused launch whose consumers share dQ by its columns (`dq_shared`) stages its keys, its
+    score cotangents' tile and, where its products read both operands from shared memory, its queries at:
+    the widest whose row divides a consumer's share of the columns (`swizzling.swizzle_for`: a warpgroup MMA
+    reads both its shared operands at one swizzle, dQ's product the cotangents' tile beside the keys sliced
+    at the share, dK's the tile's own columns beside the queries, the logits' the queries beside the keys;
+    width 128's two shares of 64 at 128 bytes, width 64's of 32 at 64), no wider than the keys' own
+    (`transposed_swizzles`)."""
+    keys = transposed_swizzles(config, "keys").get("keys", swizzling.SWIZZLE_BYTES)
+    return min(keys, swizzling.swizzle_for(dtype, width // config.consumers))
+
+
 def score_stream(index: int) -> str:
     """The stream score-hook parameter `index` rides (`score_streams`)."""
     return f"score{index}"

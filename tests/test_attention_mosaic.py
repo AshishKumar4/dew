@@ -93,13 +93,14 @@ _INTERPRETED = contextvars.ContextVar("interpreted_on", default="sm90")
 FED = {"dkv_family": "wgmma.fed", "dkv_consumers": 2}
 """The dK/dV launch on an H100's layout whose consumers feed their rings, its two consumers splitting each
 slot's queries (`attention_mosaic_program.split_queries`), as the derivation takes it."""
-BACKWARD_FORMS = ("default", "fused", "fused-keys-first", "fused-shared-keys", "accurate")
+BACKWARD_FORMS = ("default", "fused", "fused-shared-dq", "fused-keys-first", "fused-shared-keys", "accurate")
 """The backward's forms (`_backward_form`): the fast in two launches and in one each way, and the
 accurate."""
-WGMMA_FORMS = ("fused", "fused-keys-first", "fused-shared-keys")
+WGMMA_FORMS = ("fused", "fused-shared-dq", "fused-keys-first", "fused-shared-keys")
 """The backward's forms on an H100's layouts alone: its one launch, whose tile of the call forms an A100's
 registers hold at no extent (64 x 64 holds 258 a thread, 32 x 128 in two column halves 258, et-a100bwd2),
-and `FED`'s fed consumers and its shared keys, which an A100's mma.sync, one warpgroup, takes none of."""
+its two consumers sharing each tile's dQ by its columns, and `FED`'s fed consumers and its shared keys,
+which an A100's mma.sync, one warpgroup, takes none of."""
 HOOKED_FORMS = ("default", "accurate")
 """The forms every hooked call takes: its fast form's one launch takes a hook of no parameters, an initial
 state or a draw alone."""
@@ -122,7 +123,9 @@ def _backward_form(form: str) -> tuple[bool, attention_mosaic.BackwardTiles | No
     beside a producer and the keys-first dK/dV launch two consumers sharing a key block (`FED`), the
     accurate form's at its derivation's tiles (None) or its sums in two column halves where it is
     `accurate-halves` (a width split's, `BackwardTiles.columns`); or the fast form's one launch (`fused`),
-    queries first on the dQ launch's layout, or keys first on `FED`'s (`fused-keys-first`), each consumer
+    queries first on the dQ launch's layout, there two consumers sharing each tile's dQ by its columns over
+    both's keys (`fused-shared-dq`, `attention_mosaic_program.dq_shared`), or keys first on `FED`'s
+    (`fused-keys-first`), each consumer
     64 of a slot's 128 queries, or queries first over keys its two consumers share on `FED`'s layout
     (`fused-shared-keys`); or the fast form at its derivation's tiles (`derived`)."""
     family = INTERPRETED_ON[_INTERPRETED.get()]
@@ -138,6 +141,8 @@ def _backward_form(form: str) -> tuple[bool, attention_mosaic.BackwardTiles | No
         return True, attention_mosaic.BackwardTiles(64, 64, 2, 1, columns=2, family=family, narrow=True)
     if form == "fused":
         return False, attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=True, family=WGMMA)
+    if form == "fused-shared-dq":
+        return False, attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
     if form == "fused-shared-keys":
         return False, attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=FED["dkv_family"],
                                                      shared_keys=True)
