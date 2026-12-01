@@ -764,7 +764,7 @@ def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled
     while they train (`sampling_process`)."""
     scenario = SCENARIOS[name]
     samples = scenario.sampled is not None and scenario.sampled_from == "run"
-    with sampling_process() if samples else contextlib.nullcontext() as sampling:
+    with sampling_process(MODULE) if samples else contextlib.nullcontext() as sampling:
         whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path)
         if sampling is not None:
             samples_from_its_cached_programs(name, cell, whole, tmp_path, first=sampling)
