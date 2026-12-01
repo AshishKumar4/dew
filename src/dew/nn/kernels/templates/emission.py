@@ -499,9 +499,8 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
     registers a thread each at 64 x 256, read as both held); an mma.sync product's its accumulator's (row
     14187: an sm80 d128 forward's scores product read beside its accumulator); a layout cast's where its
     operand already holds the layout (`laid`: `to_layout` returns its fragments; a relayout, a
-    transposition's shuffles, holds both while it moves them); a slice's, tiles of its operand's registers
-    (`FragmentedArray.__getitem__`); a warpgroup accumulator's read its ref's own registers
-    (`wgmma_accumulator_deref`: the fragments its products wrote, handed back)."""
+    transposition's shuffles, holds both while it moves them); a warpgroup accumulator's read its ref's own
+    registers (`wgmma_accumulator_deref`: the fragments its products wrote, handed back)."""
     primitive = equation.primitive
     last = [atom for atom in equation.invars if isinstance(atom, jax_core.Var) and atom in dying]
     if primitive is gpu.wgmma_accumulator_deref_p:
@@ -511,8 +510,6 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
         # it reads that accumulator last.
         accumulator = equation.invars[0]
         return words(accumulator) if accumulator in last else 0
-    if primitive is lax.slice_p:
-        return words(equation.outvars[0]) if liveness.viewed(equation) and equation.invars[0] in last else 0
     if primitive is gpu_core.layout_cast_p:
         # A cast to the layout its operand already holds is the operand (`to_layout` returns its fragments);
         # a relayout (a transposition's shuffles) holds both while it moves them.
@@ -969,7 +966,7 @@ class _Counting:
             # Everything live here, its operands among them, held around a body it runs.
             operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
             dying = {owner(atom) for atom in operands if last.get(owner(atom)) == at} & kept
-            views.taken(equation, owner, dying)
+            views.taken(equation, owner)
             # A value its views outlive held here, none of it handed to a body or written over in place.
             freed = dying - views.backing(dying, last, at)
             self.handing, handed_words = self.handed(equation, freed, owner, words)
