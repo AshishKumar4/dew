@@ -115,7 +115,9 @@ def muon_lm(remat: str | None = None, *, seq: int = MUON_SEQ, **opts) -> Trainer
 def fitted_once(trainer: Trainer) -> None:
     """`trainer` fit one step of two of LONG_BATCH's rows cut to its objective's length, its plan made as a
     fit makes it."""
-    rows = np.asarray(LONG_BATCH["text"][:2, :trainer.objective.seq_len + 1])
+    objective = trainer.objective
+    assert isinstance(objective, LMObjective)
+    rows = np.asarray(LONG_BATCH["text"][:2, :objective.seq_len + 1])
     trainer.fit(Pipeline(Memory({"text": rows})).repeat().batch(2), steps=1)
 
 

@@ -106,7 +106,7 @@ def _through_an_edge(module: bytes) -> bytes:
 
     typed = mgpu.deserialized(module)
     with typed.context, ir.Location.unknown():
-        lines = typed.operation.get_asm(print_generic_op_form=True).splitlines()
+        lines = str(typed.operation.get_asm(print_generic_op_form=True)).splitlines()
         at = [index for index, line in enumerate(lines) if "tcgen05.commit" in line][1]
         inline = '"llvm.inline_asm"' in lines[at]
         (address,) = re.findall(r'"\w+\.\w+"\((%[\w.#]+)', lines[at])
