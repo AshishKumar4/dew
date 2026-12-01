@@ -553,7 +553,6 @@ def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
         accumulator = equation.invars[0]
         return words(accumulator) if accumulator in last else 0
     if primitive is lax.slice_p:
-        # A slice of tiles of its operand's registers (`FragmentedArray.__getitem__`), its operand read last.
         return words(equation.outvars[0]) if equation.invars[0] in last else 0
     if primitive is gpu_core.layout_cast_p:
         # A cast to the layout its operand already holds is the operand (`to_layout` returns its fragments);
@@ -971,7 +970,7 @@ class _Counting:
         allocated, self.allocated = self.allocated, 0
         own, root = self.owned(jaxpr, allocated)
         # The repeated reductions the lowering merges, which read nothing of their own.
-        merged = _rooted(equations, root, live)
+        merged = _rooted(equations, root)
 
         def owner(atom):
             return root.get(atom, atom)
@@ -991,6 +990,7 @@ class _Counting:
         holding = sum(map(words, kept))
         self.peak = max(self.peak, around + holding)
         products: set = set()
+        views: dict = {}
         # Each reduction's outputs by what it computes (`_computes`): one repeating it computes nothing, as
         # the lowering's CSE merges it (Mosaic GPU's `canonicalize,cse`).
         computed: dict = {}
@@ -1010,6 +1010,10 @@ class _Counting:
             # Everything live here, its operands among them, held around a body it runs.
             operands = {atom for atom in equation.invars if isinstance(atom, jax_core.Var)}
             dying = {owner(atom) for atom in operands if last.get(owner(atom)) == at} & kept
+            # A slice of an operand that lives on is tiles of its registers (`FragmentedArray.__getitem__`),
+            # none of its own until that operand dies (row 14187: a dQ and its 32-column slices).
+            if equation.primitive is lax.slice_p and (of := owner(equation.invars[0])) not in dying:
+                views[equation.outvars[0]] = of
             self.handing, handed_words = self.handed(equation, dying, owner, words)
             self.around = around + holding - handed_words
             try:
@@ -1020,7 +1024,7 @@ class _Counting:
             # Its outputs but aliases' and a store's old value no equation reads, whose load the lowering
             # drops (a ref's `swap`: row 14187, every store read as a tile beside the one it stores).
             made = sum(words(variable) for variable in equation.outvars
-                       if not isinstance(variable, jax_core.DropVar) and variable not in root
+                       if not isinstance(variable, jax_core.DropVar) and variable not in root | views.keys()
                        and (equation.primitive is not state.swap_p or variable in last))
             # Its outputs in the registers of operands it reads for the last time where its lowering writes
             # them in place (`_in_place`).
@@ -1028,7 +1032,9 @@ class _Counting:
                             - _in_place(equation, {atom for atom in operands if owner(atom) in dying}, words,
                                         self.shared.laid))
             made_here = {variable for variable in equation.outvars
-                         if last.get(variable, -1) > at and variable not in root}
+                         if last.get(variable, -1) > at and variable not in root | views.keys()}
+            # The slices read on past their operand's last reading, each now its own registers.
+            made_here |= {view for view, of in views.items() if of in dying and last.get(view, -1) > at}
             holding += sum(map(words, made_here)) - sum(map(words, dying))
             kept = (kept | made_here) - dying
             held.update(zip(equation.outvars, outputs, strict=True))
@@ -1766,19 +1772,14 @@ _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, 
 where it leaves them unknown."""
 
 
-def _rooted(equations: Sequence, root: dict, live: Mapping) -> set[int]:
+def _rooted(equations: Sequence, root: dict) -> set[int]:
     """`root` (each value by the value whose registers it is, `_Counting.run`'s) taking `equations`' aliases'
-    outputs (`_ALIASES`: each its operand's), a slice's of an operand read elsewhere too (`live`: Mosaic GPU
-    slices tiles of a fragmented array's registers, `FragmentedArray.__getitem__`; one its operand's last
-    reader takes them in place, `_in_place`), the outputs a scope or a call returns as its operands
+    outputs (`_ALIASES`: each its operand's), the outputs a scope or a call returns as its operands
     (`_passed`) and the outputs of a reduction repeating an earlier one's (the earlier's, as the lowering's
     CSE merges them, `_computes`); the positions of those repeats, which read nothing of their own."""
     first_computed: dict = {}
     merged: set[int] = set()
     for at, equation in enumerate(equations):
-        if equation.primitive is lax.slice_p and isinstance(operand := equation.invars[0], jax_core.Var) \
-                and live[operand] > 1:
-            root[equation.outvars[0]] = root.get(operand, operand)
         if equation.primitive in _ALIASES:
             for variable, operand in zip(equation.outvars, equation.invars, strict=False):
                 if isinstance(operand, jax_core.Var) and not isinstance(variable, jax_core.DropVar):
