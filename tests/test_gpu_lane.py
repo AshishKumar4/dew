@@ -992,6 +992,23 @@ def test_a_kept_prepare_rows_token_keeps_its_group_and_a_slow_prepare_is_cut_by_
             "@pytest.mark.gpu\n@pytest.mark.parametrize('f', make())\ndef test_f(f): pass\n")
     assert ci.prepares.gpu_tests("tests/y.py", text, []) == 8 + 3 * 2 + 3 + 3 * 2 + 1
     assert ci.prepares.gpu_tests("tests/y.py", text, ["tests/y.py::test_kernels[0]"]) == 1
+    # Read where each function is defined, as pytest collects it (train 1578's F4): a name rebound after the
+    # decorator leaves its count; one rebound before by a plain assignment, at module or class level, gives the
+    # new one; one rebound otherwise (augmented, a builtin an import shadows) is unknown, a floor of one.
+    def parts(after: str, rebinding: str = "") -> int:
+        return ci.prepares.gpu_tests("tests/z.py", "import pytest\nPARTS = tuple(range(8))\n" + rebinding
+                                     + "@pytest.mark.gpu\n@pytest.mark.parametrize('part', PARTS)\n"
+                                     + "def test_part(part): pass\n" + after, [])
+    assert parts("PARTS = (0,)\n") == 8
+    assert parts("", "PARTS = (0,)\n") == 1
+    assert parts("", "PARTS += (8,)\n") == 1
+    assert parts("", "from elsewhere import PARTS\n") == 1
+    assert ci.prepares.gpu_tests("tests/z.py", "import pytest\nfrom elsewhere import range\n"
+                                 "@pytest.mark.gpu\n@pytest.mark.parametrize('r', range(5))\ndef test_r(r): pass\n",
+                                 []) == 1
+    assert ci.prepares.gpu_tests("tests/z.py", "import pytest\nPARTS = (0,)\nclass TestD:\n    PARTS = (1, 2)\n"
+                                 "    @pytest.mark.gpu\n    @pytest.mark.parametrize('p', PARTS)\n"
+                                 "    def test_d(self, p): pass\n", []) == 2
 
 
 FLOWS_FILE = (
