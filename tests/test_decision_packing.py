@@ -30,7 +30,17 @@ from dew.data.text import ByteTokenizer
 from dew.decision import Choice, DecisionObjective, Example, LogLoss, Noul, Score, Specials
 from dew.decision.head import DecisionHead, JointSchemaHead, LabelReadout
 from dew.decision.inputs import OPTION_TILE, DecisionInputs, compacted
-from dew.decision.layout import QUESTION_FIELDS, Labels, SegmentLayout
+from dew.decision.layout import (
+    QUESTION_FIELDS,
+    AnswerCue,
+    Instructions,
+    Labels,
+    OptionLines,
+    SegmentLayout,
+    State,
+    Text,
+    Values,
+)
 from dew.decision.rows import TRAINING_FIELDS
 from dew.decision.task import laid_out
 from dew.interop import Pretrained
@@ -78,6 +88,15 @@ def attention_decoder(length: int) -> CausalTransformer:
 ROWS = SegmentLayout.state_first_row(max_len=256, head_max_len=64, option_tokens=8)
 LABELS = Labels(variants=("{}",))
 """Labels a byte vocabulary spells as one token each: the bare letter."""
+PACKED = SegmentLayout.joint_row(max_len=512, labels=LABELS, unit="whole", framing=None, segments=(
+    Text("Context:\n"), State(render="question"),
+    Instructions(dict.fromkeys(("choice", "noul", "score"), "\n\nQuestion{number}: {}"), render="question"),
+    Text("\nOptions:"),
+    OptionLines(line="\n({label}) {name}: {text}", bare="\n({label}) {name}", join="", render="question",
+                level="{}", noul=("yes", "no"), noul_first="false", values=Values(empty="")),
+    AnswerCue(template="\nAnswer{number}: (", many="\nAnswer{number}: (")))
+"""Every question of an example in one row, each read under its letters at its own cue
+(`SegmentLayout.packed`)."""
 ARMS = {
     "joint": (SegmentLayout.joint_row(max_len=1536), qwen35,
              lambda: JointSchemaHead(64, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
@@ -89,10 +108,12 @@ ARMS = {
     # tests/test_decision_state_once.py's.
     "readout": (replace(ROWS, head_max_len=128, option_tokens=24, labels=LABELS, shared_state=1), qwen35,
                 lambda: LabelReadout(64, LABELS.ids(TOKENIZER, 3))),
+    "packed": (PACKED, qwen35, lambda: LabelReadout(64, LABELS.ids(TOKENIZER, 3))),
 }
 """Joint rows under the joint schema head and rows of one question under the marker head,
 both over Qwen3.5; parallel options, whose key runs Gated DeltaNet refuses, over the attention template;
-options under labels read at each row's answer cue by the backbone's own logits, over Qwen3.5."""
+options under labels read at each row's answer cue by the backbone's own logits, over Qwen3.5, a row a
+question or a packed joint row of every question, each at its own cue."""
 
 ARM_KERNELS = {"parallel": "template"}
 """The attention kernel an arm's packed and lone rows run on (`generation.chosen(attention=...)`), the
@@ -105,9 +126,9 @@ def objective_for(arm: str) -> DecisionObjective:
                              head=head(), loss=LogLoss(), shuffle_options=False)
 
 
-def windows(objective, rows: int) -> dict:
-    """A batch of `rows` packed windows of the examples, as the run reads it."""
-    data = decision_rows(EXAMPLES, rows, EXAMPLES, objective=objective.data())
+def windows(objective, rows: int, examples=EXAMPLES) -> dict:
+    """A batch of `rows` packed windows of `examples`, as the run reads it."""
+    data = decision_rows(examples, rows, examples, objective=objective.data())
     reader = data.val(DataPartition())
     try:
         batch = next(reader)
@@ -417,6 +438,47 @@ def test_a_labelled_readout_reads_each_packed_row_at_its_own_answer_cue():
                                           objective.model.head), PACKING_SEEDS["readout"], "readout")
 
 
+def test_a_packed_joint_rows_questions_are_read_at_their_own_cues_where_its_window_packed_it():
+    """Packed joint rows, every question of an example in one row read at its own answer cue, packed into
+    windows: each question's answer position is its own cue's last token, within its row and after the
+    question before it; each row's label logits and the backbone's gradients are the row's alone where its
+    window packed it (check 1), the readout the backbone's own logits."""
+    objective = objective_for("packed")
+    batch = windows(objective, 2)
+    for window, row in rows_of(batch):
+        readouts = batch["readout"][window][owners(batch)[window] == row]
+        inside = np.flatnonzero(batch["segments"][window] == row)
+        assert np.isin(readouts, inside).all() and (np.diff(readouts) > 0).all()
+        assert {TOKENIZER.decode([int(batch["tokens"][window][at])]) for at in readouts} == {"("}
+    assert_rows_decided_alone(objective, (objective.model.backbone.clone(dtype=jnp.float64),
+                                          objective.model.head), PACKING_SEEDS["packed"], "packed")
+
+
+def test_a_packed_row_as_long_as_its_window_packs_whose_later_question_merges_shorter():
+    """A packed joint row of four one-option questions about an empty state, under a vocabulary merging its
+    fourth question's header (`Question 4:`) into one token, in a window exactly as long as the row: the
+    run's data fits it, packs it first-fit into one window and reads each question at its own cue there,
+    where a bound read off the first questions' tokens held three questions a window, which no window held
+    the row in."""
+    from merging_tokenizer import MERGED_ID, Merging
+
+    tokenizer = Merging(b"Question 4:")
+    asked = {f"q{index}": Choice("x", ["0"]) for index in range(4)}
+    example = Example("", asked, dict.fromkeys(asked, "0"))
+    [row] = PACKED.rows(tokenizer, SPECIALS, example.state, asked)
+    assert MERGED_ID in row.tokens
+    layout = replace(PACKED, max_len=len(row.tokens))
+    objective = DecisionObjective(qwen35(layout.max_len), tokenizer=tokenizer, specials=SPECIALS,
+                                  layout=layout, head=LabelReadout(64, LABELS.ids(tokenizer, 1)),
+                                  loss=LogLoss(), shuffle_options=False)
+    batch = windows(objective, 1, [example])
+    assert batch["tokens"].shape[1] == len(row.tokens)
+    np.testing.assert_array_equal(batch["tokens"][0], row.tokens)
+    assert batch["questions"][0].sum() == 4
+    np.testing.assert_array_equal(batch["readout"][0][batch["questions"][0]],
+                                  [laid.readout for laid in row.questions])
+
+
 def a_bf16_joint_head_on_flash_reads_each_packed_row_alone(without_deterministic_ops):
     """The joint schema head in bf16 on flash: its routing and field layers read the window's tokens
     by documents, flash's packed sequences of the keys' own offsets, its padded questions and slots
@@ -462,7 +524,7 @@ def rows_alone(decide, batch):
     return np.concatenate([logits[place] for place in every]), grads
 
 
-PACKING_SEEDS = {"joint": 256, "marker": 8, "parallel": 64, "flash": 8, "readout": 8}
+PACKING_SEEDS = {"joint": 256, "marker": 8, "parallel": 64, "flash": 8, "readout": 8, "packed": 8}
 """Check 1's declared seeds for each arm's packed window: the most paired sizing (`seeds_for` with the
 packed window as `dew_fn`) gives on any platform the site runs on, each with its confirming block, the
 largest declared as docs/design/testing.md's check 1 rules (d28b1c318). The joint arm and the flash head

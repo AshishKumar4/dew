@@ -29,6 +29,7 @@ from dew.decision.layout import (
     Layout,
     QuestionField,
     ReadsEarlierLayouts,
+    SegmentLayout,
     Specials,
     context_tokens,
     per_question,
@@ -147,7 +148,8 @@ class Encoding(ReadsEarlierLayouts):
         a draw that would leave its row unfit, its options alike or its state cut further lays the
         questions out as Fit admitted them (`drawn_refusal`)."""
         labels = example.labels()
-        if rng is not None and self.shuffle and self.layout.joint:
+        # A packed joint row asks its questions in the request's order, as its writer does.
+        if rng is not None and self.shuffle and self.layout.joint and not self.layout.packed:
             names = [names[int(index)] for index in rng.permutation(len(names))]
         asked: dict[str, Question] = {}
         golds: dict[str, np.ndarray] = {}
@@ -788,7 +790,7 @@ def _along(layout: Layout, grouped: bool = False, trained: bool = True) -> tuple
     """The fields along the questions of `layout`'s rows (`QUESTION_FIELDS`), with a training row's gold
     (`TRAINING_FIELDS`) where they are `trained`: its readout's where its options stand under labels,
     and their consistency groups' where they carry them (`grouped`)."""
-    labelled = per_question(layout) and layout.labels is not None
+    labelled = isinstance(layout, SegmentLayout) and layout.labels is not None
     carried = ("always", *(("trained",) if trained else ()), *(("labelled",) if labelled else ()),
                *(("grouped",) if grouped else ()))
     declared = (*QUESTION_FIELDS, *TRAINING_FIELDS)
@@ -821,7 +823,7 @@ def packing(layout: Layout, bounds: Bounds, context_window: int | None = None, g
     # Rows in streams over one state lay each question at its own row's positions too
     # (`SegmentLayout.streamed`).
     positioned = parallel or forked or (per_question(layout) and layout.streamed)
-    blocked = per_question(layout) and layout.blocks
+    blocked = isinstance(layout, SegmentLayout) and layout.blocks
     streamed = layout.attention is not None
     along = tuple((name, bounds.questions) for name in _along(layout, grouped, trained))
     if context_window is not None:
