@@ -1195,6 +1195,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             whole = model_logits(self.model, params, hidden)
             return None, logits_cross_entropy(whole, targets, predict=predict), whole, None
         if table is not None:
+            self.traced(table, hidden)
             total, scores = fused_head_loss(hidden, table, targets, weights, z_loss=float(z_loss or 0.0),
                                             tile=self.head_tile, predict=predict)
             return total, scores, None, None
