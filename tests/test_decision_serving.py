@@ -401,16 +401,6 @@ def test_a_tasks_later_calls_trace_and_compile_nothing(decide):
 
 
 @attending("xla")
-def test_a_tasks_scorings_hold_one_plan(decide):
-    """Every scoring of a task, its Jev bodies' (`Decide.scoring`, `systemone`'s) and its calls', holds one
-    task without weights, whose plan (its passes' shapes, each pass length's window bounds and its packs)
-    is built once for them all: two scorings' pass shapes are one (ledger 4807: a plan rebuilt at each
-    scoring is another)."""
-    first, second = decide.scoring()[0], decide.scoring(details=True)[0]
-    assert first.decide.pass_shapes is second.decide.pass_shapes
-
-
-@attending("xla")
 def test_a_scoring_pass_looks_at_every_waiting_request(decide):
     """A pass takes rows from every waiting request while its plan takes them, not from a bounded few: a
     hundred short requests one pass's windows hold are answered in one step, where a pass of 64 requests

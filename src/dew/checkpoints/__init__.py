@@ -1380,8 +1380,8 @@ class Checkpoints:
         if resume == "require" and latest is None:
             raise ValueError(f"resume='require' continues a run, and {self.directory} holds no checkpoint "
                              "to continue")
-        held = latest if latest is not None else self._newest(None)
-        if held is not None and resume == "never":
+        held = None if resume != "never" else latest if latest is not None else self._newest(None)
+        if held is not None:
             raise ValueError(f"resume={resume!r} starts a run afresh here, and {self.directory} holds a step "
                              f"at {held}{'' if latest is not None else ' that no run resumes'}; give the new "
                              "run a directory of its own")

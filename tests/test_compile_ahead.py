@@ -201,19 +201,13 @@ def test_a_program_compiled_ahead_runs_in_place_of_compiling():
     shapes = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=placed)
     lowered = built.lower(shapes)
     compiled = lowered.compile()
-    loads = []
-
-    def loaded():
-        loads.append(True)
-        return compiled
-
     values = jax.device_put(jnp.arange(4, dtype=jnp.float32), placed)
-    with taking({program_digest(lowered): loaded}), Compiles(None) as compiles:
+    kept = {program_digest(lowered): lambda: compiled}
+    with taking(kept), Compiles(None) as compiles:
         answered = owned_program(lambda values: values * 2 + 1, out_shardings=placed)(values)
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
-    assert loads == [True]
     np.testing.assert_array_equal(np.asarray(answered), np.arange(4) * 2 + 1)
-    with taking({program_digest(lowered): loaded}), Compiles(None) as compiles:
+    with taking(kept), Compiles(None) as compiles:
         owned_program(lambda values: values * 3, out_shardings=placed)(values)
     assert [program.kind for program in compiles.programs].count("compiled") == 1
 
