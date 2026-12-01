@@ -28,10 +28,11 @@ def more[D: CausalTransformer](decoder: D) -> D | None:
     these layers mark than the rung above it (`MixerBase.marks`), whose step would
     compile the same; None at the top, off the ladder, or where the top keeps what
     this rung keeps, so no rung above holds less."""
-    if decoder.remat is not None and (retired := RETIRED_RUNGS.get(decoder.remat)) is not None:
-        # A rung an earlier ladder climbed to (`restored`): on from where the rung that took its place stands.
-        return more(decoder.clone(remat=retired))
-    if decoder.remat not in DECODER_REMAT[:-1]:
+    # A rung an earlier ladder climbed to (`restored`) stands where the rung that took its place stands, each
+    # rung above compared with what it keeps itself.
+    own = decoder.remat
+    standing = own if own is None or own not in RETIRED_RUNGS else RETIRED_RUNGS[own]
+    if standing not in DECODER_REMAT[:-1]:
         return None
     marked = marked_residuals(decoder)
 
@@ -45,11 +46,11 @@ def more[D: CausalTransformer](decoder: D) -> D | None:
             return None
         return frozenset(policy.save) & marked, frozenset(policy.offload) & marked, inside
 
-    index = DECODER_REMAT.index(decoder.remat) + 1
+    index = DECODER_REMAT.index(standing) + 1
     while (index < len(DECODER_REMAT) - 1
-           and kept(DECODER_REMAT[index]) in (kept(decoder.remat), kept(DECODER_REMAT[index + 1]))):
+           and kept(DECODER_REMAT[index]) in (kept(own), kept(DECODER_REMAT[index + 1]))):
         index += 1
-    if kept(DECODER_REMAT[index]) == kept(decoder.remat):
+    if kept(DECODER_REMAT[index]) == kept(own):
         return None
     return decoder.clone(remat=DECODER_REMAT[index])
 
