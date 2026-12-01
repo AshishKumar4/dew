@@ -223,26 +223,11 @@ def test_a_linear_maps_replicated_operand_takes_its_split_residuals_summed_cotan
     np.testing.assert_array_equal(np.asarray(pulled), np.asarray(rows).sum(axis=0))
 
 
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("own_sum", [False, True], ids=["partial pullback", "pullback summing itself"])
-@pytest.mark.parametrize(("rows", "summed", "names"), [
-    ([2.0 ** 127, 2.0 ** 127, -(2.0 ** 127), -(2.0 ** 127)], 0.0, (None,)),
-    ([1.0, 2.0, 3.0, 4.0], 10.0, ("data",)),
-    ([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 36.0, ("data", None))],
-    ids=["cancelling", "named as the mesh", "nested in one named as the mesh"])
-def test_a_batched_linear_maps_shared_operand_sums_each_lane_across_devices_first(rows, summed, names,
-                                                                                   own_sum):
-    """A linear map `r · x` batched (`jax.vmap`, two lanes a device, a level of `names`, outermost first)
-    over residuals a checked `shard_map` splits, `x` shared by the lanes and every device: each lane's
-    cotangent of `x` summed across the devices before the lanes add (`generation._batched_pullback`), as the
-    map's unbatched transpose sums it, so a lane's partials `2^127` on one device and `-2^127` on the other
-    cancel to 0, where the lanes added first read `2^128` and `-2^128`, inf on each device, and their sum NaN
-    (train 1511's review); and under a batch named as the mesh's axis, or an anonymous one within it,
-    summed over the mesh's devices, not the batch's lanes, as the gradient of `Σ r` (train 1511's second
-    and third reviews), whether the pullback returns each device's partial or sums it to `x`'s type itself
-    (`own_sum`, `sharding.summed_to`, as a scan's or a factored GEMM's does): its lanes mapped unnamed under
-    a name the mesh's axis bears, so its own sum reads the mesh's devices, where under the name it read the
-    lanes and the checked map refused it (batch 25's head review)."""
+def _shared_operand_pulled(rows, names: tuple, *, own_sum: bool):
+    """The cotangent of `x` from a linear map `r · x` batched (`jax.vmap`, two lanes a device, a level of
+    `names`, outermost first) over residuals `rows` a checked `shard_map` over two devices' "data" splits, `x`
+    shared by the lanes and every device, its pullback returning each device's partial or, `own_sum`,
+    summing it to `x`'s type itself (`sharding.summed_to`, as a scan's or a factored GEMM's does)."""
     from jax.sharding import AxisType, PartitionSpec as P
 
     from dew.nn.kernels.generation import linear_map
@@ -267,7 +252,104 @@ def test_a_batched_linear_maps_shared_operand_sums_each_lane_across_devices_firs
     local = jax.shard_map(scaled, mesh=mesh, in_specs=(P("data"), P()), out_specs=P("data"))
     out, pull = jax.vjp(lambda x: local(residuals, x), jnp.ones((1,), jnp.float32))
     (pulled,) = pull(jnp.ones_like(out))
+    return pulled
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize(("rows", "summed", "names", "own_sum"), [
+    ([2.0 ** 127, 2.0 ** 127, -(2.0 ** 127), -(2.0 ** 127)], 0.0, (None,), False),
+    ([2.0 ** 127, 2.0 ** 127, -(2.0 ** 127), -(2.0 ** 127)], 0.0, (None,), True),
+    ([1.0, 2.0, 3.0, 4.0], 10.0, ("data",), False),
+    ([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 36.0, ("data", None), False)],
+    ids=["cancelling-partial pullback", "cancelling-pullback summing itself",
+         "named as the mesh-partial pullback", "nested in one named as the mesh-partial pullback"])
+def test_a_batched_linear_maps_shared_operand_sums_each_lane_across_devices_first(rows, summed, names,
+                                                                                   own_sum):
+    """A linear map `r · x` batched over residuals a checked `shard_map` splits, `x` shared by the lanes and
+    every device (`_shared_operand_pulled`): each lane's cotangent of `x` summed across the devices before
+    the lanes add (`lanes.batched_pullback`), as the map's unbatched transpose sums it, so a lane's
+    partials `2^127` on one device and `-2^127` on the other cancel to 0, where the lanes added first read
+    `2^128` and `-2^128`, inf on each device, and their sum NaN (train 1511's review), whether the pullback
+    returns each device's partial or sums it itself; and under a batch named as the mesh's axis, or an
+    anonymous one within it, a pullback returning partials summed over the mesh's devices, not the batch's
+    lanes, as the gradient of `Σ r` (train 1511's second and third reviews): its lanes mapped unnamed, a
+    program that runs as under the name, the map's own sum after them reading the mesh."""
+    pulled = _shared_operand_pulled(rows, names, own_sum=own_sum)
     np.testing.assert_array_equal(np.asarray(pulled), np.full((1,), summed, np.float32))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_pullback_whose_random_bits_partitioning_its_batchs_size_chooses_is_refused():
+    """A linear map scaled by random bits drawn from a key it holds, their Threefry partitioning chosen by
+    its batch's size (`jax.threefry_partitionable(lax.axis_size(...) == 3)`, an equation's context, not its
+    parameters), three lanes a device of a batch named "data" within a checked `shard_map` over two
+    devices' "data": refused (`lanes.ShadowedBatchRefused`), the two traces' bits equations alike but their
+    contexts two, which lower to two algorithms (the theme's review)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.kernels.generation import linear_map
+    from dew.nn.kernels.lanes import ShadowedBatchRefused
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+
+    def scaled(key, x):
+        with jax.threefry_partitionable(jax.lax.axis_size("data") == 3):
+            return x * jax.random.bits(key, x.shape).astype(jnp.float32)
+
+    def lane(key, x):
+        return linear_map(lambda key, x: scaled(key, x), scaled, key, x)
+
+    local = jax.shard_map(jax.vmap(lane, in_axes=(None, 0), axis_name="data"), mesh=mesh,
+                          in_specs=(P(), P("data")), out_specs=P("data"))
+    keys = jax.random.key(0)
+    with pytest.raises(ShadowedBatchRefused):
+        jax.grad(lambda x: local(keys, x).sum())(jnp.ones((6, 4), jnp.float32))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("names", [("data",), ("data", None)],
+                         ids=["named as the mesh", "nested in one named as the mesh"])
+def test_a_pullback_summing_over_the_mesh_itself_under_a_batch_named_as_its_axis_is_refused(names):
+    """The shared operand's linear map of `_shared_operand_pulled`, its pullback summing its partial to `x`'s
+    type over the mesh's "data" itself, under a batch named "data", or an anonymous one within it: refused
+    (`lanes.ShadowedBatchRefused`), where its partial-returning pullback is not, since under the name
+    its sum reads the lanes and unnamed the devices, so no mapping of its lanes runs as the map's apply's
+    names do (row 14342)."""
+    from dew.nn.kernels.lanes import ShadowedBatchRefused
+
+    with pytest.raises(ShadowedBatchRefused):
+        _shared_operand_pulled([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0][:2 ** (len(names) + 1)], names,
+                               own_sum=True)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("captured", [False, True], ids=["by a literal", "by a captured array"])
+def test_a_pullback_reading_its_batchs_size_under_a_name_the_mesh_shares_is_refused(captured):
+    """A linear map scaled by its batch's size (`lax.axis_size`, its apply and its pullback alike), or by
+    one of two arrays it closes over, of 3s and 2s, which that size chooses (`captured`), three lanes a
+    device of a batch named "data" within a checked `shard_map` over two devices' "data": refused
+    (`lanes.ShadowedBatchRefused`), where its pullback scaled by the mesh's 2 for the apply's 3, the size
+    folding as it traced, which no equation holds (Train 1536's review F2, row 14342), and where a key
+    erasing a constant's identity read the two arrays' programs alike (the head's review)."""
+    from jax.sharding import AxisType, PartitionSpec as P
+
+    from dew.nn.kernels.generation import linear_map
+    from dew.nn.kernels.lanes import ShadowedBatchRefused
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+    threes, twos = jnp.full((4,), 3.0, jnp.float32), jnp.full((4,), 2.0, jnp.float32)
+
+    def scaled(x):
+        size = jax.lax.axis_size("data")
+        return x * ((threes if size == 3 else twos) if captured else size)
+
+    def lane(x):
+        return linear_map(lambda _, x: scaled(x), lambda _, cotangent: scaled(cotangent), x, x)
+
+    local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
+                          out_specs=P("data"))
+    with pytest.raises(ShadowedBatchRefused):
+        jax.grad(lambda x: local(x).sum())(jnp.ones((6, 4), jnp.float32))
 
 
 @pytest.mark.mesh(devices=2)
@@ -278,7 +360,7 @@ def test_a_batch_split_over_the_mesh_pulls_back_each_devices_own_cotangent(split
     is split over the mesh's axis (`spmd_axis_name`, where `split` says), within a checked `shard_map` over
     it, its moving operand split along it and distinct cotangents on each device: each device's gradient
     its own cotangent, each level's lanes summed to their operand's type as the batch holds it, its lanes
-    together (`generation._batched_pullback`), where summed to one lane's, which a split batch types without
+    together (`lanes.batched_pullback`), where summed to one lane's, which a split batch types without
     the mesh's axis, they summed the two devices' (the head review of batch 23's pullback)."""
     from jax.sharding import AxisType, PartitionSpec as P
 
@@ -303,7 +385,7 @@ def test_a_batch_split_over_the_mesh_pulls_back_each_devices_own_cotangent(split
 def test_a_named_batchs_pullback_reads_its_lanes_name():
     """A linear map `x (1 + i)` of each lane `i` of a batch named "lane" (`lax.axis_index` in its apply and
     its pullback alike): the gradient of its sum over two lanes `[1, 2]`, the batch's name kept for its
-    pullback (`generation._batched_pullback`), where its lanes mapped unnamed read no such axis (train 1515's
+    pullback (`lanes.batched_pullback`), where its lanes mapped unnamed read no such axis (train 1515's
     review F2)."""
     from dew.nn.kernels.generation import linear_map
 
@@ -327,13 +409,15 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
     pullback's in its body, in a call within it, in a linear map's apply within it, its program staged
     apart, or in a Pallas kernel within it, which Mosaic GPU reads as the device's place, its `shard_map`
     unchecked as JAX's distributed kernels run): its lanes mapped
-    unnamed so a pullback's own sums read the mesh, its pullback would read each device's place, `[1, 1]`
-    and `[2, 2]`, for the lanes' `[1, 2]`: refused, where the gradient was silently wrong (Train 1518's
-    review, row 14278, `generation._shadowed`; the kernel's, batch 27's head review)."""
+    unnamed so the map's sums read the mesh, its pullback would read each device's place, `[1, 1]` and
+    `[2, 2]`, for the lanes' `[1, 2]`: refused (`lanes.ShadowedBatchRefused`), where the gradient was
+    silently wrong (Train 1518's review, row 14278, `lanes._shadowed`; the kernel's, batch 27's head
+    review)."""
     from jax.experimental import pallas as pl
     from jax.sharding import AxisType, PartitionSpec as P
 
     from dew.nn.kernels.generation import linear_map
+    from dew.nn.kernels.lanes import ShadowedBatchRefused
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
 
@@ -357,7 +441,7 @@ def test_a_batch_named_as_the_meshs_axis_refuses_a_pullback_reading_its_lanes(wi
 
     local = jax.shard_map(jax.vmap(lane, axis_name="data"), mesh=mesh, in_specs=P("data"),
                           out_specs=P("data"), check_vma=within != "kernel")
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ShadowedBatchRefused):
         jax.grad(lambda x: local(x).sum())(jnp.ones((4, 8), jnp.float32))
 
 
@@ -366,7 +450,7 @@ def test_a_batch_named_as_the_meshs_axis_pulls_back_through_a_shard_map_within_i
     """A linear map of each lane of a batch named as the mesh's axis "data" (within a checked `shard_map` over
     it alone, the mesh's "model" left to the compiler), its pullback a `shard_map` over "model" of a linear
     map summing its cotangent's halves (`lax.psum` over "model" in its apply): the pullback read with its
-    nested map expanded in the axes its `shard_map` binds, as JAX lowers it (`generation._shadowed`), the
+    nested map expanded in the axes its `shard_map` binds, as JAX lowers it (`lanes._shadowed`), the
     gradient of the sum 2 an entry, where its apply traced apart from them read "model" unbound and the
     legal pullback raised (batch 27's head review)."""
     from jax.sharding import AxisType, PartitionSpec as P

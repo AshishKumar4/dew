@@ -1957,7 +1957,7 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     `pullback` mapped over the batch. A pullback reading residuals that vary over a checked map's axes its
     moving operand does not may return each device's partial of that operand's cotangent: the map sums it
     to the operand's type as it accumulates it, once, a batch's each lane before its lanes add
-    (`_batched_pullback`).
+    (`lanes.batched_pullback`).
     Its tangent is the map of the moving tangents plus `apply`'s own derivative in `residuals` (a higher
     order's). `out_aval`, where given, is the output's type (a tree of avals like it), which `apply` is then
     traced for only where forward mode runs it. With `zero_cotangents`,
@@ -1985,26 +1985,6 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     return primitive(residuals, moving)
 
 
-def _unmapped(*axes) -> bool:
-    """Whether a batch rule's operands' batch axes (trees of axes, None where unbatched) map none of them."""
-    import jax
-
-    return all(axis is None for axis in jax.tree.leaves(axes, is_leaf=lambda axis: axis is None))
-
-
-def _batch_summed(leaf):
-    """A cotangent leaf's batch (its first axis) summed in its own type (`lax.reduce_sum`, as JAX's own
-    transpose of a broadcast sums it), whatever x64 scope a pullback runs in: a float64 cotangent an exact
-    widening's pullback forms, summed outside x64, is never asked for as float32 first (two of 2^127 an
-    infinity; row 14083's review); a `float0` leaf's zeros."""
-    import jax
-    import numpy as np
-
-    if leaf.dtype == jax.dtypes.float0:
-        return np.zeros(leaf.shape[1:], jax.dtypes.float0)
-    return jax.lax.reduce_sum(leaf, (0,))
-
-
 @functools.cache
 def _linear_primitive() -> type:
     """`linear_map`'s primitive, defined at its first call: this module imports no JAX of its own."""
@@ -2013,6 +1993,7 @@ def _linear_primitive() -> type:
     from jax.experimental import hijax
 
     from dew.nn import programs
+    from dew.nn.kernels import lanes
 
     def zero(leaf) -> bool:
         return isinstance(leaf, hijax.Zero)
@@ -2113,95 +2094,14 @@ def _linear_primitive() -> type:
             # The moving operands' types as the batch holds them, every lane together: a batch split over a
             # mesh axis (`spmd_axis_name`) types each lane without the axis (`in_avals`'), which its lanes
             # together vary over.
-            pulled = _batched_pullback(self.pullback, [jax.typeof(leaf) for leaf in jax.tree.leaves(args[1])],
-                                       residual_axes, moving_axes, mapped, summed_first=self.summed_first)
+            types = [jax.typeof(leaf) for leaf in jax.tree.leaves(args[1])]
+            pulled = lanes.batched_pullback(self.pullback, types, residual_axes, moving_axes, mapped,
+                                            summed_first=self.summed_first)
             return (linear_map(applied, pulled, *args, zero_cotangents=self.zero_cotangents,
                                traced_tangent=self.traced_tangent, summed_first=self.summed_first),
                     jax.tree.map(lambda _: 0, self.out_aval))
 
     return Linear
-
-
-def _batched_pullback(pullback: Callable, types: list, residual_axes, moving_axes, mapped: dict, *,
-                      summed_first: bool) -> Callable:
-    """A batched linear map's pullback (`linear_map`'s batch rule) of its lane's `pullback`, the moving
-    operands' types `types` as the batch holds them, its lanes together (a batch split over a mesh axis,
-    `spmd_axis_name`, types each lane without the axis: summed to a lane's type, each device's own lanes were
-    summed across the mesh and the accumulator refused them, batch 23's head review), and their batch axes
-    (`moving_axes`, None where unbatched): each lane's
-    cotangents summed to their operand's type (`sharding.summed_to`) before a shared operand's lanes add, as
-    the map's transpose sums an unbatched pullback's, so each lane cancels across devices before the lanes
-    sum (a lane's partials `2^127` and `-2^127` read 0, not `inf - inf`). Its lanes mapped under the batch's
-    name (`mapped`'s `axis_name`), so a pullback reads its lane (`lax.axis_index`), but for a name a mesh
-    axis in scope holds, mapped unnamed: the mesh's sums of every level's pullback, an inner batch's within
-    it, read the mesh's axes, where a batch named as one of them took them for its own (train 1511's
-    reviews), a pullback's own sums to its operand's type among them (a factored GEMM's, a scan's: under
-    the name a checked map refused them, batch 25's head review). Mapped unnamed, a pullback reading the
-    batch's name otherwise than by a reduction over the mesh would read the device's place for its lane,
-    so such a pullback is refused (`_shadowed`, row 14278). With `summed_first`, a batch reaching the map
-    through its cotangent alone pulled back once, its cotangent summed (`linear_map`)."""
-    import jax
-    import jax.numpy as jnp
-
-    from dew.nn.sharding import summed_to
-
-    def pulled(residuals, cotangent):
-        if summed_first and _unmapped(residual_axes, moving_axes):
-            return pullback(residuals, jax.tree.map(_batch_summed, cotangent))
-        name = mapped.get("axis_name")
-        shadows = name in jax.sharding.get_abstract_mesh().axis_names
-        named = {key: value for key, value in mapped.items() if key != "axis_name" or not shadows}
-        batched = jax.vmap(pullback, in_axes=(residual_axes, 0), **named)
-        operands = (residuals, cotangent)
-        back = _shadowed(batched, operands, name) if shadows else batched(*operands)
-        leaves, tree = jax.tree.flatten(back)
-        axes = jax.tree.leaves(moving_axes, is_leaf=lambda axis: axis is None)
-        typed = [summed_to(leaf, aval) for leaf, aval in zip(leaves, types, strict=True)]
-        return jax.tree.unflatten(tree, [
-            _batch_summed(leaf) if axis is None else jnp.moveaxis(leaf, 0, axis)
-            for leaf, axis in zip(typed, axes, strict=True)])
-
-    return pulled
-
-
-def _shadowed(batched: Callable, operands: tuple, name: Hashable):
-    """`batched(*operands)`, a batched pullback whose lanes are mapped unnamed where the batch's `name` is a
-    mesh axis's in scope (`_batched_pullback`), traced once and run as traced; refused where its program
-    reads the axis as a device's place: an equation naming it in `axis_name`, the parameter by which JAX's
-    collectives that read a device's place name their axes (`lax.axis_index`, `ppermute`, a gather, a
-    scatter, an all-to-all), at any depth: a call's program, a loop's, a branch's, a Pallas kernel's (Mosaic
-    GPU reads a mesh axis's name in a kernel as the device's place, whatever its grid names; a kernel whose
-    own grid binds the name is refused with it). The batch's own apply reads its lane there, each lane's
-    gradient wrong (Train 1518's review, row 14278). JAX's reductions and typings over the mesh name theirs
-    in `axes` (`lax.psum`'s, beside positional dimensions): each device's value alike on every lane, they
-    read the mesh's axis as they mean to (a pullback's sums to its operand's type, `sharding.summed_to`; an
-    aligned sum's digits' range and a factored GEMM's exponents, agreed across the devices before their one
-    rounding, `aligned._levels`, `factored._shared_max`). The program is read with every high-level
-    operation in it expanded as JAX lowers it (`partial_eval.lower_jaxpr2`: a nested linear map's apply,
-    traced at its operands' own types in the axes and mesh its equation is staged in, a shard map's within
-    it among them). `lax.axis_size` is read as the program is traced, no equation holding it, and a custom
-    derivative's rule runs only where the pullback is differentiated again, so neither is seen."""
-    import jax
-    from jax._src.interpreters import partial_eval
-    from jax.core import eval_jaxpr
-    from jax.extend.core import jaxprs_in_params
-
-    def read(jaxpr) -> None:
-        for equation in jaxpr.eqns:
-            named = equation.params.get("axis_name")
-            if name in (named if isinstance(named, tuple) else (named,)):
-                raise NotImplementedError(
-                    f"a batch named {name!r} within the mesh axis of that name pulls a linear map back "
-                    f"through {equation.primitive.name} over {name!r}, which its lanes mapped unnamed read "
-                    "as the device's place, not the lane's (`generation._batched_pullback`): name the "
-                    "batch's axis apart from the mesh's (`jax.vmap`'s `axis_name`)")
-            for inner in jaxprs_in_params(equation.params):
-                read(inner)
-
-    traced, shapes = jax.make_jaxpr(batched, return_shape=True)(*operands)
-    read(partial_eval.lower_jaxpr2(traced) if traced.is_high else traced)
-    return jax.tree.unflatten(jax.tree.structure(shapes),
-                              eval_jaxpr(traced.jaxpr, traced.consts, *jax.tree.leaves(operands)))
 
 
 def bf16_dot_runs() -> bool:
