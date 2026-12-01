@@ -2354,3 +2354,30 @@ def test_term_clamp_preserves_explicit_sharding():
             lo_s, mid_r, hi_r)
         np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
         assert explicit_spec(got_out) == explicit_spec(ref_out)
+
+
+def test_core_and_full_derivation_rulesets_agree_on_non_moment_declarations():
+    """A non-moment declaration (`_may_have_moments` false) derived on the core rulesets matches one derived
+    on the full `WALKING`/`SHAPES`/`DECOUPLED` rulesets in extracted steps, merges, finishes, and floors."""
+    from dew.algebra import derive, program, rules
+
+    decl = declared(attention)
+    names = tuple(decl.operands)
+    walked = {name: axes.index(decl.walked) for name, axes in decl.operands.items() if decl.walked in axes}
+    shapes = {"logits": ((8, 8), jnp.float32), "values": ((8, 4), jnp.float32)}
+    admitted = rules.admitted(accurate=False)
+    closed_core, region_core = derive._traced(decl, names, shapes)
+    assert not derive._may_have_moments(region_core)
+    core_forms = derive._derived_afresh(decl, names, walked, closed_core, region_core, admitted,
+                                        SATURATION, 0.0)
+    closed_full, region_full = derive._traced(decl, names, shapes)
+    with program.fresh_graph(derive.WALKING, derive.PLAIN, rules.FACTS, derive.SHAPES, derive.FLOORED,
+                             derive.DECOUPLED.ruleset, *(s.ruleset for s in admitted)) as graph:
+        full_forms = derive._derived_on(graph, decl, names, walked, closed_full, region_full, admitted,
+                                        SATURATION, 0.0, derive.WALKING, derive.DECOUPLED, derive.SHAPES,
+                                        moments=True)
+    assert [terms.key(t) for t in core_forms.steps] == [terms.key(t) for t in full_forms.steps]
+    assert [terms.key(t) for t in core_forms.merges] == [terms.key(t) for t in full_forms.merges]
+    assert [None if t is None else terms.key(t) for t in core_forms.finishes] == [
+        None if t is None else terms.key(t) for t in full_forms.finishes]
+    assert core_forms.floors == full_forms.floors

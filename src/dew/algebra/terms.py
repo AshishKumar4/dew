@@ -15,6 +15,7 @@ import dataclasses
 import enum
 import functools
 import hashlib
+import itertools
 import math
 import threading
 import types
@@ -37,6 +38,7 @@ from egglog import (
     get_literal_value,
     i64,
     i64Like,
+    let,
     method,
 )
 from egglog.declarations import (
@@ -44,10 +46,13 @@ from egglog.declarations import (
     Declarations,
     FunctionSignature,
     HasDeclarations,
+    InitRef,
+    LetRefDecl,
+    TypedExprDecl,
     TypeOrVarRef,
     TypeRefWithVars,
 )
-from egglog.runtime import RuntimeExpr, RuntimeFunction
+from egglog.runtime import RuntimeClass, RuntimeExpr, RuntimeFunction
 from jax._src import ad_util, core as jax_core
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
@@ -486,9 +491,118 @@ def ref(constructor: Callable) -> Hashable:
     return constructor.__egg_ref__
 
 
+def callable_ref(callable_obj) -> Hashable | None:
+    """Callable reference of a function, class constructor, or constant from `all_function_sizes`."""
+    if isinstance(callable_obj, RuntimeFunction):
+        return callable_obj.__egg_ref__
+    if isinstance(callable_obj, RuntimeClass):
+        return InitRef(callable_obj.__egg_tp__.ident)
+    if isinstance(callable_obj, RuntimeExpr):
+        return made_by(callable_obj)
+    return None
+
+
 def arguments(term: BaseExpr) -> tuple[BaseExpr, ...]:
     """`term`'s arguments (`get_callable_args`'s), none for a value: the term deconstructed once."""
     return get_callable_args(term) or ()
+
+
+def child_keys(term: BaseExpr) -> tuple[Hashable, ...]:
+    """The keys (`key`) of `term`'s direct arguments, without constructing wrapper expressions."""
+    if not isinstance(term, RuntimeExpr):
+        raise TypeError(f"{term!r} is no egglog term")
+    declared = term.__egg_typed_expr__.expr
+    return declared.args if isinstance(declared, CallDecl) else ()
+
+
+_TERM_TYPE = Term.leaf(i64(0)).__egg_typed_expr__.tp
+_TERM_DECLS = Term.__egg_decls__
+_LET_STATE = threading.local()
+
+
+def _next_let_name() -> str:
+    """A thread-local deterministic let name so `Binder` stays deterministic across hash seeds."""
+    counter = getattr(_LET_STATE, "counter", None)
+    if counter is None:
+        counter = _LET_STATE.counter = itertools.count()
+    return f"_t{next(counter)}"
+
+
+def is_term(value) -> bool:
+    """Whether `value` is a `Term` runtime expression."""
+    return isinstance(value, RuntimeExpr) and value.__egg_typed_expr__.tp == _TERM_TYPE
+
+
+class Binder:
+    """Bind `Term` DAGs once in bottom-up topological order as depth-1 egglog `let` actions.
+
+    Each bound `Term`'s key maps in `handles` to a depth-0 `LetRefDecl` handle. Subsequent facts,
+    checks, lookups, and bundles pass those handles instead of deep `Term` trees, avoiding repeated
+    recursive walks inside egglog's expression lowering."""
+
+    def __init__(self) -> None:
+        self.actions: list = []
+        self.handles: dict[Hashable, Term] = {}
+        self._refs: dict[TypedExprDecl, TypedExprDecl] = {}
+
+    def _lower(self, root: TypedExprDecl, decls: Declarations, *, bind_root: bool) -> TypedExprDecl:
+        if bind_root and (held := self._refs.get(root)) is not None:
+            return held
+        if not isinstance(root.expr, CallDecl):
+            return root
+        rebuilt: dict[TypedExprDecl, TypedExprDecl] = {}
+        stack: list[tuple[TypedExprDecl, bool]] = [(root, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if node is not root and node in self._refs:
+                continue
+            if node in rebuilt:
+                continue
+            if not isinstance(node.expr, CallDecl):
+                rebuilt[node] = node
+                continue
+            if not expanded:
+                stack.append((node, True))
+                for arg in reversed(node.expr.args):
+                    if isinstance(arg.expr, CallDecl) and arg not in self._refs and arg not in rebuilt:
+                        stack.append((arg, False))
+                continue
+            call = node.expr
+            new_args = tuple(self._refs.get(arg, rebuilt.get(arg, arg)) for arg in call.args)
+            shallow_call = (call if new_args == call.args
+                            else CallDecl(call.callable, new_args, call.bound_tp_params))
+            shallow_te = node if shallow_call is call else TypedExprDecl(node.tp, shallow_call)
+            if node.tp == _TERM_TYPE and (bind_root or node is not root):
+                name = _next_let_name()
+                ref_te = TypedExprDecl(node.tp, LetRefDecl(name))
+                self.actions.append(let(name, RuntimeExpr.__from_values__(decls, shallow_te)))
+                self._refs[node] = ref_te
+                self.handles[node] = RuntimeExpr.__from_values__(_TERM_DECLS, ref_te)
+            else:
+                rebuilt[node] = shallow_te
+        return self._refs[root] if bind_root else rebuilt[root]
+
+    def bind(self, term: Term) -> Term:
+        """Bind `term` and its `Term` descendants, returning its depth-0 handle."""
+        if not isinstance(term, RuntimeExpr):
+            raise TypeError(f"{term!r} is no egglog term")
+        te = term.__egg_typed_expr__
+        if (held := self.handles.get(te)) is not None:
+            return held
+        if isinstance(te.expr, LetRefDecl):
+            return term
+        self._lower(te, term.__egg_decls__, bind_root=True)
+        return self.handles[te]
+
+    def shallow(self, term: Term) -> Term:
+        """Bind `term`'s `Term` descendants while keeping `term`'s own top-level `CallDecl`."""
+        if not isinstance(term, RuntimeExpr):
+            raise TypeError(f"{term!r} is no egglog term")
+        te = term.__egg_typed_expr__
+        if not isinstance(te.expr, CallDecl):
+            return term
+        lowered = self._lower(te, term.__egg_decls__, bind_root=False)
+        return term if lowered is te else RuntimeExpr.__from_values__(term.__egg_decls__, lowered)
 
 
 @overload

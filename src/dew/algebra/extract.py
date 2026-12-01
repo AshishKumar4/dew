@@ -29,7 +29,7 @@ from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Protocol
 
 import numpy as np
-from egglog import BaseExpr, DagCostModel, EGraph, get_callable_fn
+from egglog import BaseExpr, DagCostModel, EGraph
 from egglog.egraph import ComparableAdd
 
 from dew.algebra import terms
@@ -137,16 +137,15 @@ def recorded[Price: Linear, Root: BaseExpr](graph: EGraph, root: Root, model: Da
     # The root first, so its constructors' tables are among those read: on a graph that does not hold it
     # yet, its rows are made by the extraction, after the tables were listed.
     graph.register(root)
-    tables = {function for function, _ in graph.all_function_sizes()}
+    tables = {ref for function, _ in graph.all_function_sizes()
+              if (ref := terms.callable_ref(function)) is not None}
     nodes: dict[Hashable, Node[Price]] = {}
 
     def marginal(egraph: EGraph, node: BaseExpr) -> Price:
         price = model.marginal_cost(egraph, node)
-        function = get_callable_fn(node)
-        found = egraph.lookup_function_value(node) if function in tables else None
+        found = egraph.lookup_function_value(node) if terms.made_by(node) in tables else None
         key = terms.key(node)
-        nodes[key] = Node(key, key if found is None else terms.key(found),
-                          tuple(terms.key(argument) for argument in terms.arguments(node)), price)
+        nodes[key] = Node(key, key if found is None else terms.key(found), terms.child_keys(node), price)
         return price
 
     form, greedy = graph.extract(root, include_cost=True, extractor="greedy-dag",
