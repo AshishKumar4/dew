@@ -2167,13 +2167,17 @@ def test_shared_divisor_fanout_stays_bounded_and_proven_matches_region_on_chaine
     assert p_apart == reg.apart
 
 
-def test_let_bound_stated_preserves_facts_order_and_existing_graph_symbols():
+def test_let_bound_stated_preserves_facts_order_precedence_and_symbols():
     """`program.stated` and `program.graphed` bind shared `Term` DAGs without changing extracted terms,
-    reordering caller actions over bodyless Term functions, or colliding with prepopulated graph lets."""
-    from egglog import Vec, function, i64, set_
+    reordering caller actions, overriding caller first-wins facts, or colliding with committed or pending
+    graph symbols."""
+    from egglog import Vec, eq, function, i64, set_
 
     @function(merge=lambda old, _new: old)
     def held_slot() -> terms.Term: ...
+
+    @function(egg_fn="$_t0", merge=lambda old, _new: old)
+    def reserved_slot() -> terms.Term: ...
 
     def diamond(x):
         a = x
@@ -2182,7 +2186,7 @@ def test_let_bound_stated_preserves_facts_order_and_existing_graph_symbols():
         return a
 
     closed = jax.make_jaxpr(diamond)(jax.ShapeDtypeStruct((4, 8), jnp.float32))
-    region = terms.region(closed)
+    region = terms.region(closed, ranges={0: 16.0})
     schedule = cost.fused(cost.target())
     with program.fresh_graph(algebra.rules.FACTS) as graph:
         pre = graph.let("_t0", terms.Term.leaf(i64(99)))
@@ -2191,14 +2195,27 @@ def test_let_bound_stated_preserves_facts_order_and_existing_graph_symbols():
         assert len(chosen) == len(roots) == 1
         assert terms.key(chosen[0]) == terms.key(roots[0])
         assert price.value > 0.0
-        assert graph.extract(pre) == terms.Term.leaf(i64(99))
-        # Caller actions run in order after region facts (setting a bodyless Term function before reading it),
-        # and a second `stated` call on the same e-graph avoids all already-registered let symbols.
+        assert terms.key(graph.extract(pre)) == terms.key(terms.Term.leaf(i64(99)))
+        # Caller actions run before region facts (setting a bodyless Term function before reading it),
+        # and a second `stated` call on the same graph avoids all already-registered let symbols.
+        slot_bundle = terms.Term.bundle(Vec[terms.Term](held_slot()))
         second = program.stated(
             graph, region,
             set_(held_slot()).to(terms.Term.leaf(i64(0))),
-            terms.Term.bundle(Vec[terms.Term](held_slot())),
+            slot_bundle,
         )
         assert terms.key(roots[0]) in second
-        assert graph.lookup_function_value(held_slot()) == terms.Term.leaf(i64(0))
+        graph.check(eq(held_slot()).to(terms.Term.leaf(i64(0))))
+        expected_bundle = terms.Term.bundle(Vec[terms.Term](terms.Term.leaf(i64(0))))
+        assert terms.key(graph.extract(slot_bundle)) == terms.key(expected_bundle)
         assert graph.lookup_function_value(algebra.rules.shape(roots[0])) is not None
+    # On an empty graph, caller actions win first-wins merges over region facts and pending explicit
+    # `egg_fn` names are reserved before binder let names are allocated.
+    with program.fresh_graph(algebra.rules.FACTS) as graph:
+        program.stated(
+            graph, region,
+            set_(algebra.rules.log2_bound(terms.Term.leaf(i64(0)))).to(i64(0)),
+            set_(reserved_slot()).to(terms.Term.leaf(i64(0))),
+        )
+        assert terms.integer(graph.extract(algebra.rules.log2_bound(terms.Term.leaf(i64(0))))) == 0
+        graph.check(eq(reserved_slot()).to(terms.Term.leaf(i64(0))))

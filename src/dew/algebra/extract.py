@@ -32,7 +32,7 @@ import numpy as np
 from egglog import BaseExpr, DagCostModel, EGraph
 from egglog.egraph import ComparableAdd
 
-from dew.algebra import terms
+from dew.algebra import _bind, terms
 
 
 @dataclasses.dataclass(frozen=True)
@@ -138,14 +138,14 @@ def recorded[Price: Linear, Root: BaseExpr](graph: EGraph, root: Root, model: Da
     # yet, its rows are made by the extraction, after the tables were listed.
     graph.register(root)
     tables = {ref for function, _ in graph.all_function_sizes()
-              if (ref := terms.callable_ref(function)) is not None}
+              if (ref := _bind.callable_ref(function)) is not None}
     nodes: dict[Hashable, Node[Price]] = {}
 
     def marginal(egraph: EGraph, node: BaseExpr) -> Price:
         price = model.marginal_cost(egraph, node)
         found = egraph.lookup_function_value(node) if terms.made_by(node) in tables else None
         key = terms.key(node)
-        nodes[key] = Node(key, key if found is None else terms.key(found), terms.child_keys(node), price)
+        nodes[key] = Node(key, key if found is None else terms.key(found), _bind.child_keys(node), price)
         return price
 
     form, greedy = graph.extract(root, include_cost=True, extractor="greedy-dag",

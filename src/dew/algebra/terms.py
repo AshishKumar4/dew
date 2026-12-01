@@ -26,9 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from egglog import (
-    ActionLike,
     BaseExpr,
-    EGraph,
     Expr,
     String,
     StringLike,
@@ -57,14 +55,6 @@ from jax.experimental.layout import Layout
 from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
-from dew.algebra import _bind
-from dew.algebra._bind import (
-    callable_ref as callable_ref,
-    child_keys as child_keys,
-    int_lit as int_lit,
-    shape_vec as shape_vec,
-    str_lit as str_lit,
-)
 from dew.algebra._proofs import (
     APART_BOUNDED,
     NOTHING,
@@ -1255,24 +1245,6 @@ def declarations(language: object) -> Declarations:
     if not isinstance(language, HasDeclarations):
         raise TypeError(f"{language!r} declares no egglog language")
     return language.__egg_decls__
-
-
-def _term_type():
-    sample = Term.leaf(i64(0))
-    if not isinstance(sample, RuntimeExpr):
-        raise TypeError(f"{sample!r} is no egglog term")
-    return sample.__egg_typed_expr__.tp
-
-
-_TERM_TYPE = _term_type()
-_TERM_DECLS = declarations(Term)
-
-
-class Binder(_bind.Binder[Term]):
-    """Bind `Term` constructor DAGs once in bottom-up topological order as depth-1 egglog `let` actions."""
-
-    def __init__(self, graph: EGraph, pending: Iterable[ActionLike] = ()) -> None:
-        super().__init__(graph, Term, _TERM_DECLS, _TERM_TYPE, pending)
 
 
 type Ranges = Mapping[int, float | tuple[float, float] | Proven] | None

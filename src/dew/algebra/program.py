@@ -31,7 +31,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._facts import Held
-from dew.algebra import cost, extract, fusion, rules, terms
+from dew.algebra import _bind, cost, extract, fusion, rules, terms
 from dew.algebra.extract import Linear
 from dew.nn.derivatives import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
 from dew.nn.kernels import generation
@@ -919,10 +919,10 @@ def graphed(region: terms.Region, graph: EGraph) -> tuple[terms.Term, list[terms
     literals are powers of two or one, the primitives a stable rule writes): its roots bundled and the roots,
     the facts saturated."""
     roots = region.roots()
-    binder = terms.Binder(graph)
-    bound_roots = [binder.bind(root) for root in roots]
+    bound = stated(graph, region)
+    bound_roots = [bound.get(terms.key(root), root) for root in roots]
     bundle = terms.Term.bundle(Vec[terms.Term](*bound_roots) if bound_roots else Vec[terms.Term].empty())
-    stated(graph, region, bundle, _binder=binder)
+    graph.register(bundle)
     graph.run(rules.FACTS.saturate())
     return bundle, roots
 
@@ -944,8 +944,7 @@ def dtype_parameter(region: terms.Region, index: int, primitive, params):
     return set_(rules.param_dtype(i64(index))).to(String(np.dtype(dtype).name))
 
 
-def stated(graph: EGraph, region: terms.Region, *registered,
-           _binder: terms.Binder | None = None) -> dict[Hashable, terms.Term]:
+def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, terms.Term]:
     """The facts `region`'s parameters and literals state, registered in `graph` (`graphed`'s) beside
     `registered` in one call (egglog's every call its own program: 200 facts took 98 ms one at a time, 53 at
     once): each term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along one
@@ -955,9 +954,9 @@ def stated(graph: EGraph, region: terms.Region, *registered,
     reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
     (`rules.least`), each extent's power of two (`rules.log2_of`) and each reduction's length's
     (`rules.sum_length`). Returns a map from each bound term's key to its depth-0 let handle."""
-    binder = terms.Binder(graph, pending=registered) if _binder is None else _binder
+    binder = _bind.Binder(graph, pending=registered)
     bound = binder.bind
-    int_, text_, shape_vec = terms.int_lit, terms.str_lit, terms.shape_vec
+    int_, text_, shape_vec = _bind.int_lit, _bind.str_lit, _bind.shape_vec
     facts: list = []
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
@@ -1024,8 +1023,8 @@ def stated(graph: EGraph, region: terms.Region, *registered,
         narrowest = max((dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)),
                         key=lambda dtype: jnp.finfo(dtype).minexp)
         facts.append(set_(rules.least()).to(int_(int(jnp.finfo(narrowest).minexp))))
-    if binder.actions or facts or registered:
-        graph.register(*binder.actions, *facts, *registered)
+    if registered or binder.actions or facts:
+        graph.register(*registered, *binder.actions, *facts)
     return binder.handles
 
 
@@ -1073,7 +1072,7 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
     accumulation wider than their operands they round back from), which of those are matrix products
     (`rules.matrix_product`), which values are matrices (`rules.matrix`), and the broadcasts of a vector to
     each matrix's extent along either axis (`rules.lifted`), their parameters added to the region's table."""
-    int_, shape_vec = terms.int_lit, terms.shape_vec
+    int_, shape_vec = _bind.int_lit, _bind.shape_vec
     facts: list = []
     for term, extent in region.shapes:
         if len(extent) == 2:
