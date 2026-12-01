@@ -52,6 +52,7 @@ from dew.nn.sharding import (
     on_shards,
     placed_layout,
     shard_shapes,
+    stored_path,
 )
 
 
@@ -811,7 +812,11 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     mesh = jax.sharding.get_abstract_mesh()
     held = shard_shapes((lhs,), (split,))[0]
     rows = jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
-    return split, {1 + index: layout.leaf_spec(mesh, path, each)
+    # Each matrix where the layout placed it, read at the path it is stored at (`stored_path`): by its
+    # declared axes, or by its shape where it declares none, as the layout placed the stored leaf; read
+    # elsewhere it is resharded on each call, a scanned run's whole bank on each iteration. The
+    # parameters' axes are Auto (`Layout`'s), so the operand's type carries no sharding to read.
+    return split, {1 + index: layout.leaf_spec(mesh, stored_path(path), each)
                    for index, (path, each) in enumerate(zip(paths, matrices, strict=True))}, rows
 
 

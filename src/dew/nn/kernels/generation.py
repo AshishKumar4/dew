@@ -138,8 +138,8 @@ class Choice(enum.StrEnum):
     HEAD = 'head'
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
-    "scanned", the default (row 4074), runs each run of like layers and each period's repeats under one
-    scanned body; "plain" runs every layer unrolled."""
+    "scanned" runs each run of like layers and each period's repeats under one scanned body; "plain", the
+    default until a scanned step holds and takes no more than it (row 4074), runs every layer unrolled."""
     LINEAR_CE = 'linear_ce'
     LOW_RANK = 'low_rank'
     MEMORY_FORM = 'memory_form'

@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import ClassVar, Literal
 
+import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.batch import Variables
@@ -25,6 +26,7 @@ from dew.objectives.base import Effects, Loss, Objective, ProgramModule
 from dew.objectives.lm.chunked import (
     Terms,
     chunked_tile,
+    cotangent_operand_bytes,
     fused_tokens,
     head_cross_entropy,
     reads_states,
@@ -152,12 +154,18 @@ class HeadedObjective(Objective[Loss, Effects]):
         tokens, columns = whole
         # A tile forms its logits at least in float32 (`_tile_logits`' product), whatever the whole head
         # held (a single GPU's bf16 logits), a wider type its own.
-        width = max(itemsize, 4)
+        logits = jnp.dtype(jnp.float64 if itemsize > 4 else jnp.float32)
+        width = logits.itemsize
+        # Where its backward takes the cotangent in parts, the forms it holds them in (`cotangent_operand_
+        # bytes`): an unfused tile's beside its logits, a fused chunk's in their place, which it forms its
+        # cotangent from within one fusion (#5015: 16 and 12 bytes a logit at each route's peak).
+        operand = cotangent_operand_bytes(self.model, logits)
         if not fused:
-            return width * min(tile[0], tokens) * tile_columns(columns, self.head_chunks, tile[1])
+            return ((width + operand) * min(tile[0], tokens)
+                    * tile_columns(columns, self.head_chunks, tile[1]))
         if not isinstance(self.model, LogitsWidth | StatesVocabulary) or logits_width(self.model) != columns:
             return None
-        return width * fused_tokens(tokens, columns, tile) * columns
+        return (operand or width) * fused_tokens(tokens, columns, tile) * columns
 
     def tile_head(self, tile: tuple[int, int] | None = None) -> str | None:
         """Move a head that keeps its whole logits to `tile`, and report what it moved to.
