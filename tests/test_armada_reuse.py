@@ -118,6 +118,32 @@ def test_a_plan_names_what_changed_for_each_row_it_did_not_keep_by_their_seconds
     assert "tests/test_a.py::<file>" not in alone and helper_part not in alone
 
 
+def test_a_plan_states_a_rows_probe_only_miss_with_both_answers(
+        ci, tmp_path, monkeypatch, cache_worker, capsys):
+    """A row whose lookup missed on a probe alone (a file its run only stat'ed) is stated by the plan whole:
+    the probe's part and normalized path, what it answers now and what its record kept answered then (the
+    record keeps each probe's answer beside its digest, `run_keys.probe_answers`), and both digests, so a
+    probe-only miss is attributed from data rather than from its digest (Main, 2026-12-01)."""
+    verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    probed = tmp_path / "tests/fixtures/probed.bin"
+    probed.parent.mkdir(parents=True, exist_ok=True)
+    probed.write_bytes(b"1234")
+    test_a = tmp_path / "tests/test_a.py"
+    test_a.write_text("import os\n" + test_a.read_text().replace(
+        "def test_a():\n", "def test_a():\n    assert os.path.exists('tests/fixtures/probed.bin')\n"))
+    rows = [(f"tests/test_{name}.py", "") for name in ("a", "b", "c")]
+    armada_task(ci, monkeypatch, verdict)
+    probed.write_bytes(b"123456")
+    capsys.readouterr()
+    changed: dict[str, float] = {}
+    ci.reusable("3.12", rows, ci.shared("3.12"), {}, changed, {row_: 10.0 for row_ in rows}, {})
+    part = "probe:tests/fixtures/probed.bin"
+    assert changed == {part: 10.0}
+    [said] = [line for line in capsys.readouterr().err.splitlines() if "a probe alone changed" in line]
+    assert ("3.12:tests/test_a.py" in said and f"{part} (path tests/fixtures/probed.bin)" in said
+            and "answers 'file 6 0' here and answered 'file 4 0' at its record" in said)
+
+
 def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_every_file(
         ci, tmp_path, monkeypatch, cache_worker):
     """The plan reads the test cache with its read token: the files whose rows ran green on exactly these

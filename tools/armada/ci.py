@@ -440,11 +440,13 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
     misses: dict[tuple[str, str], list[str]] = {}
     changes: dict[tuple[str, str], list[list[str]]] = {}
+    probes: dict[tuple[str, str], list[dict[str, str]]] = {}
     def hit(each_row: tuple[str, str]) -> str | None:
         name, group = each_row
         for each in held:
             found = green_record(python, name, group, common, token, [each], reading,
-                                 misses.setdefault(each_row, []), changes.setdefault(each_row, []))
+                                 misses.setdefault(each_row, []), changes.setdefault(each_row, []),
+                                 probes.setdefault(each_row, []))
             # Kept only where its green run is kept by its key, as the task reads it.
             if found is not None and recorded(
                     green_key(python, row(python, name, group), each, found[0]["key"]), token) is not None:
@@ -465,6 +467,14 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
                 # A change none can name (`run_keys.UNRECORDED`) is no part's sole one.
                 if alone is not None and len(parts) == 1 and parts[0] != run_keys.UNRECORDED:
                     alone[parts[0]] = alone.get(parts[0], 0.0) + weight
+        # A few rows a probe alone reran, each stated whole (`probe_miss`): the answer behind each digest, and
+        # the record schema it was read in, so such a miss is attributed from data (Main, 2026-12-01).
+        said = [(each, probes[each][0]) for each in rows if each not in found and probes.get(each)]
+        for (name, group), miss in said[:PROBES_SAID]:
+            print(f"plan: {python}: a probe alone changed for {row(python, name, group)}: {miss['part']} "
+                  f"(path {miss['path']}) answers {miss['here']!r} here and answered {miss['then']!r} at its "
+                  f"record; its part {miss['digest here']} here, {miss['digest then']} recorded "
+                  f"({records.CACHE_PREFIX}/{python})", file=sys.stderr)
     return found
 
 
@@ -537,9 +547,30 @@ def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[st
     return names, kept
 
 
+PROBES_SAID = 3
+"""How many probe-only misses a plan states for each Python (`reusable`): bounded, a row each."""
+
+
+def probe_miss(changed: list[str], found: Mapping,
+               parts: Sequence[tuple[str, bytes]]) -> dict[str, str] | None:
+    """Where a row's lookup changed only a probe (`changed`, `run_keys.changed_parts`): its part, the path
+    it probes normalized, what it answers here and what its record (`found`) kept answered
+    (`run_keys.probe_answers`; "not kept" by a record written before its answers were), and its part's digest
+    here and at the record; else None."""
+    if len(changed) != 1 or not changed[0].startswith(followed.PROBED):
+        return None
+    part = changed[0]
+    return {"part": part, "path": os.path.normpath(part.removeprefix(followed.PROBED)),
+            "here": run_keys.probe_answers(parts).get(part, "not probed here"),
+            "then": (found.get("probes") or {}).get(part, "not kept"),
+            "digest here": run_keys.part_digests(parts).get(part, ""),
+            "digest then": (found.get("parts") or {}).get(part, "")}
+
+
 def green_record(python: str, name: str, split: str, common: str, token: str, classes: list[str],
                  reading: "Reading | None", why: list[str],
-                 changed: list[list[str]] | None = None) -> tuple[dict, str] | None:
+                 changed: list[list[str]] | None = None,
+                 probed: list[dict[str, str]] | None = None) -> tuple[dict, str] | None:
     """The record of test file `name`'s row (in `split`'s group) that ran green on exactly these inputs on one
     of `classes`, the first found, with its class; else None. The plan (`reusable`) and a task (`reused`) read
     it alike, from one reading of the inputs (`Reading`). A row's key hashes the inputs its run executed, so
@@ -585,6 +616,10 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         why.append(records.missed(found, key, current))
         if changed is not None and found is not None and why[-1] == records.MISSED["inputs"]:
             changed.append(run_keys.changed_parts(found.get("parts"), run_keys.part_digests(parts)))
+            # A probe its sole change (`probe_miss`): what was answered here and at the record, for the plan's
+            # bounded account of such misses.
+            if probed is not None and parts is not None and (miss := probe_miss(changed[-1], found, parts)):
+                probed.append(miss)
         if key is not None:
             if found["key"] is not None and found["key"] == key and standing(found, current):
                 return found, each

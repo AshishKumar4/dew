@@ -168,6 +168,16 @@ def part_digests(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
     return {name: hashlib.sha256(part).hexdigest()[:16] for name, part in parts}
 
 
+def probe_answers(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
+    """Each probe part's answer, in its order (`digests.probed`: "missing", "directory", or "file", its size
+    but a Python module's, and whether it executes), by its part's name: what a record keeps of its probes
+    beside their digests (`record`), so a later lookup that misses on a probe alone states what was answered
+    then and now (Main, 2026-12-01: a probe-only miss's record answer could not be told from its digest).
+    Never a file's bytes: a probe reads none."""
+    return {name: part[len(name.encode()):].decode(errors="replace")
+            for name, part in parts if name.startswith(followed.PROBED)}
+
+
 UNRECORDED = "unrecorded"
 """What a row's lookup that missed names as changed where its last run kept no parts to compare (`changed_parts`):
 no input, so no part's sole change (ci.py's `reusable`)."""
@@ -564,6 +574,8 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
         body = json.dumps({"key": key, "why": stated,
                            "depends": ran["depends"], "row": row_, "reads": ran["reads"],
                            "parts": None if parts is None else part_digests(parts),
+                           **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
+                              else {}),
                            "shared": SHARED_PARTS.get(common),
                            **({"read": read} if ran["depends"] is None and read is not None else {}),
                            "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
