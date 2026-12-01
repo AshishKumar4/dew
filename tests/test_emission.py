@@ -2256,6 +2256,28 @@ def test_a_scan_unrolled_whole_carries_each_trips_layouts_in_turn():
         plgpu.Layout.WG_STRIDED((256,), vec_size=2).to_mgpu(), narrow.to_mgpu(), narrow.to_mgpu()]
 
 
+def test_an_unrolled_scan_prices_each_atomic_add_in_its_own_layout():
+    """Two copies of one scan body add the same row, first at two words a lane and then one:
+    eight scalar warp stores a trip touch eight sectors each on the first trip, four on the second."""
+    row = jax.ShapeDtypeStruct((256,), jnp.float32)
+    wide = plgpu.Layout.WG_STRIDED(row.shape, vec_size=2)
+    narrow = plgpu.Layout.WG_STRIDED(row.shape, vec_size=1)
+
+    def body(x_ref, o_ref):
+        def add(value, _):
+            plgpu.atomic_add(o_ref, value)
+            return plgpu.layout_cast(value, narrow), None
+
+        lax.scan(add, plgpu.layout_cast(x_ref[...], wide), None, length=2, unroll=True)
+
+    launch = plgpu.kernel(body, out_type=row, compiler_params=plgpu.CompilerParams())
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(row)
+    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                 if "cost_estimate" in equation.params]
+    with generation.assumed("sm90"):
+        assert emission.work_of(kernel).global_reductions == 64 + 32
+
+
 @pytest.mark.parametrize(("start", "requests"), [(0, 64), (2, 72), (None, 72)])
 def test_an_atomic_adds_requests_read_its_views_origin_in_a_sector(start, requests):
     """A row of 256 fp32 words added atomically from the strided layout a load takes (two adjacent words a
