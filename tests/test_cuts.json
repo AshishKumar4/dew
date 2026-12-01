@@ -220,10 +220,10 @@
 "tests/test_attention_decode_template.py::test_a_decode_step_over_a_quantized_cache_is_on_par_interpreted[sm90-16-int8]",
 "tests/test_attention_decode_template.py::test_a_decode_step_through_the_template_is_on_par_interpreted[sm80-bfloat16-mha-softcap]",
 "tests/test_attention_decode_template.py::test_a_decode_step_through_the_template_is_on_par_interpreted[sm90-bfloat16-mha-plain]",
-"tests/test_attention_decode_template.py::test_a_decode_step_through_the_template_is_on_par_interpreted[sm90-float16-one-query-plain]",
-"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm100-split]",
-"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm80-single]",
-"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm90-single-head]",
+"tests/test_attention_decode_template.py::test_a_decode_step_whose_programs_fill_the_gpu_finishes_each_row_in_its_walk_interpreted[plain]",
+"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm120-single]",
+"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm80-split]",
+"tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm90-single]",
 "tests/test_attention_decode_template.py::test_a_decode_step_with_output_hooks_compiles_spill_free[sm90-split]",
 "tests/test_attention_decode_template.py::test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_steps",
 "tests/test_attention_decode_template.py::test_a_decode_steps_state_resumed_over_the_rest_of_its_keys_is_its_whole_softmax_interpreted[256-sinks]",
@@ -860,10 +860,10 @@
 "tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[b200-bf16-forward-32x32]",
 "tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[b200-fp32-forward-64x128]",
 "tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[b200-temperature-forward-64x64]",
-"tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[h100-fp32-forward-64x64]",
-"tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[rtx5090-bf16-forward-64x64]",
+"tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[h100-fp32-step-128x64]",
+"tests/test_attention_triton.py::test_a_triton_launchs_shared_memory_is_what_triton_allocates[rtx5090-bf16-step-64x64]",
 "tests/test_attention_triton.py::test_an_fp32_training_step_at_its_own_configs_compiles_within_an_a100s_block[64]",
-"tests/test_attention_triton.py::test_an_integer_parameter_keys_and_runs",
+"tests/test_attention_triton.py::test_an_output_hook_of_the_call_s_own_width_keys_and_runs",
 "tests/test_attention_triton.py::test_cotangents_that_cancel_across_a_key_cancel_within_the_sums_bound[bfloat16]",
 "tests/test_attention_triton.py::test_cotangents_that_cancel_across_a_key_cancel_within_the_sums_bound[float32]",
 "tests/test_attention_triton.py::test_one_run_a_query_is_the_interval_the_frozen_mainloop_walks[Tiles(block_q=32, block_k=32, warps=4, stages=2)]",
@@ -894,8 +894,8 @@
 "tests/test_attention_triton.py::test_the_plain_forward_is_on_par_over_runs[runs-causal-Tiles(block_q=64, block_k=32, warps=4, stages=2)]"
 ],
 "tests/test_attention_triton_backward.py": [
-"tests/test_attention_triton_backward.py::test_the_backward_is_on_par_over_every_call_form[causal-window-Tiles(block_q=64, block_k=32, warps=4, stages=2)-default]",
-"tests/test_attention_triton_backward.py::test_the_backward_is_on_par_over_every_call_form[cross-causal-lengths-starts-Tiles(block_q=64, block_k=32, warps=4, stages=2)-default]",
+"tests/test_attention_triton_backward.py::test_the_backward_is_on_par_over_every_call_form[causal-window-Tiles(block_q=64, block_k=32, warps=4, stages=2)-accurate]",
+"tests/test_attention_triton_backward.py::test_the_backward_is_on_par_over_every_call_form[cross-causal-lengths-starts-Tiles(block_q=32, block_k=32, warps=4, stages=2)-default]",
 "tests/test_attention_triton_backward.py::test_the_backward_is_on_par_over_every_call_form[documents-Tiles(block_q=32, block_k=32, warps=4, stages=2)-accurate]",
 "tests/test_attention_triton_backward.py::test_the_backward_is_on_par_over_every_call_form[full-Tiles(block_q=128, block_k=64, warps=4, stages=2)-accurate]",
 "tests/test_attention_triton_backward.py::test_the_backward_is_on_par_over_every_call_form[full-Tiles(block_q=64, block_k=32, warps=4, stages=2)-accurate]",
@@ -3371,9 +3371,6 @@
 "tests/test_plan.py::test_a_trainer_built_after_the_process_releases_its_programs_traces_its_step_again",
 "tests/test_plan.py::test_fit_keeps_an_explicit_policy_without_a_frontier_probe[minimal_with_context]"
 ],
-"tests/test_plan_release.py": [
-"tests/test_plan_release.py::test_a_muon_step_short_of_more_than_parting_frees_recomputes_without_parting_first"
-],
 "tests/test_plan_resume.py": [
 "tests/test_plan_resume.py::test_a_resumed_run_continues_its_admitted_plan_without_timing"
 ],
@@ -3482,7 +3479,7 @@
 "tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[decay=scalar,delta=False,write_gate=True,skip=True,output=OutputNorm(epsilon=1e-06)]",
 "tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[decay=scalar,gates=Gates(write=step,limit=(0.0, 0.5)),delta=False,skip=True]",
 "tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[delta=False,reads=apart]",
-"tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[l2norm=True]"
+"tests/test_recurrence.py::test_each_covering_hook_combination_steps_as_its_float64_form[l2norm=True,scale=0.25]"
 ],
 "tests/test_recurrence_chunk.py": [
 "tests/test_recurrence_chunk.py::test_a_forked_call_of_entry_writes_of_no_terms_lowers_on_the_template[Hooks(conv=None, l2norm=False, scale=0.25, decay='scalar', gates=None, delta=True, write_gate=False, rated=False, skip=False, output=None, write_bound=1.0, unit_queries=False, unit_reads=False, decay_bound=None, reads='after', own_weight=False, ranks=1, turns=0, erase='tied', value_decay=False, substeps=1, coupled=None)]",
@@ -3881,6 +3878,9 @@
 "tests/test_rl_expert_balance.py": [
 "tests/test_rl_expert_balance.py::test_a_policy_run_moves_each_balancing_bias_by_its_pooled_load_once_per_committed_update[ppo]"
 ],
+"tests/test_rl_methods.py": [
+"tests/test_rl_methods.py::test_each_method_is_its_papers_objective[grpo--]"
+],
 "tests/test_router_kernel.py": [
 "tests/test_router_kernel.py::test_a_routers_choice_on_the_fused_kernel_is_on_par_with_xlas[sm90-128-8-normalized]",
 "tests/test_router_kernel.py::test_a_routers_step_compiles_its_one_fused_launch_without_a_spill[128 scored-sm80]"
@@ -3967,6 +3967,9 @@
 "tests/test_samplers.py::test_solver_matches_diffusers_latents_and_gradient[dpm_multistep.pp_2m]",
 "tests/test_samplers.py::test_solver_matches_diffusers_latents_and_gradient[dpm_singlestep.pp_2]",
 "tests/test_samplers.py::test_solver_matches_diffusers_latents_and_gradient[lms.4]"
+],
+"tests/test_saved_models.py": [
+"tests/test_saved_models.py::test_a_jepa_run_exports_and_loads_as_its_encoder"
 ],
 "tests/test_saved_runs.py": [
 "tests/test_saved_runs.py::test_a_decision_run_this_dew_saves_resumes_when_its_command_runs_again_or_from_its_record[decision]",
