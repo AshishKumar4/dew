@@ -2,8 +2,53 @@
 once, into the jaxpr certification replays and compiles beside it, and the program it lowers is the one it
 lowers with no certification pending (row 8720)."""
 
+import threading
+
 import numpy as np
+import pytest
 from process_support import fresh, keeping_picks
+
+from dew.nn.kernels.templates import lowerings
+
+
+def test_a_queued_capture_is_lowered_once_by_whichever_thread_asks_first():
+    """A capture's replay queued on its block's pool and asked for by a certification in turn on another
+    thread (a replayed derivative's launch) is run once, by the asker, whose result the pool's job then finds
+    (`lowerings.ran`); a certification in turn asking again finds it under way, none of its own (row 14442: a
+    B200 step's RMS norms lowered twice, by a replay's derivative and by their own queued captures)."""
+    key, runs = ("row 14442", "queued"), []
+
+    def replay():
+        runs.append(threading.current_thread().name)
+        return {}, "verdict key", False
+
+    lowering, queued = lowerings.queued(key, replay)
+    asker = threading.Thread(target=lowerings.ran, args=(key, lowering), name="in turn")
+    asker.start()
+    asker.join()
+    lowerings.ran(key, lowering)
+    again, mine = lowerings.reserved(key)
+    assert queued and not mine and again is lowering, (queued, mine)
+    assert runs == ["in turn"] and lowering.future.result() == ({}, "verdict key", False), runs
+    lowerings.withdrawn(key)
+
+
+def test_a_failed_lowering_raises_to_its_readers_and_the_next_asking_lowers_afresh():
+    """A lowering whose work raised raises to each reader (`future`) and is withdrawn, so a later
+    certification of the launch lowers it afresh rather than reading the failure (the review of row 14442's
+    fix: an interrupted lowering re-raised forever)."""
+    key = ("row 14442", "failed")
+
+    def refused() -> tuple[dict, str | None, bool]:
+        raise RuntimeError("refused alone")
+
+    lowering, mine = lowerings.reserved(key)
+    lowerings.finished(key, lowering, refused)
+    with pytest.raises(RuntimeError, match="refused alone"):
+        lowering.future.result()
+    afresh, again = lowerings.reserved(key)
+    assert mine and again and afresh is not lowering
+    lowerings.withdrawn(key)
 
 CAPTURED_STEP = """
 import dataclasses
