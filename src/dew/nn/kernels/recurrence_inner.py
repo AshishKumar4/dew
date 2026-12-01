@@ -149,16 +149,21 @@ def chunk(form: TTT | Titans, operands: MiniBatch, *, dtype=None):
     checked(form, operands)
     query, key, value = operands.query, operands.key, operands.value
     dtype = jnp.result_type(query, key, value) if dtype is None else dtype
-    gates = (operands.rate,) if isinstance(form, TTT) else tuple(
-        jnp.full_like(operands.rate, fill) if given is None else given
-        for given, fill in ((operands.rate, 0), (operands.momentum, 0), (operands.kept, 1)))
-    q, k, v, affine, gates, states = prepared_operands(query, key, value, operands.weight, operands.bias,
-                                                       gates, operands.state, form.shapes(key.shape[-1]),
-                                                       operands.scale, valid=operands.valid)
     step = _ttt if isinstance(form, TTT) else _titans
-    keys, *rest = mini_batches(form.mini_batch, k, q, v, *gates, valid=operands.valid)
-    final, out = memory_chunks(functools.partial(step, form, affine), states, (rest[0], keys, *rest[1:]))
-    return assembled(out, q.shape[2], dtype), final
+
+    def laid(given: MiniBatch):
+        # The operands' layout into mini-batches, inside the driver's recompute region (`memory_chunks`).
+        gates = (given.rate,) if isinstance(form, TTT) else tuple(
+            jnp.full_like(given.rate, fill) if gate is None else gate
+            for gate, fill in ((given.rate, 0), (given.momentum, 0), (given.kept, 1)))
+        q, k, v, affine, gates, states = prepared_operands(
+            given.query, given.key, given.value, given.weight, given.bias, gates, given.state,
+            form.shapes(given.key.shape[-1]), given.scale, valid=given.valid)
+        keys, *rest = mini_batches(form.mini_batch, k, q, v, *gates, valid=given.valid)
+        return functools.partial(step, form, affine), states, (rest[0], keys, *rest[1:])
+
+    final, out = memory_chunks(laid, operands)
+    return assembled(out, query.shape[1], dtype), final
 
 
 def _ttt(form: TTT, affine, entering, at):

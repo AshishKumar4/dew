@@ -928,17 +928,23 @@ class InContextMemory(LinearProducts):
         """The readouts `[B, S, H, F]` of compacted rows of one document (`_one_document`), chunk by chunk
         (the module docstring)."""
         batch, length = steps.real.shape
-        laid = jax.tree.map(lambda field: sequence_blocks(field, self.chunk, leading=True), steps)
-        count = laid.real.shape[0]
-        rows = tuple(_rows(head.initial, steps.real) for head in heads)
-        carry = (rows, jax.tree.map(jnp.zeros_like, rows))
+
+        def laid(steps: _Steps):
+            # The steps' layout into chunks, inside the driver's recompute region (`memory_chunks`), then the
+            # entering carry.
+            blocks = jax.tree.map(lambda field: sequence_blocks(field, self.chunk, leading=True), steps)
+            rows = tuple(_rows(head.initial, steps.real) for head in heads)
+            carry = (rows, jax.tree.map(jnp.zeros_like, rows))
+            return functools.partial(self._chunk, heads=heads), carry, blocks
+
         # Where the run's remat recomputes the chunks (`CHUNK`), each chunk's work is recomputed from the
-        # carry it entered with, the scan stacking that carry alone; elsewhere it stacks every value of a
-        # chunk's gradients and steps, as fast as the step that fits them runs (row 6577: recomputed always, a
-        # Titans step that fit ran 31-41% slower): the one driver of every memory's chunks
-        # (`residuals.memory_chunks`), the mini-batched kernel's too.
-        _, reads = memory_chunks(functools.partial(self._chunk, heads=heads), carry, laid)
-        return jnp.moveaxis(reads, 0, 1).reshape(batch, count * self.chunk, *reads.shape[3:])[:, :length]
+        # carry it entered with, the scan stacking that carry alone, the chunks laid out again from the
+        # steps; elsewhere it stacks every value of a chunk's gradients and steps, as fast as the step that
+        # fits them runs (row 6577: recomputed always, a Titans step that fit ran 31-41% slower): the one
+        # driver of every memory's chunks (`residuals.memory_chunks`), the mini-batched kernel's too.
+        _, reads = memory_chunks(laid, steps)
+        laid_out = jnp.moveaxis(reads, 0, 1)
+        return laid_out.reshape(batch, reads.shape[0] * self.chunk, *reads.shape[3:])[:, :length]
 
     def _chunk(self, carry: tuple, step: _Steps, *, heads: tuple[_Head, ...]) -> tuple:
         """One chunk of every row: its gradients at its start, its states, its readouts `[B, C, H, F]`.
