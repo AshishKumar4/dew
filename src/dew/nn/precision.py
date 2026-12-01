@@ -1635,8 +1635,8 @@ need no barrier (`uncontracted`)."""
 def no_contract() -> str | None:
     """The frontend attribute under which a compiler of `MARKED_BACKENDS` rounds a float add, subtract or
     multiply on its own, never contracted into a fused multiply-add (`jax.extend.backend
-    .no_contract_attribute`, the fork's from post112); None where the jaxlib marks nothing (a stock jaxlib),
-    or where the suite asks the barrier path (`dew._cache.BARRIERED`)."""
+    .no_contract_attribute`, the fork's from post112); None where the suite asks the barrier path
+    (`dew._cache.BARRIERED`)."""
     from jax.extend.backend import no_contract_attribute
 
     from dew import _cache
