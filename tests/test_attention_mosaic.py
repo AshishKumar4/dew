@@ -582,6 +582,17 @@ def test_the_backward_from_the_kept_output_is_on_par_interpreted(call, form):
     _check_backward(call, SHAPES["interpreted"], form=form, interpret=True, kept=template.Kept.OUTPUT)
 
 
+@INTERPRETS
+@on_each_family_for("form", ["default", "fused"])
+@pytest.mark.parametrize("call", CALLS)
+def test_a_backward_over_a_part_real_last_query_tile_is_on_par_interpreted(call, form):
+    """The backward of 160 queries over 256 keys, in two launches and in one: its queries padded to 256
+    for its 128-row programs, its third 64-row query tile 32 real rows and its fourth wholly padding, which
+    no key block reads (`attention_mosaic_program.read_tiles`), its keys whole tiles and pairs (no step
+    bounded by them): its dK, dV and its real queries' dQ within check 1 of the reference from float64."""
+    _check_backward(call, (1, 160, 2, 1), form=form, interpret=True, keys=256)
+
+
 def test_a_slope_reaches_a_custom_vjp_only_through_the_operands_it_feeds():
     """A score hook's slope along an input counts as reaching a `jax.custom_vjp` only where that input
     feeds one, through a jit's program operand by operand (`_reaches_custom_vjp`): a score added to a
