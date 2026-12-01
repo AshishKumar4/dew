@@ -1377,9 +1377,6 @@
 "tests/test_decision_laya.py::test_padded_rows_score_as_they_do_alone",
 "tests/test_decision_laya.py::test_the_rule_catches_a_head_that_ignores_the_question_type"
 ],
-"tests/test_decision_letters_context.py": [
-"tests/test_decision_letters_context.py::test_a_slot_readout_pools_each_option_line_from_the_context_that_holds_it"
-],
 "tests/test_decision_objective.py": [
 "tests/test_decision_objective.py::test_a_held_out_row_fewer_than_a_batch_counts_once_in_the_loss_and_the_metrics",
 "tests/test_decision_objective.py::test_a_held_pass_packs_its_rows_and_scores_every_row_once",
@@ -1640,12 +1637,6 @@
 "tests/test_delayed_nvfp4_parts.py::test_an_earlier_dews_checkpoint_resumes_where_an_update_applied_and_is_refused_partway",
 "tests/test_delayed_nvfp4_parts.py::test_an_optimizer_holding_updates_back_rolls_the_largest_of_every_call_it_held",
 "tests/test_delayed_nvfp4_parts.py::test_what_waits_rolls_once_an_update_applies_and_a_skipped_input_waits_for_none"
-],
-"tests/test_delayed_nvfp4_training.py": [
-"tests/test_delayed_nvfp4_training.py::test_a_split_step_rolls_the_largest_its_microbatches_recorded_into_each_history_once_an_update"
-],
-"tests/test_derived_catalogue.py": [
-"tests/test_derived_catalogue.py::test_a_step_compiled_ahead_asks_for_no_derivation_its_catalogue_lacks"
 ],
 "tests/test_derived_plan.py": [
 "tests/test_derived_plan.py::test_a_run_over_two_devices_that_sets_its_remat_derives_its_share_and_compiles_once",
@@ -3658,9 +3649,6 @@
 "tests/test_recurrence_template_stability.py::test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted[vector delta-steep then mild-None]",
 "tests/test_recurrence_template_stability.py::test_kimis_unit_keys_under_tiny_gates_at_the_floor_stays_finite_interpreted",
 "tests/test_recurrence_template_stability.py::test_the_narrow_gated_delta_gradient_compiles_for_an_h100"
-],
-"tests/test_recurrence_turned_certified.py": [
-"tests/test_recurrence_turned_certified.py::test_a_turned_training_step_runs_the_kernels_its_selector_certified[whole]"
 ],
 "tests/test_recurrence_witness.py": [
 "tests/test_recurrence_witness.py::test_a_grouped_backwards_records_lie_in_their_key_heads_enclosures[keys gated-sm90]"
