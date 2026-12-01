@@ -16,11 +16,12 @@ import numpy as np
 import pytest
 import ring_protocol
 from gathered_walks import gathered_kernel, tile_value
+from generation_support import COMPILES_ON_CPU
 from ring_protocol import Event, Violation, _Splat, explore, programs
 from test_mosaic_toolkit import _multiplying
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import mosaic_sm90, rings, swizzling
+from dew.nn.kernels.templates import assembled, mosaic_sm90, rings, swizzling
 
 BLOCK = (64, 64)
 
@@ -1130,3 +1131,63 @@ def test_a_cp_async_walk_copies_its_live_trips_and_reads_each_landed(gathered, s
                             known=lambda index, aval: np.asarray([trips], np.int32) if index == 0 else None)
     assert len([event for event in events if event.kind == "cp_copy"]) == trips
     assert ring_protocol.cp_async_violations(events) == []
+
+
+@COMPILES_ON_CPU
+def test_a_tile_whose_columns_are_no_whole_widest_swizzles_stages_and_compiles():
+    """A 128 x 160 sm90 GEMM tile (nvjet's n=2560 forward: two whole waves where 128 x 256 runs one and 14
+    tiles, M-NG-88): its 160-column block, 320 bytes a row and no whole 128-byte swizzle, staged at the
+    widest its columns take (64 bytes, `ring_family._staged_swizzle`) and legal at that narrower width
+    (`Family.staged_column_unit`): its kernel compiles for an H100, spilling nothing and serializing none of
+    its warpgroup MMAs, where its width was refused before."""
+    import kernel_compile
+    from fla_gdn_support import KernelCase
+
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm.tiling import Tiles
+    from dew.nn.kernels.templates.resources import Producers
+
+    tile = Tiles(block_m=128, block_n=160, block_k=64, stages=4, grid_block_n=8, warpgroups=2, cluster=2,
+                 family="wgmma", programs=1, splits=1, swapped=False, pingpong=False,
+                 producers=Producers(caps=()), staging=None)
+    operands = (jax.ShapeDtypeStruct((2048, 4096), jnp.bfloat16),
+                jax.ShapeDtypeStruct((4096, 2560), jnp.bfloat16))
+    call = functools.partial(gemm.gemm, out_dtype=jnp.bfloat16)
+    with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+        [record] = kernel_compile.compile_mosaic_kernels([KernelCase("n160", lambda: (call, operands))],
+                                                         "sm90")
+    assert record.get("binaries"), record.get("error")
+    assert all(not binary["spilled"] for binary in record["binaries"]), record["binaries"]
+    serialized = [(kernel["kernel"], code) for kernel in record["kernels"] for code in kernel["losses"]
+                  if code in assembled.SERIALIZED]
+    assert serialized == [], serialized
+
+
+def test_a_ring_familys_side_load_is_issued_where_asked_and_awaited_where_awaited():
+    """A side tile's TMA copy issued by `Family.loading` before a walk and awaited where the caller awaits
+    it (an epilogue's): the kernel's copy precedes the work between them, its barrier's wait follows it, so
+    the load's latency runs under that work (M-NG-48d: a GH200's gated down dX spent 65% of its samples
+    awaiting side loads issued after its walk)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs as program_walk
+
+    family = mosaic_sm90.FED
+    side = jnp.arange(64 * 128, dtype=jnp.float32).reshape(64, 128)
+
+    def body(side_gmem, out_gmem):
+        def scoped(staged, barrier, scratch):
+            awaited = family.loading([(side_gmem, staged, barrier.at[0])])
+            scratch[...] = jnp.zeros(scratch.shape, scratch.dtype) + 1.0
+            awaited()
+            out_gmem[...] = plgpu.load(staged, optimized=False) + plgpu.load(scratch, optimized=False)
+
+        swizzling.run_scoped(scoped, plgpu.SMEM((64, 128), jnp.float32), plgpu.Barrier(num_barriers=1),
+                             plgpu.SMEM((64, 128), jnp.float32))
+
+    out = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    launch = plgpu.kernel(body, out_type=out, num_threads=1, thread_name="wg")
+    traced = jax.make_jaxpr(launch)(side).jaxpr
+    order = [equation.primitive.name for equation in program_walk.equations(traced)
+             if equation.primitive.name in ("copy_gmem_to_smem", "swap", "barrier_wait")]
+    assert order.index("copy_gmem_to_smem") < order.index("swap") < order.index("barrier_wait"), order

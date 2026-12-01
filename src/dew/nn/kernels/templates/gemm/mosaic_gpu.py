@@ -424,7 +424,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            **_summed(family, tiles, exact_sums, allocations.held),
                            producer=tiles.producers.of(GMM), whole=allocations.whole,
                            **({'pingpong': True} if tiles.pingpong else {}),
-                           chunks=tiles.stated(allocations.outputs, family),
+                           chunks=tiles.stated(allocations.outputs, family), exchanged=allocations.exchanged,
                            **_prologue_rewrite(rewritten, family, prologue, (prologue_axes, prologue_gmems),
                                                (stepped, read, fixed), (fixed_smems, fixed_barriers), g))
         family.scoped(scope, *allocations.staged,
@@ -639,7 +639,7 @@ def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family,
     (workspace, ready, pairs), (first, gathered, slot), cta = partials, gathered, mosaic.cluster_index(pair)
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     family.fixed_up(accs[0], held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
-                    finished, firsts=firsts, slot=slot)
+                    finished, firsts=firsts, slot=slot, exchange=store.partials)
 
 
 def _stored_rows(group, part_row, rows: int, m: int, *, dense: bool, row_tile: int) -> tuple:
@@ -1949,7 +1949,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=unrolled,
-                           producer=tiles.producers.of(TGMM),
+                           producer=tiles.producers.of(TGMM), exchanged=allocations.exchanged,
                            chunks=tiles.stated(allocations.outputs, family), whole=allocations.whole,
                            **_summed(family, tiles, exact_sums, allocations.held),
                            **stage_rewrite(rewritten, family, starts_gmem, ends_gmem, block_k))
@@ -1988,7 +1988,8 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     cta = mosaic.cluster_index(tiles.cluster)
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
-                    lambda value: store(0, value, out_gmem, place), firsts=firsts, slot=slot)
+                    lambda value: store(0, value, out_gmem, place), firsts=firsts, slot=slot,
+                    exchange=store.partials)
 
 
 def ragged_rows(m: int, *, prologue, k_major: bool) -> bool:

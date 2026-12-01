@@ -485,7 +485,6 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
                          out_specs=out_specs, out_shape=out_shape, name=named(spec))(*arrays)
         return tuple(out) if residuals is not Kept.NONE else out[0]
 
-    GENERATES = True
 
     def _walk_only(self, args: tuple, kwargs: dict, config):
         """Run only `self._walk` at `self.scaled`, omitting `rare()`'s separate scaled op."""
@@ -1065,7 +1064,6 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
                               warps=config.dkv_warps, stages=config.dkv_stages, **shared)
         return (*dq_out, *dkv_out), None
 
-    GENERATES = True
 
     def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> BackwardTiles | None:
         """Its tiles from the facts (`_derived`): the dK/dV launch's keys held, the queries both launches

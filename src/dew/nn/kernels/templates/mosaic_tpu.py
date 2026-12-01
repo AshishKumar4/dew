@@ -34,6 +34,7 @@ from dew.nn.kernels.templates import (
     persistent,
     product,
     rings,
+    stores,
     swizzling,
 )
 from dew.nn.kernels.templates.cost import Stated
@@ -399,7 +400,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False) -> None:
+                once: dict | None = None, whole: bool = False, exchanged: bool = False) -> None:
         del producer  # no producer role of its own
         self.pingponged(pingpong)
         # A launch's tiles round-robin over its programs, each tile's outputs staged in VMEM and copied out
@@ -475,7 +476,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 walk = persistent.PersistentWalk(walked)
 
                 def run_tile(walk, *, active: bool):
-                    finish(0, tile, issue(0, tile, walk, active=active), store, active=active)
+                    finish(0, tile, issue(0, tile, walk, active=active), stores.Stores(store), active=active)
 
                 pl.when(active)(lambda: run_tile(walk, active=True))
                 pl.when(~active)(lambda: run_tile(persistent.unwalked(self), active=False))
@@ -548,10 +549,27 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             raise NotImplementedError("a TPU walk passes no steps between others")
 
     def loaded(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None) -> None:
-        # Each copied whole into its VMEM ref, at its semaphore, and awaited.
+        self.loading(copies, issued=issued, axes=axes)()
+
+    def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
+                ) -> Callable[[], None]:
+        # Each copied whole into its VMEM ref: started at its semaphore here and awaited where the caller
+        # awaits (`Family.loading`), one without a semaphore copied at once.
         del issued, axes
+        started = []
         for view, ref, semaphore in copies:
-            pltpu.sync_copy(view, ref) if semaphore is None else _awaited(view, ref, semaphore)
+            if semaphore is None:
+                pltpu.sync_copy(view, ref)
+            else:
+                copy = pltpu.make_async_copy(view, ref, semaphore)
+                copy.start()
+                started.append(copy)
+
+        def awaited() -> None:
+            for copy in started:
+                copy.wait()
+
+        return awaited
 
     def load_barriers(self, count: int):
         return pltpu.SemaphoreType.DMA((count,))
@@ -579,7 +597,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         del wait
         for part, view in zip(parts, views, strict=True):
-            if isinstance(part, mosaic.StagedWriter):
+            if isinstance(part, stores.StagedWriter):
                 part.write(smem)
             else:
                 smem[...] = part.astype(smem.dtype)
@@ -695,10 +713,3 @@ def _unravel(flat, extents: tuple[int, ...]) -> tuple:
         index.append(flat % extent)
         flat = flat // extent
     return tuple(reversed(index))
-
-
-def _awaited(view, ref, semaphore) -> None:
-    """`view` copied into `ref` at `semaphore`, and awaited."""
-    copy = pltpu.make_async_copy(view, ref, semaphore)
-    copy.start()
-    copy.wait()

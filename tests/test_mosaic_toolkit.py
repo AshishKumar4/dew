@@ -322,15 +322,10 @@ def test_a_launch_with_a_joined_correction_warpgroup_counts_its_registers_in_its
                 family.scheduled(2, print, lambda: None, joined=given, bodies=bodies)
 
 
-def test_a_pairs_step_is_the_pairs_block_its_ctas_split_and_its_bundle_is_a_configs():
+def test_a_pairs_step_is_the_pairs_block_its_ctas_split():
     """A pair's step (`rings.Paired` indices) is the pair's block, the slot's twice along the axis its CTAs
-    split, at the indices in the pair's blocks (`viewed`'s `Split`), where a plain step is the slot's block;
-    and the pair's bundle (`mosaic_sm100.PAIR`, its products over a cluster of two, each CTA a half of
-    tcgen05's widest product's columns) is composed for a Blackwell launch stating its accumulators and
-    reached by a config's name, where a device without tcgen05 composes none. Its ref the host CPU's (a
-    tier's prepare computes on no device)."""
-    from dew.nn.kernels.templates import bundles, mosaic_sm100
-
+    split, at the indices in the pair's blocks (`viewed`'s `Split`), where a plain step is the slot's block.
+    Its ref the host CPU's (a tier's prepare computes on no device)."""
     with on_the_host():
         ref = jax.new_ref(jnp.arange(256 * 512, dtype=jnp.float32).reshape(256, 512))
         block = (64, 128)
@@ -339,14 +334,6 @@ def test_a_pairs_step_is_the_pairs_block_its_ctas_split_and_its_bundle_is_a_conf
         np.testing.assert_array_equal(np.asarray(split.ref[...]), np.asarray(ref[128:256, 256:384]))
         plain = rings.viewed((ref, lambda step: (1, step)), block, 2)
         np.testing.assert_array_equal(np.asarray(plain[...]), np.asarray(ref[64:128, 256:384]))
-
-    pair = mosaic_sm100.PAIR
-    assert (pair.cluster, pair.pairs_product, pair.widest_product) == (2, True, 128)
-    assert (mosaic_sm100.RINGS.cluster, mosaic_sm100.RINGS.pairs_product) == (1, False)
-    assert bundles.named("tcgen05.pair", jnp.bfloat16, None) is pair
-    assert pair in bundles.groups("sm100", jnp.bfloat16, stated=True)[0]
-    assert pair not in [family for group in bundles.groups("sm90", jnp.bfloat16, stated=True)
-                        for family in group]
 
 
 def test_a_launchs_register_model_runs_the_programs_its_shared_memory_holds():
@@ -612,10 +599,11 @@ def test_products_issue_in_place_into_a_carried_accumulator():
     np.testing.assert_array_equal(np.asarray(_carried_sums(a, b, c, d)), f32[0] @ f32[1] + f32[2] @ f32[3])
 
 
-def _merged(partials, combine):
+def _merged(partials, combine, *, exchanged: bool = False):
     """Each of `partials`' leading slices a program's partial of one tile, merged across the programs by
-    `combine` (`Family.fixed_up`), interpreted: the tile's first program, walked last, combines them."""
-    from dew.nn.kernels.templates import mosaic_sm90
+    `combine` (`Family.fixed_up`), interpreted: the tile's first program, walked last, combines them; where
+    `exchanged`, moved in bulk through shared buffers by TMA (`stores.PartialBuffers`)."""
+    from dew.nn.kernels.templates import mosaic_sm90, stores, swizzling
 
     family = mosaic_sm90.FED  # one warpgroup, no producer
     slices, block = partials.shape[0], partials.shape[1:]
@@ -627,8 +615,18 @@ def _merged(partials, combine):
         def store(merged):
             out_gmem[...] = merged
 
-        family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
-                        0, slices, store, combine=combine)
+        def fixed_up(exchange=None):
+            family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
+                            0, slices, store, combine=combine, exchange=exchange)
+
+        if not exchanged:
+            fixed_up()
+            return
+        union = stores.exchanged_staging(plgpu.SMEM((1, 2, block[0], 64), jnp.bfloat16), 1, block[0])
+        def scoped(chunks, held):
+            fixed_up(stores.PartialBuffers(chunks[1].at[0], held, 0))
+
+        swizzling.run_scoped(scoped, union, stores.exchange_barriers(1), collective_axes="wg")
 
     out = (jax.ShapeDtypeStruct(block, jnp.float32), jax.ShapeDtypeStruct(partials.shape, jnp.float32))
     return family.kernel(body, out_type=out, grid=(slices,), grid_names=("programs",), consumers=1,
@@ -648,6 +646,23 @@ def test_a_tiles_partials_merge_in_the_programs_order_whatever_their_count(block
 
     partials = jax.random.randint(jax.random.key(4), (slices, *block), -4, 4).astype(jnp.float32)
     np.testing.assert_array_equal(np.asarray(_merged(partials, combine)),
+                                  functools.reduce(combine, np.asarray(partials)))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("slices", [2, 3, 5])
+@pytest.mark.parametrize("block", [(64, 32), (64, 256)])
+def test_a_tiles_partials_moved_in_bulk_merge_in_the_programs_order(block, slices):
+    """Interpreted: the programs' fp32 partials of one tile moved through shared buffers by TMA a 32-column
+    chunk at a time (`RingFamily.fixed_up`'s exchange, a balanced tail's: M-NG-87-88-90b's GH200 tails
+    stalled on their threads' 8-byte stores and loads) and merged by `3 * running + partial`, which neither
+    commutes nor associates: exactly its fold over the programs in order, as the registers' exchange
+    folds it, at one chunk a partial and at eight."""
+    def combine(running, partial):
+        return 3 * running + partial
+
+    partials = jax.random.randint(jax.random.key(5), (slices, *block), -4, 4).astype(jnp.float32)
+    np.testing.assert_array_equal(np.asarray(_merged(partials, combine, exchanged=True)),
                                   functools.reduce(combine, np.asarray(partials)))
 
 
@@ -2007,28 +2022,31 @@ def test_an_mma_sync_walks_shared_memory_is_what_its_pipeline_scopes_for_its_cop
     each block a stage and no barrier, whatever GPU is assumed (an sm120, whose copies would be TMA's and
     take a barrier a stage, runs no mma.sync on cp.async: `bundles.legal`); a walk of fewer steps than stages
     as many slots as steps, also planned inside a jit's trace over a mesh of its own; two consumers running
-    it together, the two barriers they meet at in turn. That the plan
+    it together, the named block barrier they meet at (`plgpu.CtaBarrier`), no shared-memory one. That the
+    plan
     is the kernel's own allocation the compile gate checks of every launch (`kernel_compile.mosaic_failures`:
     its planned shared bytes against those the compiled kernel asks for)."""
     family = bundles.named("mma.sync", jnp.bfloat16, None)
     streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 1)
 
-    def walked(steps: int | None = None) -> tuple[list, list]:
+    def walked(steps: int | None = None) -> tuple[list, list, int]:
         (), (walk,) = family.lifetimes(streams, steps)
         barriers = [int(np.prod(leaf.num_barriers)) for leaf in walk if isinstance(leaf, plgpu.Barrier)]
-        return [leaf.shape for leaf in walk if not isinstance(leaf, plgpu.Barrier)], barriers
+        named = sum(isinstance(leaf, plgpu.CtaBarrier) for leaf in walk)
+        slots = [leaf.shape for leaf in walk if not isinstance(leaf, plgpu.Barrier | plgpu.CtaBarrier)]
+        return slots, barriers, named
 
     for target in ("sm80", "sm120"):
         with generation.assumed(target):
-            assert walked() == ([(3, 64, 32), (3, 32, 64)], []), target
+            assert walked() == ([(3, 64, 32), (3, 32, 64)], [], 0), target
     streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 2)
-    assert walked() == ([(3, 64, 32), (3, 32, 64)], [2])
+    assert walked() == ([(3, 64, 32), (3, 32, 64)], [], 1)
     streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 1)
     planned = []
     mesh = Mesh(np.array(jax.devices("cpu")[:1]), ("data",))
     with jax.set_mesh(mesh):
         jax.make_jaxpr(lambda: planned.append(walked(2)))()
-    assert planned == [([(2, 64, 32), (2, 32, 64)], [])]
+    assert planned == [([(2, 64, 32), (2, 32, 64)], [], 0)]
 
 
 @pytest.mark.gpu(reason="a warp's lanes hold values of their own only on the device")
