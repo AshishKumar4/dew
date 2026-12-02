@@ -1361,16 +1361,16 @@ def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback(rows, tok
 
     def call(query, key, value):
         return scaled_dot_product_attention(query, key, value, causal=causal)
+
+    with generation.assumed("sm120"):
+        receipt = attention_kernels.RECEIPTS[attention.attention_case(query, key, causal=causal).cell]
         # The receipt qualifies either a whole implementation or a vendor forward alone. In the latter
         # case the template must compute all gradients; a reported split is not proof that it did.
-        primal = kernel.removesuffix("_inference")
-        differentiated = "template" if primal != kernel else kernel
+        implementation = receipt.kernel.name
+        primal = implementation.removesuffix("_inference")
+        backward = "template" if primal != implementation else implementation
         grad = jax.grad(lambda *args: call(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
-        for fn, qualified in ((call, primal), (grad, differentiated)):
-            primal, differentiated = (attention_kernels.primal_alone(kernel, query.dtype, width, causal)
-                                      or (kernel, kernel))
-        grad = jax.grad(lambda *args: call(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
-        for fn, qualified in ((call, primal), (grad, differentiated)):
+        for fn, qualified in ((call, primal), (grad, backward)):
             if attention_kernels.unlowered(qualified) is None:
                 assert _launches(fn, query, key, key) == (set() if qualified == "xla" else {qualified})
             else:
