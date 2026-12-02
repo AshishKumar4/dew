@@ -1016,7 +1016,8 @@ def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
     prepared = []
 
     def key_prologue(tile, places):
-        prepared.append(tile.shape)
+        # A prologue first taken during emission would observe its own already-published route.
+        prepared.append(tuple(r.kernel for r in routes if r.choice == "attention_mainloop"))
         return -tile
 
     hooks = template.Hooks(key=Hook(key_prologue))
@@ -1027,12 +1028,13 @@ def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
         return attention_route.backward(q, k, v, spans, hooks, jnp.ones_like(out), residuals=tuple(saved)).key
 
     with (generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"),
-          tuning.pinned({attention_mosaic.MosaicForward: pin}), tuning.seen() as observed):
+          tuning.pinned({attention_mosaic.MosaicForward: pin}), tuning.seen() as observed,
+          generation.routes() as routes):
         jax.make_jaxpr(both)(q, k, k)
         forward, backward = observed
         assert forward.config == forward.op.completed(forward.arguments, pin)
     assert isinstance(backward.op, attention_mosaic.MosaicBackward)
-    assert prepared == [(128, 64), (128, 64)]
+    assert prepared == [(), ("mosaic",)]
 
 
 def test_the_template_reports_the_mainloop_each_pass_runs():
