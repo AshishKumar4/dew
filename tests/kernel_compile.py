@@ -501,9 +501,10 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         else:
             record["shared"] = asked
         return None
+    finally:
+        if compiling is not None:
+            _read_printed(compiling.glob("*.ptx"), modules)
     if directory is not None:
-        assert compiling is not None
-        _read_printed(compiling.glob("*.ptx"), modules)
         reader = _executable_binaries if binary_reader is None else binary_reader
         record["binaries"] = reader(executable, modules, judge, read_binaries=read_binaries)
     if expected is not None:
@@ -1040,8 +1041,6 @@ def _run(case, generation: str, record: dict, build: str, *,
           tuning.verdicts_kept_in(verdicts), _judged(build, judge)):
         _compiled(case, generation, record, directory, earlier=earlier, judge=judge,
                   read_binaries=read_binaries, binary_reader=binary_reader)
-        # Its certifications' PTX as they lowered, its program's as it compiled, each its own modules'.
-        _read_printed(Path(directory, "compiling").glob("*.ptx"), record.get("modules") or {})
         kernels = mosaic_kernels(record, judge)
         # Each kernel's model its launch stated as it traced (`report.Launch.kernels`), whose producer its
         # schedule lowers to (`producer_failures`).
