@@ -1,8 +1,11 @@
-"""Issue and multicast traffic of a global/shared copy, as Mosaic GPU lowers it on Hopper."""
+"""Issue and multicast traffic of a global/shared copy, as Mosaic GPU lowers it on Hopper, and the ring slot
+it lands in."""
 
 import math
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping, Sequence
 
+import numpy as np
+from jax._src import core as jax_core
 from jax._src.pallas.mosaic_gpu import primitives as gpu
 from jax._src.state import indexing
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition, OOBFillMode
@@ -51,3 +54,26 @@ def issued(equation, control: multiprocessor.Control, sharers: int, *, skipped: 
     if all(isinstance(t, indexing.NDIndexer) and not t.int_indexer_shape for t in transforms):
         instructions += control.load_coordinates
     return instructions
+
+
+def ring_depth(barrier: jax_core.Var) -> int:
+    """The stages of the ring a copy lands in: the barriers of the array it arrives on (`barrier`, one a slot
+    of a ring's), whose S - 1 slots ahead hide what of its copy a step outlasts; one where it arrives on a
+    barrier of its own, a copy waited whole (`Chain.whole_copies`). Priced with none, every waited copy a ring
+    hid read as waited whole (row 4123)."""
+    return max(1, math.prod(getattr(barrier.aval, "shape", ()) or (1,)))
+
+
+def slot(leaves: Sequence) -> tuple:
+    """The slot of a barrier array a copy lands on or a wait reads, as its transforms' leaves name it (each
+    primitive's own, its predicate or phase none of them): each a literal's value (a captured 0-d array's as
+    the number it holds) or the variable it reads, so a copy and a wait on one slot name it alike, a step's
+    own slot (`i % S`) and the one it prefetches (`(i + 1) % S`) apart, each computed once."""
+    return tuple(_literal(leaf.val) if isinstance(leaf, jax_core.Literal) else leaf for leaf in leaves)
+
+
+def _literal(value) -> Hashable:
+    """A literal index as a slot names it: the number a 0-d one holds (a captured NumPy scalar array, which
+    hashes as none), an array's numbers in order."""
+    held = np.asarray(value)
+    return held.item() if held.ndim == 0 else tuple(held.ravel().tolist())
