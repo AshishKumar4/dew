@@ -140,8 +140,10 @@ def _with_topology(operands, loads, stores, adds):
 
 
 @pytest.mark.parametrize("topology", [
-    pytest.param((((1, 0, 0), (1, 2, 0)), ((1, 0, 0), (1, 2, 0)), ((0, 2, 2), (0, 0, 2))), id="zero-load"),
-    pytest.param((((1, 2, 2), (1, 2, 3)), ((1, 0, 0), (1, 2, 0)), ((0, 2, 2), (0, 0, 3))), id="same-slot"),
+    pytest.param((((1, 0, 0), (1, 2, 0)), ((1, 0, 0), (1, 2, 0)), ((0, 2, 2), (0, 0, 2))), id="zero-load",
+                 marks=pytest.mark.check1_shards(seeds=32, per_task=8)),
+    pytest.param((((1, 2, 2), (1, 2, 3)), ((1, 0, 0), (1, 2, 0)), ((0, 2, 2), (0, 0, 3))), id="same-slot",
+                 marks=pytest.mark.check1_shards(seeds=32, per_task=8)),
 ])
 def test_turned_forked_adds_edge_topologies_hold_first_and_second_order(topology):
     """Turned forked calls where a document loads slot zero while adding a stored slot (`zero-load`) or loads
@@ -173,7 +175,7 @@ def test_turned_forked_adds_edge_topologies_hold_first_and_second_order(topology
     ours = evaluated(lambda op: chunk_on('xla', TURNED, _with_topology(op, loads, stores, adds),
                                          chunk_size=CHUNK))
     alone = evaluated(lambda op: _turned_document_by_document(op, loads, stores, adds))
-    assert_as_exact(ours, alone, draw, f"turned forked adds {topology}", seeds=8, truth_fn=alone)
+    assert_as_exact(ours, alone, draw, f"turned forked adds {topology}", seeds=32, truth_fn=alone)
 
 
 def test_turned_forked_adds_large_state_keeps_gradients_finite():
@@ -187,9 +189,12 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
     loads, stores, adds = ((1, 1, 2), (1, 1, 2)), ((1, 0, 0), (1, 0, 0)), ((1, 1, 1), (1, 1, 2))
     operands, seeded = entered_draw(TURNED, 0)
     assert operands.state is not None and operands.log_decay is not None
+    # Keep q @ (slot1 + slot2) and do @ (slot1 + slot2) in fp32 while state > 2^125 triggers _entering.
     scaled = dataclasses.replace(
-        operands, state=jnp.full_like(operands.state, 1.25 * 2.0 ** 125),
+        operands, query=operands.query * (2.0 ** -6),
+        state=jnp.full_like(operands.state, 1.25 * 2.0 ** 125),
         log_decay=jnp.full_like(operands.log_decay, -2.0))
+    scaled_cot = (seeded[0] * (2.0 ** -6), seeded[1] * (2.0 ** -6))
 
     def ours(op, cot):
         return with_gradients(
@@ -199,11 +204,11 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
     def reference(op, cot):
         return with_gradients(lambda given: _turned_document_by_document(given, loads, stores, adds))(op, cot)
 
-    found = jax.jit(ours)(scaled, seeded)
+    found = jax.jit(ours)(scaled, scaled_cot)
     with jax.enable_x64():
         wide_op = jax.tree.map(
             lambda x: x.astype(jnp.float64) if jnp.issubdtype(x.dtype, jnp.floating) else x, scaled)
-        wide_cot = jax.tree.map(lambda x: x.astype(jnp.float64), seeded)
+        wide_cot = jax.tree.map(lambda x: x.astype(jnp.float64), scaled_cot)
         truth = jax.jit(reference)(wide_op, wide_cot)
     tiny, huge = float(np.finfo(np.float32).tiny), float(np.finfo(np.float32).max)
     for got, exact in zip(jax.tree.leaves(found), jax.tree.leaves(truth), strict=True):
