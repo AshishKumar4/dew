@@ -362,9 +362,8 @@ def test_an_accurate_paged_step_gathers_its_window_instead_of_the_fold():
 
             np.testing.assert_array_equal(accurate, context(1))
             np.testing.assert_array_equal(fast, context(16 / np.sqrt(128)))
-            for device, named in (("sm90", "template"), ("sm90", "triton"), ("v5e", "tpu")):
-                with (generation.assumed(device), generation.chosen(paged_decode=named),
-                      pytest.raises(KernelRefused) as refused):
+            for named in ("template", "triton"):
+                with generation.chosen(paged_decode=named), pytest.raises(KernelRefused) as refused:
                     step()
                 assert refused.value.first.code == "form"
 
@@ -394,6 +393,18 @@ def test_accurate_mixed_decode_reads_the_continuing_prompts_own_prefix(layout, n
     assert any(r.choice == "attention_mainloop" for r in routes)
     if named:
         np.testing.assert_array_equal(out[0, 4], 0)
+        # Two ordinary gathered steps, not the mixed prompt implementation. Row zero is idle on step two.
+        second_valid = jnp.asarray([[False], [True]])
+        second = MixerCall(AttentionMetadata(coordinates=coordinates(second_valid.shape, valid=second_valid)),
+                           decode=True)
+        with (generation.run_precision(Numerics(forms="accurate")),
+              generation.chosen(attention="reference", decode="reference", paged_decode="gathered")):
+            first, state = layer.apply(variables, tokens[0, jnp.asarray([0, 2]), None], MixerCall(decode=True),
+                                       mutable=["cache"])
+            last, state = layer.apply({**variables, **state}, tokens[0, jnp.asarray([1, 3]), None], second,
+                                      mutable=["cache"])
+        np.testing.assert_array_equal(out[0, jnp.asarray([0, 2, 3])], jnp.concatenate((first[:, 0], last[1])))
+        jax.tree.map(np.testing.assert_array_equal, mutable, state)
 
 
 @pytest.mark.parametrize("tpu", ["v5e", "v6e"])
@@ -507,6 +518,28 @@ def _decode_drawn(rows: int, capacity: int, kv_heads: int, width: int):
         return key, value, jax.random.normal(streams[2], (rows, 2 * kv_heads, width), jnp.bfloat16)
 
     return draw
+
+
+
+def test_an_otherwise_eligible_tpu_paged_step_refuses_the_accurate_form():
+    """Same query and unwindowed, unsunk BF16 pool in both forms: only the requested arithmetic changes."""
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.precision import Numerics
+
+    decoder = Decoder(KVCache(page_size=16), 64)
+    key = jax.ShapeDtypeStruct((1, 1, 1, 128), jnp.bfloat16)
+    query = jax.ShapeDtypeStruct((1, 2, 128), jnp.bfloat16)
+    args = key, key, jnp.zeros((1, 1), jnp.int32), query, jnp.ones((1,), jnp.int32)
+    cache = jax.eval_shape(decoder.init, jax.random.key(0), *args)
+    step = jax.jit(lambda cache, *args: decoder.apply(cache, *args, mutable=["cache"]))
+    with generation.assumed("v5e"), generation.chosen(paged_decode="tpu"):
+        with generation.run_precision(Numerics(matmul="bfloat16")), generation.routes() as routes:
+            step.trace(cache, *args)
+        assert [r.kernel for r in routes if r.choice == "paged_decode"] == ["tpu"]
+        with (generation.run_precision(Numerics(forms="accurate", matmul="bfloat16")),
+              pytest.raises(KernelRefused) as exc):
+            step.trace(cache, *args)
+        assert exc.value.first.code == "form"
 
 
 @pytest.mark.parametrize("starts", [None, (3, 17)], ids=["whole", "window"])
