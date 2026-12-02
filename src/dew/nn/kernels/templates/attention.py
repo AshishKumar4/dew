@@ -2003,8 +2003,8 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
                      scale: float | None) -> tuple[tuple, dict, tuple]:
     """The arrays and parameters `gradients` hands a mainloop's backward launch for this call (padded to
     whole `block`s), `dout` the launch's cotangent (`launch_cotangent`), and what it finishes the gradients
-    from (the padded call, the initial state's terms and the cotangent `[B, H, Q, Dv]` fp32): a launch's own
-    fitting reads them before any launch runs (`attention_triton.backward_unfitted`)."""
+    from (the initial state's terms and cotangent `[B, H, Q, Dv]` fp32): a launch's own fitting reads
+    them before any launch runs (`attention_triton.backward_unfitted`)."""
     batch, queries, heads, width = query.shape
     group, value_width = heads // key.shape[2], value.shape[-1]
     # The logits taken as the forward took them (`prescale`): every launch recomputes them from the query
@@ -2046,7 +2046,7 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
               others, own, others_total, call.rows(totals.astype(jnp.float32)), *rows)
     params = {"score_mod": hooks.score.fn, "score_kinds": kinds, "score_dtypes": dtypes, "scale": scale,
               "prescale": power}
-    return arrays, params, (call, starts, cotangent)
+    return arrays, params, (starts, cotangent)
 
 
 def value_shift(dout: jax.Array, value: jax.Array, hooks: Hooks) -> jax.Array:
@@ -2301,8 +2301,8 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     group = heads // kv_heads
     call = prepare(query, key, value, spans, hooks, block)
-    arrays, params, (call, starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout,
-                                                                 residuals, scale=scale)
+    arrays, params, (starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout,
+                                                           residuals, scale=scale)
     state = hooks.initial
     kinds = params["score_kinds"]
     outputs = launch(*arrays, **params)
