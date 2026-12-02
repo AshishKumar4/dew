@@ -2360,8 +2360,12 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
         collected.append((case.call, route.kernel))
     if finish is not None:
         return finish
-    if route.kernel in ('xla', APART.name):
-        return None if route.kernel == 'xla' else APART
+    if route.kernel == APART.name:
+        return APART
+    if route.kernel == 'xla':
+        # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
+        untiled = any(name in case.call.bound and not case.tiled_hooks(name) for name in ('mosaic', 'triton'))
+        return XLA if untiled else None
     implementation, bound = case.call.bound[route.kernel]
     return functools.partial(implementation, *bound.args, **bound.kwargs)
 
