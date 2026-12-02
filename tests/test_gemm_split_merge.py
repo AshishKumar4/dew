@@ -200,3 +200,106 @@ def test_a_dense_products_depth_split_sums_its_partials_once(generation_name, tr
         for refused in ({"splits": 2, "epilogue": lambda acc: acc * 2}, {"splits": 4}):
             with pytest.raises(ValueError):
                 dew(refused.pop("splits"), **refused)
+
+
+def test_a_deep_dense_input_gradients_split_is_held_to_the_workspace():
+    """A100 M-FS-6's deep dense input gradient (8192 x 51200 -> 5120, row 5363) and shallower ones, on an
+    A100 and an H100: each derives a legal tile; its 8192 rows' fp32 partials split two ways (320 MiB) are
+    past the 4 MiB workspace cuBLAS holds (row 12850), so a two-way split pinned at its tile is no legal
+    tile of it, where 64 rows' (2.6 MiB) is, and compiles spill-free."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels
+
+    launch = grouped_matmul.MosaicGmm()
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    one = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    def bound(rows: int, depth_k: int, width_n: int):
+        return launch.bind(bf16((rows, depth_k)), bf16((1, width_n, depth_k)), one, out_dtype="bfloat16",
+                           trans_rhs=True, interpret=False, dense=True)
+
+    derived = {}
+    for name in ("sm80", "sm90"):
+        with generation.assumed(name):
+            target = generation.gpu_target()
+            for depth_k, width_n in ((51200, 5120), (4096, 4096), (24576, 4096)):
+                ba = bound(8192, depth_k, width_n)
+                tile = derived[name, depth_k] = launch.derived(ba, target)
+                assert tile is not None and launch.legal(ba, tile, target), (name, tile)
+    with generation.assumed("sm80"):
+        target = generation.gpu_target()
+        deep_ba = bound(8192, 51200, 5120)
+        pinned = dataclasses.replace(derived["sm80", 51200], splits=2)
+        assert not launch.legal(deep_ba, pinned, target)
+        few_ba = bound(64, 51200, 5120)
+        assert launch.legal(few_ba, pinned, target), pinned
+        if generation.compile_only_gpus("sm80"):
+            records = compile_mosaic_kernels(
+                [KernelCase("sm80_deep_k_split_dx", lambda: launch.lowering(few_ba, pinned))], "sm80")
+            for rec in records:
+                assert not rec.get("error"), rec
+                assert rec["kernels"], rec
+                assert all(k.get("spilled") == 0 for k in rec["kernels"]), rec
+
+
+def test_sm100_pair_tiles_refuse_depth_splits_in_legal_and_derivation():
+    """Blackwell `tcgen05.pair` refuses `splits > 1` (`mosaic_gpu.pair_refuses`) in both `MosaicGmm.legal`
+    and `MosaicTgmm.legal` even though `_ran` validates the unsplit partial tile, and underfilled dense
+    `sm100` calls keep `splits == 1` on `tcgen05.pair`."""
+    gmm, tgmm = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    one = jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed("sm100"):
+        sm100 = generation.gpu_target()
+        fwd_ba = gmm.bind(bf16((512, 16384)), bf16((1, 16384, 1024)), one, out_dtype="bfloat16",
+                          trans_rhs=False, interpret=False, dense=True)
+        tile = gmm.derived(fwd_ba, sm100)
+        assert tile is not None and gmm.legal(fwd_ba, tile, sm100), tile
+        pair_tile = tiling.Tiles(128, 128, 64, 6, 4, warpgroups=1, cluster=2, family="tcgen05.pair")
+        assert not gmm.legal(fwd_ba, dataclasses.replace(pair_tile, splits=3), sm100)
+        if tile.family == "tcgen05.pair":
+            assert tile.splits == 1, tile
+        dw_ba = tgmm.bind(bf16((8192, 1024)), bf16((8192, 1024)), one, out_dtype="float32",
+                          interpret=False, dense=True)
+        assert not tgmm.legal(dw_ba, dataclasses.replace(pair_tile, splits=2), sm100)
+        # Power-of-two tcgen05.alloc rounding: 128 acc cols + 1 block-scale ring (128 < tensor < 170)
+        # allocates 256 cols/program, so 2 programs (512 <= 512) fit while 3 programs (768 > 512, vs
+        # unrounded 3 * tensor <= 512) refuse on real sm100 (row 12302).
+        from dew.nn.kernels.templates.gemm import pricing
+
+        def scales() -> dict[str, tuple[tuple[int, ...], object]]:
+            return {"s": ((1, 1, 32, 16), jnp.uint8)}
+
+        t64 = tiling.Tiles(128, 64, 64, 2, 1, warpgroups=1, cluster=1, family="tcgen05", programs=2)
+        fam = pricing.family_of(t64, jnp.bfloat16, sm100)
+        tensor = fam.tensor_columns(64, 1) + fam.stream_tensor_columns(scales(), 2)
+        assert tensor > 128 and tensor * 3 <= (sm100.tmem_columns or 0), tensor
+        assert pricing.granular_tile(fam, t64, jnp.bfloat16, target=sm100, stream_blocks=scales)
+        assert not pricing.granular_tile(
+            fam, dataclasses.replace(t64, programs=3), jnp.bfloat16, target=sm100, stream_blocks=scales)
+
+
+def test_mosaic_tgmm_split_pricing_preserves_final_output_dtype():
+    """`MosaicTgmm._priced` prices split walks using each bound call's final `out_dtype` rather than fp32
+    partials' width (rows 8296, 11888, 11947)."""
+    launch = grouped_matmul.MosaicTgmm()
+    target = generation.gpu_target("sm90")
+    ba_bf16 = launch.bind(jax.ShapeDtypeStruct((8192, 128), jnp.bfloat16),
+                          jax.ShapeDtypeStruct((8192, 128), jnp.bfloat16),
+                          jax.ShapeDtypeStruct((1,), jnp.int32),
+                          out_dtype="bfloat16", interpret=False, dense=True)
+    ba_fp32 = launch.bind(jax.ShapeDtypeStruct((8192, 128), jnp.bfloat16),
+                          jax.ShapeDtypeStruct((8192, 128), jnp.bfloat16),
+                          jax.ShapeDtypeStruct((1,), jnp.int32),
+                          out_dtype="float32", interpret=False, dense=True)
+    split_tile = tiling.Tiles(64, 128, 64, 3, 1, warpgroups=1, family="wgmma", splits=2)
+    with generation.assumed("sm90"):
+        assert launch.legal(ba_bf16, split_tile, target) and launch.legal(ba_fp32, split_tile, target)
+        w_bf16 = launch._priced(ba_bf16, split_tile, target)
+        w_fp32 = launch._priced(ba_fp32, split_tile, target)
+        w_partials = launch._priced(launch._partials(ba_bf16), split_tile, target)
+        assert w_bf16 is not None and w_fp32 is not None and w_partials is not None
+        # Its output's store at its own dtype's bytes, 2 and 4 an element: its partials' 4 (`passes`).
+        assert [round(4 * walk.stored / walk.passes, 9) for walk in (w_bf16, w_fp32)] == [2, 4]
+        assert w_bf16.stored < w_fp32.stored and w_bf16.stored < w_partials.stored
+        assert w_bf16.seconds(split_tile.splits) < w_fp32.seconds(split_tile.splits)
