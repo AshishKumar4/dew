@@ -2,7 +2,6 @@
 the arguments in use already, which its admission counts once, are given back to the compile's limit."""
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
@@ -33,7 +32,10 @@ def test_a_lora_start_keeping_its_base_compiles_in_the_room_its_admission_reads(
     from dew._cache import uncached
     from dew.data.dataset import Loader
 
-    rows = Replaying(lambda position: {"text": jnp.asarray(TEXT, jnp.int32)})
+    # Host arrays, as a loader's source yields them: a device array a batch, its last held by the loader's
+    # threads at times as the fit is judged, was read beside the step at one fit and not at the other (row
+    # 15054: 288 bytes, its 8 x 9 int32 rows, on a GH200 two pairs of fits in eight, none with host rows).
+    rows = Replaying(lambda position: {"text": np.asarray(TEXT, np.int32)})
 
     def first_probe(room: int):
         # Each fit's rung its own (`DEW_RUNG_RECORDS`): the second starts where the first did.
