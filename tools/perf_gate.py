@@ -50,6 +50,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from benchmark_cases import DIT_B, FINETUNE_1_7B, FINETUNE_4B, FORWARD, LM_DENSE, LM_HYBRID, LM_MOE
 from environments import CACHE, Unlocked, environment, machine_lock
+import xla_flags
 
 FLOOR = 0.02
 """The least change of a row the gate acts on, as a fraction of the base's: a change the judgment finds
@@ -67,6 +68,12 @@ ALONE = "~aa"
 """The A/A arm's suffix: the base measured again, in processes and a compile cache of its own."""
 UNQUALIFIED = ("incomplete", "partial", "unjudged")
 """The states that judge nothing and fail the gate: the gate's own (Platform's), never a head's."""
+
+
+class ProbeFailed(RuntimeError):
+    """A probe that ran in a tree and exited other than 0: its rows `failed:`, which a base's comparison owes
+    (`verdict`'s "base failed"), where a row a tree cannot run (`not run:`, one older than its lock) has none
+    to owe."""
 
 # FLUX.2 and Wan 2.1 1.3B at their head width over a few of their blocks: the
 # rotary, the joint attention and the modulated feed-forwards of the hot path.
@@ -389,7 +396,8 @@ def hardware_status(row: Row, device_kind: str) -> str | None:
 
 
 def measure(tree: Path, python: Path, args: argparse.Namespace, newer: Path, is_head: bool = True,
-            cache: Path | None = None, settings: dict[str, str] | None = None) -> dict:
+            cache: Path | None = None, settings: dict[str, str] | None = None,
+            role: str | None = None) -> dict:
     """One sample of every row in `tree`, run by `python` with `settings` in its environment: a number, or
     why the row could not run there, and beside each the seconds its probe's process took (`seconds <row>`). The head's external references (`Row.head_only`), each a judged
     pairing of its own, run in its first round alone (`is_head`)."""
@@ -421,8 +429,10 @@ def measure(tree: Path, python: Path, args: argparse.Namespace, newer: Path, is_
                                    if reason is not None})
                     continue
                 # A step this tree's prepare compiled ahead (`ahead_battery`) runs as its first step, so the
-                # GPU compiles none of it.
-                handed = Path(getattr(args, "ahead", None) or "/nonexistent") / tree.name
+                # GPU compiles none of it: its role's own (`role`, base or head, the A/A the base's), never a
+                # name the caller chose or its checkout's directory name, which two trees may share (rows
+                # 14123, P-F5).
+                handed = Path(getattr(args, "ahead", None) or "/nonexistent") / (role or tree.name)
                 stepped = probe.tool == "benchmark_step.py" and handed.is_dir()
                 handoff = ["--ahead", str(handed)] if stepped else []
                 began = time.perf_counter()
@@ -432,7 +442,7 @@ def measure(tree: Path, python: Path, args: argparse.Namespace, newer: Path, is_
                 # (its step's compile is in its evidence, `compile_seconds`): where a GPU's minutes went.
                 sample.update({f"seconds {name}": round(time.perf_counter() - began, 3) for name in names})
                 if done.returncode != 0 and not external:
-                    raise RuntimeError(f"{probe.tool} exited {done.returncode}: {done.stderr[-1500:]}")
+                    raise ProbeFailed(f"{probe.tool} exited {done.returncode}: {done.stderr[-1500:]}")
                 values = probe.read(done.stdout, out)
                 # A peak the tree's tool did not measure (`peak`) is unmeasured, its row's sample None,
                 # beside the rows it did measure.
@@ -443,9 +453,10 @@ def measure(tree: Path, python: Path, args: argparse.Namespace, newer: Path, is_
                 if probe.rows[0].name.startswith("step ") and out.is_file() and (stall := stalled(out)):
                     sample.update({f"stalled {row.name}": stall for row in probe.rows})
             except Exception as error:  # a row that cannot run in this tree is reported, not gated
+                said = "failed" if isinstance(error, ProbeFailed) else "not run"
                 failure = ({"error": str(error)[-400:],
                             "exit_code": None if done is None else done.returncode}
-                           if external else f"not run: {str(error)[-400:]}")
+                           if external else f"{said}: {str(error)[-400:]}")
                 sample.update(dict.fromkeys(names, failure))
             if out.is_file():
                 evidence = Path(args.out).resolve().with_suffix("")
@@ -460,8 +471,8 @@ def measure(tree: Path, python: Path, args: argparse.Namespace, newer: Path, is_
 def run(args: argparse.Namespace) -> int:
     """Every row of the battery (`--only`'s) in the three arms (`arms`), `--rounds` rounds of them (`rounds`);
     the machine's lock recorded (`lock`), which the run's compile ahead installs (`compile`)."""
-    trees = dict(spec.split("=", 1) for spec in (args.base, args.head))
-    (base, base_path), (head, head_path) = ((name, Path(path)) for name, path in trees.items())
+    unmatched(args.only, [row.name for row in BATTERY])
+    (base, base_path), (head, head_path) = arm_trees(args)
     settings = dict(setting.split("=", 1) for setting in getattr(args, "head_env", None) or [])
     lock = machine_lock()
     pythons, unbuilt = environments(((base, base_path), (head, head_path)), lock, args.environments)
@@ -485,7 +496,8 @@ def run(args: argparse.Namespace) -> int:
             if tree in unbuilt:
                 return dict.fromkeys((row.name for row in rows if not row.head_only), unbuilt[tree])
             return measure(path, pythons[tree], args, head_path / "tools", arm == "head" and round_ == 0,
-                           Path(caches) / arm, settings=settings if arm == "head" else None)
+                           Path(caches) / arm, settings=settings if arm == "head" else None,
+                           role="head" if arm == "head" else "base")
 
         # A timed step's window warms first (`rounds`); a compile's or a server's, measured cold, needs none.
         rounds(args, results, sample, warm=any(row.name.startswith("step ") for row in rows))
@@ -494,6 +506,15 @@ def run(args: argparse.Namespace) -> int:
 
 ARMS = ("base", "head", "alone")
 """A run's three arms (`arms_of`), as its samples, orders and plans key them, whatever its trees are named."""
+
+
+def arm_trees(args: argparse.Namespace) -> tuple[tuple[str, Path], tuple[str, Path]]:
+    """`--base` and `--head` (`NAME=PATH`), each its name and tree: two names, or the run's samples, its
+    environments and its results would read one tree's as both."""
+    (base, base_path), (head, head_path) = (spec.split("=", 1) for spec in (args.base, args.head))
+    if base == head:
+        raise SystemExit(f"--base and --head are both named {base!r}: name each its own")
+    return (base, Path(base_path)), (head, Path(head_path))
 
 
 def arms_of(base: str, head: str, base_path: Path, head_path: Path) -> dict[str, tuple[str, Path]]:
@@ -619,6 +640,13 @@ def compile_samples(name: str, seconds: float, parts: Mapping[str, float] | None
             **{f"{name} {part}": float(parts.get(part, 0.0)) for part in SHOWN_PARTS}}
 
 
+def unmatched(only: list[str] | None, names: list[str]) -> None:
+    """Refused (SystemExit) before any setup where a word of `only` names none of `names`: a selection that
+    measures nothing writes an empty receipt a runner would read as a gate passed."""
+    if missing := [word for word in only or () if not any(word in name for name in names)]:
+        raise SystemExit(f"--only {' '.join(missing)}: no row's name holds it")
+
+
 def chosen(probe: "Probe", only: list[str] | None) -> bool:
     """Whether `--only`'s words (`only`, none: every probe) choose `probe`: any of them in any of its rows'
     names, as `run` and `ahead_battery` both select it."""
@@ -628,17 +656,18 @@ def chosen(probe: "Probe", only: list[str] | None) -> bool:
 def ahead_battery(args: argparse.Namespace) -> int:
     """Each step of `--kind`'s compiled ahead of its run (benchmark_step --compile-ahead, for one
     compile-only GPU of the kind, `COMPILE_TARGETS`), in each tree's environment of `--lock`, into
-    `--out`/<the tree's directory name>: what `run --ahead` hands each arm's step rows, so the GPU compiles
+    `--out`/<its role, base or head>: what `run --ahead` hands each arm's step rows, so the GPU compiles
     none of a step that is the program compiled ahead (the fleet's perf jobs, in their GPU-free prepare). A
     tree whose own benchmark_step has no `--compile-ahead` (one older than the handoff), asked of the tool
     itself, is named and runs as before, its GPU compiling. A tree that has it and fails to compile ahead,
     or whose tool cannot say what it takes, fails the battery (exit 1), and so the prepare that ran it: a
     failure printed and passed over left the run to compile on the GPU unremarked (2026-11-12)."""
     generation, gib, device = COMPILE_TARGETS[args.kind]
-    trees = dict(spec.split("=", 1) for spec in (args.base, args.head))
-    head_path = Path(trees[args.head.split("=", 1)[0]])
-    pythons, unbuilt = environments(tuple((name, Path(path)) for name, path in trees.items()), args.lock,
-                                    args.environments)
+    roles = dict(zip(("base", "head"), arm_trees(args), strict=True))
+    trees = dict(roles.values())
+    role_of = {name: role for role, (name, _) in roles.items()}
+    head_path = roles["head"][1]
+    pythons, unbuilt = environments(tuple(roles.values()), args.lock, args.environments)
     # The step probes `run` would run (`chosen`, by any of its rows' names: its step's, its peak's, its
     # MFU's), each compiled ahead, so a run handed this directory finds every step it measures (row 10796).
     cases = [STEP_CASES[probe.rows[0].name] for probe in PROBES
@@ -663,7 +692,7 @@ def ahead_battery(args: argparse.Namespace) -> int:
     target = ["--capacity-gib", str(gib)]
     for name, path in built.items():
         done = _run(Path(path), pythons[name], "benchmark_step.py",
-                    ["--cases", json.dumps(cases), "--compile-ahead", str(Path(args.out) / Path(path).name),
+                    ["--cases", json.dumps(cases), "--compile-ahead", str(Path(args.out) / role_of[name]),
                      "--generation", generation, *target], head_path / "tools", 3600)
         said = f"into {args.out}" if done.returncode == 0 else f"not: {done.stderr[-400:]}"
         print(f"{name}: steps compiled ahead {said}", flush=True)
@@ -682,12 +711,12 @@ def compile_battery(args: argparse.Namespace) -> int:
     come from. A step holding a kernel this host cannot lower is refused at its compile, a round it did not
     run; each sample's selected plan is kept (`plans`), so a head that plans otherwise shows it beside its
     time, which is judged all the same: the planner's own work is what a run spends."""
-    if "xla_gpu_autotune_level" in os.environ.get("XLA_FLAGS", ""):
+    if xla_flags.flag(os.environ.get("XLA_FLAGS", ""), "xla_gpu_autotune_level") is not None:
         raise SystemExit("compile: XLA_FLAGS sets the autotuning level, which planning ahead keeps off; a "
                          "gate compiles as a run does with no GPU attached, so unset it")
     generation, gib, device = COMPILE_TARGETS[args.kind]
-    trees = dict(spec.split("=", 1) for spec in (args.base, args.head))
-    (base, base_path), (head, head_path) = ((name, Path(path)) for name, path in trees.items())
+    unmatched(args.only, list(STEP_CASES))
+    (base, base_path), (head, head_path) = arm_trees(args)
     pythons, unbuilt = environments(((base, base_path), (head, head_path)), args.lock, args.environments)
     cases = {f"compile {name.removeprefix('step ')} ({AHEAD_ATTENTION} attention)": case
              for name, case in STEP_CASES.items()
@@ -719,7 +748,7 @@ def compile_battery(args: argparse.Namespace) -> int:
                     done = _run(path, pythons[tree], "", argv, head_path / "tools", 3600,
                                 Path(cache) / "compiles")
                 if done.returncode != 0:
-                    taken |= {row.name: f"not run: {done.stderr[-400:]}" for row in compile_rows(name)}
+                    taken |= {row.name: f"failed: {done.stderr[-400:]}" for row in compile_rows(name)}
                     continue
                 seconds, plans[name], parts[name] = compiled_sample(done.stdout)
                 taken |= compile_samples(name, seconds, parts[name])
@@ -788,7 +817,9 @@ def verdict(row: Row, base: list, head: list, alone: list) -> tuple[str, dict]:
     if not any(measured(x) for x in base) and not any(measured(x) for x in head):
         return "incomplete", {}
     if not any(measured(x) for x in base):
-        return "not compared", {}
+        # A base whose probe ran and failed is no tree that predates the row: the comparison is owed.
+        return ("base failed" if any(isinstance(x, str) and x.startswith("failed:") for x in base)
+                else "not compared"), {}
     if not any(measured(x) for x in head):
         return "broken", {}
     missing = {name: sum(not measured(x) for x in samples)
@@ -826,6 +857,8 @@ def report(args: argparse.Namespace) -> int:
     lines = [f"| row | unit | {base} | {head} | ratio | interval | A/A interval | verdict |",
              "|---|---|---:|---:|---:|---|---|---|"]
     failed, verdicts = [], {}
+    if not results["rows"]:
+        failed.append("no rows: the run measured nothing (its selection matched none)")
     claiming = getattr(args, "claim", False) or results.get("claim", False)
     if claiming:
         included = {row["name"] for row in results["rows"]}
@@ -844,7 +877,7 @@ def report(args: argparse.Namespace) -> int:
         verdicts[row.name] = {"state": state, "unit": row.unit, "gated": row.gated, **numbers,
                               **({"plans": selected} if any(selected.values()) else {}),
                               **({"parts": spent} if any(spent.values()) else {})}
-        if (state in (*UNQUALIFIED, "broken", "failed") or (state == "regressed" and row.gated)
+        if (state in (*UNQUALIFIED, "broken", "failed", "base failed") or (state == "regressed" and row.gated)
                 or (claiming and claimed(row) and state in
                     ("not measured on this hardware", "not compared"))):
             failed.append(f"{row.name} ({state})")

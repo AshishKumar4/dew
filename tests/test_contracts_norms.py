@@ -76,17 +76,19 @@ def test_accurate_exp_holds_every_order(edge):
                         cotangent, f"{plain.__name__} {edge}", truth_fn=plain, plain_fn=plain)
 
 
+@pytest.mark.parametrize("compensated", [False, True], ids=["exact", "compensated"])
 @pytest.mark.parametrize("edge", EDGES)
-def test_an_aligned_sum_holds_every_order(edge):
+def test_an_aligned_sum_holds_every_order(edge, compensated):
     """`aligned.aligned_sum` of three-factor terms summed along an axis (a forked call's entry write, its
-    terms aligned to the largest before the sum, its tangent the terms' own): every order finite wherever
-    float64 is a normal float32 and the plain sum of products is."""
+    terms aligned to the largest before the sum, its tangent the terms' own), exact and in its compensated
+    form (its value and first derivative so, a solved sampler step's): every order finite wherever float64
+    is a normal float32 and the plain sum of products is."""
     primals = normal_draw(7951, (2, 1, 1), (2, 6, 1), (2, 1, 5), scale=EDGES[edge])
     directions = normal_draw(7952, (2, 1, 1), (2, 6, 1), (2, 1, 5), scale=EDGES[edge])
     (cotangent,) = normal_draw(7953, (1, 6, 5))
 
     def aligned(weight, value, key):
-        return aligned_sum([(weight, value, key)], axis=0)
+        return aligned_sum([(weight, value, key)], axis=0, compensated=compensated)
 
     def plain(weight, value, key):
         return jnp.sum(weight * value * key, axis=0, keepdims=True)
@@ -156,6 +158,12 @@ def test_the_precision_seams_hold_every_order(edge):
 
     assert_contract(lambda values: precision.compensated_sum(values, (1,)), (summed,), (summed_direction,),
                     summed_cotangent, f"a compensated sum {edge}", truth_fn=plain_sum, plain_fn=plain_sum)
+    (residual,) = normal_draw(2654, summed.shape, scale=EDGES[edge] * 2 ** -25)
+    assert_contract(lambda values, low: precision.compensated_sum(values, (1,), residual=low),
+                    (summed, residual), (summed_direction, summed_direction), summed_cotangent,
+                    f"a compensated sum of pairs {edge}",
+                    truth_fn=lambda values, low: plain_sum(values + low),
+                    plain_fn=lambda values, low: plain_sum(values) + plain_sum(low))
     assert_contract(lambda x: precision.rounded_operand(x, jnp.bfloat16), (numerator,),
                     (numerator_direction,), cotangent, f"a rounded operand {edge}",
                     plain_fn=lambda x: x.astype(jnp.bfloat16).astype(x.dtype))
@@ -175,11 +183,30 @@ def test_the_precision_seams_hold_every_order(edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_generated_compensated_words_hold_every_order(edge):
+    from dew.algebra._generated import added_words, multiplied_words
+
+    def written(a, b, c, d):
+        return (a * b) + (c + d)
+
+    def compensated(a, b, c, d):
+        high, low = added_words(multiplied_words(a, b), added_words(c, d))
+        return high + low
+
+    shape = (2, 5)
+    values = tuple(normal_draw(2670 + i, shape, scale=EDGES[edge] ** 0.25)[0] for i in range(4))
+    directions = tuple(normal_draw(2680 + i, shape)[0] for i in range(4))
+    (cotangent,) = normal_draw(2690, shape)
+    assert_contract(compensated, values, directions, cotangent, f"generated compensated words {edge}",
+                    truth_fn=written, plain_fn=written)
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_straight_through_rounding_holds_every_order(edge):
-    """`fake_quant.straight_through` (a declared surrogate): its value the rounded operand's bit for bit, a
+    """`derivatives.straight_through` (a declared surrogate): its value the rounded operand's bit for bit, a
     negative zero kept, and every order finite wherever float64 is a normal float32 and the plain formula,
     the rounding as JAX writes it, is."""
-    from dew.nn.fake_quant import straight_through
+    from dew.nn.derivatives import straight_through
 
     (x,) = normal_draw(2654, (5, 4), scale=EDGES[edge])
     (direction,) = normal_draw(2655, x.shape, scale=EDGES[edge])
@@ -193,6 +220,26 @@ def test_a_straight_through_rounding_holds_every_order(edge):
     assert_contract(lambda x: straight_through(x, x.astype(jnp.bfloat16)), (x,), (direction,), cotangent,
                     f"a straight-through rounding {edge}",
                     plain_fn=lambda x: x.astype(jnp.bfloat16).astype(x.dtype))
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_largest_peak_holds_the_float_maximums_derivative_at_every_order(edge):
+    """`fake_quant.largest_peak` (a declared tangent): its value each row's largest magnitude by its words, a
+    NaN kept, its derivative the float maximum's, the cotangent shared among tied maxima as `jnp.max` shares
+    it, and every order finite wherever float64 is a normal float32 and the plain formula, the float
+    maximum of magnitudes as JAX writes it, is (row 14202)."""
+    from dew.nn.fake_quant import largest_peak
+
+    (x,) = normal_draw(14202, (4, 6), scale=EDGES[edge])
+    (direction,) = normal_draw(14203, x.shape, scale=EDGES[edge])
+    (cotangent,) = normal_draw(14204, (4,))
+    np.testing.assert_array_equal(np.asarray(largest_peak((1,), x)), np.asarray(jnp.max(jnp.abs(x), axis=1)))
+    assert np.isnan(np.asarray(largest_peak((1,), x.at[2, 3].set(jnp.nan)))[2])
+    tied = jnp.asarray([[3.0, -3.0, 1.0]], jnp.float32)
+    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: largest_peak((1,), x).sum())(tied)),
+                                  np.asarray([[0.5, -0.5, 0.0]], np.float32))
+    assert_contract(functools.partial(largest_peak, (1,)), (x,), (direction,), cotangent,
+                    f"a largest peak {edge}", plain_fn=lambda x: jnp.max(jnp.abs(x), axis=1))
 
 
 def plain_rms(x, epsilon: float = 1e-6):

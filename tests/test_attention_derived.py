@@ -16,18 +16,20 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.sharding import Mesh
 from reference_error import assert_as_exact
 from test_algebra_derive import shaped, walked
 
 from dew.algebra import SATURATION, derive
-from dew.nn.kernels import decode_attention, generation
+from dew.nn.kernels import decode_launch, generation
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
     attention_backward_algebra,
     attention_portable,
+    attention_program,
 )
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import FieldHook, Hook, Side
 from dew.nn.precision import float32_einsum
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
@@ -116,8 +118,8 @@ def sliced_walk(mask: str, merged: bool):
                                 algebra.Operand(tile_values.shape, tile_values.dtype, lambda: tile_values),
                                 lambda a, b: jnp.dot(a, b, preferred_element_type=jnp.float32))
 
-        states = [algebra.plain_walk(spec, tile, tile + 1, keys_at,
-                                     algebra.started(spec, None, ROWS, WIDTH))
+        states = [attention_program.plain_walk(spec, tile, tile + 1, keys_at,
+                                               algebra.started(spec, None, ROWS, WIDTH))
                   for tile in range(KEYS // TILE)]
         if merged:
             state = algebra.merged(spec, jax.tree.map(lambda *parts: jnp.stack(parts), *states), 0)
@@ -556,10 +558,10 @@ def test_a_derived_backward_masks_its_hook_cotangents_where_padding_reads_no_key
 
 
 def test_a_split_decodes_states_merge_and_finish_by_the_derived_forms():
-    """A split decode's slices' states (`[rows, splits, queries, heads]`, `decode_attention._combined`) of an
+    """A split decode's slices' states (`[rows, splits, queries, heads]`, `decode_launch._combined`) of an
     fp16 call under the run's fast forms, merged and finished by the derived forms over every row whatever
     the states' leading axes: on par with XLA's merge in one sum against float64's (check 1)."""
-    spec = decode_attention._spec(0.25, 1.0, None, natural=False, dtype=jnp.float16, sinks=False,
+    spec = decode_launch._spec(0.25, 1.0, None, natural=False, dtype=jnp.float16, sinks=False,
                                   stored=jnp.float16)
 
     def states(seed):
@@ -570,7 +572,7 @@ def test_a_split_decodes_states_merge_and_finish_by_the_derived_forms():
 
     def combined(sums, peaks, totals):
         with fast():
-            return decode_attention._combined(spec, sums, peaks, totals, axis=1)
+            return decode_launch._combined(spec, sums, peaks, totals, axis=1)
 
     def exact(sums, peaks, totals):
         # XLA's merge of the states in one sum, in base 2 (`spec.base2`): raw products' peaks (`spec.raw`)
@@ -735,11 +737,11 @@ def test_explicit_target_consistency_for_forward_decides_and_fused_backward_stag
         assert family is not None
         bwd_cfg = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=family.name)
         full_bytes = bwd_op.staged_bytes(bwd_ba, bwd_cfg, sm90)
-        full_plan = fused.fused_staging(family, bwd_cfg, 128, jnp.bfloat16, 2, reduced=0,
+        full_plan = fused.fused_staging(family, bwd_cfg, 128, jnp.bfloat16, 2, head=128, reduced=0,
                                         grouped=True, rounded=True, anchored=False, target=sm90)
         assert full_plan.buffers == 2
         tight = dataclasses.replace(sm90, shared_limit=full_bytes - 1)
-        tight_plan = fused.fused_staging(family, bwd_cfg, 128, jnp.bfloat16, 2, reduced=0,
+        tight_plan = fused.fused_staging(family, bwd_cfg, 128, jnp.bfloat16, 2, head=128, reduced=0,
                                          grouped=True, rounded=True, anchored=False, target=tight)
         assert tight_plan.buffers == 1
         tight_bytes = bwd_op.staged_bytes(bwd_ba, bwd_cfg, tight)
@@ -758,8 +760,8 @@ def test_explicit_target_consistency_for_forward_decides_and_fused_backward_stag
         deep96 = bwd96_op._deepened(bwd96_ba, bwd_cfg, sm90)
         assert bwd96_op.takes(bwd96_ba, deep96, sm90)
         assert bwd96_op.resident(bwd96_ba, deep96, sm90) == bwd96_op.resident(bwd96_ba, bwd_cfg, sm90)
-        padded_plan = fused.fused_staging(family, deep96, 128, jnp.bfloat16, deep96.stages, reduced=0,
-                                          grouped=True, rounded=True, anchored=False, target=sm90)
+        padded_plan = fused.fused_staging(family, deep96, 128, jnp.bfloat16, deep96.stages, head=96,
+                                          reduced=0, grouped=True, rounded=True, anchored=False, target=sm90)
         assert padded_plan.streamed >= 3, (deep96, padded_plan)
     # Cross-generation explicit-target backward queries resolve `bundle_of` on `sm90` under ambient `sm80`.
     with generation.assumed("sm80"):
@@ -904,7 +906,6 @@ def test_step_live_tiles_covers_keys_first_ragged_spans_and_array_field_hooks():
     orients keys-first `(block_k, block_q)` tiles, reflects ragged full visibility and multi-run spans,
     excludes HEAD/QUERY grads from keys-first `KEY_ROWS`, and caches array-holding `FieldHook`s via
     `tuning._held_key` while propagating genuine `TypeError`s."""
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import attention_mosaic
     from dew.nn.kernels.templates.attention_mosaic_scores import _visibility_facts, step_live_tiles
 
@@ -958,7 +959,7 @@ def test_step_live_tiles_covers_keys_first_ragged_spans_and_array_field_hooks():
     assert dkv_tile > dkv_head and dkv_tile > dkv_query, (dkv_tile, dkv_head, dkv_query)
 
     @dataclasses.dataclass(frozen=True)
-    class ArrayHook(tuning.FieldHook):
+    class ArrayHook(FieldHook):
         scale: jax.Array
         calls: list[int] = dataclasses.field(default_factory=list)
 
@@ -1094,7 +1095,9 @@ def test_row_indexed_hooks_take_and_lower_at_fewer_rows_on_mma_sync():
     ]
     pins = [attention_mosaic.BackwardTiles(block_q=rows, block_k=32, stages=2, consumers=1, fused=False,
                                            family="mma.sync") for rows in (32, 64)]
-    with generation.assumed("sm80"):
+    # Lowered for the A100 itself (its compile-only mesh), where its walks' copies are cp.async's.
+    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
+    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
         target = generation.gpu_target()
         for spans, hooks in cases:
             op, args = attention_mosaic._backward_call(

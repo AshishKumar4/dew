@@ -882,14 +882,59 @@ def _truth_rows(truths, terms, *, xp):
     return found
 
 
+def _discrete_errors(reference, truth, xp):
+    """A discrete leaf's errors (integers, booleans), taken in its own representation before the gate's
+    float64 (`_laid`): its values' differences exact, where float64 rounds integers past 2^53 alike and
+    would make two that differ by one agree (row 13543); None for a leaf of floats. Each value is laid in
+    unsigned 64 bits by its order (a signed one's sign bit flipped), its difference the larger less the
+    smaller, which wraps at no extreme, then signed and read in float64 (exact below 2^53). Leaves of
+    signed and unsigned values apart are refused: no one order of 64 bits holds both; a boolean takes the
+    other's."""
+    held, true = xp.asarray(reference), xp.asarray(truth)
+    if not all(xp.issubdtype(leaf.dtype, xp.integer) or leaf.dtype == bool for leaf in (held, true)):
+        return None
+    # A boolean's 0 and 1 hold either order: the other leaf's names it.
+    signed = {bool(xp.issubdtype(leaf.dtype, xp.signedinteger)) for leaf in (held, true)
+              if leaf.dtype != bool} or {False}
+    if len(signed) > 1:
+        raise ValueError(f"a discrete leaf of {held.dtype} against a truth of {true.dtype}: its signed and "
+                         "unsigned values hold no one order to compare")
+
+    def ordered(leaf):
+        if signed == {True}:
+            return leaf.astype(xp.int64).astype(xp.uint64) ^ xp.uint64(1 << 63)
+        return leaf.astype(xp.uint64)
+
+    held, true = ordered(held), ordered(true)
+    apart = (xp.maximum(held, true) - xp.minimum(held, true)).astype(_wide(reference))
+    return xp.where(held >= true, apart, -apart)
+
+
+def residual(arm, truth, xp=np):
+    """`arm`'s error from its `truth`, elementwise in the gate's format: a discrete leaf's in its own
+    representation (`_discrete_errors`: 2^53 and 2^53 + 1 one apart, where float64 holds them equal), a
+    float leaf's its values less its truth's, each laid as the gate lays it (`_laid`). The one residual
+    every evidence reads, pooled and per example, live and recorded (`_error_rows`, `example_mse`,
+    `example_worst`)."""
+    errors = _discrete_errors(arm, truth, xp)
+    return _laid(arm, xp) - _laid(truth, xp) if errors is None else errors
+
+
+def _laid_residual(arm, truth, xp):
+    """`arm` and `truth` laid as the gate lays them (`_laid`) and `arm`'s error from its truth
+    (`residual`'s rule), each leaf widened once."""
+    values, laid = _laid(arm, xp), _laid(truth, xp)
+    errors = _discrete_errors(arm, truth, xp)
+    return values, laid, values - laid if errors is None else errors
+
+
 def _error_rows(references, truths, *, xp):
     """Each reference leaf against its truth: its mean squared error's log (`log_mean_square`), whether
     its every value is finite, and its error's rows' RMS (`_scaled_rms`) and largest share
     (`_largest_share`)."""
     found = []
     for reference, truth in zip(references, truths, strict=True):
-        values, truth = _laid(reference, xp), _laid(truth, xp)
-        errors = values - truth
+        values, truth, errors = _laid_residual(reference, truth, xp)
         width = _width(truth)
         rows = errors.reshape(-1, width) if width else xp.zeros((0, 1))
         truth_rows = truth.reshape(-1, width) if width else xp.zeros((0, 1))
@@ -1194,10 +1239,9 @@ class _Draws:
 def example_mse(arm, truth) -> np.ndarray | None:
     """An arm's mean squared error from its float64 `truth` on each of a leaf's independent examples, its
     first axis (`judge`'s `examples`); None for a leaf of no axis."""
-    truth = np.asarray(truth, _wide(truth))
-    if truth.ndim == 0:
+    if np.ndim(truth) == 0:
         return None
-    return np.mean(np.square(np.abs(np.asarray(arm, _wide(arm)) - truth)), axis=tuple(range(1, truth.ndim)))
+    return np.mean(np.square(np.abs(residual(arm, truth))), axis=tuple(range(1, np.ndim(truth))))
 
 
 def example_worst(arm, truth) -> np.ndarray | None:
@@ -1205,7 +1249,7 @@ def example_worst(arm, truth) -> np.ndarray | None:
     float64 `truth` over the row's size, the rows those of the leaf's last axis, sized by their truth's RMS,
     rows under RESOLUTION of their example's size left out. None for a leaf under rank two (no rows), or
     one with an example of no sized row."""
-    truth = np.asarray(truth, _wide(truth))
+    original, truth = truth, np.asarray(truth, _wide(truth))
     if truth.ndim < 2:
         return None
     rows = truth.reshape(truth.shape[0], -1, truth.shape[-1])
@@ -1213,7 +1257,7 @@ def example_worst(arm, truth) -> np.ndarray | None:
     sized = sizes > RESOLUTION * np.sqrt(np.mean(np.square(np.abs(rows)), axis=(1, 2)))[:, None]
     if not sized.any(axis=1).all():
         return None
-    errors = (np.asarray(arm, _wide(arm)) - truth).reshape(rows.shape)
+    errors = residual(arm, original).reshape(rows.shape)
     logs = log_over(np.stack([_scaled_rms(example) for example in errors]), np.where(sized, sizes, 1.0))
     return np.max(np.where(sized, logs, LOG_ZERO), axis=1)
 

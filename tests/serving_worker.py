@@ -147,8 +147,75 @@ def mode_pooled_prefill_apart(args) -> dict:
     return {"drawn": {str(index): ticket.result().host().tokens[0].tolist() for index, ticket in tickets}}
 
 
+def mode_pooled_release(args) -> dict:
+    """A request queued on the first process alone of a server over the pool's mesh, every process asking it
+    to release then: whether each was refused; then the pool's run settling it, every process releasing,
+    reloading the weights it served and serving the request again. One process serves it once."""
+    import jax
+    import jax.numpy as jnp
+    from flax import linen as nn
+    from model_support import serving_task
+
+    from dew.inference.loading import place
+    from dew.inference.serving import Server
+    from dew.interop.decoder_parts import decoder_axes
+    from dew.nn.sharding import boxed
+    from dew.training import Layout, MeshSpec
+
+    bound = serving_task()
+    bound = bound.bind(nn.unbox(bound.model.init(jax.random.key(3), jnp.ones((1, 2), jnp.int32))))
+    if args.fsdp_size > 1:
+        with boxed(decoder_axes(bound.model)):
+            bound = bound.bind(place(bound.variables, MeshSpec(fsdp=args.fsdp_size),
+                                     Layout(min_shard=1, tolerance=1.0)))
+    server = Server.from_task(bound, slots=2 * args.fsdp_size, capacity=64, admission=args.fsdp_size)
+    mine = [0] if jax.process_index() == 0 else []
+
+    def submitted() -> list:
+        return [server.submit(PROMPTS[index], BUDGETS[index], key=index) for index in mine]
+
+    def drawn(tickets: list) -> list:
+        server.run()
+        return [ticket.result().host().tokens[0].tolist() for ticket in tickets]
+
+    tickets = submitted()
+    try:
+        server.release()
+        refused = False
+    except ValueError:
+        refused = True
+    first = drawn(tickets)
+    weights = server.variables
+    server.release()
+    server.reload(weights)
+    return {"refused": refused, "drawn": first, "again": drawn(submitted())}
+
+
+def mode_pooled_cohort_refusal(args) -> dict:
+    """A served cohort (`EpisodeCollector.cache`) on every process of the pool, the first process's policy
+    drawing two continuations a prompt (`TextGeneration.n`), which a served cohort refuses, the others' one:
+    the error each process raises, by its type's name, or None where its cohort ran."""
+    import jax
+    import jax.numpy as jnp
+    from flax import linen as nn
+    from test_served_episodes import GREEDY, attention_model, collected, collector
+
+    from dew.inference.serving import PagedKV
+
+    model = attention_model()
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    served = collector(model, variables, GREEDY, n=2 if jax.process_index() == 0 else 1,
+                       cache=PagedKV(page_size=2))
+    try:
+        collected(served, variables)
+    except Exception as error:
+        return {"raised": type(error).__name__}
+    return {"raised": None}
+
+
 MODES = {"pooled_server": mode_pooled_server, "pooled_host_tier": mode_pooled_host_tier,
-         "pooled_prefill_apart": mode_pooled_prefill_apart}
+         "pooled_prefill_apart": mode_pooled_prefill_apart, "pooled_release": mode_pooled_release,
+         "pooled_cohort_refusal": mode_pooled_cohort_refusal}
 
 
 if __name__ == "__main__":

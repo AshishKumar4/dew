@@ -66,13 +66,22 @@ def _priced(target: generation.GpuTarget) -> generation.GpuTarget:
     (`generation.TARGETS`) at `target`'s size (its multiprocessors and shared memory), as a launch's identity
     reads it (`report._identity`), so the config a priced choice takes on one part is the one every part of
     its generation and size takes (row 8372: a GH200's own prices took 64-key tiles where the H100's took 128
-    and named its kernels apart). Pricing alone: a launch's other schedule decisions that read a part's live
-    facts (`attention_mosaic_forward.rewalks_in_place`'s bandwidth and launch latency) still may differ."""
+    and named its kernels apart). A build of a stated part (`training.ahead.BuildTarget.device_kind`) prices
+    as one of its generation still: a run of a canonical build reads the part it runs on, and a part's own
+    facts priced there named a GH200's kernels apart from the H100 build it ran (row 13252, reopened).
+    Pricing alone: a launch's other schedule decisions that read a part's live facts
+    (`attention_mosaic_forward.rewalks_in_place`'s bandwidth and launch latency) still may differ. Its L2's
+    read plateau none: a part's own (`Measured.l2_bytes_per_second`), which no other part of its generation
+    reads (kernel-templates.md §6: a part no measurement names states none; Train 1508's F2, a Workstation
+    part priced at the Server Edition's L2). The canonical part's other measured facts it reads still (row
+    14210)."""
     canonical = generation.TARGETS.get(target.generation)
     if canonical is None:
         return target
+    measured = {kind: dataclasses.replace(part, l2_bytes_per_second=None)
+                for kind, part in canonical.measured.items()}
     return dataclasses.replace(canonical, multiprocessors=target.multiprocessors,
-                               shared_limit=target.shared_limit)
+                               shared_limit=target.shared_limit, measured=measured)
 
 
 def _choice_key(op, ba: tokamax.BoundArguments, candidates: tuple[Tiles, ...] | tuple[BackwardTiles, ...],
@@ -222,3 +231,33 @@ def _query_walk(rows: int | None) -> Callable[..., tuple[int, ...]]:
     """The query blocks a backward walks for a consumer of `rows` rows, largest first: a role's (None)
     `extents`, fewer rows' (`fewer_rows`) `_sides`; its derivation's walk and its ladder's (`ladder`)."""
     return extents if rows is None else functools.partial(_sides, rows)
+
+
+def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mosaic.Family, dtype) -> bool:
+    """Whether a backward config's consumers and programs split the call's widths as `family` stages them
+    (`MosaicBackward.legal`'s last part): a shared key block's consumers each their share of the columns, a
+    width split among programs its shares."""
+    if config.shared_keys:
+        # Every consumer's share of the keys whole rows of a swizzle the exchange stages them at
+        # (`swizzling.swizzle_for`), its share of the columns whole swizzled rows
+        # (`attention_mosaic_coop`).
+        share = _width(ba.arguments["query"].shape[-1], family, dtype) // config.consumers
+        narrowest = family.narrowest_columns(dtype)
+        return (config.fused and config.queries_first and config.consumers > 1 and config.columns == 1
+                and (config.block_k // config.consumers) % narrowest == 0
+                and share % family.column_unit(dtype) == 0)
+    # A width split among programs adds its dQ once, in no fused launch, each share whole swizzled rows
+    # and, where its family's products read their right operand's columns from a block staged at its
+    # whole width (`Family.operands_in_registers`), whole swizzle tiles of that block: an A100's accurate
+    # dQ under a score hook split 64 columns in two, its keys' 64-column tile sliced at 32, and failed to
+    # lower ("slice size (32) divisible by the tile size (64)", FS-A100CHECK1d, acchook3).
+    widths = [_width(ba.arguments[name].shape[-1], family, dtype) for name in ("query", "value")]
+    def unit(width: int) -> int:
+        if not family.operands_in_registers:
+            return family.column_unit(dtype)
+        tile = swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, width))
+        return max(family.column_unit(dtype), tile)
+
+    units = [unit(width) for width in widths]
+    return config.columns == 1 or (not config.fused and all(
+        (width / config.columns) % unit == 0 for width, unit in zip(widths, units, strict=True)))

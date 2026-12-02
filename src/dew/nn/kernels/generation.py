@@ -19,8 +19,11 @@ import inspect
 import itertools
 import logging
 import os
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING
+
+from dew.nn.kernels.multiprocessor import Control, Multiprocessor
 
 if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
@@ -70,7 +73,7 @@ def assumed(generation: str | GpuTarget | None, *, interpreted: bool = False,
     GPU's model alone (cuDNN's) does not lower in it. None assumes nothing. JAX keys its trace and compile
     caches on the device assumed (`dew._cache.KERNEL_ASSUMED`), so a function jitted for one traces again
     for another."""
-    from dew import _cache, _facts
+    from dew import _facts
 
     if isinstance(generation, GpuTarget):
         value = Assumption(generation.generation, generation, _facts.stated(generation), interpreted,
@@ -78,6 +81,17 @@ def assumed(generation: str | GpuTarget | None, *, interpreted: bool = False,
     else:
         value = None if generation is None else Assumption(generation, interpreted=interpreted,
                                                            portable=portable)
+    with reassumed(value):
+        yield
+
+
+@contextlib.contextmanager
+def reassumed(value: Assumption | None) -> Iterator[None]:
+    """Within the block, the device assumed is `value`, as `assumption` read it where `assumed` held it (a
+    launch's placement, `tuning.Placement`): its generation, its target's facts and its modes alike; none
+    where None."""
+    from dew import _cache
+
     with _cache.KERNEL_ASSUMED(value), _cross_compiled(value):
         yield
 
@@ -121,12 +135,18 @@ class Choice(enum.StrEnum):
     GEMM_EPILOGUE = 'gemm_epilogue'
     GEMM_PROLOGUE = 'gemm_prologue'
     GROUPED_MATMUL = 'grouped_matmul'
+    HEAD = 'head'
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
-    "scanned", the default (row 4074), runs each run of like layers and each period's repeats under one
-    scanned body; "plain" runs every layer unrolled."""
+    "scanned" runs each run of like layers and each period's repeats under one scanned body; "plain", the
+    default until a scanned step holds and takes no more than it (row 4074), runs every layer unrolled."""
     LINEAR_CE = 'linear_ce'
     LOW_RANK = 'low_rank'
+    MEMORY_FORM = 'memory_form'
+    """How an in-context memory's call of rows of one document runs, decided without a selector
+    (`dew.nn.memory.InContextMemory`): "derived", the default, on its mini-batched form where the memory is
+    one (`dew.nn.kernels.recurrence_inner`) and on its general path otherwise; "form" on its form, refusing a
+    call the form cannot take; "general" on its general path."""
     MERGE = 'merge'
     """How a split walk's slices merge (`dew.nn.kernels.templates.merged`), decided without a selector:
     "mosaic", Mosaic GPU's launch, or "triton", Pallas Triton's (the default `merged._uses_mosaic` states)."""
@@ -137,6 +157,7 @@ class Choice(enum.StrEnum):
     PAGED_DECODE = 'paged_decode'
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'
+    ROUTER = 'router'
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'
     SPARSE_ATTENTION = 'sparse_attention'
@@ -151,7 +172,8 @@ CHOICES = frozenset(choice.value for choice in Choice)
 
 SITE_KERNELS: dict[Choice, frozenset[str]] = {Choice.NARROW_COPIES: frozenset({'on', 'off'}),
                                                Choice.LAYER_SCAN: frozenset({'plain', 'scanned'}),
-                                               Choice.MERGE: frozenset({'mosaic', 'triton'})}
+                                               Choice.MERGE: frozenset({'mosaic', 'triton'}),
+                                               Choice.MEMORY_FORM: frozenset({'derived', 'form', 'general'})}
 """The kernels of each choice a site decides without a selector (`chosen_kernel`), which `chosen` names
 among: a selector's are its op's own, which its selection refuses a name outside of (`selection.select`);
 one of these a site reads by name alone, a misspelt name read as not its kernel (`narrow_copies="of"`,
@@ -238,71 +260,6 @@ lab verifies on the GPU. 'flash' and 'cudnn' name CUDA libraries."""
 
 
 @dataclasses.dataclass(frozen=True)
-class RegisterRaises:
-    """The register counts a warpgroup's `setmaxnreg` moves a thread's allocation to: from `lowest` to
-    `highest` in steps of `step` (PTX ISA, "setmaxnreg": a count in 24 to 256, a multiple of 8, on sm_90a,
-    sm_100f and sm_120f)."""
-
-    lowest: int
-    highest: int
-    step: int
-
-    def below(self, registers: int) -> int:
-        """The most a `setmaxnreg` moves a thread to at or below `registers`: a program's entry share, a
-        thread's 255 at two warpgroups, is no step (row 6783)."""
-        return min(registers, self.highest) // self.step * self.step
-
-
-SETMAXNREG = RegisterRaises(24, 256, 8)
-"""`setmaxnreg`'s range on every architecture that takes it (PTX ISA, "setmaxnreg")."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Multiprocessor:
-    """A CUDA multiprocessor's resources, which the templates' register and resource models read
-    (`templates.resources`, `templates.cost`) and a compile ahead's target describes (`target_config`): the
-    most threads and blocks resident at once (`resident_threads`, `resident_blocks`), its 32-bit `registers`,
-    the most a thread holds (`thread_registers`), a block's limits (`block_registers`, `block_threads`,
-    `block_shared`, the static shared memory a block declares without opting in), the threads of a warp
-    (`warp_threads`), the allocator's `register_step` a thread (256 a warp), the shared memory the driver
-    reserves for each resident block (`reserved_shared`), the bytes its shared memory serves a clock
-    (`shared_bytes_per_clock`), the threads' instructions its warp schedulers issue a clock
-    (`issue_per_clock`: four schedulers, each one warp's instruction a clock, CUDA C++ Programming Guide 12.6
-    §16.6.1 to §16.8.1 for compute capabilities 7.x to 9.0; 10.x and 12.x, which no edition of it describes,
-    taken alike), the clocks between one warp's issues in a walk (`issue_interval`: its instructions'
-    dependent latency over a walk's mix, so `issue_interval` warps a scheduler keep it issuing; measured, None
-    where not), and the range its warpgroups' `setmaxnreg` moves a thread's registers in
-    (`register_raises`, None before Hopper). The defaults are the facts every CUDA compute capability from 7.5
-    to 12.x shares (CUDA C++ Programming Guide §5.1, Tables 33 and 34; 128 bytes a clock measured 126 to 128
-    on an A100 and an H800, Luo et al. 2025, "Dissecting the NVIDIA Hopper Architecture through
-    Microbenchmarking", Table 3) and setmaxnreg's range, which a target of no architecture (the CPU
-    interpreting a launch) reads too, under which every family's launch interprets."""
-
-    resident_threads: int = 1536
-    resident_blocks: int = 16
-    registers: int = 64 * 1024
-    thread_registers: int = 255
-    block_registers: int = 64 * 1024
-    block_threads: int = 1024
-    block_shared: int = 48 * 1024
-    warp_threads: int = 32
-    register_step: int = 8
-    reserved_shared: int = 1024
-    shared_bytes_per_clock: int = 128
-    issue_per_clock: int = 4 * 32
-    issue_interval: float | None = None
-    register_raises: RegisterRaises | None = SETMAXNREG
-
-    def raises(self) -> RegisterRaises:
-        """The range setmaxnreg moves a thread's registers in (`register_raises`); a multiprocessor before
-        Hopper's takes none, which no family raising its consumers runs on."""
-        if self.register_raises is None:
-            raise ValueError("this multiprocessor takes no setmaxnreg: a family raising its consumers' "
-                             "registers runs on Hopper's and Blackwell's")
-        return self.register_raises
-
-
-@dataclasses.dataclass(frozen=True)
 class Architecture:
     """The facts every device of one instruction family shares, from its compute capability (a TPU's
     generation), each component a template's bundle composes from stated per device, never implied by a
@@ -329,21 +286,36 @@ class Architecture:
 
     issuers: tuple[str, ...]
     tensor_rates: Mapping[str, int] = dataclasses.field(default_factory=dict)
-    multiprocessor: Multiprocessor | None = Multiprocessor()
+    multiprocessor: Multiprocessor | None = dataclasses.field(default_factory=Multiprocessor)
     vector_per_clock: float | None = None
     exponentials_per_clock: float | None = None
     integer_per_clock: float | None = None
     integer_multiply_adds_per_clock: float | None = None
-    global_reduction_bytes_per_clock: float | None = None
-    """The bytes a multiprocessor reduces into global memory a clock an element at a time (`red.global`,
-    `Work.global_reductions`), an effective rate fitted to whole kernels: on an A100 (M-NA-9,
+    global_reduction_requests_per_clock: float | None = None
+    """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock, each
+    lane's a 32-bit word or less (`red.global`, `Work.global_reductions`: a warp instruction's distinct
+    32-byte sectors), an effective rate fitted to whole kernels whose adds bound them: on an A100 (M-NA-9,
     A100-SXM4-40GB at 1.095 GHz) the fused attention backward's predicated-on RED.E.ADD.F32 lanes' bytes
-    (its dQ, dK and dV adds, four bytes a lane) over its whole kernel's elapsed clocks were 2.97, 3.00 and
-    3.69 bytes a clock a multiprocessor at head widths 64, 128 and 256, stated at the two narrower's 3.0. Its
-    counters beside them, observations rather than a measured ceiling: lg_throttle 38-51% of the kernel's
-    not-issued samples, 90-95% of those at the adds, L2's atomic input 26-33% busy. None where unmeasured,
-    where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of them is
-    never cheaper)."""
+    (its dQ, dK and dV adds, four bytes a lane, an mma.sync accumulator's layout: eight half-filled sectors a
+    warp's instruction, 16 bytes a request) over its whole kernel's elapsed clocks were 2.97, 3.00 and 3.69
+    bytes a clock a multiprocessor at head widths 64, 128 and 256, stated at the two narrower's 3.0, 0.1875
+    requests. Its counters beside them, observations rather than a measured ceiling: lg_throttle 38-51% of
+    the kernel's not-issued samples, 90-95% of those at the adds, L2's atomic input 26-33% busy. None where
+    unmeasured, where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of
+    them is never cheaper); four words a lane's requests (`Work.quad_reductions`) no part states (row
+    14289)."""
+    pair_reduction_requests_per_clock: float | None = None
+    """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where each
+    lane reduces two 32-bit words (`.v2.f32`, `Work.pair_reductions`), fitted to whole kernels as
+    `global_reduction_requests_per_clock` is; None where unmeasured."""
+    l2_reduction_bytes_per_clock: float | None = None
+    """The bytes a multiprocessor's TMA reductions reduce into global memory a clock (`Work.bulk_reductions`):
+    whole sectors at L2's reduction input, its peak. None where unmeasured (a part with no TMA, or one no
+    counter has read), where those reductions are work at no rate."""
+    control: Control | None = None
+    """Its Mosaic GPU kernels' control primitives' instructions a warp (`Control`), as their lowering emits
+    them here; None where no SASS has been read (a walk's control unpriced, its issue its arithmetic's and its
+    products' alone)."""
     tma: bool = False
     dependent_launch: bool = False
     tmem_columns: int | None = None
@@ -417,12 +389,16 @@ _AMPERE = Architecture(('mma.sync',), {'16bit': 2048, 'tf32': 1024},
                        # backwards under ncu (sm__inst_executed a multiprocessor a clock over the warps each
                        # scheduler held), the template's at one warp a scheduler and FA2's at two alike, d64
                        # 6.9 and 6.6, d128 9.1 and 8.0, d256 12.0 and 11.0: their geometric mean, the
-                       # interval growing with the head width's mix.
+                       # interval growing with the head width's mix. Its resident programs are priced at one
+                       # program's warps, a pricing policy pending M-FS-93 (row 5274), which separates
+                       # residency from issue: two decode walks a multiprocessor ran 1.54x the interval priced
+                       # over both programs' warps, where one program's warps priced right (M-NA-27c-a100:
+                       # B1/K32768/d128 at one program 113.7 us walked, 108.9 priced; at two 140.3, 91.2).
                        Multiprocessor(resident_threads=2048, resident_blocks=32, register_raises=None,
-                                      issue_interval=8.7),
+                                      issue_interval=8.7, programs_hide_issue=False),
                        vector_per_clock=128, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
-                       global_reduction_bytes_per_clock=3.0)
+                       global_reduction_requests_per_clock=3.0 / 16)
 _AMPERE_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512},
                                 Multiprocessor(register_raises=None),
                                 vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
@@ -442,10 +418,46 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        # A warp's issue interval in a walk, 4.6 clocks on a GH200: M-NA-21's decode walk
                        # (Q16/K128, three stages, one warpgroup a program and one resident, one warp a
                        # scheduler) 345.1 us over its 75.66 us of issue slots, 4.56; M-FS-70's KDA intra
-                       # launch at two warps a scheduler 57% not issued, 2 / 0.43 = 4.65.
+                       # launch at two warps a scheduler 57% not issued, 2 / 0.43 = 4.65. Not a serial walk's
+                       # at two warps a scheduler or more (row 14308): the d64 forward's six arms of M-FS-121b
+                       # (64 x 64, 64 x 128 on three consumers and 64 x 256, causal and full; ncu) took their
+                       # tensor pipe's active cycles plus 1.21 to 1.29 clocks an instruction a scheduler,
+                       # which its serial price orders as measured, where this interval over two warps (2.3
+                       # slots an instruction) priced the causal 64 x 256 walk above 64 x 128's, which ran 16%
+                       # slower.
                        Multiprocessor(resident_threads=2048, resident_blocks=32, issue_interval=4.6),
                        vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
+                       # Element-wise reductions: scalar `red.global.add.f32` of a wgmma accumulator's layout
+                       # (two lanes' adjacent columns half a sector each, eight sectors a warp's instruction),
+                       # 2.23G sectors at L2's reduction input for 35.7 GB of payload in 33.2 ms on a GH200's
+                       # 132 multiprocessors at 1.83 GHz, 0.278 requests a clock, a whole kernel's fit as
+                       # Ampere's is (M-NA-66r-gh200: attention_dkv_shared at width 256, bound by its
+                       # load-store unit's throttle, not by L2).
+                       global_reduction_requests_per_clock=2.23e9 / (33.2e-3 * 132 * 1.83e9),
+                       # The same kernel's adds two words a lane (`red.global.add.v2.f32`, fork post5): one
+                       # request a sector, whole sectors, eight a warp's instruction, 1.116G of them over
+                       # 35.76M cycles on each of its 132 multiprocessors, 0.236 a clock (M-NA-68p-gh200, ncu
+                       # at 1.83 GHz, lg_throttle its first stall).
+                       pair_reduction_requests_per_clock=1.1157e9 / (35.76e6 * 132),
+                       # TMA reductions: L2's reduction input at its peak, whole 32-byte sectors, 163.6 a
+                       # nanosecond at 1.824 GHz over 132 multiprocessors (M-NA-67-gh200, ncu
+                       # lts__t_sectors_srcunit_tex_op_red); a whole kernel's TMA reduce ran 44% of it.
+                       l2_reduction_bytes_per_clock=21.7,
+                       # Hopper's, from a GH200's executed SASS at Dew's 0.12.1 build (M-FS-123-gh200
+                       # 20261130T052515Z, M-FS-123b 20261130T061947Z, M-FS-121b 20261130T055557Z; ncu source
+                       # counts, each loop's address group): the attention forward's consumer step at 64 x 64,
+                       # 64 x 128 and 64 x 256 (66, 69 and 83 instructions a warp past its arithmetic and
+                       # HGMMAs: four waits on ring slots and their four arrivals, two calls and an
+                       # accumulator's store, three waits and two accumulator reads, the keys' and values'
+                       # descriptors and their 9, 13 and 21 advances, the queries' formed once), the dense
+                       # GEMM's at 64 x 128 (85: three calls of both operands from slots, 18 advances) and 128
+                       # x 256 and the grouped forward's (both 3 no-ops a 256-wide call); a ring slot's
+                       # address and parity 6 a wait in both kernels (24 and 26 instructions of their groups
+                       # no other primitive issues); a copy 24.5 to 29.5 a warp in the forward's producer (two
+                       # a step) and 33.5 in the dense GEMM's.
+                       control=Control(wait=2, turn=6, arrival=1, retire=1, product=1, descriptor=5.5,
+                                       advance=1, wide=3, copy=28, commit=2, trip=1),
                        tma=True, dependent_launch=True, cluster=2)
 # Blackwell's tcgen05 family: tcgen05 (sm_100a) and mma.sync, no wgmma; tensor memory, a pair's 2-CTA
 # products and multicast, block-scaled operands (PTX ISA, tcgen05.mma's kind::mxf8f6f4 and mxf4nvf4).
@@ -547,7 +559,8 @@ def family(generation: str) -> str | None:
 
 @dataclasses.dataclass(frozen=True)
 class Measured:
-    """One part's facts as its kernels meet them, measured (tools/device_facts.py): its device-memory read
+    """One part's memory-system facts as its kernels meet them, measured (tools/device_facts.py), each the
+    part's own (`GpuTarget.measured`: two parts of one die differ in memory and power): its device-memory read
     against its bytes, cold (one kernel streaming N bytes after the L2 is evicted, the least-squares line over
     1 MiB to 1 GiB), `fixed` seconds before the stream (launch and first byte) and `bytes_per_second` after,
     the plateau a long transfer reaches, below what the memory clock and bus give; `launch`, the seconds a
@@ -562,13 +575,93 @@ class Measured:
     launch: float | None = None
     handoff: float | None = None
     loaded_clock: float | None = None
-    product: tuple[float, float] | None = None
-    """A tile walk's step's latencies (`templates.cost.Chain`, `chained`): a warpgroup product waited on, its
-    fixed seconds and its seconds a column (a 64 x N product of 16-bit operands 64 deep); `barrier`, two
-    warpgroups' round trip through a block's barriers; `copy`, a tile copy into shared memory waited on, read
-    from device memory, its fixed seconds and its seconds a byte. None where not measured."""
-    barrier: float | None = None
+    l2_bytes_per_second: float | None = None
+    """The L2's read plateau: bytes a second a read of an array the L2 holds streams at
+    (tools/device_facts.py's warm reads past a launch's floor), the rate a tile's repeated reads meet
+    (`templates.cost.Work.l2_bytes`, rows 12699, 14180). None where not measured."""
     copy: tuple[float, float] | None = None
+    """A tile copy into shared memory waited on, read from device memory past an L2 eviction (a tile walk's
+    step's, `templates.cost.Chain`, `chained`): its fixed seconds and its seconds a byte. None where not
+    measured."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Clocked:
+    """A die's step latencies at its clock, measured, which every part of that die at that clock shares
+    (`GpuTarget.clocked`: an A100-SXM4's 40 GB and 80 GB parts, one GA100 at one 1410 MHz boost; never a part
+    of another clock or power limit, a Workstation RTX PRO 6000's beside a Server Edition's). None where not
+    measured."""
+
+    step: float | None = None
+    """The least one step of a form's dependent chain costs on XLA's path (the work-span model's step,
+    `templates.cost.Work.span`), each step reading the last: the slope over its iterations of a loop XLA
+    lowers, measured per device (FS-STEP-SECONDS1's script). A span counts dependent steps, a chunk's
+    forward-substitution row (64 rows of 128 values) two of them on every device, its contraction and its set
+    (`dew.algebra.linear_scan`'s `Chunk.substituted`). What bounds a step is the device's: on a GPU each
+    iteration's launch, a one-element loop's launch and predicate; on a TPU, whose iterations launch nothing
+    (a one-element loop's slope zero within 1e-9 s), its body, half the substitution row's slope, a step of
+    two vector operations: a form whose iteration body is longer is priced approximately there until measured
+    as its own. None where none was measured, so a form's span there is priced by no time."""
+    kernel_step: float | None = None
+    """One dependent step's latency within a kernel: a tile's 128-lane reduction broadcast into the next
+    step's operand, in one program, each reading the last (a template walk's span, `templates.cost.walked`),
+    measured as the slope over 1,024 to 16,384 steps (FS-STEP-SECONDS1's kernel path)."""
+    product: tuple[float, float] | None = None
+    """A tile walk's warpgroup product waited on (`templates.cost.Chain`, `chained`): its fixed seconds and
+    its seconds a column (a 64 x N product of 16-bit operands 64 deep)."""
+    barrier: float | None = None
+    """Two warpgroups' round trip through a block's barriers (`templates.cost.chained`)."""
+
+
+UNCLOCKED = Clocked()
+"""A die no one measured at its clock: every latency None."""
+
+
+class Frozen(Mapping):
+    """A mapping no one changes: its own copy of the items it is given, held behind a read-only view and
+    pickled as a copy of them, so a cache may hold it as a value (`tuning.holdable`, which trusts this type
+    alone, no subclass), where a read-only view of a dict its caller keeps changes with the dict. A GPU
+    target's mappings (`GpuTarget.__post_init__`)."""
+
+    __slots__ = ("_items",)
+
+    def __new__(cls, entries: Mapping | Iterable = ()):
+        # Made once: its items set here alone, as it is made, never again (`__setattr__`); `__init__` sets
+        # none, so a second one leaves it as it was.
+        made = super().__new__(cls)
+        object.__setattr__(made, "_items", MappingProxyType(dict(entries)))
+        return made
+
+    def __init__(self, entries: Mapping | Iterable = ()):
+        del entries  # its items, made with it (`__new__`)
+
+    def __setattr__(self, name: str, value) -> None:
+        raise TypeError(f"a Frozen mapping's {name} is never set")
+
+    def __delattr__(self, name: str) -> None:
+        raise TypeError(f"a Frozen mapping's {name} is never deleted")
+
+    def __getitem__(self, key):
+        return self._items[key]
+
+    def __iter__(self) -> Iterator:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __repr__(self) -> str:
+        return f"Frozen({self._items!r})"
+
+    def __reduce__(self) -> tuple:
+        return Frozen, (dict(self._items),)
+
+
+def _frozen(value):
+    """`value` unchangeable: a mapping as a `Frozen` copy of its items, each frozen in turn."""
+    if isinstance(value, Mapping):
+        return Frozen({key: _frozen(entry) for key, entry in value.items()})
+    return value
 
 
 @dataclasses.dataclass(frozen=True)
@@ -621,6 +714,7 @@ class GpuTarget:
     contraction's) holds its re-read footprint against: the datasheet's, where NVIDIA's tuning guide states
     it, else unknown; a real device's own (`runtime_facts`)."""
     measured: Mapping[str, Measured] = dataclasses.field(default_factory=dict, hash=False)
+    clocked: Mapping[str, Clocked] = dataclasses.field(default_factory=dict, hash=False)
     int8_triton_gemm: bool = False
     """Whether XLA's Triton GEMM fusion computes int8 dots right on this GPU: on none measured, an
     A100 and an RTX PRO 6000 Blackwell, at jaxlib 0.11.2 (openxla/xla#51016;
@@ -629,21 +723,6 @@ class GpuTarget:
     """Whether a training step keeps XLA's Triton GEMM fusions on this GPU (`dew.training.memory`): off
     where a step measured cuBLAS's GEMMs faster with them off, an A100's (26a01bc18), an L4's
     (71966bcea) and an H100's (0fb7f065e), unless a module the step runs keeps them (`TritonGemm`)."""
-    step_seconds: float | None = None
-    """The least one step of a form's dependent chain costs on XLA's path (the work-span model's step,
-    `templates.cost.Work.span`), each step reading the last: the slope over its iterations of a loop XLA
-    lowers, measured per device (FS-STEP-SECONDS1's script). A span counts dependent steps, a chunk's
-    forward-substitution row (64 rows of 128 values) two of them on every device, its contraction and its set
-    (`dew.algebra.linear_scan`'s `Chunk.substituted`). What bounds a step is the device's: on a GPU each
-    iteration's launch, a one-element loop's launch and predicate; on a TPU, whose iterations launch nothing
-    (a one-element loop's slope zero within 1e-9 s), its body, half the substitution row's slope, a step of
-    two vector operations: a form whose iteration body is longer is priced approximately there until measured
-    as its own. None where none was measured, so a form's span there is priced by no time."""
-    kernel_step_seconds: float | None = None
-    """One dependent step's latency within a kernel: a tile's 128-lane reduction broadcast into the next
-    step's operand, in one program, each reading the last (a template walk's span, `templates.cost.walked`),
-    measured per device as the slope over 1,024 to 16,384 steps (FS-STEP-SECONDS1's kernel path); None
-    where none was."""
     vmem_rate: float | None = None
     """A TPU's VMEM bytes a second, read and written by its vector unit: what XLA's path moves between its
     vector registers and VMEM costs (`templates.cost.Work.kept_bytes`, `templates.cost.rates`), measured as a
@@ -660,6 +739,17 @@ class GpuTarget:
     together (an H100's "PCIe Gen5: 128 GB/s" is 64e9 here, a GH200's 900 GB/s C2C 450e9). What a step that
     streams its parameters from the host moves them over (`dew.training.memory.streamed_seconds`); a part
     this states none of streams nothing priced (`host_link_rate`)."""
+    clocks: Clocked = dataclasses.field(init=False, repr=False, compare=False, hash=False, default=UNCLOCKED)
+    """The step latencies of this device's die at its clock (`clocked`, under the longest device-kind prefix
+    it starts with), resolved as the target is made, a price reading them on every walk; `UNCLOCKED` where
+    none was measured."""
+
+    def __post_init__(self) -> None:
+        # Its mappings its own and unchangeable, nested ones too (`Frozen`): a launch's cache holds a target
+        # whole as its key does (`tuning.holdable`, which refuses what may change after it is held).
+        for name in ("dense_peaks", "measured", "clocked", "host_links"):
+            object.__setattr__(self, name, _frozen(getattr(self, name)))
+        object.__setattr__(self, "clocks", self._part(self.clocked) or UNCLOCKED)
 
     @property
     def architecture(self) -> Architecture:
@@ -671,10 +761,10 @@ class GpuTarget:
         """The nominal ceiling XLA sets for one cuBLAS GEMM's workspace on this GPU, its library's rule by
         compute capability: 32 MiB from Hopper on, 4 MiB before (xla/service/gpu/matmul_utils.h's
         `kHopperWorkspace` and `kDefaultWorkspace`, applied by xla/backends/gpu/transforms/gemm_rewriter.cc,
-        which clamps a legacy GEMM's to its operands' bytes). A template's launch holds no more beside its
-        operands and outputs (a split's fp32 partials, a balanced tail's, `pricing.within_workspace`); its
-        peak-memory parity with the reference (kernel-templates.md §1) is measured apart. None off a CUDA
-        GPU."""
+        which clamps a legacy GEMM's to its operands' bytes): a template launch's scratch budget's floor
+        beside its operands and outputs (a split's fp32 partials, a balanced tail's whose output as stored
+        is larger may take as much, `pricing.within_budget`); its peak-memory parity with the reference
+        (kernel-templates.md §1) is measured apart. None off a CUDA GPU."""
         found = capability(self.generation)
         if found is None:
             return None
@@ -777,16 +867,31 @@ class GpuTarget:
         return stated if measured is None else measured
 
     @property
+    def step_seconds(self) -> float | None:
+        """A dependent step's least cost on XLA's path on this die at its clock (`Clocked.step`)."""
+        return self.clocks.step
+
+    @property
+    def kernel_step_seconds(self) -> float | None:
+        """A dependent step's latency within a kernel on this die at its clock (`Clocked.kernel_step`)."""
+        return self.clocks.kernel_step
+
+    @property
     def product_latency(self) -> tuple[float, float] | None:
-        """A waited warpgroup product's fixed seconds and seconds a column on the part (`Measured.product`);
-        None where unmeasured."""
-        return None if self.part is None else self.part.product
+        """A waited warpgroup product's fixed seconds and seconds a column on this die at its clock
+        (`Clocked.product`); None where unmeasured."""
+        return self.clocks.product
 
     @property
     def barrier_seconds(self) -> float | None:
-        """Two warpgroups' round trip through a block's barriers on the part (`Measured.barrier`); None where
-        unmeasured."""
-        return None if self.part is None else self.part.barrier
+        """Two warpgroups' round trip through a block's barriers on this die at its clock
+        (`Clocked.barrier`); None where unmeasured."""
+        return self.clocks.barrier
+
+    @property
+    def l2_rate(self) -> float | None:
+        """The L2's read plateau on the part (`Measured.l2_bytes_per_second`); None where unmeasured."""
+        return None if self.part is None else self.part.l2_bytes_per_second
 
     @property
     def copy_latency(self) -> tuple[float, float] | None:
@@ -889,21 +994,24 @@ TARGETS = {target.generation: target for target in (
               memory=16 * 10 ** 9,
               # PCIe Gen3 x16, the T4 datasheet's 32 GB/s both ways.
               host_links={'Tesla T4': 16e9, 'NVIDIA Tesla T4': 16e9}),
-    # A dependent step on XLA's path: an A100-SXM4-40GB's loop iteration, 5.96 us (FS-STEP-SECONDS1-a100,
-    # its one-element loop's slope over 64 to 1024 iterations, 0.4% from the line).
     GpuTarget('sm80', 'NVIDIA A100-SXM4-80GB', 163 * 1024,
               {'NVIDIA A100': {'bf16': 312e12}}, ('gpu:a100', 'a100'), multiprocessors=108, clock_hz=1410e6,
               # The A100 40 GB's, the least an A100 holds and streams: 1215 MHz HBM2 over 5120 bits, 1555
               # GB/s (the 80 GB part's 2039 priced the fleet's 40 GB A100s 1.31x too fast; their clocks.json).
-              memory_bandwidth=1555e9, memory=40 * 10 ** 9, triton_gemm_fusions=False, step_seconds=5.96e-6,
+              memory_bandwidth=1555e9, memory=40 * 10 ** 9, triton_gemm_fusions=False,
               # The Ampere Tuning Guide's "Increased L2 Capacity": A100's 40 MB.
               l2_bytes=40 * 2 ** 20,
-              # In-kernel: a dependent lane reduction's 225.3 ns (FS-STEP-SECONDS1-a100, its two rounds 225.32
-              # and 225.25).
-              kernel_step_seconds=225.3e-9,
+              # An A100-SXM4-40GB's steps, its 80 GB part's alike (one GA100 at one 1410 MHz boost): on
+              # XLA's path a loop iteration, 5.96 us (FS-STEP-SECONDS1-a100, its one-element loop's slope over
+              # 64 to 1024 iterations, 0.4% from the line); in-kernel a dependent lane reduction's 225.3 ns
+              # (its two rounds 225.32 and 225.25).
+              clocked={'NVIDIA A100-SXM4': Clocked(step=5.96e-6, kernel_step=225.3e-9)},
               # tools/device_facts.py on an A100-SXM4-40GB: its stream FS-DEVICEFACTS2-a100's (1.555 TB/s by
-              # its clocks), its launch FS-DEVICEFACTS4-a100's.
-              measured={'NVIDIA A100-SXM4-40GB': Measured(6.04e-6, 1.486e12, launch=2.11e-6)},
+              # its clocks), its launch FS-DEVICEFACTS4-a100's; its L2's warm read 2.827 TB/s over 256 KiB to
+              # 16 MiB, 5.23 us fixed, 1.9 times its cold stream's 1.492 (M-FS-116-a100, two rounds within
+              # 0.05%).
+              measured={'NVIDIA A100-SXM4-40GB': Measured(6.04e-6, 1.486e12, launch=2.11e-6,
+                                                          l2_bytes_per_second=2.827e12)},
               # PCIe Gen4 x16, the A100 datasheet's 64 GB/s both ways (SXM4 and PCIe parts alike).
               host_links={'NVIDIA A100': 32e9}),
     GpuTarget('sm86', 'NVIDIA A10', 99 * 1024,
@@ -928,10 +1036,7 @@ TARGETS = {target.generation: target for target in (
         'NVIDIA H200': {'bf16': 989e12, 'fp8': 1979e12},
         'NVIDIA H200 NVL': {'bf16': 835e12, 'fp8': 1670.5e12},
         'NVIDIA GH200': {'bf16': 989e12, 'fp8': 1979e12}}, multiprocessors=132,
-              # A loop iteration on XLA's path, 4.93 us (FS-STEP-SECONDS1-h100's second round, 0.3% from the
-              # line; its first's 4.80 us lay 17% from it).
               clock_hz=1830e6, memory_bandwidth=3350e9, memory=80 * 10 ** 9, triton_gemm_fusions=False,
-              step_seconds=4.93e-6,
               # The Hopper Tuning Guide's "Increased L2 Capacity": H100's 50 MB.
               l2_bytes=50 * 2 ** 20,
               # A step whose head takes its gradient in the backward a tile at a time, unfused, compiled for
@@ -941,9 +1046,19 @@ TARGETS = {target.generation: target for target in (
               # 10.8 and 8.5, each layer's weight gradient run in its backward, and the 0.8B's 8.6 for an
               # RTX PRO 6000 (row 3341's calibration, compile-only; an L4's attention kernel compiles
               # for none).
-              # In-kernel: a dependent lane reduction's 142.7 ns on an H100 80GB HBM3 (FS-STEP-SECONDS1-h100,
-              # its two rounds 142.72 and 142.61).
-              kernel_step_seconds=142.7e-9,
+              # An H100 80GB HBM3's steps: on XLA's path a loop iteration, 4.93 us (FS-STEP-SECONDS1-h100's
+              # second round, 0.3% from the line; its first's 4.80 us lay 17% from it); in-kernel a dependent
+              # lane reduction's 142.7 ns (its two rounds 142.72 and 142.61). A GH200's, its own power
+              # limit's: on XLA's path a one-element loop's iteration, 3.00 us (M-FS-114-gh200's second
+              # round, 1.2% from the line; its first's 3.07 us 1.7%), in-kernel a dependent lane
+              # reduction's 153.7 ns (its two rounds 153.69 and 153.75), its graphics clock locked at 1.98
+              # GHz, its SM clock sampled at 1.83 before and after the rounds; its products 20.6 ns and
+              # 1.156 ns a column over N 64 to 256 and a barrier round trip 85.0 ns, its clock locked at
+              # 1.98 GHz (1.83 GHz at its end; FS-4123-LATENCIES2-gh200, M-FS-19, two rounds within 0.5%;
+              # its first rounds, unlocked: products 12.9 ns and 1.194 ns a column, a barrier 80.1 ns).
+              clocked={'NVIDIA H100 80GB HBM3': Clocked(step=4.93e-6, kernel_step=142.7e-9),
+                       'NVIDIA GH200 480GB': Clocked(step=3.00e-6, kernel_step=153.7e-9,
+                                                     product=(20.6e-9, 1.156e-9), barrier=85.0e-9)},
               # tools/device_facts.py on an H100 SXM and a GH200: their streams FS-DEVICEFACTS2-h100's and
               # -gh200's, their launches and hand-offs FS-DEVICEFACTS4's; the H200's stream the same line
               # through the kernel challenge's best read at each size, 16.8 MB to 805 MB, cold L2 under graph
@@ -952,19 +1067,18 @@ TARGETS = {target.generation: target for target in (
               # its hand-off 0.695 us in both; its launch fit no line (negative slopes).
               measured={'NVIDIA H100 80GB HBM3': Measured(1.87e-6, 3.190e12, launch=1.02e-6, handoff=0.78e-6),
                         'NVIDIA H100 PCIe': Measured(2.11e-6, 1.980e12, handoff=0.695e-6),
-                        # Its multiprocessors' clock under the 4B's large products: 1.496 GHz, the
-                        # time-weighted mean of sm__cycles_elapsed.avg.per_second over 18 GEMM launches under
-                        # ncu (1.476 to 1.522; the template's, cuBLASLt's and a pair's alike; M-EM-36-gh200),
-                        # against its 1.98 GHz clock locked.
-                        # A step's latencies, the slope of a chain of 256 to 4,096 waited steps, its clock
-                        # locked at 1.98 GHz (1.83 GHz at its end; FS-4123-LATENCIES2-gh200, M-FS-19, two
-                        # rounds within 0.5%): products 20.6 ns and 1.156 ns a column over N 64 to 256; a
-                        # barrier round trip 85.0 ns; a tile copied from device memory past an L2 eviction
-                        # 464.5 ns and 5.17 ps a byte over 4 to 64 KiB (from L2, 203.1 ns and 5.06 ps). Its
-                        # first rounds, unlocked: products 12.9 ns and 1.194 ns a column, a barrier 80.1 ns.
+                        # Its multiprocessors' clock under a training step's sustained tensor-core load:
+                        # 1.358 GHz, a 10 s back-to-back stream of the 4B's up kernel gradient sampled every
+                        # 50 ms (1357.5 MHz weighted, 1350 to 1590), under the software power cap throughout
+                        # (event 0x4, 636 W mean, 658 W most; M-NG-91-92b-gh200/20261130T170113Z). A short
+                        # launch runs faster before the cap bites: 1.669 GHz under ncu --clock-control none
+                        # (1.664 to 1.674, the same receipt; M-NG-87's 1.630 to 1.723), the clock a receipt's
+                        # few timed rounds meet. M-EM-36-gh200's 1.496 was ncu's base-clock control.
+                        # A tile copied from device memory past an L2 eviction, waited on: 464.5 ns and
+                        # 5.17 ps a byte over 4 to 64 KiB (from L2, 203.1 ns and 5.06 ps;
+                        # FS-4123-LATENCIES2-gh200).
                         'NVIDIA GH200 480GB': Measured(2.51e-6, 3.812e12, launch=0.86e-6, handoff=0.71e-6,
-                                                       loaded_clock=1.496e9, product=(20.6e-9, 1.156e-9),
-                                                       barrier=85.0e-9, copy=(464.5e-9, 5.17e-12)),
+                                                       loaded_clock=1.358e9, copy=(464.5e-9, 5.17e-12)),
                         'NVIDIA H200': Measured(2.81e-6, 4.617e12)},
               # PCIe Gen5 x16 (the H100 and H200 datasheets' 128 GB/s both ways, SXM, PCIe and NVL alike);
               # the GH200's NVLink-C2C to its Grace (the GH200 datasheet's 900 GB/s both ways).
@@ -980,11 +1094,10 @@ TARGETS = {target.generation: target for target in (
               clock_hz=1965e6, memory_bandwidth=8e12, memory=180 * 10 ** 9,
               # A B200's L2 as its driver states it (cudaDevAttrL2CacheSize, 126.5 MiB).
               l2_bytes=132_644_864,
-              # A loop iteration on XLA's path, 5.41 us (a one-element loop's slope over 64 to 1024
-              # iterations, its second round 1.1% from the line; its first's 5.30 us 1.3%).
-              step_seconds=5.41e-6,
-              # In-kernel: a dependent lane reduction's 144.0 ns (its two rounds 144.05 and 144.04).
-              kernel_step_seconds=144.0e-9,
+              # A B200's steps: on XLA's path a loop iteration, 5.41 us (a one-element loop's slope over 64
+              # to 1024 iterations, its second round 1.1% from the line; its first's 5.30 us 1.3%); in-kernel
+              # a dependent lane reduction's 144.0 ns (its two rounds 144.05 and 144.04).
+              clocked={'NVIDIA B200': Clocked(step=5.41e-6, kernel_step=144.0e-9)},
               # tools/device_facts.py on a B200: its stream's line over 1 MiB to
               # 1 GiB, 6.43 TB/s read at 1 GiB, as HS-CAL-b200's dram read of its 1.07 GB (6.40); its
               # launch HS-CAL-b200's, a kernel after another with no programmatic dependent launch (1.20 us);
@@ -1017,9 +1130,24 @@ TARGETS = {target.generation: target for target in (
               aliases=('gpu:g4', 'g4'), multiprocessors=188, clock_hz=2617e6, memory_bandwidth=1597e9,
               # Its 96 GB of GDDR7 (the Server Edition's datasheet).
               memory=96 * 10 ** 9,
-              # In-kernel: a dependent lane reduction's 137.7 ns (FS-STEP-SECONDS1-g4, its two rounds 137.68
-              # and 137.66).
-              step_seconds=3.68e-6, kernel_step_seconds=137.7e-9,
+              # The Server Edition's steps, its clock unlocked at 2.27 to 2.28 GHz, a Workstation part's
+              # clock and power its own: on XLA's path a loop iteration, 3.68 us; in-kernel a dependent lane
+              # reduction's 137.7 ns (FS-STEP-SECONDS1-g4, its two rounds 137.68 and 137.66); the slope of a
+              # chain of 256 to 4,096 waited steps (M-NG-69Lb-g4, tools' latencies chains at main a10579a293):
+              # mma.sync products (64 x 64 by 64 x N, each onto the last's register accumulator) 38.1 ns and
+              # 3.607 ns a column over N 64 to 256, a warpgroup barrier round trip 140.0 ns, every fit within
+              # 2.5%.
+              clocked={'NVIDIA RTX PRO 6000 Blackwell Server Edition': Clocked(
+                  step=3.68e-6, kernel_step=137.7e-9, product=(38.08e-9, 3.607e-9), barrier=140.0e-9)},
+              # Its memory's: tools/device_facts.py's read stream past an L2 eviction, 2.877 us and 1.535 TB/s
+              # over 1 MiB to 1 GiB, its L2's warm read 6.74 TB/s over 4 to 64 MiB (6.737 and 6.751, each
+              # within 2.5% of its line), its launch 1.19 us and its hand-off 0.50 us (M-FS-113-g4, two rounds
+              # within 0.2%; its copy fit, L2-resident below 128 MiB, is none); a tile copied by TMA from
+              # device memory past an L2 eviction, waited on, 476.5 ns and 12.90 ps a byte over 4 to 64 KiB
+              # (from L2, 199.5 ns and 13.71 ps; M-NG-69Lb-g4).
+              measured={'NVIDIA RTX PRO 6000 Blackwell Server Edition': Measured(
+                  2.877e-6, 1.535e12, launch=1.19e-6, handoff=0.50e-6, l2_bytes_per_second=6.74e12,
+                  copy=(476.5e-9, 12.90e-12))},
               # PCIe Gen5 x16 (the Server Edition's datasheet, 128 GB/s both ways).
               host_links={'NVIDIA RTX PRO 6000 Blackwell': 64e9}),
     # A TPU's host link is stated where a primary source states it: v6e's alone (below); the others stream
@@ -1036,10 +1164,9 @@ TARGETS = {target.generation: target for target in (
               # A step of a form's chain on XLA's path, 0.89 us: half the substitution row's slope over 64 to
               # 1024 iterations, a row two steps (FS-STEP-SECONDS1's script on a Colab v5e, colab7062's
               # steps-v5e1, its two rounds 1.772 and 1.770 us a row, 1.8% from the line); its one-element
-              # loop's slopes +-1e-9 s, zero.
-              step_seconds=1.77e-6 / 2,
-              # In-kernel: a dependent lane reduction's 133.8 ns (its two rounds 133.78 and 133.70).
-              kernel_step_seconds=133.8e-9,
+              # loop's slopes +-1e-9 s, zero. In-kernel: a dependent lane reduction's 133.8 ns (its two rounds
+              # 133.78 and 133.70).
+              clocked={'TPU v5 lite': Clocked(step=1.77e-6 / 2, kernel_step=133.8e-9)},
               # 0.65 us an iteration of 4 MiB (`vmem_rate`).
               vmem_rate=6.5e12),
     # A chip a device (its megacore), 459 TF of bf16 and 2765 GB/s of HBM (cloud.google.com/tpu/docs/v5p); the
@@ -1055,10 +1182,9 @@ TARGETS = {target.generation: target for target in (
               clock_hz=918e12 / 524288, memory_bandwidth=1638e9, host_links={'TPU v6 lite': 32e9},
               # A step of a form's chain on XLA's path, 1.23 us: half the substitution row's slope, a row two
               # steps (colab7062's steps-v6e1, its two rounds 2.452 and 2.445 us a row); its one-element
-              # loop's slopes 6e-9 and 2e-10 s.
-              step_seconds=2.45e-6 / 2,
-              # In-kernel: a dependent lane reduction's 141.1 ns (its two rounds 141.12 and 141.07).
-              kernel_step_seconds=141.1e-9,
+              # loop's slopes 6e-9 and 2e-10 s. In-kernel: a dependent lane reduction's 141.1 ns (its two
+              # rounds 141.12 and 141.07).
+              clocked={'TPU v6 lite': Clocked(step=2.45e-6 / 2, kernel_step=141.1e-9)},
               # 0.28 us an iteration of 4 MiB (`vmem_rate`).
               vmem_rate=1.5e13, compile_topology='v6e:2x2'),
     # A TensorCore a device, half a chip's 2307 TF of bf16, 4614 TF of fp8 and 7380 GB/s of HBM
@@ -1158,7 +1284,7 @@ def built_target(generation: str, multiprocessors: int | None = None, memory: in
                                memory=memory or target.memory)
 
 
-def gpu_mesh(mesh: Mesh | AbstractMesh, generation: str) -> AbstractMesh:
+def gpu_mesh(mesh: Mesh | AbstractMesh, generation: str | GpuTarget) -> AbstractMesh:
     """`mesh`'s axes over abstract devices of the CUDA `generation` ('sm80'), none of which this process
     needs: a program traced on it, under `assumed(generation)`, lowers its Pallas kernels to Triton, and
     its Mosaic GPU kernels to that GPU's instructions, for that GPU on any host (`dew.training.ahead.Lowered`;
@@ -1172,8 +1298,9 @@ def gpu_mesh(mesh: Mesh | AbstractMesh, generation: str) -> AbstractMesh:
     cores and capability are. A program traced on it lowers with `lowering_platforms=('cuda',)`: JAX resolves
     a `gpu` platform it is not given through the backends this process has."""
     from jax.sharding import AbstractDevice, AbstractMesh
-    target = gpu_target(generation)
-    version = capability(generation)
+    # A generation's canonical GPU, or a target's own SKU (an attached GPU's facts, `gpu_target()`).
+    target = generation if isinstance(generation, GpuTarget) else gpu_target(generation)
+    version = capability(target.generation)
     if not target.generation.startswith('sm') or target.shared_limit is None or version is None:
         raise ValueError(f"no CUDA target for {generation!r}")
     device = AbstractDevice(device_kind=target.device_kind, num_cores=target.multiprocessors, platform='gpu',
@@ -1473,8 +1600,6 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
     itself (multiprocessors, shared memory, clocks and L2, `runtime_facts`), or, within `assumed`, the
     assumed part's; else a named part's, by generation ('sm90'), device kind ('NVIDIA H100 80GB HBM3') or
     alias ('a100'). Raises `ValueError` for a call placed on no GPU and for a part Dew knows nothing of."""
-    from types import MappingProxyType
-
     from dew.nn.kernels.templates import bundles
 
     if part is None and assumption() is None and (placed := placed_device()).platform != 'gpu':
@@ -1625,9 +1750,13 @@ def routed(choice: Choice, *, kernel: str, preferred: str | None = None, refusal
 def published(found: Route) -> Route:
     """`found`, a dispatch that runs, reported: every `routes` block open records it, and a call off its
     preferred kernel is logged once a process for each kernel and refusal at INFO, naming both and the
-    refusal's reason; one that runs the preferred kernel logs nothing."""
+    refusal's reason; one that runs the preferred kernel logs nothing. A draw's dispatch (`drawing`) is none
+    of the run's: reported nowhere, whoever publishes it (`selection.select`, a route decided ahead of its
+    dispatch, `dew.nn.attention.dispatched_route`; train 1440's review)."""
     from dew import _cache
 
+    if draws():
+        return found
     choice, kernel, preferred, refusal, generation = (found.choice, found.kernel, found.preferred,
                                                       found.refusal, found.target)
     for collected in _cache.KERNEL_ROUTES.value:
@@ -1667,9 +1796,13 @@ def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Cal
     return run
 
 
-def _symbolic_tangent(portable: Callable, operands, tangents, output):
-    """`portable`'s tangent at `operands` along `tangents`, a tree like them whose symbolic zeros
-    (`SymbolicZero`) hold their operands still (`_perturbed_tangent`)."""
+def symbolic_tangent(portable: Callable, operands, tangents, output):
+    """`portable(*operands)`'s tangent along `tangents`, for a custom JVP rule declared with symbolic zeros:
+    `operands` a tree (a call's arguments, None leaves dropped as JAX flattens them) and `tangents` a tree
+    like it whose `SymbolicZero` leaves hold their operands still, the moving operands alone perturbed, so a
+    held one's zero direction never meets an infinite factor (`_perturbed_tangent`); with none moving,
+    `output`'s symbolic zero (`zero_from_primal`). A kernel's portable tangent (`linear_tangent`) and a
+    group's exact sum's (`dew.algebra.scan._portable_pair_jvp`) alike."""
     import jax
     from jax.custom_derivatives import SymbolicZero
 
@@ -1681,14 +1814,16 @@ def _symbolic_tangent(portable: Callable, operands, tangents, output):
 def _perturbed_tangent(portable: Callable, operands, live: Sequence[bool], moving, output=None):
     """`portable`'s tangent at `operands` along `moving`, the directions of the leaves `live` masks alone,
     the others held as constants: a zero direction would meet an infinite factor (inf * 0, NaN, where a
-    bias's own tangent was 1: rows 8757, 6740). With none live, `output`'s zeros, in its dtypes."""
+    bias's own tangent was 1: rows 8757, 6740). With none live, `output`'s symbolic zeros, in its dtypes:
+    an instantiated zero met the next infinite factor past the rule (a held group of
+    `scan._portable_pairs`, its pairs zero, through a `sqrt`: 0 * (0.5 / 0), NaN; train 1484's K-F2)."""
     import jax
     from jax.custom_derivatives import zero_from_primal
 
     from dew.nn import programs
 
     if not any(live):
-        return zero_from_primal(output)
+        return zero_from_primal(output, symbolic_zeros=True)
     perturbed, fill = programs.holes(operands, live)
     return jax.jvp(lambda *values: portable(*fill(values)), tuple(perturbed), tuple(moving))[1]
 
@@ -1733,11 +1868,10 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     from jax.custom_derivatives import SymbolicZero, zero_from_primal
 
     from dew.nn.derivatives import contracted, declared_tangent
-    from dew.nn.sharding import summed_to
 
     def produced_jvp(primals, tangents):
         output, saved = produced(*primals)
-        moved = _symbolic_tangent(portable, primals, tangents, output)
+        moved = symbolic_tangent(portable, primals, tangents, output)
         # `saved` reaches only `pulled`, whose tangent reads the operands' instead.
         return (output, saved), (moved, zero_from_primal(saved))
 
@@ -1762,7 +1896,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
             return whole if live is None else tuple(jax.tree.leaves(whole)[index] for index in live)
 
         value = pulled(saved, operands, cotangent, live)
-        return value, _symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value)
+        return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value)
 
     pulled = pulled_by if traced else contracted("test_an_embedding_lookup_holds_every_order")(
         declared_tangent(kind, pulled_by, pulled_jvp, nondiff_argnums=(3,), symbolic_zeros=True))
@@ -1786,9 +1920,8 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
             operands, saved = residuals
             pulled_back = jax.tree.leaves(pulled(saved, operands, cotangent, tuple(live) if live_cotangents
                                                  else None))
-            cotangents = pulled_back if live_cotangents else [pulled_back[index] for index in live]
-            leaves = jax.tree.leaves(operands)
-            return [summed_to(each, leaves[index]) for each, index in zip(cotangents, live, strict=True)]
+            # Each typed as its operand varies at the map's boundary (`linear_map`'s transpose).
+            return pulled_back if live_cotangents else [pulled_back[index] for index in live]
 
         moving = [directions[index] for index in live]
         # The tangent typed as the output it perturbs, its sharding included: traced from `portable`'s
@@ -1815,26 +1948,19 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
         declared_tangent(kind, bounding, bounded_jvp, symbolic_zeros=True))
 
 
-def unbroadcast(cotangent, shape: tuple[int, ...]):
-    """`cotangent`, of the shape an operand of `shape` was broadcast to, summed back to `shape`, as JAX pulls
-    a broadcast back."""
-    import jax
-    import jax.numpy as jnp
-
-    _, pulled = jax.vjp(lambda wide: jnp.broadcast_to(wide, cotangent.shape),
-                        jnp.zeros(shape, cotangent.dtype))
-    return pulled(cotangent)[0]
-
-
 def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_aval=None,
                zero_cotangents: bool = False, traced_tangent: bool = False, summed_first: bool = False):
     """`apply(residuals, moving)`, linear in `moving`, whose transpose is `pullback(residuals, cotangent)`
     (the cotangents of `moving`, a tree like it): one `jax.experimental.hijax.HiPrim`, so reverse mode
     runs `pullback` whether it reaches the map through a vjp or through a jvp that a shard_map, a scan
     or `jax.linear_transpose` transposes, and under `jax.vmap` too, where the map is one of `apply` and
-    `pullback` mapped over the batch. Its tangent is the map of the moving tangents plus `apply`'s own
-    derivative in `residuals` (a higher order's). `out_aval`, where given, is the output's type (a tree of
-    avals like it), which `apply` is then traced for only where forward mode runs it. With `zero_cotangents`,
+    `pullback` mapped over the batch. A pullback reading residuals that vary over a checked map's axes its
+    moving operand does not may return each device's partial of that operand's cotangent: the map sums it
+    to the operand's type as it accumulates it, once, a batch's each lane before its lanes add
+    (`lanes.batched_pullback`).
+    Its tangent is the map of the moving tangents plus `apply`'s own derivative in `residuals` (a higher
+    order's). `out_aval`, where given, is the output's type (a tree of avals like it), which `apply` is then
+    traced for only where forward mode runs it. With `zero_cotangents`,
     a leaf of the cotangent that is a symbolic zero reaches `pullback` as None, not zeros. With
     `traced_tangent`, for an `apply` whose derivatives at every order are declared (an aligned sum's), its
     tangent is one jvp of `apply` in the residuals and moving leaves a tangent reaches, the others held as
@@ -1859,32 +1985,15 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     return primitive(residuals, moving)
 
 
-def _unmapped(*axes) -> bool:
-    """Whether a batch rule's operands' batch axes (trees of axes, None where unbatched) map none of them."""
-    import jax
-
-    return all(axis is None for axis in jax.tree.leaves(axes, is_leaf=lambda axis: axis is None))
-
-
-def _summed_batch(cotangent):
-    """A batch's cotangent (a tree, the batch its leaves' first axis) summed over the batch in each leaf's own
-    type (`lax.reduce_sum`), whatever x64 scope a pullback runs in; a `float0` leaf's zeros without it."""
-    import jax
-    import numpy as np
-
-    return jax.tree.map(lambda leaf: np.zeros(leaf.shape[1:], jax.dtypes.float0)
-                        if leaf.dtype == jax.dtypes.float0 else jax.lax.reduce_sum(leaf, (0,)), cotangent)
-
-
 @functools.cache
 def _linear_primitive() -> type:
     """`linear_map`'s primitive, defined at its first call: this module imports no JAX of its own."""
     import jax
     import jax.numpy as jnp
-    import numpy as np
     from jax.experimental import hijax
 
     from dew.nn import programs
+    from dew.nn.kernels import lanes
 
     def zero(leaf) -> bool:
         return isinstance(leaf, hijax.Zero)
@@ -1913,12 +2022,6 @@ def _linear_primitive() -> type:
         return jax.jvp(lambda *moved: apply(*fill(moved)), tuple(moving),
                        tuple(itertools.compress(directions, live)))[1]
 
-    def unbatched(cotangent):
-        """An unbatched operand's cotangent: its batch's sum."""
-        if cotangent.dtype == jax.dtypes.float0:
-            return np.zeros(cotangent.shape[1:], jax.dtypes.float0)
-        return cotangent.sum(0)
-
     class Linear(hijax.HiPrim):
         apply: Callable
         pullback: Callable
@@ -1940,6 +2043,8 @@ def _linear_primitive() -> type:
             return self.apply(residuals, moving)
 
         def transpose(self, out_ct, *maybe_accums):
+            from dew.nn.sharding import summed_to
+
             residuals, moving = maybe_accums
             if all_zero(out_ct):
                 return
@@ -1947,9 +2052,13 @@ def _linear_primitive() -> type:
                     if self.zero_cotangents else instantiated(out_ct))
             pulled = self.pullback(residuals, held)
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
+            # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
+            # pullback reading residuals a checked map splits gives each device its partial of a replicated
+            # operand's, which the accumulator refuses unsummed (train 1511's K-F2: Parallax's second
+            # products replicated beside split values).
             for accum, value in zip(accums, jax.tree.leaves(pulled), strict=True):
                 if isinstance(accum, hijax.GradAccum):
-                    accum.accum(value)
+                    accum.accum(summed_to(value, accum.aval))
 
         def jvp(self, primals, tangents):
             residuals, moving = primals
@@ -1982,16 +2091,12 @@ def _linear_primitive() -> type:
             def applied(residuals, moving):
                 return jax.vmap(self.apply, in_axes=(residual_axes, moving_axes), **mapped)(residuals, moving)
 
-            def pulled(residuals, cotangent):
-                if self.summed_first and _unmapped(residual_axes, moving_axes):
-                    return self.pullback(residuals, _summed_batch(cotangent))
-                back = jax.vmap(self.pullback, in_axes=(residual_axes, 0), **mapped)(residuals, cotangent)
-                leaves, tree = jax.tree.flatten(back)
-                axes = jax.tree.leaves(moving_axes, is_leaf=lambda axis: axis is None)
-                return jax.tree.unflatten(tree, [
-                    unbatched(leaf) if axis is None else jnp.moveaxis(leaf, 0, axis)
-                    for leaf, axis in zip(leaves, axes, strict=True)])
-
+            # The moving operands' types as the batch holds them, every lane together: a batch split over a
+            # mesh axis (`spmd_axis_name`) types each lane without the axis (`in_avals`'), which its lanes
+            # together vary over.
+            types = [jax.typeof(leaf) for leaf in jax.tree.leaves(args[1])]
+            pulled = lanes.batched_pullback(self.pullback, types, residual_axes, moving_axes, mapped,
+                                            summed_first=self.summed_first)
             return (linear_map(applied, pulled, *args, zero_cotangents=self.zero_cotangents,
                                traced_tangent=self.traced_tangent, summed_first=self.summed_first),
                     jax.tree.map(lambda _: 0, self.out_aval))
@@ -2199,10 +2304,24 @@ def lowering_capability() -> tuple[int, int] | None:
     within a non-interpreted `assumed`, its generation's; else the placed device's (`placed_device`,
     concrete or a compile-only mesh's abstract one), whichever backend the process opened. None off a CUDA
     GPU, or interpreted."""
+    found = _lowering_generation()
+    return None if found is None else capability(found)
+
+
+def lowering_architecture() -> Architecture | None:
+    """The instruction family a call's kernels lower for (`lowering_capability`'s generation's), whose
+    lowering's facts a kernel's count reads (`Architecture.control`); None where `lowering_capability` is."""
+    found = _lowering_generation()
+    return None if found is None else architecture(found)
+
+
+def _lowering_generation() -> str | None:
+    """The generation a call's kernels lower for (`lowering_capability`): a non-interpreted assumption's, else
+    a placed CUDA device's; None off a CUDA GPU, or interpreted."""
     if (found := assumption()) is not None:
-        return None if found.interpreted else capability(found.generation)
+        return None if found.interpreted else found.generation
     device = placed_device()
-    return capability(_generation(device)) if device.platform == 'gpu' else None
+    return _generation(device) if device.platform == 'gpu' else None
 
 
 def lowering_platform() -> str | None:

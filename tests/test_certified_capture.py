@@ -2,7 +2,216 @@
 once, into the jaxpr certification replays and compiles beside it, and the program it lowers is the one it
 lowers with no certification pending (row 8720)."""
 
+import threading
+
+import numpy as np
+import pytest
 from process_support import fresh, keeping_picks
+
+from dew.nn.kernels.templates import lowerings
+
+
+def test_a_queued_capture_is_lowered_once_by_whichever_thread_asks_first():
+    """A capture's replay queued on its block's pool and asked for by a certification in turn on another
+    thread (a replayed derivative's launch) is run once, by the asker, whose result the pool's job then finds
+    (`lowerings.ran`); a certification in turn asking again finds it under way, none of its own (row 14442: a
+    B200 step's RMS norms lowered twice, by a replay's derivative and by their own queued captures)."""
+    key, runs = ("row 14442", "queued"), []
+
+    def replay():
+        runs.append(threading.current_thread().name)
+        return {}, "verdict key", False
+
+    lowering, queued = lowerings.queued(key, replay)
+    asker = threading.Thread(target=lowerings.ran, args=(key, lowering), name="in turn")
+    asker.start()
+    asker.join()
+    lowerings.ran(key, lowering)
+    again, mine = lowerings.reserved(key)
+    assert queued and not mine and again is lowering, (queued, mine)
+    assert runs == ["in turn"] and lowering.future.result() == ({}, "verdict key", False), runs
+    lowerings.withdrawn(key)
+
+
+def test_a_failed_lowering_raises_to_its_readers_and_the_next_asking_lowers_afresh():
+    """A lowering whose work raised raises to each reader (`future`) and is withdrawn, so a later
+    certification of the launch lowers it afresh rather than reading the failure (the review of row 14442's
+    fix: an interrupted lowering re-raised forever)."""
+    key, failure = ("row 14442", "failed"), RuntimeError("refused alone")
+
+    def refused() -> tuple[dict, str | None, bool]:
+        raise failure
+
+    lowering, mine = lowerings.reserved(key)
+    lowerings.finished(key, lowering, refused)
+    with pytest.raises(RuntimeError) as raised:
+        lowering.future.result()
+    assert raised.value is failure
+    afresh, again = lowerings.reserved(key)
+    assert mine and again and afresh is not lowering
+    lowerings.withdrawn(key)
+
+MIXED_SETTLE = """
+import concurrent.futures
+import contextvars
+import dataclasses
+import json
+import threading
+
+import jax
+import jax.numpy as jnp
+from jax.extend.core import Primitive
+from jax.interpreters import mlir
+
+from dew.nn.kernels import tuning
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.templates import lowerings, report
+
+# A launch whose certification's lowering (its replay, lowered for the certifying GPU) raises a ValueError,
+# the step's own lowering (the host's CPU) lowering it as the identity.
+unlowered = Primitive("unlowered_on_a_gpu")
+unlowered.def_impl(lambda x: x)
+unlowered.def_abstract_eval(lambda x: x)
+mlir.register_lowering(unlowered, mlir.lower_fun(lambda x: x, multiple_results=False))
+
+
+def refused(ctx, x):
+    raise ValueError("no GPU lowering of unlowered_on_a_gpu")
+
+
+mlir.register_lowering(unlowered, refused, platform="cuda")
+
+# A launch whose certification's first lowering for the GPU waits for `gate` once it is under way (`entered`),
+# so another caller holds its reservation while the block reads it; each such lowering counted.
+held_up = Primitive("held_up_on_a_gpu")
+held_up.def_impl(lambda x: x)
+held_up.def_abstract_eval(lambda x: x)
+mlir.register_lowering(held_up, mlir.lower_fun(lambda x: x, multiple_results=False))
+entered, gate, held_lowerings = threading.Event(), threading.Event(), []
+
+
+def waiting(ctx, x):
+    held_lowerings.append(threading.current_thread().name)
+    if len(held_lowerings) == 1:
+        entered.set()
+        gate.wait()
+    return [x]
+
+
+mlir.register_lowering(held_up, waiting, platform="cuda")
+
+
+@dataclasses.dataclass(frozen=True)
+class Failing(tuning.KernelOp):
+    name = "failing"
+    config_cls = int
+
+    def _fwd(self, x, w, *, config, return_residuals=False):
+        return unlowered.bind(x * w), None
+
+    def _get_heuristics_config(self, ba):
+        return 1
+
+    def _get_autotuning_configs(self, ba):
+        return {1}
+
+
+@dataclasses.dataclass(frozen=True)
+class Held(tuning.KernelOp):
+    name = "held"
+    config_cls = int
+
+    def _fwd(self, x, w, *, config, return_residuals=False):
+        return held_up.bind(x - w), None
+
+    def _get_heuristics_config(self, ba):
+        return 1
+
+    def _get_autotuning_configs(self, ba):
+        return {1}
+
+
+@dataclasses.dataclass(frozen=True)
+class Scaled(tuning.KernelOp):
+    name = "scaled"
+    config_cls = int
+
+    def _fwd(self, x, w, *, config, return_residuals=False):
+        return x * w + 1, None
+
+    def _get_heuristics_config(self, ba):
+        return 1
+
+    def _get_autotuning_configs(self, ba):
+        return {1}
+
+
+lowered = []
+jax.monitoring.register_event_duration_secs_listener(
+    lambda event, seconds, *, fun_name=None, **_: lowered.append(fun_name)
+    if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
+shapes = [jax.ShapeDtypeStruct((8, 16), jnp.float32)] * 2
+
+
+def aside(step):
+    with report.certifying_aside():
+        step.trace(*shapes).lower()
+
+
+def replays():
+    # The lowerings of Scaled's certification since the last asked, each its replay's.
+    count = sum("certified_Scaled_" in (name or "") for name in lowered)
+    lowered.clear()
+    return count
+
+
+# Another caller certifying `Held` in turn, its lowering under way (`entered`) and held at `gate`: the
+# block's capture of it reads that caller's reservation. Its trace reaching the failing launch first, the
+# block's settle drains it first, the others after: its failure raised to the block's caller, whose thread
+# records it.
+both = jax.jit(lambda x, w: Failing()(x, w).sum() + Held()(x, w).sum() + Scaled()(x, w).sum())
+held_alone = jax.jit(lambda x, w: Held()(x, w).sum())
+alone = jax.jit(lambda x, w: Scaled()(x, w).sum())
+with report.certifying(compile_only_gpus("sm90")[0]):
+    other = threading.Thread(target=contextvars.copy_context().run, name="other caller",
+                             args=(lambda: held_alone.trace(*shapes).lower(),))
+    other.start()
+    entered.wait()
+    (held_key,) = lowerings._UNDER_WAY
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        raised = pool.submit(contextvars.copy_context().run, aside, both).exception()
+    first = replays()
+    # A third caller asking for `Held` as a certification in turn does (`lowerings.reserved`): the other
+    # caller's lowering, still under way, or none, which would compile it again.
+    third, duplicate = lowerings.reserved(held_key)
+    if duplicate:
+        lowerings.withdrawn(held_key, third.future)
+    under_way = sorted(lowerings._UNDER_WAY) == [held_key]
+    gate.set()
+    other.join()
+    aside(alone)
+    second = replays()
+    certified = sorted(each.op for each in report.certifications())
+print(json.dumps({"raised": f"{type(raised).__name__}: {raised}", "first": first, "under_way": under_way,
+                  "duplicate": duplicate, "held": held_lowerings, "second": second, "certified": certified}))
+"""
+
+
+def test_a_settle_a_capture_fails_in_withdraws_the_captures_it_left(tmp_path):
+    """A block certifying aside whose trace reached a launch whose certification's lowering raises a
+    ValueError, then one another caller is lowering, then one it lowers itself (`MIXED_SETTLE`): the block's
+    settle raises the failure to its caller as it was raised and withdraws the capture it reserved and left
+    unkept, so a later block certifying it lowers it afresh, once, and certifies it (kernel audit P2 14640:
+    a normal trace leaves its block before its settle, the capture held with its replay's closure, a later
+    block reading it never lowered); the other caller's reservation it leaves, so a third caller reads that
+    lowering under way rather than compiling it again (Train 1572's review, F1), which lowers once."""
+    found = fresh(MIXED_SETTLE, platforms="cpu", cache_dir=tmp_path / "cache", flags=keeping_picks())
+    assert found["raised"] == "ValueError: no GPU lowering of unlowered_on_a_gpu", found
+    assert (found["first"], found["under_way"], found["duplicate"], found["second"]) == (1, True, False, 1), \
+        found
+    assert found["held"] == ["other caller"], found
+    assert found["certified"] == ["Held", "Scaled"], found
+
 
 CAPTURED_STEP = """
 import dataclasses
@@ -16,9 +225,17 @@ from jax.sharding import Mesh, PartitionSpec
 
 from dew.nn.kernels import tuning
 from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import report
 
-traced = []
+
+def program_of(lowered):
+    # The program as its typed lowering states it: its signature, and each kernel call's kind, name, config
+    # and operand and result types.
+    calls = [[call.kind, call.name, call.config, str(call.signature)] for call in kernel_calls(lowered)]
+    typed = [str(jax.tree.map(lambda aval: (aval.shape, str(aval.dtype)), avals))
+             for avals in (lowered.in_avals, lowered.out_info)]
+    return [typed, calls]
 
 
 @jax.custom_vjp
@@ -36,7 +253,6 @@ class Scaled(tuning.KernelOp):
     config_cls = int
 
     def _fwd(self, x, w, hook, *, config, return_residuals=False):
-        traced.append(config)
         return hook(scaled(x, w)), None
 
     def _get_heuristics_config(self, ba):
@@ -73,22 +289,37 @@ with report.certifying(compile_only_gpus("sm90")[0]):
     if mesh is not None:
         jax.set_mesh(mesh)
     if mode == "certified":
-        text = step.trace(*shapes).lower().as_text()
+        lowered = step.trace(*shapes).lower()
     else:
         # Certified aside as a compile's lowering is (`OuterProgram._lowered_aside`), settled at its end.
         with report.certifying_aside():
-            text = step.trace(*shapes).lower().as_text()
+            lowered = step.trace(*shapes).lower()
         assert not report.refused_launches()
     found = [[each.op, each.stored] for each in report.certifications()]
-print(json.dumps({"text": text, "traced": len(traced), "certified": found,
+    # The lowered program run here on nonzero operands, its hook's held value 2 either way (`t` sums to 2);
+    # and again on a `t` summing to 3, which the closed hook alone reads.
+    operands = (np.arange(1, 129, dtype=np.float32).reshape(8, 16) / 64,
+                np.linspace(-1, 1, 128, dtype=np.float32).reshape(8, 16), np.float32([1.5, 0.5]))
+    other = (*operands[:2], np.float32([2.0, 1.0]))
+    executable = lowered.compile()
+    ran, reran = executable(*operands), executable(*other)
+
+
+def listed(values):
+    return [np.asarray(value).tolist() for value in jax.tree.leaves(values)]
+
+
+print(json.dumps({"program": program_of(lowered), "certified": found, "ran": listed(ran),
+                  "plain": listed(step(*operands)), "reran": listed(reran), "replain": listed(step(*other)),
                   "uncertified": [str(why) for why in report.uncertified().values()]}))
 """
 """A launch of a custom derivative in a step's gradient traced and lowered with each launch certified on a
 compile-only H100: aside, in a block a compile's lowering certifies in (`report.certifying_aside`;
 `captured`, and `closed`, its hook closing over an operand of the step's trace, not a constant), or in turn
 (`certified`); whole, or a shard's inside a
-shard_map of four devices (`sharded`). The program's text, how many times the launch was traced, and what
-was certified."""
+shard_map of four devices (`sharded`). The program as its typed lowering states it (its signature and its
+kernel calls), its loss and gradients run on nonzero operands beside the step's own uncertified call's, and
+what was certified."""
 
 
 def stepped(tmp_path, placed: str, mode: str) -> dict:
@@ -98,24 +329,35 @@ def stepped(tmp_path, placed: str, mode: str) -> dict:
                  flags=f"{keeping_picks()} --xla_force_host_platform_device_count=4")
 
 
-def test_a_launch_certified_aside_is_traced_once_and_its_program_is_the_one_it_lowers_unpending(tmp_path):
-    """A step's launch certified aside (`report.capture`) is traced once, its program's trace's call
-    replayed for certification, where certifying it in turn traces it again alone (`_lowered_launch`); its
-    program, its gradient taken through the launch's custom derivative, lowers byte for byte as with no
-    certification pending, whole and as a shard inside a shard_map; and it is certified either way. A hook
-    closing over an operand of the step's own trace, which no launch traced alone could read, is certified
-    aside, its operand replayed as an argument."""
+def test_a_launch_certified_aside_lowers_the_program_it_lowers_unpending_and_is_certified(tmp_path):
+    """A step's launch certified aside (`report.capture`), its program's trace's call replayed for
+    certification: its program, its gradient taken through the launch's custom derivative, is the one it
+    lowers with no certification pending (its signature and kernel calls, typed), whole and as a shard
+    inside a shard_map, and its loss and both gradients run as the step's own uncertified call's, the
+    multiplier its derivative takes and the hook's held value in them; and it is certified either way. A
+    hook closing over an operand of the step's own trace, which no launch traced alone could read, is
+    certified aside, its operand replayed as an argument, and runs as with a constant of its value, another
+    value of it read as it is given."""
     for placed in ("whole", "sharded"):
         captured, certified, closed = (stepped(tmp_path, placed, mode)
                                        for mode in ("captured", "certified", "closed"))
-        assert captured["text"] == certified["text"], placed
-        assert (captured["traced"], certified["traced"], closed["traced"]) == (1, 2, 1), placed
+        assert captured["program"] == certified["program"], placed
+        loss, *gradients = captured["ran"]
+        assert loss != 0 and all(np.any(np.asarray(gradient)) for gradient in gradients), placed
+        for found in (captured, certified, closed):
+            for ran, plain in (("ran", "plain"), ("reran", "replain")):
+                np.testing.assert_allclose(np.concatenate([np.ravel(value) for value in found[ran]]),
+                                           np.concatenate([np.ravel(value) for value in found[plain]]),
+                                           rtol=0, atol=0, err_msg=placed)
+        for found in (certified, closed):
+            assert found["ran"] == captured["ran"], placed
+        # The closed hook reads the operand it was replayed with: another `t`, another result.
+        assert closed["reran"] != closed["ran"] and captured["reran"] == captured["ran"], placed
         for found in (captured, certified, closed):
             assert found["certified"] == [["Scaled", False]] and not found["uncertified"], (placed, found)
 
 
 TEMPLATE_GRADIENT = """
-import hashlib
 import json
 import sys
 
@@ -125,6 +367,7 @@ from kernel_compile import lowered_for
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import report
 
 # A shape whose derived configs all hold on an H100: no refusal steps a launch in turn that aside takes as
@@ -142,28 +385,33 @@ step = jax.value_and_grad(loss, argnums=(0, 1, 2))
 with report.certifying(compile_only_gpus("sm90")[0]):
     if sys.argv[1] == "captured":
         with report.certifying_aside():
-            text = lowered_for(step, shapes, "sm90").as_text()
+            lowered = lowered_for(step, shapes, "sm90")
         assert not report.refused_launches()
     else:
-        text = lowered_for(step, shapes, "sm90").as_text()
-    found = sorted([each.op, each.pulled, sorted((name, held[0]) for name, held in each.kernels.items())]
+        lowered = lowered_for(step, shapes, "sm90")
+    # Each kernel by its binary's typed facts: its registers, its frame, its threads.
+    found = sorted([each.op, each.pulled, sorted((name, binary.registers, binary.frame, binary.threads)
+                                                 for name, (_, binary) in each.kernels.items())]
                    for each in report.certifications())
-print(json.dumps({"text": hashlib.sha256(text.encode()).hexdigest(), "certified": found,
+# The program as its typed lowering states it: each kernel call's kind, name, config and types.
+calls = [[call.kind, call.name, call.config, str(call.signature)] for call in kernel_calls(lowered)]
+print(json.dumps({"program": calls, "certified": found,
                   "uncertified": [str(why) for why in report.uncertified().values()]}))
 """
 """An H100's attention template's gradient (its launches' custom derivatives) at a shape whose configs all
-hold, each launch certified on a compile-only H100 aside (`captured`) or in turn: its program's text's digest
-and each certification's op and kernels' modules."""
+hold, each launch certified on a compile-only H100 aside (`captured`) or in turn: its program's kernel calls
+as its typed lowering states them, and each certification's op and its kernels' binaries' facts."""
 
 
 def test_a_templates_gradient_certified_aside_lowers_as_certified_in_turn_and_certifies_its_kernels(tmp_path):
     """An attention template's forward and backward launches certified aside from the step's own calls
-    (`report.capture`) lower the step byte for byte as certifying each in turn does, and certify the same
-    kernels, by the same modules: the replay is the launch its program lowers. At a shape no config is
+    (`report.capture`) lower the step's program as certifying each in turn does, and certify the same
+    kernels, compiled alike (each binary's registers, frame and threads): the replay is the launch its
+    program lowers. At a shape no config is
     refused at: a refused one is stepped from in turn at the trace, aside at its program's compile."""
     captured, certified = (fresh(TEMPLATE_GRADIENT, mode, platforms="cpu", cache_dir=tmp_path / mode,
                                  flags=keeping_picks()) for mode in ("captured", "certified"))
-    assert captured["text"] == certified["text"]
+    assert captured["program"] == certified["program"]
     assert captured["certified"] and captured["certified"] == certified["certified"], (captured, certified)
     assert not captured["uncertified"], captured["uncertified"]
 

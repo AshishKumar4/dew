@@ -13,17 +13,18 @@ read, and `sparse_latent_attention` attends it without that mask.
 import dataclasses
 import functools
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew.mesh import logical_spec
-from dew.nn.attention import AttentionImpl, scaled_dot_product_attention
+from dew.nn.attention import AttentionImpl, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivatives import KernelGlue, contracted
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
-from dew.nn.kernels.generation import INHERENT, Choice, backend
+from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
 from dew.nn.scatter import DROPPED
@@ -77,8 +78,19 @@ def top_k_selection(scores, keep, top_k: int, *, forced=None):
     keep = jnp.broadcast_to(keep, scores.shape)
     if forced is not None:
         keep = keep & ~jnp.any(jnp.arange(total)[:, None] == forced[..., None, :], axis=-1)
-    ranked = jnp.where(keep, scores, jnp.finfo(at_least_fp32(scores.dtype)).min)
-    chosen = jax.lax.top_k(ranked, min(top_k, total), is_stable=True)[1]
+    # Every allowed key ranks above every forbidden one, its score however low (fp32's least, -inf), and
+    # the allowed among themselves by their scores, ties by index (row 13536): the keys laid allowed
+    # first, each side in its own order (a stable partition by the mask, no sort: a forbidden key's place
+    # past every allowed key, its index less the allowed before it), the forbidden at -inf, and the stable
+    # top-k taken over that order.
+    wide = at_least_fp32(scores.dtype)
+    ranked = jnp.where(keep, scores.astype(wide), -jnp.inf)
+    allowed = jnp.cumsum(keep, axis=-1, dtype=jnp.int32)
+    index = jnp.broadcast_to(jnp.arange(total, dtype=allowed.dtype), allowed.shape)
+    place = jnp.where(keep, allowed - 1, allowed[..., -1:] + index - allowed)
+    order = jnp.put_along_axis(jnp.zeros_like(place), place, index, axis=-1, inplace=False)
+    picked = jax.lax.top_k(jnp.take_along_axis(ranked, order, axis=-1), min(top_k, total), is_stable=True)[1]
+    chosen = jnp.take_along_axis(order, picked, axis=-1)
     chosen = jnp.where(jnp.take_along_axis(keep, chosen, axis=-1), chosen, -1)
     return chosen if forced is None else jnp.concatenate([chosen, forced.astype(chosen.dtype)], axis=-1)
 
@@ -274,15 +286,18 @@ def _template_forward(absorbed, query_rot, latent, rot, indices, *, scale: float
     first, in order, and its keys spanning them; a query naming none reads its first slot, an output
     nothing reads. Sharded per device over batch, length and head axes (`_template_specs`), never gathering
     the global batch. Interpreted where the arrays lie off a GPU, whatever GPU the call is chosen for."""
-    from dew.nn.kernels.templates import attention as template, attention_decode
+    from dew.nn.kernels.templates import attention as template, attention_decode, attention_products
 
     def local(local_absorbed, local_query_rot, local_latent, local_rot, local_indices):
         batch, length, heads, rank = local_absorbed.shape
         keys = local_latent.shape[1]
-        query = jnp.concatenate(
-            [local_absorbed.astype(local_latent.dtype), local_query_rot.astype(local_latent.dtype)], axis=-1)
-        pool = jnp.concatenate([local_latent, local_rot.astype(local_latent.dtype)], axis=-1).reshape(
-            1, batch * keys, 1, -1)
+        # Its content and rope products summed (`attention_products.summed`, §A row 25), in the latents'
+        # dtype: the query and key of their one product side by side.
+        dtype = local_latent.dtype
+        query, laid = attention_products.summed(
+            (local_absorbed.astype(dtype), local_query_rot.astype(dtype)),
+            (local_latent[:, :, None], local_rot.astype(dtype)[:, :, None]))
+        pool = laid.reshape(1, batch * keys, 1, -1)
         named = local_indices >= 0
         taken = jnp.take_along_axis(local_indices, jnp.argsort(~named, axis=-1, stable=True), axis=-1)
         table = (jnp.maximum(taken, 0) + keys * jnp.arange(batch)[:, None, None]).astype(jnp.int32)
@@ -296,12 +311,8 @@ def _template_forward(absorbed, query_rot, latent, rot, indices, *, scale: float
 
     in_specs, out_spec = _template_specs(absorbed.shape)
     explicit = explicit_placement(jax.typeof(absorbed))
-    operands = (absorbed, query_rot, latent, rot, indices)
-    if explicit is not None:
-        operands = tuple(
-            jax.sharding.reshard(x, jax.sharding.NamedSharding(explicit.mesh, spec))
-            for x, spec in zip(operands, in_specs, strict=True))
-    out = manual_map(local, in_specs, out_spec)(*operands)
+    # Its operands placed as the map's specs by the map (`manual_map`), its output restored to the call's.
+    out = manual_map(local, in_specs, out_spec)(absorbed, query_rot, latent, rot, indices)
     if explicit is not None and explicit.spec != out_spec:
         out = jax.sharding.reshard(out, explicit)
     return out, ()
@@ -408,17 +419,22 @@ def selected_runs(selected, bounds, *, own=None, slots=None, causal: bool = True
     return jax.lax.stop_gradient(runs)
 
 
-def selected_attention(query, key, value, selected, bounds, *, own=None, slots=None, key_valid=None,
-                       causal: bool = True, implementation: AttentionImpl = 'auto', **options):
-    """Attention whose each query reads the entries its selection names (`selected` `[B, R, Q, S]`, a
-    selection a GQA group's or a query head's, `selected_runs` over `bounds`) and its `own` run `[B, Q, 2]`
-    where given, each of the `R` selections a row of the call's batch (the key runs are a row's), the call's
-    real keys alone where `key_valid` `[B, K]` marks them (a run spans a hole the validity hides): `query`
-    `[B, Q, R * h, D]`, `key` and `value` `[B, K, G, D]` with `R` a multiple of `G` (a head's selection
-    reads its group's keys), out `[B, Q, R * h, Dv]`, through the template's indexed form
-    (`scaled_dot_product_attention`'s `key_runs`). `options` are the call's other arguments. A call whose
-    queries are its keys (`slots` None) states its causality to the kernel too; a cache call's runs alone
-    end each query's keys."""
+class IndexedCall(NamedTuple):
+    """`selected_attention`'s one call of the template's indexed form (`indexed_call`): its query, keys and
+    values a selection a row (`[B * R, S, h, D]`), its keyword arguments (`key_runs` among them) and its
+    output's layout back, `[B, Q, R * h, Dv]`."""
+
+    query: jax.Array
+    key: jax.Array
+    value: jax.Array
+    call: dict
+    laid: Callable[[jax.Array], jax.Array]
+
+
+def indexed_call(query, key, value, selected, bounds, *, own=None, slots=None, key_valid=None,
+                 causal: bool = True, **options) -> IndexedCall:
+    """`selected_attention`'s call prepared once (`IndexedCall`), for a caller reading its route ahead of
+    its dispatch (`indexed_route`, `indexed_attention`; MSA's teacher)."""
     rows, queries, heads, _ = query.shape
     groups = selected.shape[1]
     per = heads // groups
@@ -440,8 +456,48 @@ def selected_attention(query, key, value, selected, bounds, *, own=None, slots=N
     runs = selected_runs(selected.reshape(rows * groups, queries, -1), rowed_bounds, own=rowed_own,
                          slots=rowed(slots), causal=causal)
     key, value = (jnp.repeat(each, shared, axis=2) for each in (key, value))
-    out = scaled_dot_product_attention(batched(query, per), batched(key, 1), batched(value, 1),
-                                       causal=causal and slots is None, key_runs=runs,
-                                       key_valid=rowed(key_valid), implementation=implementation, **options)
-    out = out.reshape(rows, groups, queries, per, -1).transpose(0, 2, 1, 3, 4)
-    return out.reshape(rows, queries, heads, -1)
+    if (sinks := options.get("sinks")) is not None:
+        # A head's sinks, or a query's own `[B, Q, R * h]`, at each selection's row and its heads, laid as its
+        # queries are (`batched`): `[B * R, Q, h]`.
+        spread = jnp.broadcast_to(sinks, (rows, queries, heads)) if sinks.ndim == 1 else sinks
+        options = {**options, "sinks": batched(spread[..., None], per)[..., 0]}
+    call = dict(causal=causal and slots is None, key_runs=runs, key_valid=rowed(key_valid), **options)
+
+    def laid(out):
+        out = out.reshape(rows, groups, queries, per, -1).transpose(0, 2, 1, 3, 4)
+        return out.reshape(rows, queries, heads, -1)
+
+    return IndexedCall(batched(query, per), batched(key, 1), batched(value, 1), call, laid)
+
+
+def selected_attention(query, key, value, selected, bounds, *, own=None, slots=None, key_valid=None,
+                       causal: bool = True, implementation: AttentionImpl = 'auto', **options):
+    """Attention whose each query reads the entries its selection names (`selected` `[B, R, Q, S]`, a
+    selection a GQA group's or a query head's, `selected_runs` over `bounds`) and its `own` run `[B, Q, 2]`
+    where given, each of the `R` selections a row of the call's batch (the key runs are a row's), the call's
+    real keys alone where `key_valid` `[B, K]` marks them (a run spans a hole the validity hides): `query`
+    `[B, Q, R * h, D]`, `key` and `value` `[B, K, G, D]` with `R` a multiple of `G` (a head's selection
+    reads its group's keys), out `[B, Q, R * h, Dv]`, through the template's indexed form
+    (`scaled_dot_product_attention`'s `key_runs`). `options` are the call's other arguments, its `sinks` (a
+    head's `[R * h]`, or a query's own `[B, Q, R * h]`) laid at each selection's row. A call whose
+    queries are its keys (`slots` None) states its causality to the kernel too; a cache call's runs alone
+    end each query's keys."""
+    return indexed_attention(indexed_call(query, key, value, selected, bounds, own=own, slots=slots,
+                                          key_valid=key_valid, causal=causal, **options), implementation)
+
+
+def indexed_attention(prepared: IndexedCall, implementation: AttentionImpl = 'auto', *,
+                      route: Route | None = None) -> jax.Array:
+    """A prepared indexed call (`indexed_call`) dispatched on `implementation`, or on its decided `route`
+    as it is (`indexed_route`), its route reported there: `[B, Q, R * h, Dv]`."""
+    return prepared.laid(scaled_dot_product_attention(prepared.query, prepared.key, prepared.value,
+                                                      implementation=implementation, route=route,
+                                                      **prepared.call))
+
+
+def indexed_route(prepared: IndexedCall) -> Route:
+    """The route a prepared indexed call takes under 'auto', decided where its dispatch decides it, at a
+    sequence exchange's instance's geometry (`attention.dispatched_route`), reported nowhere: what a caller
+    runs it on (`indexed_attention`'s `route`, which reports it) and hands to a computation beside it
+    (MSA's teacher, `block_sparse.msa_scores`), one decision whole (train 1430's review)."""
+    return dispatched_route(prepared.query, prepared.key, prepared.value, **prepared.call)

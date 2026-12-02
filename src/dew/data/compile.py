@@ -13,14 +13,13 @@ canonical order and the derived order facts.
 
 from __future__ import annotations
 
-import bisect
 import dataclasses
 import functools
 import itertools
 import os
 import threading
 import typing
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -109,7 +108,15 @@ from dew.data.lowering import (
 from dew.data.materialize import _materialize, _Memory
 from dew.data.mixing import CorpusCounts, Proportions, _weights, mixed_indexed, warn_rejections
 from dew.data.ordering import place_of
-from dew.data.phase_corpora import _alone_mixed, _corpora, _shared
+from dew.data.phase_corpora import (
+    _alone_mixed,
+    _continued,
+    _delivered,
+    _order_keys,
+    _placed,
+    _shared,
+    _Trained,
+)
 from dew.data.pipeline import (
     UNCOUNTED,
     Artifact,
@@ -810,6 +817,7 @@ def compile(
     if isinstance(train.source, Phases) and examples is None:
         phased = _compile_phases(
             train,
+            train.source,
             validation=validation,
             host=host,
             objective=objective,
@@ -1450,63 +1458,41 @@ def _phase_batches(source: Phases, index: int, phase: _Staged, *, steps: int | N
                         tokens=span(budget) if tokens else budget)
 
 
-@dataclasses.dataclass(frozen=True)
-class _Trained:
-    """What the phases before one trained of a corpus, by its places, where its chain's first repeat reads
-    it (its rows where it repeats nothing): every place before `low`, and `past`, each past it."""
-
-    low: int = 0
-    past: frozenset[int] = frozenset()
-
-    def drawn(self, count: int) -> _Trained:
-        """These and the next `count` places not among them, as a phase that reads on in order draws them."""
-        skipped = sorted(place - self.low for place in self.past)
-        # The fewest places from `low` that hold `count` not trained already.
-        reach = count
-        while (moved := count + bisect.bisect_left(skipped, reach)) != reach:
-            reach = moved
-        return _Trained(self.low + reach).joined(place for place in self.past if place >= self.low + reach)
-
-    def joined(self, places: Iterable[int]) -> _Trained:
-        """These and `places` (none before `low`)."""
-        held, low = set(self.past).union(places), self.low
-        while low in held:
-            held.discard(low)
-            low += 1
-        return _Trained(low, frozenset(held))
-
-    def skipped(self) -> tuple[int, ...]:
-        """The places past `low` a phase continuing the corpus draws past, counted from `low`
-        (`_Build.skipped`)."""
-        return tuple(sorted(place - self.low for place in self.past))
-
-
-def _consumed_by(phases: Sequence[_Staged], ends: Sequence[int]) -> dict[str, _Trained]:
-    """What `phases` trained of each corpus, each ending at its record end of `ends`: where its order moves
-    rows past where a corpus is placed (`_reorders`: a shuffle after a mix), the places its order's twin of
-    draws (`_Build.drawn_order`) holds in its records up to its end; else the counts the lowering's mix draws
-    its members by in that many records, each read on in order from where the phases before left it."""
+def _consumed_by(phases: Sequence[_Staged], pipelines: Sequence[Pipeline], ends: Sequence[int],
+                 key: Callable[[Pipeline], str]) -> dict[str, _Trained]:
+    """What `phases`, each staged from its chain among `pipelines` as the run wrote it, trained of each
+    corpus, by its key among the run's phases (`key`, `_order_keys`: two unnamed stores alike in every
+    stated field two corpora; train 1504's F5), each ending at its record end of `ends`: where its order
+    moves rows past where a corpus is placed (`_reorders`: a shuffle after a mix), the places its order's
+    twin of draws (`_Build.drawn_order`) holds in its records up to its end, each corpus by its place among
+    the phase's mixes (`_placed`); else the counts the lowering's mix draws its members by in that many
+    records, each read on in order from where the phases before left it. A corpus is keyed as written: a
+    staged chain reads what its preparation made of the store (a memory read's rows, a promoted
+    generation), which no key states and whose name may be another's."""
     consumed: dict[str, _Trained] = {}
-    for phase, (start, end) in zip(phases, itertools.pairwise((0, *ends)), strict=True):
+    for phase, pipeline, (start, end) in zip(phases, pipelines, itertools.pairwise((0, *ends)), strict=True):
         if _reorders(phase.train):
+            written = dict(_placed(pipeline))
             order = _drawn_order(phase.build, phase.train)
-            places: dict[str, list[int]] = {}
+            places: dict[tuple[int, ...], list[int]] = {}
             for index in range(end - start):
                 match order(index):
-                    case (str() as name, int() as place):
-                        places.setdefault(name, []).append(place)
+                    case (tuple() as corpus, int() as place):
+                        places.setdefault(corpus, []).append(place)
                     case drawn:
                         raise TypeError(f"a twin of draws holds a corpus and its place, not {drawn!r}")
-            for name, held in places.items():
-                consumed[name] = consumed.get(name, _Trained()).joined(held)
+            for corpus, held in places.items():
+                trained = key(written[corpus])
+                consumed[trained] = consumed.get(trained, _Trained()).joined(held)
         else:
-            _delivered(phase.train, end - start, consumed)
+            _delivered(phase.train, pipeline, end - start, dict(consumed), consumed, key)
     return consumed
 
 
-def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[str, int]]:
+def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[tuple[int, ...], int]]:
     """The twin of draws of the global order a training read of `pipeline` by `build` counts its records in
-    (`_Build.batch_order`), by index: the corpus and the place its `index`th record was drawn at,
+    (`_Build.batch_order`), by index: the corpus (its place among the phase's mixes, `_Build.corpus`) and
+    the place its `index`th record was drawn at,
     where the corpus's chain first repeats (`place_of`); batched and through the stages after its batch
     that hold a place in it as its batches are (`_Build.placed`), each record its batch's. The twin is no
     run's training read, so automatic loading reads it in the process (`Loading.unsized`), as a phase's
@@ -1520,7 +1506,7 @@ def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[str
     after = tuple(range(batched + 1, len(pipeline.stages)))
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after)
 
-    def record(index: int) -> tuple[str, int]:
+    def record(index: int) -> tuple[tuple[int, ...], int]:
         held = batches[index // stage.size]
         if held is None:
             raise IndexError(f"record {index} lies past the order's last batch")
@@ -1545,9 +1531,9 @@ def _drawn_records(build: _Build, pipeline: Pipeline) -> pygrain.MapDataset:
     rows = build.records(dataclasses.replace(pipeline, stages=pipeline.stages[:placed]), DataPartition())
     if not isinstance(rows, pygrain.MapDataset):
         raise TypeError(f"{_name(pipeline)} is no global order, whose records a twin of draws follows")
-    name = _name(pipeline)
-    return _drawn_after(build, pygrain.MapDataset.range(len(rows)).map(lambda place: (name, place)), pipeline,
-                        placed)
+    corpus = build.corpus
+    return _drawn_after(build, pygrain.MapDataset.range(len(rows)).map(lambda place: (corpus, place)),
+                        pipeline, placed)
 
 
 def _drawn_after(build: _Build, places: pygrain.MapDataset, pipeline: Pipeline, start: int
@@ -1611,6 +1597,7 @@ def _measured_phase(measured: tuple[_TrainingMeasured, ...] | None, index: int, 
 
 def _compile_phases(
     train: Pipeline,
+    source: Phases,
     *,
     validation: Pipeline | None,
     host: tuple[HostStep, ...],
@@ -1627,12 +1614,11 @@ def _compile_phases(
     widths: Mapping[str, object] | None = None,
     measured: tuple[_TrainingMeasured, ...] | None = None,
 ) -> Loader:
-    """`train`'s phases, each compiled on its own, every phase and the validation binding the run's
-    `widths` (`run_widths`), measured over every phase and held chain, one program for them all, a phase
-    binding its measure among `measured` where it may (`_measured_phase`)."""
-    if not isinstance(train.source, Phases):
-        raise TypeError("phased compilation needs a Phases source")
-    source: Phases = train.source
+    """`train`'s phases (`source`, its source), each compiled on its own, every phase and the validation
+    binding the run's `widths` (`run_widths`), measured over every phase and held chain, one program for them
+    all, a phase binding its measure among `measured` where it may (`_measured_phase`)."""
+    # In one global order, each corpus by the key it continues by (`_order_keys`).
+    ordered = _order_keys(source)
 
     _tokenizer_contract((train,) if validation is None else (train, validation))
 
@@ -1641,11 +1627,12 @@ def _compile_phases(
         """Phase `index`, each corpus it reads continued past what the phases before it trained of it
         (`_continued`, `_skipping`): on its own stream, those it shares with other phases stamped (`members`,
         `_stamped`)."""
-        continued, alone = _continued(source.pipelines[index], consumed), validation if index == 0 else None
+        continued = _continued(source.pipelines[index], consumed, ordered)
+        alone = validation if index == 0 else None
         phase = _staged(continued._then(*train.stages), alone, objective=objective, read=read,
                         provision=provision, loading=loading, seed=seed, rejections=rejections, widths=widths,
                         measured=_measured_phase(measured, index, continued, source.pipelines, alone))
-        return _skipping(_stamped(phase, members or {}), consumed, source.pipelines[index])
+        return _skipping(_stamped(phase, members or {}), consumed, source.pipelines[index], ordered)
 
     tokens = source.clock == "tokens"
     first = staged_at(0, {})
@@ -1655,7 +1642,7 @@ def _compile_phases(
     source = _alone_mixed(source) if per_share else source
     shared = _shared(source) if per_share else tuple({} for _ in source.pipelines)
     staged = (_own_streams(source, first, shared, staged_at) if per_share
-              else _in_one_order(source, first, staged_at))
+              else _in_one_order(source, first, staged_at, ordered))
     # Every phase declares the most documents a window of any phase holds, so the run steps one program.
     packed = _coordinated(*(phase.train for phase, _ in staged))
     built = _built_phases(source, staged, packed, host=host, resume=resume, chooser=chooser, steps=steps,
@@ -1689,9 +1676,10 @@ def _compile_phases(
         corpus it reads continues from what those phases, each resolved alike, trained of it."""
         if not tokens or not index:
             return staged[index][0]
-        consumed = _consumed_by([resolved(before, ends[:before]) for before in range(index)], ends)
-        if all(consumed.get(_name(chain), _Trained()) == _Trained()
-               for chain in _corpora(source.pipelines[index])):
+        consumed = _consumed_by([resolved(before, ends[:before]) for before in range(index)],
+                                source.pipelines[:index], ends, ordered)
+        if all(consumed.get(ordered(chain), _Trained()) == _Trained()
+               for _, chain in _placed(source.pipelines[index])):
             return staged[index][0]
         return staged_at(index, consumed)
 
@@ -1709,12 +1697,7 @@ def _compile_phases(
                               opened=lambda index: counted(built[index][0]) and None, shared=shared)
 
         def global_reader(index: int, ends: tuple[int, ...]) -> GlobalReader:
-            opened_reader = opened(index, ends).train(partition)
-            if not isinstance(opened_reader, GlobalReader):
-                if isinstance(opened_reader, Closeable):
-                    opened_reader.close()
-                raise ValueError("a phase must expose a global record-count position")
-            return opened_reader
+            return _global_reader(opened(index, ends), partition)
 
         phases = [(functools.partial(global_reader, index), end) for index, (_, end) in enumerate(built)]
         return PhasedStream(phases, loading.stop_seconds, batches=batches, stages=stages,
@@ -1731,6 +1714,17 @@ def _compile_phases(
                                widths=merge_facts(loaded.widths for loaded, _ in built))
 
 
+def _global_reader(loader: Loader, partition: DataPartition) -> GlobalReader:
+    """`loader`'s training read of `partition`, a phase's among phases read in one global order, which states
+    its place in records (`GlobalReader`); refused, its reader closed, where it states none."""
+    reader = loader.train(partition)
+    if not isinstance(reader, GlobalReader):
+        if isinstance(reader, Closeable):
+            reader.close()
+        raise ValueError("a phase must expose a global record-count position")
+    return reader
+
+
 def _phases_read(loaders: Sequence[Loader]) -> TrainingRead | None:
     """The training read of phases each `loaders` reads, its first's: one read serves every phase, so a faster
     one is named only where every phase would take it."""
@@ -1741,18 +1735,19 @@ def _phases_read(loaders: Sequence[Loader]) -> TrainingRead | None:
     return dataclasses.replace(first, faster=first.faster if agreed else None)
 
 
-def _in_one_order(source: Phases, first: _Staged, staged_at: Callable[[int, Mapping[str, _Trained]], _Staged]
-                  ) -> list[tuple[_Staged, int | None]]:
+def _in_one_order(source: Phases, first: _Staged, staged_at: Callable[[int, Mapping[str, _Trained]], _Staged],
+                  key: Callable[[Pipeline], str]) -> list[tuple[_Staged, int | None]]:
     """Each phase of `source` read in one global order, staged beside its end in records: `first` for phase
-    0, the rest by `staged_at` past what the phases before them trained of each corpus (`_consumed_by`). A
-    phase on the token clock ends where the run reaches it, so it is staged as it reads first, and again with
-    the ends of the phases before it once the run reaches them (`_compile_phases`' `opened`)."""
+    0, the rest by `staged_at` past what the phases before them trained of each corpus, by its key among the
+    phases (`key`, `_consumed_by`). A phase on the token clock ends where the run reaches it, so it is staged
+    as it reads first, and again with the ends of the phases before it once the run reaches them
+    (`_compile_phases`' `opened`)."""
     tokens = source.clock == "tokens"
     staged: list[tuple[_Staged, int | None]] = []
     for index, until in enumerate(source.ends):
         ends = [end for _, end in staged if end is not None]
-        phase = _ordered(index, first if not index else staged_at(
-            index, {} if tokens else _consumed_by([phase for phase, _ in staged], ends)))
+        phase = _ordered(index, first if not index else staged_at(index, {} if tokens else _consumed_by(
+            [phase for phase, _ in staged], source.pipelines[:index], ends, key)))
         # A phase on the step clock ends at its step's record: the records of the phases before it, and its
         # own steps in its own rows (row 4812).
         before, started = (ends[-1] if ends else 0), (source.ends[index - 1] or 0) if index else 0
@@ -1809,49 +1804,18 @@ def _updates_aligned(ends: Sequence[int | None], batches: Sequence[int], window:
                              f"one batch's microbatches; end phase {index} at a multiple of {window} steps")
 
 
-def _continued(pipeline: Pipeline, consumed: Mapping[str, _Trained]) -> Pipeline:
-    """`pipeline` reading each corpus on from where the phases before left it (`consumed`): from the first
-    place they did not train (a slice after its chain's first repeat), the places past it they did drawn past
-    by its build (`_skipping`)."""
-    if isinstance(pipeline.source, Phases):
-        raise ValueError("nested phases are not an indexed record order")
-    if isinstance(pipeline.source, Mixture):
-        return with_children(pipeline, functools.partial(_continued, consumed=consumed))
-    trained = consumed.get(_name(pipeline), _Trained())
-    offset = trained.low
-    if not offset and not trained.past:
-        return pipeline
-    at = None if (repeat := place_of(pipeline)) is None else repeat + 1
-    if at is None:
-        pipeline = pipeline.repeat()
-        at = len(pipeline.stages)
-    return dataclasses.replace(
-        pipeline, stages=(*pipeline.stages[:at], Slice(slice(offset, None)), *pipeline.stages[at:])
-    )
-
-
-def _skipping(staged: _Staged, consumed: Mapping[str, _Trained], pipeline: Pipeline) -> _Staged:
+def _skipping(staged: _Staged, consumed: Mapping[str, _Trained], pipeline: Pipeline,
+              key: Callable[[Pipeline], str]) -> _Staged:
     """`staged`, the phase `pipeline` continued past `consumed` (`_continued`), drawing past the places of its
-    corpora the run trained already (`_Build.skipped`); a corpus it does not read it records nothing of."""
-    reads = {_name(chain) for chain in _corpora(pipeline)}
-    skipped = {name: held.skipped() for name, held in consumed.items() if held.past and name in reads}
+    corpora the run trained already (`_Build.skipped`, each by its place among the phase's mixes,
+    `_placed`); a corpus it does not read it records nothing of."""
+    if not consumed:
+        return staged
+    skipped = {place: held.skipped() for place, chain in _placed(pipeline)
+               if (held := consumed.get(key(chain))) is not None and held.past}
     if not skipped:
         return staged
     return dataclasses.replace(staged, build=dataclasses.replace(staged.build, skipped=skipped))
-
-
-def _delivered(pipeline: Pipeline, count: int, consumed: dict[str, _Trained]) -> None:
-    source = pipeline.source
-    if isinstance(source, Phases):
-        raise ValueError("nested phases have no single corpus share")
-    if isinstance(source, Mixture):
-        # The counts the indexed mix reads its corpora by (`ProportionalSelection`).
-        counts = Proportions.of(_weights(source), source.seed).counts(count)
-        for child, taken in zip(source.pipelines, counts, strict=True):
-            _delivered(child, taken, consumed)
-    else:
-        name = _name(pipeline)
-        consumed[name] = consumed.get(name, _Trained()).drawn(count)
 
 
 def _training_reader(

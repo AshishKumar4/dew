@@ -155,7 +155,7 @@ from dew.training import Inspection, MeshSpec
 from dew.training.ahead import compile_ahead
 
 gen, sms, mem, share = "sm80", 108, 40 * 2**30, 0.75
-with chosen(attention="xla"):
+with chosen(attention="xla", layer_scan="scanned"):
     target = MeshSpec().build(compile_only_gpus(gen, 1, mem, multiprocessors=sms, share=share))
     trainer = fine_tune(target, split=2, inspection=Inspection(every=2), dtype="bfloat16")
     validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
@@ -174,3 +174,89 @@ print(json.dumps({"unstacks": len(digests), "carried": [digest in ahead.starts f
     result = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
                    variables={"CUDA_VISIBLE_DEVICES": ""}, flags=untuned)
     assert result["unstacks"] >= 2 and all(result["carried"]), result
+
+
+def test_a_step_compiled_ahead_is_refused_by_a_run_that_compiles_under_other_options():
+    """A step compiled ahead is held to the XLA options it compiled under (a compile's limit aside) by its
+    one fingerprint (`program_digest` under them): a run of its program that compiles under an option it
+    took none of, a scoped `compiled_with` one, refuses it, as its own compile would have sent XLA that
+    option (row 13553: it loaded it, the option dropped); under its own options, a compile's limit beside
+    them, the run goes on to load it (here refused as no process's to load, `built` None)."""
+    import jax
+    import jax.numpy as jnp
+    import pytest
+
+    from dew.nn.kernels.options import program_digest
+    from dew.training.ahead import AheadOfTime, Executable, NotTheStepCompiledAhead
+    from dew.training.memory import LIMIT_EXIT
+
+    lowered = jax.jit(lambda x: jnp.sin(x) * 2).lower(jnp.ones(4))
+    options = {"xla_gpu_enable_triton_gemm": False}
+    ahead = AheadOfTime("sm90", 1, {}, program_digest(lowered, options), Executable(b"", ()), None, 0, 0, 0,
+                        0, 0, {})
+    with pytest.raises(NotTheStepCompiledAhead):
+        ahead.taken(lowered, {**options, "xla_gpu_enable_command_buffer": ""})
+    with pytest.raises(ValueError) as loading:
+        ahead.taken(lowered, {**options, LIMIT_EXIT: 1 << 30})
+    assert not isinstance(loading.value, NotTheStepCompiledAhead), loading.value
+
+
+def test_a_step_saved_with_its_options_apart_from_its_program_is_compiled_again(tmp_path):
+    """A step an earlier Dew compiled ahead, its program's fingerprint without its options and the options
+    saved beside it (train 1349's review F7), is refused as it loads, asking for it compiled again, its step
+    or its sampled step: its fingerprint matches a run of the program under no options whatever it compiled
+    under. The same step saved without them loads."""
+    import dataclasses
+    import pickle
+
+    import jax
+    import jax.numpy as jnp
+    import pytest
+
+    from dew.nn.kernels.options import program_digest
+    from dew.training.ahead import AheadOfTime, AheadProgram, Executable
+
+    lowered = jax.jit(lambda x: jnp.sin(x) * 2).lower(jnp.ones(4))
+    options = {"xla_gpu_enable_triton_gemm": False}
+    sampled = AheadProgram(program_digest(lowered, options), Executable(b"", ()))
+    current = AheadOfTime("sm90", 1, {}, program_digest(lowered, options), Executable(b"", ()), None, 0, 0, 0,
+                          0, 0, {}, plan={"autotuned": True}, sampled=sampled)
+
+    def saved(step: AheadOfTime, name: str):
+        path = tmp_path / f"{name}.dew-aot"
+        path.write_bytes(pickle.dumps(step))
+        return path
+
+    assert AheadOfTime.load(saved(current, "current")) == current
+    earlier = dataclasses.replace(current)
+    object.__setattr__(earlier, "options", options)
+    earlier_sampled = dataclasses.replace(sampled)
+    object.__setattr__(earlier_sampled, "options", options)
+    for step, name in ((earlier, "earlier"),
+                       (dataclasses.replace(current, sampled=earlier_sampled), "sampled")):
+        with pytest.raises(ValueError):
+            AheadOfTime.load(saved(step, name))
+
+
+def test_a_lowerings_program_is_rendered_once_for_its_key_and_every_fingerprint(monkeypatch):
+    """A lowering's program is rendered once for as long as it lives: its process-local key
+    (`program_key`) and its fingerprints a file of programs holds it by, under any options
+    (`program_digest`), read the one rendering (row 13555: a step handed an executable compiled ahead
+    rendered and hashed its whole program twice as it started)."""
+    import jax
+    import jax.numpy as jnp
+
+    from dew.nn.kernels.options import program_digest, program_key
+
+    rendered = []
+    render = jax.stages.Lowered.as_text
+
+    def counted(lowered, *args, **kwargs):
+        rendered.append(lowered)
+        return render(lowered, *args, **kwargs)
+
+    monkeypatch.setattr(jax.stages.Lowered, "as_text", counted)
+    lowered = jax.jit(lambda x: jnp.sin(x) * 2).lower(jnp.ones(4))
+    program_key(lowered)
+    plain, optioned = program_digest(lowered), program_digest(lowered, {"xla_gpu_enable_command_buffer": ""})
+    assert plain != optioned and len(rendered) == 1

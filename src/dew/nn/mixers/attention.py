@@ -25,6 +25,8 @@ from dew.nn.attention import (
     AttentionImpl,
     attention_case,
     chosen_attention,
+    dense_bias,
+    dispatched_route,
     mask_kernel,
     reference_only,
     scaled_dot_product_attention,
@@ -39,7 +41,14 @@ from dew.nn.attention_masks import (
     repeat_kv_heads,
     visibility_mask,
 )
-from dew.nn.attention_terms import QKClip, RelativeBias, clipped, log_ratio_scale, relative_logits
+from dew.nn.attention_terms import (
+    QKClip,
+    RelativeBias,
+    RelativeTerms,
+    clipped,
+    log_ratio_scale,
+    relative_logits,
+)
 from dew.nn.blocks import normal_kernel
 from dew.nn.cross_attention import sow_context_logits, with_context_logits
 from dew.nn.dense import Dense
@@ -60,8 +69,10 @@ from dew.nn.inputs import (
 )
 from dew.nn.inspection import QK
 from dew.nn.joined import side_by_side
+from dew.nn.kernels import generation
+from dew.nn.kernels.generation import Route
 from dew.nn.kernels.selection import select
-from dew.nn.kernels.templates import attention as template
+from dew.nn.kernels.templates import attention as template, band
 from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
@@ -314,6 +325,27 @@ def _own_groups(groups: _Groups, metadata: AttentionMetadata | None, anchor, bat
     slots = None if anchor is None else fork_slots(metadata, batch, length, anchor[0])
     kept = _Groups(block_groups=groups.block_groups) if not decode or slots is not None else _Groups()
     return kept, slots
+
+
+def _decode_reads(positions: jax.Array) -> jax.Array:
+    """The keys each decode row reads `[rows]` int32: its filled slots before its token, whose slot is
+    `positions` (-1 for padding, which reads one key, so its unused output stays finite as the masked
+    kernels leave it)."""
+    return jnp.maximum(positions + 1, 1).astype(jnp.int32)
+
+
+class _StepRoute(NamedTuple):
+    """A plain decode step's route decided ahead of it (`CausalSelfAttention._step_route`): its pool's paged
+    kernel's where it keeps pages, and its attention call's where no paged kernel takes the step."""
+
+    paged: Route | None
+    gathered: Route | None
+
+    @property
+    def kernels(self) -> tuple[str | None, str | None]:
+        """The kernels the step runs, as two decisions are compared."""
+        return (None if self.paged is None else self.paged.kernel,
+                None if self.gathered is None else self.gathered.kernel)
 
 
 class _Masking(NamedTuple):
@@ -912,10 +944,12 @@ class CausalSelfAttention(nn.Module):
         form = temperature_scale if self.temperature_form == 'floored' else log_ratio_scale
         return form(places, *self.temperature_tuning, dtype=dtype)
 
-    def _relative_bias(self, x, places, query_slots, key_slots) -> jax.Array:
-        """`relative_bias`'s `[B, H, Q, K]` bias of the queries' input `x` (its states tuned by the queries'
-        `places` under `temperature`) at `query_slots` against the keys at `key_slots`
-        (`relative_logits`)."""
+    def _relative_bias(self, x, places, query_slots, key_slots, *, banded: bool = False):
+        """`relative_bias`'s bias of the queries' input `x` (its states tuned by the queries' `places` under
+        `temperature`) at `query_slots` against the keys at `key_slots`: `[B, H, Q, K]` (`relative_logits`),
+        or, where `banded` (a call's places its indices, the only bias: row 13138), the band about each
+        query and its writing out both (`RelativeTerms`, an `attention.RouteBias`), the route taking the one
+        it reads: a band holds `Q band_width` entries a head where the dense one holds `Q K`."""
         spec = self.relative_bias
         assert spec is not None, "a relative bias is read where the layer computes one"
         B, S, _ = x.shape
@@ -926,6 +960,8 @@ class CausalSelfAttention(nn.Module):
             scale = self._temperature(places, at_least_fp32(states.dtype))
             states = states * (scale[..., None, None] if scale.ndim == 2
                                else scale[None, :, None, None]).astype(states.dtype)
+        if banded:
+            return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
         return relative_logits(states, self.relative_bank, query_slots, key_slots)
 
     def _rotary_angles(self, rotary_positions, heads: jax.Array, tokens: Coordinates | None = None,
@@ -1110,6 +1146,14 @@ class CausalSelfAttention(nn.Module):
             key, value = self._projected_kv(x, self._whole_norm, projected_kv, call.site_inputs, call)
 
         kv_len = key.shape[-3]
+        # A whole call whose places are its indices (none given, none counted), its keys more than a band
+        # holds and no QK-Clip maxima sown (whose probe writes every logit out): its relative bias in both
+        # forms (`RelativeTerms`, rows 13138 and 13503), the route the call resolves to taking the band (the
+        # template) or the bias written out (every other, a sequence-sharded call's and forward mode's
+        # among them: `scaled_dot_product_attention`).
+        indexed = (not decode and positions is None and logical_positions is None and not self.ctx.kv_shared
+                   and self.relative_bias is not None and not self._sows
+                   and band.band_width(self.relative_bias.extent) < key.shape[-3])
         positions, append, prefix = self._step_positions(key, positions, segment_ids, attention_metadata,
                                                          decode, S)
         # The tokens' logical places (`Coordinates.positions`): the caller's, else the slots a cache
@@ -1185,9 +1229,9 @@ class CausalSelfAttention(nn.Module):
             else:
                 raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
                                  f"{masking.key.shape[-3]} keys are not its {S} tokens")
-            relative = self._relative_bias(x, places, query_slots, key_slots)
-            bias = relative if bias is None else bias + relative
-        attention = self._attended(masking, positions, append, sinks, train, bias=bias)
+            relative = self._relative_bias(x, places, query_slots, key_slots, banded=indexed and bias is None)
+            bias = relative if bias is None else bias + dense_bias(relative, key.shape[-3])
+        attention = self._attended(masking, positions, append, sinks, train, bias=bias, hidden=x)
         return self._output(attention, gate, B, S, own_value, progress)
 
     @property
@@ -1680,11 +1724,15 @@ class CausalSelfAttention(nn.Module):
         """Whether the layer reads its keys' places, a chunk or ALiBi, so its cache keeps them."""
         return self.ctx.attention_chunk is not None or self.alibi
 
-    def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None):
+    def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None,
+                  hidden=None):
         """The attention output through the kernel the masking chose: the
         paged kernel or a per-row key count for a plain decode step, the
         general kernel otherwise, with the per-head logit maxima sown for
-        QK-Clip when a caller opened that collection."""
+        QK-Clip when a caller opened that collection. `hidden` is the layer's
+        input before its projections, which a selection that reads it takes
+        (`dew.nn.block_sparse`'s MSA index branch); this kernel reads none of it."""
+        del hidden
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
          key_places, groups, valid, runs, query_places, query_slots) = masking
         B, S = query.shape[:2]
@@ -1705,7 +1753,8 @@ class CausalSelfAttention(nn.Module):
                                    image_groups=images, key_valid=valid, key_runs=runs, places=held,
                                    query_slots=query_slots)
             # Beside a context this call read through the same projections first (`attend_context`).
-            found = with_context_logits(self, max_attention_logits(query, key, mask=seen, bias=bias))
+            found = with_context_logits(self, max_attention_logits(query, key, mask=seen,
+                                                                   bias=dense_bias(bias, key.shape[-3])))
             self.sow(QK, "max_logits", found)
             self.sow(QK, "kv_heads", jnp.asarray(key.shape[-2]))
             self.sow(QK, "head_dim", jnp.asarray(query.shape[-1]))
@@ -1725,15 +1774,25 @@ class CausalSelfAttention(nn.Module):
         plain_step = (append is not None and mask is cursor and S == 1 and bias is None and not sowing
                       and not self.projected_sinks)
         if plain_step:
-            step = functools.partial(self._plain_step, append, query, key, value,
-                                     jnp.asarray(positions).reshape(B, S)[:, 0], sinks=sinks)
+            at = jnp.asarray(positions).reshape(B, S)[:, 0]
+            reads = _decode_reads(at)
+            step = functools.partial(self._plain_step, append, query, key, value, at, reads, sinks=sinks)
             if starts is not None and (self.ctx.sliding_window is None
                                        or self.ctx.sliding_window >= key.shape[-3]):
                 # A start that is the row's own document's alone (`_decode_masks`) narrows only a row
                 # holding several: a step whose rows hold one each runs as an unstarted step, through
-                # the kernels a start turns away (a TPU's paged kernel, cuDNN's).
-                attention = nn.cond(jnp.any(starts > 0), lambda module: step(module, starts),
-                                    lambda module: step(module, None), self)
+                # the kernels a start turns away (a TPU's paged kernel, cuDNN's). Where its kernel takes
+                # the start, a start of 0 narrows nothing and the step runs as given: no branch, whose
+                # predicate the host waited on each layer of each step (57% of a GH200's decode samples,
+                # row 6107), nor a second kernel compiled.
+                started, unstarted = (self._step_route(append, query, key, value, reads, given, sinks)
+                                      for given in (starts, None))
+                if started.kernels == unstarted.kernels:
+                    attention = step(self, starts, route=started)
+                else:
+                    attention = nn.cond(jnp.any(starts > 0),
+                                        lambda module: step(module, starts, route=started),
+                                        lambda module: step(module, None, route=unstarted), self)
             else:
                 attention = step(self, starts)
         else:
@@ -1748,15 +1807,22 @@ class CausalSelfAttention(nn.Module):
         return attention
 
     @staticmethod
-    def _plain_step(append, query, key, value, positions, module, starts, *, sinks):
+    def _plain_step(append, query, key, value, positions, reads, module, starts, *, sinks,
+                    route: _StepRoute | None = None):
         """A plain decode step of `module` (the layer): through the paged kernel where its device's takes
         the step (`_paged_kernel`), else through the layer's attention (`_decode_attention`), from each
-        row's first key `starts` where given."""
-        kernel = (None if append is None else
-                  module._paged_kernel(append.store, query[:, 0], starts is not None, sinks is not None))
+        row's first key `starts` where given; as `route` decided it where given (`_step_route`), reported
+        here."""
+        if route is None:
+            kernel = (None if append is None else
+                      module._paged_kernel(append.store, query[:, 0], starts is not None, sinks is not None))
+        else:
+            kernel = (None if route.paged is None
+                      else append.store.paged_of(generation.published(route.paged)))
         if kernel is not None:
             return module._paged(append, kernel, query, positions, starts, sinks)
-        return module._decode_attention(query, key, value, positions, starts, sinks)
+        return module._decode_attention(query, key, value, reads, starts, sinks,
+                                        route=None if route is None else route.gathered)
 
     def _mixed_positions(self, admitted: Admitted, valid) -> jax.Array:
         """Each token's slot in its row, `[1, tokens]`, -1 for padding: a
@@ -1820,8 +1886,8 @@ class CausalSelfAttention(nn.Module):
                                    self.sinks)
             decoded = checkpoint_name(decoded[:, None], Residual.CONTEXT)
         else:
-            decoded = self._decode_attention(query[0, :rows, None], *store.read(), positions[:rows], starts,
-                                             self.sinks)
+            decoded = self._decode_attention(query[0, :rows, None], *store.read(),
+                                             _decode_reads(positions[:rows]), starts, self.sinks)
         queries = query[0, rows:].reshape(pieces, width, *query.shape[2:])
         # A piece over a quantized or rotated cache reads its keys as the cache keeps them, from its row,
         # as its own prefill reads them back (`KVStore.read_rows`).
@@ -1892,9 +1958,27 @@ class CausalSelfAttention(nn.Module):
         return jnp.concatenate([out[:rows, :1].reshape(1, rows, *out.shape[2:]),
                                 out[rows:].reshape(1, pieces * width, *out.shape[2:])], axis=1)
 
-    def _decode_attention(self, query, key, value, positions, starts=None, sinks=None):
+    def _step_route(self, append, query, key, value, reads, starts, sinks) -> _StepRoute:
+        """The route a plain decode step (`_plain_step`) takes from `starts`, decided and reported nowhere:
+        its pool's paged kernel's (`KVStore.paged_route`), and where none takes the step its attention
+        call's (`dispatched_route`)."""
+        paged = (None if append is None else
+                 self._paged_route(append.store, query[:, 0], starts is not None, sinks is not None))
+        if paged is not None and append.store.paged_of(paged) is not None:
+            return _StepRoute(paged, None)
+        call = self._decode_call(reads, starts, sinks)
+        return _StepRoute(paged, dispatched_route(query, key, value, **call))
+
+    def _decode_call(self, reads, starts, sinks) -> dict:
+        """A decode step's attention call past its operands (`_decode_attention`)."""
+        return {"dtype": self.ctx.dtype, "precision": self.ctx.precision,
+                "force_fp32_for_softmax": self.ctx.force_fp32_for_softmax, "causal": False,
+                "softcap": self.ctx.attn_logit_softcap, "sinks": sinks,
+                "key_value_seq_lengths": reads, "key_value_seq_starts": starts}
+
+    def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None):
         """One query a row `[rows, 1, heads, head_dim]` over its row of the
-        cache, whose token sits at `positions` `[rows]` (-1 for padding), from
+        cache, reading its first `reads` `[rows]` keys (`_decode_reads`), from
         each row's first key under the layer's window, `starts` `[rows]`
         where it has one, with the layer's `sinks` `[heads]` where it has them.
 
@@ -1907,15 +1991,10 @@ class CausalSelfAttention(nn.Module):
         query is padding reads one key, so its (unused) output stays finite
         as the masked kernels leave it.
         """
-        reads = jnp.maximum(positions + 1, 1)
         # The core reads each key head's query heads as its query positions
         # (`decode_geometry.grouped_query`).
-        attention = scaled_dot_product_attention(
-            query, key, value, dtype=self.ctx.dtype, precision=self.ctx.precision,
-            force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-            causal=False,
-            softcap=self.ctx.attn_logit_softcap, sinks=sinks,
-            key_value_seq_lengths=reads.astype(jnp.int32), key_value_seq_starts=starts)
+        attention = scaled_dot_product_attention(query, key, value, route=route,
+                                                 **self._decode_call(reads, starts, sinks))
         return checkpoint_name(attention, Residual.CONTEXT)
 
     def _paged_kernel(self, store, query, windowed: bool, sunk: bool = False) -> PagedKernel | None:
@@ -1927,12 +2006,18 @@ class CausalSelfAttention(nn.Module):
         `windowed` step reads each row from its window's first key; a `sunk` one has sinks. A compact
         quantized cache's codes read as they lie where the template's decode takes them
         (`template_quantized`), no dequantized copy of the cache a step."""
+        route = self._paged_route(store, query, windowed, sunk)
+        return None if route is None else store.paged_of(generation.published(route))
+
+    def _paged_route(self, store, query, windowed: bool, sunk: bool) -> Route | None:
+        """`_paged_kernel`'s route, reported nowhere (`KVStore.paged_route`), None where the cache keeps no
+        pages."""
         if store.layout.page_size is None and store.layout.quantized is None:
             return None
-        return store.paged_kernel(query, softcap=self.ctx.attn_logit_softcap,
-                                  arithmetic=reference_only(query, self.ctx.dtype, self.ctx.precision,
-                                                            self.ctx.force_fp32_for_softmax),
-                                  named=chosen_attention(), windowed=windowed, sinks=sunk)
+        return store.paged_route(query, softcap=self.ctx.attn_logit_softcap,
+                                 arithmetic=reference_only(query, self.ctx.dtype, self.ctx.precision,
+                                                           self.ctx.force_fp32_for_softmax),
+                                 named=chosen_attention(), windowed=windowed, sinks=sunk)
 
     def _decode_masks(self, positions, rows: int, key_length: int, valid, history: dict[str, jax.Array]
                       ) -> tuple[jax.Array, jax.Array | None]:

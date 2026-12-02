@@ -7,7 +7,6 @@ import dataclasses
 import functools
 import itertools
 import os
-import re
 import tempfile
 import threading
 from collections.abc import Callable
@@ -32,10 +31,10 @@ from dew.nn.kernels import (
     gemm,
     generation,
     grouped_matmul,
-    recurrence,
+    grouped_quantized,
     tuning,
 )
-from dew.nn.kernels.templates import assembled, bundles, report, resources, swizzling
+from dew.nn.kernels.templates import assembled, bundles, copies, report, resources, swizzling
 from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 
@@ -61,7 +60,7 @@ def rule_launches(module) -> list:
     beta = g.update(shape=g.shape[:3], dtype=jnp.bfloat16)
     with tuning.seen() as found:
         jax.make_jaxpr(both)(q, q, v, g, beta, h0, v)
-    return [ba for _, ba in found]
+    return [observed.keyed for observed in found]
 
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
@@ -69,7 +68,7 @@ def test_a_trace_finds_each_of_the_rules_launches(module):
     """The rule's forward and backward, traced (`tuning.seen`): each of its kernels is a launch; the
     gated delta rule's eight and the recurrence template's decay prefix, and Kimi delta attention's
     seven with the prefix and the memory kernels it shares."""
-    shared = {recurrence.ChunkLocalCumsum, *((fla_gdn.ChunkFwdH, fla_gdn.ChunkBwdDhu) if module is fla_kda
+    shared = {chunked_launch.ChunkLocalCumsum, *((fla_gdn.ChunkFwdH, fla_gdn.ChunkBwdDhu) if module is fla_kda
                                              else ())}
     assert {type(ba.op) for ba in rule_launches(module)} == shared | {
         type(op) for op in vars(module).values() if isinstance(op, chunked_launch._Launch)}
@@ -285,30 +284,36 @@ def test_a_pingpong_tile_compiles_within_its_resources_as_its_register_model_pri
     """A Hopper GEMM pinned to a ping-pong tile (`Tiles.pingpong`: two consumers each holding a whole
     tile's accumulators, their products in turn), legal at a consumer's 64 rows (its granularity whole roles
     of the rows one consumer holds, `Tiles.sharing`), its forward and its input gradient, grouped and dense,
-    compiled by Mosaic and ptxas for a compile-only H100: spilling nothing, its turns' barriers within its
-    planned shared memory (`mosaic_failures`)."""
+    and a dense kernel gradient (its stages read as loaded; exactly summed into fp32 too where its two
+    accumulators fit, 64 x 128), compiled by Mosaic and ptxas for a compile-only H100: spilling nothing, its
+    turns' barriers within its planned shared memory (`mosaic_failures`)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     tile = tiling.Tiles(block_m, block_n, 64, 3, 1, warpgroups=2, cluster=cluster, family='wgmma',
                             pingpong=True)
-    launch = grouped_matmul.MosaicGmm()
+    gmm, tgmm = grouped_matmul.MosaicGmm(), grouped_matmul.MosaicTgmm()
     sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
     one = jax.ShapeDtypeStruct((1,), jnp.int32)
-    calls = {"grouped forward": ((bf16((1024, 512)), bf16((4, 512, 1024)), sizes), {"trans_rhs": False}),
-             "grouped input gradient": ((bf16((1024, 1024)), bf16((4, 512, 1024)), sizes),
+    calls = {"grouped forward": (gmm, (bf16((1024, 512)), bf16((4, 512, 1024)), sizes), {"trans_rhs": False}),
+             "grouped input gradient": (gmm, (bf16((1024, 1024)), bf16((4, 512, 1024)), sizes),
                                         {"trans_rhs": True}),
-             "dense forward": ((bf16((1024, 512)), bf16((1, 512, 1024)), one),
-                               {"trans_rhs": False, "dense": True})}
+             "dense forward": (gmm, (bf16((1024, 512)), bf16((1, 512, 1024)), one),
+                               {"trans_rhs": False, "dense": True}),
+             "dense kernel gradient": (tgmm, (bf16((1024, 512)), bf16((1024, 1024)), one), {"dense": True})}
+    if block_m * block_n <= 64 * 128:
+        calls["exact dense kernel gradient"] = (tgmm, (bf16((1024, 512)), bf16((1024, 1024)), one),
+                                                {"dense": True, "exact_sums": True, "out_dtype": "float32"})
     cases = []
-    for name, (args, options) in calls.items():
+    for name, (launch, args, options) in calls.items():
         with generation.assumed("sm90"):
-            ba = launch.bind(*args, out_dtype="bfloat16", interpret=False, **options)
+            ba = launch.bind(*args, interpret=False, **{"out_dtype": "bfloat16", **options})
             model = _model(launch, ba, tile)
             assert launch.legal(ba, tile, generation.gpu_target()), name
-        cases.append(support.KernelCase(f"{name} {tile}", lambda ba=ba: launch.lowering(ba, tile),
-                                        {"dew_gmm": model}))
+        cases.append(support.KernelCase(f"{name} {tile}",
+                                        lambda ba=ba, launch=launch: launch.lowering(ba, tile),
+                                        {launch.KERNEL: model}))
     found = compile_mosaic_kernels(cases, "sm90")
     assert len(found) == len(cases) and all(record.get("kernels") for record in found), found
     failed = mosaic_failures(found)
@@ -322,7 +327,7 @@ def test_a_dense_gemm_mainloop_keeps_each_steps_products_running_past_it():
     serializes none (its note C7514, a wait for each HGMMA). A guard on every step of a rotation, a cond
     between a warpgroup's products, had it serialize the walk (K40's SASS: 16 waits for 16 HGMMAs), a loop
     the gate's registers and spills called clean."""
-    from kernel_compile import _compiled, ptxas_notes, ptxas_read
+    from kernel_compile import PTX, _compiled, _read_printed, ptxas_notes, ptxas_read
 
     from dew.nn.kernels.templates.gemm import mosaic_gpu
 
@@ -341,8 +346,11 @@ def test_a_dense_gemm_mainloop_keeps_each_steps_products_running_past_it():
     with tempfile.TemporaryDirectory(prefix="dew-dense-gemm-") as directory:
         _compiled(support.KernelCase("dense gmm", call), "sm90", record, directory)
         assert "error" not in record, record["error"]
-        (ptx,) = Path(directory).glob("*.ptx")
-        notes = ptxas_notes(ptx.read_text(), "sm90")
+        # Its certification's PTX as it lowered, or its program's as it compiled.
+        _read_printed(Path(directory, "lowering").glob("*.ptx"), record["certified"])
+        _read_printed(Path(directory, "compiling").glob("*.ptx"), record["modules"])
+        (module,) = record["modules"].values()
+        notes = ptxas_notes(PTX[module], "sm90")
     read = ptxas_read(notes)
     # A report that states the kernel's registers was read; none of its serialization codes is there.
     assert read.registers > 0 and read.losses == (), notes
@@ -367,7 +375,7 @@ def _lowering(forward, shapes, traced: list):
     def lowered():
         with tuning.seen() as seen:
             program = jax.jit(forward).trace(*shapes).lower()
-        traced.append(seen.taken[0][0])
+        traced.append(seen[0].config)
         return program
 
     return lowered
@@ -803,8 +811,38 @@ def test_every_gemm_form_derives_a_tile_at_every_shape(generation_name, shape):
     bundle refuses, on mma.sync's (row 4727). An eligibility regression fails here rather than leaving the
     compile gate fewer cases."""
     cases = _gemm_mainloop_cases(generation_name, shape)
-    assert {case.form for case in cases} == _gate_forms(generation_name)
+    forms, wanted = {case.form for case in cases}, _gate_forms(generation_name)
+    # A grouped call's tile stores each group's rows by TMA from a row known only as it runs, so its staged
+    # rows must be whole 128-byte units (row 14182: an RTX PRO 6000 faults otherwise, M-FS-115); a grouped
+    # form whose output rows are none may derive no Mosaic tile, its call routed elsewhere. Every other form,
+    # and every form at an aligned width, derives one.
+    assert forms <= wanted and wanted - forms <= _grouped_unaligned(generation_name, shape), wanted - forms
 
+
+
+def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
+    """The gate's forms at `shape` that store a grouped call's rows by TMA (a `gmm` launch, neither dense nor
+    scattered, its padding family, `_families`' first as `_aligned` reads it, staging its outputs by TMA,
+    `Transport.stores_chunks`) into rows of no whole 128-byte units at the width its launch's tiles pad it
+    to (`_aligned_extents`' whole tiles, as its derivation reads it: a partial last tile's chunks are its
+    whole tiles') in a dtype it stores (`_stored_dtypes`, its epilogue's outputs'): those a grouped call's
+    alignment may leave without a Mosaic tile (row 14182)."""
+    found = set()
+    with generation.assumed(generation_name):
+        target = generation.gpu_target()
+        for form, launch, operands, options in _gemm_forms(*GEMM_SHAPES[shape]):
+            if (form not in _gate_forms(generation_name) or not isinstance(launch, grouped_matmul.MosaicGmm)
+                    or options.get("dense") or options.get("scatter") is not None):
+                continue
+            ba = launch.bind(*operands, **options)
+            families = launch._families(ba, target)
+            if not families or not families[0].stores_chunks:
+                continue
+            width = launch._aligned_extents(ba, families[0], target, config=None)[1]["width"]
+            if any(width * jnp.dtype(dtype).itemsize % copies.SHARED_ALIGNMENT
+                   for dtype in grouped_matmul._stored_dtypes(ba)):
+                found.add(form)
+    return found
 
 def _gate_forms(generation_name: str) -> set[str]:
     """The forms a generation's GEMM launches emit (`_emitted_forms`), each on the most capable issuer
@@ -1038,10 +1076,10 @@ def test_a_b200s_dense_kernel_gradient_runs_no_rewriting_role():
     with generation.chosen(grouped_matmul="mosaic"), generation.assumed("sm100"), tuning.seen() as seen:
         jax.jit(kernel_gradient).trace(*operands)
         target = generation.gpu_target()
-        assert seen.taken and all(op.legal(ba, config, target) for (op, _), (config, ba)
-                                  in zip(seen, seen.taken, strict=True)), seen.taken
+        assert seen and all(observed.op.legal(observed.arguments, observed.config, target)
+                            for observed in seen), seen
     # A warpgroup's 128 threads for each consumer the derivation chose and the producer's, none rewriting.
-    planned = {128 * (config.warpgroups + 1) for config, _ in seen.taken}
+    planned = {128 * (observed.config.warpgroups + 1) for observed in seen}
     with generation.chosen(grouped_matmul="mosaic"):
         found = kc.compile_mosaic_kernels([support.KernelCase("up kernel gradient",
                                                               lambda: (kernel_gradient, operands))], "sm100")
@@ -1151,6 +1189,68 @@ def test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem(
     unbounded = {"vmem_limit_bytes": 4 * 2 ** 30}
     assert compiles(0, scratch=(target.vmem_bytes - 8 * 2 ** 20) // row_bytes, **unbounded)
     assert not compiles(0, scratch=(target.vmem_bytes + 2 * 2 ** 20) // row_bytes, **unbounded)
+
+
+TPU_STATED = {f"{tpu} {name} {role}": (tpu, role, depth, width, None, None)
+              for tpu in ("v5e", "v6e")
+              for name, (depth, width) in (("up", (2560, 9216)), ("down", (9216, 2560)))
+              for role in ("forward", "kernel gradient")}
+TPU_STATED["v6e down kernel gradient at 1152 x 1280 x 512"] = (
+    "v6e", "kernel gradient", 9216, 2560, tiling.Tiles(1152, 1280, 512, 2, 1, family="mxu"), None)
+TPU_STATED["v6e grouped kernel gradient at 512 x 512 x 1024"] = (
+    "v6e", "kernel gradient", 2560, 9216, tiling.Tiles(512, 512, 1024, 2, 1, family="mxu"),
+    (1000, 3000, 2500, 1692))
+"""Qwen3.5-4B's up and down projections at 8192 tokens on a TPU v5e and v6e, forward and kernel gradient, at
+the tile each derives, the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held 33.30 MiB
+at past a v6e's 32 (row 14248), and the up projection's kernel gradient over four groups whose boundaries
+fall within 1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, 0.48 MiB past
+its statement selected whole (row 14327, probe/gemm-40-v4); a dense case's groups None."""
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+@pytest.mark.parametrize("case", list(TPU_STATED))
+def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
+    """A TPU GEMM's tile (`TPU_STATED`) states scoped VMEM within its core's and compiles for a compile-only
+    TPU with libtpu's scoped VMEM limited to what it states (`staged_bytes`): its accumulators held in VMEM in
+    place and its tiles stored with no tile-sized value beside them (`mosaic_tpu.VALUES`). Carried, a v5e's
+    1024 x 1024 x 512 product held 0.5 MiB past what it stated and the v6e's down projection's kernel
+    gradient at 1152 x 1280 x 512 33.30 MiB, now 22.64 (rows 10152, 14248, 14318; probe/gemm-40-v0, v4); its
+    outputs staged once where every store is a whole tile (`allocations.stores_whole`), and a grouped kernel
+    gradient's boundary steps zeroing their neighbours' rows a slab at a time (row 14327)."""
+    from jax.sharding import Mesh, SingleDeviceSharding
+
+    from dew.training.ahead import compile_only_tpus
+
+    tpu, role, depth, width, pinned, groups = TPU_STATED[case]
+    device = compile_only_tpus(TPU_TOPOLOGIES[tpu])[0]
+    placed = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16,
+                               sharding=SingleDeviceSharding(device))
+    dense = groups is None
+    group_sizes = (8192,) if dense else groups
+    sizes = jax.ShapeDtypeStruct((len(group_sizes),), jnp.int32)
+    gradient = role == "kernel gradient"
+    args = (placed((8192, depth)), placed((8192, width) if gradient else (1, depth, width)))
+    launch = grouped_matmul.MosaicTgmm() if gradient else grouped_matmul.MosaicGmm()
+    with generation.assumed(tpu):
+        target = generation.gpu_target()
+        options = {"out_dtype": "float32"} if gradient else {"out_dtype": "bfloat16", "trans_rhs": False}
+        bound = launch.bind(*args, sizes, interpret=False, dense=dense, **options)
+        tile = pinned or launch.derived(bound, target)
+        stated = launch.staged_bytes(bound, tile, target)
+        assert stated <= target.scoped_vmem and launch.legal(bound, tile, target), (tile, stated)
+
+        def gemm(x, y):
+            group = jnp.asarray(group_sizes, jnp.int32)
+            if gradient:
+                return mosaic_gpu.tgmm(x, y, group, tiles=tile, out_dtype=jnp.float32, multiprocessors=1,
+                                       dense=dense)
+            return mosaic_gpu.gmm(x, y, group, tiles=tile, transpose_rhs=False, out_dtype=jnp.bfloat16,
+                                  multiprocessors=1, dense=dense)
+
+        with jax.set_mesh(Mesh(np.array([device]), ("data",))):
+            lowered = jax.jit(gemm).trace(*args).lower(lowering_platforms=("tpu",))
+    lowered.compile(compiler_options={"xla_tpu_scoped_vmem_limit_kib": str(-(-stated // 1024))})
 
 
 @COMPILES_FOR_TPU
@@ -1273,20 +1373,45 @@ def _gpt_oss_projected():
 @lowers("sm80")
 def test_an_amperes_gemm_copies_its_blocks_promised_in_bounds():
     """An A100's GEMM, its forward and its gradients at the gate's tiles, issues each cp.async copy without a
-    source size (`cp.async`'s `src-size`, a bounds check a transfer): its launch extends every operand its
-    blocks read past, so its specs promise their copies in bounds (`mosaic_sm80`'s `oob_fill_mode`), where a
-    pipeline that checks a block sliced from a dynamically started view (the fork's zero-fill) would bound
-    every transfer of the sm80 cells, unchanged at their pin otherwise."""
-    from kernel_compile import PTX, compile_mosaic_kernels
+    source size (`cp.async`'s `src-size`, a bounds check a transfer: its `nvvm.cp.async.shared.global`'s
+    optional size operand): its launch extends every operand its blocks read past, so its specs promise
+    their copies in bounds (`mosaic_sm80`'s `oob_fill_mode`), where a pipeline that checks a block sliced
+    from a dynamically started view (the fork's zero-fill) would bound every transfer of the sm80 cells,
+    unchanged at their pin otherwise. Read from each kernel's own lowered module, as its call lowers it,
+    whatever compiled before it in the process."""
+    import jax.experimental.mosaic.gpu as mgpu
+    from jax.extend.mlir import ir
+    from kernel_compile import lowered_for
 
+    from dew.nn.kernels.lowered import kernel_calls
+
+    uncopied, bounded = [], []
     with report.refusals():
-        cases = [each.case for form in ("forward", "input gradient", "kernel gradient")
-                 for each in _gate_cases("sm80", form)]
-        found = compile_mosaic_kernels(cases, "sm80")
-    modules = [kernel["module"] for record in found for kernel in record.get("kernels", ())]
-    copies = [line for module in modules for line in PTX.get(module, "").splitlines() if "cp.async.c" in line]
-    assert copies, modules
-    bounded = [line.strip() for line in copies if re.search(r"\],\s*\d+,\s*%r", line)]
+        for form in ("forward", "input gradient", "kernel gradient"):
+            cases = _gate_cases("sm80", form)
+            assert any(each.case.required for each in cases), form
+            for each in cases:
+                fn, specs = each.case.call()
+                copies = 0
+                for call in kernel_calls(lowered_for(fn, specs, "sm80"), unrun=True):
+                    if call.kind != "mosaic_gpu":
+                        continue
+                    module = mgpu.deserialized(call.ir)
+                    found: list[bool] = []
+
+                    def visit(operation, found=found):
+                        # Each copy, whether it states its bounds (an operand past its two addresses).
+                        if operation.name == "nvvm.cp.async.shared.global":
+                            found.append(len(operation.operands) > 2)
+                        return ir.WalkResult.ADVANCE
+
+                    with module.context:
+                        module.operation.walk(visit, ir.WalkOrder.PRE_ORDER)
+                    copies += len(found)
+                    bounded += [(each.case.name, call.name)] * sum(found)
+                if each.case.required and not copies:
+                    uncopied.append(each.case.name)
+    assert not uncopied, uncopied[:4]
     assert not bounded, bounded[:4]
 
 
@@ -1302,7 +1427,7 @@ def test_an_amperes_dense_product_compiles_its_tile_within_its_registers():
     rows, weights = bf16((8192, 14336)), bf16((14336, 4096))
     with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
         jax.eval_shape(lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16), rows, weights)
-    [(tile, ba)] = launches.taken
+    [(tile, ba)] = [(observed.config, observed.arguments) for observed in launches]
     with generation.assumed("sm80"):
         model = _model(ba.op, ba, tile)
     case = support.KernelCase(f"llama-3-8b down forward {tile}", lambda: ba.op.lowering(ba, tile),
@@ -1333,8 +1458,8 @@ def test_an_amperes_gpt_oss_projection_runs_the_template_named_for_it():
 def test_a_route_whose_launch_runs_no_trip_does_not_take_it():
     """A route's launches are those its run reaches: the template's grouped product named inside a loop of no
     trips lowers all the same, and its route evidence (`kernel_compile.Expected`) states no launch of it,
-    so a case expecting one fails (`route_failures`)."""
-    from kernel_compile import Expected, compile_mosaic_kernels, route_failures
+    so a case expecting one fails (`route_failures`), under every build its GPUs run."""
+    from kernel_compile import Expected, compile_mosaic_kernels, judged_builds, route_failures
 
     from dew.nn.kernels import gemm
 
@@ -1350,8 +1475,10 @@ def test_a_route_whose_launch_runs_no_trip_does_not_take_it():
     expected = Expected(axes=(("data", 1),), specs=(None, None, None), launches=frozenset({"dew_gmm"}))
     cases = [support.KernelCase("a projection of no trips", lambda: (step, operands), expected=expected)]
     found = compile_mosaic_kernels(cases, "sm80")
-    assert [failure.startswith("a projection of no trips: no launch of dew_gmm")
-            for failure in route_failures(cases, found)] == [True]
+    failed = route_failures(cases, found)
+    assert len(failed) == len(judged_builds("sm80")), failed
+    assert all(failure.startswith("a projection of no trips") and "no launch of dew_gmm" in failure
+               for failure in failed), failed
 
 
 def _blockwise_projected():
@@ -1402,12 +1529,12 @@ def _nvfp4_projected(rows: int, named: str | None):
 @pytest.mark.parametrize(("rows", "named"), [(64, "packed"), (16, None)], ids=["named", "decode-cell"])
 def test_an_amperes_nvfp4_product_compiles_and_runs_its_packed_kernel(rows, named):
     """An NVFP4 projection on a compile-only A100, its packed kernel named, or at a decode step's rows with no
-    kernel named (`gemm.NVFP4_CELLS`' A100 decode cell, receipt W13-a100-4-M-NS-8b-a100: 2.6-3.6x the matrix
-    decoded once a call): its program launches the template's packed product (`kernel_compile.Expected`, its
-    route evidence), which ptxas compiles, its E2M1 codes decoded by their form's PTX inline
-    (`inline_forms.registers`, row 3733), its E4M3 block scales by integer arithmetic
-    (`bits.scales_decoded`) where their FP8 conversion took sm89's `cvt .e4m3x2` and an A100's ptxas
-    refused the kernel (W8-a100, M-NS-8; row 3621)."""
+    kernel named (`grouped_cells.NVFP4_CELLS`' A100 decode cell, receipt W13-a100-4-M-NS-8b-a100: 2.6-3.6x the
+    matrix decoded once a call): its program launches the template's packed product
+    (`kernel_compile.Expected`, its route evidence), which ptxas compiles, its E2M1 codes decoded by their
+    form's traced reading (`BitForm.traced`, row 3733), its E4M3 block scales by integer arithmetic
+    (`bits.scales_decoded`) where their FP8 conversion took sm89's `cvt .e4m3x2` and an A100's ptxas refused
+    the kernel (W8-a100, M-NS-8; row 3621)."""
     from kernel_compile import Expected, compile_mosaic_kernels, route_failures
 
     expected = Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
@@ -1416,11 +1543,68 @@ def test_an_amperes_nvfp4_product_compiles_and_runs_its_packed_kernel(rows, name
     assert route_failures(cases, compile_mosaic_kernels(cases, "sm80")) == []
 
 
+@pytest.mark.parametrize("rows", [1, 16, 64])
+@pytest.mark.parametrize(("depth", "width"), [(4096, 4096), (4096, 14336), (14336, 4096)],
+                         ids=["q/o", "up", "down"])
+def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(depth, width, rows):
+    """Llama-3-8B's NVFP4 projections at a decode step's rows on an H100, the selector's packed launch
+    (traced, `tuning.seen`): at 64 rows, which no swap takes (a role's rows), its tile's planar snake bands
+    every column tile a wave reaches (its one row tile spanned, `resources.band`: 64 column tiles a band at
+    q/o and down, 128 of up's 224), as the parent of row 5874 did where the balanced band of 8 ran 2x slower
+    (M-FS-89c/d); at 1 and 16 rows, its swapped call's derived tile (`_swapped_tile`: warpgroup MMA's
+    fed ring) keeps its outputs unrestaged, which ran 1.65x slower restaged to four stages at (32, 1)
+    (M-FS-89c/d)."""
+    from dew.nn.kernels import formats
+
+    held = formats.NvFp4(jax.ShapeDtypeStruct((width, depth // 8), jnp.uint32),
+                         jax.ShapeDtypeStruct((width, depth // 16), jnp.float8_e4m3fn),
+                         jax.ShapeDtypeStruct((), jnp.float32))
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        with tuning.seen() as launches:
+            jax.eval_shape(lambda lhs, held: gemm.nvfp4_product(lhs, held, out_dtype=jnp.bfloat16),
+                           jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16), held)
+        packed = [(observed.op, observed.config, observed.arguments) for observed in launches
+                  if isinstance(observed.op, grouped_quantized.MosaicPackedGmm)]
+        assert packed, launches
+        for op, config, ba in packed:
+            assert isinstance(config, tiling.Tiles), config
+            swapped = op._swapped_tile(ba, target)
+            if rows == 64:
+                columns = width // config.block_n
+                assert swapped is None and not config.swapped, config
+                assert config.grid_block_n == 1 << (min(columns, 132).bit_length() - 1), config
+            else:
+                assert swapped is not None and swapped.staging is None, swapped
+
+
+@pytest.mark.parametrize(("generation_name", "family", "cluster", "searched", "walked", "width", "band"), [
+    ("sm100", "tcgen05.pair", 2, 256, 256, 3072, 8), ("sm90", "wgmma", 1, 256, 1, 131072, 128)],
+    ids=["pair's columns", "walked rows"])
+def test_a_bands_columns_are_its_clusters_and_its_rows_the_walked_ones(generation_name, family, cluster,
+                                                                      searched, walked, width, band):
+    """A derived tile's band (`derivation._shaped`, `resources.band`) over one row tile: a B200 pair's
+    128 x 128 CTAs hold 256 columns a tile (`pricing.tile_columns`), so 3072 columns are 12 column tiles and
+    the band 8 (not 16 of 24 counted a CTA's, a walk of one remainder, theme 5874's review); a call whose
+    tiles are searched at rows aligned up (`linear_ce`'s 256 for one row) bands the rows its launch walks,
+    one row tile, every column tile its wave reaches (128, not 32 of four searched row tiles)."""
+    from dew.nn.kernels.templates.gemm import derivation
+
+    with generation.assumed(generation_name):
+        target = generation.gpu_target()
+        layout = pricing.family_of(tiling.Tiles(128, 128, 64, 2, 1, cluster=cluster, family=family),
+                                   jnp.bfloat16, target)
+        side = 128 if cluster > 1 else 64
+        tile = derivation._shaped(layout, side, side, 64, consumers=1, programs=1, rows=searched, width=width,
+                                  multiprocessors=target.multiprocessors, grouped=False, walked=walked)
+    assert tile.grid_block_n == band, tile
+
+
 def test_a_hoppers_nvfp4_decode_runs_its_packed_kernel():
     """An NVFP4 projection at a decode step's 16 rows on a compile-only H100, no kernel named
-    (`gemm.NVFP4_CELLS`' H100 decode cell, receipt W7-gh200-8-M-NS-8-h100: 2.4-4.5x the matrix decoded once a
-    call): its program launches the template's packed product (`kernel_compile.Expected`, its route
-    evidence)."""
+    (`grouped_cells.NVFP4_CELLS`' H100 decode cell, receipt W7-gh200-8-M-NS-8-h100: 2.4-4.5x the matrix
+    decoded once a call): its program launches the template's packed product (`kernel_compile.Expected`, its
+    route evidence)."""
     _assert_launches("sm90", "nvfp4 16 rows", functools.partial(_nvfp4_projected, 16, None), 1, "dew_gmm")
 
 
@@ -1562,8 +1746,8 @@ def test_an_mx_products_tile_holds_its_block_scale_rings_in_tensor_memory_too():
     product, specs = _mx_projection()
     with generation.assumed("sm100"), tuning.seen() as seen:
         lowered_for(product, specs, "sm100")
-    taken = [(op, config, ba) for (op, _), (config, ba) in zip(seen, seen.taken, strict=True)
-             if isinstance(op, grouped_matmul.MosaicMxGmm)]
+    taken = [(observed.op, observed.config, observed.arguments) for observed in seen
+             if isinstance(observed.op, grouped_quantized.MosaicMxGmm)]
     assert taken
     wide = tiling.Tiles(128, 256, 128, 2, 1, warpgroups=1, family="tcgen05")
     with generation.assumed("sm100"):
@@ -1754,8 +1938,8 @@ def test_a_kernel_no_ptx_covers_takes_its_binarys_figures_only_under_every_build
 
 def test_the_resource_gate_refuses_two_kernels_of_one_name_and_launch():
     """Evidence of one kernel's name and launch from two kernels is one kernel's at most: two modules
-    (`report.kernel_modules`), two binaries (`reports`) or two PTX modules (`write_modules`) of one raise."""
-    from kernel_compile import PTX_MODULE, reports, write_modules
+    (`report.kernel_modules`) or two binaries (`reports`) of one raise."""
+    from kernel_compile import reports
 
     from dew.nn.kernels.lowered import KernelCall
 
@@ -1767,29 +1951,6 @@ def test_the_resource_gate_refuses_two_kernels_of_one_name_and_launch():
     assert len(reports({}, binaries[:1])) == 1
     with pytest.raises(ValueError):
         reports({}, binaries)
-    module = f"//\n{PTX_MODULE}\n.visible .entry k__l0123456789_mosaic_gpu_kernel(\n)\n{{\n}}\n"
-    with tempfile.TemporaryDirectory() as directory:
-        write_modules(module, "", directory, {"k__l0123456789"})
-        assert [path.name for path in Path(directory).iterdir()] == ["k__l0123456789.ptx"]
-    with tempfile.TemporaryDirectory() as directory, pytest.raises(ValueError):
-        write_modules(module * 2, "", directory, {"k__l0123456789"})
-
-
-def test_the_resource_gate_reads_the_ptx_its_program_runs():
-    """A kernel certification assembled as its program lowered (`report.certified`) and its program's compile
-    assembled again (a gradient's forward, another kernel of its name and launch) has the compile's PTX as its
-    evidence; a module of no kernel of the program (a config certification refused) is none."""
-    from kernel_compile import PTX_MODULE, write_modules
-
-    def module(entry: str, body: str) -> str:
-        return f"//\n{PTX_MODULE}\n.visible .entry {entry}_mosaic_gpu_kernel(\n)\n{{\n{body}\n}}\n"
-
-    lowering = module("k__l0123456789", "certified") + module("r__l0123456789", "refused")
-    with tempfile.TemporaryDirectory() as directory:
-        write_modules(lowering, module("k__l0123456789", "ran"), directory, {"k__l0123456789"})
-        written = {path.name: path.read_text() for path in Path(directory).iterdir()}
-    assert list(written) == ["k__l0123456789.ptx"]
-    assert "ran" in written["k__l0123456789.ptx"] and "certified" not in written["k__l0123456789.ptx"]
 
 
 @COMPILES_FOR_TPU
@@ -2000,7 +2161,7 @@ def test_a_balanced_tail_of_two_by_two_warps_lowers_its_partials_for_an_a100():
     it lowers, each partial read in the accumulator's layout (`Family.fixed_up`), and spills no register (no
     layout of the loaded partial satisfied the two-by-two accumulator's combine before)."""
     from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels
+    from kernel_compile import compile_mosaic_kernels, runs, spills
 
     [(name, launch, args, options)] = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3.5-4b up"])
                                        if call[0] == "dense kernel gradient"]
@@ -2009,9 +2170,10 @@ def test_a_balanced_tail_of_two_by_two_warps_lowers_its_partials_for_an_a100():
         tile = dataclasses.replace(launch.derived(ba, generation.gpu_target()), block_m=128, block_n=128,
                                    stages=3, programs=1)
         assert pricing.family_of(tile, jnp.bfloat16).specialized(128, 128).m_warps == 2
-        (record,) = compile_mosaic_kernels([KernelCase(name, lambda: launch.lowering(ba, tile))], "sm80")
-    assert not record.get("error"), record.get("error")
-    assert [kernel.get("spilled") for kernel in record["kernels"]] == [0]
+        found = compile_mosaic_kernels([KernelCase(name, lambda: launch.lowering(ba, tile))], "sm80")
+    # Every build's run (`runs`): a spill one build's alone is the tile's.
+    assert not [run.get("error") for run in runs(found) if run.get("error")]
+    assert [len(run["kernels"]) for run in runs(found)] == [1] * len(runs(found)) and spills(found) == {}
 
 
 @pytest.mark.parametrize("shape", [(64, 128), (64, 64), (32, 64)], ids=lambda shape: f"{shape[0]}x{shape[1]}")
@@ -2100,7 +2262,7 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
 def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
     """Each arm of a decoder's q/k/v step on a GH200 (M-EM-70d: each projection apart on the template, their
     kernels joined, or side by side, `beside`, its input gradient three products chained through their fp32
-    output), priced as the walk prices each launch (`pricing.split_walk`, its output's store at its outputs'
+    output), priced as the walk prices each launch (`pricing.Walk.priced`, its output's store at its outputs'
     and read operands' bytes an element) at the template's 128 x 256 tile, the joined arm's copies at the
     memory's rate: side by side cheaper than joined where it ran faster (1 x 2048 rows of the 4B's and 8B's
     widths), dearer where it ran slower (4 x 3072 of the 8B's), as measured (0.613 against 0.744 ms, 0.545
@@ -2111,10 +2273,11 @@ def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
     step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)
 
     def launch(contraction: int, depth: int, width: int, stored: float) -> float:
-        walk = pricing.split_walk(tile, groups=1, rows=contraction, depth=depth, width=width,
-                                  itemsizes=(2, 2), stored=stored, multiprocessors=target.multiprocessors,
-                                  step_seconds=step,
-                                  bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
+        walk = pricing.gmm_walk(tile, pricing.family_of(tile, jnp.bfloat16), rows=depth, called=depth,
+                                width=width, depth=contraction, groups=None).priced(
+            operand_bytes=contraction * (depth + width) * 2, held=depth, width=width, stored=stored,
+            itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
+            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
         return walk.seconds(1) + target.launch_seconds
 
     def arms(rows: int, hidden: int, widths: tuple[int, ...]) -> dict[str, float]:
@@ -2137,10 +2300,10 @@ def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
 
 def test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype():
     """A decode step's 4096 x 4096 product on an H100 at the derived tile, as the launch prices its walk
-    (`MosaicGmm._contraction`, `pricing.walk_seconds`): its output stored at its dtype's bytes, a second
+    (`MosaicGmm._priced`, `SplitWalk.seconds`): its output stored at its dtype's bytes, a second
     fp32 output's and an fp32 residual its epilogue reads adding theirs, each the walk's store of `rows` x
     `width` elements at the memory's rate; and a kernel gradient split into fp32 partials stores its output
-    at the call's own bf16, half its fp32 partials' pass (`MosaicTgmm._walk`)."""
+    at the call's own bf16, half its fp32 partials' pass (`MosaicTgmm._priced`)."""
     s = jax.ShapeDtypeStruct
     with generation.assumed("sm90"):
         target = generation.gpu_target()
@@ -2159,10 +2322,16 @@ def test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype(
         two = launch.bind(tokens, kernel, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
                           dense=True, hooks=Hooks(epilogue=lambda acc: (acc, acc),
                                                   out_dtypes=("bfloat16", "float32")))
-        priced = {name: launch._contraction(ba, tile, target) for name, ba in
+        priced = {name: launch._priced(ba, tile, target) for name, ba in
                   (("plain", plain), ("added", added), ("two", two))}
-        assert [priced[name]["stored"] for name in ("plain", "added", "two")] == [2, 6, 6]
-        seconds = {name: pricing.walk_seconds(tile, contraction) for name, contraction in priced.items()}
+        # Its output's store at 2 bytes an element; 6 with an fp32 residual read, or a second fp32 output:
+        # each walk's stored steps its held elements' bytes over the device's bandwidth and step, its held
+        # elements its partials' (4 bytes an element, `SplitWalk.passes`, the same rows and width).
+        def stored_bytes(walk) -> float:
+            return 4 * walk.stored / walk.passes
+
+        assert [round(stored_bytes(priced[name]), 9) for name in ("plain", "added", "two")] == [2, 6, 6]
+        seconds = {name: walk.seconds(tile.splits) for name, walk in priced.items()}
         assert seconds["plain"] < seconds["added"] == seconds["two"]
 
         gradient = grouped_matmul.MosaicTgmm()
@@ -2170,7 +2339,7 @@ def test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype(
                            out_dtype="bfloat16", interpret=False, dense=True)
         unsplit = gradient.derived(ba, target)
         # The split's output stored as the unsplit call's (bf16), its fp32 partials' passes apart.
-        walks = {count: gradient._walk(ba, dataclasses.replace(unsplit, splits=count), target)
+        walks = {count: gradient._priced(ba, dataclasses.replace(unsplit, splits=count), target)
                  for count in (1, 4)}
         assert walks[4].stored == walks[1].stored
         assert walks[4].stored * 2 == walks[4].passes
@@ -2216,11 +2385,11 @@ def test_a_programs_lowering_over_a_hosts_own_gpus_derives_for_its_kind_and_admi
     with lowering_for("sm90", devices=own):
         assert gpu_target() == built_target("sm90", device_kind=own[0].device_kind)
         assert not assumption().portable and report._certifying_device() == own[0]
-        refused = attention_kernels._unlowered("cudnn")
+        refused = attention_kernels.unlowered("cudnn")
         assert refused is None or "compiled for any" not in refused
     with lowering_for("sm90"):
         assert gpu_target() == built_target("sm90") and assumption().portable
-        assert "compiled for any" in attention_kernels._unlowered("cudnn")
+        assert "compiled for any" in attention_kernels.unlowered("cudnn")
 
 
 def test_a_build_pinned_to_a_kind_loads_on_no_list_mixing_kinds_in_either_order():

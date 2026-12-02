@@ -11,6 +11,7 @@ ulp, a mainloop's `approx_math`). A lane (`Lane`) states the arithmetic a launch
 holds the values its launches pass between them."""
 
 import dataclasses
+from collections.abc import Callable
 from typing import Literal, NamedTuple
 
 import numpy as np
@@ -25,6 +26,7 @@ from op_certificates import (
     above,
     below,
     exp2_rounded,
+    exp_rounded,
     grid_index,
     nearest,
     stepped,
@@ -60,6 +62,14 @@ def onto(iv: Iv, fmt: Format) -> Iv:
 def cast(iv: Iv, fmt: Format) -> Iv:
     """A cast to nearest of a value within `iv` (monotone)."""
     return Iv(nearest(iv.lo, fmt), nearest(iv.hi, fmt))
+
+
+def saturated(iv: Iv, fmt: Format) -> Iv:
+    """A saturating cast to nearest of a value within `iv`: clipped to `fmt`'s largest finite magnitude, then
+    rounded (both monotone), as a bf16 part a store forms (`product.bf16_parts`' saturating parts): a finite
+    fp32 value past `fmt`'s overflow midpoint its largest, where `cast` gives infinity."""
+    largest = fmt.largest
+    return cast(Iv(np.clip(iv.lo, -largest, largest), np.clip(iv.hi, -largest, largest)), fmt)
 
 
 def cell(x, fmt: Format) -> Iv:
@@ -125,6 +135,9 @@ class Lane:
     """Whether a sub-chunk's own pairs fold each decay into the key before the row (`algebra.decayed_key`,
     `mainloop.Call.unit_pairs`, a layer's unit queries and keys and write gates at most one:
     `own_pairs.own_bands`, `algebra.key_diagonal_bands`), not the row times the key first (`key_diagonal`)."""
+    anchored: bool = False
+    """Whether a sub-chunk's own pairs are one anchored product (`anchored.anchoring`, a layer's decay
+    bound: `recurrence_witness.key_anchored`), not each pair its own decay (`key_diagonal`)."""
     merged: int = 0
     """The parts the doubling's merges take in fp32 (`mainloop._merged`): zero for fp16, else `merged`."""
     rounded_prefix: bool = False
@@ -133,6 +146,15 @@ class Lane:
     clamped: bool = False
     """Whether its log decays are clamped at its floor before their prefix is summed (`mainloop.Call.clamped`,
     `recurrence_witness.Exponents.of`)."""
+    exp_reach: int = 0
+    """`exp`'s reach: the most steps of the fp32 grid its result lies from its correctly rounded value
+    (`exp_reach`), an accurate backward's exponential's (`jnp.exp`, no approximation)."""
+    exp_flushes: bool = True
+    """Whether that `exp` gives zero where its correctly rounded value is a positive subnormal
+    (`exp_flushes`); a lane not measured may."""
+    tanh_reach: int = 0
+    """`tanh`'s reach: the most steps of the fp32 grid its result lies from its correctly rounded value
+    (`tanh_reach`), a capped score's (Gemma 2's cap, `template.Capped`)."""
     tf32: Literal["plain", "rna", "read"] = "read"
     """How a one-part fp32 operand reaches its product (`operand`), the issuer's: 'plain', as itself (an
     interpreted product, a plain fp32 dot: mosaic_sm80.py's and mosaic_sm90.py's interpreted branches);
@@ -232,6 +254,19 @@ def dot(a: Iv, b: Iv, lane: Lane, fmt: Format = BFLOAT16, into: Iv | None = None
     `parts` (`Lane.held`, `Lane.given`): a one-part fp32 operand read as TF32 (`operand`); bf16 parts
     multiplied over the pairs `product.terms` issues, each exact, their sum the exact product less the pairs
     dropped (`PART_BOUNDS`' products of them), the terms `product.terms` times as many."""
+    return _contracted(Iv(a.lo[:, None, :], a.hi[:, None, :]), Iv(b.lo.T[None, :, :], b.hi.T[None, :, :]),
+                       lane, fmt, into, parts)
+
+
+def row_dot(a: Iv, b: Iv, lane: Lane, fmt: Format = BFLOAT16, parts: tuple[int, int] = (1, 1)) -> Iv:
+    """Each row's `sum(a * b)` over its last axis (`[M, K]` each, `[M]`) as `dot` bounds one of its entries,
+    the diagonal of `a @ b^T` alone: the terms a row's own."""
+    return _contracted(a, b, lane, fmt, None, parts)
+
+
+def _contracted(a: Iv, b: Iv, lane: Lane, fmt: Format, into: Iv | None, parts: tuple[int, int]) -> Iv:
+    """`dot`'s sums over the last axis of `a` and `b` broadcast together (`dot`'s `[M, 1, K]` and `[1, N, K]`,
+    `row_dot`'s rows), each `[..., K]` term exact and their sum within the native-dot contract's bound."""
     from dew.nn.kernels.templates import product
 
     pa, pb = parts
@@ -245,12 +280,12 @@ def dot(a: Iv, b: Iv, lane: Lane, fmt: Format = BFLOAT16, into: Iv | None = None
     lost = sum(PART_BOUNDS[i] * PART_BOUNDS[j] for i, j in dropped)
     if pa * pb > 1:
         fmt = BFLOAT16
-    terms = mul(Iv(a.lo[:, None, :], a.hi[:, None, :]), Iv(b.lo.T[None, :, :], b.hi.T[None, :, :]))
+    terms = mul(a, b)
     if into is not None:
         terms = Iv(np.concatenate([terms.lo, into.lo[..., None]], -1),
                    np.concatenate([terms.hi, into.hi[..., None]], -1))
     live = ((terms.lo != 0) | (terms.hi != 0)).sum(-1) * len(issued)
-    pairs = aligned(a, fmt)[:, None, :] * aligned(b, fmt).T[None, :, :]
+    pairs = aligned(a, fmt) * aligned(b, fmt)
     magnitude = pairs.sum(-1) * share * (1 + 2.0 ** -50)
     if into is not None:
         magnitude = magnitude + np.maximum(np.abs(into.lo), np.abs(into.hi)) * (1 + 2.0 ** -50)
@@ -278,11 +313,83 @@ def exp2(x: Iv, lane: Lane) -> Iv:
     value (`op_certificates.exp2_rounded`, verified), at the least and greatest fp32 operands within `x`
     (round to nearest is monotone); zero where it may fall below the normal range (ex2's flush, or a
     scaling's last product rounding there)."""
-    lo = exp2_rounded(above(x.lo, FLOAT32), FLOAT32)
-    hi = exp2_rounded(below(x.hi, FLOAT32), FLOAT32)
-    for _ in range(lane.reach):
+    return _exponential(x, exp2_rounded, lane.reach)
+
+
+def exp(x: Iv, lane: Lane) -> Iv:
+    """`exp` of an fp32 value within `x`: within `lane.exp_reach` steps of the fp32 grid of its correctly
+    rounded value (`op_certificates.exp_rounded`, verified), as `exp2` is of its own; zero below the normal
+    range only where the lane's `exp` flushes there (`Lane.exp_flushes`), a subnormal weight else kept."""
+    return _exponential(x, exp_rounded, lane.exp_reach, flushes=lane.exp_flushes)
+
+
+def natural_exp(x: Iv, lane: Lane) -> Iv:
+    """`attention_algebra.natural_exp`'s `exp` of the exact value within `x`, no fp32 operand (its
+    compensated conversion keeps the product's residual): within exp2's reach and one step of its correctly
+    rounded value (its joined exponent within a quarter of the weight's ulp), as `exp2` is of its own."""
+    return _exponential(x, exp_rounded, lane.reach + 1, operands=False)
+
+
+def _exponential(x: Iv, rounded: Callable, reach: int, *, operands: bool = True, flushes: bool = True) -> Iv:
+    """An exponential's enclosure (`exp2`'s, `exp`'s, `natural_exp`'s): `rounded`, its correct rounding, at
+    the ends of `x` (its least and greatest fp32 operands where `operands`), each `reach` steps of the fp32
+    grid outward, and zero where its lower end falls below the normal range and it `flushes` there."""
+    lo, hi = (above(x.lo, FLOAT32), below(x.hi, FLOAT32)) if operands else (x.lo, x.hi)
+    lo, hi = rounded(lo, FLOAT32), rounded(hi, FLOAT32)
+    for _ in range(reach):
         lo, hi = stepped(lo, FLOAT32, -np.inf), stepped(hi, FLOAT32, np.inf)
-    return Iv(np.where(lo < 2.0 ** FLOAT32.emin, 0.0, lo), hi)
+    return Iv(np.where(flushes & (lo < 2.0 ** FLOAT32.emin), 0.0, lo), hi)
+
+
+def tanh_rounding(x) -> tuple[np.ndarray, np.ndarray]:
+    """The fp32 values tanh of each fp32 `x` rounds to nearest within: tanh in float64 (libm's, within a few
+    of its last bits) widened by 2^-40 of itself, far past those bits and far inside fp32's, and taken to
+    the fp32 grid below and above, so the correctly rounded fp32 tanh is one of the two."""
+    exact = np.tanh(np.asarray(x, np.float64))
+    slack = np.abs(exact) * 2.0 ** -40 + 2.0 ** -1074
+    return below(exact - slack, FLOAT32), above(exact + slack, FLOAT32)
+
+
+def tanh(x: Iv, lane: Lane) -> Iv:
+    """`tanh` of an fp32 value within `x`: within `lane.tanh_reach` steps of the fp32 grid of its correctly
+    rounded value (`tanh_rounding`), at the least and greatest fp32 operands within `x` (tanh and rounding to
+    nearest are monotone), never past ±1."""
+    lo = tanh_rounding(above(x.lo, FLOAT32))[0]
+    hi = tanh_rounding(below(x.hi, FLOAT32))[1]
+    for _ in range(lane.tanh_reach):
+        lo, hi = stepped(lo, FLOAT32, -np.inf), stepped(hi, FLOAT32, np.inf)
+    return Iv(np.maximum(lo, -1.0), np.minimum(hi, 1.0))
+
+
+def _rounded_of(found: np.ndarray, x: np.ndarray, name: str, ranged: Callable,
+                exact: np.ndarray | None = None) -> None:
+    """Refuse a probe's results (`tanh_reach`'s, `exp2_reach`'s, `exp_reach`'s) that are no rounding of `name`
+    at all, whose steps from the correct one are no reach (a NaN's word read as a grid index lies two billion
+    steps off, a walk of them a timeout, not a verdict): one outside the function's range (`ranged`), and one
+    non-finite where the correctly rounded value `exact` is finite or another non-finite (where no `exact`,
+    every non-finite one: tanh's results are all finite)."""
+    finite = np.isfinite(found)
+    wrong = ~finite if exact is None else (finite != np.isfinite(exact)) | (~finite & (found != exact))
+    if (bad := np.flatnonzero(wrong | ~ranged(np.where(finite, found, 0.0)))).size:
+        raise ArithmeticError(f"the lane's {name} gives {found[bad[:4]]} at {x[bad[:4]]}, no rounding of "
+                              f"{name}")
+
+
+def tanh_reach(native, low: float = -12.0, high: float = 12.0) -> int:
+    """The most steps of the fp32 grid `native(x)`, an fp32 `tanh` of fp32 operands, lies from tanh(x)
+    correctly rounded (`tanh_rounding`'s nearer end), over (`low`, `high`), the operands a capped score
+    takes (its products times scale over the cap) and past where tanh is ±1 in fp32: 2^17 of them, densely
+    and drawn, zero among them. In a GPU tier's prepare, whose arms compute nothing (`exp2_reach`'s), none."""
+    rng = np.random.default_rng(1402)
+    x = np.concatenate([np.linspace(low, high, 1 << 16, dtype=np.float32), np.zeros(1, np.float32),
+                        rng.uniform(low, high, (1 << 16) - 1).astype(np.float32)])
+    found = np.asarray(native(x), np.float64)
+    if tier_wire.preparing():
+        return 0
+    _rounded_of(found, x, "tanh", lambda values: np.abs(values) <= 1.0)
+    lower, upper = tanh_rounding(x)
+    below_by, above_by = grid_index(lower) - grid_index(found), grid_index(found) - grid_index(upper)
+    return int(np.max(np.maximum(np.maximum(below_by, above_by), 0)))
 
 
 def operand(iv: Iv, lane: Lane, parts: int = 1) -> Iv:
@@ -310,23 +417,64 @@ def exp2_reach(native, low: float = -2.0, high: float = 2.0) -> int:
     rounded (`op_certificates.exp2_rounded`), over the operands a mainloop takes, (`low`, `high`): by
     default the fractions `algebra.raised` and `algebra.decayed` take, (-2, 2); 2^17 of them, densely and
     drawn, the integers there (exact cases) among them. A zero is the flush `exp2` admits (its enclosure is
-    zero where its lower end, that many steps down, falls below the normal range), not a step: measured
-    over the nonzero results, and a zero where that end is normal refuses the lane. In a GPU tier's prepare,
+    zero where its lower end, that many steps down, falls below the normal range), not a step, and an
+    infinity where the correctly rounded value is one (an overflow, from 128 up) is exact: measured over the
+    finite nonzero results, and a zero where that end is normal, or an infinity where the rounded value is
+    finite, refuses the lane. In a GPU tier's prepare,
     whose arms give zeros and compute nothing (`reference_error.ahead_arm`), `native` is compiled at its
     operands and no reach is read: none, so a cell's later arms are prepared too (row 8497)."""
-    rng = np.random.default_rng(2084)
+    return _exponential_reach(native, low, high, exp2_rounded, "exp2", 2084)
+
+
+def exp_reach(native, low: float = -104.0, high: float = 0.0, *, flushes: bool = True) -> int:
+    """`exp2_reach`'s measurement of `native(x)`, an fp32 `exp` of fp32 operands, from `e^x` correctly rounded
+    (`op_certificates.exp_rounded`), over (`low`, `high`): by default the natural differences a row's
+    weights take, -104 to 0, through fp32's least normal (e^-87.34) and its subnormals to where every result
+    rounds to zero (e^-103.97, half the least subnormal). Where it may not flush (`flushes` False: a native
+    unapproximated `exp`, which keeps a subnormal weight), a zero for a positive subnormal is refused."""
+    return _exponential_reach(native, low, high, exp_rounded, "exp", 2085, flushes=flushes)
+
+
+def exp_flushes(native, low: float = -104.0, high: float = -87.0) -> bool:
+    """Whether `native(x)`, an fp32 `exp` of fp32 operands, gives zero where `e^x` correctly rounded is a
+    positive subnormal, over (`low`, `high`), fp32's subnormal results (`Lane.exp_flushes`). In a GPU tier's
+    prepare, whose arms compute nothing (`exp2_reach`'s), it may."""
+    probed = _probed(native, low, high, exp_rounded, "exp", 2086)
+    return probed is None or bool(np.any((probed[1] == 0) & (probed[2] > 0)))
+
+
+def _probed(native, low: float, high: float, rounded: Callable, name: str, seed: int) -> tuple | None:
+    """`native` at fp32 operands over (`low`, `high`), dense, whole and drawn from `seed`, beside `rounded`,
+    `name`'s correct rounding, there, each a result no rounding gives refused (`_rounded_of`): the operands,
+    the results and the rounded values; none in a GPU tier's prepare, whose arms compute nothing."""
+    rng = np.random.default_rng(seed)
     whole = np.arange(np.ceil(low), np.floor(high) + 1, dtype=np.float32)
     x = np.concatenate([np.linspace(low, high, 1 << 16, dtype=np.float32), whole,
                         rng.uniform(low, high, (1 << 16) - len(whole)).astype(np.float32)])
-    found, exact = np.asarray(native(x), np.float64), exp2_rounded(x, FLOAT32)
+    found, exact = np.asarray(native(x), np.float64), rounded(x, FLOAT32)
     if tier_wire.preparing():
+        return None
+    _rounded_of(found, x, name, lambda values: values >= 0.0, exact)
+    return x, found, exact
+
+
+def _exponential_reach(native, low: float, high: float, rounded: Callable, name: str, seed: int, *,
+                       flushes: bool = True) -> int:
+    """`exp2_reach`'s and `exp_reach`'s measurement: `native` against `rounded`, `name`'s correct rounding,
+    over (`low`, `high`) drawn from `seed` (`_probed`), a zero for a positive result refused where it may not
+    `flushes`."""
+    if (probed := _probed(native, low, high, rounded, name, seed)) is None:
         return 0
+    x, found, exact = probed
     flushed = found == 0
-    reach = int(np.max(np.abs(grid_index(found) - grid_index(exact))[~flushed]))
-    lowest = exact[flushed]
-    for _ in range(reach):
-        lowest = stepped(lowest, FLOAT32, -np.inf)
-    normal = lowest >= 2.0 ** FLOAT32.emin
+    if not flushes and (lost := flushed & (exact > 0)).any():
+        raise ArithmeticError(f"the lane's {name} flushes a subnormal result at {x[lost][:4]}")
+    measured = ~flushed & np.isfinite(found)
+    reach = int(np.max(np.abs(grid_index(found) - grid_index(exact))[measured], initial=0))
+    # Each flushed result's enclosure's lower end, `reach` places below its exact value on the grid, in places
+    # past the least normal value: at or below none, it is normal.
+    below_normal = grid_index(2.0 ** FLOAT32.emin) - grid_index(exact[flushed]) + reach
+    normal = below_normal <= 0
     if np.any(normal):
-        raise ArithmeticError(f"the lane's exp2 flushes a normal result at {x[flushed][normal][:4]}")
+        raise ArithmeticError(f"the lane's {name} flushes a normal result at {x[flushed][normal][:4]}")
     return reach

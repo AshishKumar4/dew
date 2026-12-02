@@ -4,8 +4,8 @@ programs alone (`executable_only`)."""
 
 import contextlib
 import contextvars
+import inspect
 import threading
-import traceback
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import ClassVar
@@ -13,6 +13,21 @@ from typing import ClassVar
 import jax
 
 from dew import _cache
+
+
+def executable_platform(executable: jax.stages.Compiled) -> str:
+    """The backend a compiled `executable` targets ('cpu', 'cuda', 'rocm', 'tpu'): a loaded one's devices'
+    (`communicators.loaded_program`, its runtime's, no tree of its rebuilt), else one compiled for devices
+    this process has not (a compile-only GPU's) read from its arguments' and results' placements, whose
+    reading rebuilds its trees (whose nodes may refuse leaves of another kind: a dataclass validating its
+    fields); "none" for one that places neither."""
+    from dew.communicators import loaded_program
+
+    loaded = loaded_program(executable)
+    if loaded is not None and loaded.devices:
+        return loaded.devices[0].platform
+    placed = [*jax.tree.leaves(executable.input_shardings), *jax.tree.leaves(executable.output_shardings)]
+    return next(iter(placed[0].device_set)).platform if placed else "none"
 
 
 class Span:
@@ -31,14 +46,9 @@ class Span:
 
     @property
     def platform(self) -> str | None:
-        """The backend its executable targets, read from its arguments' and results' placements where a
-        ledger asks (a compile's own reading them rebuilds its trees, whose nodes may refuse leaves of
-        another kind: a dataclass validating its fields); None before it is compiled."""
-        if self.executable is None:
-            return None
-        placed = [*jax.tree.leaves(self.executable.input_shardings),
-                  *jax.tree.leaves(self.executable.output_shardings)]
-        return next(iter(placed[0].device_set)).platform if placed else "none"
+        """The backend its executable targets (`executable_platform`), read where a ledger asks; None before
+        it is compiled."""
+        return None if self.executable is None else executable_platform(self.executable)
 
 
 class Owner:
@@ -210,10 +220,15 @@ class Compiles:
         # A trace names its function bare, a backend compile `jit(<name>)`.
         named = self.name is None or metadata.get("fun_name") in (self.name, f"jit({self.name})")
         if kind in self.COUNTED and named:
-            frame = next((frame for frame in reversed(traceback.extract_stack()[:-1])
-                          if "/jax/" not in frame.filename and "/jaxlib/" not in frame.filename
-                          and frame.filename != __file__ and "contextlib" not in frame.filename), None)
-            where = "?" if frame is None else f"{frame.filename}:{frame.lineno}"
+            # Its callers' frames walked bare from this one's caller, no source line read for any
+            # (`traceback.extract_stack` stats each frame's file and reads its line: up to 0.9 s a step of
+            # compile events, row 5556); unbounded, whatever `sys.tracebacklimit` limits a traceback to.
+            frame = inspect.currentframe()
+            frame = None if frame is None else frame.f_back
+            while frame is not None and ("/jax/" in (name := frame.f_code.co_filename) or "/jaxlib/" in name
+                                         or name == __file__ or "contextlib" in name):
+                frame = frame.f_back
+            where = "?" if frame is None else f"{frame.f_code.co_filename}:{frame.f_lineno}"
             self.programs.append(Program(kind, str(metadata.get("fun_name")), duration_secs, where,
                                          threading.current_thread().name, _SPAN.get(), _OWNER.get()))
 

@@ -27,6 +27,64 @@ def _named(value):
     return value.name if isinstance(value, jcore.Primitive) else None
 
 
+def test_an_unflushed_exp_keeps_a_subnormal_weight():
+    """An accurate exponential's enclosure (`interval_certificates.exp`) on a lane whose `exp` keeps
+    subnormals (`Lane.exp_flushes`, measured by `exp_flushes`): e^-88, a subnormal, holds its correct rounding
+    and refuses zero; where the lane's `exp` flushes, zero held beside it. A lane rounding correctly keeps
+    them, and one zeroing every subnormal flushes, its reach refused where it may not flush."""
+    x = np.asarray([-88.0])
+    exact = oc.exp_rounded(x, oc.FLOAT32)
+    for flushes in (False, True):
+        held = ic.exp(ic.point(x), ic.Lane(0, flushes=False, block=0, exp_reach=1, exp_flushes=flushes))
+        assert ic.within(exact, held).all() and bool(ic.within(np.zeros(1), held).all()) == flushes
+    def zeroed(x):
+        return np.where(_wide_exp(x) < 2.0 ** -126, 0.0, _wide_exp(x)).astype(np.float32)
+
+    assert not ic.exp_flushes(lambda x: _wide_exp(x).astype(np.float32)) and ic.exp_flushes(zeroed)
+    # A lane that may not flush (a native unapproximated exp): its zero at a subnormal refused, not measured.
+    ic.exp_reach(zeroed)
+    with pytest.raises(ArithmeticError):
+        ic.exp_reach(zeroed, flushes=False)
+
+
+def _wide_exp(x):
+    """`exp` of fp32 operands in float64, an fp32 cast of it rounding once more (NumPy's own float32 `exp`
+    lies two steps off)."""
+    return np.exp(np.asarray(x, np.float64))
+
+
+@pytest.mark.parametrize(("probe", "rounded", "wrong"), [
+    (ic.tanh_reach, np.tanh, np.float32(np.nan)), (ic.tanh_reach, np.tanh, np.float32(1.5)),
+    (ic.exp2_reach, np.exp2, np.float32(np.nan)), (ic.exp2_reach, np.exp2, np.float32(-1.0)),
+    (ic.exp2_reach, np.exp2, np.float32(np.inf)), (ic.exp_reach, _wide_exp, np.float32(np.nan)),
+    (ic.exp_reach, _wide_exp, np.float32(-1.0)), (ic.exp_reach, _wide_exp, np.float32(np.inf))])
+def test_a_reach_probe_refuses_a_result_no_rounding_gives(probe, rounded, wrong):
+    """A lane's tanh, exp2 or exp whose result at zero is no rounding of it (a quiet NaN, a tanh past 1, a
+    negative exponential, an infinite one where its value at 0 is 1) is refused before its reach is measured
+    (`interval_certificates.tanh_reach`, `exp2_reach`, `exp_reach`), never read as two billion grid steps;
+    the function rounded in fp32 is measured."""
+    def lane(x):
+        return np.where(x == 0, wrong, rounded(x).astype(np.float32))
+
+    assert probe(lambda x: rounded(x).astype(np.float32)) <= 1
+    with pytest.raises(ArithmeticError):
+        probe(lane)
+
+
+def test_an_exp2_reach_measures_a_lane_overflowing_where_its_rounding_does():
+    """Over (128, 129), where 2^x rounded in fp32 is infinite (`op_certificates.exp2_rounded`), an exp2
+    overflowing there is exact, its reach measured over the finite results (none), not refused; one finite
+    there, its last fp32 value, is refused (`interval_certificates.exp2_reach`)."""
+    def overflowing(x):
+        with np.errstate(over="ignore"):
+            return np.exp2(x).astype(np.float32)
+
+    assert ic.exp2_reach(overflowing, low=128.0, high=129.0) == 0
+    with pytest.raises(ArithmeticError):
+        ic.exp2_reach(lambda x: np.full(x.shape, np.finfo(np.float32).max, np.float32), low=128.0,
+                      high=129.0)
+
+
 def test_an_operation_is_its_primitive_and_another_bearing_its_name_is_refused():
     """Check 2 knows an operation by its primitive object: one of another library's or a user's that bears
     the name of JAX's `add`, and here even computes a sum, has no contract and is refused, where a lookup by
@@ -60,7 +118,9 @@ def test_the_lane_flushes_operands_and_results_alike_however_it_compiles(dtype, 
     (jax.lax.mul_p, jnp.multiply, 2), (jax.lax.div_p, jnp.divide, 2), (jax.lax.sqrt_p, jnp.sqrt, 1),
     (jax.lax.rsqrt_p, jax.lax.rsqrt, 1), (jax.lax.log_p, jnp.log, 1), (jax.lax.exp_p, jnp.exp, 1),
     (jax.lax.logistic_p, jax.lax.logistic, 1), (jax.lax.log1p_p, jnp.log1p, 1),
-    (jax.lax.expm1_p, jnp.expm1, 1), (jax.lax.sin_p, jnp.sin, 1), (jax.lax.cos_p, jnp.cos, 1)], ids=_named)
+    (jax.lax.expm1_p, jnp.expm1, 1), (jax.lax.sin_p, jnp.sin, 1), (jax.lax.cos_p, jnp.cos, 1),
+    (jax.lax.log2_p, jax.lax.log2, 1), (jax.lax.tanh_p, jnp.tanh, 1)],
+    ids=_named)
 def test_each_contract_holds_the_lanes_own_operation_and_refuses_a_step_off_it(primitive, fn, operands):
     """The lane's own result of each operation on random float32 operands, subnormal products and
     quotients included, holds its contract at the lane's measured reach; the same result moved past
@@ -507,6 +567,35 @@ def test_a_computation_is_certified_through_its_calls_and_a_primitive_without_a_
         ct.assert_certified(lambda x: jnp.tan(x), lambda seed: (x,), "tangent", seeds=1)
 
 
+def test_a_sum_of_exact_zeros_is_held_exactly_zero():
+    """A sum of exact zeros (as given, before a flushing lane reads them) has no rounding below the normal
+    range on any path: a reduction of [+0, +0] is +0 alone, its underflow slack refused (2^-126 a flushing
+    lane's, 2^-149 a gradual one's, row 13544), -0 too; one of [-0, -0] -0 or +0 (an identity +0 started
+    from or not); a sum of nonzero terms keeps its slack, and a subnormal a flushing lane hands through.
+    Read through the reduction's own contract on this process's lane (`_reduced_sum`)."""
+    def summed(native, terms) -> bool:
+        # Through the reduction's own contract (`_reduced_sum`), on this process's lane.
+        return bool(ct._reduced_sum({"axes": (0,)}, [np.float32(terms)], np.float32(native), oc.FLOAT32))
+
+    plus, minus, mixed = [0.0, 0.0], [-0.0, -0.0], [-0.0, 0.0]
+    for native, terms, held in ((0.0, plus, True), (-0.0, plus, False), (2.0 ** -126, plus, False),
+                                (2.0 ** -149, plus, False), (-0.0, minus, True), (0.0, minus, True),
+                                (2.0 ** -149, minus, False), (0.0, mixed, True), (-0.0, mixed, False)):
+        assert summed(native, terms) == held, (native, terms)
+    assert summed(0.0, [2.0 ** -126, -2.0 ** -126])
+    # A subnormal term a flushing lane reads as zero but hands through unread keeps the slack.
+    assert summed(2.0 ** -140, [2.0 ** -140])
+
+
+def test_check2_refuses_a_run_of_no_seeds():
+    """`assert_certified` over no seeds checks nothing and is refused (row 13546), however uncertifiable
+    the function: the tangent the run-wide control already refuses at one seed."""
+    x = np.float32(np.linspace(0.1, 3, 32))
+    for seeds in (0, -1):
+        with pytest.raises(ValueError):
+            ct.assert_certified(lambda x: jnp.tan(x), lambda seed: (x,), "tangent", seeds=seeds)
+
+
 def test_an_equation_whose_result_nothing_reads_is_held_too():
     """Check 2 holds every equation the program executes: a primitive without a contract whose result the
     output never reads (a tangent dropped before the return, inside a call too) is still a finding."""
@@ -650,6 +739,94 @@ def test_moves_keep_their_bits_and_integer_operations_wrap():
         assert ct.certified(fn, ints)[1] == [], fn
 
 
+@pytest.mark.parametrize("dtype", [ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e8m0fnu])
+@pytest.mark.parametrize("raw", [False, True], ids=["fp8-first", "bytes-first"])
+def test_fp8_storage_bitcasts_and_widening_preserve_every_code_without_admitting_arithmetic(raw, dtype):
+    codes = np.arange(256, dtype=np.uint8)
+    stored = codes.view(dtype)
+    start, middle, returned = (codes, dtype, jnp.uint8) if raw else (stored, jnp.uint8, dtype)
+
+    def viewed(value):
+        other = jax.lax.bitcast_convert_type(value, middle)
+        return other, jax.lax.bitcast_convert_type(other, returned)
+
+    (other, repeat), findings = ct.certified(viewed, start)
+    assert not findings, findings
+    np.testing.assert_array_equal(np.asarray(other).view(np.uint8), codes)
+    np.testing.assert_array_equal(np.asarray(repeat).view(np.uint8), codes)
+    widened, findings = ct.certified(lambda value: value.astype(jnp.float32), stored)
+    if dtype is ml_dtypes.float8_e8m0fnu:
+        assert findings and all(f"no format for {np.dtype(dtype)}" in finding for finding in findings)
+        return
+    # An E4M3 code's widening is exact: every value and both zeros as the host decodes it, a NaN a NaN.
+    assert not findings, findings
+    host = stored.astype(np.float32)
+    np.testing.assert_array_equal(widened, host)
+    np.testing.assert_array_equal(np.signbit(widened)[~np.isnan(host)], np.signbit(host)[~np.isnan(host)])
+    _, findings = ct.certified(lambda value: value + value, stored)
+    assert findings and all(f"no format for {np.dtype(dtype)}" in finding for finding in findings)
+
+
+@pytest.mark.parametrize("operands", [
+    np.arange(256, dtype=np.uint8), np.arange(256, dtype=np.uint8).view(np.int8),
+    np.asarray([-2 ** 31, -1, 0, 1, 2 ** 31 - 1], np.int32),
+], ids=["u8", "s8", "s32"])
+def test_population_count_counts_the_words_at_their_own_width(operands):
+    mask = (1 << (operands.dtype.itemsize * 8)) - 1
+    expected = [(int(value) & mask).bit_count() for value in operands]
+    result, findings = ct.certified(jax.lax.population_count, operands)
+    assert not findings, findings
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_half_widening_and_barrier_keep_all_codes_at_their_conversion_boundary():
+    codes = np.arange(65536, dtype=np.uint16)
+    half = codes.view(np.float16)
+    nan = np.isnan(half)
+    with np.errstate(invalid="ignore"):
+        expected = half.astype(np.float32).view(np.uint32)
+    bits = codes[nan].astype(np.uint32)
+    # The bind widens every payload bit; compiled CPU execution quiets signaling NaNs.
+    expected[nan] = ((bits & 0x8000) << 16) | 0x7f800000 | ((bits & 0x3ff) << 13)
+
+    def widen(value):
+        return jax.lax.convert_element_type(value, jnp.float32)
+
+    value, findings = ct.certified(widen, half)
+    assert not findings, findings
+    np.testing.assert_array_equal(np.asarray(widen(half)).view(np.uint32), expected)
+    expected[nan] |= np.uint32(0x400000)
+    np.testing.assert_array_equal(np.asarray(value).view(np.uint32), expected)
+    np.testing.assert_array_equal(np.asarray(jax.jit(widen)(half)).view(np.uint32), expected)
+    stored, findings = ct.certified(jax.lax.optimization_barrier, half)
+    assert not findings, findings
+    np.testing.assert_array_equal(np.asarray(stored).view(np.uint16), codes)
+
+
+def test_half_narrowing_holds_midpoints_and_both_fp32_neighbours():
+    low = np.arange(0x7c00, dtype=np.uint16)
+    high = low + np.uint16(1)
+    a = low.view(np.float16).astype(np.float32)
+    b = high[:-1].view(np.float16).astype(np.float32)
+    ties = np.concatenate(((a[:-1] + b) * np.float32(0.5), np.float32([65520])))
+    below = np.nextafter(ties, np.float32(-np.inf))
+    above = np.nextafter(ties, np.float32(np.inf))
+    values = np.concatenate((below, ties, above))
+    expected = np.concatenate((low, np.where(low & 1, high, low), high))
+    values = np.concatenate((values, -values))
+    expected = np.concatenate((expected, expected | np.uint16(0x8000)))
+    result, findings = ct.certified(lambda value: value.astype(jnp.float16), values)
+    assert not findings, findings
+    np.testing.assert_array_equal(np.asarray(result).view(np.uint16), expected)
+
+
+@pytest.mark.parametrize("operation", [jax.lax.add, jax.lax.mul])
+def test_a_half_cast_and_storage_certificate_does_not_admit_half_arithmetic(operation):
+    half = np.float16([1.5, -2.25])
+    _, findings = ct.certified(operation, half, half)
+    assert findings and all("no format for float16" in finding for finding in findings)
+
+
 def test_an_integer_division_is_held_at_every_64_bit_magnitude():
     """An integer division truncates toward zero and wraps to its width, and its remainder takes the
     dividend's sign: int64's least value, -2^63, over 3 is -3074457345618258602, over -1 itself, uint64's
@@ -750,11 +927,18 @@ def _off_by_one_element(result):
       np.float32(-np.arange(9).reshape(3, 3))]),
     (jax.lax.scatter_p, lambda a, i, u: a.at[i[:, 0]].set(u),
      [np.zeros((4, 2), bool), np.int32([[3], [1]]), np.ones((2, 2), bool)]),
+    (jax.lax.ceil_p, jnp.ceil, [np.float32([-0.5, 0.5, 2.0, -2.25, 1e10, -0.0, np.inf])]),
+    (jax.lax.clz_p, jax.lax.clz, [np.int32([0, 1, -1, 2 ** 30, 255])]),
+    (jax.lax.argmax_p, lambda a: jnp.argmax(a, axis=1),
+     [np.float32([[1, 3, 3, 2], [-0.0, 0.0, -1, -2], [-np.inf, -np.inf, -np.inf, -np.inf]])]),
+    (jax.lax.dynamic_update_slice_p, lambda a, u, i: jax.lax.dynamic_update_slice(a, u, (i, 1)),
+     [np.float32(np.arange(12).reshape(4, 3)), np.float32(-np.ones((2, 2))), np.int32(3)]),
 ], ids=["pad", "iota", "gather", "gather clipped", "gather filled", "gather batched", "gather clipped bf16",
         "gather bf16", "stack", "barrier", "rev", "split", "name", "dynamic slice clamped", "sort",
         "sort keyed", "sort keyed zeros and nans", "top_k", "unstack",
         "tile", "stop_gradient", "xor", "shift", "rem", "rem float", "sign", "sign int", "round even",
-        "round away", "reduce to bf16", "reduce to e4m3", "scatter", "scatter bool"])
+        "round away", "reduce to bf16", "reduce to e4m3", "scatter", "scatter bool", "ceil", "clz",
+        "argmax", "dynamic update slice clamped"])
 def test_each_move_holds_its_own_result_and_refuses_one_element_off_it(primitive, fn, operands):
     """Every move check 2 certifies by a numpy oracle of XLA's semantics (`CONTRACTS`), padding with
     interior and negative edges, an iota, a gather in each mode and batched, a stack, an optimization
@@ -777,6 +961,93 @@ def test_each_move_holds_its_own_result_and_refuses_one_element_off_it(primitive
                     else given)
         assert np.all(contract(params, operands, native, None)), primitive
         assert not np.all(contract(params, operands, _off_by_one_element(native), None)), primitive
+
+
+def test_one_minus_square_is_held_as_its_lowered_product_and_a_value_past_its_roundings_breaks_it():
+    """lax.one_minus_square (tanh's derivative) certifies as the program JAX lowers it to, (1 + x)(1 - x):
+    the lane's own result within its three roundings of the exact 1 - x², its overflow past fp32's range,
+    its NaN and its infinities as that program makes them, and at x = ±1 its exact +0; a result four steps
+    off is refused, as are a -0 or a subnormal at x = ±1 and a zero at either one's inner neighbour (row
+    13502)."""
+    # Past fp32's range the product overflows (2^64 and 2^100 to -inf) where 1 - x² itself is finite; just
+    # below 2^64 its rounded factors' product, 2^128 - 2^105 + 2^80, is finite and so is its result.
+    below = np.nextafter(np.float32(2.0 ** 64), np.float32(0))
+    values = np.float32([0.0, 0.5, -0.999, 1.0, 3.0, 1e-20, 2.0 ** -70, np.inf, np.nan, 1.8e19, 2.0 ** 64,
+                         2.0 ** 100, below])
+    assert ct.certified(jax.lax.one_minus_square, values)[1] == []
+    native = np.asarray(jax.lax.one_minus_square(values))
+    contract = ct.CONTRACTS[jax.lax.one_minus_square_p]
+    assert np.all(contract({}, [values], native, oc.FLOAT32))
+    stepped = native.copy()
+    for _ in range(4):
+        stepped[1] = np.nextafter(stepped[1], np.float32(np.inf))
+    assert list(np.flatnonzero(~contract({}, [values], stepped, oc.FLOAT32))) == [1]
+    # An infinity where the product is finite, and a finite value where it overflows, are refused.
+    mutant = native.copy()
+    mutant[-1], mutant[-2] = -np.inf, np.float32(-3e38)
+    assert list(np.flatnonzero(~contract({}, [values], mutant, oc.FLOAT32))) == [len(values) - 2,
+                                                                                 len(values) - 1]
+    # At x = ±1 a factor is exactly zero and so is the product, +0, which no rounding moves.
+    inside = np.nextafter(np.float32(1), np.float32(0))
+    ends = np.float32([1.0, -1.0, inside, -inside])
+    native = np.asarray(jax.lax.one_minus_square(ends))
+    assert np.all(contract({}, [ends], native, oc.FLOAT32)) and not np.signbit(native[:2]).any()
+    for wrong in (np.float32(-0.0), np.float32(1e-45)):
+        mutant = native.copy()
+        mutant[:2] = wrong
+        assert list(np.flatnonzero(~contract({}, [ends], mutant, oc.FLOAT32))) == [0, 1]
+    mutant = native.copy()
+    mutant[2:] = 0.0
+    assert list(np.flatnonzero(~contract({}, [ends], mutant, oc.FLOAT32))) == [2, 3]
+
+
+def test_clz_holds_a_scalar_as_an_array():
+    """lax.clz's contract holds a rank-zero operand's leading zeros, and refuses one off."""
+    contract = ct.CONTRACTS[jax.lax.clz_p]
+    assert ct.certified(jax.lax.clz, np.int32(5))[1] == []
+    assert contract({}, [np.int32(5)], np.int32(29), None)
+    assert not contract({}, [np.int32(5)], np.int32(28), None)
+
+
+def test_an_arg_extremum_takes_a_nan_where_its_row_holds_one_and_its_first_extreme_elsewhere():
+    """argmax and argmin certify as XLA's reduction finds them: a row holding a NaN at the index of one of
+    its NaNs, any other at the first index of its extreme, -0 and +0 alike; an index of a number in a row
+    holding a NaN, or a later tie's, is refused."""
+    rows = np.float32([[1, np.nan, 3, np.nan], [2, 2, 1, 0], [0.0, -0.0, 1, 1]])
+    for fn in (lambda a: jnp.argmax(a, axis=1), lambda a: jnp.argmin(a, axis=1)):
+        assert ct.certified(fn, rows)[1] == []
+    params, given, (native,) = _first_equation(lambda a: jnp.argmax(a, axis=1), [rows], jax.lax.argmax_p)
+    contract = ct.CONTRACTS[jax.lax.argmax_p]
+    assert np.all(contract(params, given, np.asarray(native), None))
+    assert not np.any(contract(params, given, np.int32([2, 1, 3]), None))
+
+
+@pytest.mark.parametrize("fn, primitive", [(lambda a, i, u: a.at[i[:, 0]].min(u), jax.lax.scatter_min_p),
+                                           (lambda a, i, u: a.at[i[:, 0]].max(u), jax.lax.scatter_max_p)],
+                         ids=["min", "max"])
+def test_a_scatter_extremum_folds_its_updates_by_the_lanes_order_of_zeros_and_nan(fn, primitive):
+    """A scatter-min or scatter-max certifies as each element folded with every update landing on it by the
+    lane's own min or max: two updates of one element, a zero of each sign, a NaN in the operand and in an
+    update; an element left at its operand's value past its updates, or a number where a NaN propagates, is
+    refused."""
+    # The last elements no update lands on, a subnormal and a NaN of its own payload: moved as they are,
+    # whether the lane flushes or not.
+    payload = np.uint32(0x7FC00123).view(np.float32)
+    operands = [np.float32([1, 0.0, np.nan, 5, 1e-40, payload]), np.int32([[0], [1], [2], [0], [3]]),
+                np.float32([2, -0.0, 3, -1, np.nan])]
+    assert ct.certified(fn, *operands)[1] == []
+    params, given, (native,) = _first_equation(fn, operands, primitive)
+    contract = ct.CONTRACTS[primitive]
+    native = np.asarray(native)
+    assert np.all(contract(params, given, native, oc.FLOAT32))
+    wrong = native.copy()
+    wrong[0], wrong[3], wrong[5] = 1.0, 5.0, np.uint32(0x7FC00456).view(np.float32)
+    assert list(contract(params, given, wrong, oc.FLOAT32)) == [False, True, True, False, True, False]
+    # A rank-zero scatter: a scalar operand, an empty index vector, every update landing on it.
+    numbers = jax.lax.ScatterDimensionNumbers((), (), ())
+    scattered = (jax.lax.scatter_min if primitive is jax.lax.scatter_min_p else jax.lax.scatter_max)
+    assert ct.certified(lambda a, u: scattered(a, np.zeros((0,), np.int32), u, numbers),
+                        np.float32(1.5), np.float32(-2.0))[1] == []
 
 
 def test_a_move_of_keys_holds_their_data_and_a_word_off_breaks_it():
@@ -1451,10 +1722,10 @@ def test_the_recurrence_step_witness_holds_values_passed_in_parts_and_refuses_th
 def test_the_recurrence_step_witness_holds_the_fast_backward(form):
     """The step witness (row 2084 (e)) of the fast backward in one of its forms
     (`rw.assert_backward_form_witnessed`): every record each of its launches keeps, for a call of three
-    chunks, inside its step's enclosure. A form a cell, each under the group target (together 179 s, row
+    chunks, inside its step's enclosure; a form the template stops training on the interpreted target fails,
+    never skips (`rw.UNTRAINED`, row 13550). A form a cell, each under the group target (together 179 s, row
     5543)."""
-    if not rw.assert_backward_form_witnessed(rw.interpreted_lane(), form):
-        pytest.skip(f"the template trains no {form} call on this device")
+    rw.assert_backward_form_witnessed(rw.interpreted_lane(), form)
 
 
 @INTERPRETS

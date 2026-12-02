@@ -39,7 +39,7 @@ from dew.nn.memory import Gate, InContextMemory, MLPMemory
 from dew.nn.mixer_base import MixerRefused
 from dew.nn.mixers import AttentionMixer, MixerBase, MixerContext
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-from dew.nn.residuals import MLP_RESIDUALS
+from dew.nn.residuals import MLP_RESIDUALS, Residual
 from dew.optim import Muon
 from dew.registry import mixers, models
 
@@ -284,8 +284,8 @@ the packed row as its Dew arm, on armada, ledger 2828): compared with themselves
 and C biases' and norms' gradients within 512."""
 
 
-SHARDED = {"gated_delta_net", "kimi_delta_attention", "kpool_sparse_attention", "mamba", "mamba2", "mamba3",
-           "memory"}
+SHARDED = {"deepseek_v4", "gated_delta_net", "kimi_delta_attention", "kpool_sparse_attention", "mamba",
+           "mamba2", "mamba3", "memory"}
 """The kinds whose packed rows' draws run as armada's map tasks (`check1_shards`), each a test of its own."""
 
 
@@ -293,6 +293,14 @@ SHARDED = {"gated_delta_net", "kimi_delta_attention", "kpool_sparse_attention", 
 def test_a_packed_row_computes_what_its_documents_compute_alone(kind):
     """`assert_packs_as_alone` over every mixer in the registry but the sharded ones (`SHARDED`)."""
     assert_packs_as_alone(kind)
+
+
+@pytest.mark.check1_shards(seeds=256, per_task=64)
+def test_a_packed_row_of_deepseek_v4_computes_what_its_documents_compute_alone():
+    """`assert_packs_as_alone` over DeepSeek V4's attention, whose 256 seeds took 134 s in train 1460's CI
+    (main a10579a29) and 83 s alone cold on armada, 60 s of it the draws' arms and truth computing: CI draws
+    them in map tasks of 64 (row 14100)."""
+    assert_packs_as_alone("deepseek_v4")
 
 
 @pytest.mark.check1_shards(seeds=512, per_task=128)
@@ -793,16 +801,25 @@ def test_a_mixers_refusal_names_its_kind_and_entries_across_a_process_boundary()
 
 def test_a_cross_attention_feed_forward_keeps_its_rungs_where_the_trunk_has_none():
     """A decoder with no trunk MLP, Mamba-2's layout, marks its gated cross-attention's feed-forward
-    (`marked_residuals`): 'minimal', which keeps that MLP's projections, climbs on to 'full', which
-    recomputes them, whether it starts there or a record restores it."""
+    (`marked_residuals`), and its climb from 'minimal', restored from its record, recomputes that
+    feed-forward's outputs by degrees: it keeps all three of its projections' outputs, then its down
+    projection's alone, recomputing its gate and up projections, then none of them, the ladder's top. A
+    record of a rung an earlier ladder climbed to that keeps none of them is the top too."""
     fields, overrides = KIND_FIELDS["mamba2"]
     model = tiny(mixer=mixers.build("mamba2", **fields), max_seq_len=64, mlp_features=0,
                  cross_attention=CrossAttention(layer_ids=(0,), context_length=4, context_features=16,
                                                 intermediate_size=32), **overrides)
-    assert set(MLP_RESIDUALS) <= model.marked_residuals()
-    minimal = model.restore_recompute(model.clone(remat="minimal").recompute_record())
-    climbed = minimal.recompute_more()
-    assert climbed is not None and climbed.recompute_record() == "full"
+    outputs = frozenset(MLP_RESIDUALS)
+    assert outputs <= model.marked_residuals()
+    climbed = [model.restore_recompute(model.clone(remat="minimal").recompute_record())]
+    while (stronger := climbed[-1].recompute_more()) is not None:
+        climbed.append(stronger)
+    kept = [frozenset(rung.remat.save) & outputs for rung in climbed]
+    assert kept == [outputs, {Residual.DOWN_PROJ}, frozenset()], kept
+    # A record of the rung an earlier ladder climbed to ('save_dot_except_mlp', `RETIRED_RUNGS`), which keeps
+    # none of them, restores as itself and climbs no further: 'full' keeps what it keeps.
+    retired = model.restore_recompute("save_dot_except_mlp")
+    assert frozenset(retired.remat.save) & outputs == frozenset() and retired.recompute_more() is None
 
 
 def one_tap(kind):

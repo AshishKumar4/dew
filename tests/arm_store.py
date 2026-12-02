@@ -1,5 +1,5 @@
 """A check-1 site's arms compiled ahead into a store of programs (`truths_ahead.CompiledTruths`, a GPU tier's
-prepare) and run from it (`_stored_arms`): each arm's program traced as its run traces it and compiled as the
+prepare) and run from it (`_routed_arms`): each arm's program traced as its run traces it and compiled as the
 gate compiles it (`arm_forms._compiled`), its references' twins as written (`arm_forms._written_twin`) held
 apart."""
 
@@ -19,6 +19,7 @@ from arm_forms import (
     _declared,
     _given,
     _holds_program,
+    _LibraryChecked,
     _own_function,
     _refuse_numpy_arms,
     _RunToRun,
@@ -33,7 +34,7 @@ from float64_terms import POWER, evaluated, evaluated_on, static, traced
 from reference_error import _of_float64, _site, _SiteTerms, _sizing_seeds, _truth_program
 from store_wire import COMPILED
 from tier_wire import stop_past_cap
-from truths_ahead import AT_RUN, CompiledTruths, arm_role, named
+from truths_ahead import AT_RUN, CompiledTruths, arm_role, library_call, named
 
 from dew.parity_stages import staged_units
 
@@ -145,6 +146,7 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
     programs: dict = {}
     held: dict = {}
     unlowered: dict[str, str] = {}
+    by_role: dict[str, tuple[set, set]] = {}
     # The arithmetic arms run in on the store's devices (`summed_as_run`, read where the store places its
     # calls: a GPU's own on a target's compile-only GPU, whatever the host the prepare runs on).
     with store.tracing(), summed_as_run():
@@ -161,22 +163,44 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
                 continue
             programs.update(arm_programs)
             held.update(arm_held)
+            by_role[role] = (set(arm_programs), set(arm_held))
     compiled = _arm_compile(compile, as_written(store.device().platform) if written else None)
-    for role, why in unlowered.items():
-        with summed_as_run():
-            store.compile_site(_unlowered_arm(armed(label, written), role), {}, {}, compiled=compiled,
-                               arms=True, at_run=why)
     if programs:
         from dew.nn.kernels.templates import report
 
         with summed_as_run():
-            try:
-                store.compile_site(armed(label, written), programs, held, compiled=compiled, arms=True)
-            except report.CompiledOnDevice as refused:
-                # Check 1 measures the arms as their GPU compiles them, a choice no compile without it
-                # holds: every arm of the site compiles in its run, as the prepare states (`_stored_arm`).
-                store.compile_site(armed(label, written), programs, held, compiled=compiled, arms=True,
-                                   at_run=str(refused))
+            at_run = None
+            while programs:
+                try:
+                    store.compile_site(armed(label, written), programs, held, compiled=compiled, arms=True,
+                                       at_run=at_run)
+                except report.CompiledOnDevice as refused:
+                    # Check 1 measures the arms as their GPU compiles them, a choice no compile without it
+                    # holds: every arm of the site compiles in its run, as the prepare states (`_stored_arm`),
+                    # their memory read offline as they lower, a refused one's dropped as below.
+                    if at_run is not None:
+                        raise
+                    at_run = str(refused)
+                    continue
+                except Unlowerable as refused:
+                    # A kernel staged for its run alone (`attention.unlowered_launch`: an arm whose trace
+                    # holds it, refused as it lowers): that arm compiles in its run, the others ahead.
+                    role = next((role for role, (names, _) in by_role.items() if refused.program in names),
+                                None)
+                    if role is None:
+                        raise
+                    unlowered[role] = str(refused)
+                    names, kept = by_role.pop(role)
+                    for name in names:
+                        programs.pop(name, None)
+                    for name in kept:
+                        held.pop(name, None)
+                    continue
+                break
+    for role, why in unlowered.items():
+        with summed_as_run():
+            store.compile_site(_unlowered_arm(armed(label, written), role), {}, {}, compiled=compiled,
+                               arms=True, at_run=why)
 
 
 def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference: bool,
@@ -200,6 +224,8 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
         return _arm_program(programs, held, role, fn.fn, jax.tree.map(lambda leaf: leaf[0], inputs),
                             reference=reference, written=written)
     own = own_options(fn) if written else None
+    # Its library's call, its twin's too (`truths_ahead.library_arm`), read before a twin's own function.
+    call = library_call(fn)
     fn = _own_function(fn) if written else fn
     name = named(role, inputs)
     traced_fn = unrewritten(fn) if reference and not _declared(fn) else fn
@@ -215,7 +241,7 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
         with generation.routes() as reported, tuning.seen() as launched:
             out = traced_fn.trace(*inputs).out_info
         held[name] = {"constants": [], "tree": jax.tree.structure(out), "routes": list(reported),
-                      "launches": launched.held()}
+                      "launches": launched.held(), "library_call": call}
         programs[name] = (Whole(traced_fn, held[name]), [*map(jax.typeof, leaves)])
         return out
     with generation.routes() as reported, tuning.seen() as launched:
@@ -241,7 +267,7 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
     # The routes its trace reported and the launches it took, which its run, calling the program and tracing
     # none, reports at each call (`truths_ahead.CompiledTruths.ran`), until a lowering of it takes its own
     # (`again`).
-    held_now = {"routes": list(reported), "launches": launched.held()}
+    held_now = {"routes": list(reported), "launches": launched.held(), "library_call": call}
     _hold(programs, held, name, closed, jax.tree.structure(shapes), inputs, again)
     with_own_options(programs[name][0], own)
     held[name].update(held_now)
@@ -289,15 +315,25 @@ def _hold(programs: dict, held: dict, name: str, closed, tree, inputs, again: Ca
     held[name] = {"constants": [*map(np.asarray, closed.consts)], "tree": tree}
 
 
-def _stored_arms(store: CompiledTruths, label: str, dew_fn, reference_fn, also: Mapping, compiled: tuple):
-    """A site's arms as compiled (`arm_forms._arms_with`'s `compiled`) whose every call is its draw's program
-    its prepare compiled into `store` (`_ahead_arm`), each named as its prepare named it, before any call of
-    it (`_compile_arms`); one no statement holds runs unprepared, named, and one that holds no program as it
-    is: the run's verdict's and a qualification run's sizing's (`reference_error._qualified`) alike."""
-    return (_stored_arm(store, label, dew_fn, compiled[0], "dew"),
-            _stored_arm(store, label, reference_fn, compiled[1], "reference"),
-            [_stored_arm(store, label, fn, arm, f"further {name}")
+def _routed_arms(store: CompiledTruths | None, label: str, dew_fn, reference_fn, also: Mapping,
+                 compiled: tuple):
+    """A site's arms as compiled (`arm_forms._arms_with`'s `compiled`), each as its run calls it
+    (`_routed_arm`): the run's verdict's and a qualification run's sizing's (`reference_error._qualified`)
+    alike."""
+    return (_routed_arm(store, label, dew_fn, compiled[0], "dew"),
+            _routed_arm(store, label, reference_fn, compiled[1], "reference"),
+            [_routed_arm(store, label, fn, arm, f"further {name}")
              for (name, fn), arm in zip(also.items(), compiled[2], strict=True)])
+
+
+def _routed_arm(store: CompiledTruths | None, label: str, given_fn, arm, role: str, *, written: bool = False):
+    """A site's arm `role` as its run calls it, the one route of every arm of a site's (Dew's, its
+    references', their twins as written, a library's): with `store`, a store its prepare reached the site in,
+    each call its draw's program its prepare compiled (`_stored_arm`); with none (no store, or a prepare that
+    did not reach the site), its run's own compile, a library arm held to its call (`_library_checked`)."""
+    if store is None:
+        return _library_checked(arm, given_fn, f"{label}: its {role} arm")
+    return _stored_arm(store, label, given_fn, arm, role, written=written)
 
 
 def _stored_arm(store: CompiledTruths, label: str, given_fn, arm, role: str, *, written: bool = False):
@@ -305,38 +341,60 @@ def _stored_arm(store: CompiledTruths, label: str, given_fn, arm, role: str, *, 
     draw's program its prepare compiled into `store` (`_ahead_arm`), named as its prepare named it; one no
     statement holds, or whose site's arms its prepare did not finish (its truths written, a failure before
     its arms': a flow's cell its prepare deferred, `gpu_flow.run_cells`), runs unprepared, named, and one
-    that holds no program as it is (`_stored_arms`). One of a site its prepare wrote at run (`at_run`, before
+    that holds no program as it is (`_routed_arms`). One of a site its prepare wrote at run (`at_run`, before
     `holds`) runs as given, compiled on its GPU, named (`truths_ahead.AT_RUN`), nothing unprepared. A twin
     compiled as written (`written`) is held apart from the arms compiled alike (`armed`)."""
     if not _holds_program(given_fn):
         return arm
     named_role = arm_role(role, given_fn, label)
     if named_role is None:
-        store.unprepared(f"{label}: its {role} arm has no statement of what it computes")
-        return arm
+        store.unprepared(f"{label}: its {role} arm has no statement of what it computes",
+                         site=f"{label} [{role}]")
+        return _library_checked(arm, given_fn, f"{label}: its {role} arm")
     at_run = store.at_run(_unlowered_arm(armed(label, written), named_role)) or store.at_run(
         armed(label, written))
     if at_run is not None:
         # Compiled on its GPU in the run, as its prepare stated (`_compile_arms`).
-        store.unprepared(f"{label}: its {role} arm: {at_run}", AT_RUN)
-        return arm
+        store.unprepared(f"{label}: its {role} arm: {at_run}", AT_RUN, site=f"{label} [{role}]")
+        return _library_checked(arm, given_fn, f"{label}: its {role} arm")
     if not store.holds(armed(label, written)):
         store.unprepared(f"{label}: its {role} arm ran unprepared: its prepare wrote the site's truths and "
-                         "compiled none of its arms")
-        return arm
+                         "compiled none of its arms", site=f"{label} [{role}]")
+        return _library_checked(arm, given_fn, f"{label}: its {role} arm")
     return _ahead_arm(given_fn, arm, functools.partial(store.ran, armed(label, written)), named_role)
+
+
+def _library_checked(arm, given_fn, label: str):
+    """`arm`, a site's arm its run compiles (none prepared: no store, a site its prepare did not reach, an
+    unnamed or at-run arm), held to its library's call where `given_fn`'s program (`_adapted`) is a library
+    arm (`truths_ahead.library_arm`): checked on the executable it runs (`arm_forms._LibraryChecked`) where
+    that runs on the platform that makes the call (row 14096, train 1472's review); `arm` as it is
+    otherwise."""
+    def checked(given, compiled):
+        mark = library_call(given)
+        return compiled if mark is None else _LibraryChecked(compiled, mark, label)
+
+    return _adapted(given_fn, arm, checked)
+
+
+def _adapted(given, compiled, leaf: Callable):
+    """A site's arm (`given`, as the site passed it; `compiled`, as the gate runs it) with `leaf(given,
+    compiled)` in place of the program it holds, within a run-to-run declaration and a window loop, which
+    keep their meaning: the one walk of the arm's adapters, for its prepared calls (`_ahead_arm`) and its
+    run's checks (`_library_checked`) alike."""
+    if isinstance(given, _RunToRun):
+        return _RunToRun(_adapted(given.fn, compiled.fn, leaf), given.why)
+    if isinstance(given, _Windowed):
+        return _Windowed(_adapted(given.fn, compiled.fn, leaf))
+    return leaf(given, compiled)
 
 
 def _ahead_arm(given, compiled, call: Callable, role: str):
     """A site's arm (`given`, as the site passed it) whose programs a store compiled ahead (`_compile_arms`),
     as the gate runs it (`compiled`, `arm_forms._compiled`'s): each plain program's call its draw's executable
     (`call(role, inputs)`, `truths_ahead.CompiledTruths.ran`), within a run-to-run declaration and a window
-    loop (an arm that holds a program, `_holds_program`)."""
-    if isinstance(given, _RunToRun):
-        return _RunToRun(_ahead_arm(given.fn, compiled.fn, call, role), given.why)
-    if isinstance(given, _Windowed):
-        return _Windowed(_ahead_arm(given.fn, compiled.fn, call, role))
-    return _Ahead(compiled, functools.partial(call, role))
+    loop (an arm that holds a program, `_holds_program`, `_adapted`)."""
+    return _adapted(given, compiled, lambda _, leaf: _Ahead(leaf, functools.partial(call, role)))
 
 
 class _Ahead:
@@ -464,7 +522,7 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
                 # (row 8576).
                 store.compile_site(label, programs, held, at_run=str(refused))
         # A qualification run sizes a plain site first (`_qualified`), on its sizing draws through its arms.
-        sizing = _sizing_seeds(reference_fn) if os.environ.get(QUALIFY) and plain else range(0)
+        sizing = _sizing_seeds(dew_fn, reference_fn) if os.environ.get(QUALIFY) and plain else range(0)
         compile = _compile_for(dew_fn, reference_fn)
         # A library arm (`library_fn`) one of them, run on Dew's own inputs as a further reference is (row
         # 8468).
@@ -485,7 +543,7 @@ def stored_call(fn: Callable, label: str, inputs, *, host: bool, unprepared: Cal
     store = COMPILED.get()
     role = arm_role("dew", fn, label)
     if role is None:
-        store.unprepared(f"{label}: its arm has no statement of what it computes")
+        store.unprepared(f"{label}: its arm has no statement of what it computes", site=f"{label} [dew]")
         return unprepared(*inputs)
     # Its placement is its program's too: a host's arm and a device's of one function are two programs.
     role = f"{role} on the host" if host else role
@@ -505,6 +563,6 @@ def stored_call(fn: Callable, label: str, inputs, *, host: bool, unprepared: Cal
         store.arms[armed(label)] = (name, shapes, held[name]["launches"])
         return store.arm_again(armed(label), name)
     if not store.holds(armed(label)):
-        store.unprepared(f"{label}: its prepare did not reach this arm")
+        store.unprepared(f"{label}: its prepare did not reach this arm", site=f"{label} [{role}]")
         return unprepared(*inputs)
     return store.ran(armed(label), role, inputs)

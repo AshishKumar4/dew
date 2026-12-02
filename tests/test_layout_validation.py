@@ -11,6 +11,7 @@ shares as a GPU does, where XLA:CPU sums it whole.
 """
 
 
+import math
 from collections.abc import Sequence
 
 import jax
@@ -117,7 +118,7 @@ def test_a_validated_fine_tune_is_placed_and_held_as_its_report_said(case):
                            val=None, records=None, batch=BATCH), steps=2 * accumulation)
     # The state as the step holds it (`Trainer.staged`): a one-stage scan's runs stacked, which fit returns
     # on their stored layers.
-    state = run.staged(state)
+    state = run._as_step(state)
 
     leaves = jax.tree_util.tree_flatten_with_path(state)[0]
     held = dict.fromkeys(run.device_mesh.device_ids.ravel().tolist(), 0)
@@ -240,7 +241,50 @@ def test_cpu_devices_standing_in_for_gpus_hold_a_layout_to_the_memory_stated_for
     assert device_memory(cpus[0]) == {}
 
 
-def test_a_gpu_step_over_fsdp_combines_its_parameter_gathers_a_layer_at_a_time():
+def decision_step(backbone, scan: str) -> list:
+    """The collectives of a decision model's fit step over `backbone`, its layers `scan` (`layer_scan`),
+    compiled for two compile-only H100s splitting its state over fsdp as a trainer's step traces it
+    (`tracing`: the layout and the axes the objective's modules declare, `Objective.parameter_axes`), each
+    as its optimized module holds it (`hlo_instructions`)."""
+    from decision_support import decision_rows
+
+    from dew.data.dataset import DataPartition
+    from dew.data.text import ByteTokenizer
+    from dew.decision import Choice, DecisionObjective, Example, Specials
+    from dew.decision.layout import SegmentLayout
+    from dew.nn.kernels import generation
+    from dew.nn.sharding import boxed, tracing
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+
+    team = Choice("Which team?", ["billing", "technical"])
+    examples = [Example(text, {"team": team}, {"team": label})
+                for text, label in (("charged twice", 0), ("site down", 1))] * 2
+    objective = DecisionObjective(
+        backbone, tokenizer=ByteTokenizer(), specials=Specials(None, 10, 0, "\x00", 255),
+        layout=SegmentLayout.state_first_row(max_len=32, head_max_len=24, option_tokens=6))
+    rows = next(decision_rows(examples, 2, objective=objective.data()).train(DataPartition()))
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 40 * 2**30))
+    layout = Layout(min_shard=TINY_SHARD)
+    # Placed by the axes the objective's modules declare, as a trainer places its state (`Trainer._declared`).
+    with generation.chosen(layer_scan=scan), boxed(objective.parameter_axes):
+        variables = objective.drawn_shapes()
+        shardings = layout.shardings(mesh, variables)
+        placed = placed_shapes(variables, shardings)
+        split = NamedSharding(mesh, P(layout.validate(mesh, placed).batch_axes))
+    batch = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), np.asarray(leaf).dtype,
+                                                           sharding=split), rows)
+    with (assumed("sm90"), generation.chosen(layer_scan=scan), jax.set_mesh(mesh),
+          tracing(layout, layout.axis_rules, None, {}, boxed(objective.parameter_axes))):
+        options = step_compiler_options(objective, 2 * 32, frozen=False, devices=mesh.size)
+        compiled = jax.jit(adam_step(objective, optax.adam(1e-3)), out_shardings=shardings["params"]).trace(
+            placed, batch).lower().compile(compiler_options=options)
+    return [instruction for instruction in hlo_instructions(compiled).values()
+            if collective(instruction.op) is not None and not instruction.op.endswith("-start")]
+
+
+@pytest.mark.parametrize("scan", ["scanned", "plain"])
+def test_a_gpu_step_over_fsdp_combines_its_parameter_gathers_a_layer_at_a_time(scan):
     """A step over fsdp 2 on compile-only H100s, a six-layer hybrid decoder repeating a three-layer period
     (two sliding-window layers and a full-attention one, 4.2M parameters each computed in bf16 over fp32),
     under the step's options (`step_compiler_options`, its gathers combined up to its largest layer's
@@ -248,7 +292,17 @@ def test_a_gpu_step_over_fsdp_combines_its_parameter_gathers_a_layer_at_a_time()
     layer's bytes (a whole MiB over them), where the 1 GiB of the collective options alone combines a
     period's layers past it (IG-SCALING-2XH100: 4.7 of Qwen3.5-4B's layers a gather, 5 GiB more held).
     Like layers under a scan hold only one layer inside the loop body, so even 1 GiB gathers a layer at a
-    time; a periodic run puts its period's layers in one body, where the threshold still caps them."""
+    time; a periodic run puts its period's layers in one body, where the threshold still caps them.
+
+    And a trainer's step over fsdp 2 of a decision model, whose backbone it applies apart from itself, its
+    layers scanned or unrolled (`layer_scan`): no all-to-all moves a backbone weight, or a run's bank of
+    them, and no backbone weight's gradient is summed whole by an all-reduce: each projection taken per
+    shard reads its weight where the layout stores it, gathering it in its map, its gradient leaving the
+    map in its shares (row 14433: read by paths the layout's table holds under other names, every weight
+    was resharded by all-to-all on each call, a scanned run's whole bank on each iteration; the gathers
+    this witness held alone missed it)."""
+    from dew.nn.kernels import generation
+    from dew.nn.sharding import abstract
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
     from dew.training.memory import layer_gathers
@@ -284,7 +338,21 @@ def test_a_gpu_step_over_fsdp_combines_its_parameter_gathers_a_layer_at_a_time()
         return max(sum(instruction.buffers) for instruction in hlo_instructions(compiled).values()
                    if collective(instruction.op) == "all-gather" and not instruction.op.endswith("-start"))
 
-    assert largest_gather(layer) <= -(-layer // 2 ** 20) * 2 ** 20 < largest_gather(None)
+    with generation.chosen(layer_scan=scan):
+        assert largest_gather(layer) <= -(-layer // 2 ** 20) * 2 ** 20 < largest_gather(None)
+
+    backbone = models.build("causal_transformer", vocab_size=260, emb_features=512, num_layers=4, num_heads=4,
+                            head_dim=128, mlp_features=1024, max_seq_len=64, dtype=jnp.bfloat16)
+    kernels = {math.prod(np.shape(leaf)) for path, leaf in jax.tree_util.tree_leaves_with_path(
+        abstract(lambda: nn.unbox(backbone.init(jax.random.key(0), jnp.ones((1, 8), jnp.int32)))))
+        if jax.tree_util.keystr(path).endswith("['kernel']")}
+    moved = {count * layers for count in kernels for layers in (1, backbone.num_layers)}
+    step = decision_step(backbone, scan)
+    resharded = [instruction.shapes for instruction in step if collective(instruction.op) == "all-to-all"
+                 and any(math.prod(shape) in moved for shape in instruction.shapes)]
+    summed = [instruction.shapes for instruction in step if collective(instruction.op) == "all-reduce"
+              and any(math.prod(shape) in kernels for shape in instruction.shapes)]
+    assert not resharded and not summed, (resharded, summed)
 
 
 @pytest.mark.mesh(devices=8)

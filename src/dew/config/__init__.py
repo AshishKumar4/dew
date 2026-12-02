@@ -29,9 +29,10 @@ import types
 import typing
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, ClassVar, NoReturn, Self, Union
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, NoReturn, Self, Union
 
 import jax
+import numpy as np
 import tyro
 from etils import epath
 from tyro.conf._confstruct import _SubcommandConfig
@@ -41,6 +42,7 @@ from dew import _records, registry, training
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
+from dew._flags import implied_subcommand
 from dew._records import JSON
 from dew.checkpoints import RUN_FILE, Checkpoints
 from dew.checkpoints._step_records import saved_under
@@ -76,15 +78,15 @@ from dew.interop.weights import AUTO
 from dew.lora import LoRA
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.kernels import generation
+from dew.nn.precision import Numerics
 from dew.objectives.base import Effects, Loss, Metric, Objective
 from dew.optim import OptimConfig, ParamGroup
 from dew.registry import (
+    Bound,
     Configured,
     ModelConfig,
-    Registered,
     declared_type,
     from_record,
-    implied_subcommand,
     member_fields,
     metrics,
     models,
@@ -97,11 +99,10 @@ from dew.scores import Summary
 from dew.state import TrainState
 from dew.telemetry.profile import CaptureOptions
 from dew.telemetry.records import RunRecord, TrialFinished, packages_installed, tracker_json
-from dew.training._fit import FitArguments
+from dew.training._fit import FitArguments, validation_suites
 from dew.training.ahead import AheadOfTime, CompiledAhead, fit_plan
-from dew.training.budget import Pause
 from dew.training.display import TrainingDisplay
-from dew.training.evaluation import EvalSuite, Split
+from dew.training.evaluation import EvalSuite, Split, episodic
 from dew.training.phase_passes import PassPolicy, SampledPasses
 from dew.training.profiling import ProfileReport, ProfileWindow
 from dew.training.quantization import quantize_trunk
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
     from dew.interop import Pretrained
+    from dew.training._fit import Resumed
     from dew.training.trainer import Trainer
 
 
@@ -123,19 +125,20 @@ topology it compiles ahead for and saves (`AheadTarget`), or a CUDA generation i
 
 
 @dataclasses.dataclass(frozen=True)
-class ObjectiveConfig(Registered):
-    """An objective's class and the arguments the run gives it.
+class ObjectiveConfig(Bound):
+    """An objective's class bound to the arguments the run gives it.
 
-    `name` is an alias or an import path, held as the path. `fields` are the
-    constructor arguments the run states, held as their records
-    (`registry.argument_records`); what the objective is built around, the
-    model and what a recipe reads off its data, `build` takes from the caller.
-    `defaults` holds every other argument the class defaults, as `ModelConfig`
-    holds a model's, so an EMA decay, a loss weighting or a sampling step count
-    the class defaults differently later leaves a recorded run as it was.
+    `bound` is the class, of `dew.registry.objectives` or any objective by its
+    import path, by the constructor arguments the run states; what the
+    objective is built around, the model and what a recipe reads off its data,
+    `build` takes from the caller. `defaults` holds every other argument the
+    class defaults, as `ModelConfig` holds a model's, so an EMA decay, a loss
+    weighting or a sampling step count the class defaults differently later
+    leaves a recorded run as it was.
     """
 
-    name: str
+    bound: functools.partial[Any]
+    """The objective's class, an `Objective`, bound to the arguments the run states."""
 
     @staticmethod
     def _member(name: str) -> type:
@@ -153,18 +156,19 @@ class ObjectiveConfig(Registered):
 
 
 @dataclasses.dataclass(frozen=True)
-class MetricConfig(Registered):
-    """A metric's class and the arguments the run gives it.
+class MetricConfig(Bound):
+    """A metric's class bound to the arguments the run gives it.
 
-    `name` is an alias of `dew.registry.metrics` or an import path, held as
-    the path. `fields` are the constructor arguments the run states, as
-    `ObjectiveConfig` holds an objective's: a CLIP metric's `modelname`, an
-    FID's `weights`. `defaults` holds every other argument the class defaults,
-    so a metric whose default model changes later scores a recorded run as it
-    did. The split it scores is its suite's (`Suite`, `RunConfig.suites`).
+    `bound` is the class, of `dew.registry.metrics` or any metric by its import
+    path, by the constructor arguments the run states, as `ObjectiveConfig`
+    binds an objective's: a CLIP metric's `modelname`, an FID's `weights`.
+    `defaults` holds every other argument the class defaults, so a metric whose
+    default model changes later scores a recorded run as it did. The split it
+    scores is its suite's (`Suite`, `RunConfig.suites`).
     """
 
-    name: str
+    bound: functools.partial[Any]
+    """The metric's class bound to the arguments the run states."""
 
     @staticmethod
     def _member(name: str) -> type:
@@ -193,8 +197,8 @@ class Suite:
             object.__setattr__(self, "metrics", tuple(self.metrics))
             stray = [metric for metric in self.metrics if not isinstance(metric, MetricConfig)]
             if stray:
-                raise TypeError(f"a suite's metrics are metrics' configs, {{'name': ..., 'fields': "
-                                f"{{...}}}}, not {stray!r}")
+                raise TypeError(f"a suite's metrics are metrics' configs, MetricConfig(functools.partial("
+                                f"Metric, ...)), not {stray!r}")
 
 
 def _metric_class(name: str) -> type:
@@ -335,7 +339,7 @@ def flag_subcommands(config: type, prefix: str = "", held: Configured = None) ->
                    else field.default_factory() if callable(field.default_factory)
                    else None if field.default is dataclasses.MISSING else field.default)
         # A default's own subcommand, which a flag of its fields given alone implies: a chosen record's
-        # (`dew.registry.implied_subcommand`), or the one member of its own class: `--optim.optimizer.b2 0.95`
+        # (`dew._flags.implied_subcommand`), or the one member of its own class: `--optim.optimizer.b2 0.95`
         # sets the default AdamW's. Members of one class apart by their defaults (`trainer.precision`'s
         # presets) imply none: the command line names one.
         implied = implied_subcommand(default) if default is not None else None
@@ -439,7 +443,8 @@ def _learns_alike(before: ObjectiveConfig | None, now: ObjectiveConfig | None) -
     resumable = objectives[now.name].resumed_freely()
 
     def kept(config: ObjectiveConfig) -> dict:
-        return {name: value for name, value in {**config.defaults, **config.fields}.items()
+        # Each argument as its record holds it, a stated one and a recorded default alike.
+        return {name: value for name, value in {**config.defaults, **config.field_records}.items()
                 if name not in resumable}
 
     return kept(before) == kept(now)
@@ -637,11 +642,11 @@ def _placed(config: "RunConfig | DataclassInstance", path: str, record: Mapping[
         else:
             held, kind = value, type(value)
         node = stated
-    if isinstance(held, Registered):
-        # A command line's subcommand (`registry.record_flags`) is the record it makes: its plain flags are
-        # that record's `fields` entries.
+    if isinstance(held, Bound):
+        # A command line's subcommand (`dew._flags.record_flags`) is the record it makes: its plain flags are
+        # that record's bound arguments.
         held = held.recorded()
-    if isinstance(held, Registered) and field not in _names(held):
+    if isinstance(held, Bound) and field not in _names(held):
         if field not in parameters(held.member)[0]:
             raise KeyError(f"{path} names no argument of {held.name}")
         return [*groups, "fields", field], unset
@@ -668,8 +673,8 @@ def _declared(field: dataclasses.Field) -> Configured:
 
 def _flagged(value: Configured) -> Configured:
     """`value` as a command line's parser holds it: a record of a kind chosen by subcommands its
-    subcommand's (`Registered.flagged`), any other value as it is."""
-    return value.flagged() if isinstance(value, Registered) else value
+    subcommand's (`Bound.flagged`), any other value as it is."""
+    return value.flagged() if isinstance(value, Bound) else value
 
 
 
@@ -812,15 +817,9 @@ class RunConfig:
         main's fields reads as its checkpoint's record does."""
         from dew.inference.tasks import earlier_model
 
+        # A `stop` naming no class reads through the registry's one rule (`registry._unnamed`): a record
+        # written while it held a Pause alone (ledger 1552) a Pause, a plateau's fields a Plateau (row 12115).
         rest = {name: value for name, value in values.items() if name not in CHAINS}
-        trainer = rest.get("trainer")
-        fields = trainer.get("fields", trainer) if isinstance(trainer, Mapping) else {}
-        stop = fields.get("stop")
-        if isinstance(trainer, Mapping) and isinstance(stop, Mapping) and "class" not in stop:
-            # A record written while `stop` held a Pause alone names no class: its fields are a Pause's.
-            # Carried until 1.0 (ledger 1552).
-            fields = {**fields, "stop": {"class": f"{Pause.__module__}:Pause", "fields": stop}}
-            rest = {**rest, "trainer": {**trainer, "fields": fields} if "class" in trainer else fields}
         # A model recorded before its components' fields changed reads as today's, as its checkpoint's
         # record does (`earlier_model`, ledger 2423).
         if isinstance(rest.get("model"), Mapping):
@@ -855,9 +854,11 @@ class RunConfig:
             for group in groups:
                 node = _within(node, group, unset.get(group))
             node[field] = value
-        chains = _overridden({name: getattr(self, name) for name in CHAINS}, chained)
-        # Built once, every field of the point in place, so its checks read the run it describes.
-        return dataclasses.replace(type(self).from_dict(record), **chains)
+        # Built once, every field of the point in place, so its checks read the run it describes: a live
+        # record, its chains' too, strict within a saved run's reading (`_records.reading_saved`).
+        with _records.reading_saved(saved=False):
+            chains = _overridden({name: getattr(self, name) for name in CHAINS}, chained)
+            return dataclasses.replace(type(self).from_dict(record), **chains)
 
     def save(self, directory: str) -> str:
         """Write this config as `run.json` in `directory` and return the path.
@@ -924,12 +925,22 @@ class RunConfig:
             raise ValueError(f"the run's model names {self.model.name}, and the source this "
                              f"{type(self).__name__} starts from decides its architecture; name none")
 
-    def check_resume(self, saved: Mapping[str, object]) -> None:
+    def _resumed_apart(self, name: str, before: JSON, now: JSON) -> bool:
+        """Whether field `name`'s change from `before` to `now` is one the checkpoint's own training record
+        judges (`dew.training.startup.refuse_other_computation`, which `train` runs), not this record: none
+        here."""
+        del name, before, now
+        return False
+
+    def check_resume(self, saved: Mapping[str, object], *, numerics_stated: bool = False) -> None:
         """Refuse to resume the run whose record is `saved` as this one where they train different
         things: another class, or a field outside `RESUMABLE` that differs. A changed `rope_theta`
         keeps every shape, so it would otherwise continue the old weights under new semantics. The
         saved fields are read back as this class reads them (`from_dict`), so a field the record
-        predates takes its default, and one it left to its build unresolved takes this build's."""
+        predates takes its default, and one it left to its build unresolved takes this build's. Its
+        `trainer.precision` is held to this one's where the step it resumes states no numerics of its
+        own (`numerics_stated`), which the trainer holds to what they computed instead
+        (`dew.training.startup.numerics_differs`, row 13708)."""
         recorded = self._saved_as(saved)
         if recorded is None:
             raise ValueError(f"the run to resume is no {type(self).__name__}; resume it as the run it "
@@ -940,7 +951,8 @@ class RunConfig:
         unresolved = {path for path in self.BUILT if "." not in path and before.get(path) is None}
         changed = sorted(name for name in now.keys() | before.keys()
                          if name not in self.RESUMABLE and name not in unresolved and name != "model"
-                         and now.get(name) != before.get(name))
+                         and now.get(name) != before.get(name)
+                         and not self._resumed_apart(name, before.get(name), now.get(name)))
         changed += _model_changes(recorded.model, before.get("model"), now.get("model"))
         if "objective" in changed and _learns_alike(recorded.objective, self.objective):
             changed.remove("objective")
@@ -952,7 +964,7 @@ class RunConfig:
             changed.remove("data_plan_version")
         if recorded.trainer.quantization != self.trainer.quantization:
             changed.append("trainer.quantization")
-        if recorded.trainer.precision != self.trainer.precision:
+        if not numerics_stated and recorded.trainer.precision != self.trainer.precision:
             changed.append("trainer.precision")
         if changed:
             raise ValueError(f"the run to resume trained other {', '.join(changed)}; resume it as it "
@@ -974,7 +986,7 @@ class RunConfig:
         named = registry.class_record(saved)
         if named is None or registry.runs[named[0]] is not type(self):
             return None
-        return type(self).from_dict({name: value for name, value in named[1].items() if name not in CHAINS})
+        return type(self)._from_saved({name: value for name, value in named[1].items() if name not in CHAINS})
 
     @staticmethod
     def _saved_record(directory: str, checkpoints: Checkpoints) -> Mapping[str, object] | None:
@@ -1026,8 +1038,8 @@ class RunConfig:
             cls.__name__, held_fields,
             bases=(cls,), frozen=True, namespace={"__post_init__": lambda self: None})
         # A kind its command line chooses by subcommands holds its default as that subcommand's record
-        # (`Registered.flagged`), which tyro reads a union's default by; the run it parses holds each as
-        # its kind's own record again (`Registered.recorded`), its subcommands the parser's alone.
+        # (`Bound.flagged`), which tyro reads a union's default by; the run it parses holds each as
+        # its kind's own record again (`Bound.recorded`), its subcommands the parser's alone.
         held = parser(**{field.name: _flagged(getattr(default, field.name) if default is not None
                                               else _declared(declared[field.name]))
                          for field in dataclasses.fields(cls)})
@@ -1036,7 +1048,7 @@ class RunConfig:
             raise ValueError("the command line built no run config")
         values = {field.name: vars(parsed)[field.name] for field in dataclasses.fields(cls)}
         for name, value in values.items():
-            if isinstance(value, Registered):
+            if isinstance(value, Bound):
                 values[name] = value.recorded()
         # A rate the run left to its optimizer (`OptimizerSpec.OWN_RATE`) follows the optimizer its flags
         # choose, unless a flag names the rate: Gauss-Newton's whole step, never the default AdamW's.
@@ -1060,12 +1072,24 @@ class RunConfig:
         # A field its record left to its checkpoints (`earlier_checkpointed`) is read where the run resumes
         # (`resumed`, `check_resumed`), its process prepared: `dew train run.json` reads the run first, before
         # a pool of processes is joined, which no device opened before may be (train 589's review).
-        return cls.read(earlier_run(record), trust=trust)
+        # A saved run: a field a class it holds lost since is read without (`_from_saved`).
+        run_class, fields = cls._named(earlier_run(record), trust)
+        return run_class._from_saved(fields)
 
     @classmethod
     def read(cls, record: Mapping[str, object], *, trust: Sequence[str] = ()) -> Self:
         """The run a class record (`record`) names, as its class, which must be
-        this one or derive from it."""
+        this one or derive from it: a live record, each of whose fields its class
+        holds (a saved run's is read by `load`), even where a saved run's decoder
+        reads it (`_records.reading_saved`)."""
+        run_class, fields = cls._named(record, trust)
+        with _records.reading_saved(saved=False):
+            return run_class.from_dict(fields)
+
+    @classmethod
+    def _named(cls, record: Mapping[str, object],
+               trust: Sequence[str]) -> tuple[type[Self], Mapping[str, object]]:
+        """The class a run record names, this one or one deriving from it, and its fields."""
         if record.get("rebuildable") is False:
             reasons = record.get("reasons", [])
             stated = "".join(f"; {reason}" for reason in reasons) if isinstance(reasons, list) else ""
@@ -1082,7 +1106,15 @@ class RunConfig:
         run_class = registry.runs[named[0]]
         if not (isinstance(run_class, type) and issubclass(run_class, cls)):
             raise ValueError(f"the record names {named[0]}, which is no {cls.__name__}")
-        return run_class.from_dict(named[1])
+        return run_class, named[1]
+
+    @classmethod
+    def _from_saved(cls, fields: Mapping[str, object]) -> Self:
+        """The run a saved record's `fields` state, as every reader of a saved run reads them (`load`,
+        `_saved_as`): a field a class it holds lost since, at any depth, read without
+        (`_records.reading_saved`, `_records.DECODED_REMOVED`)."""
+        with _records.reading_saved():
+            return cls.from_dict(fields)
 
     def prepare(self) -> Prepared:
         """Build what this run trains, as `build_run` builds it from the run with the fields it leaves to
@@ -1154,14 +1186,14 @@ class RunConfig:
                                                                                            "optim")))
 
     def _defaulted_as(self, recorded: Self) -> Self:
-        """This run with each class it names (`Registered`: its model, its objective) that `recorded`, the
-        saved run it resumes, names too, defaulting every argument it leaves unstated as `recorded` did:
-        the defaults a run records are the ones it trained under (`Registered.defaults`), and an argument
+        """This run with each class it binds (`Bound`: its model, its objective) that `recorded`, the
+        saved run it resumes, binds too, defaulting every argument it leaves unstated as `recorded` did:
+        the defaults a run records are the ones it trained under (`Bound.defaults`), and an argument
         the class gained since keeps the default it takes now."""
         changed = {}
         for field in dataclasses.fields(self):
             mine, theirs = getattr(self, field.name), getattr(recorded, field.name, None)
-            if isinstance(mine, Registered) and isinstance(theirs, Registered) and mine.name == theirs.name:
+            if isinstance(mine, Bound) and isinstance(theirs, Bound) and mine.name == theirs.name:
                 kept = {name: value for name, value in theirs.defaults.items() if name not in mine.fields}
                 changed[field.name] = dataclasses.replace(mine, defaults={**mine.defaults, **kept})
         return dataclasses.replace(self, **changed) if changed else self
@@ -1368,11 +1400,12 @@ class RunConfig:
         with.
         """
         trained = registry.import_path(type(objective))
-        stated = ObjectiveConfig(trained) if self.objective is None else self.objective
+        unstated = ObjectiveConfig(functools.partial(type(objective)))
+        stated = unstated if self.objective is None else self.objective
         if stated.name != trained:
             if stated.fields:
                 raise ValueError(f"the run states the arguments of {stated.name} and trains {trained}")
-            stated = ObjectiveConfig(trained)
+            stated = unstated
         missing = [name for name in objective.resolved if not hasattr(objective, name)]
         if missing:
             raise ValueError(f"{trained} resolves {missing} and holds no attribute of that name to record")
@@ -1397,6 +1430,13 @@ class RunConfig:
                              "backend, as `run()` and `dew train` do (`prepare_process`), and this process "
                              "carries none of it: train the run through `run()`, or call prepare_process "
                              "with them before anything calls JAX")
+
+    def skipped_preview(self, objective: Objective[Loss, Effects]) -> str | None:
+        """Why the run previews its model at no validation where it would by default, a tracker's run: its
+        objective cannot sample (`Objective.preview_refusal`, a model that refuses generation), where a
+        preview asked of `Trainer.fit` is refused. The run records it in its summary (`train`); None where
+        it previews, or tracks nothing to preview to."""
+        return None if self.trainer.wandb is None else objective.preview_refusal()
 
     def readied(self, objective: Objective[Loss, Effects], dataset: Dataset | Loader,
                 validation: Dataset | Mapping[str, Dataset | Split] | None, metrics: Sequence[Metric],
@@ -1468,19 +1508,29 @@ class RunConfig:
         trainer = self.trainer
         if dataset.plan is not None:
             summary = {**(summary or {}), "data_plan": dataset.plan.record()}
+        skipped = self.skipped_preview(objective)
+        eval_every = trainer.eval_interval(dataset)
         # What `fit` is asked for but its resume, which a run compiled ahead compiles its evaluations from.
         fitted = FitArguments(
             # A run bounded in examples that counts no steps ahead keeps its clock (`Trainer.fit`).
             steps=steps, tokens=trainer.tokens, max_tokens=trainer.max_tokens,
             log_every=trainer.log_every,
             examples=dataset.examples if steps is None else None,
-            eval_every=trainer.eval_interval(dataset), checkpoint_every=trainer.checkpoint_interval(dataset),
+            eval_every=eval_every, checkpoint_every=trainer.checkpoint_interval(dataset),
             checkpoint_final=trainer.checkpoint_final, scored_to=trainer.scored_to,
-            metrics=metrics if suites is None else (), preview=trainer.wandb is not None,
+            metrics=metrics if suites is None else (), preview=trainer.wandb is not None and skipped is None,
             best=trainer.best_policies(), stop=trainer.stop, restore_best=trainer.restore_best,
             cooldowns=trainer.cooldowns,
             # A run that names no metrics and validates no split has no suite to score.
             validation=validation if suites is None else suites or None, summaries=self.val_summaries)
+        # The splits `fit` validates, resolved as it resolves them (`validation_suites`).
+        validated = [] if skipped is None or lowering is not None else validation_suites(
+            dataset, validation if suites is None else suites or None, metrics if suites is None else (),
+            eval_every).values()
+        if any(not episodic(suite.data) for suite in validated):
+            # A run that validates a batch split, where a preview samples (`Evaluation.run`; a split of
+            # episodes previews none), records the preview it skips, and why.
+            summary = {**(summary or {}), "preview": {"skipped": skipped}}
         if isinstance(lowering, AheadTarget):
             raise self.compiled_ahead(objective, dataset, steps, rollout, name, lowering, fitted)
         lower_for = lowering.generation if isinstance(lowering, LowerFor) else None
@@ -1517,10 +1567,10 @@ class RunConfig:
 
             # The whole pool accepts the resume, its data among it, before its record is replaced or its
             # state restored.
-            self._agree_resume(checkpoints, built, dataset, steps)
+            admitted = self._agree_resume(checkpoints, built, dataset)
             agreed("run metadata", record_run)
             with self.traced():
-                state = built.fit(dataset, resume=trainer.resume, **fitted)
+                state = built._fit(dataset, resume=trainer.resume, admitted=admitted, **fitted)
                 if after is not None:
                     after(state, checkpoints.directory)
             def publish_checkpoint() -> None:
@@ -1634,35 +1684,71 @@ class RunConfig:
             self.optim, param_groups=groups)
 
     def _agree_resume[LossT, EffectsT](self, checkpoints: Checkpoints,
-                                       built: "Trainer[LossT, EffectsT]", dataset: Loader,
-                                       steps: int | None) -> None:
-        """Refuse, on every rank and before the run's record is written over what it resumes, a checkpoint
-        of another run under the name or a directory `resume` refuses (`Checkpoints.resumed`,
-        `check_resume`); then, in an agreement of its own, so every rank enters the position's restore
-        only once all accept the record, a saved data position the run's data does not read on from
-        (`resume_admitted`), a changed chain's refusal naming the record it resumes where that holds its
-        chain (`_routed`)."""
+                                       built: "Trainer[LossT, EffectsT]", dataset: Loader) -> "Resumed":
+        """The step the run continues, chosen and admitted once (`Resumed`, which its fit takes as it is,
+        `Trainer._fit`: none of it chosen, its position read or its numerics checked again, row 13708), with
+        its data's saved position as read: refused, on every rank and before
+        the run's record is written over what it resumes, a checkpoint of another run under the name or a
+        directory `resume` refuses (`Checkpoints.resumed`, `check_resume`) or its numerics' other
+        computation (`refuse_other_computation`); then, in an agreement of its own, so every rank enters the
+        position's restore only once all accept the record, a saved data position the run's data does not
+        read on from (`resume_admitted`), a changed chain's refusal naming the record it resumes where that
+        holds its chain (`_routed`)."""
+        from dew.training._fit import Resumed
+
         resume = self.trainer.resume
+
+        def check_resumed() -> tuple[int | None, Mapping[str, object] | None, JSON]:
+            from dew.training.distributed import under_numerics
+            from dew.training.startup import refuse_other_computation, resumed_step
+
+            # Its checkpoint chosen, and a weights-only directory's guard taken (`resumed_step`), under the
+            # numerics its steps trace under, as `fit` takes them.
+            with self.traced(), under_numerics(built.numerics):
+                step = resumed_step(built, resume)
+            if step is None:
+                return None, None, None
+            training = checkpoints.training(step)
+            record = self._saved_record(checkpoints.directory, checkpoints)
+            if record is not None:
+                # The record the run's admission and its fit's restore read (`_trained_record`), and the
+                # resume's check of the saved run's fields, the run's own `check_resume`, a subclass's
+                # override among them (train 1534's F5: its private form called, an external run's check
+                # never ran).
+                training = self._trained_record(record, training, step)
+                self.check_resume(record, numerics_stated=isinstance(training, dict)
+                                  and isinstance(training.get("numerics"), dict))
+            # The trainer's admission of its numerics, under the numerics its steps trace under (the run's,
+            # then its trainer's own), before the record is replaced: a refusal leaves the run's record as it
+            # was (row 13708).
+            if training is not None:
+                with self.traced():
+                    refuse_other_computation(built, checkpoints, step, training=training)
+            return step, record, training
+
         # The record of the run this one resumes, as each rank read it once the pool agreed it.
-        resumed: dict[str, Mapping[str, object]] = {}
+        step, record, training = agreed("run resume", check_resumed)
 
-        def check_resumed() -> None:
-            from dew.training.startup import resumed_step
-
-            if resumed_step(built, resume) is not None and (
-                    record := self._saved_record(checkpoints.directory, checkpoints)) is not None:
-                self.check_resume(record)
-                resumed["record"] = record
-
-        def check_data() -> None:
+        def check_data() -> tuple[bytes | None, tuple[str, ...]] | None:
             from dew.training.startup import resume_admitted
 
-            if "record" in resumed:
-                with _routed(resumed["record"], self.UNSEEDED):
-                    resume_admitted(built, dataset, resume)
+            if record is None:
+                return None
+            with _routed(record, self.UNSEEDED):
+                return resume_admitted(built, dataset, step)
 
-        agreed("run resume", check_resumed)
-        agreed("run data", check_data)
+        # Its saved position read here once, which the fit's stream restores as read (`Trainer._fit`).
+        position = agreed("run data", check_data)
+        if position is None:
+            return Resumed(step, numerics_admitted=training is not None, read=False, training=training)
+        return Resumed(step, *position, numerics_admitted=training is not None, training=training)
+
+    def _trained_record(self, record: Mapping[str, object], training: JSON | None, step: int) -> JSON | None:
+        """The training record of the checkpoint at `step` the run resumes as its admission and its fit's
+        restore read it (`refuse_other_computation`, `PhasePasses.resumed`), `record` its writer's saved run:
+        the checkpoint's own (`Checkpoints.training`) here."""
+        del record, step
+        return training
 
     def built[LossT, EffectsT](self, objective: Objective[LossT, EffectsT],
                                mesh: MeshSpec | jax.sharding.Mesh, rollout: Rollout | None,
@@ -1675,15 +1761,17 @@ class RunConfig:
         ahead, so a config read alone reads none of it."""
         trainer = self.trainer
         checkpoints, tracker = resources.pop("checkpoints", None), resources.pop("tracker", None)
+        numerics = self.trained_numerics(objective)
+        scaled, drawn = (False, None) if numerics is not None else self.trained_knobs()
         return training.Trainer(
             objective, self.optim, key=trainer.key, mesh=mesh, accumulation=trainer.accumulation,
             update_tokens=trainer.update_tokens, split=trainer.split, remat=trainer.remat,
             microbatches=trainer.microbatches, checkpoints=checkpoints, tracker=tracker,
             advanced=training.TrainerAdvanced(
                 layout=trainer.layout, rollout=rollout, data_resume=trainer.data_resume,
-                skip_nonfinite=trainer.skip_nonfinite,
-                dynamic_scale=trainer.precision.scales_loss(self.compute_dtype()),
-                tune_kernels=self.diagnostics.tune_kernels, param_dtype=self.drawn_dtype(),
+                skip_nonfinite=trainer.skip_nonfinite, numerics=numerics, dynamic_scale=scaled,
+                param_dtype=drawn,
+                tune_kernels=self.diagnostics.tune_kernels,
                 inspection=trainer.inspection, diloco=trainer.diloco,
                 **{"links": self.diagnostics.links, **resources}))
 
@@ -1691,15 +1779,38 @@ class RunConfig:
         """The dtype the run's model computes in: the one its record states, else its numerics'
         (`TrainerConfig.precision`)."""
         stated = self.model.fields.get("dtype")
-        return str(stated) if stated is not None else self.trainer.precision.dtypes.compute
+        # Any dtype spelling the model takes (a name, `jnp.bfloat16`, `"f4"`), named as a record names it.
+        held = registry.dtype_name(stated) if isinstance(stated, str | np.dtype | type) else None
+        return held if held is not None else self.trainer.precision.dtypes.compute
 
-    def drawn_dtype(self) -> str | None:
-        """The dtype the run stores the parameters it draws fresh in (`Trainer`'s `param_dtype`): its
-        numerics' `dtypes.params` where that is not Flax's own float32 and its model's record states
-        none; None leaves each module's own."""
-        params = self.trainer.precision.dtypes.params
-        return None if "param_dtype" in self.model.fields or jax.numpy.dtype(params) == jax.numpy.float32 \
-            else params
+    def trained_numerics[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> Numerics | None:
+        """The run's numerics as its trainer reads them over `objective` (`TrainerAdvanced.numerics`): its
+        precision, with the compute dtype its modules state as their own in place of its own
+        (`stated_compute`: the record's where the run built them, `numerics_fields`, a handed model's own),
+        and the parameters' dtype its model's record states, which the model then draws them in itself. None
+        where its modules state no one compute dtype (Flax's None, a wrapper's, several among a multipart
+        objective's), which no trainer establishes: the run then hands its trainer the loss scale and drawn
+        dtype its record names (`trained_knobs`), as before numerics reached the trainer, its programs traced
+        under its numerics all the same (`traced`)."""
+        from dew.training.transaction import stated_compute
+
+        computes = stated_compute(objective)
+        if computes is None:
+            return None
+        precision = self.trainer.precision
+        stated = self.model.fields.get("param_dtype")
+        named = registry.dtype_name(stated) if isinstance(stated, str | np.dtype | type) else None
+        params = precision.dtypes.params if named is None else named
+        return dataclasses.replace(precision, dtypes=dataclasses.replace(
+            precision.dtypes, compute=computes, params=params))
+
+    def trained_knobs(self) -> tuple[bool, str | None]:
+        """The loss scale and drawn dtype a trainer takes for a run whose numerics it cannot hold
+        (`trained_numerics`): its numerics' loss scaling at its record's compute dtype (`compute_dtype`), and
+        its parameters' dtype where that is not Flax's float32 and its model's record states none."""
+        precision = self.trainer.precision
+        drawn = None if "param_dtype" in self.model.fields else precision.drawn_dtype()
+        return precision.scales_loss(self.compute_dtype()), drawn
 
     def numerics_fields(self) -> dict[str, str]:
         """The fields the run's numerics derive for its model (`ModelConfig.build`): its compute dtype,
@@ -1756,6 +1867,14 @@ class DecoderRunConfig(RunConfig):
     """A saved run's changes to its checkpoint's loop, a choice at a time, as a Dew before the run stated its
     loop whole recorded them (`dew.config.earlier._LoopChange`), which its record alone holds
     (`dew.config.earlier_run`); a run states its `loop`. Carried to 1.0 (ledger 1552)."""
+
+    @staticmethod
+    def transformer_model() -> ModelConfig:
+        """A decoder run's default model, a causal transformer bound to nothing, imported where a run is
+        made (the language-model and decision runs' `model` default)."""
+        from dew.nn.backbones.causal_transformer import CausalTransformer
+
+        return ModelConfig(functools.partial(CausalTransformer))
     passes: Annotated[PassPolicy | None, tyro.conf.Suppress] = None
     """The passes the loop runs each step (`PassPolicy`): one count (an int); one count a phase of the
     run's data (a tuple, `dew.data.phases`, `Trainer`'s `phase_passes`), each phase's step compiled with its
@@ -1792,6 +1911,35 @@ class DecoderRunConfig(RunConfig):
         phased = ({"phase_passes": self.passes} if isinstance(self.passes, tuple) else
                   {"sampled_passes": self.passes} if isinstance(self.passes, SampledPasses) else {})
         return super().built(objective, mesh, rollout, **phased, **resources)
+
+    def _trained_record(self, record: Mapping[str, object], training: JSON | None, step: int) -> JSON | None:
+        """The checkpoint's training record, where it records no passes of its phases (one written before
+        checkpoints recorded them, 205e5d27d0) with its saved run's (`record`, read as this class reads it
+        there alone, `_saved_as`) count of every phase that run named, as though it trained each: the run's
+        admission holds a resume to them, a phase appended after them free, and its fit's restore takes those
+        phases as trained, which its later checkpoints record (train 1519's P-F2: such a checkpoint bound no
+        count, a resume changed a trained phase's and replaced its run's record). A checkpoint of no step
+        (`step` 0) trained none, as one written since records (an empty list, which binds none): a run saved
+        before its first step resumes under any counts (train 1529's P-F2: held to its run's, a resume
+        changing them was refused)."""
+        if isinstance(training, dict) and "phase_passes" in training:
+            return training
+        recorded = self._saved_as(record)
+        if not isinstance(recorded, DecoderRunConfig) or not isinstance(recorded.passes, tuple):
+            return training
+        return {**(training if isinstance(training, dict) else {}),
+                "phase_passes": [] if step == 0 else list(recorded.passes)}
+
+    def _resumed_apart(self, name: str, before: JSON, now: JSON) -> bool:
+        """A count a phase on either side: the checkpoint's record holds the run to the counts of the phases
+        it trained alone (`PhasePasses.trained`), so a phase appended or one not yet reached may change
+        (train 1504's F3: the whole tuple compared, an append refused); one that records none is read with
+        its run's (`_trained_record`)."""
+        match name, before, now:
+            case "passes", list(), list():
+                return True
+            case _:
+                return False
 
     @property
     def loops(self) -> bool:

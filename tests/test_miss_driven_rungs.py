@@ -1,7 +1,9 @@
-"""A fit search reads its first miss's live set (`jax.stages.Compiled.peak_live`) to choose what it asks
+"""A fit search reads its first miss's live set (`dew.training.live_buffers.peak_live`) to choose what it asks
 next (row 12463): the remat rung whose dropped values cover what the step was short of asked first. A 4B
 decision step on 2 x H100 climbed one rung at a time. Compiled for compile-only H100s on the CPU, never
 run; each search read by the probes its plan or refusal records."""
+
+from types import SimpleNamespace
 
 import jax
 import numpy as np
@@ -52,8 +54,8 @@ def _needed(ahead: AheadOfTime) -> int:
 @pytest.mark.parametrize("stack", ["plain", "scanned", "rows"])
 def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_short_of(stack):
     """A step of one row, which no split shrinks, whose MLPs' forward values hold most of its temporaries,
-    that misses its devices at no remat on an H100 between what 'save_dot_except_mlp' needs and what
-    'minimal' needs, its stack a layer at a time, asks 'save_dot_except_mlp' next, the rung its miss reads
+    that misses its devices at no remat on an H100 between what 'save_dot_except_mlpwi' needs and what
+    'minimal' needs, its stack a layer at a time, asks 'save_dot_except_mlpwi' next, the rung its miss reads
     as dropping what it was short of (`RecomputeStatement`), passing over 'minimal', which drops too little,
     and is admitted there: two compiles, where the climb a rung at a time compiled 'minimal' between them.
     Its stack scanned, or scanned reading a frozen base's rows where they lie under a LoRA adapter
@@ -73,16 +75,16 @@ def test_a_search_asks_first_the_rung_its_miss_reads_as_dropping_what_it_was_sho
 
     # Its stack scanned or a layer at a time, its attention XLA's own, whatever the selector would take.
     with chosen(layer_scan="plain" if stack == "plain" else "scanned", attention="xla"):
-        rung = {name: ahead_at(name, 2 ** 34)[0] for name in ("minimal", "save_dot_except_mlp")}
+        rung = {name: ahead_at(name, 2 ** 34)[0] for name in ("minimal", "save_dot_except_mlpwi")}
         assert all(ahead is not None for ahead in rung.values()), rung
         lighter, dropping = (_needed(ahead) for ahead in rung.values() if ahead is not None)
-        # Its devices between the two rungs' needs: 'minimal' misses there, 'save_dot_except_mlp' fits.
+        # Its devices between the two rungs' needs: 'minimal' misses there, 'save_dot_except_mlpwi' fits.
         assert dropping < lighter, (dropping, lighter)
         ahead, probes = ahead_at(None, (dropping + lighter) // 2)
-    assert ahead is not None and ahead.plan["remat"] == "save_dot_except_mlp", probes
+    assert ahead is not None and ahead.plan["remat"] == "save_dot_except_mlpwi", probes
     asked = [probe["remat"] for probe in probes]
-    assert asked == ([None, "save_dot_except_mlp"] if stack == "plain"
-                     else [None, "minimal", "save_dot_except_mlp"]), probes
+    assert asked == ([None, "save_dot_except_mlpwi"] if stack == "plain"
+                     else [None, "minimal", "save_dot_except_mlpwi"]), probes
     assert [probe["fits"] for probe in probes] == [False] * (len(asked) - 1) + [True], probes
 
 
@@ -90,14 +92,14 @@ def test_a_place_past_the_copies_is_asked_after_the_rest_where_what_the_search_m
     """Past the narrow copies' climb, a place is predicted short by its remat's shortfall with the copies
     less what each change it makes freed where the search measured it (`predicted_short`): the 4B GH200
     start's figures (row 12463, UB-4B-COLDPLAN, GiB), whose search asked 41 places, predict every place it
-    missed at short and its fitting one, save_dot_except_mlp with its head tiled, as fitting; a place whose
+    missed at short and its fitting one, save_dot_except_mlpwi with its head tiled, as fitting; a place whose
     change no rung measured yet is asked as the ladder orders it."""
     import flax.linen as nn
 
     from dew.training.planning import Rung, predicted_short
 
     remats = {name: (nn.Dense(width),) for width, name in enumerate(
-        ("none", "minimal_with_scan_and_conv", "minimal", "save_dot_except_mlp", "full"), start=1)}
+        ("none", "minimal_with_scan_and_conv", "minimal", "save_dot_except_mlpwi", "full"), start=1)}
     tile = (4096, 8192)
 
     def at(remat: str, *, narrow: bool = True, tiled: bool = False) -> Rung:
@@ -106,12 +108,12 @@ def test_a_place_past_the_copies_is_asked_after_the_rest_where_what_the_search_m
     start = at("none")
 
     measured = [(at("none"), 162), (at("minimal_with_scan_and_conv"), 62), (at("minimal"), 44),
-                (at("save_dot_except_mlp"), 8), (at("full"), 2),
+                (at("save_dot_except_mlpwi"), 8), (at("full"), 2),
                 (at("none", narrow=False), 158), (at("none", narrow=False, tiled=True), 132)]
     assert predicted_short(at("minimal", narrow=False, tiled=True), measured, start) > 0
     assert predicted_short(at("minimal_with_scan_and_conv", narrow=False), measured, start) > 0
-    assert predicted_short(at("save_dot_except_mlp", narrow=False), measured, start) > 0
-    assert predicted_short(at("save_dot_except_mlp", narrow=False, tiled=True), measured, start) <= 0
+    assert predicted_short(at("save_dot_except_mlpwi", narrow=False), measured, start) > 0
+    assert predicted_short(at("save_dot_except_mlpwi", narrow=False, tiled=True), measured, start) <= 0
     # A change no rung was measured both ways is no prediction: the place is asked in its turn.
     assert predicted_short(at("minimal", narrow=False, tiled=True), measured[:6], start) is None
 
@@ -142,4 +144,80 @@ def test_every_process_defers_a_place_any_predicts_short_and_asks_it_after_the_r
 
     assert search.past_copies([first, second], second, named, ask, lambda rung: None) == 2
     assert search.asked == [second, first]
+
+
+def scripted_search(gather):
+    """A fit search over a tiny decoder on one device, its rounds `gather`'s."""
+    from dew.training.planning import FitSearch
+
+    model = models.build("causal_transformer", vocab_size=32, emb_features=16, num_layers=1, num_heads=2,
+                         mlp_features=32, max_seq_len=8)
+    return FitSearch(lower=None, options=lambda candidate: None, objective=LMObjective(model, seq_len=8),
+                     mesh=MeshSpec().build(jax.devices()[:1]), xla_defaults=False, narrow=False,
+                     ns_group=None, base=None, resumed=None, gather=gather)
+
+
+@pytest.mark.parametrize("read", [[None], [[], []]], ids=["no schedule", "no common place"])
+def test_a_second_jump_that_reads_no_place_keeps_the_first_jumps_miss(read):
+    """A search whose first jump missed (its place, quote and miss recorded) and whose second reads no place,
+    some process stating no schedule or none every process reads as fitting (`read`, the processes'
+    rounds): its record keeps the first jump's whole under `missed`, as a second jump's does (train 1572 F3:
+    the second's record replaced the first's, its miss lost)."""
+    search = scripted_search(lambda mine: read)
+    first = {"jumped": True, "rung": search.current(), "split": 2, "priced_at": 2, "short": 10, "freed": 12,
+             "missed_by": 5}
+    search.jump = dict(first)
+    assert search.jumped(search.rung_now(), narrow=False, ns_group=None, candidates=[1, 2],
+                         begun=search.rung()) is None
+    assert search.jump["jumped"] is False and search.jump["missed"] == first, search.jump
+
+
+def test_a_jumped_rung_fitting_at_a_split_its_walk_passed_over_is_admitted_there():
+    """A search whose start misses at every split, whose jump lands on the ladder's first place at split
+    2, and whose place misses at 2 and, its forecast reading no split fitting, at 8: the place fits at 4,
+    a split its walk passed over, and the search admits it there rather than refusing (train 1387's P0)."""
+    from dew.training.memory import MemoryMiss
+    from dew.training.planning import FitSearch, Jump
+
+    model = models.build("causal_transformer", vocab_size=32, emb_features=16, num_layers=1, num_heads=2,
+                         mlp_features=32, max_seq_len=8)
+
+    class Scripted(FitSearch):
+        place: str | None = None
+
+        def fits_here(self, split: int) -> bool:
+            # The split measured at the rung, its candidate one that joins no stacks and reads no copies.
+            rung = self.rung()
+            self.lowered[(split, rung)] = SimpleNamespace(copies=False, joined=0, lowered=None)
+            if rung == self.place and split == 4:
+                return True
+            self.misses[(rung, split)] = MemoryMiss(split, scaled=0, shortfall=10, factor=1)
+            return False
+
+        def jumped(self, start, narrow, ns_group, candidates, begun):
+            places = [rung for rungs in self.ladder(start, narrow, ns_group, remat_set=self.remat_set,
+                                                     defaults=self.own_defaults()) for rung in rungs]
+            self.at(places[0])
+            self.place = self.rung()
+            self.at(start)
+            return Jump(places[0], list(candidates).index(2), freed=10, short=10)
+
+    search = Scripted(lower=None, options=lambda candidate: None, objective=LMObjective(model, seq_len=8),
+                      mesh=MeshSpec().build(jax.devices()[:1]), xla_defaults=False, narrow=False,
+                      ns_group=None, base=None, resumed=None, gather=lambda mine: [mine])
+    assert search.searched([1, 2, 4, 8], 0) == 4
+    assert search.rung() == search.place
+    # Its predicted split's miss recorded, though a split past it fit (review of row 12463).
+    assert search.jump["missed_by"] == 10
+
+
+def test_a_miss_reads_its_next_split_and_whether_it_fits_as_every_process_does():
+    """After a miss, the split asked next is the latest any process computes, and it is read as fitting
+    only where every process computes it so (`forecast`): another process computing none fitting, the
+    next split is its last-resort one and no process reads it as fitting (train 1387's P1)."""
+    from dew.training.memory import MemoryMiss
+
+    search = scripted_search(lambda mine: [mine, [3, False]])
+    search.misses[(search.rung(), 1)] = MemoryMiss(1, scaled=100, shortfall=40, factor=1)
+    assert search.forecast([1, 2, 4, 8], 0) == (3, False)
 

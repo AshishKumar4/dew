@@ -27,35 +27,20 @@ from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, vector as mgpu_vector
 
 from dew.nn.kernels import generation, grouped_launch, tuning
-from dew.nn.kernels.templates import (
-    bundles,
-    cost as unit_cost,
-    mosaic,
-    report,
-    resources,
-    rings,
-    stores,
-    swizzling,
-)
+from dew.nn.kernels.templates import bundles, cost as unit_cost, mosaic, resources, rings, stores, swizzling
+from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
-from dew.nn.kernels.templates.gemm.mosaic_gpu import (
-    APPROX_MATH,
-    MOVES,
-    Allocations,
-    multicast,
-    operand_streams,
-    pair_takes,
-    row_unit,
-)
+from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams
+from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
     family_of,
-    granular_tile,
     tile_columns,
     tile_rows,
+    tiled_walk,
 )
-from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS
+from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
 
 SYRK = "dew_syrk"
@@ -127,7 +112,8 @@ def syrk_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, out_dtype, t
     staged = (side_smems, side_barriers, custom_staging)
     # Report normal output staging in `outputs` when persist allocates it or for resource planning on CpAsync.
     persist_outputs = () if _uses_custom_staging(family, interpret) else ((part, out_dtype),)
-    return Allocations(blocks=blocks, staged=staged, outputs=persist_outputs, shared=('matrix',))
+    return Allocations(blocks=blocks, staged=staged, outputs=persist_outputs,
+                       accumulators=((part, jnp.float32),), shared=('matrix',), copied=('rows',))
 
 
 def _swizzled_columns_out(smem, dest, row_start, col_start, *, swizzle: int) -> None:
@@ -338,7 +324,7 @@ def _store_cp_async_symmetric(value: jax.Array, out_b, part_row, col_start, stri
         def _mirror():
             _swizzled_columns_out(smem, out_b, part_row, col_start, swizzle=swizzle)
 
-    pl.run_scoped(copied, family.output_staging(((value.shape, out_b.dtype),), 1)[0])
+    swizzling.run_scoped(copied, family.output_staging(((value.shape, out_b.dtype),), 1)[0])
     plgpu.wait_gmem_to_smem(0)
 
 
@@ -421,11 +407,11 @@ def syrk(x: jax.Array, *, tiles: Tiles, transpose: bool = False, out_dtype, mult
     g = x.shape[0]
     m, k = (x.shape[2], x.shape[1]) if transpose else (x.shape[1], x.shape[2])
     tile_side = tile_rows(tiles, family)
-    m_pad = -(-m // tile_side) * tile_side
+    m_pad = whole(m, tile_side)
     # Polynomial shares `x` with the epilogue side load `[part_row:part_row+share, col_tile:col_tile+cols]`,
     # so its column axis must cover the padded square output grid `m_pad` as well as whole `block_k` steps.
     k_target = max(k, m_pad) if poly_coeffs is not None else k
-    k_pad = -(-k_target // tiles.block_k) * tiles.block_k
+    k_pad = whole(k_target, tiles.block_k)
     if m_pad != m or k_pad != k:
         pad = (((0, 0), (0, k_pad - k), (0, m_pad - m)) if transpose
                else ((0, 0), (0, m_pad - m), (0, k_pad - k)))
@@ -451,7 +437,6 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
     columns = tile_columns(tiles, family)
     tile_side = tile_rows(tiles, family)
     consumers, pair = tiles.warpgroups, tiles.cluster
-    part = (tiles.share, columns)
     side = m // tile_side
     tri = side * (side + 1) // 2
     total_tiles = g * tri
@@ -499,7 +484,7 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
                     right = slots['matrix'] if transpose else slots['matrix'].transpose((1, 0))
                     return carry, (family.products(accs[0], left, right),)
 
-                _, (acc,) = walk(step, None, (part,))
+                _, (acc,) = walk(step, None, allocations.held)
                 return (acc,)
 
             def finish(wg, tile, accs, store, *, active):
@@ -512,7 +497,7 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
             persist_outs = allocations.outputs if not family.budgets_registers else ()
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=persist_outs, interpret=bool(interpret),
-                           in_flight=family.in_flight, accumulators=(part,),
+                           in_flight=family.in_flight, accumulators=allocations.held,
                            producer=tiles.producers.of(SYRK))
 
         family.scoped(scope, *allocations.staged,
@@ -529,7 +514,8 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
                            consumers=consumers, interpret=interpret, approx_math=APPROX_MATH, name=SYRK,
                            cluster=pair, resident=tiles.programs, scalars=1 if has_poly else 0,
                            registers=registers, producer=tiles.producers.of(SYRK), shared=shared, moves=MOVES,
-                           cost=unit_cost.estimate(flops, *operands, out_type))
+                           model_flops=flops,
+                           cost=tiled_walk(tiles, family, total_tiles, steps).stated(*operands, out_type))
     return kernel(*operands)
 
 
@@ -554,7 +540,7 @@ def syrk_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, out_dtype, 
     _, m, k = shape
     family = family_of(tiles, dtype, target)
     tile_side = tile_rows(tiles, family)
-    m_pad = -(-m // tile_side) * tile_side
+    m_pad = whole(m, tile_side)
     k_target = max(k, m_pad) if polynomial else k
     steps = -(-k_target // tiles.block_k)
 
@@ -592,10 +578,10 @@ def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transp
         super_unit = family0.role_rows * min(family0.consumers, CONSUMERS) * family0.cluster
         base_unit = math.lcm(family0.role_rows, family0.column_unit(dtype))
         align = min(super_unit, max(base_unit, 1 << max(0, m - 1).bit_length()))
-        align = -(-align // base_unit) * base_unit
-        aligned_m = -(-m // align) * align
+        align = whole(align, base_unit)
+        aligned_m = whole(m, align)
         step_unit = family0.depths(dtype)[-1]
-        aligned_k = -(-(max(k, aligned_m) if polynomial else k) // step_unit) * step_unit
+        aligned_k = whole(max(k, aligned_m) if polynomial else k, step_unit)
 
         def candidate(tile: Tiles) -> bool:
             if refused is not None and refused(tile):
@@ -646,23 +632,12 @@ class MosaicSyrk(TilesTemplate):
     def candidate(self, ba, config: Tiles, target) -> bool:
         x = ba.arguments["x"]
         out_dtype = ba.arguments["out_dtype"]
-        if not supports_out_dtype(out_dtype) or report.refused(self, ba, config, target):
+        if not supports_out_dtype(out_dtype):
             return False
-        groups = bundles.groups(target.generation, x.dtype, stated=True, tpu=generation.tpu(target))
-        family = next((b for group in groups for b in group if b.name == config.family), None)
-        if family is None or config.cluster > family.cluster or not pair_takes(config, family):
-            return False
-        if (not square_super_tile(config, family) or config.splits != 1 or config.pingpong
-                or config.swapped or (family.pairs_product and ba.arguments["interpret"])):
-            return False
-
-        def blocks():
-            return syrk_allocations(
-                config, family, dtype=x.dtype, out_dtype=out_dtype, transpose=ba.arguments["transpose"],
-                polynomial=ba.arguments["poly_coeffs"] is not None,
-                interpret=ba.arguments["interpret"]).blocks
-
-        if not granular_tile(family, config, x.dtype, target=target, stream_blocks=blocks):
+        family = self._plain_family(ba, config, target, lambda family: syrk_allocations(
+            config, family, dtype=x.dtype, out_dtype=out_dtype, transpose=ba.arguments["transpose"],
+            polynomial=ba.arguments["poly_coeffs"] is not None, interpret=ba.arguments["interpret"]).blocks)
+        if family is None or not square_super_tile(config, family):
             return False
         specialized = family.specialized(config.share, tile_columns(config, family))
         return not (ba.arguments["transpose"] and specialized.operands_in_registers
@@ -672,8 +647,7 @@ class MosaicSyrk(TilesTemplate):
         return derive_syrk(self._shape(ba), ba.arguments["x"].dtype, ba.arguments["out_dtype"], target,
                            transpose=ba.arguments["transpose"],
                            polynomial=ba.arguments["poly_coeffs"] is not None,
-                           interpret=ba.arguments["interpret"],
-                           refused=lambda candidate: report.refused(self, ba, candidate, target), ba=ba)
+                           interpret=ba.arguments["interpret"], ba=ba)
 
     def _fwd(self, x: jax.Array, poly_coeffs: jax.Array | None = None, *, transpose: bool = False,
              out_dtype: str = "bfloat16", interpret: bool = False, config: Tiles,

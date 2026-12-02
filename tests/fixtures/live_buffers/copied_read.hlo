@@ -1,0 +1,9 @@
+HloModule m, is_scheduled=true, entry_computation_layout={(f32[2]{0})->(f32[2]{0}, f32[2]{0})}
+
+ENTRY e {
+  p = f32[2]{0} parameter(0)
+  a = f32[2]{0} sine(p), metadata={op_name="jit(f)/jvp(g)/sin"}
+  c = f32[2]{0} copy(a), metadata={op_name="jit(f)/jvp(g)/copy"}
+  b = f32[2]{0} exponential(c), metadata={op_name="jit(f)/transpose(jvp(g))/exp"}
+  ROOT t = (f32[2]{0}, f32[2]{0}) tuple(c, b)
+}

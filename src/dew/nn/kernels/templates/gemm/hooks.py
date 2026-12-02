@@ -3,7 +3,7 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates.hooks import lowering_rules, lowers
+from dew.nn.kernels.templates.hooks import lowers
 
 
 @dataclasses.dataclass(frozen=True)
@@ -59,6 +59,56 @@ class Hooks:
         return {'prologue': self.before(), 'prologue_axes': self.prologue_axes, 'epilogue': self.after(),
                 'epilogue_axes': self.epilogue_axes, 'out_dtypes': self.out_dtypes,
                 **({'out_forms': self.out_forms} if self.out_forms else {})}
+
+
+@dataclasses.dataclass(frozen=True)
+class StatedEpilogue:
+    """An epilogue `fn` stating the consumers it computes (`consumers`, `consumer_form`: read off the program
+    its owner holds at its own shapes, `fused_gemm`'s region), which a receipt keys a dense product's cell by
+    (`grouped_cells.Timed.epilogue`); a launch calls it as `fn`. A hook stating none matches no receipt."""
+    fn: Callable
+    consumers: tuple
+
+    def __call__(self, *args):
+        return self.fn(*args)
+
+
+def consumer_form(jaxpr, sides: int) -> tuple:
+    """What a consumer program of `sides` side arrays then the product's accumulator computes (`jaxpr`, as
+    `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
+    a side by its place, dtype and which of the accumulator's extents it spans, a constant by its type, an
+    earlier equation's output by its place, a literal by its value) and its outputs' dtypes, in order, then
+    the values it returns (`('outputs', operands)`: a named residual, `checkpoint_name`'s fp32 product beside
+    its rounding, is an output a launch writes, train 1526's review F1); equations that only lay one
+    operand's entries out again (`programs.rearranges`) passed through to it. `fused_gemm` states the program
+    its calls run in (`programs.flattened`), as the kernel's body runs it."""
+    import jax.extend.core as jcore
+
+    from dew.nn import programs
+
+    *held, acc = jaxpr.invars
+    accumulated = tuple(acc.aval.shape)
+    named: dict[object, tuple] = {acc: ('acc',)}
+    for place, var in enumerate(held[:sides]):
+        shape = tuple(var.aval.shape)
+        named[var] = ('side', place, str(var.aval.dtype),
+                      tuple(extent in shape for extent in accumulated), len(shape))
+    form = []
+
+    def operand(var) -> tuple:
+        return ('literal', repr(var.val)) if isinstance(var, jcore.Literal) else named[var]
+
+    for var in jaxpr.constvars:
+        named[var] = ('constant', str(var.aval.dtype), tuple(var.aval.shape))
+    for eqn in jaxpr.eqns:
+        operands = tuple(map(operand, eqn.invars))
+        if programs.rearranges(eqn.primitive) and len(operands) == 1 and len(eqn.outvars) == 1:
+            named[eqn.outvars[0]] = operands[0]
+            continue
+        for at, out in enumerate(eqn.outvars):
+            named[out] = ('eqn', len(form), *((at,) if at else ()))
+        form.append((eqn.primitive.name, operands, *(str(out.aval.dtype) for out in eqn.outvars)))
+    return (*form, ('outputs', tuple(map(operand, jaxpr.outvars))))
 
 
 @runtime_checkable
@@ -141,25 +191,36 @@ def _unsqueezed(hook, positions: tuple, tiles: int, *arguments):
 NO_HOOKS = Hooks()
 
 
-def _epilogue_layout(dtype, target):
-    """Accumulator register layout of `target`'s primary GPU bundle for `dtype`, or None on TPU/unbudgeted."""
-    if generation.tpu(target):
-        return None
+def hook_forms(family) -> Mapping | None:
+    """The special functions' forms a GEMM launch on `family` compiles its hooks in: those of the compiler
+    parameters it compiles with (`mosaic.Transport.compiled_with` at `mosaic_gpu.APPROX_MATH`), read as a
+    kernel equation's are (`emission.forms_of`): its count's and its admission's (`_lowers`,
+    `grouped_matmul.special_forms`)."""
+    from dew.nn.kernels.templates import emission
+    from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH
+
+    return emission.forms_of(family.compiled_with(approx_math=APPROX_MATH))
+
+
+def _hook_bundle(dtype, target):
+    """The bundle a launch on `target` of operands of `dtype` issues its hooks on: its most capable
+    (`bundles.of`); None on a TPU core."""
     from dew.nn.kernels.templates import bundles
 
-    groups = bundles.groups(target.generation, dtype, stated=True, tpu=False)
-    if not groups or not groups[0]:
-        return None
-    family = groups[0][0]
-    return family.layout if family.budgets_registers else None
+    return None if generation.tpu(target) else bundles.of(target.generation, dtype, stated=True)
 
-def _lowers(hook, tiles: tuple, sides, rules, *, layout=None) -> bool:
-    """`hooks.lowers` of `hook` on its `tiles` and its side tiles, its accumulator in `layout`
-    (`quantized.epilogue_layout`: an epilogue's register layout, none for a prologue's)."""
+
+def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool:
+    """`hooks.lowers` of `hook` on its `tiles` and its side tiles for a launch on `target` of operands of
+    `dtype` (its issuing bundle, `_hook_bundle`, resolved once): an `epilogue`'s accumulator in the bundle's
+    register layout where it budgets registers (`quantized.epilogue_layout`; a TPU core's none, row 12038), a
+    prologue's in none, its special functions in the forms the launch compiles them in (`hook_forms`)."""
     from dew.nn.kernels.templates.gemm import quantized
 
+    family = _hook_bundle(dtype, target)
+    layout = family.layout if epilogue and family is not None and family.budgets_registers else None
     with quantized.epilogue_layout(layout):
-        return lowers(hook, (*tiles, *sides), rules)
+        return lowers(hook, (*tiles, *sides), target, None if family is None else hook_forms(family))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,6 +233,8 @@ class ColumnLocal:
     other its issuer's own read-out (a register accumulator's whole, tcgen05's 64 columns)."""
 
     hook: Callable
+    rows_local: bool = False
+    """Each row's value and cotangent read only that row, also in a tile across two groups."""
 
     def __call__(self, *tiles):
         return self.hook(*tiles)
@@ -222,16 +285,27 @@ def read_out(family, part: tuple[int, int], dtypes: tuple, forms: tuple, staging
 
 
 def hook_lowers(hook, tiles: tuple, target) -> bool:
-    """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `lowering_rules`): a caller's
+    """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `hooks.lowers`): a caller's
     hook asked before it is bound to a launch (`dew.nn.gated_mlp`'s gated product)."""
     dtype = tiles[0].dtype if tiles else jnp.bfloat16
-    return _lowers(hook, tiles, (), lowering_rules(target), layout=_epilogue_layout(dtype, target))
+    return _lowers(hook, tiles, (), target, dtype, epilogue=True)
+
+
+def sides_in_order(hooks: Hooks) -> bool:
+    """Whether each of `hooks`' side operands names the launch axes it follows in the order a Mosaic GPU
+    launch lays its own tile (`sides.in_launch_order`), which it loads the side's tile in and whose lowering
+    takes no transpose: an epilogue adding one on its columns before its rows found no layout in Mosaic GPU's
+    inference on wgmma (row 14207), so another route takes it (Triton's, which transposes a tile, or the
+    portable program)."""
+    from dew.nn.kernels.templates.gemm.sides import in_launch_order
+
+    return (all(in_launch_order(axes, 'prologue') for axes in hooks.prologue_axes)
+            and all(in_launch_order(axes, 'epilogue') for axes in hooks.epilogue_axes))
 
 
 def hooks_lower(ba, dtype, target) -> bool:
-    """Whether `target`'s Mosaic launches take a bound launch's hooks (`_lowers`, `lowering_rules`), traced on
+    """Whether `target`'s Mosaic launches take a bound launch's hooks (`_lowers`, `hooks.lowers`), traced on
     128-wide tiles: the primitives a hook makes do not depend on its tile's extents."""
-    rules = lowering_rules(target)
     hooks = ba.arguments['hooks']
 
     def tiles(name, axes_of):
@@ -239,7 +313,6 @@ def hooks_lower(ba, dtype, target) -> bool:
                 for side, axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)]
 
     return (_lowers(hooks.before(), (jax.ShapeDtypeStruct((128, 128), dtype),),
-                    tiles('prologue_operands', hooks.prologue_axes), rules, layout=None)
+                    tiles('prologue_operands', hooks.prologue_axes), target, dtype, epilogue=False)
             and _lowers(hooks.after(), (jax.ShapeDtypeStruct((128, 128), jnp.float32),) * hooks.accumulators,
-                        tiles('epilogue_operands', hooks.epilogue_axes), rules,
-                        layout=_epilogue_layout(dtype, target)))
+                        tiles('epilogue_operands', hooks.epilogue_axes), target, dtype, epilogue=True))

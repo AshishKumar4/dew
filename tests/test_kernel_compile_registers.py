@@ -1,5 +1,9 @@
 """The compile gate's reading of ptxas's notes: a kernel whose assembly ptxas notes a performance loss of
 fails it."""
+import dataclasses
+import functools
+from typing import ClassVar
+
 import jax
 import jax.numpy as jnp
 import kernel_compile as kc
@@ -8,7 +12,7 @@ from fla_gdn_support import KernelCase
 from generation_support import lowers
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels.templates import assembled
+from dew.nn.kernels.templates import assembled, swizzling
 
 SERIALIZING = ("ptxas info    : (C7512) Potential Performance Loss: wgmma.mma_async instructions are "
                "serialized due to insufficient register resources for the function "
@@ -107,7 +111,6 @@ def _register_bound_product(depth: int):
     leaves its MMA pipeline short of registers: ptxas serializes it (FS-6456-SCAN5: C7511 spill-free at
     depth 128, C7512 at 64)."""
     from jax._src.pallas.mosaic_gpu import pallas_call as mosaic_pallas_call
-    from jax.experimental import pallas as pl
 
     swizzled = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))
 
@@ -116,7 +119,7 @@ def _register_bound_product(depth: int):
             plgpu.wgmma(acc_ref, a_ref[...], b_ref)
             return acc_ref[...]
 
-        o_ref[...] = pl.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
+        o_ref[...] = swizzling.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32))
 
     return mosaic_pallas_call.pallas_call(
         kernel,
@@ -263,7 +266,6 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
     `uses_tmem=None` when `decoded=False`; each the least kernel of its kind, where an attention forward
     and an fp32 decode's four Triton kernels took 122 s (row 12717; the decode alone 66 s, FS-12717-TRITON1;
     these two 21 s, FS-12717-TMEM3)."""
-    import functools
 
     import numpy as np
     from jax.experimental import pallas as pl
@@ -298,3 +300,310 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
     triton_raw = [b for b in assembled.binaries(exe_t, decoded=False) if b.kind == "triton"]
     assert triton_decoded and all(b.uses_tmem is False for b in triton_decoded), triton_decoded
     assert triton_raw and all(b.uses_tmem is None for b in triton_raw), triton_raw
+
+
+def _run(name: str, spilled: int = 0, **fields) -> dict:
+    """A compile record of one H100 kernel ptxas assembled spilling `spilled` bytes at its launch's register
+    cap, its PTX dumped here."""
+    record = _assembled_record("k", kc.Assembled(160, spilled, ()))
+    kernel = {**record["kernels"][0], "dumped": True, "cap": 168}
+    return {**record, "name": name, "kernels": [kernel], **fields}
+
+
+def test_each_builds_run_of_a_case_is_held_to_the_gates_checks():
+    """Row 10766: each build's run of a case (`record['builds']`, the program that build's derivations select,
+    as it assembles it) is held to the gate's checks as the case's first run is (`mosaic_failures`,
+    `failing_runs`), one of the first run's program (`same`) as much as one of its own: a build's evidence
+    failing them fails the case; a run whose kernel its build could not judge for want of its PTX
+    (`unjudged`) fails and runs the case again in a process of its own (`_undumped`)."""
+    clean, spilling = _run("k"), _run("k under cuda13", spilled=24, same="k")
+    assert kc.mosaic_failures([clean]) == [] and not kc._undumped([clean])
+    case = {**clean, "builds": {"cuda13": spilling}}
+    (failure,) = kc.mosaic_failures([case])
+    assert failure.startswith("k under cuda13")
+    assert [run["name"] for run in kc.failing_runs(case)] == ["k under cuda13"]
+    assert kc.mosaic_failures([{**clean, "builds": {"cuda13": _run("k under cuda13", same="k")}}]) == []
+    unjudged = {**clean, "builds": {"cuda13": _run("k under cuda13", same="k", unjudged=["k"])}}
+    assert kc._undumped([unjudged])
+    assert [run["name"] for run in kc.failing_runs(unjudged)] == ["k under cuda13"]
+
+
+
+def test_a_spill_of_one_builds_run_alone_is_its_cases_spill():
+    """`kernel_compile.spills` reads every build's run of a case (`runs`): a case whose first run holds and
+    whose cuda13 run spills spills there alone, by that run's name, and one whose every run holds spills
+    nowhere (Train 1470's review: three checks read the first run's figures alone and missed a spill of
+    cuda13's)."""
+    clean = _run("k")
+    case = {**clean, "builds": {"cuda13": _run("k under cuda13", spilled=24, same="k")}}
+    assert kc.spills([case]) == {"k under cuda13": {"k"}}
+    assert kc.spills([{**clean, "builds": {"cuda13": _run("k under cuda13", same="k")}}]) == {}
+
+
+def test_another_builds_run_names_a_rejected_kernel_a_triton_one_and_one_of_no_ptx_apart():
+    """A build's judge (`kernel_compile._Rebuilt`) names each kernel it could not remake by why: a Mosaic
+    kernel whose PTX that build's ptxas rejects, with its report's tail (`rejected`), a failure of its run
+    naming the rejection and no retry of its case (`_undumped`); one of no PTX printed here (`unjudged`),
+    the retry's; and a Triton kernel, none of whose PTX Mosaic printed, its binary the compiling build's
+    (`unqualified`) (Train 1470's review: a rejection read as missing PTX and retried, and a cuda12 Triton
+    binary taken as cuda13's)."""
+    mosaic = assembled.Binary("k", "0123456789", 128, 0, "mosaic_gpu")
+    kernels = {"k": ("e" * 16, mosaic), "m": ("f" * 16, dataclasses.replace(mosaic, kernel="m")),
+               "t": (None, dataclasses.replace(mosaic, kernel="t", kind="triton"))}
+    kc.PTX["e" * 16] = "//\n.version 8.0\n.target sm_90a\n.address_size 64\nnot an instruction;\n"
+    judge = kc._Rebuilt("cuda12", "sm90")
+    try:
+        assert judge(kernels) == kernels
+    finally:
+        del kc.PTX["e" * 16]
+    k, m, t = (assembled.launch_name(name, mosaic.launch) for name in "kmt")
+    assert list(judge.rejected) == [k] and judge.rejected[k].strip()
+    assert (judge.unjudged, judge.unqualified) == ([m], [t])
+    run = {**_run("k under cuda12", build="cuda12"), "rejected": judge.rejected}
+    (failure,) = kc.mosaic_failures([run])
+    assert "ptxas rejects" in failure and not kc._undumped([run]) and kc._unjudged(run) == [failure]
+
+
+def test_a_ladder_steps_by_the_spill_roles_of_the_build_that_spilled():
+    """A kernel's report carries the roles its judged binary spilled in (`Report.spilled_in`, `reports`),
+    and a ladder reads them from its run's reports (`kernel_compile.spill_roles`), never from this process's
+    binaries, which another build's run did not spill in (Train 1470's review: a forked ladder stepped by the
+    host's clean roles where cuda13 alone spilled in its consumers)."""
+    judged = assembled.Binary("k", "0123456789", 128, 0, "mosaic_gpu", spilled_in=("consumers",))
+    (found,) = kc.reports({}, [judged])
+    assert found.spilled_in == ("consumers",)
+    run = {**_run("k under cuda13", spilled=24),
+           "binaries": [dataclasses.asdict(dataclasses.replace(judged, spilled_in=("producer",)))]}
+    run["kernels"] = [{**run["kernels"][0], "spilled_in": list(found.spilled_in)}]
+    assert kc.spill_roles([run]) == {"k": ("consumers",)}
+
+def test_a_certifications_ptx_is_the_one_its_own_compile_printed(tmp_path, monkeypatch):
+    """PTX modules Mosaic dumped of one kernel's name and launch, each under a name of its compile's own
+    numbering: a certification's bound to its own kernels' module, of the dumps its own compile wrote alone
+    (`kernel_compile._Bound`, `report.Judge.compiling`): a failed compile's dump none of a later one's, a
+    compile that printed none (Mosaic compiles a module once a process) binding none, a later certification's
+    written over an earlier one's file its own, two of one name in one compile neither's; a program's read
+    after its compile (`_read_printed`), apart from a certification's of its name."""
+    lowering, compiling = tmp_path / "lowering", tmp_path / "compiling"
+    for directory in (lowering, compiling):
+        directory.mkdir()
+    monkeypatch.setenv("MOSAIC_GPU_DUMP_TO", str(lowering))
+
+    def dumped(directory, number, body):
+        (directory / f"k_{number}.ptx").write_text(
+            f"//\n{kc.PTX_MODULE}\n.visible .entry k__l0123456789_mosaic_gpu_kernel(\n)\n{{\n{body}\n}}\n")
+
+    def certified(judge, module, *bodies):
+        with judge.compiling():
+            for number, body in bodies:
+                dumped(lowering, number, body)
+        judge({"k__l0123456789": (module, None)})
+
+    judge = kc._Bound()
+    with judge.compiling():
+        dumped(lowering, 1, "failed")  # a compile that failed: its judge never called
+    certified(judge, "a" * 16)  # its module compiled before: printed none
+    certified(judge, "b" * 16, (2, "certified"))
+    certified(judge, "c" * 16, (2, "later rung"))
+    certified(judge, "d" * 16, (3, "one"), (4, "other"))
+    dumped(compiling, 7, "compiled")
+    kc._read_printed(compiling.glob("*.ptx"), {"k__l0123456789": "e" * 16})
+    assert "a" * 16 not in kc.PTX and "d" * 16 not in kc.PTX
+    assert ("certified" in kc.PTX["b" * 16] and "later rung" in kc.PTX["c" * 16]
+            and "compiled" in kc.PTX["e" * 16])
+
+
+@lowers("sm90")
+def test_a_builds_rebuilt_kernel_is_that_builds_assembly_of_its_own_modules_ptx():
+    """A kernel remade as a build assembles it (`kernel_compile._Rebuilt`, the judge a build's run certifies
+    and reads its program by): its registers and notes of a loss that build's ptxas's of the PTX printed of
+    its module (`_assembly`), its launch's facts (its name, launch and shared bytes) its compile's; one of a
+    module no PTX of which printed here is left as compiled and named unjudged."""
+    shapes = (jax.ShapeDtypeStruct((64, 128), jnp.float16), jax.ShapeDtypeStruct((128, 128), jnp.float16))
+    (record,) = kc.compile_mosaic_kernels(
+        [KernelCase("register_bound", lambda: (_register_bound_product(128), shapes))], "sm90")
+    (found,) = record["binaries"]
+    binary = assembled.Binary(**{**found, "notes": tuple(assembled.AssemblerNote(**note)
+                                                         for note in found["notes"])})
+    (module,) = record["modules"].values()
+    for build in kc.judged_builds("sm90"):
+        judge = kc._Rebuilt(build, "sm90")
+        ((_, rebuilt),) = judge({"k": (module, binary)}).values()
+        read = kc._assembly(module, "sm90", build).read
+        codes = tuple(note.code for note in rebuilt.notes)
+        assert (rebuilt.registers, codes) == (read.registers, read.losses)
+        assert (rebuilt.kernel, rebuilt.launch, rebuilt.shared) == (
+            binary.kernel, binary.launch, binary.shared)
+        assert judge.unjudged == []
+    judge = kc._Rebuilt("cuda12", "sm90")
+    assert judge({"k": ("0" * 16, binary)}) == {"k": ("0" * 16, binary)}
+    assert judge.unjudged == [assembled.launch_name(binary.kernel, binary.launch)]
+
+
+@lowers("sm90")
+def test_a_case_runs_as_another_builds_verdicts_select_its_program():
+    """Row 10766: a case run as another build certifies its launches (`kernel_compile._run` under a judge,
+    `report.judging`) runs the program that build's derivations select, compiled and read as the case's own
+    run is: a judge refusing the derived config's kernels steps its launch past it to a program of its own,
+    the derived config certified refused there alone; one refusing nothing selects the case's own program,
+    compiling nothing (`same`)."""
+    from dew.nn.kernels import gemm, generation
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    shapes = (bf16((2048, 4096)), bf16((4096, 4096)))
+    case = KernelCase("dense", lambda: (lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16), shapes))
+    class Refusing(kc._Bound):
+        """The first launch certified (the derived config's) spilling, every other as compiled."""
+
+        first: ClassVar[set[str]] = set()
+
+        def __call__(self, kernels):
+            kernels = super().__call__(kernels)
+            if not Refusing.first:
+                Refusing.first.update(module for module, _ in kernels.values())
+            return {name: (module, dataclasses.replace(binary, spilled=64) if module in Refusing.first
+                           else binary) for name, (module, binary) in kernels.items()}
+
+    with generation.chosen(grouped_matmul="mosaic"):
+        own = kc._header(case, "sm90")
+        kc._run(case, "sm90", own, "cuda12")
+        runs = {}
+        for name, judge in (("refusing", Refusing()), ("holding", kc._Bound())):
+            runs[name] = kc._header(case, "sm90")
+            kc._run(case, "sm90", runs[name], "cuda12", judge=judge, earlier={own["lowered"]: own})
+    assert "error" not in own and own["kernels"], own
+    refusing, holding = runs["refusing"], runs["holding"]
+    assert holding["same"] == own["name"] and holding["kernels"] == own["kernels"]
+    assert "same" not in refusing and refusing["lowered"] != own["lowered"]
+    assert refusing["kernels"] and kc.failing_runs(refusing) == [], kc.mosaic_failures([refusing])
+    verdicts = [any(refused for *_, refused in cert["kernels"].values())
+                for cert in refusing["certifications"]]
+    assert verdicts[0] and not verdicts[-1], refusing["certifications"]
+
+
+def test_executable_binaries_skips_discarded_disassembly_only_under_full_rebuilt(monkeypatch):
+    """`kernel_compile._executable_binaries` skips `decoded=True` on the host executable only when `_Rebuilt`
+    rebuilds every kernel from dumped PTX, and preserves `decoded=True` for `_Bound`/None, Triton or mixed
+    Mosaic+Triton executables, unjudged kernels (missing PTX), and ptxas-rejected kernels."""
+    calls: list[bool] = []
+    mosaic_raw = assembled.Binary("m", "0123456789", 128, 0, "mosaic_gpu", shared=4096, index=0)
+    mosaic_dec = dataclasses.replace(mosaic_raw, uses_tmem=False, spilled_in=())
+    triton_raw = assembled.Binary("t", "abcdef0123", 64, 0, "triton", shared=2048, index=1)
+    triton_dec = dataclasses.replace(triton_raw, uses_tmem=False, spilled_in=())
+    rebuilt_bin = assembled.Binary("rebuilt", None, 132, 0, "mosaic_gpu", uses_tmem=False, spilled_in=())
+    module = "a" * 16
+    modules = {assembled.launch_name(mosaic_raw.kernel, mosaic_raw.launch): module}
+    pair: list[tuple[assembled.Binary, assembled.Binary]] = [(mosaic_raw, mosaic_dec)]
+    rebuilt_out: list[assembled.Binary | None] = [rebuilt_bin]
+
+    def fake_binaries(executable, *, decoded: bool = False, spills: bool = False):
+        del executable, spills
+        calls.append(decoded)
+        return [dec if decoded else raw for raw, dec in pair]
+
+    def fake_assembly(mod: str, generation: str, build: str):
+        del mod, generation, build
+        return kc.Assembly(kc.Assembled(132, 0, ()), rebuilt_out[0], "")
+
+    monkeypatch.setitem(kc.PTX, module, "// ptx")
+
+    # 1. Host judge (_Bound / None) always decodes the original executable.
+    for judge in (None, kc._Bound()):
+        calls.clear()
+        out = kc._executable_binaries(object(), modules, judge, read_binaries=fake_binaries,
+                                      rebuild=fake_assembly)
+        assert calls == [True] and out == [dataclasses.asdict(mosaic_dec)]
+
+    # 2. _Rebuilt supplying every Mosaic GPU kernel skips decoded=True completely.
+    calls.clear()
+    rebuilt_judge = kc._Rebuilt("cuda13", "sm90")
+    out = kc._executable_binaries(object(), modules, rebuilt_judge, read_binaries=fake_binaries,
+                                  rebuild=fake_assembly)
+    assert calls == [False]
+    assert out == [dataclasses.asdict(dataclasses.replace(
+        rebuilt_bin, kernel=mosaic_raw.kernel, launch=mosaic_raw.launch, caller=mosaic_raw.caller,
+        shared=mosaic_raw.shared, index=mosaic_raw.index))]
+
+    # 3. Mixed Mosaic+Triton falls back to decoded=True so the Triton binary keeps its disassembly.
+    calls.clear()
+    pair[:] = [(mosaic_raw, mosaic_dec), (triton_raw, triton_dec)]
+    out = kc._executable_binaries(object(), modules, rebuilt_judge, read_binaries=fake_binaries,
+                                  rebuild=fake_assembly)
+    assert calls == [False, True]
+    assert out == [dataclasses.asdict(mosaic_dec), dataclasses.asdict(triton_dec)]
+
+    # 4. Unjudged Mosaic kernel (module missing from PTX) falls back to decoded=True.
+    calls.clear()
+    pair[:] = [(mosaic_raw, mosaic_dec)]
+    out = kc._executable_binaries(object(), {}, rebuilt_judge, read_binaries=fake_binaries,
+                                  rebuild=fake_assembly)
+    assert calls == [False, True] and out == [dataclasses.asdict(mosaic_dec)]
+
+    # 5. Rejected Mosaic kernel (rebuild returns binary=None) falls back to decoded=True.
+    calls.clear()
+    rebuilt_out[0] = None
+    out = kc._executable_binaries(object(), modules, rebuilt_judge, read_binaries=fake_binaries,
+                                  rebuild=fake_assembly)
+    assert calls == [False, True] and out == [dataclasses.asdict(mosaic_dec)]
+
+
+@lowers("sm90")
+def test_rebuilt_judge_skips_host_disassembly_with_identical_judgment():
+    """Running a Mosaic GPU case under a non-host CUDA build (`_Rebuilt`) skips `decoded=True` on the host
+    executable while producing the exact same kernel reports, failures, spills, spill roles, unjudged,
+    rejected, and unqualified judgments as decoding the host executable first; a mixed Mosaic+Triton case
+    under the same build keeps `decoded=True` so its Triton disassembly (`uses_tmem`) is preserved."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
+
+    rebuilt_builds = [build for build in kc.judged_builds("sm90") if build not in kc.cuda_builds()]
+    if not rebuilt_builds:
+        pytest.skip("environment judges no non-host CUDA build on sm90")
+    other = rebuilt_builds[0]
+    shapes = (jax.ShapeDtypeStruct((64, 128), jnp.float16), jax.ShapeDtypeStruct((128, 128), jnp.float16))
+    mosaic_case = KernelCase("register_bound", lambda: (_register_bound_product(128), shapes))
+
+    decoded_calls: list[bool] = []
+
+    def spy_binaries(executable, *, decoded: bool = False, spills: bool = False):
+        decoded_calls.append(decoded)
+        return assembled.binaries(executable, decoded=decoded, spills=spills)
+
+    # Run 1: optimized _Rebuilt path (must skip decoded=True on the host executable).
+    (optimized,) = kc._compiled_here([mosaic_case], "sm90", builds=(other,), read_binaries=spy_binaries)
+    assert decoded_calls and all(not flag for flag in decoded_calls), decoded_calls
+
+    # Run 2: force decoded=True on the host executable and compare every judgment field.
+    def forced_decoded(executable, modules, judge, *, read_binaries=assembled.binaries):
+        del modules, judge
+        return [dataclasses.asdict(found) for found in read_binaries(executable, decoded=True)]
+
+    (reference,) = kc._compiled_here([mosaic_case], "sm90", builds=(other,), binary_reader=forced_decoded)
+
+    for field in ("kernels", "unjudged", "rejected", "unqualified"):
+        assert optimized[field] == reference[field], (field, optimized[field], reference[field])
+    assert kc.mosaic_failures([optimized]) == kc.mosaic_failures([reference])
+    assert kc.spills([optimized]) == kc.spills([reference])
+    assert kc.spill_roles([optimized]) == kc.spill_roles([reference])
+
+    # Run 3: mixed Mosaic + Triton executable under _Rebuilt must still decode the original binaries so the
+    # Triton kernel preserves its disassembly (uses_tmem is False, not None).
+    decoded_calls.clear()
+
+    def doubled(x_ref, o_ref):
+        o_ref[...] = x_ref[...] * 2
+
+    row = jax.ShapeDtypeStruct((1024,), jnp.float32)
+    doubling = pl.pallas_call(doubled, out_shape=row, compiler_params=pltriton.CompilerParams(),
+                              name="doubled__l0123456789")
+    product = _register_bound_product(128)
+
+    def mixed(a, b, vec):
+        return product(a, b), doubling(vec)
+
+    mixed_case = KernelCase("mixed_mosaic_triton", lambda: (mixed, (*shapes, row)))
+    (mixed_run,) = kc._compiled_here([mixed_case], "sm90", builds=(other,), read_binaries=spy_binaries)
+    assert True in decoded_calls, decoded_calls
+    triton_bins = [binary for binary in mixed_run["binaries"] if binary["kind"] == "triton"]
+    assert triton_bins and all(binary["uses_tmem"] is False for binary in triton_bins), triton_bins
+    assert mixed_run["unqualified"], mixed_run

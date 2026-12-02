@@ -461,17 +461,21 @@ def steps_from(model, variables, cache, ids):
     return jnp.moveaxis(steps, 0, 1), cache
 
 
-@jax.jit
-def moved(tree, key: jax.Array, scale: float):
+def moved_apart(tree, key: jax.Array, scale: float):
     """`tree` with each floating leaf moved by `scale` times its own normal draw from `key`, its dtype
     kept, so no zero-initialized layer answers every input alike or takes no gradient; other leaves as
-    they are. One program draws and moves every leaf, compiled once a tree's structure and shapes."""
+    they are. Each leaf drawn and moved on its own, eagerly: a model's tree of thousands of leaves, which as
+    one program compiled for a minute (Gemma 3n's, row 14080)."""
     leaves, structure = jax.tree.flatten(tree)
     keys = jax.random.split(key, len(leaves))
     return jax.tree.unflatten(structure, [
         (leaf + scale * jax.random.normal(each, leaf.shape)).astype(leaf.dtype)
         if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf
         for leaf, each in zip(leaves, keys, strict=True)])
+
+
+moved = jax.jit(moved_apart)
+"""`moved_apart` as one program drawing and moving every leaf, compiled once a tree's structure and shapes."""
 
 
 def encoded_form(quantization, tensors, names):
@@ -556,3 +560,27 @@ def allocating(monkeypatch, limit: int, pool: int, in_use: int = 0) -> None:
         return {"bytes_limit": limit, "bytes_in_use": held, "pool_bytes": grown,
                 "largest_free_block_bytes": grown - held}
     monkeypatch.setattr(jax.Device, "memory_stats", read)
+
+
+def saved_past_arguments(fn: Callable, *arguments) -> list:
+    """The values `fn`'s derivative over `arguments` saves past the arguments themselves, as
+    `jax.ad_checkpoint.print_saved_residuals` lists them, read off the traced program, never off a
+    diagnostic's wording: each residual leaf `jax.vjp` holds, once each by its own identity, but an input
+    of the trace, which a precision rounding (`reduce_precision`, `precision.rounded_to`) is traced back
+    through as JAX's listing traces it (an argument saved as it is held, rounded or not). A value saved
+    beside its own rounding is two values saved."""
+    def residuals(*arguments):
+        return jax.tree.leaves(jax.vjp(fn, *arguments)[1])
+
+    program = jax.make_jaxpr(residuals)(*arguments).jaxpr
+    rounded = {id(eqn.outvars[0]): eqn.invars[0] for eqn in program.eqns
+               if eqn.primitive is jax.lax.reduce_precision_p}
+
+    def source(value):
+        while id(value) in rounded:
+            value = rounded[id(value)]
+        return value
+
+    inputs = {id(value) for value in program.invars}
+    saved = {id(value): value.aval for value in program.outvars if id(source(value)) not in inputs}
+    return list(saved.values())

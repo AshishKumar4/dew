@@ -72,12 +72,19 @@ from ..inputs import LayerInputs, PredictionPhase, coordinates_of
 from ..kernels import generation
 from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
-from ..mla import MLAMixer
 from ..ngpt import NGPT
 from ..norms import NormSite
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
-from ..protocols import EXITS, ExitPasses, OutputTable, ProjectionGroup, RecomputeStatement, declared_groups
+from ..protocols import (
+    EXITS,
+    ExitPasses,
+    IndexedMixer,
+    OutputTable,
+    ProjectionGroup,
+    RecomputeStatement,
+    declared_groups,
+)
 from ..rope import Scaling
 from ..sharding import RESIDUAL, constrain
 from ..value_experts import ValueExperts
@@ -109,8 +116,8 @@ from .decoder_cache import named_caches, trunk_cache
 from .decoder_fields import refuse_unbuildable, settle_fields, softmax_attention_layers
 from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_collections, split_stages
 from .embeddings import prepared_embeddings
-from .layer_names import group_layers, layer_index
-from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, run_period, scan_groups
+from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
+from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, scan_groups
 from .looping import run_loop
 
 _INTERMEDIATES = "intermediates"
@@ -649,11 +656,21 @@ class CausalTransformer(LinearProducts):
         bound to them reads them. `scanned` records whether those fetches are
         sequenced, which a host layout requires.
         """
-        return (DecoderBank((), self.stored_view(store), scanned=decoder_stages.scanned()),)
+        return (DecoderBank((), self._planned_view(store), scanned=decoder_stages.scanned()),)
 
     def stored_view(self, store: Variables) -> StackView:
-        """How `store` holds this decoder's layer stack (`bank_sites`), as a decoder bound to its shapes
-        plans its runs (`SteppedFeedForward`)."""
+        """How `store` holds this decoder's layer stack (`SteppedFeedForward`): where a one-stage state holds
+        its runs stacked by stage (a one-stage fit's, `dew.training.stages`), the view its runs were stacked
+        under (`stage_sites` at one stage), else as a decoder bound to its shapes plans its runs, a store
+        banked by run's among them (`bank_sites`)."""
+        if stage_count(store) == 1 and stacked_by_stage(dict(store).get('params', {})):
+            (site,) = self.stage_sites(store, 1)
+            return site.view
+        return self._planned_view(store)
+
+    @nn.nowrap
+    def _planned_view(self, store: Variables) -> StackView:
+        """The runs a decoder bound to `store`'s shapes plans (`groups`), as its banks hold them."""
         return self._view_of(store, lambda module: StackView(module.groups))
 
     @nn.nowrap
@@ -816,7 +833,7 @@ class CausalTransformer(LinearProducts):
                                for index, key in enumerate(zip(specs, structures, strict=True)))
         self.block = block
         self.layers = [block(index, f'layers_{index}') for index in range(self.num_layers)]
-        self.groups = (tuple((first + start, count) for first, end in self._loop_spans()
+        self.groups = (tuple((first + start, count) for first, end in self.loop_spans()
                              for start, count in scan_groups(self.scan_keys[first:end], self.bank_layers))
                        if decoder_stages.scanned() else tuple((index, 1) for index in range(self.num_layers)))
         self.mtp = decoder_predictions.depths(self, types, kinds, mixer_spec, gated_mlp, routed, wiring)
@@ -1524,10 +1541,12 @@ class CausalTransformer(LinearProducts):
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """Where the run a pipeline over `stages` (or one stage's scan) stacks is stored in `store`, the
-        variables a stage-local state is made from (`decoder_stages.stage_view`): none for a looped stack, nor
-        on one stage where no scan stacks a run (a stack that does not scan, or whose runs are one layer
-        each)."""
-        if self.loop is not None:
+        variables a stage-local state is made from (`decoder_stages.stage_view`): on one stage each run its
+        scan reads, a looped stack's each part's apart (`loop_spans`), a block whose training passes read
+        it gathered by layer marked so (`DecoderBank.gathered`, `Loop.gathered`), which a decode reads
+        stacked; none for a looped stack over a pipeline, which runs it whole, nor on one stage where no
+        scan stacks a run (a stack that does not scan, or whose runs are one layer each)."""
+        if self.loop is not None and stages > 1:
             return ()
         # A one-stage state another run stacked, which this stack does not scan, holds the runs this stack
         # scanning would (its periods among them): read as that stack's, it goes back onto its layers.
@@ -1537,11 +1556,16 @@ class CausalTransformer(LinearProducts):
             view = self._view_of(store, lambda module: decoder_stages.stage_view(module, stages))
         if stages == 1 and not (scans and any(count > 1 for _, count in view.groups)):
             return ()
-        return (DecoderBank((), view),)
+        frozen = (stages == 1 and not view.holds(dict(store).get('params', {}))
+                  and any(isinstance(tree, Mapping) and view.holds(tree)
+                          for name, tree in store.items() if name != 'params'))
+        return (DecoderBank((), view, frozen=frozen, gathered=self.loop is not None and self.loop.gathered),)
 
-    def _loop_spans(self) -> tuple[tuple[int, int], ...]:
+    @nn.nowrap
+    def loop_spans(self) -> tuple[tuple[int, int], ...]:
         """The layer ranges this decoder runs separately (`run_loop`), in order: the whole stack without a
-        loop, or its prelude, its block (each message block apart under `Loop.messages`) and its coda."""
+        loop, or its prelude, its block (each message block apart under `Loop.messages`) and its coda: no
+        scanned run crosses from one into the next (`groups`, `decoder_stages.one_stage_runs`)."""
         if self.loop is None:
             return ((0, self.num_layers),)
         first, end = self.loop.layers or (0, self.num_layers)
@@ -1600,78 +1624,57 @@ class CausalTransformer(LinearProducts):
                 train=train, decode=decode,
                 kv_store=dict(kv_store) if kv_store is not None else ({} if self.provides else None),
                 per_layer_input=None if per_layer_input is None else per_layer_input.layer(first),
-                attention_metadata=attention_metadata), self._layer_shapes_at(first))
+                attention_metadata=attention_metadata), self.layer_shapes((first,))[0])
         output = output if opened is False else output[0]
         output = output.streams if isinstance(output, Carried) else output
         return jnp.result_type(streams.dtype, output.dtype)
 
-    def first_layer_shapes(self) -> dict:
-        """Return the stack's first layer's variables as shape/dtype structs (`layer_shapes`)."""
-        return self.layer_shapes(0)
-
-    def layer_shapes(self, run: int) -> dict:
-        """Return the first layer of the stack's run `run` (`groups`) as shape/dtype structs.
-
-        These are the layer's variables, a bank's first row with the layer axis
-        dropped, or the layer's variables completed by the bank's
-        (`banked_collections`), or a stage-local store's first stage's first
-        row of the run that holds the layer (`StackView.stage_form`), on one
-        stage too. Nothing is read, fetched or sliced.
-        """
-        return self._layer_shapes_at(self.groups[run][0], run=run)
-
     @nn.nowrap
-    def _layer_shapes_at(self, index: int, *, run: int | None = None) -> dict:
-        """Layer `index`'s stored variables as shape/dtype structs (`layer_shapes`), skipping captured
-        intermediates, which are outputs a layer never reads (and may hold non-array returns, row 11882)."""
-        if run is None:
-            run = next(position for position, (start, count) in enumerate(self.groups)
-                       if start <= index < start + count)
-        start, count = self.groups[run]
-        # The banks the run holding the layer keeps, its own alone: a looped pass's view hides the other
-        # spans' (`PassView`), which a whole-stack classification would refuse.
-        banked = self.banked_collections((start, start + count))
-        bank = StackView(self.groups).bank_names()[run]
-        layer = f'layers_{index}'
-        reader = self.variables.get('streaming', {}).get(bank, {}).get('bank')
-        if reader is not None:
-            return reader.shapes()
-        stacked = count > 1
+    def layer_shapes(self, layers: Sequence[int] | None = None) -> tuple[dict, ...]:
+        """Return stored layers `layers`' variables as shape/dtype structs, by default each run's first
+        (`groups`): what a decode cache's holders bind a run's layer to (`decoder_cache.trunk_cache`) and a
+        span's first layer runs over abstractly (`residual_dtype`).
 
-        def shapes(leaf, drop: bool):
-            return jax.ShapeDtypeStruct(leaf.shape[1:] if drop else leaf.shape, leaf.dtype)
+        In each collection, skipping captured intermediates (outputs a layer never reads, which may hold
+        non-array returns, row 11882), a layer's own entry joined with its row of each run that holds it,
+        the row's axes dropped: a bank's (a store banked by run, a bank beside its layers' rows, at a
+        collection's top alone), a stage-local store's, a pipeline's or one stage's, or a run as one stage's
+        scan reads it (`stage_sites`: a decode cache opened so, a periodic run's at the layer's position),
+        each found through the view that holds it (`StackView.run_at`); a streamed bank's from its reader.
+        The views are planned once for every layer asked (row 14302), and nothing is read, fetched or
+        sliced."""
+        groups = self.groups
+        layers = tuple(start for start, _ in groups) if layers is None else tuple(layers)
+        banks = StackView(groups)
+        names = banks.bank_names()
+        streamed = self.variables.get('streaming', {})
+        readers = [streamed.get(names[next(run for run, (start, count) in enumerate(groups)
+                                         if start <= index < start + count)], {}).get('bank')
+                   for index in layers]
+        views = () if all(reader is not None for reader in readers) else tuple(
+            site.view for site in self.stage_sites(self.variables, stage_count(self.variables)))
+        # The decoder's banks are its runs' names at the top of a collection alone: under `stages` a
+        # pipeline's runs are named within their stage, and only the stage views read them.
+        collections = {collection: (tree, {key: node for key, node in tree.items() if key != 'stages'})
+                       for collection, tree in self.variables.items() if collection != _INTERMEDIATES}
 
-        variables = {}
-        for collection, tree in self.variables.items():
-            if collection == _INTERMEDIATES:
-                continue
-            if collection in banked:
-                # A banked cache holds no entry for a layer that caches nothing.
-                if bank in tree:
-                    variables[collection] = jax.tree.map(
-                        functools.partial(shapes, drop=stacked), tree[bank])
-                continue
-            held = {}
-            if stacked and bank in tree:
-                held = jax.tree.map(functools.partial(shapes, drop=True), tree[bank])
-            if layer in tree:
-                held = merge(held, jax.tree.map(functools.partial(shapes, drop=False), tree[layer]))
-            for name, stage in tree.get('stages', {}).items():
-                layers = group_layers(name)
-                # A run that holds the layer: a one-stage run its group stacks, beside the leaves its
-                # stage-local state keeps on the layer itself (a frozen base joined in), or a pipeline's run
-                # where no such layer runs before it.
-                if layers is not None and layers.start == index and (stacked or layer not in tree):
-                    # The stage axis, a run's own layer axis; a periodic run's first layer at its first
-                    # position.
-                    rows = 1 + (len(layers) > 1)
-                    if run_period(self.scan_keys, index, len(layers)) > 1:
-                        stage, rows = stage['layers_0'], 2
-                    held = merge(held, jax.tree.map(
-                        lambda leaf, rows=rows: jax.ShapeDtypeStruct(leaf.shape[rows:], leaf.dtype), stage))
-            if held:
-                variables[collection] = held
-        return variables
+        def row_shapes(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...]):
+            node = functools.reduce(lambda node, key: node[key], keys, tree)
+            return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[len(rows):], leaf.dtype), node)
+
+        def shapes(index: int) -> dict:
+            layer, variables = f'layers_{index}', {}
+            for collection, (tree, top) in collections.items():
+                found = (banks.run_at(top, layer), *(view.run_at(tree, layer) for view in views))
+                places = [*([((layer,), ())] if layer in tree else []),
+                          *dict.fromkeys(place for place in found if place is not None)]
+                if places:
+                    variables[collection] = functools.reduce(
+                        merge, [row_shapes(tree, keys, rows) for keys, rows in places])
+            return variables
+
+        return tuple(reader.shapes() if reader is not None else shapes(index)
+                     for index, reader in zip(layers, readers, strict=True))
 
     @nn.nowrap
     def stage_split(self, stages: int) -> StageSplit:
@@ -2002,7 +2005,7 @@ class CausalTransformer(LinearProducts):
                      if mixer is not None)
 
     @property
-    def indexed_mixers(self) -> tuple[MLAMixer, ...]:
+    def indexed_mixers(self) -> tuple[IndexedMixer, ...]:
         return tuple(indexed for mixer in self.declared_mixers for indexed in mixer.indexed_mixers)
 
     @property

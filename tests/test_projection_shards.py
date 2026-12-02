@@ -6,6 +6,7 @@ entering apart, each one's gradient summed at its own shape. A mesh that splits 
 Explicit axis, no layout traced under, or a product no launch takes leaves the product to the partitioner."""
 import contextlib
 import math
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -21,7 +22,7 @@ from dew.mesh import DEFAULT_RULES
 from dew.nn.dense import Dense
 from dew.nn.joined import joined_dense
 from dew.nn.kernels import generation
-from dew.nn.sharding import boxed, placing
+from dew.nn.sharding import boxed, placing, stored_at
 from dew.telemetry.instrumentation import hlo_instructions
 from dew.telemetry.trace import collective
 
@@ -181,15 +182,18 @@ def test_a_projection_no_kernel_launches_per_shard_is_on_par_with_one_device(nam
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("axis", ["data", "fsdp"])
-def test_a_projection_read_apart_from_its_layer_runs_per_shard_as_its_layer_does(axis):
+@pytest.mark.parametrize("name", ["first", "layers_0_1"])
+def test_a_projection_read_apart_from_its_layer_runs_per_shard_as_its_layer_does(axis, name):
     """A projection read apart from its layer (`protocols.Projection`, as a vocabulary head reads
     `project_out`, through `dense.plain_product`), its kernel the parameter at its layer's path, on a
     two-device mesh splitting its rows, the template's kernel named and interpreted as an H100's: each
     device's launch on its own rows, on par with one device's (check 1) from float64, its compiled step
-    moving no operand between devices but an fsdp weight's gather (row 6047: it went to the partitioner)."""
+    moving no operand between devices but an fsdp weight's gather (row 6047: it went to the partitioner).
+    A module named as a decoder's scanned run outside any (`layers_0_1`) reads its own declaration, beside a
+    `layers_0` of other axes and rank (train 1560's review, F3: its name was read as a run's)."""
     from dew.nn.protocols import Projection
 
-    path = tuple(jax.tree_util.DictKey(key) for key in ("params", "first", "kernel"))
+    path = tuple(jax.tree_util.DictKey(key) for key in ("params", name, "kernel"))
     mesh = Mesh(np.asarray(jax.devices()[:2]), (axis,))
 
     def call(x, kernel):
@@ -205,13 +209,16 @@ def test_a_projection_read_apart_from_its_layer_runs_per_shard_as_its_layer_does
         return with_gradients(lambda x, kernel: x @ kernel)(
             *(argument.astype(jnp.float64) for argument in (x, kernel, cotangent)))
 
+    table = {("params", name, "kernel"): KERNEL_AXES,
+             ("params", "layers_0", "kernel"): ("layers", "activation_embed", "embed")}
     with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-          _declared()):
-        kernel = _kernel("first", (FEATURES, WIDTH), jnp.bfloat16)
+          boxed(table)):
+        kernel = _kernel(name, (FEATURES, WIDTH), jnp.bfloat16)
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
-          nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), _declared()):
+          nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), boxed(table)):
         assert_runs_per_shard(with_gradients(call), draw, [PartitionSpec(axis), kernel, PartitionSpec(axis)],
-                              mesh, f"a projection apart from its layer {axis}", seeds=SEEDS, truth_fn=truth,
+                              mesh, f"a projection apart from its layer {name} {axis}", seeds=SEEDS,
+                              truth_fn=truth,
                               moves=("all-gather",) if axis == "fsdp" else (),
                               reductions=(("reduce-scatter", ("fsdp",)),) if axis == "fsdp" else ())
 
@@ -310,7 +317,7 @@ def test_a_one_member_batched_projection_runs_as_the_dense_product_it_is():
     params = jax.eval_shape(layer.init, jax.random.key(0), x)
     with generation.assumed("sm100"), tuning.seen() as launches:
         jax.eval_shape(layer.apply, params, x)
-    assert launches.taken and all(bound.arguments["dense"] for _, bound in launches.taken), launches.taken
+    assert launches and all(observed.arguments.arguments["dense"] for observed in launches), launches
 
 
 def test_a_batched_projection_runs_its_members_as_one_grouped_gemm():
@@ -347,14 +354,17 @@ def test_a_batched_projection_runs_its_members_as_one_grouped_gemm():
 
 
 @pytest.mark.parametrize("axis", ["data", "fsdp"])
-def test_a_mapped_stacks_weight_reductions_complete_per_layer(axis):
+@pytest.mark.parametrize("applied", ["in its tree", "apart from its tree", "undeclared"])
+def test_a_mapped_stacks_weight_reductions_complete_per_layer(axis, applied):
     """A rematerialized stack of four bf16 Dense layers mapped per shard (`on_shards`, `mapped_shards`)
     under the trainer's collective combiner (`dew.training.memory.COLLECTIVES`) on two compile-only H100s:
     each layer's weight-gradient collective (`all-reduce` on `data`, `reduce-scatter` on `fsdp`) completes
     before its input cotangent enters the layer below (`sharding.on_shards` tying them with
     `formed_together`, row 12898): every layer above the first has a collective of its own, scheduled before
     the layers below's products, where XLA's combiner had merged all four layers' unreduced weight gradients
-    into one collective at the step's end."""
+    into one collective at the step's end. Each layer a user's module over its own tree, its weight at its own
+    path, or applied apart from the tree it is stored in, its location bound (`stored_at`), or a module over
+    its own tree whose weight no table declares (an unboxed weight), which the layout places by its shape."""
     from kernel_compile import _device
 
     from dew.training.memory import COLLECTIVES
@@ -363,14 +373,26 @@ def test_a_mapped_stacks_weight_reductions_complete_per_layer(axis):
     mesh = _device("sm90", ((axis, 2),))
     x_shape = (2, 1024, 512)
     w_shape = (512, 512)
+    declared = (lambda: boxed({})) if applied == "undeclared" else _declared
     with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-          _declared()):
+          declared()):
         weight = _kernel("first", w_shape, jnp.bfloat16)
+
+    class Holder(nn.Module):
+        @nn.compact
+        def __call__(self, h):
+            return Dense(512, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False,
+                         kernel_axes=KERNEL_AXES, name="first")(h)
 
     def loss(x, kernels):
         def block(h, kernel):
-            return h + Dense(512, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False,
-                             kernel_axes=KERNEL_AXES, name="first").apply({"params": {"kernel": kernel}}, h)
+            if applied != "apart from its tree":
+                return h + Holder().apply({"params": {"first": {"kernel": kernel}}}, h)
+            # Applied apart from the tree it is stored in, at `first` (`stored_at`), as a run's layer is.
+            with stored_at("first"):
+                dense = Dense(512, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, use_bias=False,
+                              kernel_axes=KERNEL_AXES, name="first")
+                return h + dense.apply({"params": {"kernel": kernel}}, h)
 
         for kernel in kernels:
             x = jax.checkpoint(block)(x, kernel)
@@ -382,16 +404,15 @@ def test_a_mapped_stacks_weight_reductions_complete_per_layer(axis):
                                   sharding=jax.sharding.NamedSharding(mesh, weight))
     kernels = (w_spec,) * layers
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), jax.set_mesh(mesh),
-          nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), _declared()):
+          nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), declared()):
         step = jax.jit(jax.grad(loss, argnums=(0, 1))).lower(x_spec, kernels).compile(
             compiler_options=COLLECTIVES)
     # The entry computation in its schedule's order, read from the compiled module's own schema: XLA expands
     # the tie's barrier away, its ordering what remains of it. Each layer's weight gradient (the step's
     # outputs after the input's) leads back to its collective, and that to the product it reduces.
-    from jax._src import hlo_reader
+    from dew.telemetry import hlo
 
-    module = step.runtime_executable().hlo_modules()[0]
-    proto = hlo_reader.message_class("xla.HloModuleProto").FromString(module.as_serialized_hlo_module_proto())
+    proto: Any = hlo.module_proto(step.runtime_executable().hlo_modules()[0])
     entry = next(each for each in proto.computations if each.id == proto.entry_computation_id)
     names = {each.id: each.name for each in entry.instructions}
     opcodes = {each.name: each.opcode for each in entry.instructions}

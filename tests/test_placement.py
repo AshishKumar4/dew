@@ -120,6 +120,31 @@ def test_each_parameter_is_placed_by_its_declared_axes(name):
     assert tuple(adam.count.spec) == (), name
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_another_path():
+    """A leaf whose own path declares no axes, an unboxed rank-three `params/a/kernel`, is placed as it is
+    with no table at all, though a boxed rank-two `params/outer/a/kernel` ending in the same names declares
+    its own (train 1554's review of row 14433's head: a suffix's match gave the rank-three leaf the other's
+    two axes);
+    and the declared leaf keeps its own placement."""
+    from flax import linen as nn
+
+    from dew.nn.sharding import boxed, boxed_axes
+
+    mesh = LAYOUT.build(jax.devices()[:8])
+    declared_tree = {"params": {"outer": {"a": {"kernel": nn.Partitioned(
+        jnp.zeros((256, 512)), names=("embed", "mlp"))}}}}
+    variables = {"params": {"outer": {"a": {"kernel": jnp.zeros((256, 512))}},
+                            "a": {"kernel": jnp.zeros((4, 256, 512))}}}
+    layout = Layout(min_shard=MIN_SHARD)
+    alone = layout.shardings(mesh, {"params": {"a": variables["params"]["a"]}})["params"]["a"]["kernel"]
+    with boxed(boxed_axes(declared_tree)):
+        placed = layout.shardings(mesh, variables)["params"]
+        owned = layout.shardings(mesh, {"params": {"outer": variables["params"]["outer"]}})["params"]
+    assert placed["a"]["kernel"].spec == alone.spec
+    assert placed["outer"]["a"]["kernel"].spec == owned["outer"]["a"]["kernel"].spec
+
+
 def _lm_loss(module, params, tokens):
     """The next-token cross-entropy of `module` over `tokens`, its gradient beside it."""
     def loss(params):
@@ -241,10 +266,10 @@ def test_a_fresh_starts_program_for_a_gpu_draws_through_rolled_loops():
     rounds were unrolled into hash arithmetic, the program's whole compile (row 6740: a 142M DiT's start
     compiled on a GH200 in 23.8 s, 4.9 s rolled, M-MC-13). Its bits are the default lowering's
     (`test_gpu_compile_ahead`'s fresh state on a GPU)."""
-    from jax.extend import xla
     from test_compile_ahead import fine_tune, gpus
 
     from dew.nn.kernels.options import shapes_of
+    from dew.telemetry import hlo
     from dew.training import MeshSpec
     from dew.training.distributed import start_compiled
 
@@ -254,7 +279,7 @@ def test_a_fresh_starts_program_for_a_gpu_draws_through_rolled_loops():
                               start.shardings, trainer.device_mesh)
     # Its optimized module's instructions, read through XLA's own schema.
     (module,) = compiled.runtime_executable().hlo_modules()
-    loops = sum(1 for instruction in xla.instructions(module) if instruction.opcode == "while")
+    loops = sum(1 for instruction in hlo.instructions(module) if instruction.opcode == "while")
     drawn = sum(1 for leaf in jax.tree.leaves(start.abstract.variables["params"]) if leaf.ndim > 1)
     assert loops >= drawn > 0, (loops, drawn)
 

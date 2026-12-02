@@ -69,7 +69,6 @@ if TYPE_CHECKING:
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.inputs import DenoisingCondition
     from dew.nn.kv_cache import KVCache
-    from dew.nn.mla import MLAMixer
     from dew.nn.norms import NormBounds
     from dew.quantization import InputQuantizer
 
@@ -953,6 +952,26 @@ class Recomputing(Protocol):
     def restore_recompute(self, record: JSON) -> Self: ...
 
 
+HEAD_SCOPE = "dew_whole_head"
+"""The name scope of a language model head's whole logits and their cotangent (`chunked._whole_head`): the
+buffers a tiled head makes none of, its per-token results and gradients its own as much, which a fit
+search reads off a compile's live intervals by the `op_name` of the op that made each
+(`dew.training.planning.priced`)."""
+
+WHOLE_LOGITS = "dew_whole_logits"
+"""The checkpoint name of a language model head's whole logits (`chunked._whole_head_terms`), `[tokens,
+columns]` on a device: the buffer whose shape a fit search prices a tile of them by
+(`dew.training.planning.priced`)."""
+
+COPIES_SCOPE = "dew_narrow_copies"
+"""The name scope of a step's narrow copies of its parameters (`dew.training.narrow.narrowed`): the buffers a
+step reading none of them makes none of, read off a compile's live intervals as `HEAD_SCOPE`'s are."""
+
+UPDATE_SCOPE = "dew_update"
+"""The name scope a step's optimizer update runs under (`dew.training.transaction.optimizer_update`): the
+values its update makes (a Newton-Schulz iteration's joined stacks among them), read off a compile's live
+intervals as `COPIES_SCOPE`'s are (`dew.training.memory.LiveSet.updating`)."""
+
 RUNG_SCOPE = "dew_rung"
 """The name scope each decoder block's forward runs under at every rung, none included (`DecoderBlock`): the
 values a remat rung's checkpoint keeps or recomputes by its policy's names, which a compile's live set tells
@@ -977,11 +996,11 @@ def fixed_remat[**Given, Value](function: Callable[Given, Value]) -> Callable[Gi
 @dataclasses.dataclass(frozen=True)
 class RecomputeStatement:
     """What a model's remat rung recomputes in place of keeping it, as a compile's live set names it
-    (`jax.stages.Compiled.peak_live`): within its blocks (`scope`, a part of the `op_name` of each value its
-    blocks' forward makes, `RUNG_SCOPE`), but under a checkpoint no rung sets (`FIXED_SCOPE`), every value
+    (`dew.training.live_buffers.peak_live`): within its blocks (`scope`, a part of the `op_name` of each value
+    its blocks' forward makes, `RUNG_SCOPE`), but under a checkpoint no rung sets (`FIXED_SCOPE`), every value
     `save` names none of where its rung keeps names (`save`, a checkpoint policy keeping those alone: the
-    unnamed ones too), else only the values it names `recompute` (a rung that recomputes those alone and
-    keeps the rest); no remat keeps all."""
+    unnamed ones too), else only the values it names `recompute` (a rung that recomputes those alone and keeps
+    the rest); no remat keeps all."""
 
     scope: str
     save: frozenset[str] | None
@@ -1276,7 +1295,7 @@ class LogitsWidth(Protocol):
     def logits_width(self) -> int: ...
 
 
-def logits_width(model: StatesVocabulary) -> int:
+def logits_width(model: StatesVocabulary | LogitsWidth) -> int:
     """The width of `model`'s logits: its own where it states one (`LogitsWidth`), else its vocabulary's."""
     return model.logits_width if isinstance(model, LogitsWidth) else model.vocab_size
 
@@ -1398,13 +1417,22 @@ class DecoderTraining(Predicting, Protocol):
     depths (arXiv 2412.19437, section 2.2; `apply`'s `method='mtp_hidden_states'`
     and `'mtp_logits'`, `Predicting`), which with `mtp_hyper_connections` set
     read the residual streams a forward sows under `prediction_inputs/states`,
-    and the MLA mixers it declares with DeepSeek's lightning indexer."""
+    and the mixers it declares with an indexer an objective trains (`IndexedMixer`)."""
 
     @property
     def mtp_hyper_connections(self) -> HyperConnections | None: ...
 
     @property
-    def indexed_mixers(self) -> tuple[MLAMixer, ...]: ...
+    def indexed_mixers(self) -> tuple[IndexedMixer, ...]: ...
+
+
+class IndexedMixer(Protocol):
+    """A mixer kind carrying an indexer an objective trains (`MixerBase.indexed_mixers`): DeepSeek's lightning
+    indexer (`MLAMixer`), MSA's index branch (`BlockSparseAttentionMixer`); `sparse` where its selection
+    picks the keys each query attends, its indexer trained beside dense attention where not."""
+
+    @property
+    def sparse(self) -> bool: ...
 
 
 @runtime_checkable

@@ -14,7 +14,7 @@ import pytest
 from attention_oracle import plain_merged
 from generation_support import COMPILES_ON_CPU
 from kernel_compile import compile_kernels
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, assert_computes_the_oracle, dew_path
 
 from dew.algebra import windows
 from dew.nn import programs
@@ -23,7 +23,9 @@ from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
     attention_decode,
+    cost,
     emission,
+    emitted,
     merged,
     merged_mosaic,
 )
@@ -340,7 +342,8 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
     a generation unpinned (`_mosaic_served`), across: value widths 80, 96,
     100, 128 and 192 (predicated coalesced GMEM loads/stores); a `jax.vmap` batch of three splits (beside
     nothing but the one transpose that folds it, every launch typed by `assembled.launched_thunks`);
-    `merged_finished` with and without `Initial`; and long splits of 64 and 256 slices (row 8439)."""
+    `merged_finished` with and without `Initial`, and of a call that reads a row of no mass NaN (row 14204);
+    and long splits of 64 and 256 slices (row 8439)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -357,6 +360,11 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
     finished_padded = jax.ShapeDtypeStruct((1, 16, 16, 8, 128), jnp.float32)
     finished_stacked = jax.ShapeDtypeStruct((2, 1, 8, 16, 16), jnp.float32)
     finished = functools.partial(merged.merged_finished, SPECS["natural"], queries=4, width=128,
+                                 out_dtype=jnp.bfloat16, out_heads=32)
+    # A call that reads a row of no mass NaN (`algebra.Forward.massless_nan`): its launch marks the row before
+    # it stores (`algebra.merged_massless`, row 14204).
+    unexcluded = dataclasses.replace(SPECS["natural"], excluded=False)
+    massless = functools.partial(merged.merged_finished, unexcluded, queries=4, width=128,
                                  out_dtype=jnp.bfloat16, out_heads=32)
     init_m = jax.ShapeDtypeStruct((1, 8, 4), jnp.float32)
     init_t = jax.ShapeDtypeStruct((1, 8, 4), jnp.float32)
@@ -381,6 +389,7 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
         "shapes-finished": [
             KernelCase("batched", lambda: (batched, (batched_padded, batched_stacked))),
             KernelCase("finished", lambda: (finished, (finished_padded, finished_stacked))),
+            KernelCase("finished-massless", lambda: (massless, (finished_padded, finished_stacked))),
             KernelCase("finished-initial",
                        lambda: (finished_with_initial(4, 128, jnp.bfloat16, 32),
                                 (finished_padded, finished_stacked, init_m, init_t, init_acc))),
@@ -684,7 +693,7 @@ def _mosaic_emitted_roles(spec, padded: jax.ShapeDtypeStruct, stacked: jax.Shape
                           queries: int, width: int, block: int, *, target: generation.GpuTarget,
                           out_dtype=None, out_heads: int | None = None, output_mod=None,
                           output_kinds: tuple[template.Kind, ...] = (),
-                          output_specs: tuple[jax.ShapeDtypeStruct, ...] = ()) -> tuple[emission.Role, ...]:
+                          output_specs: tuple[jax.ShapeDtypeStruct, ...] = ()) -> tuple[emitted.Role, ...]:
     """Emitted Mosaic GPU roles across block indices (`c_block == 0` vs `c_block >= 1`) from `emission`."""
     channels = 1 << (width - 1).bit_length()
     blocks = channels // block
@@ -704,6 +713,32 @@ def _mosaic_expected_bytes(*, rows: int, slices: int, width: int, read_width: in
     read_cols = min(width, read_width)
     return float(rows * ((3 * slices * read_cols + width) * itemsize
                          + (blocks * 3 * slices + 1) * 2 * itemsize))
+
+
+def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
+    """A GH200's merge of one row's 64 channels over 16 slices against 8 (M-NA-20-gh200's, 3.84 and 7.10
+    us): its waited path grows by its slots' at the GH200's own in-kernel step (`_triton_slot_steps`, three
+    steps a slot, `GpuTarget.kernel_step_seconds`: M-FS-114's, no longer the H100's it borrowed), priced
+    beside its copies' path, never dropped (Train 1493's review: with no step of its own the GH200 priced
+    its merge's slots by none); a chunk's padded slots priced as its others."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    assert target.kernel_step_seconds is not None
+
+    def waited(slices: int) -> float:
+        padded = jax.ShapeDtypeStruct((1, slices, 1, 1, 64), jnp.float32)
+        stacked = jax.ShapeDtypeStruct((2, 1, 1, slices, 1), jnp.float32)
+        # The Pallas Triton merge, whose launches the receipt timed, whatever the selector takes.
+        with generation.chosen(merge="triton"):
+            return cost.chained(merged.launch_work(SPECS["fold"], padded, stacked, 1, 64, target), target)
+
+    # Eight slots more, each a step of each of its three passes (`means.merged_state_chunked`'s joining,
+    # placing and summing), each step the GH200's.
+    eight = np.float64(8 * 3 * target.kernel_step_seconds)
+    assert_computes_the_oracle(np.float64(waited(16) - waited(8)), eight, "eight slots' steps", roundings=8)
+    # Nine slices fill whole chunks (`windows.chunk_width`'s), their padded slots priced as the others: the
+    # same slot-bound wait as the slots those chunks hold.
+    width = windows.chunk_width(9)
+    assert waited(9) == waited(-(-9 // width) * width)
 
 
 def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():
@@ -1252,7 +1287,7 @@ def test_a_finished_split_merge_with_output_hooks_compiles_spill_free_and_matche
         with _mosaic_served(target_name):
             base_work = merged.launch_work(spec, padded, stacked, queries, width, target,
                                            out_dtype=jnp.bfloat16, out_heads=out_heads)
-        block, _ = merged._planned_block(
+        block, *_ = merged._planned_block(
             algebra.units_of(spec), padded, stacked, queries, width, target, out_dtype=jnp.bfloat16,
             out_heads=out_heads, output_mod=mod, output_kinds=kinds, output_specs=(gate, head))
         rows = padded.shape[0] * queries * padded.shape[3]

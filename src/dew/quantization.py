@@ -76,28 +76,20 @@ from jax.custom_derivatives import SymbolicZero
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
 from dew.batch import Coordinates, unboxed
 from dew.nn.dense import QUANTIZATION, _contractions, _linear_site, packed_matrix, packed_ternary
-from dew.nn.derivatives import contracted, surrogate, with_tangents_formed
-from dew.nn.fake_quant import (
-    E2M1_MAX,
-    E4M3_MAX,
-    fp4_codes,
-    fp8_block_cast,
-    fp8_blocks_on_host,
-    fp8_codes,
-    straight_through,
-)
+from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
+from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import (
     EXACT_FLOAT32,
-    accumulated,
     at_least_fp32,
     correctly_rounded_divide,
     float32_einsum,
     twice_scaled,
     uncontracted,
 )
-from dew.nn.sharding import abstract
+from dew.nn.programs import on_host
+from dew.nn.sharding import abstract, leading_row
 
 if TYPE_CHECKING:
     from qwix import QArray, QtProvider, QuantizationProvider
@@ -379,13 +371,17 @@ class LinearProducts(nn.Module):
         interceptor that changes that answers for itself: `dew.lora`'s adds its factors' update, and a
         frozen FP8 site's is its codes decoded. `get_variable` hands back the box the kernel was drawn in
         (`nn.with_logical_partitioning`)."""
-        from dew.nn.kernels.formats import NvFp4, TernaryWeights
+        from dew.nn.kernels.formats import Bf16Window, NvFp4, TernaryWeights
 
         module = getattr(self, name)
         kernel = packed_matrix(module, "kernel", lambda: module.get_variable("params", "kernel"))
+        if isinstance(kernel, Bf16Window):
+            # A lossless bfloat16 window's weights, each its bits again (row 5387), once the format admits
+            # its window (`Bf16Window.admitted`, as every reader of it asks).
+            return kernel.admitted().decoded()
         if isinstance(kernel, TernaryWeights):
-            # A BitNet b1.58 matrix's codes times its scale (row 1464).
-            return kernel.decoded(jnp.float32)
+            # A BitNet b1.58 matrix's codes times its scale (row 1464), once the format admits it.
+            return kernel.admitted().decoded(jnp.float32)
         return packed_values(kernel) if isinstance(kernel, NvFp4) else meta.unbox(kernel)
 
     def nonlinear_input(self, name: str, qwix: bool = True, input_scales: bool = True) -> bool:
@@ -602,6 +598,101 @@ def decoded_frozen_fp8(variables: Variables) -> Variables:
     return {**decoded, QUANTIZATION: unflatten_dict(rest)} if rest else decoded
 
 
+def bf16_windows(variables: Variables, *, sites: Sequence[str]) -> Variables:
+    """`variables` with each frozen bfloat16 `[in, out]` kernel of `sites` (`/`-joined paths of `dew.nn.Dense`
+    layers under `params`, named, "" the root's: a kernel's rank and name do not say its layer reads a
+    window, a one-axis DenseGeneral's reads its parameter) stored as its lossless window
+    (`formats.Bf16Window`, row 5387) in `QUANTIZATION` at its layer's path, its parameter gone, which its
+    Dense serves as it is (`dense.packed_matrix`): 13 bits a weight where 16 were, each weight its bits
+    again decoded. A kernel no window holds (a group of more escapes than it stores) is refused by its
+    site's name, as is a named site of no such kernel; frozen, its layer takes no gradient in it. A kernel
+    resident on devices is encoded where it lives, its planes placed as its columns and depths are
+    (`_resident_window`), so no process reads a value it does not hold (row 13702)."""
+    params = flatten_dict(dict(variables.get("params", {})))
+    # A kernel boxed with its logical axes (`nn.LogicallyPartitioned`, a Dense's `kernel_axes`) read as its
+    # value, its window's planes placed as it is.
+    values = {path: meta.unbox(leaf) for path, leaf in params.items() if path[-1] == "kernel"}
+    kernels = {path[:-1]: leaf for path, leaf in values.items()
+               if isinstance(leaf, (jax.Array, np.ndarray)) and jnp.ndim(leaf) == 2
+               and jnp.result_type(leaf) == jnp.bfloat16}
+    named = {tuple(part for part in site.split("/") if part) for site in sites}
+    if missing := named - set(kernels):
+        raise ValueError(f"no two-axis bfloat16 kernel at {sorted('/'.join(site) for site in missing)}")
+    windows = {(*site, "kernel"): _window(kernels[site], "/".join(site)) for site in sorted(named)}
+    held = {**flatten_dict(dict(variables.get(QUANTIZATION, {}))), **windows}
+    rest = {path: leaf for path, leaf in params.items() if path not in windows}
+    return {**variables, "params": unflatten_dict(rest), QUANTIZATION: unflatten_dict(held)}
+
+
+def _window(kernel: jax.Array | np.ndarray, site: str):
+    """`kernel`'s lossless window (`Bf16Window.of`): a host array's encoded whole, as is a resident one on a
+    single process or one a process holds on a device of its own (its default's, no mesh's names). Under a
+    pool of processes one placed by a mesh's names is encoded where it lives (`_resident_window`) on every
+    process alike, its planes placed as its columns are, whichever processes hold it; every process agrees
+    on it where the mesh spans the pool (`agreed` meets every process), and none waits on a peer where it
+    does not (a mesh of one process's devices, which that process windows alone)."""
+    from jax.sharding import NamedSharding
+
+    from dew.nn.kernels.formats import Bf16Window
+
+    if (isinstance(kernel, jax.Array) and jax.process_count() > 1
+            and isinstance(sharding := kernel.sharding, NamedSharding)):
+        processes = {device.process_index for device in sharding.device_set}
+        return _resident_window(kernel, sharding, site, agree=len(processes) == jax.process_count())
+    return Bf16Window.of(np.asarray(kernel), site=site)
+
+
+def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, site: str, *, agree: bool):
+    """A resident `[depth, width]` kernel's window encoded where it lives, as `frozen_fp8_leaves` packs one
+    on its resident devices: each distinct shard's columns encoded from the shard its process holds by the
+    window's own codec (`formats.window_planes`, at its served layout, `packed.WINDOW`), each plane
+    `[width, groups * words]` placed on the kernel's devices as its columns are and in their memory (a
+    column split the planes' rows; a kernel offloaded to the host keeps its planes there), a process
+    holding none of them (one outside the kernel's devices) stating their dtype. With `agree`, every process
+    of the kernel's mesh agrees on the encoding (`_coordination.agreed`): one holding a group no window
+    holds refuses on every process, none left waiting. A kernel split by its depth is refused by the site's
+    name: its window decodes each
+    column's depths through one permutation across its groups (`Bf16Window.decoded`), which no device
+    holding a part of them can take where it lives. `sharding`, the kernel's, names a mesh (`_window`)."""
+    from jax.sharding import NamedSharding, PartitionSpec, SingleDeviceSharding
+
+    from dew._coordination import agreed
+    from dew.nn.kernels.formats import Bf16Window, window_planes
+    from dew.nn.kernels.templates.gemm.packed import WINDOW
+
+    depth, width = kernel.shape
+    rows, columns = (*sharding.spec, None, None)[:2]
+    # The depth's partition's size: a named axis of one device leaves each column whole.
+    named = (rows,) if isinstance(rows, str) else rows or ()
+    split = math.prod(sharding.mesh.shape[axis] for axis in named)
+    if split > 1:
+        raise ValueError(f"{site}'s kernel is split by its depth ({rows!r}), which its window's decode reads "
+                         "whole for each column: window it split by its columns alone")
+    # The planes placed by the columns alone: a depth name of one device, kept on them, would mark the
+    # axis the window's decode permutes as split (an Explicit one's gather refuses it).
+    planes = NamedSharding(sharding.mesh, PartitionSpec(columns, None), memory_kind=sharding.memory_kind)
+
+    def encoded() -> tuple[list[jax.Array], list[jax.Array]]:
+        held: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+        words, meta = [], []
+        for shard in kernel.addressable_shards:
+            key = shard.index[1].indices(width)[:2]
+            if key not in held:
+                held[key] = window_planes(np.asarray(shard.data), site=site)
+            placed = SingleDeviceSharding(shard.device, memory_kind=sharding.memory_kind)
+            words.append(jax.device_put(held[key][0], placed))
+            meta.append(jax.device_put(held[key][1], placed))
+        return words, meta
+
+    words, meta = agreed(f"{site}'s bfloat16 window", encoded) if agree else encoded()
+    groups = depth // WINDOW.group
+    return Bf16Window(
+        jax.make_array_from_single_device_arrays((width, groups * WINDOW.words), planes, words,
+                                                 dtype=np.uint32),
+        jax.make_array_from_single_device_arrays((width, groups * WINDOW.meta_words), planes, meta,
+                                                 dtype=np.uint32))
+
+
 def expert_leaf_axes(matrix: jax.Array | NvFp4, axes: Sequence[str | None]) -> list[tuple[str | None, ...]]:
     """The logical axes of each leaf of an expert bank's `matrix` (`dew.nn.dense.packed_matrix`), its own
     `[experts, in, out]` being `axes`: one leaf, the matrix; a packed bank's as its format lays them out
@@ -614,68 +705,156 @@ def expert_leaf_axes(matrix: jax.Array | NvFp4, axes: Sequence[str | None]) -> l
 def packed_values(matrix: NvFp4) -> jax.Array:
     """A packed matrix's values, float32 (`[..., depth, width]`): each code times its block's scale times the
     matrix's (`NvFp4.decoded`, whose values owe `bits.NVFP4_OWED`, times its stored tensor scale), the exact
-    product rounded once, a subnormal among them and an overflow an infinity (`_product_rounded`). The one
-    decode of a packed matrix's values, a Linear's applied kernel's (`LinearProducts.applied_kernel`, row
-    11740's review) and an export's (`decoded_banks`)."""
+    product rounded once, a subnormal among them and an overflow an infinity (`float_bits.owed_product`). The
+    one decode of a packed matrix's values, a Linear's applied kernel's (`LinearProducts.applied_kernel`, row
+    11740's review) and an export's (`decoded_packed`)."""
     from dew.algebra.bits import NVFP4_OWED
+    from dew.nn.float_bits import owed_product
 
-    return _product_rounded(matrix.decoded(), jnp.asarray(matrix.scale, jnp.float32)[..., None, None],
-                            round(math.log2(NVFP4_OWED)))
-
-
-def _product_rounded(values: jax.Array, scale: jax.Array, owed: int) -> jax.Array:
-    """`values` (bfloat16) times `scale` (float32, broadcast against them) times `2^owed`, rounded once to
-    nearest even into float32: the exact product's significand (8 bits times 24, under 2^32) formed in
-    integer arithmetic on their fields and rounded once (`float_bits.rounded_float32`), however far below
-    the least normal, and past the largest finite an infinity of the product's sign; a non-finite operand's
-    product IEEE's, read off the operands' bits. A float32 multiply rounds a result below the least normal
-    twice where its operands' significands are wider than the result's (to 24 bits, then to the
-    subnormal's), or flushes it (XLA's CPU, row 4023): 1.5 times
-    0.25 times 2^-126 (1 + 7 2^-23) is 3145730.625 2^-149, `0x00300003` once rounded, `0x00300002` twice;
-    and the owed power applied to `scale` alone first overflows a finite product's factor (row 11740's
-    review)."""
-    from dew.nn.float_bits import raw_fields, rounded_float32
-
-    _, sign_v, biased_v, fraction_v = (field.astype(jnp.uint32) for field in raw_fields(values))
-    _, sign_f, biased_f, fraction_f = raw_fields(scale)
-    # Each a whole significand times a power of two, a subnormal's at the least normal's exponent: a
-    # bfloat16's of 8 bits, a float32's of 24.
-    lead = np.uint32(1 << 23)
-    whole_v = jnp.where(biased_v > 0, fraction_v | np.uint32(1 << 7), fraction_v)
-    whole_f = jnp.where(biased_f > 0, fraction_f | lead, fraction_f)
-    product = whole_v * whole_f
-    exponent = ((jnp.maximum(biased_v.astype(jnp.int32), 1) - 134)
-                + (jnp.maximum(biased_f.astype(jnp.int32), 1) - 150) + owed)
-    # A non-finite operand's product as IEEE's, classified on the operands' bits (row 11795): a NaN where
-    # either is one or an infinity meets a zero, else an infinity of the product's sign.
-    infinite_v, infinite_f = (biased_v == 0xFF) & (fraction_v == 0), (biased_f == 0xFF) & (fraction_f == 0)
-    zero_v, zero_f = (biased_v == 0) & (fraction_v == 0), (biased_f == 0) & (fraction_f == 0)
-    nan = (((biased_v == 0xFF) & ~infinite_v) | ((biased_f == 0xFF) & ~infinite_f)
-           | (infinite_v & zero_f) | (infinite_f & zero_v))
-    return rounded_float32((sign_v << np.uint32(16)) ^ sign_f, product, exponent,
-                           infinite=infinite_v | infinite_f, nan=nan)
+    # Its words read once the format admits them (`NvFp4.admitted`), an export's and a Linear's alike.
+    # A tensor scale one a matrix, or one a column (`NvFp4.columned`), against its values' [..., depth,
+    # width].
+    scale = jnp.asarray(matrix.scale, jnp.float32)
+    scale = scale[..., None, :] if matrix.columned else scale[..., None, None]
+    return owed_product(matrix.admitted().decoded(), scale, round(math.log2(NVFP4_OWED)))
 
 
-def decoded_banks(variables: Variables) -> Variables:
-    """`variables` with each packed bank (`dew.nn.dense.packed_matrix`) decoded into `params` under its
-    name: an expert bank's `[..., experts, in, out]` float32 (a scanned run's banks stacked on its layer axis
-    before their experts), a Linear's kernel `[..., in, out]`, each value its
-    code times its block's scale times its matrix's, exactly (`NvFp4.decoded` times its factor), the bank
-    gone from `QUANTIZATION`: the float tree an export or a merge takes, as `decoded_frozen_fp8` decodes a
-    frozen FP8 site, each bank's values `packed_values`', on the host's CPU."""
-    from dew.nn.kernels.formats import NvFp4
+def decoded_packed(variables: Variables) -> Variables:
+    """`deferred_packed`'s tree, each packed leaf decoded now: the float tree a model call takes."""
+    return jax.tree.map(lambda leaf: np.asarray(leaf) if isinstance(leaf, PackedDecode) else leaf,
+                        deferred_packed(variables), is_leaf=lambda leaf: isinstance(leaf, PackedDecode))
 
-    held = flatten_dict(dict(variables.get(QUANTIZATION, {})),
-                        is_leaf=lambda _, leaf: isinstance(leaf, NvFp4))
-    banks = {path: bank for path, bank in held.items() if isinstance(bank, NvFp4)}
-    if not banks:
+
+def deferred_packed(variables: Variables) -> Variables:
+    """`variables` with each packed leaf of `QUANTIZATION` its parameter again in `params`, under its name,
+    the leaf gone from the collection (and the collection where it held nothing else), each decoded as it
+    is read (`PackedDecode`): the float tree an export or a save takes, holding one tensor's decode at a
+    time under its shards' bound (train 1369's review), as `decoded_frozen_fp8` decodes a frozen FP8 site.
+    The one traversal of every packed format (train 1349's review F4): a packed bank
+    (`dew.nn.dense.packed_matrix`) decoded float32, an expert bank's `[..., experts, in, out]` (a scanned
+    run's banks stacked on its layer axis before their experts) or a Linear's kernel `[..., in, out]`, each
+    value its code times its block's scale times its matrix's, exactly (`packed_values`, on this host,
+    `programs.on_host`); a lossless bfloat16 window (`bf16_windows`) its kernel bitwise the one it stored,
+    once its format admits it (`Bf16Window.admitted`, as every reader of it asks)."""
+    from dew.nn.kernels.formats import Bf16Window, NvFp4
+
+    def packed(leaf) -> bool:
+        return isinstance(leaf, (NvFp4, Bf16Window))
+
+    held = flatten_dict(dict(variables.get(QUANTIZATION, {})), is_leaf=lambda _, leaf: packed(leaf))
+    # One decode held between this tree's leaves, released with the tree once its export is written.
+    memo: list = []
+    leaves = {path: PackedDecode(leaf, memo) for path, leaf in held.items() if packed(leaf)}
+    if not leaves:
         return variables
-    with jax.default_device(jax.devices("cpu")[0]):
-        dense = {path: np.asarray(packed_values(bank)) for path, bank in banks.items()}
-    rest = {path: leaf for path, leaf in held.items() if path not in banks}
+    rest = {path: leaf for path, leaf in held.items() if path not in leaves}
     decoded = {name: tree for name, tree in variables.items() if name != QUANTIZATION}
-    decoded["params"] = unflatten_dict({**flatten_dict(dict(variables.get("params", {}))), **dense})
+    decoded["params"] = unflatten_dict({**flatten_dict(dict(variables.get("params", {}))), **leaves})
     return {**decoded, QUANTIZATION: unflatten_dict(rest)} if rest else decoded
+
+
+def _integer(index) -> bool:
+    """Whether `index` is an integer as NumPy's basic indexing reads one (a boolean is none)."""
+    return isinstance(index, int | np.integer) and not isinstance(index, bool | np.bool_)
+
+
+class PackedDecode:
+    """A packed leaf's parameter, decoded on this host (`programs.on_host`: its CPU, or its first device where
+    JAX runs no CPU) as it is read (`np.asarray`, an export's `dew.interop.streaming.HostArray`), its shape
+    and dtype known before, and an index of it (a layer's or an expert's row, a member's columns) a decode
+    of it in turn: a packed bank (`NvFp4`) float32 by
+    `packed_values`, a window (`Bf16Window`) bfloat16 once its format admits it, its planes read home first
+    (`dew._coordination.read_home`: a pool's export reads a leaf spanning its processes together, each
+    process its whole; one on a mesh of some of the pool's processes read whole where it lives and refused
+    where it does not, `read_home`). A row of its leading (stacked) axes is sliced from each plane before
+    it is decoded, so an export decodes the row it writes, not the bank (`_rows`). The last row decoded is
+    held in `memo`, which one tree's leaves share (`deferred_packed`), for its next index (a fused
+    projection's members, each its columns of one row), and only it, released before the next is made: an
+    export holds one row's decode at a time, and none once its tree is released."""
+
+    def __init__(self, leaf, memo: list, index: tuple = ()):
+        from dew.nn.kernels.formats import NvFp4
+
+        self.leaf, self.memo, self.index = leaf, memo, index
+        whole = tuple(leaf.shape)
+        dtype = np.float32 if isinstance(leaf, NvFp4) else jnp.bfloat16
+        self.dtype = np.dtype(dtype)
+        # Each index applied in turn, as a read applies them, to a shape held without its values.
+        shaped = np.broadcast_to(np.zeros((), self.dtype), whole)
+        for at in index:
+            shaped = shaped[at]
+        self.shape = tuple(shaped.shape)
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    def __getitem__(self, index) -> PackedDecode:
+        return PackedDecode(self.leaf, self.memo, (*self.index, index))
+
+    def split(self, widths: Sequence[int]) -> list:
+        """The parameter's last axis in runs of `widths` (a packed projection's members,
+        `dew.nn.projections.unpacked`), each decoded as it is read, the leaf's one decode shared between
+        them while it is the last one made (`memo`)."""
+        from dew.nn.backbones.layer_names import Deferred
+
+        if not widths or min(widths) < 1 or sum(widths) != self.shape[-1]:
+            raise ValueError(f"members {list(widths)} do not partition an axis of {self.shape[-1]}")
+        starts = np.cumsum([0, *widths[:-1]])
+        return [Deferred((*self.shape[:-1], width), self.dtype,
+                         functools.partial(lambda start, width: np.asarray(self)[..., start:start + width],
+                                           int(start), int(width)))
+                for start, width in zip(starts, widths, strict=True)]
+
+    def _rows(self) -> tuple[tuple[int, ...], tuple]:
+        """Its index split in two: the leading integers that pick a row of the leaf's leading (stacked)
+        axes, a mixed index's integer prefix among them (`leaf[1, :, :8]`), which every plane of the packed
+        leaf shares and is sliced by before it is decoded (a layer's or an expert's row: audit 2026-11-27
+        CC04, the whole bank no longer decoded for one row), and the rest, applied to that row's decode (a
+        member's columns)."""
+        lead = len(self.leaf.shape) - 2
+        rows: list[int] = []
+        for at, index in enumerate(self.index):
+            taken = index if isinstance(index, tuple) else (index,)
+            # Only a basic index (integers, slices, None, Ellipsis) has its integer prefix peeled: an advanced
+            # one (an array, a list, a boolean, which Python counts an integer) joins its integers to its
+            # arrays, its result's axes by NumPy's own rule, so it is applied whole to the decoded value.
+            if not all(each is None or each is Ellipsis or isinstance(each, slice) or _integer(each)
+                       for each in taken):
+                return tuple(rows), self.index[at:]
+            for place, each in enumerate(taken):
+                if len(rows) == lead or not _integer(each):
+                    return tuple(rows), (taken[place:], *self.index[at + 1:])
+                rows.append(int(each))
+        return tuple(rows), ()
+
+    def _row(self, rows: tuple[int, ...]) -> np.ndarray:
+        from dew._coordination import read_home
+        from dew.nn.kernels.formats import NvFp4
+
+        if self.memo and self.memo[0][0] is self.leaf and self.memo[0][1] == rows:
+            return self.memo[0][2]
+        # The last row's decode released before this one's is made.
+        self.memo.clear()
+        # The row sliced from each plane where it lives, then read home on this host, a pool's shards
+        # read together: only that row's planes leave their devices, and only its decode is made.
+        home = jax.tree.map(lambda plane: read_home(leading_row(plane, rows)), self.leaf)
+        with on_host():
+            decoded = np.asarray(packed_values(home) if isinstance(home, NvFp4)
+                                 else home.admitted().decoded())
+        self.memo[:] = [(self.leaf, rows, decoded)]
+        return decoded
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        del copy
+        rows, rest = self._rows()
+        value = self._row(rows)
+        for index in rest:
+            value = value[index]
+        return np.asarray(value, dtype)
+
+    def __jax_array__(self) -> jax.Array:
+        return jnp.asarray(np.asarray(self))
 
 
 MOVING: contextvars.ContextVar[bool] = contextvars.ContextVar("dew.quantization.MOVING", default=False)
@@ -718,12 +897,32 @@ def _fp8_rows(values: jax.Array, rows: jax.Array, row_scales: jax.Array) -> jax.
     FP8 contract (testing.md, FP8 products: 2.8 to 12.8 times closer to float64 than cuBLASLt's FP8 GEMM, 1.36
     times its time at a training shape, row 3620); elsewhere the codes as exact bfloat16 values summed in
     fp32, held apart from XLA's FP8 GEMM, whose sum is narrower (ledger 1625), the matrix's converted in the
-    template's stages where its selector takes them (row 8548). Both rows' scales apply after (`_scaled`)."""
+    template's stages where its selector takes them (row 8548). Both rows' scales apply after (`_scaled`).
+    Float64 `values` take the product the casts stand for in float64 (`_fp8_rows_exactly`)."""
     from dew.nn.kernels import gemm
 
     codes, scales = fp8_block_cast(values, (1, values.shape[1]))
+    if values.dtype == jnp.float64:
+        return _fp8_rows_exactly(codes, scales, rows, row_scales)
     product = gemm.fp8_codes_product(codes, rows, out_dtype=jnp.float32)
     return twice_scaled(product, scales, row_scales.T)
+
+
+def _fp8_rows_exactly(codes: jax.Array, scales: jax.Array, rows: jax.Array,
+                      row_scales: jax.Array) -> jax.Array:
+    """`_fp8_rows` of float64 values, the product its FP8 rows stand for: the cast's `codes` times their
+    `scales` against `rows` times theirs, every product and sum in float64 unrounded, so the computation
+    rounds where the FP8 cast rounds (its float32 input's, `fp8_block_cast`) and nowhere else. Check 1's
+    truth of a run over a frozen FP8 kernel, forward and for its input's gradient alike (row 14107): the
+    packed rows, widened or as stored, stand for the same float64 values."""
+    from dew.nn.kernels.xla_products import xla_dot
+
+    cast = codes.astype(jnp.float64) * scales.astype(jnp.float64)
+    stood = rows.astype(jnp.float64) * row_scales.astype(jnp.float64)
+    # Through XLA's dense product as the narrower product's portable route multiplies (`xla_dot`), so a
+    # contraction Explicit axes split on both sides lands where JAX asks to be told (train 1478's review:
+    # a bare `jnp.dot` refused activations and rows both split over a tensor axis).
+    return xla_dot(cast, stood.T, precision=EXACT_FLOAT32, preferred_element_type=jnp.float64)
 
 
 def _frozen_fp8_value(x: jax.Array, forward: jax.Array, forward_scale: jax.Array, dgrad: jax.Array,
@@ -738,14 +937,20 @@ def _frozen_fp8_tangent(primals, tangents, value):
     transpose is the FP8 input gradient, in `x`'s dtype (`generation.linear_map`). Its residuals are
     the packed leaves and an empty array of `x`'s dtype, all a backward reads, so a staged pullback, a
     remat or a scan keeps no copy of `x`."""
+    from dew.nn.kernels.xla_products import xla_dot
+
     x, forward, forward_scale, dgrad, dgrad_scale = primals
 
     def tangent(residuals, direction):
         rows, row_scales = (jax.lax.stop_gradient(leaf) for leaf in residuals[:2])
-        decoded = rows.astype(jnp.float32) * row_scales.astype(jnp.float32)
-        return accumulated(functools.partial(jax.lax.dot_general, dimension_numbers=(((1,), (1,)), ((), ())),
-                                             precision=EXACT_FLOAT32),
-                           direction.astype(jnp.float32), decoded, preferred_element_type=jnp.float32)
+        # In float64 where the direction is (check 1's truth, `_fp8_rows_exactly`), else float32; through
+        # XLA's dense product as the value's float64 product (`xla_dot`), so a contraction Explicit axes split
+        # on both sides is placed (train 1484's review P-F6: a bare dot refused the tangent where the value
+        # took it).
+        wide = jnp.promote_types(direction.dtype, jnp.float32)
+        decoded = rows.astype(wide) * row_scales.astype(wide)
+        return xla_dot(direction.astype(wide), decoded.T, precision=EXACT_FLOAT32,
+                       preferred_element_type=wide)
 
     def transposed(residuals, cotangent):
         _, _, rows, row_scales, like = residuals
@@ -862,7 +1067,8 @@ def _cast(qwix: ModuleType, quotients: jax.Array, qtype: jax.typing.DTypeLike):
     clamped to its bound (`dew.nn.fake_quant.fp8_codes`, `fp4_codes`), and cast to `qtype` as a Qwix
     QArray of unit scale: a fixed range of the type's own bound gives a scale of exactly one (448 over
     E4M3's 448, 6 over E2M1's 6), so the cast takes values the type holds, exactly on every backend, and
-    the caller sets the real scale. The type's rounding is Dew's arithmetic, not the cast's: XLA:CPU
+    the caller sets the real scale. The type's rounding is Dew's (`fake_quant`'s arithmetic, or on CUDA its
+    E4M3 convert held by a barrier, bit for bit the same), not a bare cast's: XLA:CPU
     converts a hoisted small loop's float32 to E2M1 through float16, rounding twice (-0.25004873 to
     -0.25, then to -0, where E2M1's nearest is -0.5), and XLA GPU's default excess precision deletes a
     float32 -> narrow -> float32 convert pair (`dew.nn.fake_quant`). NVFP4 names its 16-wide blocks
@@ -1843,18 +2049,33 @@ def _rules(spec: Quantization, training: bool) -> list:
             for pattern in spec.patterns]
 
 
-def _serving_parameters(parameters: Variables, shaped: Variables) -> Variables:
-    """Quantize one kernel at a time, retaining its host or device placement."""
+def _serving_parameters(parameters: Variables, shaped: Variables, saved: Variables | None) -> Variables:
+    """Quantize one kernel at a time, retaining its host or device placement. A parameter no rule quantizes
+    (its shape a plain array's) stays as given: a run's row read as it is read (`layer_names.StoredRow`) is
+    still that, read only where a rule quantizes it. Where `saved` holds the parameters at the precision
+    their run saved them in (`quantize_saved_for_serving`'s `saved`), a kernel quantizes from its saved
+    values, placed where the parameter lies while it quantizes."""
+    from dew.nn.backbones.layer_names import StoredRow
+
     qwix = _qwix()
     shapes = flatten_dict(shaped)
+    held = None if saved is None else flatten_dict(saved)
     quantized = {}
     for path, parameter in flatten_dict(parameters).items():
-        host = isinstance(parameter, np.ndarray)
+        if isinstance(shapes[path], jax.ShapeDtypeStruct):
+            quantized[path] = parameter
+            continue
+        # A row read as it is read (`layer_names.StoredRow`) is where its bank is.
+        host = isinstance(parameter.bank if isinstance(parameter, StoredRow) else parameter, np.ndarray)
+        placed = parameter.sharding if isinstance(parameter, jax.Array | StoredRow) and not host else None
+        weight = (parameter if held is None else held[path] if placed is None
+                  else jax.device_put(held[path], placed))
         converted = qwix.quantize_params(
-            {"weight": jnp.asarray(parameter) if host else parameter}, {"weight": shapes[path]})["weight"]
+            {"weight": weight if isinstance(weight, jax.Array) else jnp.asarray(weight)},
+            {"weight": shapes[path]})["weight"]
         quantized[path] = jax.device_get(converted) if host else converted
-        # Release a host kernel's device buffers before converting the next.
-        del converted
+        # Release a host kernel's device buffers, and a saved kernel's, before converting the next.
+        del converted, weight
     return unflatten_dict(quantized)
 
 
@@ -1884,7 +2105,22 @@ def quantize_for_serving(model: nn.Module, variables: Variables, spec: Quantizat
     bounded by one kernel, not the whole model. If one kernel will not fit,
     place the weights with a mesh and layout before quantizing. Resident
     JAX parameters keep their placement through Qwix's operations.
+
+    A loaded task's weights saved wider than it serves them quantize from
+    those (`quantize_saved_for_serving`).
     """
+    return quantize_saved_for_serving(model, variables, None, spec, *args, **kwargs)
+
+
+def quantize_saved_for_serving(model: nn.Module, variables: Variables, saved: Variables | None,
+                               spec: Quantization, *args: Conditioning,
+                               **kwargs: Conditioning | Mapping[str, jax.Array] | Coordinates
+                               ) -> tuple[nn.Module, Variables]:
+    """`quantize_for_serving`, where `saved` holds `variables`' parameters on the host at the precision their
+    run saved them in, wider than `variables` hold them (a loaded task's,
+    `dew.inference.tasks.TextGeneration.quantized`): the kernels quantize from those, each placed where its
+    parameter lies while it quantizes, and trace as those, so the quantization is the one the saved
+    weights get; None quantizes `variables` themselves."""
     # A draw boxes the parameters its modules declare the axes of; Qwix quantizes their values.
     variables = unboxed(variables)
     rules = _rules(spec, training=False)
@@ -1898,8 +2134,14 @@ def quantize_for_serving(model: nn.Module, variables: Variables, spec: Quantizat
                 scope.put_variable(collection, name, value)
         return served.clone(parent=scope)(*args, **kwargs)
 
-    _, abstracted = unboxed(abstract(core.init(initialized), jax.random.key(0), variables))
-    parameters = _serving_parameters(variables["params"], abstracted["params"])
+    # A leaf read as it is read (a run's row, `layer_names.StoredRow`) is traced by its shape alone, and
+    # parameters a run saved wider than `variables` hold them as saved.
+    traced = variables if saved is None else {**variables, "params": saved["params"]}
+    shapes = jax.tree.map(lambda leaf: leaf if isinstance(leaf, jax.Array | np.ndarray | np.generic)
+                          else jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), traced)
+    _, abstracted = unboxed(abstract(core.init(initialized), jax.random.key(0), shapes))
+    parameters = _serving_parameters(variables["params"], abstracted["params"],
+                                     None if saved is None else saved["params"])
     return served, {**variables, "params": parameters}
 
 

@@ -18,7 +18,7 @@ from test_attention_template import CASES, arguments, geometry as core_geometry
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic
+from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, swizzling
 from dew.nn.kernels.templates.hooks import Hook
 
 pytestmark = pytest.mark.kernel
@@ -624,6 +624,30 @@ FlashAttention 4's: each step's `dS K` over its freed turns, added into dQ), or 
 on tcgen05 too (`walked dq`, `placed.QUERIES`: 128 queries a step of 64 keys, dQ kept in tensor memory)."""
 
 
+def test_a_placed_backward_of_one_stage_is_refused():
+    """A B200's backward pinned keys first on tcgen05 with its dQ queries first (`KEYS_TILES["walked dq"]`)
+    over 256 tokens: legal at its two stages, refused at one (`MosaicBackward.legal`), never launched: its
+    issuer warp scores a step ahead before the step behind it releases its slots, so one slot deadlocks,
+    where a one-stage ring, mma.sync's alone, was admitted (train 1515's review F1)."""
+    query = jax.ShapeDtypeStruct((1, 256, 2, 64), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, 256, 1, 64), jnp.bfloat16)
+    spans = template.spans(256, 256, 1)
+
+    def residuals_of(query, key, value):
+        return attention_mosaic.forward(query, key, value, spans, None, residuals=template.Kept.SPLIT)[1:]
+
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        residuals = jax.eval_shape(residuals_of, query, key, key)
+        op, args = attention_mosaic._backward_call(query, key, key, spans, None, query, residuals,
+                                                   scale=None, natural=attention_mosaic.NATURAL,
+                                                   accurate=attention_mosaic.ACCURATE)
+        ba = op.bind(*args, interpret=False)
+        pinned = KEYS_TILES["walked dq"]
+        assert op.legal(ba, pinned, target)
+        assert not op.legal(ba, dataclasses.replace(pinned, stages=1), target)
+
+
 @INTERPRETS
 @pytest.mark.parametrize("width", [64, 128])
 @pytest.mark.parametrize("call", ["full", "causal"])
@@ -694,7 +718,7 @@ def test_the_rows_forward_states_each_product_its_issuer_walks(tiles):
     counted from its kernel's emission, `emission.costed`), each tile's logits and weighted values once, a
     multiply-add a reached pair, head and product column, the model's share the whole; an odd walk's and an
     even's alike, its first step's two logits and its last's none its steady step's two
-    (`emission.Role.step`)."""
+    (`emitted.Role.step`)."""
     rows, heads, kv_heads, width, queries = 1, 4, 2, 64, 128
     keys = 64 * tiles
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), jnp.bfloat16)
@@ -891,7 +915,7 @@ def test_a_dq_ring_producer_and_reducer_hold_across_multiple_ordinals_on_one_rol
                     def _():
                         ring.reduced(0, 3, role=0)
 
-                pl.run_scoped(
+                swizzling.run_scoped(
                     scope,
                     plgpu.SMEM((placed.TURNS, dkv.REDUCED, block_q, slot_cols), jnp.float32),
                     tuple(plgpu.Barrier(num_barriers=dkv.REDUCED) for _ in range(placed.TURNS)),

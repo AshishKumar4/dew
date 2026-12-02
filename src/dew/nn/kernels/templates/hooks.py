@@ -57,6 +57,50 @@ NO_HOOK = Hook()
 """No hook at a site."""
 
 
+class FieldHook:
+    """A hook whose call reads its class's code and its frozen dataclass fields alone, which its type
+    promises by subclassing this: one rebuilt each call with equal fields (a softcap's `Capped`) shares its
+    analysis by its class and fields (`tuning._held_key`). Any other callable keys by its identity, whatever
+    its layout: a class's slots, constructor or init-only values may hold state its fields do not."""
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class RowHook:
+    """A row hook: an epilogue a launch runs over each of its tile's rows whole, where its tile's columns come
+    a block at a time (a recurrence's output launch's value blocks, `templates.recurrence.output`): its
+    `statistic(block_tile, *read_tiles) -> [rows]`, fp32 partials the launch sums across its walk's steps
+    (summation the only combiner: another combiner is another seam), and its `fn(block_tile, total,
+    *side_tiles) -> out_tile`, applied to each block past the walk with every block's total. Both static, as
+    `Hook.fn`, its `sides` (`Side`s on `SIDE_AXES`, a side's tile its block on the tile's rows and columns)
+    loaded at each block, the launch resolving each axis a side names (its head's where it names 'heads', the
+    block's columns its head's own) and none it does not. The launch owns the carry, the staging and the read
+    past the walk; a row hook holds no launch's facts. A launch keys its build by the two functions (each a
+    frozen dataclass of its form, so two forms key apart)."""
+
+    statistic: Callable = dataclasses.field(metadata={"static": True})
+    fn: Callable = dataclasses.field(metadata={"static": True})
+    sides: tuple[Side, ...] = ()
+    reads: tuple[int, ...] = dataclasses.field(default=(), metadata={"static": True})
+    """The sides its statistic reads, by their places in `sides` (its `fn` reads every one): a launch loads
+    no other at a step."""
+
+    TILE = ('rows', 'columns')
+    """The axes of a row hook's tile: a block's rows and columns."""
+
+    SIDE_AXES = ('rows', 'heads', 'columns')
+    """The axes a side lays its operand on: the tile's rows, the launch's heads and a head's columns."""
+
+    def __post_init__(self):
+        # A side's axes some of `SIDE_AXES` in its order, each once, its columns among them: a launch loads
+        # its tile in the block's own layout, rows before columns.
+        for side in self.sides:
+            if tuple(side.axes) != tuple(axis for axis in self.SIDE_AXES if axis in side.axes) \
+                    or 'columns' not in side.axes:
+                raise ValueError(f"a row hook's side lies on its columns and some of {self.SIDE_AXES} in "
+                                 f"that order, each once, not {side.axes}")
+
+
 def laid(tile: Sequence[str], axes: Sequence[str | None], extents: Mapping[str, int]) -> tuple[int, ...]:
     """The shape of a tile of a side operand on `axes` as a site whose tile is on `tile` lays it: along each
     of the tile's axes the side's extent there (`extents`) where it follows it, else one, so it broadcasts
@@ -75,16 +119,24 @@ def lowering_rules(target) -> dict:
     return mosaic_gpu_lowering.mosaic_lowering_rules[plgpu_core.WGxWG_SEMANTICS]
 
 
-def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], rules: Mapping) -> bool:
-    """Whether a Pallas lowering's `rules` (`lowering_rules`) hold a rule for every primitive of `fn` on its
-    site's `arguments` (its tiles, then its side tiles), traced as a launch's body traces it
-    (`launches.tracing_body`): Mosaic GPU's, at warpgroup semantics, have none for a transpose, which
-    Triton's lowering takes. A marked span (`derivatives.marked_call_p`) lowers as its body, whose primitives
-    are read. No hook lowers anywhere."""
+def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], target,
+           forms: Mapping | None) -> bool:
+    """Whether `target`'s Pallas lowering (`lowering_rules`) holds a rule for every primitive of `fn` on its
+    site's `arguments` (its tiles, then its side tiles), traced as a launch's body for `target` traces it
+    (`launches.tracing_body`, `generation.assumed`: a platform's branch its own): Mosaic GPU's, at warpgroup
+    semantics, have none for a transpose, which Triton's lowering takes. A marked span
+    (`derivatives.marked_call_p`) lowers as its body, whose primitives are read. And whether the count a
+    launch states its cost by prices each of them for `target` in the special functions' `forms` its launch
+    compiles them in (`emission.priced`, `emission.forms_of` its family's parameters: a GEMM's accurate ones
+    state no `sin`), so a launch admits no operation its count refuses or leaves unpriced. No hook lowers
+    anywhere."""
+    from dew.nn.kernels.templates import emission
+
     if fn is None:
         return True
-    with launches.tracing_body(interpret=False):
+    rules = lowering_rules(target)
+    with generation.assumed(target), launches.tracing_body(interpret=False):
         traced = jax.make_jaxpr(fn)(*arguments)
-    return all(equation.primitive in rules or equation.primitive is marked_call_p
-               for equation in equations(traced.jaxpr))
+        return all(equation.primitive in rules or equation.primitive is marked_call_p
+                   for equation in equations(traced.jaxpr)) and emission.priced(traced.jaxpr, forms)
 

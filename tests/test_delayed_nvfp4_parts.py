@@ -84,36 +84,52 @@ def test_what_waits_rolls_once_an_update_applies_and_a_skipped_input_waits_for_n
     assert all(float(value) == -1.0 for value in jax.tree.leaves(after))
 
 
+def _held_partway(directory) -> Trainer:
+    """A run of three steps checkpointed at each and keeping each, its second where its first held update
+    applied and its last partway through its second."""
+    from dew.checkpoints import Checkpoints
+
+    run = delayed_lm(1, Checkpoints(str(directory), keep=3), optimizer=_every_second())
+    run.fit(data(), steps=3, checkpoint_every=1)
+    return run
+
+
 def test_a_run_resumed_partway_through_a_held_update_rolls_what_its_taken_calls_recorded(tmp_path):
     """A run whose optimizer holds updates back, resumed from a checkpoint written partway through one,
     restores what its taken call recorded (`NVFP4_PENDING`) and rolls the histories the uninterrupted run
-    rolls; a checkpoint an earlier Dew wrote, which holds none, resumes where an update applied, nothing
-    waiting, and is refused partway through one, whose records it lost (row 12994's review)."""
+    rolls (row 12994's review). Its earlier Dew's checkpoints are the next test's: each cell's fits apart
+    (row 13117: five fits in one cell took 256 s)."""
     from dew.checkpoints import Checkpoints
-    from dew.nn.dense import NVFP4_PENDING
 
     with generation.run_precision(DELAYED):
         whole = delayed_lm(1, optimizer=_every_second()).fit(data(), steps=4)
-        delayed_lm(1, Checkpoints(str(tmp_path / "held")), optimizer=_every_second()).fit(
-            data(), steps=3, checkpoint_every=1)
+        _held_partway(tmp_path / "held")
         # Step 3's checkpoint, partway through the second update, read again below as it was written.
         shutil.copytree(tmp_path / "held", tmp_path / "run")
         resumed = delayed_lm(1, Checkpoints(str(tmp_path / "run")), optimizer=_every_second()).fit(
             data(), steps=4, checkpoint_every=1)
         for one, other in zip(histories(resumed), histories(whole), strict=True):
             np.testing.assert_array_equal(one, other)
-        # A run's checkpoint where its update applied (step 2): one keeps its latest step alone.
-        delayed_lm(1, Checkpoints(str(tmp_path / "applied")), optimizer=_every_second()).fit(
-            data(), steps=2, checkpoint_every=2)
+
+
+def test_an_earlier_dews_checkpoint_resumes_where_an_update_applied_and_is_refused_partway(tmp_path):
+    """A checkpoint an earlier Dew wrote, which holds nothing waiting to roll (`NVFP4_PENDING`), resumes
+    where an update applied, nothing waiting, and is refused partway through one, whose records it lost;
+    one this Dew wrote partway through resumes as written (row 12994's review)."""
+    from dew.checkpoints import Checkpoints
+    from dew.nn.dense import NVFP4_PENDING
+
+    with generation.run_precision(DELAYED):
+        # One run's checkpoints, read by one trainer: step 2's, where its update applied, and step 3's,
+        # partway through the next (row 13747: a run apart for step 2, and a reader a step, cost the cell).
+        source = _held_partway(tmp_path / "held")
+        placed = source.place()[0]
 
         def resaved(step: int, name: str, waiting) -> Trainer:
-            """The run's checkpoint at `step` (step 2's run's, else the resumed one's step 3) written again at
-            `name` with `waiting` as what waits to roll (`NVFP4_PENDING`): None, as an earlier Dew wrote it,
-            holds none."""
-            source = delayed_lm(1, Checkpoints(str(tmp_path / ("applied" if step == 2 else "held"))),
-                                optimizer=_every_second())
+            """The run's checkpoint at `step` written again at `name` with `waiting` as what waits to roll
+            (`NVFP4_PENDING`): None, as an earlier Dew wrote it, holds none."""
             # Its layers on `layers_N`, as a checkpoint holds them (`Trainer.stored`).
-            state = source.stored(source.checkpoints.restore(source.place()[0], step)[0])
+            state = source.stored(source.checkpoints.restore(placed, step)[0])
             variables = {key: value for key, value in state.variables.items() if key != NVFP4_PENDING}
             if waiting is not None:
                 variables[NVFP4_PENDING] = waiting(state.variables[NVFP4_PENDING])
@@ -187,7 +203,10 @@ def test_a_ppo_steps_records_are_its_own_passes_its_critics_among_them():
         trainer = Trainer(objective, optax.adamw(1e-3), key=0)
         initial = trainer.initial_state()
         observing = Step(np.int32(0), jax.random.key(1), None, amax=True)
-        _, aux = objective.loss(initial.variables, batch, observing)
+        # The records' structure, read off the loss's abstract evaluation: run eagerly, the loss compiled a
+        # program an operation (1,964 of them, row 14078).
+        _, aux = jax.eval_shape(lambda variables: objective.loss(variables, batch, observing),
+                                initial.variables)
         state, *_ = trainer.compile(initial, batch)(initial, batch)
     assert NVFP4_AMAX not in initial.variables, sorted(initial.variables)
     calls = jax.tree.leaves(aux.amax["critic"], is_leaf=lambda node: isinstance(node, tuple))

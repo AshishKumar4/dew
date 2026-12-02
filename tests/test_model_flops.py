@@ -117,8 +117,9 @@ def test_a_traced_program_counts_its_products_convolutions_scans_and_branches():
     """A traced count is two FLOPs a multiply-add of each product and convolution the program runs: a batched
     matrix product's, a strided convolution's of its output's elements by its kernel's taps and inputs, a
     scan's body times its length, a branch's costliest arm, a platform choice's the branch an accelerator
-    runs, a gradient's backward products beside its forward's; a while loop and a linear solve, whose run
-    programs a trace does not tell, are refused."""
+    runs, a gradient's backward products beside its forward's, a high-level operation's its expansion's, a
+    gamma draw none; a while loop doing one and a linear solve, whose run programs a trace does not tell, are
+    refused."""
     def shaped(*shape):
         return jax.ShapeDtypeStruct(shape, jnp.float32)
 
@@ -154,14 +155,140 @@ def test_a_traced_program_counts_its_products_convolutions_scans_and_branches():
 
     gradient = jax.grad(lambda w, x: jnp.sum(jax.nn.relu(x @ w)))
     assert traced_flops(gradient, shaped(5, 7), shaped(3, 5)) == 2 * (2 * 3 * 5 * 7)
+
+    from dew.nn import categorical
+
+    # A softmax's tangent, a high-level operation (`generation.linear_map`), counted by its expansion, and a
+    # gamma draw, a key's operation, as no product: the products beside them alone count (train 1493's
+    # review: each was refused).
+    def tangent(x, w, direction):
+        return jax.jvp(categorical.probabilities, (x @ w,), (direction,))[1]
+
+    assert traced_flops(tangent, shaped(4, 5), shaped(5, 8), shaped(4, 8)) == 2 * 4 * 5 * 8
+    assert traced_flops(lambda a, w: jax.random.gamma(jax.random.key(0), a) @ w, shaped(2, 3),
+                        shaped(3, 4)) == 2 * 2 * 3 * 4
     with pytest.raises(MissingFlopsCount):
         traced_flops(lambda x: jax.lax.while_loop(lambda c: c.sum() < 9, lambda c: c @ c, x), shaped(2, 2))
-
     def solved(b):
         return jax.lax.custom_linear_solve(lambda x: jnp.eye(2) @ x, b, solve=lambda mv, b: b, symmetric=True)
 
     with pytest.raises(MissingFlopsCount):
         traced_flops(solved, shaped(2))
+
+
+def _shaped(*shape):
+    return jax.ShapeDtypeStruct(shape, jnp.float32)
+
+
+def _halved(x, w):
+    return jax.lax.while_loop(lambda c: jnp.sum(c) > 1, lambda c: c / 2, x) @ w
+
+
+def _emptied(x, kernel):
+    def body(c):
+        return c[0] + jax.lax.conv_general_dilated(x, kernel, (1,), "VALID"), c[1] + 1
+
+    return jax.lax.while_loop(lambda c: c[1] < 3, body, (jnp.zeros((1, 0, 3)), 0))[0]
+
+
+def _called_back(x):
+    from jax.experimental import io_callback
+
+    def body(c):
+        return c + io_callback(lambda: np.ones((2, 2), np.float32) @ np.ones((2, 2), np.float32),
+                               jax.ShapeDtypeStruct((2, 2), jnp.float32))
+
+    return jax.lax.while_loop(lambda c: jnp.sum(c) < 9, body, x)
+
+
+def _keyed(x):
+    from test_program_facts import named
+
+    keyed = named("keyed_product", lambda x, key: x @ x, operands=2)
+    key = jax.random.key(0)
+    return jax.lax.while_loop(lambda c: jnp.sum(c) < 9, lambda c: keyed.bind(c, key), x)
+
+
+def _scattered(x):
+    def updated(value):
+        # Each update the dot of its value stacked twice with itself, a product the scatter's updater runs.
+        pair = jnp.stack([value, value])
+        return jnp.dot(pair, pair)
+
+    def body(c):
+        values, step = c
+        # `at[...].apply`: a scatter whose updater is `updated` (`jax.lax.scatter_apply`).
+        return values.at[0].apply(updated), step + 1
+
+    return jax.lax.while_loop(lambda c: c[1] < 3, body, (x, 0))[0]
+
+
+@pytest.mark.parametrize(("loop", "operands", "flops"), [
+    (_halved, ((2, 3), (3, 4)), 2 * 2 * 3 * 4),
+    (_emptied, ((1, 1, 3), (0, 1, 1)), 0),
+    (_called_back, ((2, 2),), None),
+    (_keyed, ((2, 2),), None),
+    (_scattered, ((4,),), None),
+], ids=["halved", "empty convolution", "host callback", "keyed primitive", "scatter updater"])
+def test_a_loop_doing_no_product_costs_nothing_and_one_hiding_a_product_is_refused(loop, operands, flops):
+    """A while loop whose programs do no product costs nothing whatever its trips (an exact sum's digit walk
+    in a softmax's derivative, train 1489's suspect run): a loop halving its carry, the product after it
+    alone counted, and a loop of an empty convolution, of no output features, which costs nothing, never a
+    division by none. One hiding a product is refused (81f's review): a host callback reading no operand, a
+    primitive no fact states beside a PRNG key (each operation read by its primitive's identity, never off its
+    operands), and a scatter whose updater runs a product."""
+    if flops is None:
+        with pytest.raises(MissingFlopsCount):
+            traced_flops(loop, *(_shaped(*shape) for shape in operands))
+    else:
+        assert traced_flops(loop, *(_shaped(*shape) for shape in operands)) == flops
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_high_level_operation_counts_its_expansion_in_the_context_it_was_staged_in():
+    """A linear map (`generation.linear_map`, a high-level operation) whose product places its output on an
+    Explicit mesh the counted function enters itself counts that product: its expansion is traced in its
+    equation's own context, the mesh among it, as JAX's lowering expands it (train 1493's review of theme 87:
+    traced apart from it, its placement named no mesh and the count failed)."""
+    from jax.sharding import AxisType, PartitionSpec
+
+    from dew.nn.kernels.generation import linear_map
+
+    mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+
+    def apply(weight, x):
+        rows = PartitionSpec("rows", None)
+        return jax.lax.dot_general(x, weight, (((1,), (0,)), ((), ())), out_sharding=rows)
+
+    def pullback(weight, cotangent):
+        return jax.lax.dot_general(cotangent, weight, (((1,), (1,)), ((), ())))
+
+    def counted(weight, x):
+        with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+            return linear_map(apply, pullback, weight, x)
+
+    assert traced_flops(counted, _shaped(3, 5), _shaped(4, 3)) == 2 * 4 * 3 * 5
+
+
+def test_a_high_level_operation_counts_its_expansion_at_its_literal_operands():
+    """A linear map whose residuals hold a literal flag beside its weight (`generation.linear_map`, its output
+    typed as given) counts the product its flag chooses: a literal operand reaches its expansion as its
+    value, as JAX's lowering hands it (theme 87's review: traced as a type, the flag was a tracer a branch
+    could not read)."""
+    from dew.nn.kernels.generation import linear_map
+
+    def apply(residuals, x):
+        flag, weight = residuals
+        return x @ weight if flag else x
+
+    def pullback(residuals, cotangent):
+        flag, weight = residuals
+        return cotangent @ weight.T if flag else cotangent
+
+    def counted(weight, x):
+        return linear_map(apply, pullback, (True, weight), x, out_aval=jax.typeof(x))
+
+    assert traced_flops(counted, _shaped(5, 5), _shaped(4, 5)) == 2 * 4 * 5 * 5
 
 
 def test_a_traced_program_counts_a_grouped_product_and_refuses_work_it_does_not_count():

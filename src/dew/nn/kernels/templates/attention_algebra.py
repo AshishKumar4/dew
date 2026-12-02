@@ -51,10 +51,11 @@ from dew.nn.kernels.templates.attention import (
     dropped_reach,
     drops_in_place,
     kept,
-    narrowing_settled,
+    kept_value,
     saturated,
     within,
 )
+from dew.nn.kernels.templates.narrowing import narrowing_settled
 from dew.nn.precision import (
     correctly_rounded_divide,
     float32_einsum,
@@ -80,7 +81,7 @@ def folds(scale: float, prescale: float, *, natural: bool, score_mod) -> bool:
         return False
     if (capped := _built_in_capped(score_mod)) is not None:
         cap = abs(float(capped.softcap))
-        scaled = abs(float(np.float32(scale / capped.softcap))) if cap else 0.0
+        scaled = abs(float(np.float32(scale * capped.reciprocal))) if cap else 0.0
         return 0.0 < scaled < 1e30 and cap * LOG2E < FOLD_REACH
     factor = abs(float(np.float32(scale * prescale * LOG2E)))
     return score_mod is None and factor < 1.0
@@ -137,6 +138,8 @@ class Forward:
     registered: bool = False
     """Whether its output is finished in a kernel's registers, a tile at once (a Mosaic forward's), where
     its narrowing settles the overflow midpoint alone (`midpoint_settled`)."""
+    excluded: bool = True
+    """Whether a row of no mass reads zero, its spans' exclusion (`KeySpans.excluded`, `massless_nan`)."""
 
     @property
     def reach(self) -> float:
@@ -197,6 +200,15 @@ class Forward:
         would rerun, `walked_launches`)."""
         return (self.keys == 0 or self.form == "spans" or self.score_mod is not None
                 or self.queries is not None)
+
+    @property
+    def massless_nan(self) -> bool:
+        """Whether a row of no mass (its every logit -inf) reads NaN, as jax.nn's softmax reads it: a call its
+        spans do not exclude (`KeySpans.excluded`: the dispatch's call that hides no key,
+        `reference_attention`'s rows it excludes none of; row 14116), of keys and from no state. An excluded
+        call's such row reads zero (`guarded`), a template call's by default, and so does one from a state
+        (a sink's), which `attention_kernels.keeps_reference_rows` keeps apart (`nan_massless`)."""
+        return not self.excluded and self.keys > 0 and not self.initial
 
     def power(self, x: jax.Array) -> jax.Array:
         """The exponential the logits are in, a key's weight and the factor a softmax state takes from one
@@ -510,6 +522,36 @@ def no_keys(total: jax.Array) -> jax.Array:
                              total.dtype)
 
 
+def nan_massless(spec: Forward, state: Partial) -> Partial:
+    """A whole walk's `state` as its finish takes it: where the call reads a row of no mass NaN
+    (`Forward.massless_nan`), each such row's total NaN, so its output, its residual denominator and every
+    weight its backward recomputes over that denominator are NaN as jax.nn's are (`inverse`, `output_of`,
+    `attention_gradient.dq_finish`); a padding row's sliced off with the call's. Its walk's rewalk test reads
+    the walk's state before it (`reached`). A split walk's slices are no whole walk: their merge finishes the
+    row (`merged_massless`)."""
+    if not spec.massless_nan:
+        return state
+    return _massless_marked(state)
+
+
+def _massless_marked(state: Partial) -> Partial:
+    """`state` with each row of no mass (`no_keys`) its total NaN: the one mark of a row its call reads NaN,
+    a whole walk's (`nan_massless`) and a finished merge's (`merged_massless`)."""
+    return state._replace(total=jnp.where(no_keys(state.total), jnp.nan, state.total))
+
+
+def merged_massless(state: Partial) -> Partial:
+    """A merge's finished `state` (`finished_merged`'s, its output its sums) where its call reads a row of no
+    mass NaN (`Forward.massless_nan`, a merge's `massless`): each such row's total NaN (`_massless_marked`)
+    and its output NaN with it, as a whole walk's finish reads it (`inverse`), before an output hook the
+    merge fuses reads the row (kernel-templates.md's Partial: the hooks run once, after the final merge, on
+    what it finished). The merge's slices exclude the row, each slice's state kept as its launch wrote it,
+    so the row is read here, once, on the law's path and in each launch alike (row 14204)."""
+    marked = _massless_marked(state)
+    unread = expand(marked.total != marked.total, marked.acc)
+    return marked._replace(acc=jnp.where(unread, jnp.nan, marked.acc))
+
+
 def empty(rows: int, width: int, *, scaled: bool = False) -> Partial:
     """The softmax before any key: `merge`'s identity, its maximum `LEAST`; with `scaled`, its scale before
     any key (`SCALED_WALK`)."""
@@ -535,20 +577,27 @@ def unfolded(spec: Forward) -> Forward:
 
 def walked[C: (Partial, tuple), O](spec: Forward, walk: Callable[[Forward], C],
                                    finished: Callable[[Forward, C], O]) -> O:
-    """A program's walk and its outputs under the fold's guard: `walk(form)` its walk in `form`, its carry a
-    `Partial` or a tuple whose first element is one, and `finished(form, carry)` its outputs. Folded, a
-    program one of whose rows' maximum passes `FOLD_REACH` walks again in the natural form (`unfolded`), its
-    outputs that form's (its maximum natural, as the fold's are once finished). Ordinary inputs take the one
-    walk, their bits and cost unchanged but for this check. A walk's sums are held at each row's scale in
-    the one walk where they could pass fp32's largest (`SCALED_WALK`), no guard."""
+    """A program's walk and its outputs under the fold's guard: `walk(form)` its walk in `form` (its carry a
+    `Partial` or a tuple led by one), `finished(form, carry)` its outputs, a row's along their leading axis.
+    Folded, a row whose maximum passes `FOLD_REACH` takes the natural form's walk's outputs (`unfolded`),
+    every other row its fold's, as a masked launch's rows (`walked_launches`; MSA's teacher reads them a row
+    at a time, train 1440's review). Ordinary inputs take the one walk, their bits and cost unchanged but
+    for this check. A walk's sums are held at each row's scale where they could pass fp32's largest
+    (`SCALED_WALK`), no guard."""
     carry = walk(spec)
     if not spec.reaches:
         return finished(spec, carry)
     state = carry if isinstance(carry, Partial) else carry[0]
-    reach = reach_of(state.m, unseen=spec.form == "spans")
+    rows = reached(state.m, unseen=spec.form == "spans") >= FOLD_REACH
     natural = unfolded(spec)
-    return jax.lax.cond(reach >= FOLD_REACH, lambda: finished(natural, walk(natural)),
-                        lambda: finished(spec, carry))
+
+    def rewalked():
+        def row_of(folded, rewalk):
+            return jnp.where(rows.reshape(rows.shape + (1,) * (folded.ndim - 1)), rewalk, folded)
+
+        return jax.tree.map(row_of, finished(spec, carry), finished(natural, walk(natural)))
+
+    return jax.lax.cond(jnp.any(rows), rewalked, lambda: finished(spec, carry))
 
 
 def reach_of(maxima: jax.Array, *, unseen: bool) -> jax.Array:
@@ -975,21 +1024,24 @@ def logits_of(spec: Forward, s: jax.Array, coords: Coords, params: tuple[jax.Arr
     products, whose extreme the tile's maximum takes exactly (`peak`), so the logits' multiply feeds only
     the weights' subtraction, one FMA (`weights`); None under a hook or a zero factor."""
     factor = spec.factor
-    if spec.score_mod is None and factor != 0:
-        # The infinity the factor takes to -inf (a zero factor takes none, so it masks after scaling).
-        unseen = -jnp.inf if factor > 0 else jnp.inf
+    if spec.score_mod is None and (unseen := unseen_product(factor)) is not None:
         products = _chosen(masked, lambda: _masked(spec, s, coords, unseen), lambda: s)
         return (products if spec.raw else products * factor), products
     if (capped := _built_in_capped(spec.score_mod)) is not None and spec.base2:
         cap = capped.softcap
         # `base2_maximum`'s fp32 product: a key at the cap cancels a state resumed there (`resumed`).
         logits = (float(np.float32(cap) * np.float32(LOG2E))
-                  * jnp.tanh(s * float(np.float32(spec.scale / cap))))
+                  * jnp.tanh(s * float(np.float32(spec.scale * capped.reciprocal))))
         return _chosen(masked, lambda: _masked(spec, logits, coords, -jnp.inf), lambda: logits), None
     logits = s * factor
     if spec.score_mod is not None:
         logits = hooked(spec.score_mod, logits, coords.q_pos, coords.k_pos, params)
     return _chosen(masked, lambda: _masked(spec, logits, coords, -jnp.inf), lambda: logits), None
+
+
+def unseen_product(factor: float) -> float | None:
+    """The product `factor` takes to -inf, a hidden key's; None for 0, whose logits mask after scaling."""
+    return None if factor == 0 else -jnp.inf if factor > 0 else jnp.inf
 
 
 def _chosen(masked: bool | jax.Array, mask: Callable[[], jax.Array], whole: Callable[[], jax.Array]):
@@ -1544,9 +1596,10 @@ def _split_tile(keys: Keys, p: jax.Array, dtype, anchor: Argmax, multiplier: jax
                 ) -> tuple[Parts, Callable[[], jax.Array], jax.Array, Argmax]:
     """A training step's tile split at each row's `anchor` key (`anchor_split`): the other keys' weights as
     the parts of their product with the values (`dtype`), the other keys' narrowed weights' sum `[bq]` (a
-    function, which the step takes after the products) and the anchor's own weight, on a scaled tile
-    (`held`) at their rows' scale in two tiers (`at_scale`); under dropout (the tile's draw's `multiplier`)
-    the other keys' dropped weights at its `reach` (`kept_parts`), the anchor's undropped (`own`)."""
+    deferred reduction, which its step takes where it schedules it) and the anchor's own weight, on a
+    scaled tile (`held`) at their rows' scale in two tiers (`at_scale`); under dropout (the tile's draw's
+    `multiplier`) the other keys' dropped weights at its `reach` (`kept_parts`), the anchor's undropped
+    (`own`)."""
     at_anchor = keys.coords.k_pos == expand(anchor.key, keys.logits)
     small = None
     if held is not None:
@@ -1559,7 +1612,7 @@ def _split_tile(keys: Keys, p: jax.Array, dtype, anchor: Argmax, multiplier: jax
     lowered = () if small is None else small_parts(small, dtype)
 
     def rest() -> jax.Array:
-        # The other keys' narrowed weights' sum, after the products: a dropping call's as its products take
+        # The other keys' narrowed weights' sum: a dropping call's as its products take
         # them (`kept_parts`, every key's as a kept one's, so a kept key's cancels) over its reach, a scaled
         # tile's small ones' taken back beside it.
         if multiplier is None or small is not None:
@@ -1662,22 +1715,26 @@ def anchored_step(spec: Forward, carry: Carry, keys: Keys) -> Carry:
     def split(held: Scaled | None) -> Carry:
         parts, rest, own_tile, anchor = _split_tile(keys, taken, value.dtype, arg, multiplier, held,
                                                     spec.reach)
+        # The tile's fp32 weights' sum and its other keys' narrowed weights' sum taken before its products,
+        # so neither the weights nor their narrowed copies widened back hold registers through them: taken
+        # after, an H100's 64 x 128 training forward at width 128 spilled 12 bytes, 233 registers live at its
+        # peak, 74 of them defined by IMAD.U32's widening (row 14325).
         if held is None:
+            total, others = state.total + p.sum(axis=-1), others_total + rest()
             accumulate = keys.accumulate
             acc = (accumulate(state.acc, None, parts, value) if accumulate is not None
                    else state.acc + in_units(spec, summed_products(parts, value, keys.dot)))
-            return (Partial(acc, state.m, state.total + p.sum(axis=-1), scale), anchor, own + own_tile,
-                    others_total + rest())
+            return Partial(acc, state.m, total, scale), anchor, own + own_tile, others
         drop = held.drop
+        total = power2(state.total, drop) + power2(p.sum(axis=-1), -held.exponent, reach=TWO_FACTOR_REACH)
+        others = power2(others_total, drop) + rest()
         if keys.accumulate is None:
             acc = power2(state.acc, expand(drop, state.acc)) + in_units(spec, summed_products(parts, value,
                                                                                       keys.dot))
         else:
             rescale = Taken(keys.coords, None, held)
             acc = keys.accumulate(state.acc, rescale, parts, value)
-        total = power2(state.total, drop) + power2(p.sum(axis=-1), -held.exponent, reach=TWO_FACTOR_REACH)
-        return (Partial(acc, state.m, total, scale), anchor, power2(own, drop) + own_tile,
-                power2(others_total, drop) + rest())
+        return Partial(acc, state.m, total, scale), anchor, power2(own, drop) + own_tile, others
 
     raised = raised_weights(spec, keys.logits, lambda: state.m, keys.coords)
     return scaled_step(state, scale, split, raised=raised, branched=keys.accumulate is None)
@@ -1699,44 +1756,6 @@ def tiles_walked[C](lo, hi, step: Callable[[jax.Array, C], C], carry: C, most: i
 
     return jax.lax.while_loop(lambda state: (state[0] < most) & (lo + state[0] < hi), stepped,
                               (jnp.int32(0), carry))[1]
-
-
-def plain_walk(spec: Forward, lo, hi, keys_at: Callable[[jax.Array], Keys], start: Partial, *,
-               most: int | None = None) -> Partial:
-    """A program's walk of its key tiles `lo` to `hi` (`keys_at(index)`, of at most `most`, `tiles_walked`)
-    from `start`, its sums compensated where its form takes them so (`compensated`, `settled`)."""
-    return settled(tiles_walked(lo, hi, lambda index, state: plain_step(spec, state, keys_at(index)),
-                                compensated(spec, start), most))
-
-
-def training_walk(spec: Forward, lo, hi, keys_at: Callable[[jax.Array], Keys],
-                  rows: Callable[[jax.Array], jax.Array], start: Partial, dropping: bool = False, *,
-                  most: int | None = None) -> Carry:
-    """A training forward's walk (`plain_walk`), its carry also holding the anchor key and the split
-    sums, from none (`training_step`)."""
-    nothing = jnp.zeros(start.total.shape, jnp.float32)
-    state, arg, own, others_total = tiles_walked(
-        lo, hi, lambda index, carry: training_step(spec, carry, keys_at(index), rows)[0],
-        (compensated(spec, start), no_argmax(start.total.shape[0], dropping), nothing, nothing), most)
-    return settled(state), arg, own, others_total
-
-
-def anchored_walk(spec: Forward, lo, hi, keys_at: Callable[[jax.Array], Keys], start: Partial, *,
-                  most: int | None = None) -> Carry:
-    """A training forward's walk (`training_walk`'s carry) at each row's maximum and anchor found before it:
-    a walk of `argmax` over the logits alone, then `anchored_step`s from `anchored`'s carry, as the Mosaic
-    training launch walks a peak walk's anchors; a quantized call's (`Forward.rounds`), whose weights round
-    at that maximum."""
-
-    def peaked(index, arg):
-        keys = keys_at(index)
-        return argmax(arg, keys.logits, keys.coords.k_pos)
-
-    arg = tiles_walked(lo, hi, peaked, no_argmax(start.total.shape[0]), most)
-    state, arg, own, others_total = tiles_walked(
-        lo, hi, lambda index, carry: anchored_step(spec, carry, keys_at(index)), anchored(spec, start, arg),
-        most)
-    return settled(state), arg, own, others_total
 
 
 def joined(carry: Carry, rows: Callable[[jax.Array], jax.Array], power: float = 1.0) -> Partial:
@@ -1860,13 +1879,14 @@ def merged(spec: Forward, stacked: Partial, axis: int) -> Partial:
 def output_of(acc: jax.Array, denominator: jax.Array, *, guarded: bool, held: DTypeLike | None = None
               ) -> jax.Array:
     """The weighted values `acc` over their denominator, any leading axes: zero for a query that saw nothing
-    where it may (`guarded`: a walk's whose row may see none, or one from a state); a subnormal ratio kept
-    where the arithmetic flushes one, and one past the dtype `held`'s largest held there (`quotient`)."""
+    where it may (`guarded`: a walk's whose row may see none, or one from a state), NaN where its denominator
+    is (`nan_massless`); a subnormal ratio kept where the arithmetic flushes one, and one past the dtype
+    `held`'s largest held there (`quotient`)."""
     if not guarded:
         return quotient(lambda sums: sums / expand(denominator, sums), acc, denominator, held=held)
     safe = jnp.where(denominator > 0, denominator, 1.0)
     out = quotient(lambda sums: sums / expand(safe, sums), acc, safe, held=held)
-    return jnp.where(expand(denominator > 0, acc), out, 0.0)
+    return jnp.where(expand(denominator > 0, acc), out, expand(_unheld(denominator), acc))
 
 
 def quotient(ratio: Callable[[jax.Array], jax.Array], acc: jax.Array, total: jax.Array, *,
@@ -1921,7 +1941,7 @@ def finish(spec: Forward, state: Partial, *, initial: bool, output_mod: Callable
            ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The block's output `[bq, Dv]` fp32 (its weighted values over its denominator, zero for a query
     that saw nothing and started from no state, then the output hook) and its residual rows
-    (`finished_rows`); the output is the derived forms' ratio (`_derived_output`), which a scaled walk's
+    rows (`finished_rows`); the output is the derived forms' ratio (`_derived_output`), which a scaled walk's
     rows' scale leaves (both its sums are at it). A `normalized` state's sums are its output already (a
     merge of finished states, `finished_merged`): zero where it holds no mass. Where its arithmetic flushes
     a subnormal result (XLA's CPU, `bodies.subnormals`), its ratio is `quotient`'s, held at the values'
@@ -1936,7 +1956,7 @@ def finish(spec: Forward, state: Partial, *, initial: bool, output_mod: Callable
                        held=jnp.float32 if held else spec.largest)
         out = settled_store(spec, out, state.acc, state.total, hooked=output_mod is not None)
     if output_mod is not None:
-        out = output_mod(out, *output_params)
+        out = output_mod(out, *map(kept_value, output_params))
     return out, m, denominator
 
 
@@ -1995,10 +2015,16 @@ def settled_store(spec: Forward, out: jax.Array, acc: jax.Array, divisor: jax.Ar
 
 def inverse(total: jax.Array) -> jax.Array:
     """Each query's `1 / total`, zero where it saw nothing (`means.holding` on flushing lanes, `total > 0`
-    in non-flushing GPU kernels where `stop_gradient` does not lower, row 10849)."""
+    in non-flushing GPU kernels where `stop_gradient` does not lower, row 10849), NaN where its total is
+    (a row of no mass its spans do not exclude, `nan_massless`)."""
     held = bodies.subnormals(lambda *, flushing: means.holding(total) if flushing else total > 0,
                              total.dtype)
-    return jnp.where(held, 1.0 / jnp.where(held, total, 1.0), 0.0)
+    return jnp.where(held, 1.0 / jnp.where(held, total, 1.0), _unheld(total))
+
+
+def _unheld(total: jax.Array) -> jax.Array:
+    """What a quotient over a `total` of no mass reads: zero, NaN where the total is NaN (`nan_massless`)."""
+    return jnp.where(total != total, total, 0.0)
 
 
 def hooked(score_mod: Callable, logits: jax.Array, q_pos, k_pos, params) -> jax.Array:
@@ -2181,28 +2207,12 @@ def narrowed(x: jax.Array, dtype) -> jax.Array:
     return part.astype(jnp.float32)
 
 
-def value_operands(exponentials: jax.Array, weights: jax.Array, dout: jax.Array,
-                   total: jax.Array, multiplier: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
-    """The operands `(a, b)` of a tile's share of dV, `aᵀ·b` `[block_k, Dv]` in fp32 (a mainloop's
-    transposed product, `cotangent_product`'s for dK): the unnormalized
-    weights `exp(s - m)` narrowed to the operands' dtype as the reference's forward rounds them, against
-    each query's `dout / total` in fp32, the reference's derivative's own order, so no small weight or
-    share is lost to normalizing first. bf16 alone takes FlashAttention's form, its normalized weights
-    `p` narrowed against the output's cotangent as it is, so the product stays on bf16's tensor cores: a
-    query's cotangents that cancel across a key still cancel, and a normalized weight below bf16's least
-    subnormal (about 9e-41) is dropped, which only a cotangent past about 1e28 would make count."""
-    dropped = multiplier is not None
-    if dropped:
-        exponentials, weights = exponentials * multiplier, weights * multiplier
-    if dout.dtype == jnp.bfloat16:
-        return value_weights(exponentials, weights, dout.dtype, dropped), dout
-    scaled = dout.astype(jnp.float32) * expand(inverse(total), dout)
-    return value_weights(exponentials, weights, dout.dtype, dropped), scaled
-
-
 def value_weights(exponentials: jax.Array, weights: jax.Array, dtype, dropped: bool = False) -> jax.Array:
-    """`value_operands`' left operand for an output cotangent of `dtype`: bf16's normalized weights narrowed,
-    else the unnormalized ones narrowed to `dtype` and held in fp32."""
+    """A tile's share of dV's left operand, `aᵀ·b` `[block_k, Dv]` against an output cotangent of `dtype`:
+    bf16's normalized weights narrowed (FlashAttention's form, so the product stays on bf16's tensor cores),
+    else the unnormalized weights `exp(s - m)` narrowed to `dtype` as the reference's forward rounds them and
+    held in fp32, against each query's `dout / total` in fp32, so no small weight is lost to normalizing
+    first."""
     if dtype == jnp.bfloat16:
         return weights.astype(dtype)
     if dropped:
@@ -2212,7 +2222,7 @@ def value_weights(exponentials: jax.Array, weights: jax.Array, dtype, dropped: b
 
 def value_parts(weights: jax.Array, dtype) -> Parts:
     """A tensor-core mainloop's dV left operand, `pᵀ·dO` against the output cotangent as it is in shared
-    memory (FlashAttention's form, `value_operands`' bf16 one): the normalized weights narrowed, bf16's as is,
+    memory (FlashAttention's form, `value_weights`' bf16 one): the normalized weights narrowed, bf16's as is,
     fp16's at a power of two of their row's (`weights_parts`), which keeps a weight down to 2^-24 of the
     row's largest where fp16's least subnormal (about 6e-8) would drop a normalized one."""
     return weights_parts(weights, dtype, rows=True)
@@ -2255,15 +2265,14 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
     """Attention's forward as theme A's declaration (`dew.algebra.derive.Reduction`): `softmax_of` over the
     template's formed tiles, walked along the keys, its exponent the base the template folds (`folds`: 2
     where it folds `log2(e)` into its logits), its tile keys first where the mainloop holds it so; over the
-    tile's raw products times `factor` where the mainloop gives them (`Keys.products`, `logits_of`), so the
-    derivation may take their maximum and scale it once (`rules`' positive scale out of a maximum), the
-    hand step's 62 fewer multiplies a step at Qwen3's tile, its exponent's argument one fused multiply-add a
-    logit (`rules._contracted`). Its derived forms (`derived_forms`) are what this module's walk computes
-    by (`plain_step`, `merge`, `finish`), on par with XLA's against float64 (docs/design/algebra.md). The
-    accurate form's (`natural`, `Forward.natural`) declares its exponential (`natural_exp`) and its rescale
-    (`natural_carried`, its exponent compensated), which the derivation evaluates as they are and rewrites
-    none: over scaled logits its largest weight held to 1 (`softmax_of`'s `held`), over raw products
-    (`Forward.raw`) each difference scaled by their `raw` scale, which the exponential carries and the
+    tile's raw products times `factor` where the mainloop gives them (`Keys.products`, `logits_of`). The
+    declaration reduces the rounded logits, including any ties they form. The exponent's argument can
+    use one fused multiply-add a logit (`rules._contracted`). Its derived forms (`derived_forms`) compute
+    the walk (`plain_step`, `merge`, `finish`), on par with XLA's against float64 (docs/design/algebra.md).
+    For the accurate form (`natural`, `Forward.natural`), the derivation evaluates its exponential
+    (`natural_exp`) and compensated rescale (`natural_carried`) as written. Over scaled logits it holds
+    the largest weight to 1 (`softmax_of`'s `held`); over raw products (`Forward.raw`), it scales each
+    difference by the `raw` scale, which the exponential carries and the
     rescale compensates. Its total is held from 0 where a query may see no key (`guarded`, `softmax_of`).
     """
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
@@ -2351,7 +2360,7 @@ def _softmax(spec: Forward, state: Partial, keys: Keys):
     forms, tiles, fields = _step_forms(spec, keys)
     taken: list = []
 
-    def own(states, parts):
+    def own(states, parts, _advanced):
         # The sums kept as they were: the walk takes the tile's weights and values itself, so the forms
         # evaluate no product here.
         taken.append(dict(zip(fields, parts, strict=True)))
@@ -2380,7 +2389,7 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
     multiplier = drawn(keys.coords, keys.coords.q_pos, keys.coords.k_pos)
     after: list[Partial] = []
 
-    def own(states, parts):
+    def own(states, parts, advanced):
         taken = dict(zip(fields, parts, strict=True))
         accumulated, added = taken["acc"], taken["total"]
         assert isinstance(accumulated, Accumulated) and isinstance(added, Added)
@@ -2409,9 +2418,9 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
                               held=held, spec=spec)
             return stepped(state, state.m, added.factor, added.terms.sum(axis=axis), products, scale, held)
 
-        # The tile's maximum as the forms' step reaches it, read only where a tile is scaled.
-        raised = raised_weights(spec, keys.logits, lambda: peak(spec, state.m, keys.logits, keys.products,
-                                                                axis=axis)[0], keys.coords)
+        # Use the same already-advanced anchor as the ordinary weights, including rounded ties.
+        maximum = advanced[fields.index("m")]
+        raised = raised_weights(spec, keys.logits, lambda: maximum, keys.coords)
         after.append(scaled_step(state, scale, step, raised=raised, branched=held_by is None))
         return tuple(getattr(after[0], field) if field in ("acc", "total") else None for field in fields)
 
@@ -2425,7 +2434,7 @@ def plain_step(spec: Forward, state: Partial, keys: Keys) -> Partial:
 def _rows(state: Partial) -> Partial:
     """`state` with its leading axes and its rows one axis of rows (`acc` `[rows, Dv]`, `m` and `total`
     `[rows]`, a scale's alike): each row's softmax is its own, so a merge or a finish of a split decode's
-    states (`[..., splits, ..., bq]`, `decode_attention._combined`) is the declaration's over all their
+    states (`[..., splits, ..., bq]`, `decode_launch._combined`) is the declaration's over all their
     rows."""
     leading = state.m.ndim
     return jax.tree.map(lambda part: part.reshape(-1, *part.shape[leading:]), state)

@@ -536,9 +536,9 @@ def each_config_holds(kernel, functions, draw, labels, seeds):
     # Each config's site its own: a GPU flow's cells share their test's store, which holds one site a label
     # (the norm cells' "y x scale" at every kernel, dtype, row shape and config collided there).
     over = ", ".join(f"{np.shape(leaf)} {np.dtype(leaf.dtype).name}" for leaf in jax.tree.leaves(operands))
-    for config in configs:
+    for pin, config in configs:
         try:
-            with tuning.pinned({kernel: config}):
+            with tuning.pinned({pin: config}):
                 compare(functions, draw, labels, seeds, site=f", {kernel.__name__} at {config} over {over}")
         except AssertionError as error:
             error.add_note(f"{kernel.__name__} at {config}")
@@ -1321,8 +1321,8 @@ def test_a_swiglu_past_two_to_the_31_elements_compiles_for_an_h100():
 
 def test_each_norm_and_swiglu_launch_states_its_outputs_dimensions():
     """Every RMSNorm and SwiGLU Triton launch (forward, backward, packed) lowered for an H100 declares
-    its outputs' dimensions (`outputs.OUTPUT_DIMS`, rows 10816, 10817), so `Compiled.peak_live` reads
-    which operand axes each buffer scales with."""
+    its outputs' dimensions (`outputs.OUTPUT_DIMS`, rows 10816, 10817), so
+    `dew.training.live_buffers.peak_live` reads which operand axes each buffer scales with."""
     from jax.sharding import NamedSharding
     from kernel_compile import stated_outputs
 

@@ -20,25 +20,32 @@ Every saver writes a plan, and every plan is written by `ReleasePlan.write`: `de
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
-from collections.abc import Callable, Mapping, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
 import numpy as np
 from etils import epath
 
-from dew._files import write_atomically
-from dew.interop.release_record import Release
+from dew._coordination import agreed_reading, writes_weights
+from dew._files import Entries, Replacements, is_uri, same_entries, swapped, write_atomically
+from dew.interop.release_record import RELEASE_FILE, Release
 from dew.interop.safetensors_io import (
     CONFIG_FILE,
     MAX_SHARD_SIZE,
     LazyTensors,
+    first_shard,
     flatten,
     joined_tensors,
     save_sharded,
     tensor_specs,
+    weight_payload,
+    weight_shard,
+    weight_stem,
     write_file,
 )
 
@@ -50,6 +57,139 @@ if TYPE_CHECKING:
 
 type Part = tuple[Mapping[str, object], Mapping[str, np.ndarray]]
 """One folder of a model's release: its config and its tensors by their names there."""
+
+
+def published_release(directory: str | Path, write: Callable[[Path], None], *, fresh: bool = False) -> None:
+    """Publish what `write` writes into the directory it is given as the release at `directory`, the whole
+    release one generation: built in a sibling directory and exchanged with the one `directory` held in one
+    call (`dew._files.swapped`), so a save that fails at any file, a config or a shard, leaves the earlier
+    release whole (row 13730), and a `directory` holding entries no release writes or owns
+    (`foreign_entries`) is refused, those named. A pool's processes agree where each writes, then their
+    writes, then the publisher's replacement, in turn: a process that fails at any of them is heard by the
+    others at the next round any takes, after which none takes another (`_coordination._unheard`). A pool's
+    process that publishes none (`writes_weights`) writes in place, to a destination of its own; and a
+    `fresh` directory, one its caller
+    made empty and private for this write alone and publishes itself, is written in place. A location with
+    a scheme is refused before anything is written (`refused_store`)."""
+    refused_store(str(directory))
+    root = Path(directory)
+    in_place = fresh or not writes_weights()
+    with contextlib.ExitStack() as staged:
+        target = agreed_reading(lambda: root if in_place else staged.enter_context(
+            swapped(root, refused_entries, replaces=replaced_entries)))
+        agreed_reading(lambda: write(target))
+        agreed_reading(staged.close)
+
+
+def refused_store(destination: str) -> None:
+    """Refuse a release whose `destination` is a store's location (a `<scheme>://` URI, `gs://`, `s3://`),
+    before anything is written: a store has no rename, so no release there is published in one generation
+    (`dew._files.swapped`), and a URI taken as a local path loses its `//` and is written on this host's disk
+    under a name its export then reports as the store's (row 14124). Write it to a local directory and copy
+    that whole, or publish it to the Hub (`Pretrained.push_to_hub`)."""
+    if is_uri(destination):
+        raise ValueError(f"{destination} is a store's location, where no release is published whole; export "
+                         f"to a local directory and copy it there, or push it to the Hub")
+
+
+@contextlib.contextmanager
+def pooled_destination(destination: str | Path, *, publishes: bool, shared: bool = True,
+                       stage: Callable[[Path], contextlib.AbstractContextManager[Path]] | None = None
+                       ) -> Iterator[str | Path]:
+    """The directory this process writes a pool's release into, inside its reading scope
+    (`dew._coordination.reading_home`), every process taking the same rounds: made in one the pool agrees
+    (`agreed_reading`), the publisher's `destination` (or the staging `stage` makes of it), another
+    process's a scratch directory discarded where the pool shares `destination`, so none touches the live
+    one, and its own `destination` where it does not (`shared`); and committed in another as the
+    block ends, the staging published and the scratch removed, its removal failing nothing. A process that
+    fails making its directory, writing, or committing is heard by the others at that boundary, none left
+    waiting in a round alone (train 1406's review); a block whose writer publishes, a `stage` given none,
+    agrees its own commit, and no round is taken after it (train 1414's review). One lifecycle for every
+    pooled release: a saved run's (`saved_sources.export_run`) and a rollout's weights
+    (`inference.rollouts.SafetensorsReload`). A location with a scheme is the publisher's as named, no
+    stage made of it."""
+    with contextlib.ExitStack() as held:
+        def made() -> str | Path:
+            if not publishes and shared:
+                return Path(held.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+            if not publishes:
+                return destination
+            return destination if stage is None else held.enter_context(stage(Path(destination)))
+
+        yield agreed_reading(made)
+        if stage is None:
+            # The block's own publication agreed its commit (`published_release`): what is left, a scratch
+            # removed, is this process's own.
+            held.close()
+        else:
+            agreed_reading(held.close)
+
+
+def replaced_entries(written: Entries, held: Entries) -> Replacements:
+    """A release's entries grouped with the earlier entries they replace (`swapped`'s `replaces`): the
+    shards of its weights of one stem in one folder with every shard of that stem the earlier tree held
+    there, however the two shard them, so a resharded release keeps the access its earlier weights allowed
+    (train 1407's review: `model.safetensors` replaced by `model-00001-of-00002.safetensors`); any other
+    entry, their index among them, with the same entry, as `same_entries` groups it, so an index keeps its
+    own access and its weights theirs (train 1414's review: the two took the access both allowed)."""
+    def stem_of(entries: Entries) -> dict[tuple[Path, str], list[Path]]:
+        grouped: dict[tuple[Path, str], list[Path]] = {}
+        for entry, kind in entries.items():
+            if kind == "file" and (stem := weight_payload(entry.name)) is not None:
+                grouped.setdefault((entry.parent, stem), []).append(entry)
+        return grouped
+
+    shards, earlier = stem_of(written), stem_of(held)
+    sharded = {entry for group in shards.values() for entry in group}
+    return [*[(entries, held_entries) for entries, held_entries in same_entries(written, held)
+              if entries[0] not in sharded],
+            *[(group, earlier.get(key, [])) for key, group in shards.items()]]
+
+
+class ConcurrentRelease(FileExistsError):
+    """A release another save published while this one was written, under its shards' names: the first
+    kept, this one refused (`refused_entries`)."""
+
+
+def refused_entries(written: Entries, held: Entries, directory: Path) -> set[Path]:
+    """What keeps a release from replacing the tree at `directory`, read under the publication lock
+    (`swapped`'s `foreign`): its foreign entries (`foreign_entries`); and raised (`ConcurrentRelease`), a
+    shard of its weights the tree it replaces holds under its name, or one named as a first save names them
+    (`first_shard`), which a save names only where the tree it replaces held no weights of that stem in
+    that folder (`save_sharded`), where the tree it replaces now holds such weights: another save
+    published them while this one was written, and a reader holding that save's index, or the index of one
+    a third save replaced since, would open this one's shards under the names it reads (train 1411's
+    review; train 1414's review: the third save's)."""
+    holding = {(entry.parent, stem) for entry, kind in held.items()
+               if kind == "file" and (stem := weight_stem(entry.name)) is not None}
+    shards = sorted(entry for entry, kind in written.items()
+                    if kind == "file" and weight_shard(entry.name)
+                    and (held.get(entry) == "file" or (entry.parent, first_shard(entry.name)) in holding))
+    if shards:
+        raise ConcurrentRelease(f"{directory} was published by another save while this one was written, "
+                                f"which named its shards {list(map(str, shards))} for a destination holding "
+                                "no weights: save again")
+    return foreign_entries(written, held, directory)
+
+
+def foreign_entries(written: Entries, held: Entries, directory: Path) -> set[Path]:
+    """What an earlier tree at `directory` holds that a release neither writes, as the same kind of entry,
+    nor owns: an earlier export's weights are files its own only in a folder it writes its own weights of
+    that stem in (`weight_stem`); the release record (`RELEASE_FILE`) its own whether it writes one or drops
+    it (`Release.write`); and the sidecars the earlier release's config declares (`hf_decoders.sidecars`:
+    Inkling 2's draft, which a trunk-only export drops)."""
+    from dew.interop.hf_decoders import sidecars
+
+    stems = {(entry.parent, stem) for entry, kind in written.items()
+             if kind == "file" and (stem := weight_stem(entry.name)) is not None}
+    unmatched = {entry: kind for entry, kind in held.items() if written.get(entry) != kind}
+    loose = {entry for entry, kind in unmatched.items() if kind == "file" and entry != Path(RELEASE_FILE)
+             and (entry.parent, weight_stem(entry.name)) not in stems}
+    # The earlier config read only where a regular file is left to own, and only a regular file: a FIFO or
+    # another special entry is foreign, never opened.
+    if loose and held.get(Path("config.json")) == "file":
+        loose -= set(map(Path, sidecars(json.loads((directory / "config.json").read_text()))))
+    return loose | {entry for entry, kind in unmatched.items() if kind != "file"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,6 +208,10 @@ class Placed:
     prefix: str = ""
     strip: str = ""
     stated: Mapping[str, object] = dataclasses.field(default_factory=dict)
+    sidecars: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    """The files beside the root's weights that hold more of its tensors (`DecoderFamily.sidecars`, Inkling
+    2's `mtp.safetensors`), each by the prefix its tensors carry in the root's table: written there under
+    their own names, the prefix off, as a load reads them back (`sources.with_sidecars`)."""
 
     def root(self) -> Part:
         """The root part as the release holds it: its config with what the format states, its tensors
@@ -142,12 +286,26 @@ class ReleasePlan:
         return joined_tensors({"the release's model": self.model.tensors(),
                                f"its head ({where})": self.head.tensors})
 
-    def write(self, directory: str | Path, *, max_shard_size: int | str = MAX_SHARD_SIZE) -> None:
-        """Write the release into `directory`: the assets, the model part, the head's files and the record,
-        the weights in shards of at most `max_shard_size`, each file replaced whole."""
+    def write(self, directory: str | Path, *, max_shard_size: int | str = MAX_SHARD_SIZE,
+              fresh: bool = False) -> None:
+        """Write the release as `directory`: the assets, the model part, the head's files and the record,
+        the weights in shards of at most `max_shard_size`, the whole release one generation. It is built in
+        a sibling directory and exchanged with the one `directory` held in one call (`dew._files.swapped`),
+        so a save that fails at any file leaves the earlier release whole, never a draft beside another
+        generation's trunk (row 13730); a reader that reads across a save synchronizes with it. A
+        `directory` holding files or folders no export writes or owns (`foreign_entries`), at any depth, is
+        refused, those entries named. A pool's process that reads its share and publishes none
+        (`writes_weights`) writes the release's small files in place, to a destination of its own
+        (`saved_sources.export_run` discards one the pool shares), every process agreeing its setup, its
+        writes and the publisher's replacement in turn; a location with a scheme is refused before anything
+        is written (`refused_store`); and a `fresh` directory, one its caller made empty and private for this
+        write alone, which it publishes itself (a cache release's staging, `saved_sources.export_run`), is
+        written in place."""
+        published_release(directory, lambda target: self._write(target, max_shard_size), fresh=fresh)
+
+    def _write(self, root: Path, max_shard_size: int | str) -> None:
         from dew.interop.hf_decoders import save_export_assets
 
-        root = Path(directory)
         root.mkdir(parents=True, exist_ok=True)
         if self.assets is not None:
             save_export_assets(root / self.assets.folder, tokenizer=self.assets.tokenizer,
@@ -174,12 +332,33 @@ class ReleasePlan:
             if folder:
                 _part(root / folder, config, tensors, max_shard_size)
         config, tensors = model.root()
+        tensors = _sidecars_written(tensors, model.sidecars, root)
         if self.head is not None and self.head.merged:
             tensors = joined_tensors({"the model": tensors, "its head": self.head.tensors})
         # The root's weights at the release's root; its config there or in the format's folder.
         save_sharded(tensors, root, max_shard_size)
         (root / model.folder).mkdir(parents=True, exist_ok=True)
         write_atomically(str(root / model.folder / CONFIG_FILE), json.dumps(config, indent=2))
+
+
+def _sidecars_written(tensors: Mapping[str, np.ndarray], sidecars: Mapping[str, str],
+                      root: Path) -> Mapping[str, np.ndarray]:
+    """Each sidecar's tensors of `tensors` (`Placed.sidecars`) written to its own file at `root`, the
+    prefix off their names, and the rest returned for the root's shards, each read as it is written; the
+    release they are written into published whole (`ReleasePlan.write`)."""
+    specs = tensor_specs(tensors)
+    taken: set[str] = set()
+    for filename, prefix in sidecars.items():
+        names = {name.removeprefix(prefix): name for name in specs if name.startswith(prefix)}
+        if names:
+            write_file(LazyTensors({name: specs[source] for name, source in names.items()},
+                                   lambda name, names=names: tensors[names[name]]),
+                       root / filename, {"format": "pt"})
+            taken.update(names.values())
+    if not taken:
+        return tensors
+    return LazyTensors({name: spec for name, spec in specs.items() if name not in taken},
+                       lambda name: tensors[name])
 
 
 def _part(directory: Path, config: Mapping[str, object], tensors: Mapping[str, np.ndarray],
@@ -214,7 +393,7 @@ def bundle_plan(bundle: Pretrained, variables: Mapping[str, object] | None = Non
     its processor's or tokenizer's files and generation config, and the record of the run behind it where
     it has one (`dew.interop.release.release_record`)."""
     from dew.inference.tasks import TextSettings
-    from dew.interop import sources
+    from dew.interop import hf_decoders as decoders, sources
     from dew.interop.generation_config import unconfigured
     from dew.interop.release import release_record
 
@@ -232,7 +411,8 @@ def bundle_plan(bundle: Pretrained, variables: Mapping[str, object] | None = Non
                     generation_config=dict(bundle.generation_config), named=bundle.names_tokenizer)
     envelope = (Release() if bundle.settings is None
                 else release_record(bundle.settings, bundle.numerics, bundle.model, values, bundle.kernels))
-    return ReleasePlan(Placed(parts, files), assets=assets, envelope=envelope)
+    return ReleasePlan(Placed(parts, files, sidecars=decoders.sidecars(bundle.config)), assets=assets,
+                       envelope=envelope)
 
 
 def native_plan(variables: Variables, record: Mapping[str, object], step: int, *, why: str = "",

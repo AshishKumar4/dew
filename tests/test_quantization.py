@@ -34,6 +34,8 @@ from dew.distributed.batches import shard_batch
 from dew.distributed.placement import Layout, MeshSpec
 from dew.lora import _low_rank as lora_low_rank, _updated as lora_update
 from dew.nn.attention_residuals import depth_mixed
+from dew.nn.backbones.dit import SimpleDiT
+from dew.nn.backbones.layer_names import stored_layers
 from dew.nn.blocks import torch_bicubic_resize
 from dew.nn.kv_cache import hadamard, rotated
 from dew.nn.precision import FP32_SUMS
@@ -41,6 +43,7 @@ from dew.nn.quantizers import nearest_codewords
 from dew.nn.sharding import pipeline_microbatches
 from dew.nn.ssm import diagonal_recurrence
 from dew.objectives.base import Step
+from dew.objectives.diffusion.objective import DiffusionObjective
 from dew.objectives.lm import LMObjective
 from dew.optim import OptimConfig
 from dew.quantization import UNQUANTIZED, Quantization, entry_methods, quantize_for_serving, quantize_with
@@ -1028,9 +1031,11 @@ def test_an_objective_over_a_quantized_packed_task_holds_the_canonical_tree():
     directory = Path(__file__).parent / "fixtures/hf/llama-tiny"
     served = dew.pipeline(str(directory), dtype="float32").quantized(
         Quantization(weight_only=True, patterns=(".*_proj",)))
-    assert "qkv_proj" in served.variables["params"]["layers_0"]["self_attn"]
+    # The served tree holds its runs stacked as its scan reads them; a reader by layer reads them so.
+    packed_layer = stored_layers(served.model, served.variables)["params"]["layers_0"]
+    assert "qkv_proj" in packed_layer["self_attn"]
     held = LMObjective(served.model, 3, variables=served.variables).variables
-    layer, packed_layer = held["params"]["layers_0"], served.variables["params"]["layers_0"]
+    layer = stored_layers(served.model, held)["params"]["layers_0"]
     assert "qkv_proj" not in layer["self_attn"] and "gate_up_proj" not in layer["mlp"]
     for (block, packed_name), names in ((("self_attn", "qkv_proj"), ("q_proj", "k_proj", "v_proj")),
                                         (("mlp", "gate_up_proj"), ("gate_proj", "up_proj"))):
@@ -1064,7 +1069,7 @@ def test_an_objective_over_a_quantized_packed_task_holds_the_canonical_tree():
     packed_only = dew.pipeline(str(directory), dtype="float32").quantized(
         Quantization(patterns=(".*/qkv_proj",)))
     kept = LMObjective(packed_only.model, 3, variables=packed_only.variables).variables
-    assert "qkv_proj" in kept["params"]["layers_0"]["self_attn"]
+    assert "qkv_proj" in stored_layers(packed_only.model, kept)["params"]["layers_0"]["self_attn"]
     tokens = draw(0)[0]
     np.testing.assert_array_equal(packed_only.model.apply(kept, tokens),
                                   packed_only.model.apply(packed_only.variables, tokens))
@@ -1395,14 +1400,15 @@ def diffusion_run(directory, batch=RUN_BATCH, **trainer):
     from dew.registry import ModelConfig
 
     return DiffusionRunConfig(
-        model=ModelConfig("simple_dit", {"patch_size": 4, "emb_features": 16,
-                                         "num_layers": 1, "num_heads": 2, "dtype": "float32"}),
+        model=ModelConfig(functools.partial(SimpleDiT, patch_size=4, emb_features=16,
+                                            num_layers=1, num_heads=2, dtype="float32")),
         data=images_of("tfds://oxford_flowers102", RES, batch=batch), text=None,
             val_metrics=(),
         trainer=TrainerConfig(name="quantized", checkpoint_dir=str(directory), steps=1,
                               eval_every=None, checkpoint_every=None, compilation_cache_dir=None, **trainer),
-                              objective=ObjectiveConfig("diffusion",
-                              {"guidance": None, "steps": 2}))
+                              objective=ObjectiveConfig(
+                                  functools.partial(DiffusionObjective, guidance=None,
+                                                    steps=2)))
 
 
 def test_the_trainer_knob_quantizes_the_objective_a_run_trains(tmp_path):
@@ -1666,8 +1672,9 @@ def _whole_product_kernels() -> set[str]:
 
 @pytest.mark.parametrize("target", ["sm100", "sm90"])
 def test_an_int8_attention_blocks_auto_attention_is_its_rules_where_a_cell_declares_a_fused_kernel(target):
-    """A causal bf16 attention block of 4 query heads over 1, 64 wide, at 256 tokens, its attention 'auto',
-    traced for a B200 and an H100: plain, its attention runs the kernel its call's cell declares
+    """A causal bf16 attention block of 32 query heads over 8, 64 wide, 4 rows of 1024 tokens (a call both
+    devices' receipts timed, `attention_kernels.MEASURED`), its attention 'auto', traced for a B200 and an
+    H100: plain, its attention runs the kernel its call's cell declares
     (`attention_kernels.DECLARED`, a fused kernel of whole products on both today); under Qwix's int8 rule
     (`Quantization`), which owns its products (`attention_quantized.owner`), no kernel forming its products
     past the rule, whatever any cell measured of other arithmetic (the complexity audit's A1: cuDNN returned
@@ -1681,12 +1688,12 @@ def test_an_int8_attention_blocks_auto_attention_is_its_rules_where_a_cell_decla
     from dew.nn.mixers import MixerContext
     from dew.nn.mixers.attention import CausalSelfAttention
 
-    context = MixerContext(emb_features=256, num_heads=4, num_kv_heads=1, head_dim=64, max_seq_len=256,
+    context = MixerContext(emb_features=2048, num_heads=32, num_kv_heads=8, head_dim=64, max_seq_len=1024,
                            dtype=jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((1, 256, 256), jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((4, 1024, 2048), jnp.bfloat16)
     with generation.assumed(target):
-        cell = attention_case(jax.ShapeDtypeStruct((1, 256, 4, 64), jnp.bfloat16),
-                              jax.ShapeDtypeStruct((1, 256, 1, 64), jnp.bfloat16), causal=True).cell
+        cell = attention_case(jax.ShapeDtypeStruct((4, 1024, 32, 64), jnp.bfloat16),
+                              jax.ShapeDtypeStruct((4, 1024, 8, 64), jnp.bfloat16), causal=True).cell
     assert cell in DECLARED, f"no declared cell holds this call on {target}: the plain arm tests nothing"
 
     def kernels(block: nn.Module) -> set[str]:
@@ -1758,7 +1765,7 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
     from dew.nn.inputs import Admitted
     from dew.nn.kernels import generation
     from dew.nn.kernels.generation import Choice
-    from dew.nn.kv_cache import KVCache
+    from dew.nn.kv_cache import KVCache, leaf_name, row_axis
 
     rows, width = 4, 6
     model = CausalTransformer(vocab_size=50, **{**TINY_DECODER, "num_kv_heads": 2, "head_dim": 64,
@@ -1774,7 +1781,11 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
                 return model.apply({**params, "cache": cache}, jnp.zeros((rows, 1), jnp.int32),
                                    attention_mask=jnp.ones((rows, 1), bool), decode=True, mutable=["cache"])
             valid = jnp.ones((1, rows + 2 * width), bool)
-            tables = next(iter(cache.values()))["self_attn"]["page_table"][jnp.asarray([3, 0])]
+            # A layer's page table (each layer's alike), its run's layers first where the stack scans
+            # (`row_axis`).
+            path, table = next((path, leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(cache)
+                               if leaf_name(path) == "page_table")
+            tables = table[(0,) * row_axis(path)][jnp.asarray([3, 0])]
             admitted = Admitted(slots=jnp.asarray([3, rows]), cursors=jnp.asarray([0, 0]), continuing=True,
                                 tables=tables)
             return model.apply({**params, "cache": cache}, jnp.zeros(valid.shape, jnp.int32),
@@ -2052,21 +2063,12 @@ def decision_flow():
     assert_computed_as_on_the_host(run, draw, "an int8 decision task's probabilities")
 
 
-def test_an_int8_training_step_moves_the_weights_by_the_hosts_gradient():
-    """One SGD step of the trainer over a decoder quantized to int8 moves its weights by the gradient
-    of its loss that the host computes, from its forward's int8 products. With Triton's GEMMs open
-    to XLA (`with_triton_gemms`)."""
-    with_triton_gemms(training_flow)
-
-
-def training_flow():
-    assert_step_moves_by_the_hosts_gradient()
-
-
 def test_an_int8_training_step_on_xla_default_options_moves_the_weights_by_the_hosts_gradient():
-    """A run whose recorded plan compiles its step under XLA's default options, the planner's half
-    rung, keeps the options its int8 products need to compute right: one SGD step moves the weights
-    by the host's gradient. With Triton's GEMMs open to XLA (`with_triton_gemms`)."""
+    """One SGD step of the trainer over a decoder quantized to int8 moves its weights by the gradient of
+    its loss the host computes, from its forward's int8 products, on the planner's own rung; and a run
+    whose recorded plan then compiles its step under XLA's default options, the planner's half rung, keeps
+    the options its int8 products need to compute right, its step moving the weights by the host's gradient
+    too. With Triton's GEMMs open to XLA (`with_triton_gemms`)."""
     with_triton_gemms(training_on_xla_default_options_flow)
 
 
@@ -2150,7 +2152,8 @@ def test_a_quantized_packed_kernel_splits_into_its_members_bit_for_bit(tile):
     directory = Path(__file__).parent / "fixtures/hf/llama-tiny"
     served = dew.pipeline(str(directory), dtype="float32").quantized(
         Quantization(weight_only=True, patterns=(".*_proj",), tile_size=tile))
-    packed = served.variables["params"]["layers_0"]["self_attn"]["qkv_proj"]["kernel"]
+    layer = stored_layers(served.model, served.variables)["params"]["layers_0"]
+    packed = layer["self_attn"]["qkv_proj"]["kernel"]
     config = json.loads((directory / "config.json").read_text())
     width = packed.array.qvalue.shape[-1]
     heads, kv_heads = config["num_attention_heads"], config["num_key_value_heads"]

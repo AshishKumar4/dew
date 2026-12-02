@@ -15,8 +15,8 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.custom_derivatives import SymbolicZero
 
-from ..derivatives import Protected, contracted, declared_tangent
-from ..precision import accumulated, at_least_fp32, rounded_operand, scaled_partial
+from ..derivatives import KernelGlue, Protected, contracted, declared_tangent
+from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
 from . import generation
 from .templates.product import SCALE_DEPTH, eight
 
@@ -114,9 +114,10 @@ def dispatched(kernel, portable, interpret_on_cpu: bool, *operands):
 def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike) -> tuple:
     """`tokens` and `kernel` as XLA's portable product multiplies them, and its precision (`xla_ragged_dot`,
     `xla_dot`). A precision level (`lax.Precision`) on 16-bit operands is their product's at the default,
-    every level the same exact products; an explicit dot algorithm a call states (`lax.DotAlgorithm`,
-    `DotAlgorithmPreset`: its accumulator among it) reaches XLA as stated, run or refused by the backend,
-    never another computation (audit K2-7)."""
+    every level the same exact products; a dot algorithm the product is declared with (`lax.DotAlgorithm`,
+    `DotAlgorithmPreset`: its accumulator among it), the call's or, where it states none, the run's
+    (`precision.stated_algorithm`), reaches XLA as stated, run or refused by the backend, never another
+    computation (audit K2-7)."""
     if any(eight(operand.dtype) for operand in (tokens, kernel)):
         # FP8 codes are each exact in bfloat16: the product is theirs there, summed in the preferred type
         # (the FP8 contract's reference arm, testing.md, FP8 products). XLA's GPU compiler rewrites no
@@ -124,8 +125,10 @@ def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike
         # product holds no F8 GEMM, FS-1625-HLO, row 1625).
         return tokens.astype(jnp.bfloat16), kernel.astype(jnp.bfloat16), jax.lax.Precision.DEFAULT
     if all(jnp.finfo(operand.dtype).bits == 16 for operand in (tokens, kernel)):
-        explicit = isinstance(precision, (jax.lax.DotAlgorithm, jax.lax.DotAlgorithmPreset))
-        return tokens, kernel, precision if explicit else jax.lax.Precision.DEFAULT
+        # The algorithm the product is declared with, the call's or the run's (an omitted precision under a
+        # run's algorithm is that algorithm, row 13686's review), passed explicitly; a level, the default's.
+        algorithm = stated_algorithm(precision)
+        return tokens, kernel, jax.lax.Precision.DEFAULT if algorithm is None else algorithm
     if tokens.dtype != kernel.dtype:
         # A 16-bit operand beside a wider one would reach the TPU kernel
         # 16-bit at HIGHEST too; widened, it is the same values (exactly),
@@ -141,9 +144,16 @@ def xla_dot(tokens: jax.Array, matrix: jax.Array, *, precision: PrecisionLike = 
     group's rows (`as_multiplied`), as XLA's own dot: no group, so no row masked, and no ragged dot to
     trace or to expand (a dense call's portable branch, `gemm`'s), summed as `precision.accumulated` sums a
     contraction (XLA's own on a CPU, row 5448)."""
+    from ..sharding import contracted_alike
+
     tokens, matrix, precision = as_multiplied(tokens, matrix, precision)
-    return accumulated(functools.partial(jax.lax.dot_general, dimension_numbers=(((1,), (0,)), ((), ())),
-                                         precision=precision),
+    numbers = (((1,), (0,)), ((), ()))
+    # A contraction Explicit axes split on both operands lands its sum where JAX asks to be told (a placed
+    # dense product's input gradient, its cotangent's and its matrix's columns on one axis; row 12225).
+    tokens, matrix, placed = contracted_alike(tokens, matrix, numbers)
+    located = {} if placed is None else {"out_sharding": placed}
+    return accumulated(functools.partial(jax.lax.dot_general, dimension_numbers=numbers, precision=precision,
+                                         **located),
                        tokens, matrix, preferred_element_type=preferred_element_type)
 
 
@@ -198,9 +208,10 @@ def placed_ragged_dot(values: jax.Array, matrices: jax.Array, group_sizes: jax.A
                       precision: PrecisionLike = None,
                       preferred_element_type: Dtype | None = None) -> jax.Array:
     """`jax.lax.ragged_dot` as written (its one primitive, which a fuser reads as the program's dot), placed
-    where an Explicit mesh axis places its operands (`ragged_product`)."""
-    return ragged_product(values, matrices, precision=precision)(
-        values, matrices, group_sizes, preferred_element_type=preferred_element_type)
+    where an Explicit mesh axis places its operands (`ragged_product`); its zeros where it has no groups
+    (`precision.ragged`)."""
+    return ragged(ragged_product(values, matrices, precision=precision), values, matrices, group_sizes,
+                  preferred_element_type=preferred_element_type)
 
 
 def ragged_placement(sources: tuple) -> jax.sharding.NamedSharding | None:
@@ -353,9 +364,12 @@ def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth
     operand as the sum) that `finished` makes the sum, placed as the products'
     operands place it (`ragged_placement`); then the rows past the groups zero, selected once after every
     block, so a padded row's infinite scale leaves no NaN (row 13164). No contraction, or no group: zeros."""
+    from ..sharding import placed_zeros
+
     rows, groups, width = lhs.shape[0], kernel.shape[0], kernel.shape[2]
     placed = ragged_placement(((lhs, 0), (kernel, kernel.ndim - 1)))
-    zeros = jnp.zeros((rows, width), dtype, out_sharding=placed)
+    # Made where a product of the operands runs (`sharding.placed_zeros`, train 1493's K-F2), eagerly too.
+    zeros = placed_zeros((rows, width), dtype, placed, lhs, kernel)
 
     def aligned(value: jax.Array) -> jax.Array:
         # A `[rows, width]` operand gathered by its rows' groups from the matrices' side, placed as the sum
@@ -440,3 +454,36 @@ def _portable_projection_jvp(dtype: Dtype | None, precision: PrecisionLike, out_
 portable_projection = contracted("test_a_portable_grouped_projection_holds_every_order")(
     declared_tangent(Protected(), _portable_projection, _portable_projection_jvp,
                      nondiff_argnums=(3, 4, 5), symbolic_zeros=True))
+
+
+def decoded_dot(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None) -> jax.Array:
+    """A packed matrix's decoded product as XLA's own dot: bf16 `rows` times its decoded `matrix`, summed in
+    fp32, dense (XLA's dot at the configured precision, its transpose too) or grouped by `group_sizes`
+    (`_decoded_ragged_dot`); no nested `gemm`, whose native transpose of an fp32 cotangent may round it."""
+    if group_sizes is None:
+        return jax.lax.dot(rows, matrix, preferred_element_type=jnp.float32)
+    return _decoded_ragged_dot(rows, matrix, group_sizes)
+
+
+def _ragged_value(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array) -> jax.Array:
+    return xla_ragged_dot(rows, matrix, group_sizes, preferred_element_type=jnp.float32)
+
+
+def _ragged_tangent(primals, tangents):
+    rows, matrix, group_sizes = primals
+    d_rows = tangents[0]
+    # The rows' direction whole, widening the matrix beside it, at the configured precision, which reverse
+    # mode transposes into the whole cotangent's product (`xla_ragged_dot` multiplies two 16-bit operands at
+    # the default alone, which a TPU's kernel takes at no other); frozen, the matrix moves nothing.
+    tangent = (jnp.zeros((rows.shape[0], matrix.shape[-1]), jnp.float32) if isinstance(d_rows, SymbolicZero)
+               else xla_ragged_dot(d_rows.astype(jnp.float32), matrix, group_sizes,
+                                                precision=jax.config.jax_default_matmul_precision,
+                                                preferred_element_type=jnp.float32))
+    return _decoded_ragged_dot(rows, matrix, group_sizes), tangent
+
+
+_decoded_ragged_dot = contracted("test_a_window_product_holds_every_order")(
+    declared_tangent(KernelGlue(), _ragged_value, _ragged_tangent, symbolic_zeros=True))
+"""`decoded_dot`'s grouped product: `xla_ragged_dot` (every backend's ragged dot alike, the rows
+past the groups masked), its rows' tangent the ragged dot of the whole fp32 direction at the configured
+precision, whose transpose multiplies the whole cotangent; frozen, its matrix takes none."""

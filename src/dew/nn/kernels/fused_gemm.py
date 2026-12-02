@@ -61,6 +61,7 @@ from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import cost, emission
 from dew.nn.kernels.templates.gemm import rows_permuted
+from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, consumer_form
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.sharding import computed_from
 
@@ -374,8 +375,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     def unhooked():
         # The bare product's call as its unfused path makes it, weighed and its routes no program's; one the
-        # call's named kernel refuses unhooked has no launch to weigh (as `gemm._keeps_launch` reads a call a
-        # chosen kernel refuses).
+        # call's named kernel refuses unhooked has no launch to weigh (as `gemm_route._keeps_launch` reads a
+        # call a chosen kernel refuses).
         try:
             with generation.routes(alone=True), grouped_matmul.weighed() as found:
                 bare()
@@ -400,7 +401,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
     named_consumer = consumer
     consumer, names = _named(consumer, values, acc)
-    written, consumer = _rewritten_consumer(consumer, values, acc)
+    written, consumer, program = _rewritten_consumer(consumer, values, acc)
     leaves, treedef = jax.tree.flatten(values)
     axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch")
                   if prefetch else _axes(consumer, values, acc))
@@ -411,10 +412,11 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     out_leaves, out_treedef = jax.tree.flatten(jax.eval_shape(consumer, values, acc))
     value_types = tuple(jax.typeof(leaf) for leaf in leaves)
     # Its stage and declared derivative, from the consumer's program the algebra pass rewrote
-    # (`_rewritten_consumer`), the launch takes as they are (`tuning.prepared_as`).
-    epilogue = tuning.prepared_as(_declared(
+    # (`_rewritten_consumer`), the launch takes as they are (`tuning.prepared_as`), stating what it
+    # computes (`hooks.consumer_form`), which a receipt keys the product's cell by.
+    epilogue = tuning.prepared_as(StatedEpilogue(_declared(
         functools.partial(_tiled, consumer, treedef, value_types, out_treedef, acc), written, treedef,
-        out_treedef, acc))
+        out_treedef, acc), consumer_form(program, len(leaves))))
     dtypes = tuple(leaf.dtype for leaf in out_leaves)
     several = len(dtypes) > 1
     # Each value the program names (`checkpoint_name`) an output of the launch's, a residual of its
@@ -440,7 +442,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         consumed, resident, forms = weighed(hooked)
         collected.append(Region(
             rows_count, lhs.shape[-1], width, jnp.dtype(lhs.dtype), jnp.dtype(out_dtype), precision,
-            operand_bytes, jax.make_jaxpr(consumer)(values, acc).jaxpr,
+            operand_bytes, program,
             float(sum(leaf.size * leaf.dtype.itemsize for leaf in leaves)),
             float(sum(math.prod(out.shape) * out.dtype.itemsize for out in out_leaves)), formed, forms=forms,
             resident=resident, permuted_bytes=0.0 if scatter is None else float(sum(
@@ -516,24 +518,32 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
                   'prologue_jvp': jvp}, formed
 
 
-def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable]:
+def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_core.Jaxpr]:
     """The consumer as the algebra pass rewrites it (docs/design/algebra.md §2), traced and rewritten once at
     the whole product `acc` beside its captured `values`, evaluated two ways from that one program: as
     written, each call it makes kept, its declared tangent its derivative (`_declared`), what XLA runs whole
-    where the kernels refuse it; and inlined, each call read through to its body (`_inlined`: a marked
-    span's, Dew's one logistic in a gated product's arithmetic, as a kernel's body lowers a call), where the
-    fuser has no rule to tile a call (`_pulled`): the program the analysis tiles (`_axes`) and the epilogue
-    runs on each tile (`_tiled`, pulled at the whole product), as the producer's stage is (`_split`)."""
+    where the kernels refuse it; and inlined, its calls opened once and run in it (`programs.flattened`: a
+    marked span's, Dew's one logistic in a gated product's arithmetic, as a kernel's body lowers a call),
+    where the fuser has no rule to tile a call (`_pulled`): the program the analysis tiles (`_axes`) and the
+    epilogue runs on each tile (`_tiled`, pulled at the whole product), as the producer's stage is (`_split`).
+    That flat program is also the one whose work a launch prices (`Region.consumers`, a fused multiply-add
+    across a call one) and whose form its epilogue states (`hooks.consumer_form`), returned third: never
+    traced again (train 1526's review F2) nor opened twice (train 1536's review F4)."""
+
     closed, shapes = jax.make_jaxpr(algebra.rewritten(consumer), return_shape=True)(values, acc)
     structure = jax.tree.structure(shapes)
 
     def written(values, acc):
         return jax.tree.unflatten(structure, jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves((values, acc))))
 
-    def inlined(values, acc):
-        return jax.tree.unflatten(structure, _inlined(closed, *jax.tree.leaves((values, acc))))
+    # Its calls opened once (`programs.flattened`): the program its epilogue evaluates and its launch prices
+    # (train 1536's review F4: a second opener of its own walked the same calls again).
+    flat = programs.flattened(closed.jaxpr)[0]
 
-    return written, inlined
+    def inlined(values, acc):
+        return jax.tree.unflatten(structure, _evaluated(flat, closed.consts, jax.tree.leaves((values, acc))))
+
+    return written, inlined, flat
 
 
 def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct):
@@ -705,26 +715,25 @@ def _whole_jvp(flat, leaves: tuple, places: tuple, shapes: tuple, base, *sides):
 
 def _inlined(closed, *args):
     """`closed` evaluated with every call (`dew.nn.programs.called`: a jitted, checkpointed or
-    custom-derivative call, as Dew's own norms are) read through to its body, so the split sees a norm's
-    statistics however its producer wraps them: their values are their bodies'; their derivatives stay the
-    producer's (`_whole_jvp`)."""
-    return _evaluated(closed.jaxpr, closed.consts, args)
+    custom-derivative call, as Dew's own norms are) run in its caller (`dew.nn.programs.flattened`, the one
+    opener of calls the region's pricing reads too), so the split sees a norm's statistics however its
+    producer wraps them: their values are their bodies'; their derivatives stay the producer's
+    (`_whole_jvp`)."""
+    return _evaluated(programs.flattened(closed.jaxpr)[0], closed.consts, args)
 
 
 def _evaluated(program, consts, args):
-    """`program` evaluated over `args` and its constants `consts`, each call it makes read through its own
-    program (`dew.nn.programs.called`, its operands its program's one for one)."""
+    """`program` evaluated over `args` and its constants `consts`, each equation bound as it is but a recorded
+    cast along manual axes where nothing checks them; a program whose calls run in it (`_inlined`) reads
+    each through."""
     env = dict(zip(program.invars, args, strict=True)) | dict(zip(program.constvars, consts, strict=True))
 
     def read(var):
         return var.val if isinstance(var, jax_core.Literal) else env[var]
 
     for eqn in program.eqns:
-        body = programs.called(eqn)
         invals = [read(var) for var in eqn.invars]
-        if body is not None:
-            outvals = _evaluated(body, body.consts, invals)
-        elif eqn.primitive in _MANUAL_CASTS and not jax_config._check_vma.value:
+        if eqn.primitive in _MANUAL_CASTS and not jax_config._check_vma.value:
             # A recorded cast of a value's type along manual axes, where nothing checks them (a kernel's
             # tile, `_tiled`, which carries no mesh's types and binds no manual axis): the value as it is.
             outvals = invals

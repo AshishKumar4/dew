@@ -337,8 +337,14 @@ def test_a_task_places_loaded_weights_on_the_default_device_as_its_compute_reads
     assert {leaf.devices().pop() for leaf in jax.tree.leaves(placed)} == {jax.devices()[1]}
     # Committed there, so a call made outside the context runs on them rather than moving them.
     assert all(leaf.committed for leaf in jax.tree.leaves(placed))
+    from dew.nn.backbones.layer_names import stored_layers
+    from dew.nn.projections import unpacked
+
     cast = decoding_storage(bound.model, bound.variables)
-    for leaf, host in zip(jax.tree.leaves(placed), jax.tree.leaves(cast), strict=True):
+    # Each run held as its scan reads it with its projections packed in its bank (`resident`), read back as
+    # the model's own tree on its layers.
+    layered = stored_layers(bound.model, unpacked(bound.model, placed))
+    for leaf, host in zip(jax.tree.leaves(layered), jax.tree.leaves(cast), strict=True):
         assert leaf.dtype == host.dtype
         np.testing.assert_array_equal(np.asarray(leaf), host)
     assert jnp.dtype(jnp.bfloat16) in {leaf.dtype for leaf in jax.tree.leaves(placed)}
@@ -974,7 +980,9 @@ FROM_THE_HOST = {"slots": 1, "cache": PagedKV(page_size=4, pages=6, prefix_cache
     ((Served(12), Served(12), Served(12)), {"admission": 1}, (0, 16), (1, 2), NARROW_HYBRID),
     ((Served(12), Served(12, flipped=(0,)), Served(12)), FROM_THE_HOST, (0, 0, 8), None, NARROW_HYBRID)],
     ids=["by-default", "in-pieces", "every-page", "restores-past-admission", "from-the-host"])
-@pytest.mark.check1_shards(seeds=256, per_task=64)
+# Each map task draws every case's seeds it holds: 64 a task took 832 s in train 86a8d6d97's CI, past its
+# 651 s bound (row 12644); 16 a task holds a quarter of that.
+@pytest.mark.check1_shards(seeds=256, per_task=16)
 def test_a_hybrid_stack_reads_a_shared_prefix_with_the_state_its_prompt_left(requests, options, hits, rounds,
                                                                              site):
     """`assert_reads_a_shared_prefix`'s sites of 256 seeds, which CI draws in map tasks of 64: the default
@@ -1379,14 +1387,34 @@ def test_a_pooled_servers_host_tier_reads_each_processs_prefix_back_from_its_own
     (ledger 874)."""
     from pathlib import Path
 
-    from process_support import run_pool, run_worker
+    from process_support import run_pools
 
     worker = Path(__file__).with_name("serving_worker.py")
-    reports = run_pool("pooled_host_tier", tmp_path / "pool", 2, script=worker, devices=1, fsdp_size=2,
-                       timeout=300)
-    single = run_worker("pooled_host_tier", tmp_path / "single.json", script=worker, fsdp_size=1, devices=1)
+    reports, [single] = run_pools(
+        ("pooled_host_tier", tmp_path / "pool", 2, {"script": worker, "devices": 1, "fsdp_size": 2}),
+        ("pooled_host_tier", tmp_path / "single", 1, {"script": worker, "devices": 1, "fsdp_size": 1}),
+        timeout=300)
     assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
     assert [report["shared"] for report in reports] == [8, 8]
+
+
+@pytest.mark.distributed
+def test_a_pooled_server_releases_only_with_no_request_on_any_process(tmp_path):
+    """One server over a mesh that spans two processes, a request queued on the first alone: a release every
+    process asks for is refused on both, where the second, holding none, released alone and its next step,
+    which the first's request takes the pool through, read the buffers it discarded (train 1531's review);
+    settled by the pool's run, the server releases on both, reloads the weights it served and serves the
+    request again as it served it."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    worker = Path(__file__).with_name("serving_worker.py")
+    reports = run_pool("pooled_release", tmp_path / "pool", 2, script=worker, devices=1, fsdp_size=2,
+                       timeout=300)
+    assert [report["refused"] for report in reports] == [True, True]
+    assert len(reports[0]["drawn"]) == 1 and reports[0]["again"] == reports[0]["drawn"]
+    assert reports[1]["drawn"] == reports[1]["again"] == []
 
 
 @pytest.mark.parametrize("chunk", [None, 16], ids=["whole", "in-pieces-past-the-prompt"])
@@ -1593,13 +1621,15 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     kinds, refuses the pooled server (ledger 1423)."""
     from pathlib import Path
 
-    from process_support import run_pool, run_worker
+    from process_support import run_pools
 
     worker = Path(__file__).with_name("serving_worker.py")
-    reports = run_pool("pooled_server", tmp_path / "pool", 2, script=worker, devices=2, fsdp_size=4,
-                       paged=paged or None, timeout=300)
-    single = run_worker("pooled_server", tmp_path / "single.json", script=worker, fsdp_size=1, devices=1,
-                        paged=paged or None)
+    reports, [single] = run_pools(
+        ("pooled_server", tmp_path / "pool", 2,
+         {"script": worker, "devices": 2, "fsdp_size": 4, "paged": paged or None}),
+        ("pooled_server", tmp_path / "single", 1,
+         {"script": worker, "devices": 1, "fsdp_size": 1, "paged": paged or None}),
+        timeout=300)
     assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
     assert [report["engine"] for report in (*reports, single)] == ["refuses it", "refuses it", "takes it"]
     # The last process's second round read its first round's prefix pages and the states kept at them.
@@ -1953,16 +1983,12 @@ def expert_generation(dispatch: str, params, *, layers: int) -> TextGeneration:
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("decode_steps", [1, 4])
-@pytest.mark.parametrize("dispatch", ["global"])
+@pytest.mark.parametrize("dispatch", ["global", "exchange"])
 def test_a_server_on_an_expert_mesh_draws_what_one_device_draws(dispatch, decode_steps):
-    """A mixture layer on an expert mesh can run its dispatch in a shard_map,
-    and jax's checkify cannot carry a device check into one (jax-ml/jax#40907).
-    The server's step runs the model before its draws check anything, each of
-    a call's steps checks its own draws, and a pool smaller than every row's
-    capacity checks nothing on the device, so either dispatch serves what the
-    global one draws alone on one device, one step a call or several.
-    TextGeneration, whose loop carries each draw's checks into the next
-    step's model call, refuses the exchange."""
+    """A mixture layer on an expert mesh runs its dispatch, the exchange in a shard_map, each of a call's
+    steps checking its own draws (`serving_kernel._stepped`): either dispatch serves what the global one
+    draws alone on one device, one step a call or several (a check carried into a later model call is the
+    speculative server's witness)."""
     def generation(dispatch, params):
         return expert_generation(dispatch, params, layers=1)
 
@@ -1978,6 +2004,57 @@ def test_a_server_on_an_expert_mesh_draws_what_one_device_draws(dispatch, decode
     assert server.groups == jax.device_count()
     for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), row)
+
+
+def speculating_expert_tasks(dispatch: str) -> tuple[TextGeneration, TextGeneration]:
+    """A one-layer decoder of a four-expert mixture beside a draft layer, greedy in speculative blocks of
+    three: its lone task on one device, and its task over the same weights placed on an expert mesh of
+    four, its mixture dispatching as `dispatch`."""
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
+                              mlp_features=32, max_seq_len=128, dtype="float32", num_nextn_predict_layers=1,
+                              mixture=Mixture(experts=4, top_k=2, dispatch="global"))
+    params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    sampling = Sampling(temperature=0, eos_token_ids=EOS, strategy=Speculative(block=3))
+    lone = TextGeneration(model, params, RunProcessor(Digits()), sampling=sampling)
+    with boxed(decoder_axes(model)):
+        placed = place(params, MeshSpec(expert=4), Layout(min_shard=1, tolerance=1.0))
+    served = TextGeneration(model.clone(mixture=Mixture(experts=4, top_k=2, dispatch=dispatch)), placed,
+                            RunProcessor(Digits()), sampling=sampling)
+    return lone, served
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("dispatch", ["global", "exchange"])
+def test_a_speculating_server_on_an_expert_mesh_drafts_what_one_device_drafts(dispatch):
+    """Speculative blocks served on an expert mesh: each block's draws are checked before the next block's
+    model call, which runs the mixture's dispatch (the exchange in a shard_map), and every request draws
+    what its lone call draws on one device, several steps a call."""
+    lone, served = speculating_expert_tasks(dispatch)
+    alone = [lone(prompt, budget, key=index)
+             for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    server, tickets = served_alongside(served, slots=8, admission=8, decode_steps=4)
+    assert_sharded(served.variables["params"], server.mesh)
+    for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
+        assert_same_draws(ticket.result(), row)
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("dispatch", ["global", "exchange"])
+def test_a_speculating_server_on_an_expert_mesh_refuses_a_block_that_leaves_no_distribution(dispatch):
+    """A speculative block whose draws leave no distribution is refused on an expert mesh by its check
+    through the call that drew it, several steps a call: a test apart from the draws', each compiling a
+    server of its own (together 362 s in train 1436's CI, row 14077)."""
+    _, served = speculating_expert_tasks(dispatch)
+
+    def undefined(state, scores):
+        return jnp.full_like(scores, -jnp.inf)
+
+    refused = dataclasses.replace(served, sampling=dataclasses.replace(
+        served.sampling, logits=(jax.tree_util.Partial(undefined),)))
+    failing = Server.from_task(refused, slots=8, capacity=128, decode_steps=4)
+    failing.submit(PROMPTS[0], BUDGETS[0], key=0)
+    with pytest.raises(checkify.JaxRuntimeError):
+        failing.run()
 
 
 def banked_task(sampling: Sampling, *, layers: int = 4, devices: int = 1) -> TextGeneration:
@@ -2006,6 +2083,26 @@ def test_a_server_over_a_banked_store_keeps_its_cache_banked_and_draws_what_the_
              for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
     server, tickets = served_alongside(bound, **options)
     assert "layers_0_3" in server.cache and not any(f"layers_{index}" in server.cache for index in range(4))
+    for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
+        assert_same_draws(ticket.result(), row)
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=4)
+def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
+    """A server sharing prompts' pages (`PagedKV(shared=True)`) whose prompts prefill in pieces (`chunk`)
+    over a mesh's two row groups keeps its pages below the measured crossover (`SHARED_PAGES_FROM`): whole
+    rows prefill a piece only in the mixed admitting step, which row groups refuse, so the crossover is no
+    choice there (row 13539); each row draws what the task alone draws."""
+    from dew.inference.serving import SHARED_PAGES_FROM, PagedRows
+
+    sampling = Sampling(temperature=0, eos_token_ids=EOS)
+    lone = banked_task(sampling)
+    alone = [lone(prompt, budget, key=index)
+             for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    assert SHARED_PAGES_FROM > 128
+    server, tickets = served_alongside(banked_task(sampling, devices=2), cache=PagedKV(shared=True), chunk=16)
+    assert server.groups == 2 and isinstance(server.rows, PagedRows)
     for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), row)
 
@@ -2055,11 +2152,12 @@ def test_a_pooled_server_that_prefills_on_a_mesh_of_its_own_draws_what_one_proce
     on one device and prefilling on another (ledger 875)."""
     from pathlib import Path
 
-    from process_support import run_pool, run_worker
+    from process_support import run_pools
 
     worker = Path(__file__).with_name("serving_worker.py")
-    reports = run_pool("pooled_prefill_apart", tmp_path / "pool", 2, script=worker, devices=2, timeout=300)
-    single = run_worker("pooled_prefill_apart", tmp_path / "single.json", script=worker, devices=2)
+    reports, [single] = run_pools(
+        ("pooled_prefill_apart", tmp_path / "pool", 2, {"script": worker, "devices": 2}),
+        ("pooled_prefill_apart", tmp_path / "single", 1, {"script": worker, "devices": 2}), timeout=300)
     assert {**reports[0]["drawn"], **reports[1]["drawn"]} == single["drawn"]
 
 
@@ -2290,13 +2388,16 @@ def test_a_cache_config_beside_an_offloaded_cache_configures_nothing():
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("weights", ["host", "resident"])
 @pytest.mark.parametrize("kv_cache", [KVCache(page_size=16), KVCache()], ids=["paged", "dense"])
-def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache):
-    """An offloaded cache's decode step over scanned layers whose banks lie in host memory (read a layer at
-    a time) compiles for an A100 (`compile_programs`): its first and last layers read and
-    write their keys, values and weights at a constant index of a host bank, which XLA:GPU takes where each
-    copy keeps the bank's axis in host memory and reshapes in device memory (`dew.nn.host_memory`), the one
-    owner of that movement for the stack and the cache alike."""
+def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache, weights):
+    """An offloaded cache's decode step over scanned layers compiles for an A100 (`compile_programs`),
+    whether the layers' banks lie in host memory (read a layer at a time) or in device memory, held as the
+    scan reads them (`layer_names.scanned_store`, a task's resident store, whose cache the scan carries,
+    `decoder_stack._scanned_run`): each layer reads and writes its keys and values at its index of a host
+    bank, which XLA:GPU takes where each copy keeps the bank's axis in host memory and reshapes in device
+    memory (`dew.nn.host_memory`), the one owner of that movement for the stack and the cache alike."""
+    from dew.nn.backbones.layer_names import scanned_store
     from dew.nn.kv_cache import offloaded
     from dew.training.ahead import compile_programs
 
@@ -2307,13 +2408,17 @@ def test_an_offloaded_caches_scanned_decode_compiles_for_a_gpu(kv_cache):
 
     def decoded(*arguments):
         params = jax.tree.unflatten(tree, arguments[:-1])
-        # Its layers' banks in host memory, as a held-banks server keeps them, read a layer at a time.
-        variables = {"params": {name: jax.device_put(held, jax.memory.Space.Host)
-                                if name.startswith("layers_") else held for name, held in params.items()}}
+        # Its layers' banks in host memory, as a held-banks server keeps them, read a layer at a time; or
+        # its runs stacked in device memory, as a task's resident store holds them.
+        variables = ({"params": {name: jax.device_put(held, jax.memory.Space.Host)
+                                 if name.startswith("layers_") else held for name, held in params.items()}}
+                     if weights == "host" else scanned_store(model, {"params": params}))
         _, made = model.apply(variables, 2, method=CausalTransformer.init_cache, mutable=["cache"])
         cache = offloaded(made["cache"], model.kv_cache)
-        logits, _ = model.apply({**variables, "cache": cache}, arguments[-1], decode=True, mutable=["cache"])
-        return logits
+        # The step's cache returned beside its logits, so its writes back where the bank lies stay live.
+        logits, written = model.apply({**variables, "cache": cache}, arguments[-1], decode=True,
+                                      mutable=["cache"])
+        return logits, written["cache"]
 
     shapes = [jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for leaf in leaves]
     compile_programs({"decode": (decoded, [*shapes, jax.ShapeDtypeStruct((2, 4), jnp.int32)])}, "sm80")

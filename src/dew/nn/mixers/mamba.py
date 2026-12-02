@@ -39,7 +39,6 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
-from jax.ad_checkpoint import checkpoint_name
 from jax.typing import DTypeLike
 
 from dew.nn.activations import silu
@@ -62,7 +61,7 @@ from dew.nn.linear import (
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import accumulated, accurate_exp, at_least_fp32, float32_dot_general, softplus
-from dew.nn.residuals import Residual
+from dew.nn.residuals import Residual, recurrence_output
 from dew.nn.sharding import explicit_spec, rows_like
 from dew.nn.ssm import UNROLLED, affine_states
 
@@ -122,23 +121,15 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
     whose entering state drops. A call shorter than a chunk scans its own
     length, so a decode step is the recurrence's one step. A forked call
     (`forked`, `recurrence_chunk.Chunk.loads`; `state` `[B, S', D, N]` its
-    table's given states) lays each document from a chunk's edge, and the scan
-    takes each one's state up there from its table, the given ones then those
-    it stores at documents' last chunks (`AlignedDocuments`); the final state is
+    table's given states) walks its documents in place, each taking its state
+    up at its first token from its table, the given ones then those its
+    documents store at their last tokens (`_forked_row`); the final state is
     the row's last.
     """
     chunk_size = _chunk_checked(chunk_size)
     dtype, work = x.dtype, at_least_fp32(x.dtype)
     x, dt, A, B, C, D = (jnp.asarray(t, work) for t in (x, dt, A, B, C, D))
     batch, length, channels = x.shape
-    # A forked call's documents: their layout from each chunk's edge, and the skip each token adds at its
-    # own slot.
-    entered = None
-    if forked is not None:
-        aligned = chunked_launch.AlignedDocuments.of(forked, length, chunk_size)
-        entered = (aligned, x * D)
-        x, dt, B, C = aligned.laid(x, dt, B, C)
-        starts, length = None, aligned.length
     chunk_size = min(chunk_size, length)
     pad = (chunk_size - length % chunk_size) % chunk_size
 
@@ -148,44 +139,116 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
     # A padded step is dt 0, which neither decays nor writes, and no reset.
     resets = jnp.zeros((batch, length), jnp.bool_) if starts is None else jnp.asarray(starts, jnp.bool_)
 
-    def scanned(h, step):
+    def scanned(h, step, taken=None):
+        """A chunk's scan from `h`: its last state and its reads; a token not `taken` `[B, C]` (where given,
+        a forked segment's tokens outside it) carrying the state before it by selection."""
         x_c, dt_c, B_c, C_c, reset_c = step   # [B, C, D] twice, [B, C, N] twice, [B, C]
         # The kernels' decay (`recurrence_algebra.selective_decay`), zero at a reset.
         kept = 1.0 - reset_c[..., None, None].astype(work)
         decay = recurrence_algebra.selective_decay(dt_c[..., None], A, kept)
         write = (dt_c * x_c)[..., None] * _spread(B_c, channels)
         # The chunk's states a token at a time from the state entering it (`ssm.affine_states`).
-        states = affine_states(decay, write, h, axis=1)
+        states = affine_states(decay, write, h, axis=1,
+                               taken=None if taken is None else taken[..., None, None])
         # The readout's contraction over the states as it was (`portable_einsum`'s, its accumulation policy),
         # each channel its own batch: C spread over the channels inside the product, so a wide sum widens C
         # itself and rounds its cotangent after the channels' tree.
         read = accumulated(functools.partial(_readout, channels), states, C_c)
         return states[:, -1], read
 
+    if forked is not None:
+        # A row's documents walked in place, the rows mapped, their most segments bound outside the map.
+        def rowed(t, fill=0):  # [B, S, ...] -> [B, NC, C, ...], padded with `fill`
+            padded = jnp.pad(t, ((0, 0), (0, pad)) + ((0, 0),) * (t.ndim - 2), constant_values=fill)
+            return jnp.moveaxis(chunks(padded), 0, 1)
+
+        loads, stores, _ = forked.tokens(length)
+        loads, stores = rowed(loads, -1), rowed(stores)
+        walk = functools.partial(_forked_row, scanned, documents=forked.loads.shape[1], held=forked.held,
+                                 segments=chunked_launch.Forked.most_segments(loads), length=length)
+        out, last = jax.vmap(walk)(rowed(x), rowed(dt), rowed(B), rowed(C), loads, stores,
+                                   jnp.asarray(state, work))
+        out = out.reshape(batch, length + pad, channels)[:, :length] + x * D
+        return out.astype(dtype), last.astype(dtype)
     steps = tuple(chunks(t) for t in (x, dt, B, C, resets))
-    if entered is None:
-        carried = (rows_like(jnp.zeros((batch, channels, A.shape[-1]), work), x) if state is None
-                   else jnp.asarray(state, work))
+    carried = (rows_like(jnp.zeros((batch, channels, A.shape[-1]), work), x) if state is None
+               else jnp.asarray(state, work))
+    if pad:
+        # The padding's tokens carry the state by selection: the final state the last token's, bit for bit
+        # (a padded step's `1 h + 0` turned `-0` to `+0`, row 13721).
+        taken = chunks(jnp.ones((batch, length), jnp.bool_))
+        final, out = jax.lax.scan(lambda h, step: scanned(h, step[:-1], step[-1]), carried, (*steps, taken))
+    else:
         final, out = jax.lax.scan(scanned, carried, steps)
-        out = jnp.moveaxis(out, 0, 1).reshape(batch, length + pad, channels)[:, :length] + x * D
-        return out.astype(dtype), final.astype(dtype)
-    aligned, skipped = entered
-    given = jnp.asarray(state, work)
-    assert forked is not None
+    out = jnp.moveaxis(out, 0, 1).reshape(batch, length + pad, channels)[:, :length] + x * D
+    return out.astype(dtype), final.astype(dtype)
 
-    def loading(carried, step):
-        h, table = carried
-        step, load, store = step
-        # A chunk that takes a document up enters its table slot's state; each row's documents in turn.
-        taken = jax.vmap(recurrence_forked.table_read)(given, table, load)
-        after, read = scanned(jnp.where((load >= 0)[:, None, None], taken, h), step)
-        return (after, jax.vmap(recurrence_forked.table_stored)(table, store, after)), read
 
-    table = jnp.zeros((batch, forked.held, *given.shape[2:]), work)
-    (last, _), out = jax.lax.scan(loading, (jnp.zeros_like(given[:, 0]), table),
-                                  (steps, *(jnp.moveaxis(t, 1, 0) for t in (aligned.loads, aligned.stores))))
-    out = jnp.moveaxis(out, 0, 1).reshape(batch, length, channels)
-    return (aligned.unlaid(out) + skipped).astype(dtype), last.astype(dtype)
+def _forked_row(scanned, x, dt, B, C, loads, stores, given, *, documents: int, held: int, segments,
+                length: int):
+    """A forked row's selective scan (`selective_scan`'s), its documents walked in place: its segments in
+    token order (`chunked_launch.Forked.segment_origins`), a segment a document's tokens within one chunk,
+    each from the state entering it, the chunk's own where its document continued from the chunk before,
+    else its document's, taken up from the table at its first token (the stored slots as the segments
+    before left them, so a document stores and a later one of the same chunk loads); each segment its
+    chunk's scan with every other token the identity step (its operands zero: a unit decay, no write, no
+    read), its state stored in its document's slot where it ends a storing document and carried on, the
+    state a segment opening the next chunk continues.
+    Its operands a row's chunks `[NC, C, ...]`, each token's load and store `[NC, C]`
+    (`chunked_launch.Forked.tokens`), its table's given states `[S', D, N]`; `(outputs [NC, C, D], the
+    row's last state)`. The segments are at most the chunks and the documents, each a chunk's work; the
+    walk's steps past `segments`, every row's most (`Forked.most_segments`), are skipped, and a row's own
+    sentinels past its last change nothing. Each segment's scan is checkpointed (`segment`: its residuals the
+    state entering it and its indices; the table's reads and writes selects, whose derivatives keep their
+    slots alone), its reads the walk's own outputs, each segment's laid into its chunk of the row as it is
+    read (a chunk's segments hold disjoint tokens), so its temporaries are the row's and the table's and a
+    state a trip, not a chunk's operands or reads a trip."""
+    chunks, count = loads.shape
+    place = jnp.arange(count)
+    origins = chunked_launch.Forked.segment_origins(loads, documents)
+    zero = jnp.zeros_like(given[0])
+
+    @jax.checkpoint
+    def segment(state, taken, load, chunk, origin, through, real):
+        """A segment's scan over its chunk from the state entering it (`state`, its chunk's own where it
+        takes no table load, else `taken`, its document's from the table), every token outside it the
+        identity step, its operands zero before any arithmetic (another document's infinite write, B = inf
+        at dt = 0, no NaN here, forward or back) and its state carried by selection, so the state it leaves
+        is its last token's, bit for bit (an identity step's `1 h + 0` turned `-0` to `+0`, row 13721):
+        `(the state it leaves, its reads, zero outside it)`, a sentinel's (not `real`) `state` and zeros.
+        Checkpointed, its residuals its inputs, a state or two and scalars a trip: the row's operands the
+        walk's, no trip's slices or masks."""
+        memory = jnp.where(load < 0, state, taken)
+        # Its tokens, the row's padding past its `length` none of them.
+        inside = (place >= origin) & (place <= through) & real & (chunk * count + place < length)
+        step = tuple(jnp.where(inside[:, None], t[chunk], 0.0) for t in (x, dt, B, C))
+        left, read = scanned(memory[None], tuple(t[None] for t in (*step, jnp.zeros((count,), bool))),
+                             inside[None])
+        return jnp.where(real, left[0], state), jnp.where(inside[:, None], read[0], 0.0)
+
+    def walked(carried, at):
+        state, table, outputs = carried
+        first = origins[at]
+        real = first < chunks * count
+        chunk, origin, through = chunked_launch.Forked.segment_span(first, origins[at + 1], chunks, count)
+        # A segment taking no table load opens its chunk and continues the one before: the last segment's
+        # state, its chunk's end.
+        load = loads[chunk, origin]
+        taken = recurrence_forked.table_read(given, table, load)
+        state, reads = segment(state, taken, load, chunk, origin, through, real)
+        table = recurrence_forked.table_stored(table, jnp.where(real, stores[chunk, through], 0), state)
+        # Its reads laid into its chunk of the row (a chunk's segments hold disjoint tokens), carried: a
+        # linear add, so no trip keeps a chunk's reads beside the row (row 7380's review: stacked a trip
+        # each, a 2,048-token row at a bound of 2,048 held 65 times its packed output).
+        return (state, table, outputs.at[chunk].add(reads)), None
+
+    def step(carried, at):
+        return jax.lax.cond(at < segments, walked, lambda carried, at: (carried, None), carried, at)
+
+    table = jnp.zeros((held, *zero.shape), zero.dtype)
+    outputs = jnp.zeros((chunks, count, x.shape[-1]), x.dtype)
+    (last, _, outputs), _ = jax.lax.scan(step, (zero, table, outputs), jnp.arange(chunks + documents))
+    return outputs, last
 
 
 class Mamba(nn.Module):
@@ -311,7 +374,7 @@ class Mamba(nn.Module):
                                 (-accurate_exp(jnp.asarray(self.A_log, wide)), jnp.asarray(self.D, wide)),
                                 heads=Heads(channels, channels, {0: 2, 1: 2, 5: 0, 6: 0}))
             # The scan's output as `held_scan` names it, a mixer's 'context' and a recurrence's 'scan'.
-            out = checkpoint_name(checkpoint_name(out, Residual.SCAN), Residual.CONTEXT)
+            out = recurrence_output(out)
         else:
             out = held_scan(self, mixed, taps, bias, self._scan, (self.intermediate_size, self.state_size),
                             decode=decode, coordinates=tokens,

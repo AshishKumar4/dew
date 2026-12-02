@@ -108,3 +108,34 @@ def test_an_undeclared_prologues_pullback_reads_its_tile_whole():
     assert_as_exact(dew, jax.jit(with_gradients(plain)), _draw_rows,
                     "undeclared width-scaled prologue's pullback", seeds=SEEDS,
                     truth_fn=with_gradients(functools.partial(plain, wide=jnp.float64)))
+
+
+def test_a_hook_its_launchs_count_cannot_price_is_refused_where_its_lowering_holds_it():
+    """A hook a TPU core's Mosaic lowering holds every operation of but its launch's count prices one of none
+    (an epilogue's `tan`) is refused (`hooks.lowers`), so no launch stating its cost by its body's count
+    admits an operation the count then refuses (Train 1517's review), its platform's branch the one priced
+    (a `tan` past a host's `tanh` refused on this CPU); one it prices (`tanh`) is admitted."""
+    from dew.nn.kernels.templates import hooks as template_hooks
+
+    tile = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    target = generation.TARGETS["v5e"]
+    assert jax.lax.tan_p in template_hooks.lowering_rules(target)
+
+    def branched(tile):
+        return jax.lax.platform_dependent(tile, cpu=jnp.tanh, default=jnp.tan)
+
+    admitted = [template_hooks.lowers(epilogue, (tile,), target, None)
+                for epilogue in (jnp.tan, branched, jnp.tanh)]
+    assert admitted == [False, False, True]
+
+
+def test_a_gemm_hook_is_admitted_where_the_forms_its_launch_compiles_it_in_price_it():
+    """A GEMM launch compiles its hooks without `approx_math` (`mosaic_gpu.APPROX_MATH`), whose forms state no
+    fp32 `sin` (its accurate form branches to a slow reduction a static count misstates): an epilogue's `sin`
+    is refused on an H100 (`hook_lowers`), where counted in no launch's forms, an exponential an element, it
+    was admitted (Train 1520's review, F4); its `exp`, which those forms price, is admitted."""
+    from dew.nn.kernels.templates.gemm.hooks import hook_lowers
+
+    tile = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    hopper = generation.TARGETS["sm90"]
+    assert [hook_lowers(epilogue, (tile,), hopper) for epilogue in (jnp.sin, jnp.exp)] == [False, True]

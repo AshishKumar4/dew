@@ -19,7 +19,6 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
 from dew._records import JSON
-from dew.mesh import EXPERT_AXIS
 from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
 
@@ -70,7 +69,15 @@ from ..protocols import (
     partitioned_routes,
     routed_children,
 )
-from ..residuals import ATTENTION_RESIDUALS, MLP_RESIDUALS, QKV_RESIDUALS, RESIDUALS, Residual, recomputing
+from ..residuals import (
+    ATTENTION_RESIDUALS,
+    MLP_RESIDUALS,
+    QKV_RESIDUALS,
+    RESIDUALS,
+    Residual,
+    recomputing,
+    with_gathered,
+)
 from ..sharding import RESIDUAL, constrain, declared
 from ..short_conv_site import ShortConvSite
 
@@ -339,26 +346,16 @@ class Mixture:
         return resolved_dispatch(self.dispatch, self.experts, shards)
 
     def generation_refusal(self) -> str | None:
-        """Why a generation loop cannot run the layers this mixture builds, or None.
-
-        Its exchange dispatch, named or what `'auto'` resolves to on the mesh in
-        context (`moe.resolved_dispatch`), runs a `shard_map`, and a generation
-        loop carries each draw's device checks into the next step's model call,
-        which jax's checkify cannot carry into one (jax-ml/jax#40907). A
-        `dew.inference.serving.Server` step runs the model before it draws, so
-        it serves the exchange; `dispatch='global'` computes the same layer.
-        This refusal goes once a jax release carries the fix."""
+        """Why a generation loop cannot run the layers this mixture builds, or None: block routing, which a
+        cached decode step cannot reproduce. Either dispatch generates, the exchange under the mesh its
+        experts sit on (its rows' keys folded on it, row 13493; jax-ml/jax#40907 fixed in Dew's pinned JAX
+        build)."""
         if self.routing_block is not None:
             return ("block routing chooses each block's experts from every token in it, which a cached "
                     "decode step, holding one token of its block, cannot: the step's routing would differ "
                     "from the full forward's. Generate by refining whole sequences (dew.diffusion.discrete) "
                     "or route without blocks")
-        if self.dispatch_over(jax.sharding.get_abstract_mesh().shape.get(EXPERT_AXIS, 1)) != 'exchange':
-            return None
-        return ("generation cannot run dispatch='exchange' until jax fixes jax-ml/jax#40907: checkify, "
-                "which carries each draw's device checks into the next step's model call, fails on a "
-                "check that reaches a shard_map. Serve the model with dew.inference.serving.Server, or "
-                "generate with the mixture's dispatch='global', the same layer")
+        return None
 
     def build(self, *, out_features: int, hidden_features: int, activation: GatedActivation,
               dense: Callable[..., nn.Module], norm_eps: float, scale_offset: bool = False,
@@ -539,14 +536,16 @@ class RematPolicy:
                 f"a residual is saved on device or offloaded to the host, not both: {both}")
 
     def checkpoint_policy(self):
-        """Return the policy that `nn.remat` runs the block under, or None to recompute everything."""
+        """Return the policy that `nn.remat` runs the block under, or None to recompute everything: `save`
+        on device, and the gathered weights beside it where the step's plan keeps them (`with_gathered`)."""
+        save = with_gathered(self.save)
         if self.offload:
             return jax.checkpoint_policies.save_and_offload_only_these_names(
-                names_which_can_be_saved=self.save,
+                names_which_can_be_saved=save,
                 names_which_can_be_offloaded=self.offload,
                 offload_src='device', offload_dst='pinned_host')
-        if self.save:
-            return jax.checkpoint_policies.save_only_these_names(*self.save)
+        if save:
+            return jax.checkpoint_policies.save_only_these_names(*save)
         return None
 
 
@@ -602,7 +601,9 @@ def recomputed_inside(remat: RematPolicy | None) -> tuple[str, ...]:
         return ()
     if remat.recompute:
         return remat.recompute
-    return () if remat.save or remat.offload else (Residual.MEMORY_CHUNK,)
+    kept = (*remat.save, *remat.offload)
+    gated = () if Residual.GATED_PRODUCT in kept else (Residual.GATED_PRODUCT,)
+    return gated if kept else (*gated, Residual.MEMORY_CHUNK)
 
 
 def remat_policy(
@@ -636,7 +637,7 @@ def remat_policy(
 
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     None, REMAT_POLICIES['all_but_delta_memory'], REMAT_POLICIES['minimal_with_scan_and_conv'],
-    REMAT_POLICIES['minimal_with_conv'], REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlp'],
+    REMAT_POLICIES['minimal_with_conv'], REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'],
     REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
 weakest first; each rung is slower and holds less (docs/performance.md). On
@@ -648,12 +649,27 @@ recurrence's scan output and its short conv output beside 'minimal''s, so a
 step that does not fit recomputes the rest of a layer before its scan (on an
 A100 an 8-layer Mamba-2 decoder's bf16 step over 16,384 tokens took 145.6 ms
 there and 149.4 ms at 'minimal_with_conv', for 1.1 GB more at its peak,
-docs/performance.md); 'minimal_with_conv' keeps the conv alone. A decoder
+docs/performance.md); 'minimal_with_conv' keeps the conv alone.
+'save_dot_except_mlpwi' keeps attention's residuals and the MLP's down
+projection's output, a [tokens, width] value, and recomputes its gate and up
+projections, two [tokens, width] x [width, hidden] dots, whose [tokens,
+hidden] outputs are the MLP's largest: it holds what 'save_dot_except_mlp'
+holds (Qwen3.5-4B's step on two compile-only H100s, 14,251,110,400 B of
+temporaries at either, 6,523,069,184 B under 'minimal'), whose down
+projection's dot it does not recompute, so the ladder climbs to it in that
+one's place. A decoder
 without a recurrence skips both, as it would compile 'minimal''s step. A
 decoder's own remat is where it starts, and it moves up one rung at a time
 (`CausalTransformer.recompute_more`),
 past a rung that keeps nothing more of its layers' names than the next, never
 past a policy the ladder names."""
+
+
+RETIRED_RUNGS: Mapping[RematPolicy, RematPolicy] = {
+    REMAT_POLICIES['save_dot_except_mlp']: REMAT_POLICIES['save_dot_except_mlpwi']}
+"""Each rung an earlier `DECODER_REMAT` climbed to that this one does not hold, by the rung that took its
+place: a checkpoint's recorded climb to it restores it as itself (`decoder_recompute.restored`), so the run
+computes what the run it continues did, and climbs on from where its successor stands (`more`)."""
 
 
 def remat_record(remat: RematPolicy | None) -> JSON:
@@ -1110,7 +1126,8 @@ class DecoderBlock(nn.Module):
         AltUp's copies, mHC's streams, the depth state), or single-pass mHC's `Carried`. `prior_bank` is
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
         # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at.
-        with recomputing(recomputed_inside(self.remat)), jax.named_scope(RUNG_SCOPE):
+        retained = () if self.remat is None or decode else (*self.remat.save, *self.remat.offload)
+        with recomputing(recomputed_inside(self.remat), retained=retained), jax.named_scope(RUNG_SCOPE):
             if self.remat is None or self.remat.recompute or self.is_initializing() or decode:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
                                      prediction_phase, prior_bank)

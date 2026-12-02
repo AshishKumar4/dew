@@ -19,7 +19,7 @@ from dew.data.text import HFTokenizer, Tokenizer
 from dew.decision.calibration import Temperatures
 from dew.decision.head import DecisionHead, Head
 from dew.decision.inputs import OPTION_TILE, DecisionInputs
-from dew.decision.layout import Bounds, Layout, Specials, default_layout, per_question
+from dew.decision.layout import Bounds, Layout, SegmentLayout, Specials, default_layout, per_question
 from dew.decision.model import BackboneContext, DecisionModel, PassLogits
 from dew.decision.questions import KINDS, Score
 from dew.decision.rows import (
@@ -120,7 +120,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
     `Encoding` describes, a choice of fewer than `none_of_the_above_options`
     options drawing no "none of the above" (by default three: a yes or a no draws none, where it would
     change what the question asks; a run recorded before keeps its recorded floor,
-    `dew.registry.Registered.defaults`), and `data` supplies their pipeline steps. The
+    `dew.registry.Bound.defaults`), and `data` supplies their pipeline steps. The
     training stream and the validation pass pack rows first-fit into windows
     of the layout's `max_len` tokens (`packing`), as many rows, questions and
     options as its `bounds` let a window hold, so a step pays for its tokens
@@ -437,7 +437,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         if head is None:
             width, dtype = DecisionModel.head_size(module)
             head = DecisionHead(width, dtype=dtype)
-        if per_question(layout) and layout.labels is not None:
+        if isinstance(layout, SegmentLayout) and layout.labels is not None:
             # A head that reads labels and was drawn with none reads the layout's, by this tokenizer, the
             # one its rows are laid out by, which names them where the layout names none.
             head, labels = head.labelled(layout.labels, tokenizer)
@@ -585,11 +585,15 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         do, each reading its own (`DecisionInputs.context_segments`)."""
         return self._shared_bounds
 
+    def _laid_out(self, batch: Batch) -> DecisionInputs:
+        """`batch`'s windows laid out as the objective's training, evaluation and validation read them
+        (`decision.inputs.laid_out`, its layout's facts)."""
+        return laid_out(batch, self.bounds.segments, spans_in_context=self.spans_in_context,
+                        whole_blocks=whole_blocks_of(self.layout), attention=self.layout.attention,
+                        fork_depth=self._fork_depth, joint_forks=self._joint_forks)
+
     def loss(self, variables: Variables, batch: Batch, step: Step):
-        inputs = laid_out(batch, self.bounds.segments, spans_in_context=self.spans_in_context,
-                          whole_blocks=whole_blocks_of(self.layout),
-                          attention=self.layout.attention, fork_depth=self._fork_depth,
-                          joint_forks=self._joint_forks)
+        inputs = self._laid_out(batch)
         counted = loop_passes_given(batch)
         passes, gates, ran, sown = self._pass_logits(
             variables, inputs, train=step.training, rngs=model_rngs(step.key, training=step.training),
@@ -821,10 +825,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                  ) -> Decisions | tuple[Decisions, PassReports]:
         """The batch's decisions, and each pass's beside them where the loss weighs a looped backbone's
         passes (`_reported`), its loss not asked: a validation of metrics alone reports each pass's."""
-        inputs = laid_out(batch, self.bounds.segments, spans_in_context=self.spans_in_context,
-                          whole_blocks=whole_blocks_of(self.layout),
-                          attention=self.layout.attention, fork_depth=self._fork_depth,
-                          joint_forks=self._joint_forks)
+        inputs = self._laid_out(batch)
         weights = self.evaluation_variables(params, step)
         if self._weights is None and self.exit_entropy is None:
             return self._decisions(self._logits(weights, inputs), inputs, batch)
@@ -839,24 +840,23 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         if len(passes) == 1:
             return decisions
         losses = [None] * len(passes) if losses is None else losses
-        return decisions, PassReports(tuple((loss, self._decisions(logits, inputs, batch))
-                                            for loss, logits in zip(losses, passes, strict=True)))
+        # The last pass's decisions the run's own, made once.
+        made = [self._decisions(logits, inputs, batch) for logits in passes[:-1]] + [decisions]
+        return decisions, PassReports(tuple(zip(losses, made, strict=True)))
 
     def _validation_scores(self, params: Variables, batch: Batch, step: Step
                            ) -> tuple[Ratio | Weighted, Decisions | tuple[Decisions, PassReports]]:
         """The validation loss and decisions, as training weighs its passes, with each pass's beside them
         where it weighs them (`PassReports`): its loss as the run's would be weighing it alone, and its
         decisions."""
-        inputs = laid_out(batch, self.bounds.segments, spans_in_context=self.spans_in_context,
-                          whole_blocks=whole_blocks_of(self.layout),
-                          attention=self.layout.attention, fork_depth=self._fork_depth,
-                          joint_forks=self._joint_forks)
+        inputs = self._laid_out(batch)
         passes, gates, _, _ = self._pass_logits(params, inputs)
         term = self.input_terms(params, inputs, batch, step) if self.input_lm else None
         loss = self._with_input_term(self._charged(passes, inputs, batch, gates)[0], term)
-        losses = [self._with_input_term(self._charged((logits,), inputs, batch)[0], term)
-                  for logits in passes]
-        return loss, self._reported(passes, inputs, batch, losses if len(passes) > 1 else None)
+        # Each pass's own loss only where there are several, which a one-pass run reports none of.
+        losses = None if len(passes) == 1 else [
+            self._with_input_term(self._charged((logits,), inputs, batch)[0], term) for logits in passes]
+        return loss, self._reported(passes, inputs, batch, losses)
 
     def _decisions(self, logits: jax.Array, inputs: DecisionInputs, batch: Batch) -> Decisions:
         """The questions' option probabilities, each at its type's temperature, with what scores them."""

@@ -9,17 +9,17 @@ import functools
 import hashlib
 import math
 from collections.abc import Sequence
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import Tracer
 from jax.custom_derivatives import SymbolicZero
 from jax.typing import DTypeLike
 
 from dew.algebra import bits
 from dew.nn.derivatives import Protected, contracted, declared_tangent
-from dew.nn.float_bits import exact_power2, raw_fields, rounded_binary
+from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields, rounded_binary
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product as formats_of
 from dew.nn.kernels.templates.gemm import packed
@@ -45,67 +45,113 @@ def staged_rows(depth: int) -> np.ndarray:
     code, into its sixteen-row depth slices, the block of one scale each (the mainloop's stage decode)."""
     return _staged_rows(depth, packed.NVFP4_GROUP, bits.E2M1.width, packed.nvfp4_staged_depth, "NVFP4")
 
-def form_version(encoder: str, order: np.ndarray) -> np.ndarray:
-    """The 8-byte digest of an `NvFp4` encoding: its bit-form `encoder` (`bits.BitForm.version`) and the
+def form_version(encoder: str, order: np.ndarray) -> bytes:
+    """The 8-byte digest of a packed encoding: its bit-form `encoder` (`bits.BitForm.version`) and the
     staged depth `order` (`staged_rows(NVFP4_STAGE)`). Changing either invalidates stored words."""
-    digest = hashlib.sha256(bytes.fromhex(encoder) + np.asarray(order, "<i4").tobytes()).digest()[:8]
-    return np.frombuffer(digest, np.uint8).copy()
+    return hashlib.sha256(bytes.fromhex(encoder) + np.asarray(order, "<i4").tobytes()).digest()[:8]
 
 
 FORM = form_version(bits.NVFP4_BFLOAT16_FORM.version, staged_rows(NVFP4_STAGE))
 """The version of the form an `NvFp4`'s words are packed by (`form_version`: its encoder's digest and its
-staged depth order, `staged_rows(NVFP4_STAGE)`), as the bytes a matrix stores beside its words
+staged depth order, `staged_rows(NVFP4_STAGE)`), as the bytes a matrix states beside its words
 (`NvFp4.form`): words packed by another encoder or staged order decode wrong by this Dew's form, so a load
 refuses them (`NvFp4.checked`; algebra.md 7.4, rows 6101, 8662)."""
 
-def _checked_form(stored, expected: np.ndarray, label: str, factory: str, *, form=None) -> None:
-    """Verify `stored` (or gathered `form`) matches `expected` across every addressable shard (row 8958)."""
-    target = stored if form is None else form
-    pieces = ([shard.data for shard in target.addressable_shards]
-              if isinstance(target, jax.Array) else [target])
-    found: set[str] = set()
+
+def _checked_form(found: set[bytes], expected: bytes, label: str, factory: str) -> None:
+    """Refuse a packed matrix whose words were packed by a form (`found`, each digest it states) other than
+    this Dew's (`expected`), rows 8958 and 13700."""
+    if found != {expected}:
+        raise ValueError(f"{label} words packed by form version {', '.join(sorted(f.hex() for f in found))}, "
+                         f"where this Dew decodes form version {expected.hex()}: repack them from the source "
+                         f"weights (`{factory}`)")
+
+
+def _digests(stored, size: int) -> set[bytes]:
+    """The digests of a stored `form` leaf this process holds (its shards' rows; a stack's one a layer),
+    each a row of `size` bytes, none where it holds no shard; refused where a shard holds no whole row."""
+    pieces = ([stored] if not isinstance(stored, jax.Array)
+              else jax.device_get([shard.data for shard in stored.addressable_shards]))
+    found: set[bytes] = set()
     for piece in pieces:
         held = np.asarray(piece)
-        if held.ndim == 0 or held.shape[-1] != expected.size:
-            raise ValueError(f"{label} form digest sharded across its {expected.size} bytes "
-                             f"(shard shape {held.shape}); pass the gathered form to checked()")
-        found.update(bytes(row).hex() for row in held.reshape(-1, expected.size))
-    if found != {expected.tobytes().hex()}:
-        raise ValueError(f"{label} words packed by form version {', '.join(sorted(found))}, where this Dew "
-                         f"decodes form version {expected.tobytes().hex()}: repack them from the source "
-                         f"weights (`{factory}`)")
+        if held.ndim == 0 or held.shape[-1] != size or held.size == 0:
+            raise ValueError(f"a form digest of {size} bytes stored as {held.shape}")
+        found.update(bytes(row) for row in held.reshape(-1, size))
+    return found
+
+
+def _form_field(default: bytes):
+    """A packed matrix's `form` field: its encoder's digest, immutable bytes held in its type's tree
+    structure, so a program it enters reads it concrete and its product checks it wherever it runs, traced
+    or not (`checked`; a transformation keeps it unless code replaces it, row 13700). A checkpoint holds it
+    as a leaf of the matrix's record (`stored`)."""
+    return dataclasses.field(default=default, metadata={"static": True})
+
+
+class _Packed:
+    """The form check a packed matrix's types share (`NvFp4`, `TernaryWeights`, `Bf16Window`): `FORM_OF`,
+    this Dew's digest of its encoding, and `FACTORY`, what packs its words."""
+
+    FORM_OF: ClassVar[bytes]
+    FACTORY: ClassVar[str]
+    form: bytes
+
+    def checked(self):
+        """Itself where its words are this Dew's form's (`FORM_OF`), its form a static field's, so under a
+        transformation too; refused otherwise: words another encoder packed read wrong through this form's
+        decode, so they are repacked from the source weights, never decoded."""
+        _checked_form({self.form}, self.FORM_OF, type(self).__name__, self.FACTORY)
+        return self
+
+    def admitted(self):
+        """Itself, checked (`checked`): the one entry every product reading its words passes."""
+        return self.checked()
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
-class NvFp4:
+class NvFp4(_Packed):
     """An NVFP4 matrix `[depth, width]` as the GEMM stores it (row 3621), K-major, each column's depths
     along its row (as a Dense kernel read transposed): its E2M1 codes eight a uint32 in the GEMM's staged
     depth order (`words`, `[width, depth / 8]`: `staged_rows`, each word the `bits.NVFP4_BFLOAT16_FORM` word
     of its eight codes, `_staged_words`), each sixteen consecutive depths' E4M3
     scale (`scales`, `[width, depth / 16]`, in the depths' own order), and the tensor's fp32 scale
-    (`scale`, a scalar): each value its code times its block's scale times the tensor's. Its depth is whole
-    stages (`NVFP4_STAGE`): the mainloop's stage decode reads each column's words and scales as rows a TMA
-    copy takes, at least 16 bytes. A bank of experts' matrices (`[groups, depth, width]`, row 4516) leads
-    each field with its group axis: `words` `[groups, width, depth / 8]`, `scales` `[groups, width,
-    depth / 16]`, `scale` `[groups]`, each expert's matrix its own tensor scale. Its fields are NumPy
-    arrays where it was packed on the host (`of`)."""
+    (`scale`, a scalar, or one a column, `[width]`: matrices side by side each its own, a ModelOpt source's
+    gate and up members fused, row 13743): each value its code times its block's scale times its tensor's.
+    Its depth is whole stages (`NVFP4_STAGE`): the mainloop's stage decode reads each column's words and
+    scales as rows a TMA copy takes, at least 16 bytes. A bank of experts' matrices (`[groups, depth,
+    width]`, row 4516) leads each field with its group axis: `words` `[groups, width, depth / 8]`, `scales`
+    `[groups, width, depth / 16]`, `scale` `[groups]` or `[groups, width]`, each expert's matrix its own
+    tensor scale. Its fields are NumPy arrays where it was packed on the host (`of`)."""
 
     words: jax.Array | np.ndarray
     scales: jax.Array | np.ndarray
     scale: jax.Array | np.ndarray
-    form: jax.Array | np.ndarray = dataclasses.field(default_factory=FORM.copy)
-    """The version of the form its words were packed by (`FORM`'s bytes; a stack of banks' one a layer),
-    stored with them, so a checkpoint's words carry the encoder that packed them (`checked`)."""
+    form: bytes = _form_field(FORM)
+    """The version of the form its words were packed by (`FORM`'s bytes, a stack of banks' one), stored with
+    them, so a checkpoint's words carry the encoder that packed them (`checked`, `stored`)."""
+    FORM_OF: ClassVar[bytes] = FORM
+    FACTORY: ClassVar[str] = "NvFp4.of"
+    LEAST: ClassVar[float] = (float(jnp.finfo(jnp.float4_e2m1fn).smallest_subnormal)
+                              * float(jnp.finfo(jnp.float8_e4m3fn).smallest_subnormal) / bits.NVFP4_OWED)
+    """The least magnitude of a nonzero value its decode forms (`decoded`, owing `bits.NVFP4_OWED`): an E2M1
+    code's least times an E4M3 block scale's least, over the owed 2^8 (2**-18)."""
 
-    def checked(self, form=None) -> "NvFp4":
-        """Itself, where its words are the checked-in form's (`FORM`), every layer's; refused otherwise:
-        words another encoder packed (a checkpoint an earlier Dew wrote) read wrong through this form's
-        decode, so they are repacked from the source weights, never decoded. A local host check of its
-        stored bytes (every addressable shard, or the gathered `form` a collective restore hands it,
-        row 8958)."""
-        _checked_form(self.form, FORM, "NVFP4", "NvFp4.of", form=form)
+    def checked(self) -> "NvFp4":
+        """Itself, its form this Dew's (`_Packed.checked`) and its tensor scale one a matrix or one a column
+        of each (`scale`)."""
+        super().checked()
+        *leading, width, _ = jnp.shape(self.words)
+        if tuple(jnp.shape(self.scale)) not in (tuple(leading), (*leading, width)):
+            raise ValueError(f"an NVFP4 matrix's tensor scale is one a matrix {tuple(leading)} or one a "
+                             f"column {(*leading, width)}, not {tuple(jnp.shape(self.scale))}")
         return self
+
+    @property
+    def columned(self) -> bool:
+        """Whether its tensor scale is one a column (`scale`'s `[..., width]`), not one a matrix."""
+        return jnp.ndim(self.scale) == jnp.ndim(self.words) - 1
 
     @classmethod
     def quantized(cls, x: jax.Array) -> "NvFp4":
@@ -122,10 +168,10 @@ class NvFp4:
     def of(cls, codes, scales, scale) -> "NvFp4":
         """The matrix of `codes` (`[depth, width]`, or a bank's `[groups, depth, width]`, in the depths' own
         order: each an E2M1 value, or its 4-bit code as a uint8 nibble, its sign bit 3), its block scales
-        `scales` (`[..., depth / 16, width]` float8_e4m3fn) and its tensor scale `scale` (one a matrix): a
-        checkpoint's NVFP4 weight, its codes packed in the staged order, K-major. NumPy codes, scales and
-        scale give a NumPy matrix (packed on the host, nothing copied to a device: a load places each
-        expert shard's itself)."""
+        `scales` (`[..., depth / 16, width]` float8_e4m3fn) and its tensor scale `scale` (one a matrix, or one
+        a column, `[..., width]`): a checkpoint's NVFP4 weight, its codes packed in the staged order, K-major.
+        NumPy codes, scales and scale give a NumPy matrix (packed on the host, nothing copied to a device: a
+        load places each expert shard's itself)."""
         if (why := unstaged(codes.shape[-2])) is not None:
             raise ValueError(f"an NVFP4 matrix: {why}")
         host = isinstance(codes, np.ndarray) and isinstance(scales, np.ndarray)
@@ -146,9 +192,17 @@ class NvFp4:
     def decoded(self) -> jax.Array:
         """Its values over `bits.NVFP4_OWED` and the tensor scale, exactly, in bfloat16 (`[..., depth,
         width]`): each code times its block's scale over 2^8, as the mainloop's stage decode forms it."""
+        from dew.nn.sharding import explicit_spec
+
         owed = bits.scales_decoded(jax.lax.bitcast_convert_type(jnp.swapaxes(self.scales, -1, -2), jnp.uint8)
                                    ) * jnp.float32(1 / bits.NVFP4_OWED)
-        return (self.codes() * jnp.repeat(owed, 16, axis=-2)).astype(jnp.bfloat16)
+        codes = self.codes()
+        # Each block's scale over its depths; a split depth's placement stated (JAX asks it of a repeat along
+        # a split axis), any other JAX keeps itself (row 14097).
+        placed = explicit_spec(codes)
+        deep = placed if placed is not None and placed.spec[-2] is not None else None
+        return (codes * jnp.repeat(owed, formats_of.NVFP4.depth, axis=-2, out_sharding=deep)
+                ).astype(jnp.bfloat16)
 
     @property
     def dtype(self) -> jnp.dtype:
@@ -161,31 +215,23 @@ class NvFp4:
         *groups, width, words = self.words.shape
         return (*groups, 8 * words, width)
 
-    @staticmethod
-    def leaf_axes(axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
         """The logical axes of each of its leaves, in their order, where the matrix it stands for is laid out
-        along `axes` (`[..., depth, width]`, any axes before them a bank's or a stack's): its words' and
-        block scales' `[..., width, depth / 8 or depth / 16]`, its tensor scales' the leading ones alone,
-        its form's bytes whole on every device. The one statement of how its layout follows the matrix's,
-        which placing a packed bank reads (row 11734). By each leaf's field name, in its fields' order (the
-        leaves', as `jax.tree_util.register_dataclass` flattens it)."""
+        along `axes` (`[..., depth, width]`, any axes before them a bank's or a stack's): its words' and block
+        scales' `[..., width, depth / 8 or depth / 16]`, its tensor scales' the leading ones, and its width
+        where they are one a column (`columned`), its form none (a static field). The one statement of how its
+        layout follows the matrix's, which placing a packed bank reads (row 11734). By each leaf's field name,
+        in its fields' order (the leaves', as `jax.tree_util.register_dataclass` flattens it)."""
         *leading, depth, width = axes
-        named = {"words": (*leading, width, depth), "scales": (*leading, width, depth),
-                 "scale": tuple(leading), "form": (None,)}
-        return {field.name: named[field.name] for field in dataclasses.fields(NvFp4)}
+        return {"words": (*leading, width, depth), "scales": (*leading, width, depth),
+                "scale": (*leading, width) if self.columned else tuple(leading)}
 
     def layer(self, index: jax.Array) -> "NvFp4":
         """A stack of banks' bank at layer `index` (a traced index): its fields led by a layers axis before
         their group axis (a scanned load's stacked banks, row 4861), each field's slice at it."""
         return NvFp4(*(jax.lax.dynamic_index_in_dim(jnp.asarray(field), index, keepdims=False)
-                       for field in (self.words, self.scales, self.scale, self.form)))
+                       for field in (self.words, self.scales, self.scale)), form=self.form)
 
-    @property
-    def factor(self) -> jax.Array:
-        """The factor its decode defers to the product's accumulator (`bits.NVFP4_OWED` times the tensor's
-        scale, a bank's one a matrix): `bits.nvfp4_decoded` keeps each value within bfloat16's normal range
-        by owing 2^8."""
-        return jnp.float32(bits.NVFP4_OWED) * jax.lax.stop_gradient(jnp.asarray(self.scale, jnp.float32))
 
 def unstaged(depth: int) -> str | None:
     """Why a matrix of `depth` inputs is no NVFP4 matrix (`NvFp4`: its depth whole `NVFP4_STAGE`s), or None:
@@ -204,9 +250,75 @@ def _e2m1_values(codes: jax.Array) -> jax.Array:
 
 def _codes(words: jax.Array, dtype: DTypeLike = jnp.float32) -> jax.Array:
     """The codes' values of staged `words` (each its E2M1 value in `dtype`, `[depth, width]`) in the depths'
-    own order (`staged_rows` undone): `bits.nvfp4_codes`, the one word-to-code decode (row 8718)."""
-    codes = bits.nvfp4_codes(words, dtype)
-    return codes[np.argsort(staged_rows(codes.shape[0]))]
+    own order (`staged_rows` undone where each group lies, `_unstaged`): `bits.nvfp4_codes`, the one
+    word-to-code decode (row 8718)."""
+    return _unstaged(words, functools.partial(bits.nvfp4_codes, dtype=dtype), packed.NVFP4_GROUP,
+                     bits.E2M1.width, packed.nvfp4_staged_depth, "NVFP4")
+
+
+@functools.cache
+def _unstaging(depth: int, group: int, code_width: int, depth_fn, label: str) -> tuple[int, ...]:
+    """The order of a `depth`-deep staged matrix's axes `(group, word, code)` (its word rows' codes, as
+    `_staged_rows` reads them) along the depths' own order: by the stride of the depth `depth_fn` declares
+    on each, the largest first, so codes reshaped `[groups, words, codes, ...]` and transposed so lie in the
+    depths' order, each group where it lay. Refused unless that transposition puts every staged code of
+    every group at the very depth `_staged_rows` gives it, each depth once (a declaration no transposition
+    of those axes states, which no reshape undoes; the review of row 14097's respin)."""
+    rows = _staged_rows(depth, group, code_width, depth_fn, label)
+    shape = (depth // group, group * code_width // 32, 32 // code_width)
+    origin = depth_fn(0, 0, 0)
+    strides = [depth_fn(*unit) - origin for unit in np.eye(3, dtype=np.int64)]
+    order = tuple(int(axis) for axis in np.argsort(strides)[::-1])
+    laid = rows.reshape(shape).transpose(order).reshape(-1)
+    if order[0] != 0 or not np.array_equal(laid, np.arange(depth)):
+        raise ValueError(f"{depth_fn.__name__} is no transposition of a staged group's words and codes")
+    return order
+
+
+def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn, label: str) -> jax.Array:
+    """`codes_of(words)` (`[depth, width]`, the codes of staged `words`, `[depth * code_width / 32, width]`,
+    each word's in turn) in the depths' own order: each `group`-deep group's staged order undone where the
+    group lies, a transposition of its words and codes read from the depth `depth_fn` declares
+    (`_unstaging`), the one statement of the order its packing, native decode and form digest read
+    (`_staged_rows`). A depth an Explicit axis splits by whole groups keeps its placement; mesh axes that cut
+    a group (a 256-deep matrix split four ways) are gathered off the words while their groups are undone,
+    and the codes split by them again after, where a gather across the depth had no placement and a
+    reshape put them on fewer groups than devices (row 14097, train 1466's review)."""
+    from dew.mesh import mesh_axes
+    from dew.nn.sharding import explicit_spec
+
+    depth, width = words.shape[0] * 32 // code_width, words.shape[1]
+    # Its depth whole groups and its declaration a transposition of them, checked at this depth.
+    order = (*_unstaging(depth, group, code_width, depth_fn, label), 3)
+    groups = depth // group
+    grouped = (groups, group * code_width // 32, 32 // code_width, width)
+
+    def unstage(codes: jax.Array, whole: jax.sharding.NamedSharding | None = None) -> jax.Array:
+        # `whole`, a depth split by whole groups, stated where the reshapes split and join it; any other
+        # placement JAX keeps through them itself.
+        if whole is None:
+            return jnp.transpose(codes.reshape(grouped), order).reshape(depth, width)
+        split, columns = whole.spec
+        held = codes.reshape(grouped, out_sharding=jax.sharding.NamedSharding(
+            whole.mesh, jax.sharding.PartitionSpec(split, None, None, columns)))
+        return jnp.transpose(held, order).reshape(depth, width, out_sharding=whole)
+
+    placed = explicit_spec(words)
+    if placed is None or placed.spec[0] is None:
+        return unstage(codes_of(words))
+    splitting, columns = mesh_axes(placed.spec[0]), placed.spec[1]
+    # The leading mesh axes whose devices together divide the groups split them whole; any after them cut.
+    kept: list[str] = []
+    for name in splitting:
+        if groups % math.prod(placed.mesh.shape[axis] for axis in (*kept, name)):
+            break
+        kept.append(name)
+    if len(kept) == len(splitting):
+        return unstage(codes_of(words), placed)
+    entry = None if not kept else kept[0] if len(kept) == 1 else tuple(kept)
+    whole = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(entry, columns))
+    codes = codes_of(jax.sharding.reshard(words, whole))
+    return jax.sharding.reshard(unstage(codes, whole if kept else None), placed)
 
 
 def _staged_words(codes, xp=jnp):
@@ -251,7 +363,7 @@ class MxFp8:
         x = x.astype(at_least_fp32(x.dtype))
         per = formats_of.MXFP8.depth
         blocks = x.reshape(*x.shape[:-1], x.shape[-1] // per, per)
-        largest = jnp.max(jnp.abs(blocks), axis=-1, keepdims=True)
+        largest = largest_magnitude(blocks, -1, keepdims=True)
         # Its scale's exponent and E8M0 byte from the largest magnitude's own bits (`mxfp8_scale_bytes`, the
         # GEMM epilogue's quantizer's too; row 13249).
         exponent, stored = mxfp8_scale_bytes(largest)
@@ -266,7 +378,8 @@ class MxFp8:
 
     def decoded(self, dtype=jnp.float32) -> jax.Array:
         """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. The least
-        scale byte and subnormal result bits are kept even on FTZ backends; byte 255 is NaN (OCP MX 5.4.1).
+        scale byte and subnormal result bits are kept on FTZ backends. A NaN code keeps its sign at a valid
+        scale; scale byte 255 gives a positive quiet NaN (OCP MX 5.4.1).
         """
         exponent, invalid = e8m0_exponents(self.scales)
         exponent, invalid = (jnp.repeat(x, formats_of.MXFP8.depth, axis=-1) for x in (exponent, invalid))
@@ -284,16 +397,22 @@ def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
 
 def _mxfp8_decoded(dtype, codes, exponents, invalid):
     if dtype == jnp.float64:
-        return _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid)
-    # Every nonzero finite E4M3 code first widens to a normal fp32. Only the final exponent
-    # application can enter the subnormals, so round the stored product at its destination.
-    _, sign, biased, fraction = raw_fields(codes.astype(jnp.float32))
-    held = jnp.where(biased != 0, fraction | np.uint32(1 << 23), fraction)
-    power = biased.astype(jnp.int32) - 150 + exponents
-    landing = dtype if dtype in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
-    place = power + 23 - jnp.finfo(landing).nmant
-    return rounded_binary(sign, held, power, landing, last=place,
-                          nan=invalid | (biased == 0xFF)).astype(dtype)
+        landed = _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid)
+    else:
+        # Every nonzero finite E4M3 code first widens to a normal fp32. Only the final exponent
+        # application can enter the subnormals, so round the stored product at its destination.
+        _, sign, biased, fraction = raw_fields(codes.astype(jnp.float32))
+        held = jnp.where(biased != 0, fraction | np.uint32(1 << 23), fraction)
+        power = biased.astype(jnp.int32) - 150 + exponents
+        landing = dtype if dtype in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
+        place = power + 23 - jnp.finfo(landing).nmant
+        landed = rounded_binary(sign, held, power, landing, last=place)
+
+    # Read the E4M3 sign from storage; an invalid E8M0 scale instead denotes an unsigned NaN.
+    stored = jax.lax.bitcast_convert_type(codes, jnp.uint8)
+    special = (stored & np.uint8(0x7F)) == np.uint8(0x7F)
+    negative = (stored == np.uint8(0xFF)) & ~invalid
+    return jnp.where(special | invalid, quiet_nan(negative, landed.dtype), landed).astype(dtype)
 
 
 def _mxfp8_decode_tangent(dtype, primals, tangents):
@@ -368,7 +487,11 @@ def scale_checked(scale_shape: tuple[int, ...], weights_shape: tuple[int, ...]) 
 def scale_factor(scale: jax.Array, sizes: jax.Array, count: int, weights_shape: tuple[int, ...],
                  dense: bool) -> jax.Array:
     """Broadcast a scaled packed matrix's `scale` to match `[count, width]` output rows under
-    `scale_checked`."""
+    `scale_checked`: a bank's scale one a group read at each of its group's rows by the one group-to-row
+    mapping (`templates.axes.at_rows`, placed where an Explicit axis splits the experts: train 1426's
+    review)."""
+    from dew.nn.kernels.templates import axes
+
     scale_checked(scale.shape, weights_shape)
     if scale.ndim == 0 or scale.shape == (1,) or dense:
         return scale
@@ -376,7 +499,7 @@ def scale_factor(scale: jax.Array, sizes: jax.Array, count: int, weights_shape: 
         return scale[None, :]
     if scale.shape[0] == 1:
         return scale[0]
-    return jnp.repeat(scale[:, 0, :], sizes, axis=0, total_repeat_length=count)
+    return axes.at_rows(scale[:, 0, :], (axes.GROUPS, 'columns'), sizes, count)
 
 
 def _block_values(codes: jax.Array, scales: jax.Array, block: int, dtype) -> jax.Array:
@@ -433,7 +556,12 @@ class NvFp4Block:
     @classmethod
     def of(cls, matrix: NvFp4) -> "NvFp4Block":
         """A stored NVFP4 matrix (`NvFp4`, `[depth, width]`, its codes in the packed kernel's staged order)
-        as the block-scaled products read it: `[1, width, depth]`, its depths in their own order."""
+        as the block-scaled products read it: `[1, width, depth]`, its depths in their own order, once its
+        form is this Dew's (`NvFp4.admitted`) and its tensor scale one a matrix (a block product's scalar,
+        `bits.nvfp4_given_scale`; a columned one's columns are W4A16's, `gemm.nvfp4_product`)."""
+        matrix.admitted()
+        if matrix.columned:
+            raise ValueError("a block-scaled NVFP4 product takes one tensor scale a matrix, not one a column")
         return cls(matrix.codes().T.astype(jnp.float4_e2m1fn)[None], jnp.asarray(matrix.scales)[None],
                    jnp.asarray(matrix.scale))
 
@@ -452,9 +580,13 @@ def ternary_staged_rows(depth: int) -> np.ndarray:
     return _staged_rows(depth, packed.TERNARY_GROUP, 2, packed.ternary_staged_depth, "ternary weight")
 
 
-def ternary_form_version() -> np.ndarray:
+def ternary_form_version() -> bytes:
     """8-byte digest identifying the BitNet b1.58 2-bit ternary staging layout (`TernaryWeights`)."""
     return form_version(b"ternary-b158-v1\x00".hex(), ternary_staged_rows(TERNARY_STAGE))
+
+
+TERNARY_FORM = ternary_form_version()
+"""This Dew's ternary encoding's digest (`ternary_form_version`), every `TernaryWeights`' form."""
 
 
 def ternary_packed(codes: jax.Array) -> jax.Array:
@@ -481,22 +613,22 @@ def ternary_codes(words: jax.Array, dtype=jnp.float32) -> jax.Array:
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
-class TernaryWeights:
+class TernaryWeights(_Packed):
     """BitNet b1.58 ternary weight matrix `[..., depth, width]` packed 16 2-bit codes per `uint32` word in
     staged depth order (`ternary_staged_rows`, row 1464): `words` `[..., width, depth // 16]` uint32,
-    absmean/per-column/per-group `scale` fp32, each entry zero or a finite normal (`_scale_admitted`,
-    row 13340), and `form` digest."""
+    absmean/per-column/per-group `scale` fp32, and `form` digest (`_form_field`)."""
     words: jax.Array | np.ndarray
     scale: jax.Array | np.ndarray
-    form: jax.Array | np.ndarray
+    form: bytes = _form_field(TERNARY_FORM)
     fmt: str = dataclasses.field(metadata={"static": True}, default="ternary")
+    FORM_OF: ClassVar[bytes] = TERNARY_FORM
+    FACTORY: ClassVar[str] = "TernaryWeights.of"
 
     @classmethod
     def of(cls, weights: jax.Array | np.ndarray, *,
            scale: jax.Array | np.ndarray | float | None = None) -> "TernaryWeights":
         """Quantize `weights` (`[..., depth, width]`, `depth % 256 == 0`) to BitNet b1.58 `{-1, 0, +1}`
-        under absmean `scale` (computed automatically when None, at least 1e-5) and pack into staged
-        `uint32` words; a given scale neither zero nor a finite normal refused (`_scale_admitted`)."""
+        under absmean `scale` (computed automatically when None) and pack into staged `uint32` words."""
         source = jnp.asarray(weights, jnp.float32)
         if source.ndim not in (2, 3) or source.shape[-2] % TERNARY_STAGE != 0:
             raise ValueError(
@@ -511,10 +643,7 @@ class TernaryWeights:
                 safe_peak = jnp.where(peak > 0, peak, jnp.float32(1.0))
                 absmean = peak * jnp.mean(abs_w / safe_peak, axis=(-2, -1), keepdims=(source.ndim == 3))
                 scale_arr = jnp.maximum(absmean, jnp.float32(1e-5))
-                cls._scale_admitted(scale_arr)  # a nonfinite weight's NaN or infinite absmean
         else:
-            # A given scale checked as given, before JAX stages it (a closed-over host value under `jit`).
-            cls._scale_admitted(scale)
             scale_arr = jnp.asarray(scale, jnp.float32)
         scale_checked(scale_arr.shape, source.shape)
         quantized = jnp.clip(jnp.round(source / jnp.where(scale_arr > 0, scale_arr, jnp.float32(1.0))),
@@ -523,44 +652,7 @@ class TernaryWeights:
                           jnp.where(quantized < 0, jnp.uint32(2), jnp.uint32(0)))
         staged = codes[..., ternary_staged_rows(source.shape[-2]), :]
         packed_words = ternary_packed(jnp.swapaxes(staged, -1, -2))
-        return cls(packed_words, scale_arr, ternary_form_version())
-
-    @staticmethod
-    def _scale_admitted(scale, *, agreeing: bool = True) -> None:
-        """Refuse an fp32 `scale` holding an entry neither zero nor a finite normal (a subnormal, an
-        infinity, a NaN), read on the host: its products then normal wherever their values are, as a
-        process that flushes a subnormal operand (XLA's CPU) forms them (row 13340). Each rank reads its own
-        shards; a scale spanning every process is refused on every rank where one refuses it (`agreed`:
-        each rank holds it, so each calls this), none raising alone, and one on some processes but not all
-        refused on each; read on this rank alone where its caller agrees around it (not `agreeing`). A traced
-        scale is checked where concrete."""
-        if isinstance(scale, Tracer):
-            return
-        # The processes holding it, the same set on every rank (its sharding's): several of them agree.
-        owners = ({device.process_index for device in scale.sharding.device_set}
-                  if isinstance(scale, jax.Array) else set())
-        if agreeing and 1 < len(owners) < jax.process_count():
-            raise ValueError(f"a TernaryWeights scale on {len(owners)} of {jax.process_count()} processes: "
-                             "its admission agrees across the whole pool: place it on one process or all")
-        spans = agreeing and len(owners) > 1
-        pieces = ([shard.data for shard in scale.addressable_shards] if isinstance(scale, jax.Array)
-                  else [scale])
-
-        def scanned() -> None:
-            for piece in pieces:
-                held = np.abs(np.asarray(piece, np.float32))
-                refused = ~((held == 0) | (np.isfinite(held) & (held >= np.finfo(np.float32).tiny)))
-                if refused.any():
-                    raise ValueError(f"TernaryWeights scale {held[refused].flat[0]!r} is neither zero nor a "
-                                     "finite normal fp32 (row 13340): serve these weights unpacked, or pack "
-                                     "them at a normal scale (`TernaryWeights.of`)")
-
-        if spans:
-            from dew._coordination import agreed
-
-            agreed("ternary scale", scanned)
-        else:
-            scanned()
+        return cls(packed_words, scale_arr)
 
     @property
     def dtype(self) -> jnp.dtype:
@@ -571,15 +663,10 @@ class TernaryWeights:
         *groups, width, words = self.words.shape
         return (*groups, 16 * words, width)
 
-    def checked(self, form=None) -> "TernaryWeights":
-        """Verify stored `form` version (every addressable shard; a traced one where concrete), scale shape
-        and its zero or finite normal entries (`_scale_admitted`) match this Dew's encoder. Given the
-        gathered `form` a collective restore hands it, its scale is read on this rank alone, the restore
-        agreeing on every leaf's outcome at once (`checkpoints._packed_checked`)."""
-        if not isinstance(self.form if form is None else form, Tracer):
-            _checked_form(self.form, ternary_form_version(), "TernaryWeights", "TernaryWeights.of", form=form)
+    def checked(self) -> "TernaryWeights":
+        """Itself, its form this Dew's encoder's (`_Packed.checked`) and its scale's shape its words'."""
+        super().checked()
         scale_checked(jnp.shape(self.scale), self.shape)
-        self._scale_admitted(self.scale, agreeing=form is None)
         return self
 
     def unscaled(self, dtype=jnp.bfloat16) -> jax.Array:
@@ -591,9 +678,11 @@ class TernaryWeights:
         batch = math.prod(batches)
         if batch == 0 or width == 0 or wdepth == 0:
             return jnp.zeros((*batches, depth, width), dtype)
-        inv = np.argsort(ternary_staged_rows(depth))
+        # Each matrix's codes unstaged where each group lies (`_unstaged`), as an NVFP4 matrix's are.
         flat = words.reshape(batch, width, wdepth)
-        decoded = jax.vmap(lambda w: ternary_codes(w.T, jnp.float32)[inv])(flat)
+        decoded = jax.vmap(lambda w: _unstaged(w.T, functools.partial(ternary_codes, dtype=jnp.float32),
+                                               packed.TERNARY_GROUP, 2, packed.ternary_staged_depth,
+                                               "ternary weight"))(flat)
         return decoded.reshape(*batches, depth, width).astype(dtype)
 
     def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
@@ -654,7 +743,263 @@ _decode_ternary = contracted("test_decoded_ternary_preserves_its_linear_scale_ru
                      nondiff_argnums=(0,), symbolic_zeros=True))
 
 
-PACKED_FORMATS = (NvFp4, TernaryWeights)
+def window_byte_rows(depth: int, layout: packed.WindowLayout = packed.WINDOW) -> np.ndarray:
+    """The depth each byte of a `Bf16Window`'s staged byte plane holds (`packed.WindowLayout.byte_depth`)."""
+    return _staged_rows(depth, layout.byte_block, 8, layout.byte_depth, "bfloat16 window")
+
+
+def window_nibble_rows(depth: int, layout: packed.WindowLayout = packed.WINDOW) -> np.ndarray:
+    """The depth each nibble of a `Bf16Window`'s staged offset plane holds (`WindowLayout.nibble_depth`)."""
+    return _staged_rows(depth, layout.group, 4, layout.nibble_depth, "bfloat16 window")
+
+
+def window_form_version(layout: packed.WindowLayout = packed.WINDOW) -> bytes:
+    """The 8-byte digest of the `Bf16Window` encoding at `layout`: this Dew's served layout's the digest its
+    windows have always stored (its encoder's name, `bf16-window-v2`, and both planes' staged orders), so
+    every saved window restores; another layout's folds its stored fields in too
+    (`packed.WindowLayout.fingerprint`, its meta's words among them), so its encoding reads as another's."""
+    order = np.concatenate([window_byte_rows(layout.group, layout), window_nibble_rows(layout.group, layout)])
+    if layout == packed.WINDOW:
+        return form_version(b"bf16-window-v2\x00".hex(), order)
+    return form_version(b"bf16-window-v3".hex() + layout.fingerprint().hex(), order)
+
+
+WINDOW_FORM = window_form_version()
+"""This Dew's served window encoding's digest (`window_form_version` at `packed.WINDOW`), every
+`Bf16Window`'s form."""
+
+
+def window_planes(weights: jax.Array | np.ndarray, layout: packed.WindowLayout = packed.WINDOW, *,
+                  site: str = "a matrix") -> tuple[np.ndarray, np.ndarray]:
+    """The `Bf16Window` codec's planes of `weights` (`[..., depth, width]` bfloat16, `depth` whole
+    `layout.group`s) at `layout` (this Dew's, the one served; another's a geometry's witness, which its
+    `window_weights` and its stage reader, `packed.weight_format`, are given): its words and its meta, each
+    group's base its largest normal exponent less 14; refused where a group of `site`'s holds more than
+    `layout.escapes` nonzeros below its window."""
+    source = np.asarray(weights)
+    group = layout.group
+    if source.dtype != np.dtype(jnp.bfloat16) or source.ndim not in (2, 3) or source.shape[-2] % group:
+        raise ValueError(f"a bfloat16 window encodes a 2D/3D bfloat16 matrix of whole {group}-deep "
+                         f"groups, not {site}'s {source.dtype} {source.shape}")
+    *lead, depth, width = source.shape
+    held = np.swapaxes(source.view(np.uint16).astype(np.uint32), -1, -2)
+    grouped = held.reshape(*lead, width, depth // group, group)
+    # Its exponents signed: a group whose largest is below the window's binades floors its base at 1.
+    sign, exponent, mantissa = grouped >> 15, ((grouped >> 7) & 0xFF).astype(np.int32), grouped & 0x7F
+    zero = (grouped & 0x7FFF) == 0
+    normal = exponent > 0
+    base = np.maximum(np.where(normal, exponent, 0).max(-1, keepdims=True) - (layout.binades - 1), 1)
+    window = normal & (exponent >= base)
+    escape = ~zero & ~window
+    count = escape.sum(-1)
+    if (count > layout.escapes).any():
+        column, at = np.argwhere(count > layout.escapes)[0][-2:]
+        raise ValueError(f"{site}'s column {column}, depths {at * group} to {(at + 1) * group}, holds "
+                         f"{count.max()} weights below its window of {layout.binades} binades, past "
+                         f"the {layout.escapes} exact escapes a group stores: serve it as its bfloat16 "
+                         "weights")
+    slot = np.cumsum(escape, axis=-1) * escape
+    byte = np.where(escape, slot, (sign << 7) | np.where(window, mantissa, 0))
+    offset = np.where(window, exponent - base + 1, 0)
+    table = np.zeros((*grouped.shape[:-1], layout.escapes), np.uint32)
+    found = np.nonzero(escape)
+    table[(*found[:-1], slot[found] - 1)] = grouped[found]
+    # Each meta word where the layout places it: the base, the escapes two a word, the rest zero.
+    meta = np.zeros((*grouped.shape[:-1], layout.meta_words), np.uint32)
+    meta[..., layout.base_word] = base[..., 0]
+    for pair, word in enumerate(layout.escape_words):
+        meta[..., word] = table[..., 2 * pair] | table[..., 2 * pair + 1] << 16
+    bytes_ = byte.reshape(*lead, width, depth)[..., window_byte_rows(depth, layout)]
+    nibbles = offset.reshape(*lead, width, depth)[..., window_nibble_rows(depth, layout)]
+    low = (bytes_.reshape(*lead, width, depth // 4, 4) << (8 * np.arange(4, dtype=np.uint32))).sum(
+        -1, dtype=np.uint32)
+    offsets = (nibbles.reshape(*lead, width, depth // 8, 8) << (4 * np.arange(8, dtype=np.uint32))).sum(
+        -1, dtype=np.uint32)
+    groups = depth // group
+    words = np.concatenate([low.reshape(*lead, width, groups, layout.byte_words),
+                            offsets.reshape(*lead, width, groups, layout.words - layout.byte_words)],
+                           axis=-1)
+    return (words.reshape(*lead, width, groups * layout.words),
+            meta.reshape(*lead, width, groups * layout.meta_words))
+
+
+def window_weights(words, meta, dtype=jnp.bfloat16,
+                   layout: packed.WindowLayout = packed.WINDOW) -> jax.Array:
+    """The `Bf16Window` codec's matrix `[..., depth, width]` in `dtype` from its planes at `layout`
+    (`window_planes`'), each weight its stored bits again, a bit operation a weight, traced or not, each
+    plane's words unpacked into its depths' order by shifts and reshapes alone (`WindowLayout.unpacked`).
+    It reads no index: a gather by the planes' staged orders, the decode before it, read an index a weight
+    beside two uint32 planes the matrix's size, and took an A100 0.75 ms for Qwen3-4B's gate and up
+    projections a call where their bfloat16 product took 0.078 (M-NG-49-a100's window-xla arm, row 13647;
+    M-NG-59 times this one)."""
+    words, meta = (jnp.asarray(plane, jnp.uint32) for plane in (words, meta))
+    *lead, width, count = words.shape
+    groups = count // layout.words
+    grouped_shape = (*lead, width, groups)
+    grouped = words.reshape(*grouped_shape, layout.words)
+    byte = layout.unpacked(grouped[..., :layout.byte_words], 8)
+    offset = layout.unpacked(grouped[..., layout.byte_words:], 4)
+    words4 = meta.reshape(*grouped_shape, layout.meta_words)
+    held = window_bits(byte, offset, words4[..., layout.base_word, None],
+                       tuple(words4[..., word, None] for word in layout.escape_words))
+    stored = held.astype(jnp.uint16).reshape(*lead, width, groups * layout.group)
+    values = jax.lax.bitcast_convert_type(stored, jnp.bfloat16)
+    return jnp.swapaxes(values, -1, -2).astype(dtype)
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class Bf16Window(_Packed):
+    """A frozen bfloat16 matrix `[..., depth, width]` stored lossless in 13 bits a weight (row 5387): each
+    column's `packed.WINDOW.group` depths share a base exponent `b`, each weight its sign, its 7 mantissa bits
+    and a 4-bit offset `1..15` of its exponent from `b - 1`; offset 0 is a signed zero where its mantissa bits
+    are, else the index `1..4` of the group's exact escape (`WindowLayout.escapes`: a nonzero below the
+    window). Its geometry is `packed.WINDOW`'s alone (`packed.WindowLayout`, row 13707). K-major, each group's
+    48 words a column in the order a stage decodes them a lane at a time (`words`, `[..., width, 3 * depth //
+    8]` uint32): its bytes (sign and mantissa, or an escape's index), 32 words in two 64-deep blocks of 16
+    (`WindowLayout.byte_depth`), then its nibbles, 16 words (`WindowLayout.nibble_depth`); `meta` each group's
+    four words `[..., width, depth // 32]` uint32 (its base, its escapes' bits two a word, a zero word);
+    `form` its encoder's digest (`_form_field`). Decoded, every weight is its bits again, signed zeros,
+    subnormals, infinities and NaNs among them (`decoded`, `window_bits`)."""
+
+    words: jax.Array | np.ndarray
+    meta: jax.Array | np.ndarray
+    form: bytes = _form_field(WINDOW_FORM)
+    fmt: str = dataclasses.field(metadata={"static": True}, default="window")
+    FORM_OF: ClassVar[bytes] = WINDOW_FORM
+    FACTORY: ClassVar[str] = "Bf16Window.of"
+
+    @classmethod
+    def of(cls, weights: jax.Array | np.ndarray, *, site: str = "a matrix") -> "Bf16Window":
+        """`weights` (`[..., depth, width]` bfloat16, `depth` whole `packed.WINDOW.group`s) encoded on the
+        host at this Dew's layout (`window_planes`), each group's base its largest normal exponent less 14;
+        refused where a group of `site`'s holds more than `WindowLayout.escapes` nonzeros below its window (a
+        heavy tail no window of 15 binades holds), its weights then served as they are."""
+        return cls(*window_planes(weights, site=site))
+
+    @property
+    def dtype(self) -> jnp.dtype:
+        return jnp.dtype(jnp.bfloat16)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        *lead, width, words = jnp.shape(self.words)
+        return (*lead, words // packed.WINDOW.words * packed.WINDOW.group, width)
+
+    @property
+    def meta_halves(self) -> jax.Array:
+        """Its meta words as their 16-bit halves, low half first (`[..., width, depth // 16]` uint16: a
+        group's base, a zero, its four escapes' bits and two zeros), the stream a stage decode reads beside
+        its words, a 256-deep step's a 32-byte row (`packed.weight_format('window')`)."""
+        meta = jnp.asarray(self.meta, jnp.uint32)
+        halves = jnp.stack([meta & 0xFFFF, meta >> 16], axis=-1).astype(jnp.uint16)
+        return halves.reshape(*meta.shape[:-1], 2 * meta.shape[-1])
+
+
+    def decoded(self, dtype=jnp.bfloat16) -> jax.Array:
+        """The matrix `[..., depth, width]` in `dtype`, each weight its stored bits again (a bit operation a
+        weight, traced or not, `window_weights`): its base and offset's exponent beside its sign and
+        mantissa, a signed zero, or its group's escape."""
+        return window_weights(self.words, self.meta, dtype)
+
+
+def window_bits(byte: jax.Array, offset: jax.Array, base: jax.Array, escape_words: tuple) -> jax.Array:
+    """Each `Bf16Window` weight's bfloat16 bits (a uint32's low 16 bits, its high half unread) from its
+    stored byte (sign and mantissa, or an escape's index), its 4-bit offset, its group's base and its group's
+    two escape words (`WindowLayout.escape_words`: escapes one to four, two a word, low half first; each
+    broadcast against the weights): the one decode a matrix decoded whole (`Bf16Window.decoded`) and a
+    stage decoded a lane at a time (`packed`'s window lanes) read, in integer operations alone (escape `i`
+    its word's half by a select and a shift, no gather)."""
+    mantissa, signed = byte & 0x7F, (byte & 0x80) << 8
+    coded = signed | ((base + offset - 1) << 7) | mantissa
+    low, high = escape_words
+    escaped = jnp.where(mantissa <= 2, low, high) >> (((mantissa - 1) & 1) << 4)
+    return jnp.where(offset > 0, coded, jnp.where(mantissa > 0, escaped, signed))
+
+
+PACKED_FORMATS = (NvFp4, TernaryWeights, Bf16Window)
 """The packed matrices a variables tree holds in its `QUANTIZATION` collection, a layer's served as its
-codes (`dense.packed_matrix`), each stating its encoder's `form` its `checked` verifies on restore
-(`checkpoints._packed_checked`)."""
+codes (`dense.packed_matrix`), each stating its encoder's `form`, which its products check (`checked`), and
+a checkpoint holding it as its record (`stored`), the digest beside its words that a restore checks
+(`restored`)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Record:
+    """A packed matrix type's checkpoint record (`stored`) and the one split of its fields both directions
+    read: its data fields (`leaves`, the matrix's array leaves) and its static ones but its digest
+    (`static`). The record type holds the leaves, then the digest `form` a leaf, then the static fields as
+    its structure, keyed and ordered as the matrix type registered them while its digest was a leaf (before
+    row 13700): every checkpoint, an earlier Dew's too, holds the same leaves at the same paths, and a
+    collection's integrity digest reads the same."""
+
+    type: type
+    leaves: tuple[str, ...]
+    static: tuple[str, ...]
+
+    @classmethod
+    def of(cls, matrix_type) -> "_Record":
+        fields = dataclasses.fields(matrix_type)
+        leaves = tuple(field.name for field in fields if not field.metadata.get("static"))
+        static = tuple(field.name for field in fields
+                       if field.metadata.get("static") and field.name != "form")
+        record = dataclasses.make_dataclass(
+            f"Stored{matrix_type.__name__}",
+            [*((name, object) for name in leaves), ("form", object),
+             *((name, object, dataclasses.field(metadata={"static": True})) for name in static)], frozen=True)
+        return cls(jax.tree_util.register_dataclass(record), leaves, static)
+
+
+RECORDS = {cls: _Record.of(cls) for cls in PACKED_FORMATS}
+"""Each packed matrix type's checkpoint record (`_Record`), by the type."""
+
+RECORD_TYPES = tuple(record.type for record in RECORDS.values())
+"""Every packed matrix's checkpoint record type (`RECORDS`), a node of a tree a checkpoint holds."""
+
+
+def record_of(matrix, form):
+    """Packed `matrix`'s record (`RECORDS`) holding `form` as its digest leaf (an array, or a restore's asked
+    one), `matrix`'s other leaves and static fields its own (`matrix` a restore's template too)."""
+    record = RECORDS[type(matrix)]
+    held = {name: getattr(matrix, name) for name in (*record.leaves, *record.static)}
+    return record.type(**held, form=form)
+
+
+def digest_placement(words) -> jax.sharding.Sharding | None:
+    """Where a packed matrix's digest leaf lies beside its `words` (an array, or a restore's asked one): whole
+    on every device of their mesh where a mesh places them, on their device where one holds them, on this
+    process's first device where none places them; None for host words, whose digest stays on the host."""
+    placed = getattr(words, "sharding", None)
+    if isinstance(placed, jax.sharding.NamedSharding):
+        return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(),
+                                          memory_kind=placed.memory_kind)
+    if placed is not None:
+        return placed if isinstance(placed, jax.sharding.SingleDeviceSharding) else None
+    return jax.sharding.SingleDeviceSharding(jax.local_devices()[0]) if isinstance(
+        words, jax.ShapeDtypeStruct) else None
+
+
+def stored(matrix):
+    """The record a checkpoint holds of packed `matrix` (`record_of`): its form's bytes its digest leaf, a
+    uint8 array placed beside its words (`digest_placement`; a checkpoint's local tier writes device arrays
+    alone)."""
+    digest = np.frombuffer(matrix.form, np.uint8).copy()
+    placed = digest_placement(matrix.words)
+    if isinstance(placed, jax.sharding.NamedSharding):
+        digest = jax.make_array_from_callback(digest.shape, placed, lambda index: digest[index],
+                                              dtype=np.uint8)
+    elif placed is not None:
+        digest = jax.device_put(digest, placed)
+    return record_of(matrix, digest)
+
+
+def restored(template, record):
+    """The packed matrix of `template`'s type and static fields a checkpoint's `record` (`stored`'s, read
+    back) holds: refused where a row of its digest this process holds (an earlier Dew's stack, a row a
+    layer; none where its words lie on other processes' devices alone) is not this Dew's form, or the matrix
+    fails its own check (`checked`), before any product reads its words."""
+    name = type(template).__name__
+    if found := _digests(record.form, len(template.form)):
+        _checked_form(found, template.FORM_OF, name, template.FACTORY)
+    leaves = {name: getattr(record, name) for name in RECORDS[type(template)].leaves}
+    return dataclasses.replace(template, **leaves).checked()

@@ -209,6 +209,73 @@ def test_raw_images_are_processed_as_transformers_inkling2_processor_processes_t
                                           err_msg=f'{type(given).__name__} {name}')
 
 
+def _media_reader(tmp_path):
+    """The public processor of a bundle with a tokenizer and Inkling 2's processor, and its read of one
+    image (each conditioning field as an array), with a transparent RGBA image `[16, 24]` it reads."""
+    directory = _bundle_with_tokenizer(tmp_path)
+    (directory / 'processor_config.json').write_text('{"processor_class": "Inkling2Processor"}')
+    loaded = Pretrained.load(directory, dtype='float32')
+    rgba = np.zeros((16, 24, 4), np.uint8)
+    rgba[4:12, 8:16] = (200, 30, 90, 255)
+
+    def read(given):
+        return {name: np.asarray(value) for name, value in
+                loaded.processor('w1 <|image|> w2', images=[given]).conditioning.items()}
+    return loaded, rgba, read
+
+
+def test_an_image_a_url_names_reads_as_its_file_does(tmp_path):
+    """A transparent PNG served over HTTP reads, through the public processor, as its file's path does
+    (Inkling 2's alpha rule on the image as served, `bounded_read` its fetch, row 13348); a URL its server
+    answers 404 and a redirect off HTTP (to FTP, which a read could not hold to its deadline) are each
+    refused by name, and so is a body past the cap a read holds it to (`opened`'s `url_bytes`)."""
+    import http.server
+    import threading
+
+    from PIL import Image
+
+    from dew.interop.inkling_media import opened
+
+    _, rgba, read = _media_reader(tmp_path)
+    served = tmp_path / 'served'
+    served.mkdir()
+    Image.fromarray(rgba).save(served / 'transparent.png')
+
+    class Served(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(served), **kwargs)
+
+        def do_GET(self):
+            if self.path == '/elsewhere.png':
+                self.send_response(302)
+                self.send_header('Location', 'ftp://127.0.0.1/transparent.png')
+                self.end_headers()
+                return
+            super().do_GET()
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Served)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f'http://127.0.0.1:{server.server_address[1]}'
+        fetched, stored = read(f'{url}/transparent.png'), read(served / 'transparent.png')
+        for field, value in fetched.items():
+            np.testing.assert_array_equal(value, stored[field], err_msg=field)
+        for refused, named in (('missing.png', 'HTTP 404'), ('elsewhere.png', 'HTTP 302')):
+            with pytest.raises(ValueError) as refusal:
+                read(f'{url}/{refused}')
+            assert named in str(refusal.value), refusal.value
+        size = (served / 'transparent.png').stat().st_size
+        assert opened(f'{url}/transparent.png', url_bytes=size).size == (24, 16)
+        with pytest.raises(ValueError) as refusal:
+            opened(f'{url}/transparent.png', url_bytes=size - 1)
+        assert f'past {size - 1} bytes' in str(refusal.value), refusal.value
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def test_a_transparent_or_turned_image_reads_alike_however_it_is_given(tmp_path):
     """An RGBA PNG's transparent pixels take the checkerboard's shades (Inkling 2's alpha rule), and a JPEG
     turned by its EXIF orientation reads upright, whether the image is given through the public processor
@@ -222,11 +289,7 @@ def test_a_transparent_or_turned_image_reads_alike_however_it_is_given(tmp_path)
 
     from dew.interop.inkling_media import InklingProcessor
 
-    directory = _bundle_with_tokenizer(tmp_path)
-    (directory / 'processor_config.json').write_text('{"processor_class": "Inkling2Processor"}')
-    loaded = Pretrained.load(directory, dtype='float32')
-    rgba = np.zeros((16, 24, 4), np.uint8)
-    rgba[4:12, 8:16] = (200, 30, 90, 255)
+    loaded, rgba, read = _media_reader(tmp_path)
     transparent = tmp_path / 'transparent.png'
     Image.fromarray(rgba).save(transparent)
     turned = tmp_path / 'turned.jpg'
@@ -234,10 +297,6 @@ def test_a_transparent_or_turned_image_reads_alike_however_it_is_given(tmp_path)
     exif[0x0112] = 6  # Orientation: the stored image turned a quarter, read upright.
     drawn = np.random.default_rng(13341).integers(0, 256, (16, 40, 3), np.uint8)
     Image.fromarray(drawn).save(turned, exif=exif)
-
-    def read(given):
-        return {name: np.asarray(value) for name, value in
-                loaded.processor('w1 <|image|> w2', images=[given]).conditioning.items()}
 
     for stored, kind in ((transparent, 'png'), (turned, 'jpeg')):
         encoded = stored.read_bytes()
@@ -268,3 +327,91 @@ def test_a_transparent_or_turned_image_reads_alike_however_it_is_given(tmp_path)
     media.tokenizer.padding_side = 'middle'
     with pytest.raises(ValueError):
         loaded.processor('w1 <|image|>', images=[rgba])
+
+
+def test_a_saved_bundle_writes_back_each_spelling_its_source_stores(tmp_path):
+    """A save of the bundle, its language model written back through Inkling 2's `unprepare` (row 13561),
+    writes every tensor the source stores under each name it stores it, an alias of its head (`model.`
+    taken off, one tensor to the wrapper's reading) among them, and loads back as the variables
+    it was saved from, bit for bit."""
+    import shutil
+
+    from flax.traverse_util import flatten_dict
+    from safetensors.numpy import load_file, save_file
+
+    directory = tmp_path / 'source'
+    shutil.copytree(BUNDLE, directory)
+    stored = load_file(directory / 'model.safetensors')
+    head = 'model.llm.unembed.weight'
+    alias = head.removeprefix('model.')
+    # The position table spelled twice beside one class position, which its read joins into it.
+    table = 'model.visual.backbone.embeddings.position_embedding'
+    aliases = {alias: stored[head], table.removeprefix('model.'): stored[table]}
+    save_file({**stored, **aliases}, directory / 'model.safetensors')
+    loaded = Pretrained.load(directory, dtype='float32')
+    loaded.save(tmp_path / 'saved')
+    written = {name: value for file in (tmp_path / 'saved').glob('*.safetensors') for name, value in
+               load_file(file).items()}
+    source = {**stored, **aliases}
+    assert sorted(written) == sorted(source)
+    for name, tensor in source.items():
+        assert (written[name].dtype, written[name].tobytes()) == (tensor.dtype, tensor.tobytes()), name
+    reloaded = flatten_dict(Pretrained.load(tmp_path / 'saved', dtype='float32').variables)
+    held = flatten_dict(loaded.variables)
+    assert sorted(reloaded) == sorted(held)
+    for path, value in held.items():
+        np.testing.assert_array_equal(np.asarray(reloaded[path]), np.asarray(value), err_msg=str(path))
+
+
+def test_a_bundle_whose_tower_computes_otherwise_is_refused_its_save():
+    """A save writes the bundle's vision_config as published, so a loaded bundle whose tower runs at another
+    norm epsilon than its config states is refused before a tensor is written (row 13561; review)."""
+    import dataclasses
+
+    from dew.interop.decoder_parts import ExportRefused
+
+    loaded = Pretrained.load(BUNDLE, dtype='float32')
+    vision = dataclasses.replace(loaded.model.vision, layer_norm_eps=2 * loaded.model.vision.layer_norm_eps)
+    with pytest.raises(ExportRefused):
+        dataclasses.replace(loaded, model=loaded.model.clone(vision=vision)).export()
+
+
+def test_a_bundle_whose_published_config_was_edited_since_its_load_is_refused_its_save(tmp_path):
+    """A save validates the config it publishes: a loaded bundle whose vision config's norm epsilon was
+    edited after its load, which the model it would write does not compute, is refused before a tensor is
+    written, as is one whose text config's residual normalization was (train 1366's review F2)."""
+    import dataclasses
+
+    from dew.interop.decoder_parts import ExportRefused
+
+    loaded = Pretrained.load(BUNDLE, dtype='float32')
+    for section, field in (('vision_config', 'layer_norm_eps'), ('text_config', 'attn_res_normalize_values')):
+        value = loaded.config[section][field]
+        changed = (not value) if isinstance(value, bool) else 2 * value
+        edited = dataclasses.replace(loaded, config={**loaded.config,
+                                                     section: {**loaded.config[section], field: changed}})
+        with pytest.raises(ExportRefused):
+            edited.save(tmp_path / field)
+        assert not any((tmp_path / field).glob('*.safetensors')), field
+
+
+def test_a_bundles_language_model_saved_alone_refuses_an_edited_towers_section(tmp_path):
+    """A bundle loaded for its language model alone (`text_only`) retains its towers' tensors unread and
+    writes back the config that names them, so a save whose config's vision section was edited since its
+    load is refused before a tensor is written: no model computes the tower to check it (train 1370's
+    review F1); one as loaded saves."""
+    import dataclasses
+
+    from dew.interop.decoder_parts import ExportRefused
+
+    loaded = Pretrained.load(BUNDLE, dtype='float32', text_only=True)
+    loaded.save(tmp_path / 'as-loaded')
+    vision = loaded.config['vision_config']
+    edited = dataclasses.replace(loaded, config={
+        **loaded.config, 'vision_config': {**vision, 'layer_norm_eps': 2 * vision['layer_norm_eps']}})
+    with pytest.raises(ExportRefused):
+        edited.save(tmp_path / 'edited')
+    # Edited in place, the section the load's snapshot holds stays as loaded.
+    vision['layer_norm_eps'] = 2 * vision['layer_norm_eps']
+    with pytest.raises(ExportRefused):
+        loaded.save(tmp_path / 'edited-in-place')

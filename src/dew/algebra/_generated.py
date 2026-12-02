@@ -1,8 +1,14 @@
 """Case keys and dispatch for checked-in generated modules, without loading the dev-time registry."""
 
-from collections.abc import Callable, Sequence
+import dataclasses
+from collections.abc import Callable, Mapping, Sequence
+from types import ModuleType
 
+import jax
 import jax.numpy as jnp
+from jax.core import ShapedArray
+
+from dew.nn.derivatives import Protected, contracted, declared_tangent
 
 
 def case_of(operands: Sequence) -> tuple:
@@ -10,8 +16,86 @@ def case_of(operands: Sequence) -> tuple:
     return tuple((tuple(value.shape), jnp.dtype(value.dtype).name) for value in operands)
 
 
-def call(forms: dict[tuple, Callable[..., tuple]], operands: tuple, policy: str, target: str, *,
-         single: bool):
-    """Run only the checked form for the exact policy, target, shape and dtype key."""
-    outputs = forms[policy, target, case_of(operands)](*operands)
-    return outputs[0] if single else outputs
+def refused(operands: Sequence) -> str | None:
+    """Why `operands` are not the generated ABI, strongly typed unplaced arrays alone: a Python number, a
+    weakly typed value or a placed one keys no case as the written math reads it. None where they are."""
+    for operand in operands:
+        if not (hasattr(operand, "shape") and hasattr(operand, "dtype")):
+            return f"an operand of type {type(operand).__name__}, not an array"
+        aval = jax.typeof(operand)
+        if not isinstance(aval, ShapedArray) or aval.weak_type or not aval.sharding.mesh.empty:
+            return f"an operand {aval}, not a strongly typed unplaced array"
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class Forms:
+    """A generated function's checked forms by policy, target and case, and its return convention: one value
+    (`single`, its forms' one-element tuples unwrapped) or its forms' tuple."""
+
+    single: bool
+    cases: Mapping[tuple, Callable[..., tuple]]
+
+
+def table_name(name: str) -> str:
+    """The name of a generated module's table of `name`'s forms (`Forms`)."""
+    return f"_{name}_forms"
+
+
+def table(module: ModuleType, name: str) -> Forms:
+    """The generated `module`'s table of `name`'s forms; one it lacks raises (the module is stale: generate
+    it again)."""
+    return getattr(module, table_name(name))
+
+
+def found(forms: Forms, operands: Sequence, policy: str, target: str) -> Callable[..., tuple] | None:
+    """The checked form for `operands`' exact policy, target, shape and dtype key, one lookup; None for
+    operands of no generated ABI (`refused`) or a case the table does not hold."""
+    if refused(operands) is not None:
+        return None
+    return forms.cases.get((policy, target, case_of(operands)))
+
+
+def call(forms: Forms, operands: tuple, policy: str, target: str):
+    """Run only the checked form for the exact policy, target, shape and dtype key, as its function
+    returns."""
+    outputs = forms.cases[policy, target, case_of(operands)](*operands)
+    return outputs[0] if forms.single else outputs
+
+
+def _added_words(left, right):
+    """A rounded sum and its separate residual, whether its operands already hold low words or not."""
+    from dew.nn import precision
+
+    if isinstance(left, tuple):
+        return precision.compensated_add(left, right)
+    return precision.two_sum(left, right)
+
+
+def _added_words_jvp(primals, tangents):
+    words = added_words(*primals)
+    left, right = tangents
+    if isinstance(left, tuple):
+        left, right = left[0], right[0]
+    # The residual restores a primal rounding. Its low word is not another path for a cotangent.
+    return words, (left + right, jnp.zeros_like(words[1]))
+
+
+def _multiplied_words(left, right):
+    """A product's rounded value and its separate residual; its split is private to the forward."""
+    from dew.nn import precision
+
+    return precision.two_product(left, right, bit_split=True)
+
+
+def _multiplied_words_jvp(primals, tangents):
+    left, right = primals
+    dleft, dright = tangents
+    words = multiplied_words(left, right)
+    return words, (dleft * right + left * dright, jnp.zeros_like(words[1]))
+
+
+added_words = contracted("test_generated_compensated_words_hold_every_order")(
+    declared_tangent(Protected(), _added_words, _added_words_jvp))
+multiplied_words = contracted("test_generated_compensated_words_hold_every_order")(
+    declared_tangent(Protected(), _multiplied_words, _multiplied_words_jvp))

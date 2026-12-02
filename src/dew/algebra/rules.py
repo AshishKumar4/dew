@@ -352,9 +352,8 @@ class Rules:
     (`register`); a derivation's own set (`derive.DECOUPLED`, `carry.CARRIED`), whose rules read its readings
     and never run among the registry's, is qualified by its derivation's tests."""
     dev: bool = False
-    """Whether it runs at dev time alone, where each candidate's error is measured before it is taken
-    (`dew.algebra.error.choose`): a set whose forms are chosen for their accuracy, at a cost the program pass
-    would never pay."""
+    """Whether default compile-time rewriting excludes the set. `enabling_dev` can opt into
+    cost-qualified sets; bounded sets require dev-time candidate error measurement."""
     aid: bool = False
     """Whether the set only aids the others' saturation and changes no program on its own (commutativity,
     whose operand orders XLA's HloCSE reads alike): a pass whose admitted sets are all aids does not run
@@ -365,7 +364,9 @@ class Rules:
     def declared(cls, name: str, rounding: Literal["exact", "reorders", "bounded"],
                  families: tuple[RuleFamily, ...], receipt: str, *, dev: bool = False,
                  aid: bool = False) -> Rules:
-        """A set whose ruleset is its `families`' rules, every one of them declared with its instance."""
+        """A set whose ruleset is its `families`' rules, every one of them declared with its instance. A
+        set is immutable once built: changing its egglog ruleset in place is unsupported, as monkeypatching
+        is (a stored derivation keys on its name, `sourced`); a set of other rules is another set."""
         made = ruleset(*(each for family in families for each in family.rules), name=name)
         return cls(name, rounding, made, receipt, families, dev=dev, aid=aid)
 
@@ -454,9 +455,6 @@ bounded form where the total is at least one: under a total below one `exp(x - m
 normal range where the folded exponent does not (at `x - m = -95` and `t = exp(-10)` the fold gives 1.2e-37
 and the quotient a flushed zero), which a declaration of such totals measures at dev time (§1.5) and
 refuses."""
-_POSITIVE = Drawn(((64, 1024), ()), scale=lambda rng, shape, drawn: (
-    rng.standard_normal(shape) * 10.0 ** rng.uniform(-3, 3, shape) if shape
-    else np.exp(rng.standard_normal(shape))))
 _ROW_SCALED = Drawn(((64, 1024), (64,), (64, 1024)))
 
 
@@ -641,35 +639,29 @@ def _reuse() -> tuple[RuleFamily, ...]:
     above the narrowest float's least normal power, so no flushing lane reads it as zero), and either the
     divisor is at least 1 (`floor >= 0`, so `0 < |1/y| <= 1` can never overflow any finite dividend `a`) or
     the dividend's bound with the reciprocal's stays under the reach."""
-    a, u, w, v, one, t, r = vars_("a u w v one t r", Term)
-    axes, extent = vars_("axes extent", Vec[i64])
-    divided, inverted, rooted, reciprocal, multiplied, made, laid, inv = vars_(
-        "divided inverted rooted reciprocal multiplied made laid inv", i64)
+    a, y, v, one, t, r = vars_("a y v one t r", Term)
+    extent = var("extent", Vec[i64])
+    divided, inverted, rooted, reciprocal, multiplied, laid, inv = vars_(
+        "divided inverted rooted reciprocal multiplied laid inv", i64)
     floor, bound, held, reached, lowest = vars_("floor bound held reached lowest", i64)
     common = (eq(reached).to(reach()), eq(lowest).to(least()), eq(multiplied).to(stock("mul")),
               plain(divided), eq(shape(a)).to(shape(t)))
     # A divisor's reciprocal is a normal finite float (above least normal and under reach).
     normal = (i64(0) - floor <= reached, lowest <= i64(0) - bound - 1)
-    reciprocals = []
-    makers = (u.binary("max", w, made), u.binary("add", w, made), u.reduce("sum", axes, made),
-              u.clamp(w, v))
+    # Range facts, not the divisor's producer, admit reciprocal reuse.
+    divisor = (eq(floor).to(log2_floor(y)), eq(bound).to(log2_bound(y)))
+    held_forms = ((eq(r).to(one.binary("div", y, inverted)), unit(one), plain(inverted)),
+                  (eq(inv).to(stock("reciprocal")), eq(r).to(y.unary("integer_pow", inv))))
     r_laid = r.shaped("broadcast_in_dim", laid)
-    for y in makers:
-        held_forms = ((eq(r).to(one.binary("div", y, inverted)), unit(one), plain(inverted)),
-                      (eq(inv).to(stock("reciprocal")), eq(r).to(y.unary("integer_pow", inv))))
-        for observed in held_forms:
-            for dividend_guard in ((eq(held).to(log2_bound(a)), held - floor <= reached), (i64(0) <= floor,)):
-                divisor = (eq(floor).to(log2_floor(y)), eq(bound).to(log2_bound(y)))
-                reciprocals += [
-                    rule(eq(t).to(a.binary("div", y, divided)), *observed, eq(shape(r)).to(shape(t)),
-                         *divisor, *common, *normal, *dividend_guard).then(
-                        union(t).with_(a.binary("mul", r, multiplied))),
-                    rule(eq(t).to(a.binary("div", y.shaped("broadcast_in_dim", laid), divided)),
-                         *observed, eq(shape(r)).to(shape(y)),
-                         eq(extent).to(shape(y.shaped("broadcast_in_dim", laid))),
-                         *divisor, *common, *normal, *dividend_guard).then(
-                        union(t).with_(a.binary("mul", r_laid, multiplied)), set_(shape(r_laid)).to(extent)),
-                ]
+    dividend = ((eq(held).to(log2_bound(a)), held - floor <= reached), (i64(0) <= floor,))
+    reciprocals = tuple(rewritten for observed in held_forms for guarded in dividend for rewritten in (
+        rule(eq(t).to(a.binary("div", y, divided)), *observed, eq(shape(r)).to(shape(t)),
+             *divisor, *common, *normal, *guarded).then(union(t).with_(a.binary("mul", r, multiplied))),
+        rule(eq(t).to(a.binary("div", y.shaped("broadcast_in_dim", laid), divided)),
+             *observed, eq(shape(r)).to(shape(y)), eq(extent).to(shape(y.shaped("broadcast_in_dim", laid))),
+             *divisor, *common, *normal, *guarded).then(
+            union(t).with_(a.binary("mul", r_laid, multiplied)), set_(shape(r_laid)).to(extent)),
+    ))
     inv_v = v.unary("integer_pow", inv)
     inv_laid = inv_v.shaped("broadcast_in_dim", laid)
     hoisted_reciprocals = [
@@ -680,7 +672,7 @@ def _reuse() -> tuple[RuleFamily, ...]:
             *dividend_guard).then(
             union(t).with_(a.binary("mul", inv_laid, multiplied)),
             set_(shape(inv_laid)).to(extent))
-        for dividend_guard in ((eq(held).to(log2_bound(a)), held - floor <= reached), (i64(0) <= floor,))
+        for dividend_guard in dividend
     ]
     rsq = v.unary("rsqrt", reciprocal)
     rsq_laid = rsq.shaped("broadcast_in_dim", laid)
@@ -709,7 +701,7 @@ def _reuse() -> tuple[RuleFamily, ...]:
                 union(t).with_(a.binary("mul", rsq_laid, multiplied)), set_(shape(rsq_laid)).to(extent)),
         ]
     return (
-        RuleFamily("a quotient by a value whose reciprocal the program holds", tuple(reciprocals),
+        RuleFamily("a quotient by a value whose reciprocal the program holds", reciprocals,
                    (lambda a, y: a / jnp.maximum(y, 1e-3), lambda a, y: a * (1 / jnp.maximum(y, 1e-3)),
                     _FLOORED)),
         RuleFamily("a quotient by a broadcast divisor hoisted to a reciprocal product",
@@ -720,11 +712,9 @@ def _reuse() -> tuple[RuleFamily, ...]:
 
 
 def _linear() -> tuple[RuleFamily, ...]:
-    """Distributivity over operands of one shape, a positive scalar's scale out of a maximum or minimum
-    (the same element wins, with its original rounding), and two matrix products sharing an operand as
-    one product with the others summed. A scalar stays on its original side of a contraction: a power
-    of two can flush an operand or product even when the final written result is normal (row 13162).
-    A value a
+    """Distributivity over operands of one shape, and two matrix products sharing an operand as one
+    product with the others summed. A scalar stays on its original side of a contraction: a power of two
+    can flush an operand or product even when the final written result is normal (row 13162). A value a
     broadcast lays along every axis but a sum's taken out of the sum where the other factor has the product's
     shape (the broadcast's extent along the axis the product's or 1, as an elementwise product broadcasts a
     unit axis), and a matrix product of an operand scaled along its kept axis (a dequant's row or column
@@ -777,35 +767,7 @@ def _linear() -> tuple[RuleFamily, ...]:
         union(t).with_(a.binary("mul", sum_of, multiplied)), *made(sum_of, power + length),
         *made(a.binary("mul", sum_of, multiplied), scaled)),),
         (lambda x, s: jnp.sum(s[:, None] * x, -1), lambda x, s: s * jnp.sum(x, -1), _SCALED)))
-    return (*families, *_extrema(), *_scale_lifts())
-
-
-def _extrema() -> tuple[RuleFamily, ...]:
-    """A positive scalar's scale out of a maximum and a minimum (`_linear`'s)."""
-    x, a, t = vars_("x a t", Term)
-    axes = var("axes", Vec[i64])
-    laid, multiplied, summed = vars_("laid multiplied summed", i64)
-    scalar = Vec[i64].empty()
-    families = []
-    # A positive scale out of a maximum or a minimum: the scaled elements' order is the elements', so the
-    # reduced element is one, its one rounding of `c x` the result's; a scale broadcast to the operand's
-    # shape (a scalar's) leaves the reduced value's as a scalar's.
-    for reduced, extremum, named in (("max", jnp.max, "maximum"), ("min", jnp.min, "minimum")):
-        out_of = []
-        for scaled in (lambda c: x.binary("mul", c, multiplied), lambda c: c.binary("mul", x, multiplied)):
-            out_of += [
-                rule(eq(t).to(scaled(a).reduce(reduced, axes, summed)), positive_scale(a), plain(multiplied),
-                     eq(shape(a)).to(scalar)).then(
-                    union(t).with_(x.reduce(reduced, axes, summed).binary("mul", a, multiplied))),
-                rule(eq(t).to(scaled(a.shaped("broadcast_in_dim", laid)).reduce(reduced, axes, summed)),
-                     positive_scale(a), plain(multiplied), eq(shape(a)).to(scalar),
-                     eq(shape(x)).to(shape(a.shaped("broadcast_in_dim", laid)))).then(
-                    union(t).with_(x.reduce(reduced, axes, summed).binary("mul", a, multiplied))),
-            ]
-        families.append(RuleFamily(f"a positive scale out of a {named}", tuple(out_of), (
-            lambda x, c, extremum=extremum: extremum(x * c, -1),
-            lambda x, c, extremum=extremum: extremum(x, -1) * c, _POSITIVE)))
-    return tuple(families)
+    return (*families, *_scale_lifts())
 
 
 def _scale_lifts() -> tuple[RuleFamily, ...]:
@@ -878,6 +840,8 @@ CONTRACTED = {"mul": "fmul", "add": "fadd", "sub": "fsub"}
 """A fused multiply-add's names (`_contracted`): its multiply's and the add's or subtract's that reads it,
 each bound as the primitive it names (its params'), the multiply priced nothing beside its reader
 (`cost.work`)."""
+BOUND_AS = {contracted: name for name, contracted in CONTRACTED.items()}
+"""The operation each of a fused multiply-add's names binds as (`CONTRACTED`'s, by its name)."""
 
 
 def _contracted() -> tuple[RuleFamily, ...]:
@@ -1030,11 +994,10 @@ register(Rules.declared("linear", "reorders", _linear(),
 register(Rules.declared("reuse", "reorders", _reuse(),
                         "docs/design/algebra.md §1.4; the reuse probe of 2026-11-05 (benchmark_step and the "
                         "parallelism matrix: 42 to 452 of 423 to 794 divisions a suite share a divisor), "
-                        "each reciprocal guarded by its divisor's floor and bound (row 9035). Dev time "
-                        "until its receipt is measured (row 9777): of the nine perf-gate steps compiled "
-                        "ahead for an H100, it changes finetune-4b's program alone (the survey of "
-                        "2026-11-20, every set against it left out, A/A digests equal), whose timing with "
-                        "and without it is M-DC-14's",
+                        "each reciprocal guarded by its divisor's floor and bound (row 9035). Measured "
+                        "M-AL-2 (GH200, SimpleDiT-B step, row 9777): check 1 holds and the native program "
+                        "changes, but device time is 1.0007 of without, inside its A/A's 1.0012; dev-only, "
+                        "as it buys no speed",
                         dev=True))
 register(Rules.declared("joined", "reorders", _joined(),
                         "docs/design/algebra.md §1; ledger 1308; the rule-set survey of 2026-11-14: it "
@@ -1042,25 +1005,26 @@ register(Rules.declared("joined", "reorders", _joined(),
                         "passes)"))
 
 
-def head_primitives() -> frozenset[str]:
+def head_primitives(*, post_ad: bool = False) -> frozenset[str]:
     """Operation symbols where any active registered rule's left side heads (`_HEAD_PATTERNS`, enabled dev
     sets)."""
-    enabled = ALGEBRA.value.dev
+    enabled = ALGEBRA.value.dev if post_ad else ()
     if not enabled:
         return frozenset(_HEAD_PATTERNS)
     return frozenset(_HEAD_PATTERNS).union(*(_DEV_PATTERNS.get(name, ()) for name in enabled))
 
 
 def _matches_head(patterns: set[tuple[tuple[str, int], ...]],
-                  operands: Sequence[str | None]) -> bool:
+                  operands: Sequence[str | None], *, bare: bool = True) -> bool:
     """Whether `operands` satisfies any pre-counted required producer multiset in `patterns`."""
     for needed in patterns:
-        if not needed or all(operands.count(symbol) >= count for symbol, count in needed):
+        if (needed or bare) and all(operands.count(symbol) >= count for symbol, count in needed):
             return True
     return False
 
 
-def heads(primitive: str, operands: Sequence[str | None]) -> bool:
+def heads(primitive: str, operands: Sequence[str | None], *, post_ad: bool = False,
+          held_reciprocal: bool = False) -> bool:
     """Whether an equation binding `primitive` over operands made by `operands` (each producer's primitive, or
     None for a value from outside) is a head a registered rule may lower the price at: some rule's left side
     heads at that operation over operands of those makers (`_HEADS`, each rule's own as it is registered),
@@ -1068,44 +1032,29 @@ def heads(primitive: str, operands: Sequence[str | None]) -> bool:
     may have swapped them)."""
     if (patterns := _HEAD_PATTERNS.get(primitive)) and _matches_head(patterns, operands):
         return True
-    enabled = ALGEBRA.value.dev
+    enabled = ALGEBRA.value.dev if post_ad else ()
     if not enabled:
         return False
-    return any(_matches_head(dev_patterns, operands)
+    return any(_matches_head(dev_patterns, operands,
+                             bare=name != "reuse" or primitive != "div" or held_reciprocal)
                for name in enabled
                if (dev_patterns := _DEV_PATTERNS.get(name, {}).get(primitive)))
 
 
 def reorderable(region: terms.Region) -> bool:
-    """Whether a reordering rule may fire in `region`: each makes its new intermediate, and the value it
-    gives, of operands the program states a number bound of (`dominated`, `made`: a sum's terms, a product's
-    moved factor), so it needs a bounded term other than a literal. A literal's scale an extremum reduces
-    moves out of it making no new magnitude (`positive_scale`), so a value scaled by a literal under a
-    maximum or a minimum admits it too. A program's own math over its unbounded values (most
-    of a training step's: a gemma3n step's 2879 regions each fired commutativity alone) admits none, and is
-    left as traced. It reads the region's records alone, so a window's structure (`terms.Skeleton`) decides it
-    before its terms are built."""
+    """A reordering needs a bounded nonliteral term. Each new intermediate and the replacement value
+    must be dominated by an operand with a proved magnitude bound. The region's skeleton suffices to
+    decide whether to try reordering before building its terms."""
     literals = region.literal_keys
-    if any(bound is not None and named not in literals for named, bound in region.magnitudes.items()):
-        return True
-    by_literal: set = set()
-    for term, _ in region.shapes:
-        found = terms.binary_of(term)
-        if found is None or found[0] != "mul":
-            continue
-        _, left, right = found
-        if left in literals or right in literals:
-            by_literal.add(terms.key(term))
-    extrema = (terms.reduce_of(term) for term, _ in region.shapes)
-    return any(found is not None and found[0] in ("max", "min") and found[1] in by_literal
-               for found in extrema)
+    return any(bound is not None and named not in literals for named, bound in region.magnitudes.items())
 
 
 @contextlib.contextmanager
 def enabling_dev(*names: str) -> Iterator[None]:
-    """Enable registered cost-qualified dev-time rule sets `names` (both their rules and their window heads)
-    in JAX's trace context (`ALGEBRA.value.dev`) without mutating global registries; `bounded` sets such as
-    `stable`, which require measured candidate selection (`dew.algebra.error.choose`), are refused."""
+    """Enable named dev-time sets on the compile point's already differentiated program, in JAX's trace
+    context. A shared primal intermediate can make its pullback sum before scaling; an enabled arm does
+    not replace the primal of a function JAX can still differentiate. Accuracy-measured sets such as
+    `stable` stay with `error.choose`."""
     invalid = [name for name in names
                if name not in RULES or not RULES[name].dev or RULES[name].rounding == "bounded"]
     if invalid:
@@ -1114,12 +1063,10 @@ def enabling_dev(*names: str) -> Iterator[None]:
         yield
 
 
-def admitted(accurate: bool, *, dev: bool = False) -> tuple[Rules, ...]:
-    """The rule sets a program's numerics admit: every set under default numerics, the `exact` ones alone
-    under the accurate numerics (`precision="accurate"`); the dev-time sets (`Rules.dev`) only where `dev`
-    or named in `enabling_dev` (`ALGEBRA.value.dev`); none the pass leaves out (`dew._cache.Passes`'
-    `without`, a receipt's arm)."""
-    enabled = ALGEBRA.value.dev
+def admitted(accurate: bool, *, dev: bool = False, post_ad: bool = False) -> tuple[Rules, ...]:
+    """The numerics' rule sets, minus the sets a receipt leaves out. Dev sets run in the measured
+    generator (`dev`), or in a post-AD compile point that explicitly enables their arm."""
+    enabled = ALGEBRA.value.dev if post_ad else ()
     return tuple(rules for rules in RULES.values()
                  if (dev or not rules.dev or rules.name in enabled)
                  and (dev or not accurate or rules.rounding == "exact")
@@ -1154,10 +1101,10 @@ def admits(sets: Rules) -> bool:
     return sets.name not in ALGEBRA.value.without
 
 
-def admitted_names(accurate: bool) -> tuple[str, ...]:
+def admitted_names(accurate: bool, *, post_ad: bool = False) -> tuple[str, ...]:
     """The admitted sets by name, in their order: what a derivation kept keys on beside its program, so a set
     registered later derives afresh (the program pass's windows, a reduction's forms)."""
-    return tuple(sets.name for sets in admitted(accurate))
+    return tuple(sets.name for sets in admitted(accurate, post_ad=post_ad))
 
 
 def firing(sets: tuple[Rules, ...], region: terms.Region) -> tuple[Rules, ...]:
@@ -1175,3 +1122,16 @@ def instances() -> Mapping[str, Instance]:
     qualification inventory its accuracy test holds each right side to its left side over."""
     return {f"{rules.name}: {name}": instance for rules in RULES.values()
             for name, instance in rules.instances.items()}
+
+
+_SOURCED: dict[str, Rules] = dict(RULES)
+"""Each rule set this module's source registers, by name, as it registered it: what a stored derivation
+keys on by name (`sourced`). A registered set is immutable: its ruleset is built once from its families'
+immutable rules (`Rules.declared`), and code that changes a built set's ruleset is unsupported."""
+
+
+def sourced(admitted: Sequence[Rules]) -> bool:
+    """Whether every set of `admitted` is one this module's source registers, so its name states its rules:
+    a set registered at run time, or declared under a source set's name, is not, and no derivation with it is
+    stored (`dew.algebra.stored`)."""
+    return all(_SOURCED.get(sets.name) is sets for sets in admitted)

@@ -13,10 +13,9 @@ tile's keys with the algebra's online softmax; two builders shape the step for i
   config's resident programs a multiprocessor, from its registers and its shared memory, times the
   multiprocessors; no fitted table), so one row's long cache fills the GPU. No query or span is copied.
 - the merge: the slices' softmax states combined with the call's initial state (a sink, `Initial`), in
-  a fixed order, deterministic: one launch over the slices where the walk wrote them, the law's own path
-  with an initial state (`merged.merged_split`).
-  A merge in the launch, by the last slice's program to arrive, was never faster in kernel time at any
-  split on an A100 or a GH200, and the step's wall time is its launches' either way (M-ET-46).
+  a fixed order, deterministic: one shared launch over the slices where the walk wrote them, an initial
+  state merged beside them in it (`merged.merged_split`). A merge inside the walk's launch is open to
+  measurement against this one (M-ET-46 timed an earlier one at two B1 geometries).
 
 No arithmetic of its own: the walk, the hooks, the guards and the merge are the template forward's and its
 algebra's.
@@ -32,12 +31,19 @@ from typing import Literal, NamedTuple, overload
 import jax
 import jax.numpy as jnp
 from jax.core import ShapedArray
-from jax.extend import core as jaxpr_core
 
 from dew.algebra import means
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import attention_algebra as algebra, attention_mosaic, cost, emission, merged
+from dew.nn.kernels.templates import (
+    attention_algebra as algebra,
+    attention_mosaic,
+    attention_mosaic_forward,
+    axes,
+    cost,
+    emission,
+    merged,
+)
 from dew.nn.kernels.templates.attention import (
     Hooks,
     Initial,
@@ -51,21 +57,19 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.attention_mosaic_forward import NATURAL_NAME, folded_form
 from dew.nn.kernels.templates.cost import Work
-from dew.nn.kernels.templates.hooks import NO_HOOK, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 
 def packable(hooks: Hooks | None) -> bool:
-    """Whether a call's query heads can become its rows (`packed`): no score hook reading a query's place or
-    score parameter (a packed row's place is its pair's, not its query's), and no dropout; a softcap (the
-    scaled logits alone), sinks (an initial state a head), and output hooks admitted by
-    `merged.output_hook_refusal` pack (row 5385)."""
+    """Whether a call's query heads can become its rows (`packed`): no score parameter (a packed row's is
+    its pair's, not its query's) and no dropout; a score hook reads each row's own query's place
+    (`unpacked_places`), a softcap (the scaled logits alone), sinks (an initial state a head), and output
+    hooks admitted by `merged.output_hook_refusal` pack (row 5385)."""
     if hooks is None:
         return True
     if hooks.score.sides or hooks.drop is not None:
         return False
-    if merged.output_hook_refusal(hooks.output) is not None:
-        return False
-    return hooks.score.fn is None or not _reads_places(hooks.score.fn)
+    return merged.output_hook_refusal(hooks.output) is None
 
 
 def _packed_output_params(params: tuple[Side, ...], *, heads: int, kv_heads: int) -> tuple[Side, ...]:
@@ -100,14 +104,12 @@ def serves(query: jax.Array, key: jax.Array, hooks: Hooks | None, *, natural: bo
     rows = jax.ShapeDtypeStruct((batch, positions * (heads // kv_heads), kv_heads, width), query.dtype)
     return attention_mosaic.streams(rows, target)
 
-def _reads_places(score_mod) -> bool:
-    """Whether `score_mod(s, q_pos, k_pos)` reads its query's place: its traced program uses the argument."""
-    scores = jax.ShapeDtypeStruct((8, 8), jnp.float32)
-    places = jax.ShapeDtypeStruct((8, 8), jnp.int32)
-    traced = jax.make_jaxpr(score_mod)(scores, places, places)
-    used = {var for eqn in traced.jaxpr.eqns for var in eqn.invars if isinstance(var, jaxpr_core.Var)}
-    used |= {var for var in traced.jaxpr.outvars if isinstance(var, jaxpr_core.Var)}
-    return traced.jaxpr.invars[1] in used
+def unpacked_places(score_mod: Callable, group: int, scores, q_pos, k_pos, *params):
+    """`score_mod` on a packed step's rows (`packed`) at each row's own query's place: row `t·G + g` is
+    position `t`'s (`grouped_rows`), so the hook reads `q_pos // G`, whatever tile it is traced at, where a
+    probe of the hook at one shape let one reading its place at another read a pair's row (train 1379's
+    K-F4, row 13741)."""
+    return score_mod(scores, q_pos // group, k_pos, *params)
 
 
 def packed(query: jax.Array, spans: KeySpans, kv_heads: int, initial: Initial | None = None
@@ -124,14 +126,14 @@ def packed(query: jax.Array, spans: KeySpans, kv_heads: int, initial: Initial | 
     if spans.form == "full":
         # A full call's rows see every key still: a full call of G rows a position, its launches priced so.
         start, end = (jnp.repeat(x, group, axis=1) for x in (spans.start, spans.end))
-        spans = KeySpans(start, end, None, spans.key_ids, spans.keys, "full")
+        spans = KeySpans(start, end, None, spans.key_ids, spans.keys, "full", excluded=spans.excluded)
     elif spans.query_ids is None and spans.start.ndim == 2:
         spans = KeySpans(spans.start, spans.end, None, spans.key_ids, spans.keys, "spans",
-                         spans.per_span * group)
+                         spans.per_span * group, spans.excluded)
     else:
         start, end = (jnp.repeat(x, group, axis=1) for x in (spans.start, spans.end))
         query_ids = None if spans.query_ids is None else jnp.repeat(spans.query_ids, group, axis=1)
-        spans = KeySpans(start, end, query_ids, spans.key_ids, spans.keys, "spans")
+        spans = KeySpans(start, end, query_ids, spans.key_ids, spans.keys, "spans", excluded=spans.excluded)
     if initial is not None:
         def heads_rows(x):
             # [B, H, T, ...] as [B, KV, T·G, ...].
@@ -183,7 +185,8 @@ def launched(query: jax.Array, value: jax.Array,
 def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None, *,
          scale: float | None, target: generation.GpuTarget, table: jax.Array | None = None,
          sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
-         walk: str = "plain", in_key: bool = False, defer_output: bool = False) -> Plan | None:
+         walk: str = "plain", in_key: bool = False, defer_output: bool = False,
+         finished: tuple[Hook, int] | None = None) -> Plan | None:
     """The work list of a packed call (`packed`) under its `hooks` (its initial state among them) on `target`,
     its `walk` (`WALKS`): the forward's derived config at the key tile its memory-bound walk streams at least
     (`MosaicForward.streaming`) and its slices; None where no launch of it derives. Each config is derived
@@ -197,7 +200,9 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
     (ET-DECODE2-h100: 32 slices of one key tile each, at batch 1 over 4096 keys, took 22 us where cuDNN's
     whole step took 13); where it prices none, as many as keep the device's stream in flight
     (`MosaicForward.streamed`, at most those its residency holds). Each slice writes its fp32 state, which
-    the step merges with the initial state (`merged.merged_split`), at a config derived for them."""
+    the step merges with the initial state (`merged.merged_split`), at a config derived for them; its
+    merge priced as the step's launch runs it (`_merge_seconds`: a finished step's, `finished` the call's
+    output hook and heads, else to its fp32 state)."""
     chosen = WALKS[walk]
     single_hooks = (None if hooks is None else dataclasses.replace(
         hooks, initial=None, output=NO_HOOK)) if defer_output else hooks
@@ -227,10 +232,7 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         return None if certified is None else planned(certified, op, ba, 1)
 
     processors = target.multiprocessors or 1
-    tiles = math.ceil(query.shape[1] / (config.consumers * config.block_q))
-    # Its launch's programs: a float32 call's operands as their parts stack along the rows
-    # (`MosaicForward.parts`), as many programs again each (a merging launch's every one resident).
-    programs = op.parts * query.shape[0] * query.shape[2] * tiles
+    programs = launch_programs(query, config)
     if programs >= processors:
         return single()
 
@@ -244,16 +246,14 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
     longest = math.ceil(spans.keys / config.block_k) // (2 * min(config.stages, 2))
     # No more slices than four programs a multiprocessor take: past them a slice's programs wait a wave.
     most = min(longest, max(2, 4 * processors // programs))
-    counts = [1 << power for power in range(1, most.bit_length()) if 1 << power <= most]
-    # Priced over every key a row holds (`spans.keys`): a call's own intervals (a cache's lengths, its
-    # documents) its launches count no work of, their extents its data's (a decode step's every launch
-    # priced none, its plan the heuristic's alone: M-NA-27-gh200 at fb6a6daa2).
-    every = spans if spans.form == "full" else key_spans(query.shape[1], spans.keys, query.shape[0])
+    counts = _slice_counts(processors, programs, most)
+    every = priced_spans(query, spans)
     priced = None if chosen_by_caller else _priced_slices(
         query, key, value, every, walked, config, counts, scale=scale, target=target, table=table,
         sources=sources, scales=scales, chosen=chosen, in_key=in_key,
         initial=None if hooks is None else hooks.initial,
-        single_launch=(single_hooks, jnp.float32 if defer_output else None), deferred=defer_output)
+        single_launch=(single_hooks, jnp.float32 if defer_output else None), deferred=defer_output,
+        finished=finished)
     if priced is not None:
         slices, tile = priced
         if slices == 1:
@@ -287,14 +287,25 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
     return single() if found is None else planned(*found, slices)
 
 
+def _slice_counts(processors: int, programs: int, most: int) -> list[int]:
+    """The slice counts a decode plan prices (`_priced_slices`), from 2 to `most`: the powers of two, and
+    the counts whose `programs`-a-slice launch fills whole waves of `processors` at one to four programs a
+    multiprocessor. An A100's B1 over 32768 keys at width 128 walked 113.7 us on 13 slices of K128, its 108
+    multiprocessors' one wave of 8 key heads' programs, where 16 slices of K64 took 140.3 (M-NA-27c-a100)."""
+    waves = (resident * processors // programs for resident in range(1, 5))
+    powers = (1 << power for power in range(1, most.bit_length()))
+    return sorted({count for count in (*powers, *waves) if 2 <= count <= most})
+
+
 def _priced_slices(query, key, value, spans: KeySpans, hooks: Hooks | None, single: attention_mosaic.Tiles,
                    counts: list[int], *, scale: float | None, target: generation.GpuTarget, table, sources,
                    scales, chosen: Walk, in_key: bool, initial: Initial | None, single_launch: tuple,
-                   deferred: bool = False) -> tuple[int, attention_mosaic.Tiles] | None:
+                   deferred: bool = False, finished: tuple[Hook, int] | None = None
+                   ) -> tuple[int, attention_mosaic.Tiles] | None:
     """The slice count of `counts` (one beside them, at the derived `single` tile as `single_launch`'s hooks
     and written dtype run it, the plan's one-slice launch) and key tile whose step
     the cost model prices least over `spans`: its walk (`MosaicForward.price_config`, its programs' warps
-    hiding each other's issue intervals) and, past one slice, the merge of its slices (`merged.launch_work`,
+    hiding each other's issue intervals) and, past one slice, the merge of its slices (`_merge_seconds`,
     its passes' waited loads: the state form's merge, a proxy of a finished step's, its cast, its heads'
     layout and its output hook aside). Each further count prices the tiles its derived config's walk may
     stream at (`MosaicForward.streamings`), uncertified here; the caller certifies the chosen one at its own
@@ -313,10 +324,11 @@ def _priced_slices(query, key, value, spans: KeySpans, hooks: Hooks | None, sing
                                                                                      issued=True)
     if alone is None:
         return None
-    if deferred:
-        # Its finish the merge's past the walk at one slice too (`planned`'s deferral: a resumed state, a hook
-        # its packed rows cannot read), a launch of its own.
-        alone += _merge_seconds(query, value, spans, single, 1, target=target, initial=initial)
+    # Its finish the merge's past the walk at one slice where `attend` defers it (`planned`'s deferral: a
+    # resumed state, a hook its packed rows cannot read), a launch of its own (`merge_branch`).
+    alone += _merge_seconds(query, value, spans, hooks, single, 1, staged=ba.arguments["query"].dtype,
+                            scale=scale, target=target, initial=initial, finished=finished,
+                            deferred=deferred)
     prices = {(1, single): alone}
     for count in counts:
         sliced_op, sliced_ba = bound(splits=count)
@@ -328,8 +340,10 @@ def _priced_slices(query, key, value, spans: KeySpans, hooks: Hooks | None, sing
             walk = sliced_op.price_config(sliced_ba, tile, target, issued=True)
             if walk is None:
                 return None
-            prices[count, tile] = walk + _merge_seconds(query, value, spans, tile, count, target=target,
-                                                        initial=initial)
+            prices[count, tile] = walk + _merge_seconds(query, value, spans, hooks, tile, count,
+                                                        staged=sliced_ba.arguments["query"].dtype,
+                                                        scale=scale, target=target, initial=initial,
+                                                        finished=finished, deferred=deferred)
     return least_plan(prices)
 
 
@@ -350,22 +364,90 @@ def _bound(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale: fl
                       out_dtype=jnp.float32, scales=scales, splits=splits, chosen=chosen, in_key=in_key)
 
 
-def _merge_seconds(query, value, spans: KeySpans, config: attention_mosaic.Tiles, slices: int, *,
-                   target: generation.GpuTarget, initial: Initial | None) -> float:
-    """The seconds of the merge of a split walk's `slices` (`merged.launch_work`): the walk's outputs as its
-    launch writes them, `[B, S, Qp, H, Dvp]` fp32 and their maxima and denominators `[2, B, H, S, Qp]`
-    (`attention_mosaic_forward.SplitOutput`)."""
-    family = attention_mosaic.bundle_of(config, query.dtype, target=target)
-    rows = attention_mosaic._padded(query.shape[1], spans.keys, config)[0]
-    width = attention_mosaic._width(value.shape[-1], family, query.dtype)
-    batch, heads = query.shape[0], query.shape[2]
+def launch_programs(rows: jax.Array, config: attention_mosaic.Tiles) -> int:
+    """A walk's programs a slice, its launch's grid (`attention_mosaic_forward._launched`): a row's key
+    heads' tiles of their packed query rows `rows` `[B, T, Hk, D]` (`_rows`). A float32 call's parts stack
+    within its programs' rows (`MosaicForward.parts`, `_extents`' batch its rows less their parts), no
+    program of their own (counted as one each, an fp32 step of 8 rows of 8 key heads, 64 programs, filled
+    an H100's 132 on paper and walked its keys whole, 2026-11-26 audit)."""
+    return rows.shape[0] * rows.shape[2] * math.ceil(rows.shape[1] / (config.consumers * config.block_q))
+
+
+def _merge_seconds(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,
+                   slices: int, *, staged, scale: float | None, target: generation.GpuTarget,
+                   initial: Initial | None, finished: tuple[Hook, int] | None, deferred: bool) -> float:
+    """The seconds of a step's merge of its walk's `slices` (`merge_launch_for`: the launch `attend` runs, its
+    signature its own) as its block choice prices it (`merged.priced_launch`: its programs' waves); 0 where
+    the step launches none or a CUDA GPU merges it by the law's path in XLA (`MergeLaunch.native`), XLA's
+    work unpriced as `priced_step` leaves it."""
+    launch = merge_launch_for(query, value, spans, hooks, config, slices, staged=staged, scale=scale,
+                              target=target, initial=initial, finished=finished, deferred=deferred)
+    seconds = None if launch is None else merged.priced_launch(launch, target)
+    return 0.0 if seconds is None else seconds
+
+
+def priced_spans(query, spans: KeySpans) -> KeySpans:
+    """The spans a step's plan prices its launches over (`plan`'s): every key a row holds (`spans.keys`), a
+    call's own intervals (a cache's lengths, its documents) its launches count no work of, their extents
+    its data's (a decode step's every launch priced none, its plan the heuristic's alone: M-NA-27-gh200 at
+    fb6a6daa2); a row of no mass read as the call reads it (`excluded`: its merge's finish,
+    `merged.merge_launch`'s `massless`, row 14204's review)."""
+    if spans.form == "full":
+        return spans
+    return dataclasses.replace(key_spans(query.shape[1], spans.keys, query.shape[0]), excluded=spans.excluded)
+
+
+def merge_branch(slices: int, *, finished: bool, deferred: bool) -> str:
+    """The merge a step of `slices` takes (`attend`'s `walked`): "none" where one slice finishes in its walk's
+    own launch, "state" where one slice's rows merge with the initial state by the law
+    (`algebra.merged_state`), "finished" where a merge launch finishes them (`merged.merged_finished`), and
+    "split" where it merges them to a state (`merged.merged_split`)."""
+    if slices == 1:
+        if finished and not deferred:
+            return "none"
+        return "finished" if finished else "state"
+    return "finished" if finished else "split"
+
+
+def merge_spec(query, spans: KeySpans, hooks: Hooks | None, *, scale: float | None) -> algebra.Forward:
+    """The walk a step's merge finishes (`merged.merge_launch`'s `spec`): its stateless walk's
+    (`attend`'s, its score hook and scale the call's own, no initial state or output hook), finished
+    (`algebra.finished_form`)."""
+    stateless = Hooks() if hooks is None else dataclasses.replace(hooks, initial=None, output=NO_HOOK)
+    return algebra.finished_form(_spec(query, spans, stateless, scale=scale))
+
+
+def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,
+                     slices: int, *, staged, scale: float | None, target: generation.GpuTarget,
+                     initial: Initial | None, finished: tuple[Hook, int] | None, deferred: bool
+                     ) -> merged.MergeLaunch | None:
+    """The merge launch (`merged.MergeLaunch`) a step of the packed `query` rows takes over its walk's
+    `slices` at `config` (`merge_branch`), as `attend` lays its operands out: one slice's outputs trimmed
+    `[B, 1, Q, H, Dv]` and rows `[B, H, 1, Q]`, a split walk's padded `[B, S, Qp, H, Dvp]` and
+    `[B, H, S, Qp]` (`attention_mosaic_forward.SplitOutput`), fp32, its columns at the dtype its bound
+    walk staged its operands at, `staged` (its op's query's: an fp32 step's bf16 parts'); finished under
+    `finished`'s output hook over its heads writing the query's dtype, from `initial`. None where it launches
+    none."""
+    branch = merge_branch(slices, finished=finished is not None, deferred=deferred)
+    if branch in ("none", "state"):
+        return None
+    batch, queries, heads = query.shape[0], query.shape[1], query.shape[2]
+    if slices == 1:
+        rows, width = queries, value.shape[-1]
+    else:
+        # As the launch pads its call (`padded_call`: its queries at its consumers' tiles) and its columns
+        # (`attention_mosaic._width`: `head_width`'s, then its family's column unit at the dtype it stages,
+        # `_columns`; an fp32 step's bf16 parts pad 32 columns to 64, train 1407's K-F3 review).
+        rows = axes.whole(max(queries, 1), attention_mosaic_forward.inference_query_block(config))
+        family = attention_mosaic.bundle_of(config, staged, target=target)
+        width = attention_mosaic._width(value.shape[-1], family, staged)
     padded = jax.ShapeDtypeStruct((batch, slices, rows, heads, width), jnp.float32)
     stacked = jax.ShapeDtypeStruct((2, batch, heads, slices, rows), jnp.float32)
-    spec = algebra.finished_form(_spec(query, spans, Hooks(), scale=None))
-    work = merged.launch_work(spec, padded, stacked, query.shape[1], value.shape[-1], target,
-                              has_initial=initial is not None,
-                              normalized=initial is not None and initial.normalized)
-    return cost.seconds(work, target)
+    output, out_heads = (NO_HOOK, None) if finished is None else finished
+    spec = merge_spec(query, spans, hooks, scale=scale)
+    return merged.merge_launch(spec, padded, stacked, queries=queries, width=value.shape[-1], initial=initial,
+                               out_dtype=None if finished is None else query.dtype, out_heads=out_heads,
+                               output=output)
 
 
 def _streamed(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale: float | None,
@@ -388,6 +470,10 @@ def _stream_op(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale
     None) over `splits` slices (`in_key` its values' stream or the key's slot), and its bound arguments,
     deriving none."""
     masked = hooks is None or hooks.output.fn is None
+    if out_dtype is not None:
+        # A merge's slices (`Kept.OUTPUT`) keep each slice's state, a row of no mass the merge's to read
+        # (`merged.merge_launch`'s `massless`): planned and launched as one op (`walked`'s pin).
+        spans = dataclasses.replace(spans, excluded=True)
     op, args = attention_mosaic._forward_call(query, key, value, spans, hooks, scale=scale, natural=False,
                                               out_dtype=out_dtype, masked=masked, splits=splits, table=table,
                                               sources=sources, subtracted=True, scales=scales,
@@ -423,19 +509,20 @@ def _spec(query: jax.Array, spans: KeySpans, hooks: Hooks, *, scale: float | Non
     (`algebra.finished_form`), which its merge takes."""
     spec, _ = folded_form(spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
                           width=query.shape[3], scale=scale, natural=False, score_mod=hooks.score.fn,
-                          subtracted=True, initial=hooks.initial is not None)
+                          subtracted=True, initial=hooks.initial is not None, excluded=spans.excluded)
     return algebra.finished_form(spec)
 
 
 def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
             scale: float | None = None, table: jax.Array | None = None, sources: jax.Array | None = None,
-            scales: tuple[jax.Array, jax.Array] | None = None, in_key: bool = False
+            scales: tuple[jax.Array, jax.Array] | None = None, in_key: bool = False, finished: bool = True
             ) -> tuple[Mapping[str, Plan] | None, jax.Array, KeySpans, Hooks]:
     """A decode step's work list as `attend` takes the step (its operands as `attend`'s): its query rows
     packed with their spans and initial state (`packed`), the hooks that read them, and the plan of each walk
     it launches (`launched`, `plan`), None where some walk derives none on the GPU. `attend` launches them; a
     cache's selector asks of the same step's operands whether they derive (`dew.nn.kv_cache._template_tiles`):
-    one planning of one call."""
+    one planning of one call. Its merges priced as the step's launch merges, a `finished` step's output or
+    an unfinished one's state."""
     kv_heads = key.shape[2] if table is None else key.shape[0]
     rows, row_spans, initial = packed(query, spans, kv_heads, hooks.initial)
     group = query.shape[2] // kv_heads
@@ -450,10 +537,17 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
         packed_out = _packed_output_params(hooks.output.sides, heads=query.shape[2], kv_heads=kv_heads)
         whole = dataclasses.replace(hooks, initial=initial,
                                     output=dataclasses.replace(hooks.output, sides=packed_out))
+    if hooks.score.fn is not None and group > 1:
+        # Each packed row's hook at its own query's place (`unpacked_places`).
+        whole = dataclasses.replace(whole, score=dataclasses.replace(
+            whole.score, fn=functools.partial(unpacked_places, hooks.score.fn, group)))
     target = generation.gpu_target()
+    # Its merge priced as the step's launch merges: a finished step's under the call's own output hook over
+    # its heads (`merged_finished`), an unfinished one's to its state (`merged_split`).
     planned_walk = functools.partial(plan, rows, key, value, row_spans, whole, scale=scale, target=target,
                                      table=table, sources=sources, scales=scales, in_key=in_key,
-                                     defer_output=defer_merge)
+                                     defer_output=defer_merge or not finished,
+                                     finished=(hooks.output, query.shape[2]) if finished else None)
     # values' bounds choose between (`WALKS`), the one fallback of a launch whose scaled walk's registers its
     # unscaled walk's config does not hold (`MosaicForward.decided`).
     plain = planned_walk(walk="plain")
@@ -485,11 +579,11 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     if not finished and hooks.output.fn is not None:
         raise ValueError("an unfinished decode step returns a partial state and takes no output hook")
     if not packable(hooks):
-        raise NotImplementedError("the template's decode packs no query-placed score hook, score parameter, "
-                                  "unsupported output parameter or dropout (`packable`)")
+        raise NotImplementedError("the template's decode packs no score parameter, unsupported output "
+                                  "parameter or dropout (`packable`)")
     heads = query.shape[2]
     work, rows, row_spans, whole = planned(query, key, value, spans, hooks, scale=scale, table=table,
-                                           sources=sources, scales=scales, in_key=in_key)
+                                           sources=sources, scales=scales, in_key=in_key, finished=finished)
     initial = whole.initial
     if work is None:
         raise NotImplementedError(f"the template's decode derives no config on {generation.gpu_target()}")
@@ -504,7 +598,9 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
         # resumed state's output, `Initial.normalized`).
         defer_merge = (initial is not None and initial.normalized) or (
             hooks.output.fn is not None and whole.output.fn is None)
-        if at.slices == 1 and finished and not defer_merge:
+        # The merge its plan priced (`merge_branch`, `merge_launch_for`).
+        branch = merge_branch(at.slices, finished=finished, deferred=defer_merge)
+        if branch == "none":
             # A row's walk from the initial state, finished in the query's dtype with any output hook fused
             # in-kernel, no merge past it (its fp32 rows and their merge took 45 of B128's 820 us at 4096
             # keys, ET-DECODE6-h100; row 5385).
@@ -512,36 +608,36 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                 out = launch(rows, key, value, row_spans, whole, residuals=Kept.NONE, scaled=chosen.scaled,
                              bounded=chosen.bounded, masked=hooks.output.fn is None)
             return ungrouped_rows(out, heads)
-        stateless = dataclasses.replace(hooks, initial=None, output=NO_HOOK)
+        stateless = dataclasses.replace(whole, initial=None, output=NO_HOOK)
+        # Each slice's state as it is, as its plan's op takes them (`_stream_op`).
+        sliced = dataclasses.replace(row_spans, excluded=True)
         with tuning.pinned({attention_mosaic.MosaicForward: at.config}):
-            walked_out = launch(rows, key, value, row_spans, stateless, residuals=Kept.OUTPUT,
+            walked_out = launch(rows, key, value, sliced, stateless, residuals=Kept.OUTPUT,
                                 out_dtype=jnp.float32, splits=at.slices, scaled=chosen.scaled,
                                 bounded=chosen.bounded, masked=True)
-        spec = _spec(rows, row_spans, stateless, scale=scale)
+        spec = merge_spec(rows, row_spans, whole, scale=scale)
         queries, width = rows.shape[1], value.shape[-1]
         if at.slices == 1:
             # One slice's outputs `[B, Q, KV, Dv]` and rows `[B, KV, Q]`, a slice axis of one.
             assert not isinstance(walked_out, attention_mosaic.SplitOutput)
             out, maximum, total = walked_out[:3]
-            out, maximum, total = out[:, None], maximum[:, :, None], total[:, :, None]
-            if finished and defer_merge:
-                return merged.merged_finished(
-                    spec, out, jnp.stack([maximum, total]), queries=queries, width=width,
-                    out_dtype=query.dtype, out_heads=heads, initial=initial, output=hooks.output)
-            state = algebra.merged_state(spec, out, maximum, total, initial)
+            padded, stacked = out[:, None], jnp.stack([maximum[:, :, None], total[:, :, None]])
         else:
-            # The slices merged where the launch wrote them (`merged_finished` / `merged_split`), fusing any
-            # output hook directly into the native merge store (row 5385).
+            # The slices where the launch wrote them, padded, any output hook fused into the merge's store
+            # (row 5385).
             assert isinstance(walked_out, attention_mosaic.SplitOutput)
-            if finished:
-                return merged.merged_finished(spec, walked_out.padded, walked_out.stacked, queries=queries,
-                                              width=width, out_dtype=query.dtype, out_heads=heads,
-                                              initial=initial, output=hooks.output)
-            state = merged.merged_split(spec, walked_out.padded, walked_out.stacked, queries=queries,
-                                        width=width, initial=initial)
-        if finished:
-            return ungrouped_rows(algebra.finish(spec, state, initial=True, normalized=True)[0],
-                                  heads).astype(query.dtype)
+            padded, stacked = walked_out.padded, walked_out.stacked
+        if branch == "finished":
+            # A row of no mass NaN where the call reads it so, before the hook the merge fuses
+            # (`merged.merge_launch`'s `massless`, row 14204).
+            return merged.merged_finished(spec, padded, stacked, queries=queries, width=width,
+                                          out_dtype=query.dtype, out_heads=heads, initial=initial,
+                                          output=hooks.output)
+        if branch == "state":
+            state = algebra.merged_state(spec, padded, stacked[0], stacked[1], initial)
+        else:
+            state = merged.merged_split(spec, padded, stacked, queries=queries, width=width, initial=initial)
+        # An unfinished step's state: a finished one's merge finished it (`merge_branch`).
         return _unpacked_state(resumable(spec, state), heads)
 
     def common() -> jax.Array | Initial:
@@ -568,7 +664,8 @@ def priced_step(target: generation.GpuTarget, *, rows: int, queries: int, keys: 
     cache, row 7420): `rows` rows of `queries` query positions, `heads` query heads over `kv_heads` key heads
     `width` wide in `dtype`, over `keys` keys of a dense cache or, with `page_size`, of a paged pool's pages
     that long. Each Mosaic launch's work as its emission counts it (`emission.work_of`), the launches in
-    sequence (their spans summed), and a split step's native `merged_padded` launch from `merged.launch_work`
+    sequence (their spans summed, their paths one after another), and a split step's native `merged_padded`
+    launch from `merged.launch_work`
     (leaving unobserved XLA merge work unpriced); None where some launch's work its emission does not
     count."""
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), dtype)
@@ -612,7 +709,13 @@ def priced_step(target: generation.GpuTarget, *, rows: int, queries: int, keys: 
                 normalized=equation.params.get("normalized", False), traced=True,
                 merge=equation.params.get("merge")))
     all_launches = launches + merges
-    return dataclasses.replace(sum(all_launches, Work()), span=sum(each.span for each in all_launches))
+    # The launches one after another: their counters summed, and the step's dependent path theirs added,
+    # each launch's priced at its own rings (`cost.path`), in seconds (a launch's rings are its own: one
+    # chain of the launches' copies would wait them through the shallowest), whatever in-kernel step the
+    # part measured or did not (row 14183: a GH200's merge wait was lost where its step was unmeasured).
+    work = dataclasses.replace(sum(all_launches, Work()), span=sum(each.span for each in all_launches))
+    return dataclasses.replace(work, chains=(cost.Chain(seconds=sum(cost.path(each, target)
+                                                                    for each in all_launches)),))
 
 @overload
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
@@ -629,6 +732,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
            bounds: jax.Array | None = None, finished: Literal[False], in_key: bool = False) -> Initial: ...
 
 
+@tuning.one_call
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
            scale: float | None = None, interpret: bool = False, table: jax.Array | None = None,
            sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,

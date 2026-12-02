@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact
 from test_algebra import rows
-from test_algebra_program import two_products_summed
+from test_algebra_program import two_products_summed, written_price
 
 from dew import algebra
 from dew.algebra import cost, program, terms
@@ -66,9 +66,7 @@ def test_xlas_schedule_prices_each_kernel_its_parts_fixed_latency():
 
     def priced(fn, *shapes):
         region = terms.region(jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.bfloat16) for shape in shapes)))
-        graph, bundle, _ = program.graphed(region)
-        return graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                             cost_model=cost.model(region, schedule))[1].work
+        return written_price(region, schedule).work
 
     traced = priced(lambda a, b: jnp.sum(jnp.dot(a, b), axis=-1), (64, 64), (64, 64))
     assert traced.kernels == 2
@@ -92,9 +90,7 @@ def test_xlas_schedule_on_a_tpu_prices_what_its_kernels_keep_in_vmem(target_name
     def kept(fn, *shapes):
         with program.passes(target=target_name):
             region = terms.region(jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.float32) for shape in shapes)))
-            graph, bundle, _ = program.graphed(region)
-            return graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                                 cost_model=cost.model(region, cost.fused(tpu)))[1].work
+            return written_price(region, cost.fused(tpu)).work
 
     product, summed = kept(jnp.dot, (64, 128), (128, 256)), kept(lambda x: jnp.sum(x, axis=-1), (64, 128))
     assert product.kept_bytes == 4 * (64 * 128 + 128 * 256 + 2 * 64 * 256)
@@ -158,9 +154,7 @@ def test_a_derivatives_sum_is_priced_as_the_sum_it_computes(dtype):
         if (out := traced.jaxpr.eqns[-1]).primitive is add_jaxvals_p:
             assert terms.spoken_as(out) == ("add" if dtype == jnp.float32 else None)
         region = terms.region(traced)
-        graph, bundle, _ = program.graphed(region)
-        return graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                             cost_model=cost.model(region, cost.fused(generation.TARGETS["sm90"])))[1].work
+        return written_price(region, cost.fused(generation.TARGETS["sm90"])).work
 
     accumulated = priced(lambda x, y: add_jaxvals_p.bind(x * y, x))
     added = priced(lambda x, y: x * y + x)
@@ -179,9 +173,7 @@ def test_a_product_of_two_16_bit_formats_is_priced_at_the_dtype_jax_gives_it():
 
     a, b = jnp.ones((2, 3), jnp.bfloat16), jnp.ones((3, 4), jnp.float16)
     region = terms.region(jax.make_jaxpr(product)(a, b))
-    graph, bundle, _ = program.graphed(region)
-    work = graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                         cost_model=cost.model(region, cost.fused(generation.TARGETS["v5e"])))[1].work
+    work = written_price(region, cost.fused(generation.TARGETS["v5e"])).work
     made = jax.eval_shape(product, a, b).dtype.itemsize
     assert work.kept_bytes == 2 * (2 * 3 + 3 * 4) + 2 * made * (2 * 4)
 
@@ -238,6 +230,31 @@ def test_device_memory_is_priced_at_the_parts_measured_stream():
     assert memory_rate("a Hopper part no one measured", 2.0e12) == 2.0e12
 
 
+def test_a_dies_step_latencies_are_its_parts_at_its_clock_and_a_parts_memory_its_own():
+    """A step's latencies are a die's at its clock (`GpuTarget.clocked`), every part of it at that clock
+    reading them: an A100-SXM4's 40 GB and 80 GB parts alike (one GA100 at one 1410 MHz boost), its PCIe
+    part, of another power limit, none; a part's memory its own (`GpuTarget.measured`): the 40 GB part's
+    stream, which its 80 GB part does not read. A Workstation RTX PRO 6000, of another clock and power than
+    the Server Edition measured, reads none of its latencies, and a GH200 its own, not an H100 SXM's (row
+    14183: each was carried to every part of its generation)."""
+    def facts(kind):
+        target = generation.gpu_target(kind)
+        return (target.step_seconds, target.kernel_step_seconds, target.product_latency,
+                target.barrier_seconds), target.fixed_seconds
+
+    sxm40, sxm80, pcie = (facts(kind) for kind in ("NVIDIA A100-SXM4-40GB", "NVIDIA A100-SXM4-80GB",
+                                                   "NVIDIA A100 PCIe"))
+    assert sxm40[0] == sxm80[0] and sxm40[0][1] is not None and pcie[0] == (None,) * 4
+    assert sxm40[1] is not None and sxm80[1] is None
+    server, workstation = (facts(f"NVIDIA RTX PRO 6000 Blackwell {edition} Edition")
+                           for edition in ("Server", "Workstation"))
+    assert None not in server[0] and workstation[0] == (None,) * 4
+    # A GH200 its own on both paths (M-FS-114), never the H100 SXM's of another power limit.
+    gh200, h100 = ((target.step_seconds, target.kernel_step_seconds) for target in
+                   map(generation.gpu_target, ("NVIDIA GH200 480GB", "NVIDIA H100 80GB HBM3")))
+    assert None not in (*gh200, *h100) and gh200[0] != h100[0] and gh200[1] != h100[1]
+
+
 @pytest.mark.parametrize("tpu", ["v5e", "v6e"])
 def test_a_tpus_program_is_rewritten_by_the_rates_it_states(tpu):
     """A TPU's target states its MXU's rate and not its vector or transcendental units' (`cost.cheaper`): a
@@ -260,10 +277,7 @@ def test_a_products_mode_prices_it():
 
         a, b = (jnp.ones((64, 64), dtype) for _ in range(2))
         region = terms.region(jax.make_jaxpr(contracted)(a, b))
-        graph, bundle, _ = program.graphed(region)
-        _, price = graph.extract(bundle, include_cost=True, extractor="greedy-dag",
-                                 cost_model=cost.model(region, cost.fused(cost.target("sm90"))))
-        return price.work
+        return written_price(region, cost.fused(cost.target("sm90"))).work
 
     half, tf32, highest = (product(None, jnp.bfloat16), product(jax.lax.Precision.DEFAULT, jnp.float32),
                            product(jax.lax.Precision.HIGHEST, jnp.float32))
@@ -290,18 +304,16 @@ def _priced(fn, *shapes, schedule=None):
     where none is given) and its traced program."""
     traced = jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.float32) for shape in shapes))
     region = terms.region(traced)
-    graph, bundle, _ = program.graphed(region)
-    _, price = graph.extract(bundle, include_cost=True, extractor="greedy-dag", cost_model=cost.model(
-        region, schedule or cost.fused(generation.TARGETS["sm90"])))
-    return price, traced
+    return written_price(region, schedule or cost.fused(generation.TARGETS["sm90"])), traced
 
 
 @pytest.mark.parametrize("name", ["power", "clamp", "exponential", "selection", "conversion", "reduction"])
 def test_a_terms_arithmetic_is_what_the_kernels_counter_prices_its_operation_at(name):
     """A term's arithmetic (`cost.work`) is what the kernels' counter prices its equation at in a kernel's
     body (`emission.operation_work`, the one rule): a power an exponential an element, a clamp a maximum and
-    a minimum, an exponential, a comparison and a selection, a conversion and a reduction theirs, where the
-    algebra's own table priced a power as an operation and the counter a clamp as one (row 5901)."""
+    a minimum, an exponential, a comparison and a selection, a conversion and a reduction theirs, both on the
+    H100 the price names, where the algebra's own table priced a power as an operation and the counter a
+    clamp as one (row 5901; on the host's own target, an exponential's forms differed, row 13154)."""
     from dew.nn.kernels.templates import emission
 
     fn = {"power": jax.lax.pow,
@@ -311,7 +323,10 @@ def test_a_terms_arithmetic_is_what_the_kernels_counter_prices_its_operation_at(
           "conversion": lambda x, y: jax.lax.convert_element_type(x, jnp.bfloat16) * y.astype(jnp.bfloat16),
           "reduction": lambda x, y: jnp.sum(x * y, axis=-1)}[name]
     price, traced = _priced(fn, (64, 128), (64, 128))
-    counted = emission.emitted(traced.jaxpr, 1, None).fixed
+    # Counted on the H100 its price names, whatever GPU the process holds or none: an fp32 exponential's
+    # forms are its multiprocessor's (`emission.ACCURATE_FORMS`), a CPU host's one MUFU apart from them.
+    with generation.assumed("sm90"):
+        counted = emission.emitted(traced.jaxpr, 1, None).fixed
     fields = ("operations", "exponentials", "conversions")
     assert [getattr(price.work, field) for field in fields] == [getattr(counted, field) for field in fields]
 

@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 from jax._src import source_info_util
 from reference_error import assert_as_exact
-from test_algebra_program import _bf16_rms
+from test_algebra_cache import _bf16_rms
 
-from dew import algebra
+from dew import algebra, jit
 from dew.algebra import program, terms
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import report as kernel_report
@@ -214,9 +214,9 @@ def test_reuse_hoists_softmax_and_standalone_root_and_emits_no_debug_info_warnin
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", DeprecationWarning)
             sm_before = list(equations(jax.make_jaxpr(plain_softmax)(x0).jaxpr))
-            sm_after = list(equations(jax.make_jaxpr(algebra.rewritten(plain_softmax))(x0).jaxpr))
+            sm_after = list(equations(jit(plain_softmax).trace(x0).jaxpr))
             rt_before = list(equations(jax.make_jaxpr(roots_in_branches)(x0, z0).jaxpr))
-            rt_after = list(equations(jax.make_jaxpr(algebra.rewritten(roots_in_branches))(x0, z0).jaxpr))
+            rt_after = list(equations(jit(roots_in_branches).trace(x0, z0).jaxpr))
             with generation.assumed("sm90"):
                 rms_shapes = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
                               jax.ShapeDtypeStruct((256,), jnp.bfloat16))
@@ -232,7 +232,7 @@ def test_reuse_hoists_softmax_and_standalone_root_and_emits_no_debug_info_warnin
         assert (sum(eq.primitive is jax.lax.div_p for eq in rt_before)
                 - sum(eq.primitive is jax.lax.div_p for eq in rt_after)) == 1
         assert any(eq.primitive is jax.lax.rsqrt_p for eq in rt_after)
-        assert_as_exact(jax.jit(algebra.rewritten(plain_softmax)), jax.jit(plain_softmax),
+        assert_as_exact(jit(plain_softmax), jax.jit(plain_softmax),
                         lambda seed: _rows(seed, (16, 64)), "reuse softmax hoist", seeds=8)
-        assert_as_exact(jax.jit(algebra.rewritten(roots_in_branches)), jax.jit(roots_in_branches),
+        assert_as_exact(jit(roots_in_branches), jax.jit(roots_in_branches),
                         draw_roots, "reuse roots in guarded and unguarded branches", seeds=8)

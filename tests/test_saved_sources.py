@@ -3,6 +3,7 @@ release `dew export` writes of the run's checkpoint (`dew.interop.saved_sources`
 own sampling task, at the step its selection pins, which its record names."""
 
 import dataclasses
+import functools
 import json
 import shutil
 from pathlib import Path
@@ -26,6 +27,9 @@ from dew.interop.pretrained import load_diffusion_source
 from dew.interop.saved_sources import export_run, released_run
 from dew.kernels import Kernels
 from dew.lora import LoRA
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.unet import Unet
+from dew.objectives.diffusion.objective import DiffusionObjective
 from dew.registry import ModelConfig
 from dew.sampling.solvers import Euler
 
@@ -112,6 +116,30 @@ def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_it
 
 
 @pytest.mark.shared_setup("native_release_run")
+def test_a_run_exported_to_a_store_is_refused_before_anything_is_written(native_release_run, tmp_path,
+                                                                        monkeypatch):
+    """`dew export <run> <store URI>` is refused before anything is written, the store and this host's disk
+    alike, as a store has no rename to publish a release whole; a local destination exports (row 14124:
+    `gs://bucket/x` taken as a path was written under `gs:/bucket/x` on the local disk, the export reported
+    as published in the store)."""
+    import uuid
+
+    from dew._cli.main import main
+    from dew.data.storage import Store
+
+    root, _, source, _ = native_release_run
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+    monkeypatch.chdir(tmp_path)
+    remote = f"memory://export-{uuid.uuid4().hex}"
+    with pytest.raises(ValueError):
+        main(["export", str(source), remote])
+    fs, path = Store(remote).resolve()
+    assert not fs.exists(path) and not list(tmp_path.iterdir())
+    assert main(["export", str(source), str(tmp_path / "local")]) == 0
+    assert (tmp_path / "local").is_dir()
+
+
+@pytest.mark.shared_setup("native_release_run")
 def test_a_decision_run_started_from_a_native_release_trains_records_it_and_answers(native_release_run,
                                                                                      monkeypatch):
     """A run started from that native release trains, its record naming the run and step it read, and its
@@ -162,7 +190,8 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches
     where it trained: the pin they share writes this host's release of the same saved run
     (`SavedRun.pinned`, `releases_here`), where the record's paths raised Hugging Face's repo-id error. On a
     host that lacks the saved run too, a reader of the weights alone (`dew.checkpoints.averaged`) reads them,
-    and a reader that opens the record's paths is refused, naming the saved run."""
+    and a reader that opens the record's paths is refused, naming the saved run. An export of it to a store
+    is refused before its pin writes any release (train 1478's review, P-F3)."""
     from dew.checkpoints import averaged
     from dew.decision import Choice, Decide
     from dew.inference.loading import pipeline
@@ -200,6 +229,16 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches
     cache("serving_host")
     np.testing.assert_array_equal(answered(Decide.from_run(second, step=1)), served)
     np.testing.assert_array_equal(answered(pipeline(second, step=2)), stepped)
+    # A fourth host, lacking both releases (the resuming host's cache gone too), exporting the run to a store:
+    # refused before the run is pinned, whose pin would write its release of the saved run into this host's
+    # cache (train 1478's review, P-F3).
+    from dew._cli.main import main
+
+    shutil.move(resumed_on.parent.parent, tmp_path / "kept resumed")
+    exporting = cache("exporting_host")
+    with pytest.raises(ValueError):
+        main(["export", second, "memory://refused-export"])
+    assert not exporting.exists() or not any(exporting.iterdir())
     # A host lacking the saved run too: a reader of the weights alone reads them, and one that opens the
     # record's paths is refused, naming the saved run.
     shutil.move(source, tmp_path / "moved")
@@ -234,10 +273,10 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     from dew.interop.layouts import source_layout
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    gated = ModelConfig("causal_transformer", {
-        "emb_features": 16, "num_layers": 1, "num_heads": 2, "dtype": "float32", "parallel_residual": True,
-        "shared_parallel_norm": True, "head_bias": True, "attention_bias": False, "mlp": "swiglu",
-        "position_embedding": "learned"})
+    gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16,
+                                          num_layers=1, num_heads=2, dtype="float32", parallel_residual=True,
+                                          shared_parallel_norm=True, head_bias=True, attention_bias=False,
+                                          mlp="swiglu", position_embedding="learned"))
     first = dataclasses.replace(lm(tmp_path, drawn=False), model=gated)
     state, _ = trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
     source = tmp_path / "runs" / "first"
@@ -267,7 +306,8 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     assert all(isinstance(leaf, np.ndarray) for leaf in jax.tree.leaves(host.variables))
     leaves_alike(host.variables["params"], state.variables["params"])
     run = dataclasses.replace(first, pretrained=str(source), source=SourceOptions(step="latest"),
-                              model=ModelConfig("causal_transformer", {"dtype": "float32"}))
+                              model=ModelConfig(
+                                  functools.partial(CausalTransformer, dtype="float32")))
     second, _ = trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
     assert int(second.step) == 1
     assert LMRunConfig.load(str(tmp_path / "runs" / "second")).pretrained == str(source)
@@ -393,9 +433,9 @@ def test_a_run_whose_mixture_no_family_writes_exports_and_loads_back_answering_a
     from dew.inference.tasks import SavedRun, TextGeneration, saved_model
     from dew.interop.layouts import source_layout
 
-    routed = ModelConfig("causal_transformer", {"emb_features": 16, "num_layers": 2, "num_heads": 2,
-                                                "mlp_features": 32, "dtype": "float32",
-                                                "mixture": {"experts": 4, "top_k": 2, "layers": [1]}})
+    routed = ModelConfig(functools.partial(CausalTransformer, emb_features=16,
+                                           num_layers=2, num_heads=2, mlp_features=32, dtype="float32",
+                                           mixture={"experts": 4, "top_k": 2, "layers": [1]}))
     trained(dataclasses.replace(lm(tmp_path, drawn=False), model=routed), tmp_path, "routed",
             trainer={"checkpoint_final": True})
     run, release = tmp_path / "runs" / "routed", tmp_path / "release"
@@ -452,8 +492,10 @@ def test_a_run_started_from_a_saved_run_resumes_its_step_after_that_run_trains_o
     source = tmp_path / "runs" / "first"
     read = SavedRun.pinned(str(source)).step
     command = dataclasses.replace(first, pretrained=str(source), text=None,
-                                  model=ModelConfig("unet", dict(DEFAULT_MODEL_CONFIG)),
-                                  objective=ObjectiveConfig("diffusion", {}))
+                                  model=ModelConfig(
+                                      functools.partial(Unet,
+                                                        **dict(DEFAULT_MODEL_CONFIG))),
+                                  objective=ObjectiveConfig(functools.partial(DiffusionObjective)))
     trained(command, tmp_path, "after", trainer={"name": "after", "checkpoint_final": True})
     trained(first, tmp_path, "first", trainer={"name": "first", "steps": 2,
                                                "checkpoint_final": True})
@@ -481,8 +523,10 @@ def test_a_run_resumes_whether_its_decoder_scans_its_layers_or_not(tmp_path):
     saved running a layer at a time resumes scanning them, and back, where its resume refused it as another
     model (row 4104)."""
     first = lm(tmp_path, drawn=False)
-    deeper = dataclasses.replace(first, model=ModelConfig("causal_transformer",
-                                                          {**first.model.fields, "num_layers": 2}))
+    deeper = dataclasses.replace(first,
+                                 model=ModelConfig(
+                                     functools.partial(CausalTransformer,
+                                                       **{**first.model.fields, "num_layers": 2})))
     with stacked(scanned=False):
         trained(deeper, tmp_path, "run", trainer={"name": "run", "checkpoint_final": True})
     for scanned, steps in ((True, 2), (False, 3)):
@@ -591,8 +635,9 @@ def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_
     trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
     source = tmp_path / "runs" / "first"
     run = dataclasses.replace(first, pretrained=str(source), source=SourceOptions(step="latest"), text=None,
-                              model=ModelConfig("unet", dict(DEFAULT_MODEL_CONFIG)),
-                              objective=ObjectiveConfig("diffusion", {}))
+                              model=ModelConfig(
+                                  functools.partial(Unet, **dict(DEFAULT_MODEL_CONFIG))),
+                              objective=ObjectiveConfig(functools.partial(DiffusionObjective)))
     task = TextToImage.from_run(str(source))
 
     objective = run.build()
@@ -647,10 +692,12 @@ def test_a_run_from_a_published_pipeline_binds_at_another_size_as_the_pipeline_d
     height, width = own.inputs.sample.shape[-3:-1]
     config = DiffusionRunConfig(
         pretrained=str(directory), data=images_of("tfds://oxford_flowers102", height), preset=None,
-        model=ModelConfig("unet", {**DEFAULT_MODEL_CONFIG, "dtype": "float32"}),
+        model=ModelConfig(
+            functools.partial(Unet, **{**DEFAULT_MODEL_CONFIG, "dtype": "float32"})),
         val_metrics=(),
         trainer=TrainerConfig(checkpoint_dir=str(tmp_path)),
-        objective=ObjectiveConfig("diffusion", {"steps": 2, "ema_decay": None}))
+        objective=ObjectiveConfig(functools.partial(DiffusionObjective, steps=2,
+                                                    ema_decay=None)))
     saved_after_one_step(config, lambda task: batch_for(task, 4), tmp_path / "run", 1e-2)
     # Wider and taller apart: a rectangle's two extents each read where they are.
     size = (2 * height, width + width // 2)
@@ -719,9 +766,11 @@ def test_a_run_naming_its_own_resolution_shift_keeps_its_process_at_another_size
     config = DiffusionRunConfig(
         pretrained=str(directory), data=images_of("tfds://oxford_flowers102", height),
         preset=Flow(resolution_shift=ResolutionShift(base_shift=mu, max_shift=mu)),
-        model=ModelConfig("unet", {**DEFAULT_MODEL_CONFIG, "dtype": "float32"}),
+        model=ModelConfig(
+            functools.partial(Unet, **{**DEFAULT_MODEL_CONFIG, "dtype": "float32"})),
         val_metrics=(), trainer=TrainerConfig(checkpoint_dir=str(tmp_path)),
-        objective=ObjectiveConfig("diffusion", {"steps": 2, "ema_decay": None}))
+        objective=ObjectiveConfig(functools.partial(DiffusionObjective, steps=2,
+                                                    ema_decay=None)))
     task, _, _ = saved_after_one_step(config, lambda task: batch_for(task, 4), tmp_path / "run", 1e-2)
     # At its own size the run's process is the grid's, value for value.
     assert flow_shift(task) == flow_shift(own)
@@ -742,8 +791,9 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
                          lora=LoRA(rank=2, modules=("ada_proj",)))
     run = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted_first"),
                               source=SourceOptions(step="latest"), text=None,
-                              model=ModelConfig("unet", dict(DEFAULT_MODEL_CONFIG)),
-                              objective=ObjectiveConfig("diffusion", {}))
+                              model=ModelConfig(
+                                  functools.partial(Unet, **dict(DEFAULT_MODEL_CONFIG))),
+                              objective=ObjectiveConfig(functools.partial(DiffusionObjective)))
     from_adapted, _ = trained(run, tmp_path, "from_adapted")
     assert FROZEN in from_adapted.variables
     factors = sum(leaf.size for leaf in jax.tree.leaves(adapter.variables["params"]))
@@ -770,7 +820,11 @@ def test_a_pool_exports_a_model_spanning_its_processes_a_shard_at_a_time(tmp_pat
     tensors one process writes of the same weights unplaced, byte for byte, though the restored tree's
     key order may place one in another shard; the other writes the release's small files alone, no
     weights. Outside the export's scope the write is refused rather than left waiting on the other
-    process."""
+    process. Exported again from weights on the publisher's devices alone, which the other refuses to
+    read, the publisher hears of it before it exchanges the release into place: the first stays whole.
+    Exported where the publisher can stage none, where its disk fills past its first shard, where its
+    replacement is refused, and failed through two nested agreements, every process hears of it at the same
+    boundary and takes no round after, and the exports after them run as they did (train 1383's F3)."""
     publisher, reader = run_pool("exported", tmp_path / "pool", processes=2, script=WORKER, devices=2,
                                  fsdp_size=4, run_dir=str(tmp_path), **({"scan": True} if scan else {}))
     for report in (publisher, reader):
@@ -780,6 +834,16 @@ def test_a_pool_exports_a_model_spanning_its_processes_a_shard_at_a_time(tmp_pat
     assert publisher["differing"] == {} and len(publisher["release"]) > 10
     assert publisher["alone"] == reader["alone"]
     assert reader["release"] == {} and reader["small_files"] == publisher["small_files"]
+    assert (publisher["refusal"], reader["refusal"]) == ("PeerFailure", "ValueError")
+    assert publisher["kept"]
+    assert (publisher["unstaged"], reader["unstaged"]) == ("FileExistsError", "PeerFailure")
+    # A disk full past the publisher's first shard, an exchange that fails, and a failure through two nested
+    # agreements: each heard on the other process at the same boundary, neither left in a round alone.
+    assert (publisher["full"], reader["full"]) == ("OSError", "PeerFailure")
+    assert (publisher["unexchanged"], reader["unexchanged"]) == ("FileExistsError", "PeerFailure")
+    assert (publisher["nested"], reader["nested"]) == ("ValueError", "PeerFailure")
+    # A pooled export whose reader cannot make its scratch directory: heard by the publisher in that round.
+    assert (publisher["scratch"], reader["scratch"]) == ("PeerFailure", "FileNotFoundError")
 
 
 @pytest.mark.distributed
@@ -799,8 +863,10 @@ def test_a_pool_reads_a_saved_runs_release_through_one_publisher(tmp_path, monke
     from dew._cli.main import main
     from dew.registry import ModelConfig
 
-    run = dataclasses.replace(lm(tmp_path, drawn=False), model=ModelConfig(
-        "causal_transformer", {"emb_features": 256, "num_layers": 16, "num_heads": 4, "dtype": "float32"}))
+    run = dataclasses.replace(lm(tmp_path, drawn=False),
+                              model=ModelConfig(
+                                  functools.partial(CausalTransformer, emb_features=256,
+                                                    num_layers=16, num_heads=4, dtype="float32")))
     trained(run, tmp_path, "first", trainer={"checkpoint_final": True})
     source = tmp_path / "runs" / "first"
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "shared_cache"))
@@ -902,8 +968,9 @@ def test_a_resume_compares_a_model_kind_named_remat(tmp_path):
     run = lm(tmp_path, drawn=False)
 
     def kinded(window: int) -> RunConfig:
-        return dataclasses.replace(run, model=dataclasses.replace(run.model, fields={
-            **run.model.fields, "layer_types": ("remat",), "kinds": {"remat": LayerKind(window=window)}}))
+        return dataclasses.replace(
+            run, model=run.model.with_fields(layer_types=("remat",),
+                                             kinds={"remat": LayerKind(window=window)}))
 
     saved = earlier_run(json.loads(json.dumps(kinded(4).record())))
     kinded(4).check_resume(saved)

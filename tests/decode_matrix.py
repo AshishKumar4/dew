@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from attention_oracle import attention_terms
+from attention_oracle import traced_attention_terms
 from gpu_flow import cell
 from kernel_matrix import AXES, head_shapes
 from reference_error import assert_as_exact
@@ -151,14 +151,16 @@ def _step(case: dict[str, str], *, reference: bool):
 
 
 def _terms(case: dict[str, str]):
-    """The step's float64 terms (`attention_terms`): the output's, and a dense step's gradients'."""
+    """The step's float64 terms (`traced_attention_terms`, a program a GPU tier's prepare compiles ahead):
+    the output's, and a dense step's gradients'."""
     keep = (np.arange(CAPACITY)[None, :] < np.asarray(LENGTHS)[:, None])[:, None, None, :]
 
     def terms(query, key, value, dout, sinks):
         hooks = _hooks(case, sinks)
-        sunk = None if hooks["sinks"] is None else np.asarray(hooks["sinks"], np.float64)
-        out, dq, dk, dv, *_ = attention_terms(query, key, value, dout, keep, sinks=sunk,
-                                              softcap=hooks["softcap"])
+        with jax.enable_x64(new_val=True):
+            sunk = None if hooks["sinks"] is None else jnp.asarray(hooks["sinks"], jnp.float64)
+            out, dq, dk, dv, *_ = traced_attention_terms(query, key, value, dout, keep, sinks=sunk,
+                                                         softcap=hooks["softcap"])
         return (out,) if case["layout"] == "paged" else (out, dq, dk, dv)
 
     return terms

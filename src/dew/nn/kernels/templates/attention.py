@@ -29,8 +29,8 @@ import enum
 import functools
 import math
 import operator
-from collections.abc import Callable
-from typing import ClassVar, NamedTuple, overload
+from collections.abc import Callable, Sequence
+from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -40,11 +40,14 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew._hashing import fmix32
 from dew.nn.aligned import aligned_sum
-from dew.nn.derivatives import Protected, contracted, surrogate
-from dew.nn.float_bits import binade_of, lowered_rounded, raised_exactly
-from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import scaled_contraction
-from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side, laid
+from dew.nn.derivatives import Protected, contracted, straight_through
+from dew.nn.float_bits import binade_of, raised_exactly
+from dew.nn.kernels import generation
+from dew.nn.kernels.templates import band, scaled_contraction
+from dew.nn.kernels.templates.axes import whole
+from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
+from dew.nn.kernels.templates.narrowing import narrowing_settled
+from dew.nn.nested import nested
 from dew.nn.precision import (
     at_least_fp32,
     compensated_sum,
@@ -52,9 +55,7 @@ from dew.nn.precision import (
     float32_einsum,
     lowered_divide,
     power2,
-    split_bits,
     two_sum,
-    uncontracted,
 )
 
 DTYPES = (jnp.float32, jnp.bfloat16, jnp.float16)
@@ -69,6 +70,31 @@ ROWS = 32
 BLOCK = WARPS * ROWS
 """The most rows or keys a tile takes, the block a call pads to (`padded_call`): a warp's rows a warp
 (FlashAttention 2's 128 a program)."""
+
+
+def on_gpu() -> bool:
+    """Whether calls are chosen for a GPU of sm80 or later, where the GPU mainloops run (`bf16_dot_runs`):
+    the target's backend (`generation.backend`), which an assumed GPU answers for, so a step a Trainer or an
+    AOT lowering traces under `generation.assumed` compiles the mainloop the GPU runs, not the host's (audit
+    K5: the host's placement, `gpu_placed`, sent such a step to the plain-JAX mainloop)."""
+    return generation.backend() == 'gpu' and generation.bf16_dot_runs()
+
+
+DROPS_NOT = ("the template's GPU mainloops draw probability dropout over 16-bit operands alone (the Mosaic "
+             "dropping walk's, forward and backward; the Triton mainloop takes none): a dropping fp32 call "
+             "there would run the plain-JAX mainloop, so the selector leaves it to the reference path")
+"""Why 'auto' leaves a dropping call on a GPU to the reference path where the Mosaic walk does not draw it
+(`drops`)."""
+
+
+def drops(dtype) -> bool:
+    """Whether the route's own mainloop here draws probability dropout over operands of `dtype`: the plain-JAX
+    mainloop's off a GPU (or on one before sm80, where the GPU mainloops do not run, `on_gpu`), and the
+    Mosaic mainloop's dropping walk over bf16 or fp16 operands on an sm80 or later GPU, its forward and its
+    backward, at the call's own query and key places or a sequence slice's global ones (`DropPlaces`)
+    (`attention_mosaic_program.refused`: but for fp16 past a rate of 1 - 2^-16, whose dropped weights pass
+    its largest, which the plain-JAX one takes); fp32 there runs the plain-JAX one (`DROPS_NOT`)."""
+    return not on_gpu() or jnp.dtype(dtype).itemsize == 2
 
 
 @jax.tree_util.register_dataclass
@@ -93,13 +119,19 @@ class KeySpans:
     then `[B, Q // per_span]`: a key head's packed rows of one position (`attention_decode.packed`), or a
     call's every query where lengths and starts alone bound its keys (`spans`), which a program reads by
     position (`per_query` repeats them)."""
+    excluded: bool = dataclasses.field(default=True, metadata={"static": True})
+    """Whether a row of no mass (its every logit -inf) reads zero, Dew's exclusion, a template call's by
+    default (a score hook that masks a row's every key empties it); where not, a call whose spans hide no
+    logical key (the dispatch's call of no mask or of a finite fill, `dew.nn.attention.template_attention`;
+    a banded call's copies of its keys, `attention_products.selected`), NaN, as the reference path's jax.nn
+    softmax reads it (`attention_algebra.Forward.massless_nan`, row 14116)."""
 
     def per_query(self) -> "KeySpans":
         """These spans an interval a query (`per_span` 1)."""
         if self.per_span == 1:
             return self
         start, end = (jnp.repeat(bound, self.per_span, axis=1) for bound in (self.start, self.end))
-        return KeySpans(start, end, self.query_ids, self.key_ids, self.keys, self.form)
+        return dataclasses.replace(self, start=start, end=end, per_span=1)
 
 
 def within(keys: jax.Array, start: jax.Array, end: jax.Array,
@@ -118,17 +150,25 @@ def within(keys: jax.Array, start: jax.Array, end: jax.Array,
     return seen if ids is None else seen & (ids[0] == ids[1])
 
 
-def dense(spans: KeySpans) -> jax.Array:
-    """Whether each key is visible to each query (`within`), every one: `[B, Q, K]` boolean, by broadcasting
-    alone, so a batch-sharded call's spans take no gather."""
+def dense(spans: KeySpans, columns: jax.Array | None = None) -> jax.Array:
+    """Whether each key is visible to each query (`within`), every one, or each of `columns` (key indices, a
+    tile's, none past the call's keys visible): `[B, Q, K]` boolean, by broadcasting alone, so a
+    batch-sharded call's spans take no gather."""
     spans = spans.per_query()
-    keys = jnp.arange(spans.keys)[None, None, :]
-    ids = (None if spans.query_ids is None or spans.key_ids is None
-           else (spans.query_ids[:, :, None], spans.key_ids[:, None, :]))
+    every = columns is None
+    if not every and not spans.keys:
+        return jnp.zeros((*spans.start.shape[:2], columns.shape[0]), bool)
+    columns = jnp.arange(spans.keys) if every else columns
+    keys = columns[None, None, :]
+    key_ids = (spans.key_ids if every or spans.key_ids is None
+               else spans.key_ids[:, jnp.minimum(columns, spans.keys - 1)])
+    ids = (None if spans.query_ids is None or key_ids is None
+           else (spans.query_ids[:, :, None], key_ids[:, None, :]))
     # A run axis stays last (`within`), the keys' axis beside the queries'.
     start, end = ((spans.start[:, :, None, :], spans.end[:, :, None, :]) if spans.start.ndim == 3
                   else (spans.start[:, :, None], spans.end[:, :, None]))
-    return within(keys, start, end, ids)
+    visible = within(keys, start, end, ids)
+    return visible if every else visible & (keys < spans.keys)
 
 
 def reads(spans: KeySpans) -> jax.Array:
@@ -281,11 +321,11 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         # The query's document's keys within the window's places run together in document order, since
         # their places never decrease along it, and their first and last key indices bound the span.
         before, after = window_sides(causal, sliding_window)
-        query_places, key_places = _widened(positions)
+        query_places, key_places = widened_places(positions)
         ordered = _least_after(jnp.take_along_axis(key_places, order, axis=1),
                                None if key_ids is None else jnp.take_along_axis(key_ids, order, axis=1))
-        start, end = _narrowed(start, end, order, run_lo, run_hi, ordered, _moved(query_places, -before),
-                               _moved(query_places, after))
+        start, end = _narrowed(start, end, order, run_lo, run_hi, ordered,
+                               moved_places(query_places, -before), moved_places(query_places, after))
     elif sliding_window is not None and positions is None:
         # No two places of the call lie further apart than its queries and keys, so a wider window
         # keeps what that one does, and its bounds stay within int32.
@@ -337,7 +377,8 @@ def _by_row(spans: KeySpans, causal: bool, *narrowings) -> KeySpans:
     queries = spans.start.shape[1]
     if spans.form != "spans" or queries <= 1 or causal or any(x is not None for x in narrowings):
         return spans
-    return KeySpans(spans.start[:, :1], spans.end[:, :1], None, None, spans.keys, spans.form, queries)
+    return dataclasses.replace(spans, start=spans.start[:, :1], end=spans.end[:, :1], query_ids=None,
+                               key_ids=None, per_span=queries)
 
 
 def _grouped(start: jax.Array, end: jax.Array, place: jax.Array, own: jax.Array,
@@ -349,7 +390,7 @@ def _grouped(start: jax.Array, end: jax.Array, place: jax.Array, own: jax.Array,
     from dew.nn.visibility import block_ends, block_starts
 
     floor, bound = document
-    for groups, whole in ((block_groups, True), (image_groups, False)):
+    for groups, from_start in ((block_groups, True), (image_groups, False)):
         if groups is None:
             continue
         groups = jnp.asarray(groups)
@@ -357,7 +398,7 @@ def _grouped(start: jax.Array, end: jax.Array, place: jax.Array, own: jax.Array,
         inside = own & (jnp.take_along_axis(groups, at, axis=1) >= 0)
         ends = jnp.take_along_axis(block_ends(groups), at, axis=1)
         end = jnp.where(inside, jnp.maximum(end, jnp.minimum(ends, bound)), end)
-        if whole:
+        if from_start:
             begins = jnp.take_along_axis(block_starts(groups), at, axis=1)
             start = jnp.where(inside, jnp.minimum(start, jnp.maximum(begins, floor)), start)
     return start, end
@@ -376,8 +417,9 @@ def _read_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int, nar
     by_places, windowed, positions = narrowings
     if windowed is not None:
         before, after = windowed
-        query_places, key_places = _widened(positions)
-        by_places = [*by_places, (key_places, _moved(query_places, -before), _moved(query_places, after))]
+        query_places, key_places = widened_places(positions)
+        by_places = [*by_places, (key_places, moved_places(query_places, -before),
+                                  moved_places(query_places, after))]
     start, end = _within_runs(runs, start, end, keys, by_places)
     place, own, block_groups = blocks
     if block_groups is None:
@@ -465,11 +507,11 @@ def _least_after(places: jax.Array, ids: jax.Array | None) -> jax.Array:
     return jax.lax.associative_scan(least, (places, ends), reverse=True, axis=1)[0]
 
 
-def _widened(positions: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+def widened_places(positions: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
     """The queries' and keys' places in one integer dtype that holds both, in which a window's bounds move
-    (`_moved`): a bound past the narrower one's range is still a place the other may hold. A signed and an
-    unsigned dtype that no enabled integer dtype holds both of (int64 beside uint64; int32 beside uint32
-    without x64), whose promotion would leave integers or narrow one, are refused for one dtype."""
+    (`moved_places`): a bound past the narrower one's range is still a place the other may hold. A signed
+    and an unsigned dtype that no enabled integer dtype holds both of (int64 beside uint64; int32 beside
+    uint32 without x64), whose promotion would leave integers or narrow one, are refused for one dtype."""
     query_places, key_places = (jnp.asarray(places) for places in positions)
     ranges = [jnp.iinfo(places.dtype) for places in (query_places, key_places)]
     least, largest = min(int(bounds.min) for bounds in ranges), max(int(bounds.max) for bounds in ranges)
@@ -482,7 +524,7 @@ def _widened(positions: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Arr
                      "integer dtype that holds both: pass them in one")
 
 
-def _moved(places: jax.Array, by: int) -> jax.Array:
+def moved_places(places: jax.Array, by: int) -> jax.Array:
     """`places` moved by `by`, exactly, in their own integer dtype, held at its least and largest rather
     than wrapping: a window's bound past either end of the dtype keeps every place on that side. The move
     runs on the places' distances from the dtype's least, unsigned, which hold any shift a window makes."""
@@ -567,7 +609,7 @@ def key_tiles(form: str, first_query, block_q: int, block_k: int, keys: int, *,
     return 0, tiles
 
 
-def block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
+def _block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
     """The `BlockMap` of `spans` at `block_q` by `block_k` tiles. One interval a query is a call of one
     run: each run's tile envelope over a block's queries and its tiles every query of the block sees whole,
     the envelopes merged into their sorted union where a call has several (`_merged`), the widest run's
@@ -608,6 +650,13 @@ def block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
     q_lo, q_hi = _readers(ranges, key_blocks)
     return BlockMap(lo, hi, full_lo, full_hi, q_lo, q_hi, _uniform_doc(spans.query_ids, block_q),
                     _uniform_doc(spans.key_ids, block_k), block_q, block_k, ranges if runs else None)
+
+
+# A nested program (`dew.nn.nested.nested`): traced once per spans geometry and tile within a staged step, a
+# step's every launch over equal spans reading one map's program (row 6766: 188 traces, 35 s of a
+# block-sparse step's 124 s compile).
+block_map = nested(_block_map, static_argnames=("block_q", "block_k"))
+
 
 
 def _readers(ranges: jax.Array, key_blocks: int) -> tuple[jax.Array, jax.Array]:
@@ -695,6 +744,11 @@ class Kind(tuple, enum.Enum):
     """`[B, H, K]`: one value a key, the tile's keys' `[block_k]`."""
     TILE = ("batch", "heads", "queries", "keys")
     """`[B, H, Q, K]`: one value an entry, the tile's `[block_q, block_k]` (a dense bias)."""
+    BAND = ("batch", "heads", "queries", "band")
+    """`[B, H, Q, Kb]`: one value an entry within a band of keys about each query (`band_width`), the tile's
+    `[block_q, block_k]` at its key tile's column of the band (`band_tile`), zeros where the tile lies past
+    the band. Its origins, the key each query's column 0 holds (`band_origins`, `[B, 1, Q]` int32), are the
+    side after it, a QUERY one (`band_origins_of`), which its hook takes and leaves (`band_hook`)."""
     OUTPUT = ("batch", "queries", "heads", "width")
     """`[B, Q, H, Dv]`: one value an output entry, the output tile's `[block_q, Dv]` (a gate)."""
     WIDTH = ("heads", "width")
@@ -716,54 +770,36 @@ def kinds_of(sides: tuple[Side, ...]) -> tuple[Kind, ...]:
     return tuple(map(kind_of, sides))
 
 
-BAND_GROUP = 768
-"""The queries one band origin serves (`band_origins`): a multiple of every program's query rows a launch
-of the template holds (64 to 256: one to three 64-row consumers, two 128-row ones), so a tile of a band
-reads one rectangle whatever launch reads it."""
-
-BAND_ALIGN = 256
-"""What a band's origins are whole multiples of (`band_origins`): every key tile the template's launches
-walk (16 to 256 keys), so a band's column of a key tile is a whole tile of it."""
+TILED = (Kind.TILE, Kind.BAND)
+"""The side kinds a score tile holds an entry of each (`tiled`): a dense tile's and a band's."""
 
 
-def band_width(extent: int) -> int:
-    """The columns a band of `extent` holds a query (`band_origins`): every key within `extent` of each query
-    of a `BAND_GROUP`, from the group's origin, in whole `BAND_ALIGN`s."""
-    return -(-(BAND_GROUP + extent + BAND_ALIGN - 2) // BAND_ALIGN) * BAND_ALIGN
-
-
-def band_origins(offset: jax.Array, queries: int, extent: int) -> jax.Array:
-    """The key each query's band column 0 holds, `[B or 1, Q]` int32: of query `q` in group `g` (`q //
-    BAND_GROUP`), the last whole `BAND_ALIGN` at or before `offset + g BAND_GROUP - (extent - 1)`, where
-    `offset` (`[]` or `[B]`) is a query's place less its index, the key it is at (0 for a prefill from the
-    first key, a chunk's first place for a chunked one). Column `c` of query `q`'s band is key `origin + c`;
-    every key from `extent - 1` before the query's place through its place is within its `band_width`."""
-    groups = (jnp.arange(queries, dtype=jnp.int32) // BAND_GROUP) * BAND_GROUP
-    start = jnp.reshape(jnp.asarray(offset, jnp.int32), (-1, 1)) + groups[None, :] - (extent - 1)
-    return jnp.floor_divide(start, BAND_ALIGN) * BAND_ALIGN
-
-
-def band_dense(values: jax.Array, offset: jax.Array, extent: int, keys: int) -> jax.Array:
-    """A band's `values` `[B or 1, H or 1, Q, band_width(extent)]` (`band_origins`) written out over `keys`,
-    `[B or 1, H or 1, Q, K]`: each key in a query's band its column's value, every other key's zero."""
-    rows, heads, queries, width = values.shape
-    origins = band_origins(offset, queries, extent)
-    column = jnp.arange(keys, dtype=jnp.int32)[None, None, :] - origins[:, :, None]
-    inside = (column >= 0) & (column < width)
-    # The rows the values and the origins broadcast to: a row of either broadcasts, none of either is none.
-    batch = jnp.broadcast_shapes((rows,), (origins.shape[0],))[0]
-    index = jnp.broadcast_to(jnp.clip(column, 0, width - 1)[:, None], (batch, heads, queries, keys))
-    read = jnp.take_along_axis(jnp.broadcast_to(values, (batch, heads, queries, width)), index, axis=-1)
-    return jnp.where(inside[:, None], read, jnp.zeros((), values.dtype))
+def tiled(kind: Kind) -> Kind:
+    """A side operand's kind as a score tile holds its values: a band's a tile's (`band_tile`), every
+    other its own."""
+    return Kind.TILE if kind is Kind.BAND else kind
 
 
 def scored(tile: jax.Array, kind: Kind) -> jax.Array:
     """A score side operand's values over its own tile axes (its kind's queries and keys, as a launch loads
     them) as the score tile's `[queries, keys]`: a singleton along the axis it does not vary on (`hooks.laid`
-    over `SCORE_TILE`)."""
+    over `SCORE_TILE`), a band's its tile's (`tiled`)."""
+    kind = tiled(kind)
     if "queries" not in kind:
         return tile[None, :]
     return tile if "keys" in kind else tile[:, None]
+
+
+def band_origins_of(kinds: Sequence[Kind]) -> dict[int, int]:
+    """Each band side's place among a hook's `kinds` and its origins' (the QUERY side after it,
+    `Kind.BAND`); raises where a band's next side is no QUERY one."""
+    pairs = {}
+    for index, kind in enumerate(kinds):
+        if kind is Kind.BAND:
+            if index + 1 >= len(kinds) or kinds[index + 1] is not Kind.QUERY:
+                raise ValueError("a band side is followed by its origins, a QUERY side (`Kind.BAND`)")
+            pairs[index] = index + 1
+    return pairs
 
 
 @jax.tree_util.register_dataclass
@@ -822,28 +858,42 @@ def _spread_sinks(shape: tuple[int, int, int]) -> Callable:
 
 
 @dataclasses.dataclass(frozen=True)
-class Capped(tuning.FieldHook):
+class Capped(FieldHook):
     """Gemma 2's logit cap as a score hook, `softcap * tanh(logits / softcap)` on the scaled logits as
     `reference_attention` takes it, reading no position: equal for equal caps, so a launch built once for
     its static facts serves every layer of one cap (`tuning.lowered_once`), and its call reads its cap
-    alone, so one rebuilt each call shares its analysis (`tuning.FieldHook`)."""
+    alone, so one rebuilt each call shares its analysis (`FieldHook`). Of fp32 logits the quotient
+    is the logits times the cap's fp32 reciprocal (`reciprocal`), the arithmetic every backend runs alike
+    and its gradient's too: a division by a constant is XLA:CPU's multiply by its reciprocal, not correctly
+    rounded (ledger 1402), and a kernel's division has no correctly rounded form every body lowers. Of any
+    other dtype, or a cap whose fp32 reciprocal is no finite nonzero number (a cap past fp32's range), the
+    logits are divided by the cap in their own dtype."""
 
     softcap: float
 
+    @property
+    def reciprocal(self) -> float:
+        """The fp32 cap's reciprocal, an fp32 division's (rounded once, where a float64 quotient rounded to
+        fp32 rounds twice), which its logits are multiplied by, the forward's fold
+        (`attention_algebra.folds`) reading the same."""
+        return float(np.float32(1) / np.float32(self.softcap))
+
     def __call__(self, logits: jax.Array, q_pos: jax.Array, k_pos: jax.Array) -> jax.Array:
         del q_pos, k_pos
+        if logits.dtype == jnp.float32 and 0 < abs(self.reciprocal) < math.inf:
+            return self.softcap * jnp.tanh(logits * self.reciprocal)
         return self.softcap * jnp.tanh(logits / self.softcap)
 
 
 @dataclasses.dataclass(frozen=True)
-class Biased(tuning.FieldHook):
+class Biased(FieldHook):
     """`score_mod`'s logits (the scaled logits where None) plus a bias as a score hook, its parameters the
     bias's terms: the tile's keys' `[1, k]` (a `Kind.KEY` one: ALiBi's slope times each key's place), its
     entries' `[q, k]` (a `Kind.TILE` one: a dense bias), or its queries' `[q, 1]` and keys' `[1, k]` (a
     `Kind.QUERY` and a `Kind.KEY` one: `dew.nn.attention.SeparableBias`, FoX's prefix at the query less the
     key's). The terms are summed before the logits take them, so a logit adds their difference and not each
     one's magnitude, after a softcap as `reference_attention` adds its bias: equal for equal inner hooks
-    (`Capped`); its call reads its inner hook alone (`tuning.FieldHook`)."""
+    (`Capped`); its call reads its inner hook alone (`FieldHook`)."""
 
     score_mod: Callable | None = None
 
@@ -853,7 +903,21 @@ class Biased(tuning.FieldHook):
 
 
 @dataclasses.dataclass(frozen=True)
-class Filled(tuning.FieldHook):
+class Banded(FieldHook):
+    """A score hook `score_mod(s, q, k, band)` of one band side (`Kind.BAND`) as the template calls it, the
+    band's origins the side after it: `score_mod` of the band's tile alone, the origins its launch's, which
+    it reads the band by (`band.band_tile`). Its call reads its inner hook alone (`FieldHook`)."""
+
+    score_mod: Callable
+
+    def __call__(self, logits: jax.Array, q_pos: jax.Array, k_pos: jax.Array, band: jax.Array,
+                 origins: jax.Array) -> jax.Array:
+        del origins
+        return self.score_mod(logits, q_pos, k_pos, band)
+
+
+@dataclasses.dataclass(frozen=True)
+class Filled(FieldHook):
     """A masked logit as a score hook (`dew.nn.attention`'s `mask_fill`): `score_mod`'s logits (the scaled
     logits where None), its parameters the hook's first `inner`, at each key the query's spans show it
     (`within`), and the logit `fill` at every other, which the softmax weighs as the portable path's
@@ -861,7 +925,7 @@ class Filled(tuning.FieldHook):
     hook's, are the spans' bounds (`KeySpans.start` and `end`, each of its `runs` intervals' a `Kind.QUERY`
     one, starts first) and, where it packs `documents`, the queries' ids (`Kind.QUERY`) and the keys'
     (`Kind.KEY`), integers as the spans hold them, which take no derivative: equal for equal facts and inner
-    hooks (`tuning.FieldHook`)."""
+    hooks (`FieldHook`)."""
 
     fill: float
     runs: int
@@ -1199,11 +1263,20 @@ def shared_place(shape: tuple[int, ...], row, head) -> tuple:
     return (row if shape[0] > 1 else 0), (head if shape[1] > 1 else 0)
 
 
-def _per_head(param: Side, row: jax.Array, head: jax.Array) -> jax.Array:
-    """`param` as the reference reads it for one batch row and query head, over every query and key."""
+def _per_head(param: Side, row: jax.Array, head: jax.Array, keys: int | None = None,
+              origins: Side | None = None) -> jax.Array:
+    """`param` as the reference reads it for one batch row and query head, over every query and `keys`
+    keys: a band's written out over them from its `origins` (`band_dense`)."""
     value = param.value
-    if param.axes in (Kind.QUERY, Kind.KEY, Kind.TILE):
+    # A band's origins' row the call's own (its values' and its origins' rows each shared apart).
+    origin_row = None if origins is None else shared_place(origins.value.shape, row, 0)[0]
+    if param.axes in (Kind.QUERY, Kind.KEY, Kind.TILE, Kind.BAND):
         row, head = shared_place(value.shape, row, head)
+    if kind_of(param) is Kind.BAND:
+        assert origins is not None and origin_row is not None, "a band is read by its origins, after it"
+        # Its origins whole keys whatever dtype a truth's draw widened them to (`band_read`'s).
+        return band.band_read(value[row, head], origins.value[origin_row, 0],
+                              jnp.arange(keys, dtype=jnp.int32))
     match kind_of(param):
         case Kind.HEAD:
             return value[head]
@@ -1217,6 +1290,7 @@ def _per_head(param: Side, row: jax.Array, head: jax.Array) -> jax.Array:
             return value[row, :, head]
         case Kind.WIDTH:
             raise ValueError("a width's parameter is a prologue's (`prologued`), no score or output hook's")
+    raise ValueError(f"no score or output hook takes a side of kind {kind_of(param)!r} as its tile")
 
 
 def logit_scale(width: int, scale: float | None) -> float:
@@ -1314,15 +1388,32 @@ def score_modded(products: jax.Array, hooks: Hooks) -> jax.Array:
     batch, heads, queries, keys = products.shape
     q_pos, k_pos = jnp.arange(queries)[:, None], jnp.arange(keys)[None, :]
 
+    sides = hooks.score.sides
+    pairs = band_origins_of(kinds_of(sides))
+
     def one(row, head):
-        params = (_per_head(p, row, head) for p in hooks.score.sides)
+        params = (_per_head(p, row, head, keys, sides[pairs[index]] if index in pairs else None)
+                  for index, p in enumerate(sides))
         return score_mod(products[row, head], q_pos, k_pos, *params)
 
     return jax.vmap(jax.vmap(one, in_axes=(None, 0)), in_axes=(0, None))(jnp.arange(batch), jnp.arange(heads))
 
 
+@overload
 def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-              *, scale: float | None = None, residuals: bool = False):
+              *, scale: float | None = None, residuals: Literal[False] = False, rounded_to=None) -> jax.Array:
+    ...
+
+
+@overload
+def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
+              *, scale: float | None = None, residuals: Literal[True], rounded_to=None
+              ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ...
+
+
+def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
+              *, scale: float | None = None, residuals: bool = False, rounded_to=None):
     """The template's arithmetic in XLA ops: `query` `[B, Q, H, D]` over `key` and `value` `[B, K, Hk, D]` and
     `[B, K, Hk, Dv]`, a query head reading the key head it shares with `H // Hk` others, the keys `spans`
     leaves it. As the kernels compute it: products of the inputs accumulated in fp32 (fp64 for fp64
@@ -1331,11 +1422,16 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     logits, the softmax from `hooks.initial` in fp32 (or the wider of the inputs' and the state's dtypes),
     the probabilities rounded to the values' dtype for their product, the output normalized in fp32 and
     `output_mod` applied before it rounds to the query's dtype. A query that sees no key and starts from
-    no state gives zeros. With `residuals`, also each query's running maximum `m` and denominator `total`
-    `[B, H, Q]` (natural log, unnormalized), in the softmax's dtype, a query that sees no key and starts
-    from no state holding 0 for both, so every residual is finite; a softmax resumed from them (`Initial`)
-    starts such a query from `m = -inf`. No hooks where `hooks` is None."""
+    no state gives zeros where its spans exclude it (`KeySpans.excluded`); elsewhere one from no state that
+    weighs none of its keys (every logit -inf) gives NaN, as jax.nn's softmax does, its denominator NaN.
+    With `residuals`, also each query's
+    running maximum `m` and denominator `total` `[B, H, Q]` (natural log, unnormalized), in the softmax's
+    dtype, a query that sees no key and starts from no state holding 0 for both; a softmax resumed from them
+    (`Initial`) starts such a query from `m = -inf`. No hooks where `hooks` is None. `rounded_to`, where
+    given, is the dtype the probabilities round to in the values' stead: values a caller widened (its copies'
+    gradients summed wide) weighed as their own dtype's (`attention_products._widely`)."""
     hooks = Hooks() if hooks is None else hooks
+    rounded_to = value.dtype if rounded_to is None else jnp.dtype(rounded_to)
     walked_initial(hooks.initial)
     batch, queries, heads, _ = query.shape
     kv_heads = key.shape[2]
@@ -1359,41 +1455,55 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     p = jnp.exp(logits - safe[..., None])
     carried = jnp.where(jnp.isfinite(m0), jnp.exp(m0 - safe), 0)
     total = total0 * carried + jnp.sum(p, axis=-1)
+    # A row of no mass of a call its spans do not exclude (`KeySpans.excluded`) reads NaN, its value and its
+    # derivative, as jax.nn's softmax reads it (`attention_algebra.Forward.massless_nan`, row 14116): its
+    # sums over a NaN, which no other row's derivative meets.
+    massless = (total == 0) if not spans.excluded and spans.keys > 0 and hooks.initial is None else None
 
-    def valued(weights: jax.Array, *, cotangent_wide: bool = False) -> jax.Array:
-        # The weights narrowed to the values' dtype times the values, a query group's over its key head. With
-        # `cotangent_wide` the weights' cotangent dO·Vᵀ fp32, the product's value and the values' cotangent
-        # the narrowed one's as they are: an fp16 dropping call's reached 8 x 2^15 before the small weight
-        # that takes it finite, inf in fp16 (row 9506's gradients).
+    def valued(weights: jax.Array, *, bound: float | None = None) -> jax.Array:
+        # The weights narrowed to the values' dtype times the values, a query group's over its key head.
+        # Values a caller widened (`rounded_to`), and an fp16 dropping call's, take their weights rounded
+        # straight through, held wide, so the weights' and the values' cotangents are the wide product's
+        # (an fp16 dropping call's reached 8 x 2^15 before the small weight that takes it finite, inf in
+        # fp16, row 9506's gradients); where a dropping call's multiplier `bound` can take a weight past
+        # fp16's largest, at each row's power of two, as the kernels' scaled parts hold them
+        # (`attention_algebra.weights_parts`): a kept weight of 1 times a multiplier of 2^16 (train 1452's
+        # review).
         def product(grouped, operand):
             return float32_einsum("bhgqk,bkhd->bhgqd", grouped, operand, precision=REFERENCE_PRECISION,
                                   preferred_element_type=wide).reshape(batch, heads, queries, value.shape[-1])
 
         grouped = weights.reshape(batch, kv_heads, heads // kv_heads, queries, spans.keys)
-        narrowed = product(grouped.astype(value.dtype), value)
-        if not cotangent_wide:
-            return narrowed
-        # Its value the narrowed product's; its derivatives at every order the same bilinear product's in
-        # fp32, the narrowing straight through, both operands live (`derivative_of`).
-        rounded = grouped.astype(value.dtype).astype(grouped.dtype)
-        wide_product = product(grouped + jax.lax.stop_gradient(rounded - grouped),
-                               value.astype(grouped.dtype))
-        return jax.lax.stop_gradient(narrowed) + derivative_of(wide_product)
+        sixteen = bound is not None and jnp.dtype(rounded_to) == jnp.float16
+        if rounded_to == value.dtype and not sixteen:
+            return product(grouped.astype(rounded_to), value)
+        past = bound is not None and sixteen and bound > float(jnp.finfo(jnp.float16).max)
+        rounded = (_narrowed_held(grouped, rounded_to) if past
+                   else grouped.astype(rounded_to).astype(grouped.dtype))
+        return product(straight_through(grouped, rounded), value.astype(grouped.dtype))
+
+    def nan_massless(normalized: jax.Array, acc: jax.Array) -> jax.Array:
+        # A row of no mass its sums over a NaN, its derivative NaN through them (`massless`).
+        if massless is None:
+            return normalized
+        return jnp.where(massless[..., None], acc / jnp.where(massless, jnp.nan, 1.0)[..., None], normalized)
 
     drop = hooks.drop
     if hooks.rounds is not None:
         # The codes at the row's maximum (`Hooks.rounds`), its denominator the weights' own.
         acc = acc0 * carried[..., None] + valued(coded(p, hooks.rounds))
-        normalized = jnp.where(total[..., None] > 0, acc / jnp.where(total > 0, total, 1)[..., None], 0)
+        normalized = nan_massless(
+            jnp.where(total[..., None] > 0, acc / jnp.where(total > 0, total, 1)[..., None], 0), acc)
     elif drop is None:
         acc = acc0 * carried[..., None] + valued(p)
         normalized = jnp.where(total[..., None] > 0, acc / jnp.where(total > 0, total, 1)[..., None], 0)
         if hooks.initial is None or hooks.initial.valueless:
-            normalized = held_mean(acc, total, value.dtype, functools.partial(
-                _scaled_mean, logits, value, m0, total0, acc0))
+            normalized = held_mean(acc, total, rounded_to, functools.partial(
+                _scaled_mean, logits, value, m0, total0, acc0, rounded_to))
         if hooks.output.fn is None and jnp.dtype(query.dtype).itemsize == 2:
             # Rounded to odd for its narrowing, as the kernels' quotients outside a register epilogue are.
             normalized = narrowing_settled(normalized, acc, total, query.dtype)
+        normalized = nan_massless(normalized, acc)
     else:
         # Normalized before the draw's multiplier narrows them, as the kernels take them: a kept weight's z
         # times its normalized weight stays in the values' range where z times the unnormalized one may not
@@ -1408,12 +1518,27 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
 
         drawn = jax.vmap(jax.vmap(multiplier, in_axes=(None, 0)), in_axes=(0, None))(jnp.arange(batch),
                                                                                     jnp.arange(heads))
+        if massless is not None:
+            inverse = jnp.where(massless, jnp.nan, inverse)
         normalized = acc0 * (carried * inverse)[..., None] + valued((p * inverse[..., None]) * drawn,
-                                                                   cotangent_wide=value.dtype == jnp.float16)
-
+                                                                   bound=drop.bound)
+    if massless is not None:
+        total = jnp.where(massless, jnp.nan, total)
     out = output_hooked(normalized, hooks.output.fn, hooks.output.sides)
     out = jnp.swapaxes(out.astype(query.dtype), 1, 2)
     return (out, safe, total) if residuals else out
+
+
+def _narrowed_held(x: jax.Array, dtype) -> jax.Array:
+    """`x` rounded to `dtype`, held in `x`'s own dtype; an entry past `dtype`'s range rounded at its row's
+    power of two (its last axis', the row's largest at `2^13`) instead, as the kernels' scaled parts hold a
+    dropping call's weights (`attention_algebra.weights_parts`), every other entry as it narrows."""
+    largest = jnp.max(jnp.abs(x), axis=-1, keepdims=True, initial=0)
+    _, exponent = jnp.frexp(jnp.where(largest > 0, largest, 1))
+    shift = 14 - exponent
+    scaled = power2(power2(x, shift).astype(dtype).astype(x.dtype), -shift)
+    past = jnp.abs(x) > float(jnp.finfo(dtype).max)
+    return jnp.where(past, scaled, x.astype(dtype).astype(x.dtype))
 
 
 def saturated(x: jax.Array, finite_operands: jax.Array, dtype=None) -> jax.Array:
@@ -1426,101 +1551,6 @@ def saturated(x: jax.Array, finite_operands: jax.Array, dtype=None) -> jax.Array
     largest = jnp.finfo(x.dtype if dtype is None else dtype).max
     past = finite_operands & (jnp.abs(x) > largest)
     return jnp.where(past, jnp.where(x > 0, largest, -largest).astype(x.dtype), x)
-
-
-def _narrowing_settled(out: jax.Array, acc: jax.Array, divisor: jax.Array, dtype: DTypeLike) -> jax.Array:
-    """`narrowing_settled`'s value."""
-    if out.dtype != jnp.float32:
-        return out
-    above = _remainder_sign(acc, out, divisor)
-    div_bits = jax.lax.bitcast_convert_type(divisor, jnp.int32)
-    positive = jax.lax.broadcast_in_dim((div_bits > 0) & (div_bits < 0x7F800000), acc.shape,
-                                        tuple(range(divisor.ndim)))
-    bits = jax.lax.bitcast_convert_type(out, jnp.int32)
-    # One fp32 ulp toward the exact quotient: up in magnitude where it lies past the rounded one's side, its
-    # side read from its sign bit (a subnormal's comparison with zero reads it as zero where the CPU treats
-    # subnormal operands as zero).
-    toward = jnp.where((above > 0) == (bits > 0), 1, -1).astype(jnp.int32)
-    odd = jax.lax.bitcast_convert_type(bits + toward, jnp.float32)
-    nudged = _between(bits, dtype) & (above != 0) & jnp.isfinite(out) & jnp.isfinite(acc) & positive
-    return jnp.where(nudged, odd, out)
-
-
-narrowing_settled = contracted("test_the_narrowing_settle_holds_every_order")(
-    surrogate(_narrowing_settled, lambda dtype, primals, tangents, value: tangents[0], nondiff_argnums=(3,)))
-"""`out`, the sums `acc` over `divisor` as the finish formed it (fp32; a recovered subnormal's bits,
-`attention_algebra.quotient`), rounded to odd where it narrows to the 16-bit `dtype`: where it lands exactly
-between two values of `dtype` (`_between`) and is not the exact quotient, one fp32 ulp toward it, so the
-narrowing rounds once as the exact quotient would: the exact output 65519.9995 of one kept key of 65504
-rounded to fp32's 65520, which tied to inf in fp16 (the base review of 545370f65, F3; row 9544). The side is
-the sign of `acc` less `out` times `divisor`, exact (`_remainder_sign`). A finite fp32 `out` over a positive
-divisor alone; any other, a held one (its dtype's largest, no tie) and a guarded zero as they are, selected,
-no arithmetic on them. Its derivative is `out`'s on every entry, nudged or not (`surrogate`). The bound left
-at fp32's resolution, as the fp32 reference's: `divisor` is the one rounded (a dropping call's total times
-its multiplier's rest, `dropped_total`), and the sums and exponentials before it round as the reference's
-do, so an exact output within their rounding of a boundary may narrow past it."""
-
-
-def _remainder_sign(acc: jax.Array, quotient: jax.Array, divisor: jax.Array) -> jax.Array:
-    """A value of the sign of `acc - quotient * divisor` (fp32, finite) at every 16-bit narrowing tie
-    (`_between`), exact with row-hoisted divisor scaling and splitting: `divisor` is scaled once per row into
-    `[1/4, 1/2)` and split into two exact 12-bit halves `(d_hi, d_lo)`. Every 16-bit tie `quotient` has at
-    most 12 significant bits (9 for bf16, 12 for fp16), so `q_scaled * d_hi` and `q_scaled * d_lo` are exact
-    in fp32 with no per-element bit splitting; tiny `|quotient| < 2^-100` is scaled up by `2^52` so every
-    intermediate stays normal down to `2^-149`. Flushing paths (`bodies.subnormals`) scale through bit
-    arithmetic (`raised_exactly`, `lowered_rounded`) so subnormal accumulators and quotients never flush,
-    while non-flushing GPU kernels use two power-of-two multiplies to avoid Triton register spills (row
-    11648)."""
-    from dew.nn.kernels.templates import bodies
-
-    shift = jnp.clip(binade_of(divisor), -149, 127) + 2
-    dims = tuple(range(divisor.ndim))
-
-    def expand(x: jax.Array) -> jax.Array:
-        return jax.lax.broadcast_in_dim(x, acc.shape, dims)
-    def scale_bits(x: jax.Array, power: jax.Array) -> jax.Array:
-        return jnp.where(power >= 0, raised_exactly(x, jnp.maximum(power, 0)),
-                         lowered_rounded(x, jnp.maximum(-power, 0)))
-
-    def compute(*, flushing: bool) -> jax.Array:
-        if flushing:
-            scaled = scale_bits(divisor, -shift)
-            bump = jnp.where(binade_of(quotient) < -100, jnp.int32(52), jnp.int32(0))
-            q_scaled = raised_exactly(quotient, bump)
-            acc_scaled = scale_bits(acc, bump - expand(shift))
-        else:
-            first = jnp.right_shift(shift + 1, 1)
-            second = shift - first
-            s1 = jax.lax.bitcast_convert_type(jnp.left_shift(127 - first, 23).astype(jnp.int32), jnp.float32)
-            s2 = jax.lax.bitcast_convert_type(jnp.left_shift(127 - second, 23).astype(jnp.int32), jnp.float32)
-            scaled = (divisor * s1) * s2
-            bump = jnp.where(jnp.abs(quotient) < np.float32(2.0 ** -100),
-                             np.float32(2.0 ** 52), np.float32(1.0))
-            q_scaled = quotient * bump
-            acc_scaled = (acc * (expand(s1) * bump)) * expand(s2)
-        (scaled,) = uncontracted(scaled)
-        unsigned, mask, _ = split_bits(np.float32)
-        d_hi = jax.lax.bitcast_convert_type(
-            jax.lax.bitcast_convert_type(scaled, unsigned) & np.array(mask, unsigned), jnp.float32)
-        d_lo = scaled - d_hi
-        return (acc_scaled - q_scaled * expand(d_hi)) - q_scaled * expand(d_lo)
-
-    return bodies.subnormals(compute, acc.dtype)
-
-def _between(bits: jax.Array, dtype: DTypeLike) -> jax.Array:
-    """Whether each fp32 value of `bits` (its int32 bits) lies exactly between two neighbouring values of the
-    16-bit `dtype`, the tie its narrowing rounds to even: the significand bits the narrowing drops (16 of
-    bf16's, 13 of fp16's normals, more below its least normal, 2^-14) are a one and zeros."""
-    found = jnp.finfo(dtype)
-    exponent = jnp.right_shift(bits, 23) & 0xFF
-    significand = (bits & 0x7FFFFF) | jnp.where(exponent > 0, 0x800000, 0)
-    dropped = 23 - (found.nmant)
-    if found.minexp > -126:
-        # Below the dtype's least normal its narrowing drops a bit more a binade, down to the significand's
-        # whole 24 (half the least subnormal, 2^-25 in fp16, its last tie).
-        dropped = dropped + jnp.clip(127 + found.minexp - exponent, 0, 24 - dropped)
-    half = jnp.left_shift(1, dropped - 1)
-    return (significand & (2 * half - 1)) == half
 
 
 def held_mean(acc: jax.Array, total: jax.Array, dtype, law) -> jax.Array:
@@ -1537,7 +1567,7 @@ def held_mean(acc: jax.Array, total: jax.Array, dtype, law) -> jax.Array:
 
 
 def _scaled_mean(logits: jax.Array, value: jax.Array, m0: jax.Array, total0: jax.Array,
-                 acc0: jax.Array) -> jax.Array:
+                 acc0: jax.Array, rounded_to=None) -> jax.Array:
     """The mean of the values `[B, K, Hk, Dv]` at the logits `[B, H, Q, K]` beside a state (its maximum `m0`
     and mass `total0`, `[B, H, Q]`, and its sums `acc0`, `[B, H, Q, Dv]`, a valueless state's zero), `[B, H,
     Q, Dv]`, as the reference forms it (`valued`): each key's mass at the row's maximum, held out of the graph
@@ -1554,7 +1584,10 @@ def _scaled_mean(logits: jax.Array, value: jax.Array, m0: jax.Array, total0: jax
     reached = jnp.maximum(m0, jnp.max(logits, axis=-1, initial=-jnp.inf))
     shift = jax.lax.stop_gradient(jnp.where(jnp.isfinite(reached), reached, 0))
     masses = jnp.where(jnp.isfinite(logits), jnp.exp(logits - shift[..., None]), 0)
-    narrowing = jax.lax.stop_gradient(masses.astype(value.dtype).astype(masses.dtype) - masses)
+    # The masses rounded where the values' own dtype rounds them (`rounded_to`: values a caller widened
+    # weigh at their own, `reference`), their cotangents wide.
+    rounded_to = value.dtype if rounded_to is None else rounded_to
+    narrowing = jax.lax.stop_gradient(masses.astype(rounded_to).astype(masses.dtype) - masses)
     carried = jnp.where(jnp.isfinite(m0), jnp.exp(m0 - shift), 0)
     seen = jax.lax.stop_gradient(jnp.sum(masses, axis=-1) + total0 * carried) > 0
     form = scaled_contraction.Form(
@@ -1699,11 +1732,6 @@ def power_of_two(width: int) -> int:
     return max(16, 1 << (width - 1).bit_length())
 
 
-def whole(count: int, block: int) -> int:
-    """`count` rounded up to whole `block`s."""
-    return -(-count // block) * block
-
-
 WIDEST_POWER = 256
 """The widest head a TMA family's launch pads to a power of two (`head_width`): past it, a power of two
 pads an absorbed MLA key's 576 columns to 1024."""
@@ -1719,13 +1747,13 @@ def head_width(width: int) -> int:
 
 
 def _padded(param: Side, queries: int, keys: int, value_width: int, *, widened: bool = True) -> jax.Array:
-    """A hook parameter at the padded call's shape, in fp32 as the kernels compute a score or output hook
-    (its gradient returns in its own dtype), in its own where not `widened` (a prologue's, which takes it as
-    the reference gives it, `prologued`): zeros past its queries, keys and value width, and a head vector
-    at a power of two. A width parameter's `value_width` the width it pads to, its prologue's operand's."""
-    value = param.value
-    if widened and jnp.issubdtype(value.dtype, jnp.floating):
-        value = value.astype(jnp.float32)
+    """A hook parameter at the padded call's shape, in fp32 as the kernels compute a score hook (its gradient
+    returns in its own dtype, `kept_value`), in its own where not `widened` (a prologue's, which takes it as
+    the reference gives it, `prologued`; an output hook's, which `attention_algebra.finish` widens as it
+    applies the hook, so a 16-bit gate reaches a kernel at its own bytes, no convert before it: 54 us of a
+    d128 gated forward's 679, M-NA-47): zeros past its queries, keys and value width, and a head vector at
+    a power of two. A width parameter's `value_width` the width it pads to, its prologue's operand's."""
+    value = kept_value(param.value) if widened else param.value
     match kind_of(param):
         case Kind.HEAD:
             return jnp.pad(value, (0, power_of_two(value.shape[0]) - value.shape[0]))
@@ -1735,6 +1763,9 @@ def _padded(param: Side, queries: int, keys: int, value_width: int, *, widened: 
             return jnp.pad(value, ((0, 0), (0, 0), (0, keys - value.shape[2])))
         case Kind.TILE:
             return jnp.pad(value, ((0, 0), (0, 0), (0, queries - value.shape[2]), (0, keys - value.shape[3])))
+        case Kind.BAND:
+            # Its band columns whole whatever the call's keys (`band_width`, whole `BAND_ALIGN`s).
+            return jnp.pad(value, ((0, 0), (0, 0), (0, queries - value.shape[2]), (0, 0)))
         case Kind.OUTPUT:
             return jnp.pad(value, ((0, 0), (0, queries - value.shape[1]), (0, 0),
                                    (0, value_width - value.shape[3])))
@@ -1833,7 +1864,8 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
     return PaddedCall(pad(query, padded_q, padded_d), padded_key, padded_value, start, end,
                    pad_ids(spans.query_ids, padded_q), pad_ids(spans.key_ids, padded_k),
                    tuple(_padded(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
-                   tuple(_padded(param, padded_q, padded_k, padded_dv) for param in hooks.output.sides),
+                   tuple(_padded(param, padded_q, padded_k, padded_dv, widened=False)
+                         for param in hooks.output.sides),
                    queries, keys, table, page, spans.per_span,
                    tuple(_padded(param, padded_q, padded_k, padded_d, widened=False)
                          for param in hooks.query.sides))
@@ -1842,6 +1874,11 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
 def kept_dtype(dtype) -> str:
     """A hook parameter's dtype in the kernels: fp32 for a floating one (`padded_call`), else its own."""
     return "float32" if jnp.issubdtype(dtype, jnp.floating) else jnp.dtype(dtype).name
+
+
+def kept_value(value: jax.Array) -> jax.Array:
+    """A hook parameter's values as the kernels compute its hook on them, in `kept_dtype`."""
+    return value.astype(kept_dtype(value.dtype))
 
 
 def floating_params(params) -> list[int]:
@@ -1859,106 +1896,6 @@ def differentiable(score_mod: Callable, q_pos, k_pos, params, floating: list[int
         return score_mod(s, q_pos, k_pos, *values)
 
     return hooked
-
-
-SITES = {"score_mod": ("queries", "keys"), "output_mod": ("queries", "width"),
-         "query_mod": ("queries", "width"), "key_mod": ("keys", "width")}
-"""Each hook site's tile by its axes, which its side operands are laid over (`hooks.laid`): the score tile's
-queries by keys, the output tile's and a query prologue's queries by width, a key prologue's keys by width."""
-
-
-def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], *,
-                 differentiated: bool = False, width: int = TRACED_TILE, operand: str = "float32"
-                 ) -> str | None:
-    """What a score, output or prologue hook computes, as its launch's picks key it (`tuning.program`): a
-    score hook traced at a `TRACED_TILE` square fp32 tile, an output hook at `TRACED_TILE` queries of the
-    call's padded value `width`, a prologue (`query_mod`, `key_mod`) at `TRACED_TILE` rows of the head
-    `width` in the `operand` dtype, the entries' indices and each side operand laid over its site's tile
-    (`SITES`, `hooks.laid`), in its dtype in the kernels (`dtypes`); `differentiated`, a score hook's
-    pullback too, so a hook whose derivative is its own rule (`jax.custom_vjp`) keys by that rule (a
-    prologue's pullback runs past the kernels, `jax.vjp` of `prologued`). None or an already traced key as
-    it is."""
-    if hook is None or isinstance(hook, str):
-        return hook
-    tile = TRACED_TILE
-    prologue = name in ("query_mod", "key_mod")
-    extents = {"queries": tile, "keys": tile, "width": width}
-    params = [jax.ShapeDtypeStruct(laid(SITES[name], kind, extents), dtype)
-              for kind, dtype in zip(kinds, dtypes, strict=True)]
-    square = jax.ShapeDtypeStruct((tile, tile), jnp.float32)
-    if name == "output_mod":
-        return tuning.program(hook, jax.ShapeDtypeStruct((tile, width), jnp.float32), *params)
-    if prologue:
-        return tuning.program(hook, jax.ShapeDtypeStruct((tile, width), operand),
-                              jax.ShapeDtypeStruct((tile, 1), jnp.int32), *params)
-    positions = (jax.ShapeDtypeStruct((tile, 1), jnp.int32), jax.ShapeDtypeStruct((1, tile), jnp.int32))
-    if not differentiated:
-        return tuning.program(hook, square, *positions, *params)
-    floating = floating_params(params)
-
-    def pulled(s, q_pos, k_pos, *values):
-        hooked = differentiable(hook, q_pos, k_pos, values, floating)
-        out, pull = jax.vjp(hooked, s, *(values[index] for index in floating))
-        return out, pull(jnp.ones_like(out))
-
-    return tuning.program(pulled, square, *positions, *params)
-
-
-class AttentionLaunch(tuning.KernelOp):
-    """What every launch of the template shares as the tuner sees it (ahead of the op's own bases): its hooks
-    keyed by what each computes (`tuning.KernelOp.traced`, `hook_program`), a score hook at its parameters'
-    kinds and dtypes (`score_kinds`, `score_dtypes`) and with its pullback where the launch differentiates
-    it (`DIFFERENTIATED`, a backward's), a forward's output hook at its parameters' and the padded value
-    width (`output_kinds`, `output_dtypes`, `output_width`), a forward's query prologue at its parameters'
-    and the query's width and dtype (`query_kinds`, `query_dtypes`, `query_width`, `query_dtype`); and its
-    timing operands' spans whole
-    (`tuning.KernelOp.operands`, `spanned`), the spans' starts at its arrays' place `SPANS`."""
-
-    DIFFERENTIATED: ClassVar[bool] = False
-    SPANS: ClassVar[int] = 3
-    """The place of the spans' starts among the launch's array arguments, their ends the next, then the
-    queries' and keys' ids where the call has them (a forward's after its queries, keys and values)."""
-    score_kinds: tuple[Kind, ...] = ()
-    score_dtypes: tuple[str, ...] = ()
-    output_kinds: tuple[Kind, ...] = ()
-    output_dtypes: tuple[str, ...] = ()
-    output_width: int = TRACED_TILE
-    query_kinds: tuple[Kind, ...] = ()
-    query_dtypes: tuple[str, ...] = ()
-    query_width: int = TRACED_TILE
-    query_dtype: str = "float32"
-
-    def traced(self, name: str, value: Callable | str | None) -> str | None:
-        if name == "output_mod":
-            return hook_program(name, value, self.output_kinds, self.output_dtypes, width=self.output_width)
-        if name == "query_mod":
-            return hook_program(name, value, self.query_kinds, self.query_dtypes, width=self.query_width,
-                                operand=self.query_dtype)
-        return hook_program(name, value, self.score_kinds, self.score_dtypes,
-                            differentiated=self.DIFFERENTIATED)
-
-    def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
-        return spanned(specs, super().operands(specs, seed), self.SPANS)
-
-
-def spanned(specs: list[jax.ShapeDtypeStruct], arrays: list[jax.Array], first: int) -> list[jax.Array]:
-    """A launch's timing operands with its spans whole, so a timed launch visits every tile a dense call
-    does: its spans' starts and ends at `specs[first]` and the next (`[B, Q]`, or a call's runs `[B, Q, R]`),
-    each query's interval, or its first run, every key (`specs[1]` being the keys) and its other runs
-    empty past them; and its queries' and keys' ids where the call has them, the two integer arrays after
-    them, one document. Every other operand keeps its draw."""
-    keys = specs[1].shape[1]
-    start, end = specs[first], specs[first + 1]
-    runs = start.shape[2:]
-    opened = (jnp.arange(math.prod(runs)) == 0).reshape(runs)
-    arrays[first] = jnp.broadcast_to(jnp.where(opened, 0, keys), start.shape).astype(start.dtype)
-    arrays[first + 1] = jnp.full(end.shape, keys, end.dtype)
-    ids = [index for index in (first + 2, first + 3)
-           if index < len(specs) and jnp.issubdtype(specs[index].dtype, jnp.integer)]
-    if len(ids) == 2:
-        for index in ids:
-            arrays[index] = jnp.ones(specs[index].shape, specs[index].dtype)
-    return arrays
 
 
 class Split(NamedTuple):
@@ -2013,9 +1950,9 @@ DQ_GRADS = (Kind.HEAD, Kind.QUERY)
 """The parameter kinds whose gradients the dQ program writes: a head's partial sum over its queries and
 its queries' own."""
 
-DKV_GRADS = (Kind.KEY, Kind.TILE)
+DKV_GRADS = (Kind.KEY, Kind.TILE, Kind.BAND)
 """The parameter kinds whose gradients the dK/dV program writes, under the refined D: its keys' and its
-tiles' entries."""
+tiles' entries, a band's at its tiles' columns."""
 
 
 @jax.tree_util.register_dataclass
@@ -2029,6 +1966,22 @@ class Gradients:
     value: jax.Array
     score_params: tuple[jax.Array, ...]
     initial: Initial | None
+
+
+class BackwardRows(NamedTuple):
+    """The rows of D a backward's launches took (`gradients`' `certify`), each `[B, H, Q]` in the units its
+    launches take them: each query's centre `c` (the anchor key's `v_c · dO`), `D - c` as
+    `attention_gradient.split_delta` took it from the forward's split sums (`prior`, which the dQ program's
+    sums are about), the anchor key (`chosen`, -1 where D is taken about 0, `c` 0), `D - c` refined from
+    the dQ program's sums (`delta`, the dK/dV program's) and what its rounding lost (`lost`), and the dQ
+    program's own denominator (`denominator`, `attention_gradient.dq_finish`)."""
+
+    anchor: jax.Array
+    prior: jax.Array
+    chosen: jax.Array
+    delta: jax.Array
+    lost: jax.Array
+    denominator: jax.Array
 
 
 
@@ -2284,10 +2237,26 @@ def _initial_gradients(state: Initial, starts: tuple[jax.Array, jax.Array, jax.A
         acc=((cotangent * inverse[..., None]) * factor[..., None]).astype(state.acc.dtype))
 
 
+@overload
+def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
+              hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
+              scale: float | None = None, rounded: bool = True, certify: Literal[False] = False) -> Gradients:
+    ...
+
+
+@overload
+def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
+              hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
+              scale: float | None = None, rounded: bool = True,
+              certify: Literal[True]) -> tuple[Gradients, BackwardRows]:
+    ...
+
+
 def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
               hooks: Hooks | None, dout: jax.Array,
               residuals: tuple[jax.Array, jax.Array, jax.Array, Split], *, block: int,
-              scale: float | None = None, rounded: bool = True) -> Gradients:
+              scale: float | None = None, rounded: bool = True,
+              certify: bool = False) -> Gradients | tuple[Gradients, BackwardRows]:
     """The template's backward of its forward under the output's cotangent `dout` `[B, Q, H, Dv]`, from the
     forward's `residuals` (each query's maximum and denominator `[B, H, Q]`, its anchor key, the first holding
     the keys' maximum, `[B, H, Q]` int32, and its split sums, `Split`), through a mainloop's `launch` (the
@@ -2309,7 +2278,9 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     summed in XLA); the Mosaic one-launch schedule adds dQ's tiles and a key head's query heads' dK and dV
     atomically, in their arrival order. A resumed decode state (`Initial.normalized`) is refused
     (`walked_initial`), as every walk refuses it: its `acc` the output, which the state's gradient would
-    divide by its total again."""
+    divide by its total again. Under `certify` (a certify form's, `attention_mosaic.backward_certified`) the
+    launch returns last the D `split_delta` took, and the gradients come with the rows of D the launches
+    took (`BackwardRows`)."""
     hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
     if hooks.output.fn is not None:
@@ -2333,11 +2304,15 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     state = hooks.initial
     kinds = params["score_kinds"]
     outputs = launch(*arrays, **params)
+    # A certify form's launch returns last the D `split_delta` took (`BackwardRows.prior`).
+    outputs, prior = (outputs[:-1], outputs[-1]) if certify else (outputs, None)
     dq, softmax = restored(outputs[0]), outputs[1:7]
     grads_out = list(outputs[8:])
     dq_grads = [grads_out.pop(0) for kind in kinds if kind in DQ_GRADS]
     dk, dv, *key_grads = grads_out
     delta, anchor, peak, total, mass, lost = (array[:, :, :queries] for array in softmax)
+    rows = None if prior is None else BackwardRows(anchor, prior[:, :, :queries], outputs[7][:, :, :queries],
+                                                   delta, lost, total)
     # D and what its two roundings lost, its refinement's (`lost`, `gradient.dq_finish`) and its anchor's sum.
     delta, low = two_sum(anchor, delta)
     padded_k, padded_d, padded_dv = call.key.shape[1], call.key.shape[-1], call.value.shape[-1]
@@ -2357,6 +2332,8 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
                 grads.append(hook_gradient(dq_grads.pop(0)[:, :, :queries], shift, param))
             case Kind.TILE:
                 grads.append(hook_gradient(key_grads.pop(0)[:, :, :queries, :keys], shift, param))
+            case Kind.BAND:
+                grads.append(hook_gradient(key_grads.pop(0)[:, :, :queries], shift, param))
             case Kind.KEY:
                 grads.append(hook_gradient(key_grads.pop(0)[:, :, :keys], shift, param))
             case Kind.OUTPUT:
@@ -2365,12 +2342,13 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
         state, starts, peak, total, mass, delta, low, lost, cotangent,
         functools.partial(shifted, shift=shift[:, :, None]))
     # Unrounded (`rounded` False), dK and dV stay in at least fp32 for a caller that sums them across
-    # shards first and rounds once (`attention_route.attend`'s `operand_dtype`).
+    # shards first and rounds once (`attention_route.attend`'s `operand_dtypes`).
     key_dtype, value_dtype = ((key.dtype, value.dtype) if rounded
                               else (at_least_fp32(key.dtype), at_least_fp32(value.dtype)))
-    return Gradients(dq[:, :queries, :, :width].astype(query.dtype),
-                     dk[:, :keys, :, :width].astype(key_dtype),
-                     dv[:, :keys, :, :value_width].astype(value_dtype),
-                     tuple(grad.astype(param.value.dtype) for grad, param in zip(grads, hooks.score.sides,
-                                                                                 strict=True)),
-                     initial)
+    found = Gradients(dq[:, :queries, :, :width].astype(query.dtype),
+                      dk[:, :keys, :, :width].astype(key_dtype),
+                      dv[:, :keys, :, :value_width].astype(value_dtype),
+                      tuple(grad.astype(param.value.dtype) for grad, param in zip(grads, hooks.score.sides,
+                                                                                  strict=True)),
+                      initial)
+    return found if rows is None else (found, rows)

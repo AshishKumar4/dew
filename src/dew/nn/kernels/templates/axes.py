@@ -9,6 +9,8 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
+from dew.nn.sharding import explicit_spec, whole_along
+
 WHOLE = slice(None)
 """An axis taken whole (a view's slice along an axis it does not cut)."""
 
@@ -24,11 +26,40 @@ def named[T](axes: Sequence[str], by_axis: Mapping[str, T]) -> tuple[T, ...]:
     return tuple(by_axis[axis] for axis in axes)
 
 
+def whole(count: int, block: int) -> int:
+    """`count` rounded up to whole `block`s: the extent a launch's tiles of `block` cover, or an extent
+    aligned to a unit of `block` (an allocation's, a step's depth)."""
+    return -(-count // block) * block
+
+
+def laid(array: jax.Array, subscript: Sequence[str], letters: Sequence[str]) -> jax.Array:
+    """`array`, whose axes `subscript` names letter by letter (an einsum operand's), laid over `letters`: its
+    axes in their order, an axis of extent one at a letter it lacks, so it broadcasts against any other
+    operand laid over them (`scaled_contraction`'s factors, the algebra's subnormal contraction's)."""
+    ordered = [letter for letter in letters if letter in subscript]
+    moved = jnp.transpose(array, [subscript.index(letter) for letter in ordered])
+    return moved.reshape([array.shape[subscript.index(letter)] if letter in subscript else 1
+                          for letter in letters])
+
+
 def blocked(ref, block: Sequence[int], indices: Sequence):
     """`ref`'s block of extents `block` at block indices `indices`, axis by axis (`pl.ds(index * extent,
     extent)`): a step's tile of a stream's view, as a `BlockSpec`'s index map reads it (a GPU ring's
-    `rings.viewed`, a TPU core's copy, `mosaic_tpu.Streams.copy`)."""
-    return ref.at[tuple(pl.ds(index * extent, extent) for index, extent in zip(indices, block, strict=True))]
+    `rings.viewed`, a TPU core's copy, a pipeline's cp.async fill, `mosaic_tpu.Streams.copy`). An index given
+    as a slice (`pl.ds`) is the block's own rows along its axis, an element offset rather than a block's, of
+    the block's extent (a kernel gradient's step from its group's first row, `gemm.boundaries.stepped_rows`,
+    row 3614); one of another extent is refused, never read past."""
+    return ref.at[tuple(_block_slice(index, extent) for index, extent in zip(indices, block, strict=True))]
+
+
+def _block_slice(index, extent: int):
+    """`blocked`'s slice of one axis: a block index's `extent` elements from `index * extent`, or a slice of
+    the block's own extent as it is."""
+    if not isinstance(index, pl.Slice):
+        return pl.ds(index * extent, extent)
+    if index.size != extent or index.stride != 1:
+        raise ValueError(f"a block's slice takes its {extent} elements, not {index}")
+    return index
 
 
 def placed[T](axes: Sequence[str], by_axis: Mapping[str, T],
@@ -57,9 +88,20 @@ def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows:
     group's value at each of its rows, a row past the groups' the last's (its output unrouted). Its
     derivative, the repetition's transpose, sums each group's rows' cotangents: the group-aware reduction
     its gradient is. The one group-to-row mapping: XLA's program's (`templates.gemm.sides.rows`) and a
-    launch's of no depth (`mosaic_gpu.gmm`)."""
-    return jnp.repeat(array, group_sizes.astype(jnp.int32), axis=list(axes).index(GROUPS),
-                      total_repeat_length=rows)
+    launch's of no depth (`mosaic_gpu.gmm`). Where an Explicit axis splits the groups (an expert-sharded
+    bank's column scales), the rows are placed as the operand is but whole along them, which JAX asks to be
+    told (train 1409's review); the group sizes are read whole wherever they lie, an Explicit split of them
+    gathered first (train 1437's review: a split `[1, 1, 1, 1]` repeated a replicated side's groups by each
+    device's half)."""
+    axis = list(axes).index(GROUPS)
+    sizes = whole_along(group_sizes.astype(jnp.int32), 0)
+    placed = explicit_spec(array)
+    whole = None
+    if placed is not None and placed.spec[axis] is not None:
+        spec = jax.sharding.PartitionSpec(*(None if at == axis else entry
+                                            for at, entry in enumerate(placed.spec)))
+        whole = jax.sharding.NamedSharding(placed.mesh, spec)
+    return jnp.repeat(array, sizes, axis=axis, total_repeat_length=rows, out_sharding=whole)
 
 
 def by_rows(tile: jax.Array, axes: Sequence[str], rows: int) -> jax.Array:

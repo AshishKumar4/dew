@@ -338,13 +338,12 @@ def test_every_piece_is_encoded_an_empty_one_too():
     assert context_tokens(Marked(), "")[0].tolist() == [7]
 
 
-def test_the_renderer_is_its_own_module_beside_the_value_renderer():
-    """`dew.decision.renderer` is the row renderer, and `dew.decision.render` still renders a value."""
+def test_a_value_renders_as_the_model_reads_it():
+    """`dew.decision.render` gives a text as it is and anything structured as its JSON."""
     import dew.decision
-    import dew.decision.renderer as renderer
 
-    assert renderer.render is render and callable(dew.decision.render)
-    assert dew.decision.render({"a": 1}) != renderer.__name__
+    assert dew.decision.render("plain") == "plain"
+    assert dew.decision.render({"a": [1, "é"]}) == '{"a": [1, "é"]}'
 
 
 def test_a_whole_row_over_a_vocabulary_without_offsets_is_refused():
@@ -473,54 +472,47 @@ def test_a_state_cut_under_cascading_merges_takes_the_longest_cut_whose_row_fits
     assert list(row("xxxxAq", room).tokens) == list(row("xxxxA", 1 << 16).tokens)
 
 
-def test_a_long_state_cut_in_a_merging_row_encoded_whole_encodes_few_cuts_past_its_room():
-    """A question row encoded whole over a vocabulary that merges three characters into one token (one
-    merge takes back two tokens, `Offsets.taken_back`), its state 4000 characters and its room a few dozen:
-    the state is cut to the longest that fits, its walk past its share stopping once a cut overflows by
-    more than a merge takes back, so the row's offsets are read a few times, not once a character (row
-    11839: a subword cut walked every longer cut, each row encoded whole)."""
+class _MergingCounted(Merging):
+    """The merging vocabulary of "xyz", counting the texts it reads the offsets of: its one merge, which
+    nothing cascades from, takes back its three characters but one, which it declares
+    (`dew.data.text.taken_back`)."""
+
+    read = 0
+    taken_back = 2
+
+    def __init__(self):
+        super().__init__(b"xyz")
+
+    def offsets(self, text: str):
+        self.read += 1
+        return super().offsets(text)
+
+
+class _BytesCounted(ByteTokenizer):
+    """The byte vocabulary, counting the texts it reads the offsets of: its encoding the byte vocabulary's,
+    which it declares (`dew.data.text.taken_back`), as its offsets are no longer the byte vocabulary's own
+    by name."""
+
+    read = 0
+    taken_back = 0
+
+    def offsets(self, text: str):
+        self.read += 1
+        return super().offsets(text)
+
+
+@pytest.mark.parametrize(("counted", "reads"), [(_MergingCounted, 24), (_BytesCounted, 16)],
+                         ids=["merging", "bytes"])
+def test_a_long_state_cut_in_a_row_encoded_whole_encodes_few_cuts_past_its_room(counted, reads):
+    """A question row encoded whole, its state 4000 characters and its room a few dozen: the state is cut
+    to the longest that fits, its walk past its share stopping once a cut overflows by more than a merge
+    takes back (a vocabulary merging three characters into one, two; the byte vocabulary, none: every
+    longer byte cut's row is longer still), so the row's offsets are read a few times, not once a character
+    (row 11839: a subword cut walked every longer cut; row 11739's review: each of the state's prefixes was
+    encoded whole)."""
     _, _, _, *question = release().segments
-
-    class Counting(Merging):
-        """The merging vocabulary of "xyz", counting the texts it reads the offsets of: its one merge, which
-        nothing cascades from, takes back its three characters but one, which it declares
-        (`dew.data.text.taken_back`)."""
-
-        read = 0
-        taken_back = 2
-
-        def offsets(self, text: str):
-            self.read += 1
-            return super().offsets(text)
-
     layout = SegmentLayout.state_first_row(max_len=256, labels=release().labels, unit="whole",
                                            segments=(Text("S:"), State(), Text("\n"), *question))
-    tokenizer = Counting(b"xyz")
+    tokenizer = counted()
     [laid] = layout.rows(tokenizer, SPECIALS, "a" * 4000, {"team": TEAM})
-    assert len(laid.tokens) == 256 and tokenizer.read < 24, (len(laid.tokens), tokenizer.read)
-
-
-def test_a_long_state_cut_in_a_byte_row_encoded_whole_encodes_few_cuts_past_its_room():
-    """A question row encoded whole over the byte vocabulary, its state 4000 characters and its room a few
-    dozen: the state is cut to the longest that fits, its walk past its share stopping at the first cut that
-    overflows, as every longer byte cut's row is longer still, so the row's offsets are read a few times,
-    not once a character (row 11739's review: each of the state's prefixes was encoded whole)."""
-    _, _, _, *question = release().segments
-
-    class Counting(ByteTokenizer):
-        """The byte vocabulary, counting the texts it reads the offsets of: its encoding the byte
-        vocabulary's, which it declares (`dew.data.text.taken_back`), as its offsets are no longer the byte
-        vocabulary's own by name."""
-
-        read = 0
-        taken_back = 0
-
-        def offsets(self, text: str):
-            self.read += 1
-            return super().offsets(text)
-
-    layout = SegmentLayout.state_first_row(max_len=256, labels=release().labels, unit="whole",
-                                           segments=(Text("S:"), State(), Text("\n"), *question))
-    tokenizer = Counting()
-    [laid] = layout.rows(tokenizer, SPECIALS, "a" * 4000, {"team": TEAM})
-    assert len(laid.tokens) == 256 and tokenizer.read < 16, (len(laid.tokens), tokenizer.read)
+    assert len(laid.tokens) == 256 and tokenizer.read < reads, (len(laid.tokens), tokenizer.read)

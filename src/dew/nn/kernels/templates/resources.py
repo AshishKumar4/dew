@@ -17,7 +17,9 @@ import jax.numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation
+from dew.nn.kernels.multiprocessor import Multiprocessor
 from dew.nn.kernels.templates import copies
+from dew.nn.kernels.templates.axes import whole
 
 if TYPE_CHECKING:
     from jax._src.pallas.core import MemoryRef
@@ -33,8 +35,8 @@ products. The relocatable compile's needs at sm90 (FS-K01 model2 and CAUSE-VECTO
 cap): a plain mainloop the accumulator and 32 (its step's descriptors too), exact sums two accumulators and
 16, an epilogue with a column vector the accumulator, the vector and 16."""
 
-def facts() -> generation.Multiprocessor:
-    """The resources of the multiprocessor the launches derive for (`generation.Multiprocessor`): the
+def facts() -> Multiprocessor:
+    """The resources of the multiprocessor the launches derive for (`multiprocessor.Multiprocessor`): the
     context's target's, an assumed one's or the device's, which every function here reads."""
     return generation.gpu_target().multiprocessor
 
@@ -156,7 +158,7 @@ column it allocated to a 32-bit word there), unaligned as a barrier is."""
 
 def allocated(*sizes: int) -> int:
     """The shared memory allocations of `sizes` bytes take, each rounded up to `SMEM_ALIGNMENT`."""
-    return sum(-(-size // SMEM_ALIGNMENT) * SMEM_ALIGNMENT for size in sizes)
+    return sum(whole(size, SMEM_ALIGNMENT) for size in sizes)
 
 
 def _register_words(tiles) -> float:
@@ -198,7 +200,8 @@ class OperandRead(NamedTuple):
     an fp32 value is split into (none where it is already held), its stage's `swizzle` (bytes; the
     family's default where None), whether it stays live across products (`retained`: its whole loaded
     granule) or is staged for this product from registers (`staged`: dead before the product reloads its
-    fragments), and, a right operand's, whether its storage is transposed."""
+    fragments), and, a right operand's, whether its storage is transposed and whether this product alone
+    reads it (`alone`: no later product reads its fragments, `product_phases`' single readers)."""
 
     dtype: jnp.dtype
     parts: int = 1
@@ -206,6 +209,7 @@ class OperandRead(NamedTuple):
     retained: bool = False
     staged: bool = False
     transposed: bool = False
+    alone: bool = False
 
     @classmethod
     def of(cls, operand: Stored, **read) -> "OperandRead":
@@ -217,10 +221,11 @@ def operand_fragments(family: "Family", rows: int, depth: int, columns: int, lhs
                       rhs: OperandRead) -> list:
     """The register live set of a product `[rows, depth] @ [depth, columns]`'s operands, each read as `lhs`
     and `rhs` state: their issuer at the operand's dtype, the slices consumed and loaded ahead within a
-    stage's granule (`Family.operand_live_depth`), each operand's replicating warps and parts. An operand
-    retained across products keeps its whole loaded granule. A value staged for its product dies before the
-    product reloads its fragments: those are separate phases, whose larger set is returned. Where products
-    read shared memory, only that staging phase holds registers."""
+    stage's granule (`Family.operand_live_depth`), the right one's columns its loads feed at once where it
+    loads an instruction's depth for this product alone (`Issuer.fed_columns`), each operand's replicating
+    warps and parts. An operand retained across products keeps its whole loaded granule. A value staged for
+    its product dies before the product reloads its fragments: those are separate phases, whose larger set
+    is returned. Where products read shared memory, only that staging phase holds registers."""
     staged = ([(rows, depth, lhs.dtype)] * lhs.parts if lhs.staged else [])
     staged += ([(depth, columns, rhs.dtype)] * rhs.parts if rhs.staged else [])
     if not family.operands_in_registers:
@@ -228,11 +233,18 @@ def operand_fragments(family: "Family", rows: int, depth: int, columns: int, lhs
     left_issuer, right_issuer = family.for_dtype(lhs.dtype), family.for_dtype(rhs.dtype)
     left_depth = left_issuer.operand_live_depth(
         depth, left_issuer.lhs_fragment_depth(depth, swizzle=lhs.swizzle), retained=lhs.retained)
-    right_depth = right_issuer.operand_live_depth(
-        depth, right_issuer.rhs_fragment_depth(depth, transposed=rhs.transposed, swizzle=rhs.swizzle),
-        retained=rhs.retained, transposed=rhs.transposed)
+    right_loaded = right_issuer.rhs_fragment_depth(depth, transposed=rhs.transposed, swizzle=rhs.swizzle)
+    right_depth = right_issuer.operand_live_depth(depth, right_loaded, retained=rhs.retained,
+                                                  transposed=rhs.transposed)
+    # A right operand loaded an instruction's depth at a time that this product alone reads (`alone`) feeds
+    # its instructions a few columns at once (`Issuer.fed_columns`); one another product reads, or loaded
+    # deeper than an instruction (a granule the next instructions read too), is live over every column
+    # (ET-CENSUS80: a 64 x 192 forward's keys at the widest swizzle held 162 of its 291 registers).
+    fed = (right_issuer.fed_columns(rows, columns)
+           if rhs.alone and not rhs.retained and right_loaded <= right_issuer.fragment_depth(depth)
+           else columns)
     fragments = ([(rows * family.lhs_copies, left_depth, lhs.dtype)] * lhs.parts
-                 + [(right_depth, columns * family.rhs_copies, rhs.dtype)] * rhs.parts)
+                 + [(right_depth, fed * family.rhs_copies, rhs.dtype)] * rhs.parts)
     # A value staged into shared memory dies before its product loads the fragments back.
     return largest_live_set(staged, fragments) if staged else fragments
 
@@ -240,8 +252,12 @@ def operand_fragments(family: "Family", rows: int, depth: int, columns: int, lhs
 class Product(NamedTuple):
     """One product a launch issues (`product_phases`): `[rows, depth] @ [depth, columns]`, the register
     tiles live `beside` it, whether its left value is already `held` in registers (no fragments of its
-    own), whether its right operand's storage is `transposed`, and the right operand's `source`: products
-    naming one source read one staged value, live from its first reader through its last."""
+    own), whether its right operand's storage is `transposed`, the right operand's `source`: products
+    naming one source read one staged value, live from its first reader through its last; and whether a
+    step issues this product alone against its right operand (`alone`: one left operand, no parts of it each
+    issued against the same fragments, as an fp32 call's weights' parts, fp16's dropped weights' two and a
+    scaled walk's small weights are), whose loads then feed its instructions a few columns at once
+    (`OperandRead.alone`)."""
 
     rows: int
     depth: int
@@ -250,6 +266,7 @@ class Product(NamedTuple):
     held: bool = False
     transposed: bool = False
     source: Hashable | None = None
+    alone: bool = False
 
 
 def product_phases(family: "Family", dtype, *products: Product, lhs_swizzle: int | None = None,
@@ -273,8 +290,9 @@ def product_phases(family: "Family", dtype, *products: Product, lhs_swizzle: int
     phases = []
     for i, product in enumerate(products):
         left = OperandRead(dtype, parts=0 if product.held else 1, swizzle=lhs_swizzle)
+        alone = product.alone and product.source not in retained
         right = OperandRead(dtype, parts=0 if product.source in retained else 1, swizzle=rhs_swizzle,
-                            transposed=product.transposed)
+                            transposed=product.transposed, alone=alone)
         fragments = operand_fragments(family, product.rows, product.depth, product.columns, left, right)
         live = [tile for first, last, tiles in retained.values() if first <= i <= last for tile in tiles]
         phases.append([*product.beside, *fragments, *live])
@@ -381,8 +399,8 @@ def held_rows(family: "Family", consumers: int, columns: int) -> int:
     return share // family.role_rows * family.role_rows * consumers
 
 
-def band(multiprocessors: int, block_m: int, block_n: int, column_tiles: int, *, grouped: bool = False,
-         cluster: int = 1) -> int:
+def band(multiprocessors: int, rows: int, columns: int, column_tiles: int, *, row_tiles: int,
+         grouped: bool = False, cluster: int = 1) -> int:
     """The planar snake's column tiles a band for a wave of one program a multiprocessor sharing its
     blocks in the L2 (`grid_block_n`). A grouped walk's every column tile: each row tile's columns walked
     by one wave reads each block of a group's rows from the device once, as a ragged group's rows are read
@@ -392,15 +410,22 @@ def band(multiprocessors: int, block_m: int, block_n: int, column_tiles: int, *,
     column tile; row 4053's H100 forward's three or six column tiles read its tokens twice in bands of
     two or four, 1.39x CUTLASS's bytes, M-NS-3). A dense walk's the power of two, at most `column_tiles`,
     nearest below the band that reads each operand fewest times, the rows' and the columns' blocks
-    balanced (a wave as near a square of output tiles as their sides allow: √(programs · rows / columns));
-    a power of two, as its snake's division by another count took the registers a 128 x 256 kernel
-    gradient had left (ptxas 240 and 44 bytes spilled at a band of three, NS4053-1), which the register
-    model does not see. A cluster of `cluster` multiprocessors is one program, its tile `cluster` row
-    tiles."""
+    balanced (a wave as near a square of output tiles as their sides allow: √(programs · rows / columns)).
+    A wave that already spans every one of the walk's `row_tiles` (programs over them) reads each row
+    block once whatever the band, so its band takes the columns a wave reaches (a decode step's one row
+    tile: Llama-3-8B's NVFP4 projections on a GH200 ran 2x slower at the balanced band of 8 than at 64 or
+    128, their tile alike, M-FS-89c/d, row 5874). The band is a power of two, as its snake's division by
+    another count took the registers a 128 x 256 kernel gradient had left (ptxas 240 and 44 bytes spilled
+    at a band of three, NS4053-1), which the register model does not see. `rows` and `columns` are a
+    cluster tile's extents (`gemm.pricing.cluster_rows`, `gemm.pricing.cluster_columns`), `row_tiles` and
+    `column_tiles` its walk's counts of them; `cluster`, the multiprocessors a cluster's one program spans,
+    which divides the wave's `multiprocessors` into its programs."""
     if grouped:
         return column_tiles
-    programs, rows = multiprocessors // cluster, block_m * cluster
-    wide = max(1, min(int(math.sqrt(programs * rows / block_n)), column_tiles))
+    programs = multiprocessors // cluster
+    balanced = math.sqrt(programs * rows / columns)
+    spanning = programs / max(row_tiles, 1)
+    wide = max(1, min(int(max(balanced, spanning)), column_tiles))
     return 1 << (wide.bit_length() - 1)
 
 
@@ -472,7 +497,7 @@ def role_registers(weights: tuple[float, ...], programs: int = 1,
 
 @functools.lru_cache(maxsize=1024)
 def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
-                    multiprocessor: generation.Multiprocessor) -> tuple[int, ...]:
+                    multiprocessor: Multiprocessor) -> tuple[int, ...]:
     """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg
     (`handoffs.Schedule`'s roles), `programs` programs held by a multiprocessor at once: a warpgroup of weight
     0 lowers to `floor` (`producer_floor`), and the rest of the program's launch pool is shared among the
@@ -567,7 +592,7 @@ def vector_registers(layout, length: int, dtype) -> int:
     layout, packed `dtype` entries sharing a register."""
     tiled = layout.to_mgpu()
     tile = tiled.tiling.tiles[0][0]
-    entries = math.prod(tiled.registers_shape((-(-length // tile) * tile,))) * tiled.vector_length
+    entries = math.prod(tiled.registers_shape((whole(length, tile),))) * tiled.vector_length
     return -(-entries * jax.dtypes.itemsize_bits(dtype) // 32)
 
 

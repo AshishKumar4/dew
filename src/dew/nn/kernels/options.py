@@ -12,8 +12,10 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import enum
 import functools
 import hashlib
+import importlib
 import json
 import logging
 import threading
@@ -32,10 +34,10 @@ from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
-from dew._devices import xla_flag
+from dew._devices import deviceless, xla_flag
 from dew._facts import Facts, stated, traced_fact
 from dew._stated import Unestablished
-from dew.nn.kernels.generation import route_marks, withdrawn
+from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
 from dew.telemetry.compiles import Span, spanning
@@ -173,7 +175,22 @@ def host_callbacks(lowered: jax.stages.Lowered) -> tuple:
 
 
 def _text_digest(lowered: jax.stages.Lowered) -> str:
-    return hashlib.sha256(lowered.as_text().encode()).hexdigest()
+    """The digest of `lowered`'s program, rendered once a lowering, which holds one program for as long as
+    it lives: its process-local key (`program_key`) and every fingerprint a file of programs holds it by
+    (`program_digest`, a step handed an executable compiled ahead checked against it once its key was read,
+    row 13555) read the one digest. Its StableHLO module as JAX prints it without debug locations
+    (`Lowered.as_text`), which hold the paths a program was traced from, another on every host that reads a
+    file of programs (its bytecode holds them)."""
+    with _KEYING:
+        if (known := _TEXT_DIGESTS.get(lowered)) is not None:
+            return known
+    digest = hashlib.sha256(lowered.as_text().encode()).hexdigest()
+    with _KEYING:
+        _TEXT_DIGESTS[lowered] = digest
+    return digest
+
+
+_TEXT_DIGESTS: weakref.WeakKeyDictionary[jax.stages.Lowered, str] = weakref.WeakKeyDictionary()
 
 
 def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None) -> str:
@@ -319,6 +336,20 @@ class Compiling:
     """The facts its trace read (`_facts.recording`), a Dew program's."""
 
 
+@functools.cache
+def pallas_backends_imported() -> None:
+    """Import, once a process, every Pallas backend a Dew trace may lower to (`jax.experimental.pallas`'s
+    `mosaic_gpu`, `tpu` and `triton`), before its compile threads trace beside each other (`compiling`'s,
+    `report.attempts`' and a block certifying aside): each import adds its effects to JAX's global effect
+    sets, which a thread tracing a `cond` iterates, so a backend one thread imported lazily as another traced
+    raised `RuntimeError: Set changed size during iteration` (jax/_src/effects.py:123; a host step prepared
+    for GPUs, test_host_training, at 9002782fa). Not at import: `import dew.config` reads none of them (row
+    5556)."""
+    importlib.import_module("jax.experimental.pallas.mosaic_gpu")
+    importlib.import_module("jax.experimental.pallas.tpu")
+    importlib.import_module("jax.experimental.pallas.triton")
+
+
 def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     """`program` over these arguments (arrays or shapes) lowered here and its first compile begun in a
     daemon thread of its own (`report.attempted`: XLA's compile alone, which releases the GIL), so it
@@ -328,6 +359,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     compile ends, never through a compile XLA's exit tears down under it."""
     from dew.nn.kernels.templates import report
 
+    pallas_backends_imported()
     # Dew's program's trace beside the launches refused as it traced and the facts it read, by which its
     # begun lowering is taken (`_holds`).
     traced, refused, reads = (program._snapshot_trace(args, kwargs) if isinstance(program, OuterProgram)
@@ -968,14 +1000,31 @@ class OuterProgram:
         key, dynamic, named = self.key_of(args, kwargs)
         if (together := _TOGETHER.get()) is not None:
             return self._together(together, (key, refusals), args, kwargs)
+        return self.invoked(self._resolved(key, args, kwargs, refusals), args, kwargs, *dynamic, **named)
+
+    def resolved(self, *args, **kwargs) -> tuple[jax.stages.Compiled, tuple, dict]:
+        """The executable a call with these arguments runs and the operands it runs it on, its dynamic
+        arguments (`key_of`): what an ordinary call takes (`_resolved`), so a caller that runs it on its own
+        (`invoked`; a TPU timer, `dew.telemetry.benchmark`) runs the program a call would, one a compile
+        within `collecting` kept among them (row 14273: fetched by its key alone, it compiled again)."""
+        from dew.nn.kernels.templates import report
+
+        refusals = report.refusal_snapshot()
+        key, dynamic, named = self.key_of(args, kwargs)
+        return self._resolved(key, args, kwargs, refusals), dynamic, named
+
+    def _resolved(self, key: Hashable, args: tuple, kwargs: dict, refusals: tuple) -> jax.stages.Compiled:
+        """The executable a call under `key` runs: the one kept under it, else one a compile within
+        `collecting` kept for a call alike in its abstract signature (`_shaped_for`), else compiled
+        (`_kept_for`); the facts its trace read replayed, which no trace of this call reads (`_settle`), its
+        executable read once, so what its `running` blocks admit is what runs, a guided replacement past it
+        (`guided`)."""
         kept = _holding(self._kept.get(key, ()), refusals)
         if kept is None:
             kept = (self._shaped_for(key, args, kwargs, refusals)
                     or self._kept_for(key, args, kwargs, refusals))
-        # The facts its trace read, which no trace of this call reads (`_settle`); its executable read once,
-        # so what its `running` blocks admit is what runs, a guided replacement past it (`guided`).
         _facts.replay(kept.reads)
-        return self.invoked(kept.executable, args, kwargs, *dynamic, **named)
+        return kept.executable
 
     def _shaped_for(self, key: Hashable, args: tuple, kwargs: dict, refusals: tuple) -> _Kept | None:
         """What a compile within `collecting` kept for a call alike in its abstract signature (`_Shapes`),
@@ -1040,16 +1089,10 @@ class OuterProgram:
         return f"{named.__module__}.{named.__qualname__}"
 
     def executable(self, *args, **kwargs) -> jax.stages.Compiled:
-        """The executable a call with these arguments runs, compiled at the first: called with the dynamic
-        arguments alone, as a caller that calls it every step does, building no dispatch key, each call
-        within the contexts of the `running` blocks it runs in (`ran`)."""
-        from dew.nn.kernels.templates import report
-
-        refusals = report.refusal_snapshot()
-        key, _, _ = self.key_of(args, kwargs)
-        kept = _holding(self._kept.get(key, ()), refusals) or self._kept_for(key, args, kwargs, refusals)
-        _facts.replay(kept.reads)
-        return kept.executable
+        """The executable a call with these arguments runs (`resolved`), compiled at the first: called with
+        the dynamic arguments alone, as a caller that calls it every step does, building no dispatch key,
+        each call within the contexts of the `running` blocks it runs in (`ran`)."""
+        return self.resolved(*args, **kwargs)[0]
 
     def invoked(self, executable: jax.stages.Compiled, args: tuple, kwargs: dict, /, *dynamic, **named):
         """Call `executable`, fetched for these arguments (`executable`), on `dynamic` and `named` inside
@@ -1328,7 +1371,11 @@ class OuterProgram:
         return executable, digest, weak_types, settled
 
     def lower(self, *args, **kwargs) -> jax.stages.Lowered:
-        return self.trace(*args, **kwargs).lower()
+        """The call's program lowered as its compile lowers it (`_lowered_aside`): its launches certified
+        aside while it traces, on the compile threads, and lowered afresh past a refused config. Traced and
+        lowered alone, each launch certified in turn on the tracing thread: a prepare's lowerings took 64 s
+        of a tiny GPT-OSS's 246 s that way (row 5556, `tests/test_gpu_flows.py` sinks, sinks-probe3)."""
+        return self._lowered_aside(args, kwargs, [])[0]
 
     def trace(self, *args, **kwargs) -> jax.stages.Traced:
         return self._snapshot_trace(args, kwargs)[0]
@@ -1437,7 +1484,10 @@ def _given_tuple(given) -> tuple:
     return () if given is None else (given,) if isinstance(given, int | str) else tuple(given)
 
 
-def trace_context() -> Hashable:
+type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
+
+
+def trace_context() -> TraceContext:
     """What a trace reads of this thread's context beside its function and its arguments' types: the key a
     trace kept outside the compile point is held by (a step's candidates, `dew.training._candidates`; a
     fused region's written program, `dew.algebra.fusion`). What JAX keys a trace on (its configuration's
@@ -1475,9 +1525,121 @@ def trace_context() -> Hashable:
                        key=lambda pair: (pair[0].name, id(pair[0])))
     entry = sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr))
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
-            stated(nn.get_logical_axis_rules()),
+            tuple(map(stated, nn.get_logical_axis_rules())),
             tuple(sorted((name, value) for name, value in os.environ.items() if name.startswith("DEW_"))),
             deterministic_ops_requested())
+
+
+@dataclasses.dataclass(frozen=True)
+class PriceContext:
+    """An across-process price context, not an executable key.
+
+    JAX states are named typed values, including manual axis sizes; mesh gives axis types and devices.
+    Placement holds logical links and parameter layouts. Assumption holds generation and lowering mode.
+    Selector holds named compiler and certification options; environment holds Dew's variable values.
+    """
+
+    jax_states: tuple
+    mesh: tuple
+    placement: tuple
+    logical_axes: tuple
+    assumption: tuple | None
+    selector: tuple
+    environment: tuple
+    deterministic: bool
+
+
+_UNSET_CONTEXT = object()
+
+
+def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
+    """Portable selector options and semantic placement, or None where any live state is unknown.
+
+    The optional trace snapshot is the process price's already captured one. No refusal registry keys
+    this state: a saved price re-asks the launch facts that its own trace read.
+    """
+    return _price_context_from(trace_context() if _trace is None else _trace)
+
+
+@functools.lru_cache(maxsize=64)
+def _price_context_from(trace: TraceContext) -> PriceContext | None:
+    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import report
+
+    traced, mesh, placement, scoped, axes, environ, deterministic = trace
+    # A name is not a ContextVar identity. Admit only the actual selector settings, never another
+    # library's variable of the same name or a live callback in one of the settings.
+    settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
+    unknown = [(variable, value) for variable, value in scoped if variable not in settings]
+    if unknown:
+        empty = contextvars.Context()
+        if any(empty.run(variable.get, _UNSET_CONTEXT) is not value for variable, value in unknown):
+            return None
+    active = dict(scoped)
+    assumed = generation.assumption()
+    assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
+    try:
+        states = tuple((name, _price_state(value))
+                       for name, value in zip(jax_config.trace_context_names(), traced, strict=True))
+        selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
+        return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
+                            tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
+    except Unestablished as refused:
+        _log.debug("selector context is not portable: %s", refused)
+        return None
+
+
+def _price_state(value):
+    """Only typed selector data; an unknown extension value or a callable cannot name a store entry."""
+    if value is jax_config.config_ext.unset:
+        return ("jax unset",)
+    if type(value) is object:
+        from tokamax._src.config import _DEFAULT
+
+        if value is _DEFAULT:
+            return ("tokamax default",)
+    if value is None or type(value) in (bool, int, float, str):
+        return value
+    if isinstance(value, enum.Enum):
+        return type(value).__module__, type(value).__qualname__, value.name
+    if isinstance(value, Assumption):
+        # Target capacities and rates have their own key; this slot states only the lowering mode.
+        return ("assumption", value.generation, value.interpreted, value.portable)
+    if isinstance(value, jax_core.AxisEnv):
+        return ("axis environment", _price_state(value.axis_sizes), _price_state(value.spmd_axis_names),
+                _price_state(value.explicit_mesh_axis_names))
+    if isinstance(value, jax.Device):
+        return _price_device(value)
+    if isinstance(value, jax.sharding.Mesh):
+        return _price_mesh(value)
+    if isinstance(value, AbstractMesh):
+        dev = value.abstract_device
+        device = None if dev is None else (dev.platform, dev.device_kind, dev.num_cores)
+        return ("abstract mesh", _price_state(value.shape), _price_state(value.axis_types), device)
+    if isinstance(value, Mapping):
+        entries = ((_price_state(k), _price_state(v)) for k, v in value.items())
+        return ("mapping", tuple(sorted(entries, key=repr)))
+    if isinstance(value, (tuple, list)):
+        return tuple(map(_price_state, value))
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted(map(_price_state, value), key=repr)))
+    if isinstance(value, np.dtype):
+        return "dtype", value.name
+    if not callable(value) and dataclasses.is_dataclass(value) and type(value).__module__.startswith("dew."):
+        return (type(value).__module__, type(value).__qualname__, tuple(
+            (field.name, _price_state(getattr(value, field.name))) for field in dataclasses.fields(value)))
+    raise Unestablished(f"cannot state {type(value).__qualname__} in a fusion price")
+
+
+def _price_mesh(mesh: jax.sharding.Mesh) -> tuple:
+    devices = () if mesh.empty else tuple(map(_price_device, mesh.devices.flat))
+    return "concrete mesh", _price_state(mesh.shape), _price_state(mesh.axis_types), devices
+
+
+def _price_device(device) -> tuple:
+    location = device.platform, device.device_kind, device.process_index, device.id
+    return "device", *location, deviceless(device)
 
 
 def held_context() -> Hashable:

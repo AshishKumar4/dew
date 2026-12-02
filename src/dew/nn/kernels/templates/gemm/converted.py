@@ -16,10 +16,9 @@ import jax.numpy as jnp
 
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.kernels import gemm, generation, grouped_matmul, selection, xla_products
-from dew.nn.kernels.templates import mosaic, resources
-from dew.nn.kernels.templates.gemm import tiling
+from dew.nn.kernels.templates import axes, mosaic, resources
+from dew.nn.kernels.templates.gemm import launched_whole, tiling
 from dew.nn.precision import EXACT_FLOAT32
-from dew.nn.sharding import automatic_axes
 
 FP8_CODES_ROW = "ledger 8548"
 
@@ -33,7 +32,7 @@ products): a 64-column tile's and a bfloat16 step's least (`MosaicConvertedGmm.c
 class Codes:
     """A matrix of FP8 codes as the converting launch binds it (`MosaicConvertedGmm`, `trans_rhs`): `codes`
     K-major, `[groups, width, depth]`, its shape theirs and its dtype the bfloat16 they widen to exactly, the
-    products', as a packed matrix states its decoded one (`grouped_matmul._PackedMatrix`)."""
+    products', as a packed matrix states its decoded one (`grouped_quantized._PackedMatrix`)."""
 
     codes: jax.Array | jax.ShapeDtypeStruct
 
@@ -74,12 +73,13 @@ class MosaicConvertedGmm(grouped_matmul.MosaicGmm):
         return config.splits == 1 and super()._legal(ba, config, target)
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family):
-        from dew.nn.kernels.templates.gemm import mosaic_gpu
+        from dew.nn.kernels.templates.gemm import allocations
 
         rows, matrix = (_stored_dtype(ba.arguments[name]) for name in ('tokens', 'kernel'))
-        return mosaic_gpu.gmm_allocations(
+        return allocations.gmm_allocations(
             config, family, dtype=rows, rhs_dtype=matrix, transpose_rhs=True, prologue_axes=(),
-            prologue_dtypes=(), epilogue_axes=(), epilogue_dtypes=(), dtypes=(ba.arguments['out_dtype'],))
+            prologue_dtypes=(), epilogue_axes=(), epilogue_dtypes=(), dtypes=(ba.arguments['out_dtype'],),
+            whole=self._whole(ba, config, family))
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         # A matrix's stage converts whole 64-column fragments (`Family.converted`'s layout, the products'
@@ -112,13 +112,13 @@ class MosaicConvertedGmm(grouped_matmul.MosaicGmm):
 
     def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
         # Its rows' bytes and its codes' one, each stage of codes converted into bfloat16 buffers: the
-        # matrix's its consumers share or each holds (`packed.shared_decode`), a swapped call's rows each
-        # consumer's own.
+        # matrix's its consumers share or each holds (`packed.shared_decode`); a swapped call's rows each
+        # consumer converts its own share of, one stage's whole between them (`Decoding.converts_rows`).
         from dew.nn.kernels.templates.gemm import packed
 
         rows = jnp.dtype(ba.arguments['tokens'].dtype).itemsize
         if tile.swapped:
-            return (1.0, rows), ((rows, tile.warpgroups), None)
+            return (1.0, rows), ((rows, 1), None)
         copies = 1 if packed.shared_decode(tile, interpret=False) else tile.warpgroups
         return (rows, 1.0), (None, (rows, copies))
 
@@ -203,7 +203,7 @@ def _converted(lhs: jax.Array, rhs: jax.Array, interpret: bool) -> jax.Array | N
             or lhs.dtype != rhs.dtype or not mosaic.converts(rhs.dtype)):
         return None
     (rows, depth), width = lhs.shape, rhs.shape[0]
-    padded_depth, padded_width = -(-depth // STEP) * STEP, -(-width // STEP) * STEP
+    padded_depth, padded_width = axes.whole(depth, STEP), axes.whole(width, STEP)
     launch = MosaicConvertedGmm()
 
     def bound(rows_of, codes, sizes):
@@ -214,7 +214,8 @@ def _converted(lhs: jax.Array, rhs: jax.Array, interpret: bool) -> jax.Array | N
                     jax.ShapeDtypeStruct((1, padded_width, padded_depth), rhs.dtype),
                     jax.ShapeDtypeStruct((1,), jnp.int32))
     with xla_products.interpreted_context(interpret):
-        case = gemm.WordPackedCase(functools.partial(gemm._planned, launch, planned), not automatic_axes())
+        case = gemm.WordPackedCase(functools.partial(gemm._planned, launch, planned),
+                                   launched_whole(lhs, rhs))
         if selection.select(FP8_CODES, case).kernel != "mosaic":
             return None
 

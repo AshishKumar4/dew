@@ -8,6 +8,7 @@ reads, the updates an optimizer makes, the placement a harness loads into, and t
 trains in."""
 
 import dataclasses
+import functools
 import json
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from test_eval_harness import instance
 from test_lm_recipe import SEQ, export_tiny_decoder, recipe_run, write_token_files
 from test_run_option_matrix import recorded
 
+from dew import registry
 from dew._cli.main import main
 from dew.checkpoints import Checkpoints
 from dew.config import RunConfig, earlier_run
@@ -167,11 +169,12 @@ ACCURATE_FORMS = Numerics(forms="accurate")
 @pytest.mark.mesh(devices=8)
 def test_a_runs_recorded_forms_are_the_forms_it_trains_in(tmp_path):
     """`trainer.precision`'s forms are the form every attention of the run trains in (rows 2245 and
-    2500, `generation.run_precision`), on the default route ('auto'): lowered for an H100, a 16-bit run
-    recorded "accurate" routes each attention to the template or the reference path, which compute the
-    form, where the same run recorded with
-    none routes it to an old route (row 2350), and `dew train` of an accurate run's own record, under a
-    new name, runs its attention on the kernels it ran."""
+    2500, `generation.run_precision`), on the default route ('auto'): lowered for an H100, an fp32 run
+    (its small calls within the H100's fp32 cell, `attention_kernels.DECLARED`; its bf16 cell holds only
+    the shapes its receipts timed) recorded "accurate" routes each attention to the template or the
+    reference path, which compute the form, where the same run recorded with none routes it to an old
+    route (row 2350), and `dew train` of an accurate run's own record, under a new name, runs its
+    attention on the kernels it ran."""
     run = lm(tmp_path, drawn=False)
 
     def kernels(name: str) -> set[str]:
@@ -179,14 +182,15 @@ def test_a_runs_recorded_forms_are_the_forms_it_trains_in(tmp_path):
         return {route["kernel"] for route in compiled["plan"]["kernels"]["routes"]
                 if route["choice"] == "attention"}
 
-    # On an H100 target, which its step is lowered for (`LowerFor`), a 16-bit run takes an old
-    # route in the fast form, so the routes it lowers say which form the run took.
-    sixteen = dataclasses.replace(run, model=ModelConfig(run.model.name, {**run.model.fields,
-                                                                          "dtype": "bfloat16"}))
+    # On an H100 target, which its step is lowered for (`LowerFor`), an fp32 run takes an old route in
+    # the fast form, so the routes it lowers say which form the run took.
+    wide = dataclasses.replace(
+        run, model=ModelConfig(functools.partial(registry.models[run.model.name], **{**run.model.fields,
+                                                                       "dtype": "float32"})))
 
     def lowered(name: str, fields) -> set[str]:
         with pytest.raises(Lowered) as raised:
-            trained(sixteen, tmp_path, name, lowering=LowerFor("sm90"), trainer=fields)
+            trained(wide, tmp_path, name, lowering=LowerFor("sm90"), trainer=fields)
         return {route["kernel"] for route in raised.value.kernels.record()["routes"]
                 if route["choice"] == "attention"}
 
@@ -350,8 +354,7 @@ def test_a_run_resumes_under_another_remat_or_dropout_and_is_refused_another_com
     saved = earlier_run(json.loads((record / "run.json").read_text()))
 
     def under(**fields) -> RunConfig:
-        return dataclasses.replace(run, model=dataclasses.replace(run.model, fields={**run.model.fields,
-                                                                                     **fields}))
+        return dataclasses.replace(run, model=run.model.with_fields(**fields))
 
     under(remat="full", dropout_rate=0.1).check_resume(saved)
     for name, value in (("num_heads", 1), ("dtype", "bfloat16"), ("mask_token_id", 3)):
@@ -361,9 +364,10 @@ def test_a_run_resumes_under_another_remat_or_dropout_and_is_refused_another_com
 
 def test_a_run_saved_with_its_attention_form_reads_as_the_precision_it_named(tmp_path):
     """A run.json saved while the trainer recorded `attention_form` reads back with that form as its
-    precision policy's forms (`dew.config.earlier_run`, ledger 2500), so the run loads and resumes as it
-    trained, and a run under the other form is refused its resume; a configuration written today that
-    names it is refused."""
+    precision policy's forms (`dew.config.earlier_run`, ledger 2500), so the run loads and its record
+    admits its resume as it trained; a configuration written today that names it is refused. The forms a
+    resume computes under are held to the checkpoint's by the trainer's admission, its numerics as they
+    computed (row 13708; tests/test_checkpoint_ranking.py)."""
     record = tmp_path / "record"
     run = lm(tmp_path, drawn=False)
     run.save(str(record))
@@ -374,10 +378,8 @@ def test_a_run_saved_with_its_attention_form_reads_as_the_precision_it_named(tmp
         (record / "run.json").write_text(json.dumps(written))
         loaded = RunConfig.load(str(record))
         assert loaded.trainer.precision.forms == form
-        # It resumes as the run it records, and a run under the other policy is refused its resume.
+        # Its record admits the run it records.
         loaded.check_resume(earlier_run(written))
-    with pytest.raises(ValueError):
-        run.check_resume(earlier_run(written))
     with pytest.raises(ValueError):
         RunConfig.read(written)
 
@@ -517,7 +519,8 @@ def test_a_run_saved_with_its_earlier_dtype_knobs_reads_as_the_numerics_they_nam
     loaded = RunConfig.load(str(earlier(pretrained, tmp_path, pretrained_param_dtype="bfloat16",
                                         trainer={"dynamic_scale": True})))
     assert loaded.source.param_dtype == "bfloat16" and loaded.trainer.precision.dtypes.params == "float32"
-    assert loaded.drawn_dtype() is None and loaded.trainer.precision.loss_scaling == "dynamic"
+    assert loaded.trainer.precision.drawn_dtype() is None
+    assert loaded.trainer.precision.loss_scaling == "dynamic"
     with pytest.raises(ValueError):
         LMRunConfig.read(json.loads((tmp_path / "earlier" / "run.json").read_text()))
 
@@ -532,10 +535,13 @@ def test_a_run_saved_before_numerics_computes_in_what_its_main_computed_in(tmp_p
     float32; and a model that names its dtype computes in it."""
     run = {"lm": lm, "diffusion": diffusion, "decision": decision}[kind](tmp_path, drawn=False)
     fields = {name: value for name, value in run.model.fields.items() if name != "dtype"}
-    run = dataclasses.replace(run, model=ModelConfig(run.model.name, fields),
+    run = dataclasses.replace(
+        run, model=ModelConfig(functools.partial(registry.models[run.model.name], **fields)),
                               **({"pretrained": str(TINY_LAYA)} if sourced and kind == "lm" else {}))
     assert RunConfig.load(str(earlier(run, tmp_path))).compute_dtype() == computed
-    stated = dataclasses.replace(run, model=ModelConfig(run.model.name, {**fields, "dtype": "float16"}))
+    stated = dataclasses.replace(
+        run, model=ModelConfig(
+            functools.partial(registry.models[run.model.name], **{**fields, "dtype": "float16"})))
     assert RunConfig.load(str(earlier(stated, tmp_path / "stated"))).compute_dtype() == "float16"
 
 

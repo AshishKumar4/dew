@@ -52,7 +52,7 @@ def test_the_templates_paired_product_holds_check_1(generation_name, grouped):
     selector takes (its two accumulators recomputed, the input gradient's two products summed wide: the
     SwiGLU's fp32 cotangents multiply wide, which warpgroup MMA's 16-bit products do not take), each as
     exact as the unfused program's from float64 truth. On mma.sync too the paired product is one launch
-    (row 2100). The gradients run eagerly, as the Mosaic interpreters' ordered callbacks need."""
+    (row 2100)."""
     rows, depth, width = 136, 128, 256
     sizes = jnp.asarray([70, 66], jnp.int32) if grouped else None
     groups = 2 if grouped else 1
@@ -179,8 +179,7 @@ def test_the_templates_paired_product_without_an_epilogue_holds_check_1(generati
     """A paired product without an epilogue, each matrix's product an output of its own, on the route the
     selector takes: in bf16 on an sm90, and in XLA's program in fp32, whose fp32 cotangents its
     reverse mode keeps wide; its values and every gradient (the rows', both matrices') as exact as the
-    unfused program's from float64 truth. The gradients run eagerly, as the Mosaic interpreters' ordered
-    callbacks need."""
+    unfused program's from float64 truth."""
     rows, depth, width = 136, 128, 256
 
     def draw(seed):
@@ -250,8 +249,9 @@ def test_a_paired_products_input_gradient_is_one_launch_over_its_joined_depths()
           jax.default_matmul_precision("default"), generation.chosen(grouped_matmul="mosaic"),
           tuning.seen() as launches):
         jax.jit(jax.grad(loss)).trace(*shapes).lower(lowering_platforms=("cuda",))
-    input_gradients = [bound for _, bound in launches.taken
-                       if bound.arguments.get("trans_rhs") and bound.arguments.get("kernel") is not None]
+    input_gradients = [observed.arguments for observed in launches
+                       if observed.arguments.arguments.get("trans_rhs")
+                       and observed.arguments.arguments.get("kernel") is not None]
     assert len(input_gradients) == 1, len(input_gradients)
 
 
@@ -657,7 +657,7 @@ def _chained_overflow(dtype=jnp.bfloat16) -> tuple:
 def _chained_gradient(interpret: bool = False) -> Callable:
     """The rows' gradient through three projections side by side (`gemm.gemm`'s `beside`), the template
     named: a function of the rows, the query's, key's and value's matrices and their cotangents, its input
-    gradient's products one chained call where a launch takes it (`gemm._one_launch`, `_chained_taken`),
+    gradient's products one chained call where a launch takes it (`gemm_route._one_launch`, `_chained_taken`),
     interpreted where `interpret` asks on a CPU."""
     def chained(x, wq, wk, wv, dq, dk, dv):
         def projected(x):
@@ -684,17 +684,18 @@ def _chained_taken() -> Iterator[None]:
     """Within the block, the launches its gradient arms bind recorded (`tuning.seen`: where a GPU tier's
     prepare traces them in its target's scope, and where its run replays the records of the programs it
     prepared, `truths_ahead.CompiledTruths.ran`), their input gradient's products one chained call
-    (`gemm._one_launch`), not the products apart, on leaving it (base review d0bc7dee6 F2; 68e1f210f F1: a
-    trace before the prepare's scope saw no GPU generation)."""
+    (`gemm_route._one_launch`), not the products apart, on leaving it (base review d0bc7dee6 F2; 68e1f210f
+    F1: a trace before the prepare's scope saw no GPU generation)."""
     from dew.nn.kernels import tuning
 
     with tuning.seen() as launches:
         yield
     # Every input-gradient launch one of the three products with the other two chained to it: a product
     # run apart beside a chain of two passed where its sum cancelled (base review 5028c8148 F1).
-    transposed = [bound for _, bound in launches.taken if bound.arguments.get("trans_rhs")]
+    transposed = [observed.arguments for observed in launches
+                  if observed.arguments.arguments.get("trans_rhs")]
     assert transposed and all(len(bound.arguments.get("chained") or ()) == 2 for bound in transposed), (
-        launches.taken)
+        launches)
 
 
 CHAINED_CASES = ("projections", "unequal scales", "cancelling")
@@ -728,7 +729,7 @@ def _chained_draw(case: str):
 
 def a_chained_input_gradient_holds_check_1(case: str, interpret: bool = False) -> None:
     """Three projections side by side (`gemm.gemm`'s `beside`), their input gradient one launch over their
-    joined depths (`gemm._one_launch`, the template named), on par from float64 with the plain program's
+    joined depths (`gemm_route._one_launch`, the template named), on par from float64 with the plain program's
     (each projection apart, its cotangent through its matrix, their products added in its reverse pass's
     order: XLA's), over `CHAINED_CASES`' draws (check 1; base review c3b97e20f F7): on this GPU (the GEMM
     flows' Hopper and Blackwell cells), or interpreted (`interpret`). The chained launch's contract is a
@@ -870,8 +871,8 @@ def test_a_ping_pong_chained_launch_flags_its_tiles():
 
 
 def _chained_bound(depths: tuple, *, groups: int = 2, features: int = FEATURES, rows: int = 256):
-    """A grouped bf16 input gradient's chained call (`gemm._one_launch`'s chained binding) of products of
-    `depths`, in walk order: each its cotangent `[rows, depth]` by its matrix `[groups, features, depth]`,
+    """A grouped bf16 input gradient's chained call (`gemm_route._one_launch`'s chained binding) of products
+    of `depths`, in walk order: each its cotangent `[rows, depth]` by its matrix `[groups, features, depth]`,
     transposed."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     first, *rest = depths
@@ -1088,7 +1089,7 @@ def test_a_launch_pinned_at_a_tile_no_chain_holds_keeps_its_products_apart():
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
           tuning.pinned({grouped_matmul.MosaicGmm: pin}), tuning.seen() as launches):
         got = jax.vjp(projected, x)[1](tuple(cotangents))[0]
-    assert not any(bound.arguments.get("chained") for _, bound in launches.taken), launches.taken
+    assert not any(observed.arguments.arguments.get("chained") for observed in launches), launches
     group_of = np.repeat([0, 1], 128)
     expected = sum(np.einsum("rw,rfw->rf", np.asarray(d, np.float32), np.asarray(w, np.float32)[group_of])
                    for d, w in zip(cotangents, matrices, strict=True))
@@ -1132,8 +1133,9 @@ def test_a_chained_input_gradient_lowers_as_one_call(generation_name):
           jax.default_matmul_precision("default"), generation.chosen(grouped_matmul="mosaic"),
           tuning.seen() as launches):
         jax.jit(jax.grad(loss)).trace(*shapes).lower(lowering_platforms=("cuda",))
-    input_gradients = [bound for _, bound in launches.taken
-                       if bound.arguments.get("trans_rhs") and bound.arguments.get("kernel") is not None]
+    input_gradients = [observed.arguments for observed in launches
+                       if observed.arguments.arguments.get("trans_rhs")
+                       and observed.arguments.arguments.get("kernel") is not None]
     assert len(input_gradients) == 1 and input_gradients[0].arguments.get("chained"), input_gradients
 
 

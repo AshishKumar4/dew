@@ -10,11 +10,14 @@ from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import sharding
+from dew.telemetry.instrumentation import LAUNCH
 
 from . import generation
 from .grouped_launch import _GroupedLaunch
+from .templates import report
 from .templates.axes import GROUPS
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
@@ -27,10 +30,15 @@ def _cutlass_call(target: int, out: jax.ShapeDtypeStruct, *operands, **attribute
     checked `shard_map` its operands vary alike and its result varies as they do (`sharding.varied_alike`,
     `sharding.computed_from`): an FFI call requires the first and states its result's type as given, so a
     layer's matrices sliced at each device's own layer (`CutlassGmm._fwd`) were typed the same on every
-    device (#3976's review P0)."""
+    device (#3976's review P0). It carries the digest of the launch tracing it (`instrumentation.LAUNCH`),
+    which a tuning run reads its reach by (`tuning.reach`)."""
     name = importlib.import_module('dew_cutlass').TARGETS[target]
     call = jax.ffi.ffi_call(name, sharding.computed_from(out, *operands), vmap_method='sequential')
-    return call(*sharding.varied_alike(operands), **attributes)
+    # Its launch's digest a frontend attribute (`instrumentation.LAUNCH`): its target names no launch.
+    if (digest := report.launch_digest()) is None:
+        return call(*sharding.varied_alike(operands), **attributes)
+    with set_xla_metadata(**{LAUNCH: digest}):
+        return call(*sharding.varied_alike(operands), **attributes)
 
 
 def cutlass_tile(architecture: str, out_dtype) -> tiling.Tiles:
@@ -42,9 +50,21 @@ def cutlass_tile(architecture: str, out_dtype) -> tiling.Tiles:
 
     kernel = importlib.import_module('dew_cutlass').KERNELS[(architecture, jnp.dtype(out_dtype).name)]
     rows, columns, depth = kernel.tile
-    return tiling.Tiles(rows, columns, depth, kernel.stages, 1,
-                            warpgroups=kernel.consumers // resources.THREADS, cluster=kernel.cluster,
-                            family=kernel.instructions)
+    warpgroups = kernel.consumers // resources.THREADS
+    if kernel.cluster == 2 and warpgroups == 1 and kernel.instructions in PAIRED:
+        # One warpgroup's product spanning a pair of multiprocessors (`Family.pairs_product`, a B200 build's
+        # 2-SM tcgen05 MMA): its tile the pair's, each CTA's rows and the right operand's columns its half
+        # (`pricing.tile_rows`, `tile_columns` span them back).
+        return tiling.Tiles(rows // 2, columns // 2, depth, kernel.stages, 1, warpgroups=1, cluster=2,
+                            family=PAIRED[kernel.instructions])
+    return tiling.Tiles(rows, columns, depth, kernel.stages, 1, warpgroups=warpgroups, cluster=kernel.cluster,
+                        family=kernel.instructions)
+
+
+PAIRED = {'tcgen05': 'tcgen05.pair'}
+"""Dew's bundle whose products span a pair of multiprocessors for each instruction family a dew_cutlass
+build names (`cutlass_tile`): a B200 build's 2-SM kernel, its tile one warpgroup over a cluster of two, which
+Dew's `tcgen05` takes no product of (dew-cutlass-cu13 0.2.4's sm100 record refused by `Tiles`, 2026-12-01)."""
 
 
 def cutlass_built_for(generation_name: str) -> str | None:
@@ -93,20 +113,19 @@ class _Cutlass(_GroupedLaunch[tiling.Tiles]):
                 and not ba.arguments.get('exact_sums')
                 and not ba.arguments['interpret'])
 
-    def space(self, ba) -> tuple[tiling.Tiles, ...]:
-        tile = self.tile(ba)
-        return () if tile is None else (tile,)
-
-    def offering(self, ba, target) -> tuple[tiling.Tiles, ...]:
-        # Its build's kernel is the one it runs (`cutlass_tile`), sized to every part of its architecture.
-        return self.space(ba)
+    def derived(self, ba, target) -> tiling.Tiles | None:
+        # Its build's kernel for `target` (`tile` there), sized to every part of its architecture; none for a
+        # call its kernels do not take (`in_contract`), so no fit of a tile it cannot run is asked.
+        if not self.in_contract(ba):
+            return None
+        with generation.as_target(target):
+            return self.tile(ba)
 
     def legal(self, ba, config: tiling.Tiles, target) -> bool:
-        """Whether `config` runs the call: its build's one kernel (`space`), which CUTLASS sized to every part
-        of its architecture, its shared memory and registers its own; a pin or a tuned pick names it, of a
-        call its kernels take (`in_contract`)."""
-        del target
-        return config in self.space(ba) and self.in_contract(ba)
+        """Whether `config` runs the call on `target`: its build's one kernel there (`derived`), which CUTLASS
+        sized to every part of its architecture, its shared memory and registers its own; a pin or a tuned
+        pick names it, of a call its kernels take."""
+        return config == self.derived(ba, target)
 
 
 def _formed(tokens: jax.Array, prologue_operands: tuple, hooks: Hooks) -> jax.Array:
@@ -168,9 +187,12 @@ class CutlassTgmm(_Cutlass):
 
     def tile(self, ba) -> tiling.Tiles | None:
         # Dew's record of a kernel gradient pairs no row tiles (`tiling.Tiles.cluster`: `tgmm` takes no
-        # pair), whatever cluster the binary's kernel runs on.
+        # pair), whatever cluster the binary's kernel runs on, but where one product spans the pair
+        # (`PAIRED`), the pair the product's own.
         tile = super().tile(ba)
-        return None if tile is None else dataclasses.replace(tile, cluster=1)
+        if tile is None or tile.family in PAIRED.values():
+            return tile
+        return dataclasses.replace(tile, cluster=1)
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), gather: tuple | None = None, *, out_dtype: str, interpret: bool,

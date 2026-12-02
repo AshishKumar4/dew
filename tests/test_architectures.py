@@ -36,14 +36,17 @@ from reference_error import as_given, assert_as_exact, assert_computes_the_oracl
 from residual_orders import permuted, residual_width
 from sharded import split_axes
 
+from dew import registry
 from dew.artifacts import ImageGrid, Representations, TokenScores, VideoGrid
 from dew.config import MetricConfig, ObjectiveConfig
 from dew.config.diffusion import DiffusionRunConfig
 from dew.data.dataset import Loader
 from dew.diffusion import presets
 from dew.distributed.batches import shard_batch
+from dew.eval.images import CLIPDistance
 from dew.inputs import Condition, ConditionEncoder, Field, InputSpec
 from dew.nn.attention_blocks import Stage
+from dew.nn.backbones.unet import Unet
 from dew.nn.sharding import boxed_axes
 from dew.objectives.diffusion import DiffusionObjective
 from dew.objectives.jepa import JepaObjective
@@ -357,7 +360,7 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
         start = reordered(widened_state(initial) if exact else jax.tree.map(jnp.copy, initial), order, axes)
         # A copy each draw, as each step donates the state it is handed, held as the trainer holds it:
         # a pipelined run stacked by stage (`Trainer.staged`).
-        state = trainer.staged(start)
+        state = trainer._as_step(start)
         batch = shard_batch(trainer.device_mesh, prepare_counts(
             trainer.objective, wide(case, raw) if exact else raw, count_model=False))
         if len(built) == 1:
@@ -460,9 +463,18 @@ JEPA video encoder's two cells took 137 and 134 s whole (CI's durations record a
 7403). The DiTs' fsdp cells took 144 to 171 s whole in CI and 76 to 130 s alone cold, 39 to 60 s of it
 compiling, 30 s of that both arms' `fit` (armada at c27860888, rows 7652 and 8533)."""
 
+HYBRID_DIT_DATA_CELLS = [cell for cell in cells_of("hybrid_dit") if cell[2] == "8x1 data"]
+"""The hybrid DiT's data cell, its draws as armada's map tasks too: it took 129 s whole in train 1170's CI
+(row 11699) and 110 s warm, 235 s cold in main 2f6b65a64's durations record."""
+
+GEMMA4_MOE_DATA_CELLS = [cell for cell in cells_of("causal_transformer+gemma4_moe") if cell[2] == "8x1 data"]
+"""The Gemma 4 MoE decoder's data cell, its draws as armada's map tasks as its fsdp cell's are: it took 94 s
+warm and 131 s cold whole (main eda0fff1b6's durations record), its check 1's draws 73 s of a 148 s wall
+on armada and its arms' compiles 72 s (row 14217)."""
+
 SHARDED_CELLS = [*THREE_D_UNET_CELLS, *UNET_CELLS, *HIERARCHICAL_MMDIT_CELLS, *QWEN35_CELLS, *GPT_OSS_CELLS,
                  *GLM4_MOE_CELLS, *JEPA_STAGE_CELLS, *JEPA_VIDEO_CELLS, *VIDEO_DIT_CELLS, *GEMMA4_MOE_CELLS,
-                 *MLA_CELLS, *DIT_FSDP_CELLS]
+                 *MLA_CELLS, *DIT_FSDP_CELLS, *HYBRID_DIT_DATA_CELLS, *GEMMA4_MOE_DATA_CELLS]
 UNSHARDED_CELLS = [cell for cell in LAYOUT_CELLS if cell not in SHARDED_CELLS]
 
 
@@ -560,11 +572,29 @@ def test_a_video_dits_fsdp_cell_trains_as_on_one_device(case, steps, layout, tmp
     assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
 
 
+@pytest.mark.parametrize(("case", "steps", "layout"), HYBRID_DIT_DATA_CELLS,
+                         ids=cell_ids(HYBRID_DIT_DATA_CELLS))
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_a_hybrid_dits_data_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
+    """`test_architecture_trains_on_every_layout_as_on_one_device` over the hybrid DiT's data cell, each arm's
+    `fit` checked in the map task that draws its placed seed."""
+    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
+
+
 @pytest.mark.parametrize(("case", "steps", "layout"), GEMMA4_MOE_CELLS, ids=cell_ids(GEMMA4_MOE_CELLS))
 @pytest.mark.check1_shards(seeds=64, per_task=16)
 def test_a_gemma4_moe_decoders_fsdp_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
     """`test_architecture_trains_on_every_layout_as_on_one_device` over the Gemma 4 MoE decoder's fsdp
     cell."""
+    assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
+
+
+@pytest.mark.parametrize(("case", "steps", "layout"), GEMMA4_MOE_DATA_CELLS,
+                         ids=cell_ids(GEMMA4_MOE_DATA_CELLS))
+@pytest.mark.check1_shards(seeds=64, per_task=16)
+def test_a_gemma4_moe_decoders_data_cell_trains_as_on_one_device(case, steps, layout, tmp_path):
+    """`test_architecture_trains_on_every_layout_as_on_one_device` over the Gemma 4 MoE decoder's data cell,
+    each arm's `fit` checked in the map task that draws its placed seed."""
     assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
 
 
@@ -775,9 +805,10 @@ JSON_UNET = {"emb_features": 32, "feature_depths": [8, 16], "norm_groups": 4,
 
 def unet_run(fields):
     return DiffusionRunConfig(
-        model=ModelConfig("unet", {**fields, "dtype": "float32"}),
+        model=ModelConfig(functools.partial(Unet, **{**fields, "dtype": "float32"})),
         data=images_of("tfds://oxford_flowers102", 8), text=None,
-        objective=ObjectiveConfig("diffusion", {"guidance": None, "solver": Euler(), "steps": SAMPLER_STEPS}))
+        objective=ObjectiveConfig(functools.partial(DiffusionObjective, guidance=None,
+                                                    solver=Euler(), steps=SAMPLER_STEPS)))
 
 
 @attending("reference")
@@ -786,7 +817,7 @@ def test_a_unet_from_a_json_record_generates_what_its_value_twin_does():
     metrics, while unknown metric names and unparsed string metric lists are refused."""
     value_unet = {**JSON_UNET, "feature_depths": (8, 16),
                   "attention_configs": (None, Stage(heads=2, use_projection=True))}
-    clip = MetricConfig("clip")
+    clip = MetricConfig(functools.partial(CLIPDistance))
     assert from_record(MetricConfig, to_record(clip, MetricConfig)) == clip
     run = replace(unet_run(JSON_UNET), val_metrics=(clip,))
     record = json.loads(json.dumps(run.to_dict()))
@@ -805,12 +836,12 @@ def test_a_unet_from_a_json_record_generates_what_its_value_twin_does():
             prompts, steps=SAMPLER_STEPS, key=key).host().images)
 
     for name in sorted(metrics):
-        metric_cfg = MetricConfig(name)
+        metric_cfg = MetricConfig(functools.partial(registry.metrics[name]))
         roundtripped = DiffusionRunConfig.from_dict(
             json.loads(json.dumps(replace(unet_run(JSON_UNET), val_metrics=(metric_cfg,)).to_dict())))
         assert roundtripped.val_metrics == (metric_cfg,)
     with pytest.raises(KeyError):
-        MetricConfig("fid_score")
+        MetricConfig(functools.partial(registry.metrics["fid_score"]))
     with pytest.raises(TypeError):
         DiffusionRunConfig.from_dict({**run.to_dict(), "val_metrics": ["psnr"]})
     with pytest.raises(TypeError):

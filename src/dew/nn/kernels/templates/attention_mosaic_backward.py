@@ -50,7 +50,7 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                      score_params, *, score_mod, score_kinds, score_dtypes, scale: float, prescale: float,
                      spec: algebra.Forward, accurate: bool, tiles: BackwardTiles, family: mosaic.Family,
                      interpret: bool, drop: Dropout | None = None, rounded: bool = True,
-                     registered: BackwardRegisters | None = None):
+                     registered: BackwardRegisters | None = None, certify: bool = False):
     """`gradients`' launch on this mainloop: D from the forward's split sums, each query's anchor key as the
     first pass chose it. Two launches: the dQ program's sums, their finish (`gradient.dq_finish`) and the
     dK/dV program under its refined D, whose cotangents sum to 0 where the first pass's do not (a small weight
@@ -67,7 +67,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     The query arrives the call's own: its logits are those of the query taken by `prescale` (`by_power`) at
     `scale`, the scale left (`gradients`), which `spec` takes; dK and dV leave fp32 where the caller takes
     them unrounded (`rounded`, `MosaicBackward.rounded`). Each launch states its registers by `registered`
-    (`_Backward.registers`)."""
+    (`_Backward.registers`). Under `certify` (`MosaicBackward.certify`, off in production) it returns last the
+    D about each query's anchor that `split_delta` took, which the dQ program's sums are about."""
     spec = dataclasses.replace(spec, scale=scale, prescale=prescale)
     width, value_width = query.shape[-1], value.shape[-1]
     _, state_total = gradient.off_anchor_start(peak0, total0, maximum, value_width, shift)
@@ -79,13 +80,13 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
         # first pass of its own (row 2252, the centre launch's dropped products recomputed every key tile).
         values = kept(values, anchor_multipliers(drop, key_index)[..., None])
     # D's and the anchor's products with dO, summed as the launch's issuer sums dP
-    # (`gradient.off_anchor_delta`).
+    # (`gradient.off_anchor_delta`), the numerators that read the split sums in one product (`together`).
     # The forward's split sums hold its multiplier's reach (`algebra.Forward.units`).
     bound, reach = (1.0, 1.0) if drop is None else (drop.bound, drop.reach)
     anchor, delta, chosen = gradient.split_delta(others, own, others_total, forward_total, state_total,
                                                 values, cotangent, key_index, shift,
                                                 rows=interpreted_rows if interpret else gradient.summed_rows,
-                                                dropped=bound, power=reach)
+                                                dropped=bound, power=reach, together=True)
     # The family's swizzled tiles hold whole rows (`Family.column_unit`).
     query, key, value, dout = (_columns(array, family.column_unit(array.dtype))
                                for array in (query, key, value, dout))
@@ -130,7 +131,7 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
         mass = gradient.split_mass(own, others_total, forward_total, shift)
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
         return (dq[..., :width], delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen,
-                dk[..., :width], dv[..., :value_width])
+                dk[..., :width], dv[..., :value_width], *((delta,) if certify else ()))
     # The dQ program reads its queries for their logits alone.
     dq_sum, keyed, rows = _dq_launch(scaled, key, value, dout, maximum, forward_total,
                                      anchor, delta, chosen, spans, score_params, drop, walk=walk)
@@ -147,4 +148,4 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     head_query = tuple(grad.sum(axis=-1)[None, :, :, None] if kind == Kind.HEAD else grad
                        for grad, kind in zip(dq_grads, summed_kinds, strict=True))
     return (jnp.swapaxes(dq, 1, 2)[..., :width], refined, anchor, maximum, denominator, mass, lost, chosen,
-            *head_query, dk[..., :width], dv[..., :value_width], *key_tile)
+            *head_query, dk[..., :width], dv[..., :value_width], *key_tile, *((delta,) if certify else ()))

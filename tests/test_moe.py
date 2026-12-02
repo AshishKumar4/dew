@@ -481,15 +481,15 @@ def test_a_scanned_runs_stacked_packed_banks_are_read_at_its_layer_as_that_layer
 
 
 def test_packed_banks_decode_into_the_parameters_an_export_writes():
-    """A served layer's packed banks decoded for an export or a merge (`quantization.decoded_banks`):
+    """A served layer's packed banks decoded for an export or a merge (`quantization.decoded_packed`):
     each its values exactly, as the layer's `params` under its name, and the bank gone from `QUANTIZATION`;
     the layer applied to them reads what the packed layer reads, to the dense product's rounding."""
     from packed_experts import packed_banks
 
-    from dew.quantization import QUANTIZATION, decoded_banks
+    from dew.quantization import QUANTIZATION, decoded_packed
 
     bank, values = packed_banks(2, 256, 256, seed=3)
-    decoded = decoded_banks({"params": {"router": {"kernel": jnp.zeros((4, 2))}},
+    decoded = decoded_packed({"params": {"router": {"kernel": jnp.zeros((4, 2))}},
                                     QUANTIZATION: {"experts": {"up_proj": {"kernel": bank}}}})
     assert QUANTIZATION not in decoded
     np.testing.assert_array_equal(np.asarray(decoded["params"]["experts"]["up_proj"]["kernel"]), values)
@@ -499,15 +499,15 @@ def test_packed_banks_decode_into_the_parameters_an_export_writes():
 def test_a_runs_stacked_packed_banks_decode_as_each_layers_bank_does():
     """A scanned run's packed banks stacked on its layer axis, as a banked store holds them for serving
     (`dew.inference.banks`: `[layers, experts, in, out]`), decoded for an export
-    (`quantization.decoded_banks`, before the export reads the layers apart): each layer's values
+    (`quantization.decoded_packed`, before the export reads the layers apart): each layer's values
     exactly as its bank alone decodes, over every leading axis."""
     from packed_experts import packed_banks
 
-    from dew.quantization import QUANTIZATION, decoded_banks
+    from dew.quantization import QUANTIZATION, decoded_packed
 
     layers = [packed_banks(2, 256, 256, seed=seed) for seed in (3, 4)]
     stacked = jax.tree.map(lambda *fields: np.stack(fields), *(bank for bank, _ in layers))
-    decoded = decoded_banks({QUANTIZATION: {"experts": {"up_proj": {"kernel": stacked}}}})
+    decoded = decoded_packed({QUANTIZATION: {"experts": {"up_proj": {"kernel": stacked}}}})
     np.testing.assert_array_equal(np.asarray(decoded["params"]["experts"]["up_proj"]["kernel"]),
                                   np.stack([values for _, values in layers]))
 
@@ -650,10 +650,10 @@ def _gated_case():
                 *(jnp.asarray(rng.normal(size=shape) / 8, dtype)
                   for shape in ((layers, experts, depth, width),) * 2 + ((layers, experts, width, depth),)))
 
-    def gated(x, gate, up, down, limit=None, activation="swiglu"):
+    def gated(x, gate, up, down, limit=None, activation="swiglu", *, scatter=None):
         kernels = (moe.Layered(kernel, layer) for kernel in (gate, up, down))
         return moe.gated_experts(moe.Gathered(x, rows, where), *kernels, sizes, x.dtype, "auto", None,
-                                 activation, limit)
+                                 activation, limit, scatter=scatter)
 
     def apart(x, gate, up, down, limit=None):
         # Each projection on its own, the gated product between them, as before the fused form.
@@ -739,6 +739,48 @@ def test_a_gated_expert_layer_runs_its_chain_where_the_gated_mlps_selector_choos
     assert bool(chained) == named, calls
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_gated_expert_layer_runs_apart_where_a_mesh_splits_what_its_launches_read():
+    """A gated expert layer named fused (`gated_mlp.GATED_MLP`'s grouped cell, row 12847) whose stacks a mesh
+    axis splits by their width as they are placed (a jitted argument's type keeps its mesh outside the
+    mesh's context): its chain's launches would read them whole on every device, so its selector asks of
+    the operands those launches read (`launched_whole`), which their shapes cannot say, and its projections
+    run apart, XLA's products partitioning them; the same operands on one device run the chain, as they do
+    beside a split slot table no launch of it reads (`Gathered.slots`, the dispatch's). Train 1403's review:
+    the grouped preview read the context's automatic axes alone, and chose the chain."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn import moe
+    from dew.nn.kernels import generation
+
+    draw, _, _, (slots, _, _) = _gated_case()
+    x, gate, up, down = draw(0)
+    rows, sizes = jnp.arange(slots, dtype=jnp.int32) // 2, jnp.asarray([70, 66], jnp.int32)
+
+    def gated(x, gate, up, down, where):
+        # One layer index all three read, as one stack's layer is (`moe._paired` pairs a layer by identity).
+        layer = jnp.asarray(1, jnp.int32)
+        kernels = (moe.Layered(kernel, layer) for kernel in (gate, up, down))
+        return moe.gated_experts(moe.Gathered(x, rows, where), *kernels, sizes, x.dtype, "auto", None,
+                                 "swiglu", None)
+
+    mesh = jax.make_mesh((2,), ("tensor",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+
+    def placed(value, *spec):
+        return jax.device_put(value, NamedSharding(mesh, PartitionSpec(*spec)))
+
+    def chosen(*operands):
+        with generation.assumed("sm90"), generation.chosen(gated_mlp="fused"), generation.routes() as routes:
+            jax.eval_shape(gated, *operands)
+        return [route.kernel for route in routes if route.choice == "gated_mlp"]
+
+    where = jnp.arange(slots, dtype=jnp.int32)
+    assert chosen(x, gate, up, down, where) == ["fused"]
+    assert chosen(x, gate, up, down, placed(where, "tensor")) == ["fused"]
+    assert chosen(placed(x), placed(gate, None, None, None, "tensor"), placed(up, None, None, None, "tensor"),
+                  placed(down, None, None, "tensor"), placed(where)) == ["apart"]
+
+
 def test_a_gated_expert_layer_runs_its_chain_on_mosaic_gpu_under_a_declared_swiglu():
     """On an H100 whose grouped matmul is Mosaic GPU's and whose SwiGLU is declared Pallas's (a dense layer's
     `norm_swiglu` launch), a gated expert layer's chain selects Mosaic GPU's launches, forward and backward,
@@ -807,6 +849,37 @@ def test_a_gated_expert_layers_checkpointed_gradient_runs_its_pair_once(dtype):
     assert plain, "the gated expert layer runs its pair"
     # Replayed, the checkpointed gradient would hold each of them twice.
     assert paired(jax.checkpoint(loss, policy=REMAT_POLICIES["minimal"].checkpoint_policy())) == plain
+
+
+def test_a_scattered_gated_layer_keeps_its_hidden_rows_in_expert_order():
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn.residuals import Residual, recomputing
+
+    draw, gated, _, (slots, depth, hidden) = _gated_case()
+    inputs = draw(0)
+    where = jnp.roll(jnp.arange(slots, dtype=jnp.int32), 19)
+    dy = jax.random.normal(jax.random.key(39), (slots, depth), dtype=jnp.bfloat16)
+    name = Residual.GATED_PRODUCT
+
+    def weight_grad(*, request=False, recompute=False):
+        def block(x, gate, up, down):
+            with recomputing((name,) if recompute else (), retained=(name,) if request else ()):
+                return gated(x, gate, up, down, scatter=where)
+        return jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(name))
+
+    def named(fn):
+        return [aval.shape for aval, source in saved_residuals(fn, *inputs)
+                if isinstance(aval, ShapedArray) and str(name) in source]
+
+    with _chained():
+        retained, unread = weight_grad(request=True), weight_grad(recompute=True)
+        assert named(retained) == [(slots, hidden)]
+        assert not named(weight_grad())
+        actual = jax.vjp(retained, *inputs)[1](dy)[-1]
+        expected = jax.vjp(unread, *inputs)[1](dy)[-1]
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
 def test_a_gated_expert_layer_whose_hook_no_epilogue_lowers_runs_its_projections_apart():
