@@ -1234,6 +1234,11 @@ def held_params(family: mosaic.Family, refs: tuple, kinds: tuple, row, head, fir
     return tuple(held(ref, kind, index) for index, (ref, kind) in enumerate(zip(refs, kinds, strict=True)))
 
 
+def keys_first_sides(family: mosaic.Family) -> tuple[Kind, ...]:
+    """Score inputs physically reordered for the keys-first walk. TPU transposes dense tiles locally."""
+    return (Kind.BAND,) if family.copies_tiled_rows else TILED
+
+
 def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_first=None, *,
            keys_first: bool = False, held=None, slot=None, at: tuple = (0, 0), origins=None,
            column: int | None = None):
@@ -1271,7 +1276,7 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
         row, head = shared_place(ref.shape, row, head)
     # A TPU reads the original dense side in query order. Reorient the tile in VMEM, not the full input.
     transposed = keys_first and kind is Kind.TILE
-    local = transposed and family.copies_tiled_rows
+    local = transposed and kind not in keys_first_sides(family)
     laid = kind[:2] + kind[2:][::-1] if transposed and not local else kind
     places = {"batch": row, "heads": head, "queries": pl.ds(first, queries), "keys": pl.ds(k_first, keys)}
     if column is not None:
