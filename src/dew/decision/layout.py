@@ -30,7 +30,7 @@ from typing_extensions import get_protocol_members
 from dew import _records
 from dew._cache import Same
 from dew._records import EARLIER_LAYOUTS, JSON
-from dew.data.text import HFTokenizer, Offsets, Tokenizer, taken_back
+from dew.data.text import HFTokenizer, Offsets, Tokenizer, least_tokens, taken_back
 from dew.data.tokens import share_tokens
 from dew.decision.questions import Choice, Noul, Question, Score, kind_of
 from dew.decision.renderer import (
@@ -1449,15 +1449,19 @@ class SegmentLayout(Layout):
         lengths = [len(own) for own, _, _ in offsets]
         kept = allocated(lengths, copies, self.max_len - rest, caps)
 
-        def piece(at: int, count: int | None = None) -> str:
-            # A copy's first (or last) `count` tokens, at the character boundary their offsets give.
+        def span(at: int, count: int | None = None) -> tuple[int, int]:
+            # A copy's first (or last) `count` tokens' characters, at the boundary their offsets give.
             text, (own, starts, ends), copy = texts[at], offsets[at], copies[at]
             count = kept[at] if count is None else count
             if count >= len(own):
-                return text
+                return 0, len(text)
             if count <= 0:
-                return ""
-            return text[:ends[count - 1]] if copy.keep != "end" else text[starts[len(own) - count]:]
+                return 0, 0
+            return (0, ends[count - 1]) if copy.keep != "end" else (starts[len(own) - count], len(text))
+
+        def piece(at: int, count: int | None = None) -> str:
+            start, end = span(at, count)
+            return texts[at][start:end]
 
         def own_over(at: int, count: int) -> int:
             # How many tokens a capped copy's slice, re-encoded alone, holds past its cap (`_state_caps`),
@@ -1487,14 +1491,31 @@ class SegmentLayout(Layout):
         # and its slice's, need not grow with its cut: a ranked BPE's merges cascade, one more character
         # turning the parity of every later pair, so a longer cut can take back any number of tokens
         # (rows 9060, 11739: the walk stopped 4 tokens past the room). Its walk asks every longer cut;
-        # one whose vocabulary proves a bound (`dew.data.text.taken_back`: none for bytes) stops once a
-        # cut overflows the room, or its cap, by more (row 11839: a byte walk past a long state's room,
-        # each row encoded).
+        # one whose vocabulary proves a bound stops once a cut overflows the room, or its cap, by more
+        # (`dew.data.text.taken_back`: none for bytes), or once the tokens a cut spends in any row
+        # (`dew.data.text.least_tokens`, read where a walk first needs them) overflow it with the other
+        # copies' alone (row 11839: each row of a long state encoded); a chat template may trim the cut.
         bound = taken_back(encoder)
+        proof = functools.cache(lambda: None if self._templated(encoder) else least_tokens(encoder))
+
+        @functools.cache
+        def fewest(at: int) -> Callable[[int, int], int] | None:
+            return None if (least := proof()) is None else least(texts[at])
+
+        def inside(at: int, count: int) -> int:
+            return 0 if (fewer := fewest(at)) is None else fewer(*span(at, count))
+
         for at, copy in enumerate(copies):
-            if len(laid.tokens) > self.max_len or copy.keep == "all":
+            if len(laid.tokens) > self.max_len or copy.keep == "all" or kept[at] >= lengths[at]:
                 continue
+            # The proof re-reads the vocabulary, the cost of a few rows: a walk of more counts reads it.
+            proved, cap = lengths[at] - kept[at] > 32 and proof() is not None, caps[at]
+            others = (sum(inside(other, kept[other]) for other in range(len(copies)) if other != at)
+                      if proved else 0)
             for count in range(kept[at] + 1, lengths[at] + 1):
+                if proved and ((spent := inside(at, count)) + others > self.max_len
+                               or (cap is not None and spent > cap)):
+                    break
                 over = own_over(at, count)
                 if over > 0:
                     if bound is not None and over > bound:
@@ -1523,9 +1544,7 @@ class SegmentLayout(Layout):
         for them, and is refused."""
         if self.framing is None or self.segments is None:
             return chunks
-        templated = (self.unit == "whole" and self.framing.template and isinstance(encoder, HFTokenizer)
-                     and (self.framing.chat_template is not None or bool(encoder.tokenizer.chat_template)))
-        if not templated:
+        if not self._templated(encoder):
             before, after = self.framing.around(encoder)
             framed = [Chunk(before), *chunks, Chunk(after)]
             # A joint row reads the turn's markup and the text beside it as one piece each, as the joint
@@ -1554,6 +1573,12 @@ class SegmentLayout(Layout):
         # A point the template trims away stands where the content it preceded now starts.
         placed = tuple((key, start + min(max(point - dropped, 0), kept)) for key, point in points)
         return [Chunk(text + self.framing.prefill, marks=moved, points=placed)]
+
+    def _templated(self, encoder: Tokenizer) -> bool:
+        """Whether a chat template renders the row's turn (`_framed`), trimming its content's ends."""
+        return (self.framing is not None and self.segments is not None and self.unit == "whole"
+                and self.framing.template and isinstance(encoder, HFTokenizer)
+                and (self.framing.chat_template is not None or bool(encoder.tokenizer.chat_template)))
 
     @property
     def _state_first(self) -> bool:
