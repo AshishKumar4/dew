@@ -94,29 +94,27 @@ def state_orders(state):
         def loss(padded, stacked):
             return jnp.vdot(cotangent, state(padded, stacked)[0])
 
+        # A differentiated merge gets even its primal from the law's JVP. Take the two state leaves
+        # from an ordinary call, so the test still judges the forward kernel it actually launches.
         gradient = jax.grad(loss, argnums=(0, 1))
-        return (*state(padded, stacked), *gradient(padded, stacked),
-                *jax.jvp(gradient, (padded, stacked), (along_padded, along_stacked))[1])
+        gradients, changes = jax.jvp(gradient, (padded, stacked), (along_padded, along_stacked))
+        return *state(padded, stacked), *gradients, *changes
     return orders
 
 
 def finished_state(merge, spec):
     """`merge`'s state as `_plain_state` gives it: its output finished, normalized, and its total read at the
     slices' largest maximum, the meaning of its maximum and total together, whichever anchor it lands at."""
-    finished = _finished(merge, spec)
-
     def state(padded, stacked):
-        _, maximum, total = merge(padded, stacked)[:3]
-        return finished(padded, stacked), total * jnp.exp((maximum - _top(stacked)) * _rate(spec))
+        partial = algebra.Partial(*merge(padded, stacked))
+        output = _finished(spec, partial)
+        return output, partial.total * jnp.exp((partial.m - _top(stacked)) * _rate(spec))
     return state
 
 
-def _finished(merge, spec):
-    """`merge`'s finished output, normalized (`attention_algebra.finish`)."""
-    def finished(padded, stacked):
-        return algebra.finish(spec, algebra.Partial(*merge(padded, stacked)), initial=True,
-                              normalized=True)[0]
-    return finished
+def _finished(spec, partial):
+    """The normalized output of an already merged state."""
+    return algebra.finish(spec, partial, initial=True, normalized=True)[0]
 
 
 def _merges(form):
@@ -143,7 +141,10 @@ def test_a_padded_merges_gradient_along_one_operand_alone_is_on_par(form, argnum
                 padded, stacked)
         return pullback
 
-    assert_as_exact(jax.jit(alone(_finished(ours, spec))), as_given(alone(_plain(spec))), _drawn,
+    def finished(padded, stacked):
+        return _finished(spec, algebra.Partial(*ours(padded, stacked)))
+
+    assert_as_exact(jax.jit(alone(finished)), as_given(alone(_plain(spec))), _drawn,
                     f"a padded merge's pullback along one operand, {form}", seeds=MERGE_SEEDS)
 
 
