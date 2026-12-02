@@ -193,7 +193,7 @@ def test_a_new_pin_a_changed_test_reads_on_an_older_image_is_absent_until_fetche
     assert store.absent_bytes(root) == {"pins": 0, "bytes": 0, "names": []}
     # The image's store has every pin it was built at; a new pin, as a changed test's commit adds it.
     name = "tests/fixtures/added_seeds.npz"
-    _saved(store, root, name)
+    _saved(store, root, name, size=1 << 15)  # its own bytes, so its own file in the store
     _uploaded(store, root)
     added = store._stored(store.pins(root)[name], root)
     published = tmp_path / "added_on_the_hub.npz"
