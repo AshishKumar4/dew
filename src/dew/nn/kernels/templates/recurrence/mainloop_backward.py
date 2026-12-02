@@ -224,6 +224,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                                keys_after=after_w, keys_decay=decay_w)
         dbeta = dbeta_u + dbeta_k.sum(0)
         if decayed:
+            assert after_w is not None and decay_w is not None
             after_w, decay_w = after_w.sum(0).reshape(heads, chunks, call.chunk), decay_w.sum(0)
     else:
         dv, dbeta, dskip = _gate_back(run, call, dv2, gated, laid_do, skip)
@@ -1792,6 +1793,7 @@ def _keys_back(a, k, dw, dl, hi, lo, beta, taken, call: Call, reads=None):
                 reads=functools.partial(whole, "reads", given) if reading else None, decayed=call.decayed)
             dbeta_ref.at[c, h, span][...] = d_beta
             if call.decayed:
+                assert after_ref is not None and decay_ref is not None
                 summed, columns = summed_issuer(tuple(summing), call)
                 decay_ref.at[c, h, span][...] = algebra.summed_pairs(pairs, summed, columns)
                 after_ref.at[c, h, span][...] = after

@@ -140,7 +140,7 @@ def test_paired_multiblock_output_prices_triangular_value_products():
     tiles = mainloop.Tiles(block_v=shape.value_width, stages=1, block_o=shape.value_width, chunk=chunk)
     mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
-        assert template.MOSAIC.legal(bound, tiles), tiles
+        assert template.MOSAIC.legal(bound, tiles, target), tiles
         program = jax.jit(functools.partial(
             template.mosaic_rule, delta=False, rounded=True, values_gated=False, tiles=tiles,
         )).trace(q, k, v, g, beta).lower(lowering_platforms=("cuda",))
@@ -162,8 +162,8 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
     import fla_sites
     import numpy as np
     from arm_store import ConcreteDraws, _first_draws
-    from test_recurrence_chunk import KEY_HEADS, KEY_WIDTH, LENGTH, ROWS, VALUE_WIDTH
-    from test_recurrence_stability import RATED_HEADS, SITES, stressed
+    from test_recurrence_chunk import KEY_HEADS, KEY_WIDTH, LENGTH, ROWS, VALUE_WIDTH, draw, hosted
+    from test_recurrence_stability import RATED_HEADS, SITES, _aligned_key, stressed
 
     def aligned_draw(seed: int):
         return stressed(SITES['rated'], 'aligned keys', seed, value_heads=RATED_HEADS)
@@ -176,10 +176,11 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
     (operands,) = first
     assert operands.key.shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
     assert operands.value.shape == (ROWS, LENGTH, RATED_HEADS, VALUE_WIDTH)
-    keys = np.asarray(operands.key, np.float64)
-    assert np.max(np.linalg.norm(keys - keys[:, :1], axis=-1)) < 0.05
+    (plain,) = draw(SITES['rated'], packed=False, seed=0, value_heads=RATED_HEADS)
+    expected = hosted(_aligned_key(np.asarray(plain.key), np.random.default_rng([0, 99]).standard_normal))
+    np.testing.assert_array_equal(np.asarray(operands.key), np.asarray(expected))
+    assert not np.array_equal(np.asarray(operands.key), np.asarray(plain.key))
     assert site_first['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
-
 
 @pytest.mark.parametrize('value_width', [16, 18], ids=['unpadded', 'padded'])
 def test_skip_pullback_preserves_range_and_nan_propagation(value_width):
@@ -199,8 +200,7 @@ def test_skip_pullback_preserves_range_and_nan_propagation(value_width):
 
     def forward(skip_param):
         return template.mosaic_rule(zeros_qk, zeros_qk, values, log_decay, beta, tiles=tiles, delta=False,
-                                    rounded=True, values_gated=False, wide=True, skip=skip_param,
-                                    interpret=True)
+                                    rounded=True, values_gated=False, wide=True, skip=skip_param)
 
     _, pull = jax.vjp(forward, skip)
     final_grad = jnp.zeros((1, 1, key_width, value_width), jnp.float32)
