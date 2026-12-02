@@ -65,6 +65,11 @@ scoped VMEM limit Mosaic enforces nor a peak-allocation or buffering bound, whic
 each target's limits model apart. Re-time on a v5e and a v6e before changing
 it."""
 
+def scan_widths(width: int) -> int:
+    """A scan kernel's padded width for a head or state `width`: the power of two at or past it, at least
+    16 (shared by TPU/port admission and launch)."""
+    return max(16, 1 << (width - 1).bit_length())
+
 
 def _tiled_words(rows: int, cols: int) -> int:
     """The physical fp32 words of a `[rows, cols]` window staged in `(TPU_SUBLANES, TPU_LANES)` tiles."""
@@ -73,13 +78,15 @@ def _tiled_words(rows: int, cols: int) -> int:
     return padded_rows * padded_cols
 
 
-def _program_words(chunk_size: int, head_dim: int, state_size: int, *, tables: int = 0) -> int:
-    """The fp32 words one program holds: a chunk's `[C, C]` segment sums, its
-    `[C, P]` input block, its two `[C, N]` blocks, and its `[P, N]` carry state
-    plus any `tables` whole `[P, N]` state slices staged in VMEM for a forked
-    call, charging each `[P, N]` window its physical `(8, 128)` TPU tile size."""
+def _program_words(chunk_size: int, head_dim: int, state_size: int, *, tables: int = 0,
+                   rotations: int = 0) -> int:
+    """The fp32 words one program holds: a chunk's `[C, C]` segment sums, its `[C, P]` input block, its two
+    `[C, N]` blocks, its `[P, N]` carry state, any `tables` whole `[P, N]` state slices, and any `rotations`
+    whole `[1, N]` rotation slices staged in VMEM for a forked call, each charged its physical `(8, 128)`
+    TPU tile size."""
     return (chunk_size * chunk_size + chunk_size * (head_dim + 2 * state_size)
-            + (1 + tables) * _tiled_words(head_dim, state_size))
+            + (1 + tables) * _tiled_words(head_dim, state_size)
+            + rotations * _tiled_words(1, state_size))
 
 
 def forked_tables(given: int, held: int, entry, product: str) -> int:
@@ -90,18 +97,26 @@ def forked_tables(given: int, held: int, entry, product: str) -> int:
     return (given + held + entries) * (1 if product == 'forward' else 2)
 
 
+def forked_rotations(forked, turns: int) -> int:
+    """Whole `[1, N]` rotation rows (`cos`, `sin` `[B, H, D, 1, N]` via `_whole`) staged in VMEM for a turned
+    forked TPU scan: two slices per document when `turns` and `forked` are active."""
+    if not turns or forked is None:
+        return 0
+    return 2 * forked.loads.shape[1]
+
+
 def ssd_kernel_runs(chunk_size: int, head_dim: int, state_size: int, backend: str, *,
-                    dtype: DTypeLike, tables: int = 0) -> bool:
+                    dtype: DTypeLike, tables: int = 0, rotations: int = 0) -> bool:
     """Return whether the SSD kernel is chosen for this geometry and the scan's `dtype`.
 
     The kernel needs a tpu backend, a float32 scan (a wider scan takes the
     XLA path in its own dtype), a chunk of at least `MIN_CHUNK`, three
     power-of-two widths so that Mosaic's tiling wastes no lanes, and its blocks
-    (including any forked `tables` whole `[P, N]` slices) within
-    `TPU_PROGRAM_WORDS`: both admission heuristics. A GPU's route is the
-    selector's (`recurrence_chunk.SCAN`). (Historical, for this kernel's
-    one-program form only: as Triton on an RTX 4080 it ran 6x to 12x slower
-    than XLA and overflowed shared memory at chunks of 128 and 256,
+    (including any forked `tables` whole `[P, N]` slices and `rotations` whole
+    `[1, N]` slices) within `TPU_PROGRAM_WORDS`: both admission heuristics. A
+    GPU's route is the selector's (`recurrence_chunk.SCAN`). (Historical, for
+    this kernel's one-program form only: as Triton on an RTX 4080 it ran 6x to
+    12x slower than XLA and overflowed shared memory at chunks of 128 and 256,
     docs/performance.md.)
     """
     if backend != 'tpu' or jnp.dtype(dtype) != jnp.float32:
@@ -109,18 +124,19 @@ def ssd_kernel_runs(chunk_size: int, head_dim: int, state_size: int, backend: st
     widths = (chunk_size, head_dim, state_size)
     if any(width < MIN_WIDTH or width & (width - 1) for width in widths):
         return False
-    return chunk_size >= MIN_CHUNK and _program_words(*widths, tables=tables) <= TPU_PROGRAM_WORDS
+    return (chunk_size >= MIN_CHUNK
+            and _program_words(*widths, tables=tables, rotations=rotations) <= TPU_PROGRAM_WORDS)
 
 
 def ssd_kernel_platform(chunk_size: int, head_dim: int, state_size: int, *,
-                        dtype: DTypeLike, tables: int = 0) -> str | None:
+                        dtype: DTypeLike, tables: int = 0, rotations: int = 0) -> str | None:
     """Return the backend to build this `dtype` scan's kernel for, or None for the XLA path.
 
     The scan's route is the selector's to report (`recurrence_chunk.SCAN`, `generation`'s Route
     collection), where the kernel report reads it (row 971)."""
     backend = generation.backend()
     return backend if ssd_kernel_runs(chunk_size, head_dim, state_size, backend, dtype=dtype,
-                                      tables=tables) else None
+                                      tables=tables, rotations=rotations) else None
 
 
 def _triangles(size: int):
@@ -205,57 +221,77 @@ TURN_LOAD_SCALE = 4.0
 `_chunk_backward` applies the decay so rotating large summed slots (`<= FLT_MAX`) stays finite first."""
 
 def _chunk_weights(a, *, apart: int, load_scale: float | jax.Array):
-    """A chunk's decay matrix, entering-state factors, leaving-state factors, and carry decay."""
+    """A chunk's decay matrix, active pair mask, raw and load-scaled entering-state factors, leaving-state
+    factors, and raw and load-scaled carry decays."""
     below, above = _triangles(a.shape[0])
     mask = _read_mask(a.shape[0], apart, below, above)
     spread, segments = _segment_sums(a, below, above)
     decay = jnp.where(mask, accurate_exp(segments), 0.0)
-    entered = accurate_exp(jnp.sum(spread, axis=-1)) * load_scale
-    leaving, alpha = accurate_exp(_last_row(segments)), accurate_exp(jnp.sum(a)) * load_scale
-    return below, above, mask, decay, entered, leaving, alpha
+    entered_raw = accurate_exp(jnp.sum(spread, axis=-1))
+    leaving, alpha_raw = accurate_exp(_last_row(segments)), accurate_exp(jnp.sum(a))
+    return (below, above, mask & (decay > 0.0), decay, entered_raw, entered_raw * load_scale,
+            leaving, alpha_raw, alpha_raw * load_scale)
 
 
 def _chunk_forward(x, b, c, a, state, *, apart: int = 0, load_scale: float | jax.Array = 1.0):
     """One chunk in fp32: `x` `[C, P]` already scaled by `dt`, `b` and `c`
     `[C, N]`, `a` `[C]` the per-step `A dt`, `state` `[P, N]` entering it.
     Returns the chunk's output `[C, P]` and the state leaving it."""
-    _, _, _, decay, entered, leaving, alpha = _chunk_weights(a, apart=apart, load_scale=load_scale)
-    y = _mm(_mm(c, b.T) * decay, x) + entered[:, None] * _mm(c, state.T)
-    return y, alpha * state + _mm(x.T, b * leaving[:, None])
+    _, _, active, decay, entered_raw, entered, leaving, alpha_raw, alpha = _chunk_weights(
+        a, apart=apart, load_scale=load_scale)
+    gram = jnp.where(active, _mm(c, b.T), 0.0)
+    has_entered = (entered_raw > 0.0)[:, None]
+    c_entered = jnp.where(has_entered, c, 0.0)
+    state_read = jnp.where(has_entered, _mm(c_entered, state.T), 0.0)
+    y = _mm(gram * decay, x) + entered[:, None] * state_read
+    carry_out = jnp.where(alpha_raw > 0.0, alpha * state, 0.0)
+    return y, carry_out + _mm(x.T, b * leaving[:, None])
 
 
 def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
                     load_scale: float | jax.Array = 1.0):
     """The reverse of `_chunk_forward` at one chunk. `dy` `[C, P]` and `dnext`
     `[P, N]` are the gradients of the chunk's output and of the state leaving
-    it; returns those of `x`, `b`, `c`, `a` and of the state that entered."""
-    below, above, mask, decay, entered, leaving, alpha = _chunk_weights(
+    it; returns those of `x`, `b`, `c`, `a` and the unscaled gradient of the
+    memory that entered (`load_scale * state`)."""
+    below, above, active, decay, entered_raw, entered, leaving, alpha_raw, alpha = _chunk_weights(
         a, apart=apart, load_scale=load_scale)
 
-    gram, outer = _mm(c, b.T), _mm(dy, x.T)
-    dgram, written = outer * decay, _mm(x, dnext)
+    gram = jnp.where(active, _mm(c, b.T), 0.0)
+    outer = jnp.where(active, _mm(dy, x.T), 0.0)
+    dgram = outer * decay
+    has_leaving = (leaving > 0.0)[:, None]
+    written = jnp.where(has_leaving, _mm(x, dnext), 0.0)
+    has_entered = (entered_raw > 0.0)[:, None]
+    has_alpha = alpha_raw > 0.0
+    c_entered = jnp.where(has_entered, c, 0.0)
+    dy_entered = jnp.where(has_entered, dy, 0.0)
+    state_read = jnp.where(has_entered, _mm(c_entered, state.T), 0.0)
+    dc_carry = jnp.where(has_entered, entered[:, None] * _mm(dy_entered, state), 0.0)
     dx = _mm((gram * decay).T, dy) + _mm(b * leaving[:, None], dnext.T)
     db = _mm(dgram.T, c) + written * leaving[:, None]
-    dc = _mm(dgram, b) + entered[:, None] * _mm(dy, state)
-    # Sum decaying chunk terms smallest-first in 8-row TPU-aligned tiles so dstate matches reverse tokenwise
-    # without `lax.rev` (unimplemented in Mosaic TPU lowering).
-    wdy = dy * entered[:, None]
+    dc = _mm(dgram, b) + dc_carry
+    # Sum decaying chunk terms smallest-first in 8-row TPU-aligned tiles using unscaled `entered_raw` and
+    # `alpha_raw` so dstate matches reverse tokenwise without `lax.rev` (unimplemented in Mosaic TPU
+    # lowering) and never overflows `load_scale * dnext` before unscaling forked slots.
+    wdy = jnp.where(has_entered, dy_entered * entered_raw[:, None], 0.0)
     step = 8 if wdy.shape[0] % 8 == 0 else wdy.shape[0]
-    dstate = alpha * dnext
+    dstate = jnp.where(has_alpha, alpha_raw * dnext, 0.0)
     for k in range(wdy.shape[0] - step, -1, -step):
-        dstate = dstate + _mm(wdy[k:k + step].T, c[k:k + step])
+        dstate = dstate + _mm(wdy[k:k + step].T, c_entered[k:k + step])
 
     dleaving = jnp.sum(written * b, axis=1) * leaving
-    dsegments = (jnp.where(mask, outer * gram * decay, 0.0)
+    dsegments = (jnp.where(active, outer * gram * decay, 0.0)
                  + jnp.where(_bottom(below.shape[0]), dleaving[None, :], 0.0))
     dspread = jax.lax.dot_general(dsegments, above.astype(dy.dtype), (((1,), (1,)), ((), ())),
                                   precision=programs.mosaic_tpu_fp32_precision())
     # Every step of the chunk feeds `acs` and the chunk's total alike, so what
     # reaches those two spreads back over the whole of `a` rather than a step.
-    dspread = dspread + (jnp.sum(dy * _mm(c, state.T), axis=1) * entered)[:, None]
-    da = jnp.sum(jnp.where(below, dspread, 0.0), axis=0) + jnp.sum(dnext * state) * alpha
+    dspread = dspread + jnp.where(has_entered, (jnp.sum(dy_entered * state_read, axis=1) * entered)[:, None],
+                                  0.0)
+    carry_da = jnp.where(has_alpha, jnp.sum(dnext * state) * alpha, 0.0)
+    da = jnp.sum(jnp.where(below, dspread, 0.0), axis=0) + carry_da
     return dx, db, dc, da, dstate
-
 
 def _tpu_forward(x_ref, b_ref, c_ref, a_ref, state_ref, y_ref, final_ref, *saved, apart: int = 0):
     """`grid=(batch, heads, chunks)` with the chunk innermost. `final_ref`'s
@@ -468,9 +504,8 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
         within = (steps >= origin) & (steps <= through)
         wx, wb, wc, wa, dmemory = _chunk_backward(*operands, memory, jnp.where(inside, dy, 0.0), dleft,
                                                   apart=apart, load_scale=load_scale)
-        dmem_unscaled = dmemory * jnp.float32(1.0 / TURN_LOAD_SCALE) if turned else dmemory
-        dslot = (_rotate_memory(dmem_unscaled, turning[0][document], -turning[1][document])
-                 if turning is not None else dmem_unscaled)
+        dslot = (_rotate_memory(dmemory, turning[0][document], -turning[1][document])
+                 if turning is not None else dmemory)
         count_given = given_ref.shape[0]
         # The slot a document loads and the one it adds (zero, none) each take its memory's gradient.
         for at in (load, add):
@@ -486,7 +521,7 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
             # chunk's, never its entry write's (base review 13abb0d6b F1).
             @pl.when(load >= jnp.int32(0))
             def _():
-                entries_grad[document] = entries_grad[document] + dmem_unscaled
+                entries_grad[document] = entries_grad[document] + dmemory
         return (jnp.where(inside, dx + wx, dx), jnp.where(inside, db + wb, db),
                 jnp.where(inside, dc + wc, dc), jnp.where(within, da + wa, da),
                 jnp.where(load < jnp.int32(0), dmemory, dprev))
@@ -804,47 +839,62 @@ def tpu_document_specs(documents, rows, heads):
     return (*base, None if turning is None else (P(rows, None, heads, None),) * 2)
 
 
+def _tpu_operands(x, b, c, a, chunk_size: int, starts=None):
+    """Shared TPU SSD operand preparation: expand key/query groups over value heads, pad time to whole chunks
+    of `chunk_size`, apply packed `starts` resets, and clamp vanishing decays (`<= RESET_DECAY`, `-inf` among
+    them) to `RESET_DECAY` so `_segment_sums` never multiplies `-inf` by structural zeros."""
+    from dew.algebra.scan import RESET_DECAY
+    from dew.nn.attention_masks import repeat_kv_heads
+
+    heads, length = x.shape[2], x.shape[1]
+    b, c = repeat_kv_heads(b, heads), repeat_kv_heads(c, heads)
+    pad = -length % chunk_size
+    x, b, c = (jnp.pad(t, ((0, 0), (0, pad), (0, 0), (0, 0))) for t in (x, b, c))
+    a = jnp.pad(a, ((0, 0), (0, pad), (0, 0)))
+    if starts is not None:
+        a = jnp.where(jnp.pad(starts, ((0, 0), (0, pad)))[..., None], RESET_DECAY, a)
+    a = jnp.where(a <= RESET_DECAY, jnp.asarray(RESET_DECAY, a.dtype), a)
+    return x, b, c, a
+
+
+def _launch_tpu_scan(x, b, c, a, carried, documents, chunk_size: int, platform: str,
+                     held: int = 0, apart: int = 0):
+    """Launch `_chunk_scan` per shard of rows and heads (`ssd_specs` + `manual_map`)."""
+    from dew.nn.sharding import manual_map
+
+    def kernel(x_s, b_s, c_s, a_s, carried_s, docs_s):
+        return _chunk_scan(x_s, b_s, c_s, a_s, carried_s, docs_s, chunk_size, platform, held, apart=apart)
+
+    specs, out_specs = ssd_specs(x.shape, documents)
+    return manual_map(kernel, specs, out_specs)(x, b, c, a, carried, documents)
+
+
 def unrated_tpu_scan(query, key, value, g, beta, state, starts, forked, *, scale: float, chunk_size: int,
                      work, apart: int = 0):
     """Unrated scalar-decay non-delta recurrence (Mamba-3 turned calls and unrated scans) on the TPU Pallas
-    scan (`_chunk_scan`, row 7940), per shard of rows and heads (`manual_map`)."""
-    from jax.sharding import PartitionSpec as P
-
-    from dew.algebra.scan import RESET_DECAY
-    from dew.nn.attention_masks import repeat_kv_heads
+    scan (`_chunk_scan`, row 7940), per shard of rows and heads (`_launch_tpu_scan`)."""
     from dew.nn.kernels.chunked_launch import zero_padded
-    from dew.nn.sharding import grouped_heads, manual_map, rows_like
+    from dew.nn.sharding import rows_like
 
     batch, length, heads, head_dim = value.shape
     state_size = key.shape[-1]
-    columns = max(16, 1 << (head_dim - 1).bit_length())
-    rows = max(16, 1 << (state_size - 1).bit_length())
-    pad = -length % chunk_size
+    columns, rows = scan_widths(head_dim), scan_widths(state_size)
     x = zero_padded(value.astype(work) * beta.astype(work)[..., None], 3, columns)
-    b = zero_padded(repeat_kv_heads(key.astype(work), heads), 3, rows)
-    c = zero_padded(repeat_kv_heads(query.astype(work), heads) * scale, 3, rows)
-    a = jnp.pad(g.astype(work), ((0, 0), (0, pad), (0, 0)))
-    x, b, c = (jnp.pad(t, ((0, 0), (0, pad), (0, 0), (0, 0))) for t in (x, b, c))
+    b = zero_padded(key.astype(work), 3, rows)
+    c = zero_padded(query.astype(work) * scale, 3, rows)
     documents = None
     if forked is not None and state is not None:
         documents = tpu_documents(state, forked, length, chunk_size, work, (columns, rows))
         carried = rows_like(jnp.zeros((batch, heads, columns, rows), work), x)
+        active_starts = None
     else:
-        if starts is not None:
-            a = jnp.where(jnp.pad(starts, ((0, 0), (0, pad)))[..., None], RESET_DECAY, a)
+        active_starts = starts
         carried = (rows_like(jnp.zeros((batch, heads, columns, rows), work), x)
                    if state is None else
                    zero_padded(zero_padded(jnp.swapaxes(state, -1, -2).astype(work), 2, columns), 3, rows))
+    x, b, c, a = _tpu_operands(x, b, c, g.astype(work), chunk_size, active_starts)
     held = 0 if forked is None else forked.held
-
-    def kernel(x_s, b_s, c_s, a_s, carried_s, docs_s):
-        return _chunk_scan(x_s, b_s, c_s, a_s, carried_s, docs_s, chunk_size, "tpu", held, apart=apart)
-
-    row_ax, head_ax = grouped_heads(x.shape, heads)
-    four, st_spec = P(row_ax, None, head_ax, None), P(row_ax, head_ax, None, None)
-    specs = (four, four, four, P(row_ax, None, head_ax), st_spec,
-             tpu_document_specs(documents, row_ax, head_ax))
-    out, final = manual_map(kernel, specs, (four, st_spec))(x, b, c, a, carried, documents)
+    out, final = _launch_tpu_scan(x, b, c, a, carried, documents, chunk_size, "tpu", held, apart=apart)
     out = out[:, :length, :, :head_dim].astype(work)
     return out, jnp.swapaxes(final[..., :head_dim, :state_size], -1, -2).astype(work)
 
@@ -853,18 +903,7 @@ def ssd_operands(x, dt, A, B, C, chunk_size: int, starts=None):
     """A layer's SSD operands as the chunk scan takes them (`_chunk_scan`): `(x dt, B, C, A dt)`, the groups
     of `B` and `C` expanded over the heads, the sequence padded to whole chunks of `chunk_size`, `x` scaled
     by its step and the log decay `A dt` a step, `RESET_DECAY` at each packed document's first token."""
-    from dew.algebra.scan import RESET_DECAY
-    from dew.nn.attention_masks import repeat_kv_heads
-
-    heads, length = x.shape[2], x.shape[1]
-    B, C = repeat_kv_heads(B, heads), repeat_kv_heads(C, heads)
-    pad = (chunk_size - length % chunk_size) % chunk_size
-    x, B, C = (jnp.pad(t, ((0, 0), (0, pad), (0, 0), (0, 0))) for t in (x, B, C))
-    dt = jnp.pad(dt, ((0, 0), (0, pad), (0, 0)))
-    a = A[None, None, :] * dt
-    if starts is not None:
-        a = jnp.where(jnp.pad(starts, ((0, 0), (0, pad)))[..., None], RESET_DECAY, a)
-    return x * dt[..., None], B, C, a
+    return _tpu_operands(x * dt[..., None], B, C, A[None, None, :] * dt, chunk_size, starts)
 
 
 def ssd_specs(shape: tuple[int, ...], documents=None) -> tuple[tuple, tuple]:
@@ -884,17 +923,10 @@ def ssd_specs(shape: tuple[int, ...], documents=None) -> tuple[tuple, tuple]:
 def rated_tpu_scan(x, dt, A, B, C, D, carried, chunk_size: int, starts, platform, work, documents=None,
                    held: int = 0):
     """The rated scan on a TPU's Pallas kernel (`_chunk_scan`), on its operands in `work` (`ssd_operands`),
-    per shard of rows and heads (`manual_map`). The skip `D x` is added after."""
-    from dew.nn.sharding import manual_map
-
+    per shard of rows and heads (`_launch_tpu_scan`). The skip `D x` is added after."""
     length = x.shape[1]
     x, B, C = (jnp.asarray(t, work) for t in (x, B, C))
     skip = D[None, None, :, None] * x
     scaled, B, C, a = ssd_operands(x, dt, A, B, C, chunk_size, starts)
-
-    def kernel(x_s, b_s, c_s, a_s, carried_s, docs_s):
-        return _chunk_scan(x_s, b_s, c_s, a_s, carried_s, docs_s, chunk_size, platform, held)
-
-    specs, out_specs = ssd_specs(scaled.shape, documents)
-    scanned, final = manual_map(kernel, specs, out_specs)(scaled, B, C, a, carried, documents)
+    scanned, final = _launch_tpu_scan(scaled, B, C, a, carried, documents, chunk_size, platform, held)
     return scanned[:, :length] + skip, final
