@@ -2123,9 +2123,10 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
     GPU and on no other family. On an H100's wgmma, FlashAttention 3 runs both together; which of the four a
     Hopper walk takes is the native comparison's to settle (M-NA-83)."""
     stages = ring_stages(family, tiles, spec.keys)
-    ahead = logits_ahead(family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts,
-                         coded=_codes_of(key, read.hooked.scales) is not None, scaled=spec.headroom,
-                         training=training, tmem_columns=tmem_columns)
+    ahead = tiles.ahead is not False and logits_ahead(
+        family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts,
+        coded=_codes_of(key, read.hooked.scales) is not None, scaled=spec.headroom, training=training,
+        tmem_columns=tmem_columns)
     return _Program(family, tiles, steps, stages, spec.keys, spec.form == "causal", spec.queries, splits,
                     _per_span(spec, read.spans), parts=parts, products=declared(ahead, peaks=peaks),
                     value_columns=value_columns, training=training, block_plan=block_plan)
@@ -2164,7 +2165,8 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                                     kinds=kinds)
         # The rings opened once, before the roles' split (a gathered ring's barriers set once).
         streams = _opened(program, streams, located, read.spans, queries=queries)
-        turn = functools.partial(family.turn, refs.schedule, 1 if program.ahead else consumers)
+        turns = not program.ahead if tiles.turns is None else tiles.turns
+        turn = functools.partial(family.turn, refs.schedule, consumers if turns else 1)
 
         placed = functools.partial(_placed, program, located, read.spans, queries=queries)
 

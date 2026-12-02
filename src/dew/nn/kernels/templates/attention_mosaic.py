@@ -1259,7 +1259,7 @@ class MosaicForward(_Mainloop[Tiles]):
         stages = ring_stages(family, config, self.keys)
         coded = _codes_of(ba.arguments["key"], ba.arguments.get("scales")) is not None
         value_width = value_columns(_width(value.shape[-1], family, query.dtype), config.columns)
-        return logits_ahead(family, config, value_width,
+        return config.ahead is not False and logits_ahead(family, config, value_width,
                             query.dtype, stages=stages, parts=self.parts, coded=coded,
                             scaled=self.scales_in_kernel(ba),
                             training=ba.arguments.get("residuals") is Kept.SPLIT,
