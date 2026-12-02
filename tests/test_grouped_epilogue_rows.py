@@ -183,6 +183,13 @@ def test_a_local_epilogue_keeps_its_original_exact_launch_pin(legal):
             got=jax.jit(run)(x,w,b)
         np.testing.assert_array_equal(got,np.broadcast_to(128+np.asarray(b),got.shape))
         assert emitted and all(obs.config in pins.values() for obs in emitted),emitted
+        # An exact pin named by an observation of the emitted (restricted) launch already wins over
+        # the class default. A class pin found on the original logical binding must not shadow it.
+        issued_pins = {tuning._launch_key(obs.keyed):obs.config for obs in emitted}
+        assert issued_pins.keys().isdisjoint(pins)
+        with (tuning.pinned({type(op):base, **issued_pins}), tuning.seen() as held):
+            jax.jit(run)(x,w,b)
+        assert held and all(obs.config == issued_pins[tuning._launch_key(obs.keyed)] for obs in held), held
 
 
 @pytest.mark.parametrize('nonlocal_read', [True,False],ids=['whole epilogue','table only'])
