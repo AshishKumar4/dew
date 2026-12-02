@@ -180,6 +180,26 @@ def _role_forward_registers(family: mosaic.Family, block_q: int, block_k: int, d
     return resources.live_registers(family, [(block_q, 1, jnp.float32)] * 2, *phases)
 
 
+def _step_tiles(family: mosaic.Family, logits: tuple, weights: tuple, value_width: int, residuals: bool, *,
+                parts: int, weight_parts: int, drop_tiles: list) -> list:
+    """A forward step's tiles (`forward_registers`): an fp32 call's weights fp32, their remainder fp32 and the
+    part taken (`_parted_products`); a dropping call's keep bits' hash tile beside the step's weights (and
+    over fp16, where `weight_parts > 1`, the scaled fp32 tile for `algebra.kept_parts` beside its two fp16
+    parts, row 9526); a training step's other keys' weights and key indices too."""
+    block_q, block_k, dtype = weights
+    step = ([logits] * (3 if parts > 1 else 1)
+            + [weights] * ((2 if residuals else 1) + weight_parts - 1) + drop_tiles)
+    if residuals:
+        step.append((block_q // 2, block_k, jnp.int32))
+        if family.operands_in_registers:
+            # Its values' block's fragments whole beside the step, where the family's products read
+            # registers: an A100's training walk at 64 x 128, width 64, loads the step's query, key and
+            # value blocks up front, their fragments live at once beside its logits (the liveness pass at
+            # its peak, census80b), ptxas 255 registers and 48 to 56 bytes spilled where the step priced 252.
+            step.append((block_k, value_width * family.rhs_copies, dtype))
+    return step
+
+
 def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
                       natural: bool = False, params: tuple = (), width: int | None = None, parts: int = 1,
                       scaled: bool = False, codes: bool = False, positions: int = 0, per_span: int = 1,
@@ -233,21 +253,9 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
     logits, weights = (block_q, block_k, jnp.float32), (block_q, block_k, dtype)
     bits = (block_q, block_k, jnp.int32)
     drop_tiles = ([bits, logits] if weight_parts > 1 else [bits]) if dropped else []
-    # An fp32 call's weights fp32, their remainder fp32 and the part taken (`_parted_products`); a dropping
-    # call holds the keep bits' hash tile beside the step's weights (and over fp16, where `weight_parts > 1`,
-    # the scaled fp32 tile for `algebra.kept_parts` beside its two fp16 parts, row 9526).
-    step = ([logits] * (3 if parts > 1 else 1)
-            + [weights] * ((2 if residuals else 1) + weight_parts - 1) + drop_tiles)
-    if residuals:
-        step.append((block_q // 2, block_k, jnp.int32))
-        if family.operands_in_registers:
-            # Its values' block's fragments whole beside the step, where the family's products read
-            # registers: an A100's training walk at 64 x 128, width 64, loads the step's query, key and
-            # value blocks up front, their fragments live at once beside its logits (the liveness pass at
-            # its peak, census80b), ptxas 255 registers and 48 to 56 bytes spilled where the step priced 252.
-            step.append((block_k, value_width * family.rhs_copies, dtype))
     masks = _mask_places(family, block_q, block_k)
-    step += masks
+    step = _step_tiles(family, logits, weights, value_width, residuals, parts=parts,
+                       weight_parts=weight_parts, drop_tiles=drop_tiles) + masks
     if runs == 2:
         # A conservative charge of a logits tile more for two runs' walk, sized to a measured spill: an H100's
         # walk at 64 x 128, three consumers, spilled 220 bytes at two traced runs where three and four spilled
