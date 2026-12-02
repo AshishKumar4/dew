@@ -222,11 +222,11 @@ def test_two_accumulators_do_not_let_an_output_store_precede_its_products():
     assert dense is not None and routed is not None
     assert dense.steps == routed.steps == 4
     first_and_stores = (dense.steps + dense.stored) * dense.step_seconds
-    assert dense.seconds(1) == pytest.approx(first_and_stores)
+    assert dense.seconds(1) == first_and_stores
     # The memory-bound routed walk retains its operand+epilogue price without a mean-depth fill.
-    reads = routed.operand_bytes / routed.output * routed.busiest(1) / routed.steps
-    reads *= routed.multiprocessors / routed.bandwidth
-    assert routed.seconds(1) == pytest.approx(reads + routed.stored * routed.step_seconds)
+    programs = routed.busiest(1) // routed.steps
+    reads = programs * (routed.operand_bytes / routed.output) * routed.multiprocessors / routed.bandwidth
+    assert routed.seconds(1) == (reads / routed.step_seconds + routed.stored) * routed.step_seconds
 
 
 def test_a_two_turn_walk_stores_its_tiles_under_the_next_tiles_products():
