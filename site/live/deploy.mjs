@@ -22,8 +22,7 @@ execFileSync('pnpm', ['exec', 'wrangler', 'deploy', '-c', path.join(here, 'wrang
 const secretsAt = wranglerArgs.indexOf('--secrets-file');
 if (secretsAt >= 0) {
 	const secrets = JSON.parse(readFileSync(path.resolve(wranglerArgs[secretsAt + 1]), 'utf8'));
-	const preview = wranglerArgs.includes('preview');
-	const endpoint = preview ? 'https://live-preview.dewml.dev' : 'https://live.dewml.dev';
+	const endpoint = 'https://live.dewml.dev';
 	for (let attempt = 0; attempt < 30; attempt++) {
 		const response = await fetch(`${endpoint}/v1/operator/warm`, { method: 'POST', headers: {
 			Authorization: `Bearer ${secrets.OPERATOR_SECRET}`, 'User-Agent': 'Dew-Gateway-Operator/1.0',
