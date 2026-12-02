@@ -80864,17 +80864,17 @@ null,
 9.046,
 2966810624
 ],
-"tests/test_attention_mosaic_compile.py::test_d128_fused_backward_deepens_to_3_stages_without_losing_residency[sm80]": [
+"tests/test_attention_mosaic_compile.py::test_d128_fused_backward_deepens_its_ring_without_losing_residency[sm80]": [
 21.48,
 34.339,
 2746945536
 ],
-"tests/test_attention_mosaic_compile.py::test_d128_fused_backward_deepens_to_3_stages_without_losing_residency[sm90]": [
+"tests/test_attention_mosaic_compile.py::test_d128_fused_backward_deepens_its_ring_without_losing_residency[sm90]": [
 10.707,
 12.902,
 2746945536
 ],
-"tests/test_attention_mosaic_compile.py::test_decode_deepens_to_3_stages_without_losing_residency": [
+"tests/test_attention_mosaic_compile.py::test_a_long_decode_compiles_spill_free_at_two_and_three_stages_of_one_residency": [
 37.9,
 54.019,
 1840631808
