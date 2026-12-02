@@ -626,3 +626,31 @@ def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
             functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
         with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), drawn,
         f"the SSD port's gradient under {regime}", seeds=seeds, upstream=upstream)
+
+
+def test_vector_delta_portable_gqa_bf16_matches_fla_at_the_decay_bound():
+    """Kimi delta attention's portable math (`chunk_on('xla')`) on bf16 GQA operands (`Hk < Hv`) at the decay
+    bound (`log_decay = -5`): on par with `chunk_on('fla')` from float64 across forward and every gradient
+    (row 14093, M-JS-295b-a100: repeating bf16 queries and keys before widening summed value-head gradients
+    in bf16, leaving query 2.132x and key 1.804x off fla)."""
+    hooks = SITES['vector delta']
+
+    def draw_bf16(seed: int):
+        operands, (out, final) = cotangents(hooks, 'the decay bound', seed)
+        assert operands.beta is not None and operands.log_decay is not None
+        operands = dataclasses.replace(
+            operands,
+            query=operands.query.astype(jnp.bfloat16),
+            key=operands.key.astype(jnp.bfloat16),
+            value=operands.value.astype(jnp.bfloat16),
+            beta=operands.beta.astype(jnp.bfloat16),
+            log_decay=jnp.full_like(operands.log_decay, -5.0))
+        return operands, (out.astype(jnp.bfloat16), final)
+
+    assert_as_exact(
+        with_gradients(functools.partial(chunk_on, 'xla', hooks)),
+        with_gradients(functools.partial(chunk_on, 'fla', hooks)),
+        draw_bf16,
+        'vector delta portable bf16 gqa at the decay bound against fla',
+        seeds=8,
+        truth_fn=with_gradients(functools.partial(token_by_token, hooks)))
