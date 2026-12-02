@@ -503,10 +503,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     finally:
         if compiling is not None:
             _read_printed(compiling.glob("*.ptx"), modules)
-    runtime = executable.runtime_executable()
-    if runtime is None:
-        raise ValueError("a compiled program with no runtime executable carries no kernel binaries to read")
-    thunks = assembled._thunk_protos(runtime.serialize())
+    thunks = assembled.executable_thunks(executable)
     if directory is not None:
         record["binaries"] = _executable_binaries(thunks, modules, judge)
     if expected is not None:
@@ -519,57 +516,29 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
 
 def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, str],
                          judge: report.Judge | None) -> list[dict]:
-    """`thunks`' kernel binaries (`assembled._thunk_protos` of one serialized executable) as JSON dicts
+    """`thunks`' kernel binaries (`assembled.carried_entries` of one serialized executable) as JSON dicts
     (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every kernel from dumped PTX (`_assembly`),
     return those rebuilt binaries directly without running `nvdisasm` on the host compiler's cubins; whenever
     any kernel is non-Mosaic, lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s ptxas
-    (`rejected`), decode the same parsed kernel thunks/cubins so native disassembly is preserved without
-    serializing or extracting thunks a second time."""
-    if not isinstance(judge, _Rebuilt):
-        found: list[assembled.Binary] = []
-        for name, proto in thunks:
-            found.extend(assembled.thunk_kernels(proto, decoded=True))
-            kernel = assembled.custom_kernel(proto) if assembled.LAUNCH_SUFFIX.search(name) else None
-            if kernel is not None:
-                elf, shared = kernel
-                found.append(dataclasses.replace(
-                    assembled.binary_of(name, elf, decoded=True, kind="triton"), shared=shared))
-        return [dataclasses.asdict(item) for item in found]
-
-    entries: list[tuple[str, str, bytes, int]] = []
-    supplied: list[assembled.Binary] = []
-    complete = True
-    for name, proto in thunks:
-        mosaics = assembled.thunk_kernels(proto, decoded=False)
-        if mosaics:
-            entries.append(("mosaic", name, proto, 0))
-            if complete:
-                for item in mosaics:
-                    module = modules.get(assembled.launch_name(item.kernel, item.launch))
-                    if module is None or module not in PTX:
-                        complete = False
-                        break
-                    if (rebuilt := _assembly(module, judge.generation, judge.build).binary) is None:
-                        complete = False
-                        break
-                    supplied.append(dataclasses.replace(
-                        rebuilt, kernel=item.kernel, launch=item.launch, caller=item.caller,
-                        shared=item.shared, index=item.index))
-        kernel = assembled.custom_kernel(proto) if assembled.LAUNCH_SUFFIX.search(name) else None
-        if kernel is not None:
-            elf, shared = kernel
-            entries.append(("triton", name, elf, shared))
-            complete = False
-    if complete:
-        return [dataclasses.asdict(item) for item in supplied]
-    decoded: list[assembled.Binary] = []
-    for kind, name, payload, shared in entries:
-        if kind == "mosaic":
-            decoded.extend(assembled.thunk_kernels(payload, decoded=True))
-        else:
-            decoded.append(dataclasses.replace(
-                assembled.binary_of(name, payload, decoded=True, kind="triton"), shared=shared))
-    return [dataclasses.asdict(item) for item in decoded]
+    (`rejected`), decode the same extracted cubins via `assembled.decoded_entry` so native disassembly is
+    preserved without re-serializing or re-parsing thunks."""
+    entries = assembled.carried_entries(thunks)
+    if isinstance(judge, _Rebuilt):
+        supplied: list[assembled.Binary] = []
+        for item, _ in entries:
+            if item.kind != "mosaic_gpu":
+                break
+            module = modules.get(assembled.launch_name(item.kernel, item.launch))
+            if module is None or module not in PTX:
+                break
+            if (rebuilt := _assembly(module, judge.generation, judge.build).binary) is None:
+                break
+            supplied.append(dataclasses.replace(
+                rebuilt, kernel=item.kernel, launch=item.launch, caller=item.caller,
+                shared=item.shared, index=item.index))
+        if len(supplied) == len(entries):
+            return [dataclasses.asdict(item) for item in supplied]
+    return [dataclasses.asdict(assembled.decoded_entry(item, elf)) for item, elf in entries]
 
 def _estimates(calls: list, printed: str) -> dict[str, str]:
     """Each Mosaic GPU call's resource estimate by its kernel's name and launch (`assembled.launch_name`),
