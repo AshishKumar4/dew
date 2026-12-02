@@ -953,12 +953,14 @@ class Loader:
         return None if self.records is None else self._steps(self.records)
 
     def _steps(self, records: int, window: int = 1) -> int:
-        """The steps that read `records` records, a last short batch counted where it is read."""
+        """The steps that read `records` records, a last short batch counted where it is read: a batch
+        ramp's where one ramps the read (phases of its one batch end at its steps, `PhasedStream.ramp`),
+        else its stages', else its batch's."""
+        if self.ramp is not None:
+            return self.ramp.steps_for(records, self.batch, window, self.tail)
         if self.stages:
             return steps_through(self.stages, records, self.tail)
-        if self.ramp is None:
-            return -(-records // self.batch) if self.tail == "read" else records // self.batch
-        return self.ramp.steps_for(records, self.batch, window, self.tail)
+        return -(-records // self.batch) if self.tail == "read" else records // self.batch
 
     def epoch_steps(self, epochs: int = 1, window: int = 1) -> int:
         """Return the number of steps that `epochs` passes over the records take, in updates of
@@ -1713,8 +1715,9 @@ class PhasedStream(Cursored):
         self._steps = None if steps is None else tuple(steps)
         self._ramped = False
         # The records the last phase's order holds, opened past the ends of the phases before it, where it
-        # ends (`order_end`); None where it runs on.
+        # ends (`order_end`): read once a ramp fixes those ends (`ramp`); None where it runs on.
         self._order_records = order_records
+        self._last_records: int | None = None
 
     def ramp(self, stages: Sequence[Stage]) -> None:
         """End each phase after its steps as a batch ramp's `stages` cut them (`Ramp.stages`): at the records
@@ -1731,13 +1734,18 @@ class PhasedStream(Cursored):
             raise TypeError(f"a batch ramp grows the run's batch to {final} rows, and these phases read "
                             f"{list(self.batches)}; phases of other batches stage the run themselves, so "
                             "ramp phases of the ramp's one batch")
-        for stream in self._streams.values():
-            stream.close()
-        self._streams.clear()
+        # The first phase opens where the run starts, wherever the phases end; the others again at the
+        # ends the ramp's steps place, the last order's length read once there (`order_end`).
+        for index in range(1, len(self._open)):
+            if (stream := self._streams.pop(index, None)) is not None:
+                stream.close()
         self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
         self._ramped = True
         for index in range(len(self._open)):
             self._stream(index)
+        last = len(self._open) - 1
+        self._last_records = (None if self._order_records is None else
+                              self._order_records(tuple(end for end in self._ends[:last] if end is not None)))
 
     def __iter__(self) -> Iterator[Batch]:
         return self
@@ -1948,15 +1956,12 @@ class PhasedStream(Cursored):
         return skip
 
     def order_end(self) -> int | None:
-        """The run's count where its last phase's order ends: past the ends of the phases before it and the
-        records a restart opened it past (`_shift`); None where it runs on, or the phases before it have not
-        ended."""
-        last = len(self._open) - 1
-        before = self._ends[:last]
-        if self._order_records is None or any(end is None for end in before):
+        """The run's count where its last phase's order ends under a ramp (`ramp`): past the ends of the
+        phases before it and the records a restart opened it past (`_shift`); None where it runs on."""
+        if self._last_records is None:
             return None
-        records = self._order_records(tuple(end for end in before if end is not None))
-        return None if records is None else self._start(last) + self._shift(last) + records
+        last = len(self._open) - 1
+        return self._start(last) + self._shift(last) + self._last_records
 
     def placed(self, records: int) -> bytes:
         """This run's position on the step clock where its progress has read `records` records, the phase
