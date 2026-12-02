@@ -361,40 +361,6 @@ def _program(hook):
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
 
 
-_VIEWS = (jax.lax.convert_element_type_p, jax.lax.bitcast_convert_type_p, jax.lax.broadcast_in_dim_p,
-          jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.select_n_p)
-"""Moves of a value's entries that keep each entry where its tile has it, or repeat it there."""
-
-
-def _fragment_local(hook, inputs: tuple) -> bool:
-    """Whether a dense call's `hook`, traced at its whole `inputs`, computes each entry of its outputs from
-    its fragment's own entries alone, so its program at any whole-block fragment is that fragment of its
-    whole program (row 15063): entrywise operations, views and repeats, and reductions over no whole axis
-    of the call's (a codec's 32-column block's, not the rows' nor the columns'), positions read nowhere
-    whole-axis long (an iota). Any other primitive, a nested program among them, is not proven so."""
-    rows, columns = inputs[0].shape
-    try:
-        closed = jax.make_jaxpr(hook)(*inputs)
-    except (TypeError, ValueError):
-        return False
-    flat = programs.flattened(closed.jaxpr)[0]
-    if flat.effects:
-        return False
-    whole = {rows, columns}
-    for eq in flat.eqns:
-        if programs.entrywise(eq.primitive) or eq.primitive in _VIEWS:
-            continue
-        if programs.reduction(eq.primitive):
-            operand = eq.invars[0].aval.shape
-            if any(operand[axis] in whole for axis in eq.params['axes']):
-                return False
-            continue
-        if eq.primitive is jax.lax.iota_p and eq.params['shape'][eq.params['dimension']] not in whole:
-            continue
-        return False
-    return True
-
-
 def _declared_local(hook) -> bool:
     """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
     `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s), whose any fragment
@@ -423,26 +389,16 @@ def _same_rows(jaxpr, axes):
     if flat.effects:
         return False
     cotangent = flat.invars[-1]
-    rows = cotangent.aval.shape[0]
     tracks = dict(zip(flat.invars, (*axes, 0), strict=True))
     zeros = {cotangent}
-    # Values varying with a row's position, not its inputs (an iota over the rows, a captured array of
-    # them): a row substituted for another keeps its own position's, so none may meet a row's values.
-    positional = {v for v in flat.constvars if isinstance(v.aval, ShapedArray) and rows in v.aval.shape}
+    producers = {out: eq for eq in flat.eqns for out in eq.outvars}
     for eq in programs.live(flat.eqns, flat.outvars):
         inputs = [(v, tracks.get(v)) for v in eq.invars if isinstance(v, core.Var)]
         marked = [(v, axis) for v, axis in inputs if axis is not None]
-        if any(v in positional for v, _ in inputs):
-            if marked:
-                return False
-            positional.update(eq.outvars)
-            continue
         if not marked:
-            if eq.primitive is jax.lax.iota_p and eq.params['shape'][eq.params['dimension']] == rows:
-                positional.update(eq.outvars)
-            elif eq.primitive in (jax.lax.broadcast_in_dim_p, jax.lax.convert_element_type_p,
-                                  jax.lax.reshape_p) and all(_zero_literal(v) or v in zeros
-                                                             for v in eq.invars):
+            if eq.primitive in (jax.lax.broadcast_in_dim_p, jax.lax.convert_element_type_p,
+                                jax.lax.reshape_p) and all(
+                    _zero_literal(v) or (isinstance(v, core.Var) and v in zeros) for v in eq.invars):
                 zeros.update(eq.outvars)  # a row-invariant zero (a padding column's)
             continue
         if any(axis == _SUMMED_ROWS for _, axis in marked):
@@ -499,6 +455,13 @@ def _same_rows(jaxpr, axes):
                 row = axis - sum(i < axis for i in reduced)
         else:
             return False
+        # A value of no row's (a shared side's, a literal's, an iota's, a captured array's) meets a row's
+        # only where it is constant along the row axis: a substituted row keeps no position of its own.
+        if row != _SUMMED_ROWS and not all(
+                _row_invariant(v, row, producers) for v, axis in inputs
+                if axis is None and len(v.aval.shape) == len(eq.outvars[0].aval.shape)
+                and not _index_operand(eq, v)):
+            return False
         tracks.update((out, row) for out in eq.outvars)
         # These operations preserve a zero cotangent on a row after replacing that row's undefined
         # primal with a routed one. Do not treat arbitrary functions of a cotangent as homogeneous.
@@ -529,6 +492,23 @@ def _index_operand(eq, value) -> bool:
     return first is not None and any(value is index for index in eq.invars[first:])
 
 
+def _row_invariant(value, axis: int, producers: dict) -> bool:
+    """Whether `value` (of no row's tracking) is constant along `axis`: of extent 1 there, a broadcast
+    along it of a value it does not map there (or maps from extent 1), or entrywise of such values alone
+    (a shared side converted, scaled, broadcast); an iota, a reshape or a captured array is not proven."""
+    if not isinstance(value, core.Var) or value.aval.shape[axis] == 1:
+        return True
+    eq = producers.get(value)
+    if eq is None:
+        return False
+    if eq.primitive is jax.lax.broadcast_in_dim_p:
+        dimensions = eq.params['broadcast_dimensions']
+        return axis not in dimensions or eq.invars[0].aval.shape[dimensions.index(axis)] == 1
+    return programs.entrywise(eq.primitive) and all(
+        _row_invariant(v, axis, producers) for v in eq.invars
+        if not isinstance(v, core.Var) or len(v.aval.shape) == len(value.aval.shape))
+
+
 def _zero_literal(value) -> bool:
     return isinstance(value, core.Literal) and not np.any(np.asarray(value.val))
 
@@ -536,8 +516,8 @@ def _zero_literal(value) -> bool:
 def _feature_view(eq, marked) -> int | None:
     """The row axis of `eq`'s outputs where it moves only its row-varying operands' other axes (each
     `marked` with its row axis, one axis for all), else None: the row axis whole in every slice, pad,
-    concatenated operand and dynamic start (an operand no row varies, `_same_rows`'s unmarked and not
-    positional, each row's alike)."""
+    concatenated operand and dynamic start (an operand no row tracks each row's alike where it is constant
+    along the rows, `_row_invariant`, which `_same_rows` checks)."""
     axes = {axis for _, axis in marked}
     if len(axes) != 1:
         return None
@@ -611,9 +591,6 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 extents.insert(position, 1)
             axes.append(tuple(dims))
             inputs.append(jax.ShapeDtypeStruct(tuple(extents), side.dtype))
-        if ba.get('dense') and name == 'epilogue' and tuning.once_a_call(
-                hook, ('fragment local', tuple(inputs)), lambda: _fragment_local(hook, tuple(inputs))):
-            return hook
         def make():
             from .quantized import QuantizedRows
             source = hook.source if isinstance(hook, tuning.Prepared) else hook

@@ -467,8 +467,8 @@ def test_a_launchs_quantizing_epilogue_scales_a_mixed_nan_block_as_the_quantizer
     side = np.zeros((128, 128), np.float32)
     side[tuple(np.transpose(NAN_AT))] = np.nan
 
-    def epilogue(acc, nan):
-        return quantized.quantize_mxfp8_epilogue()(acc + nan)
+    # The side's entries added entrywise ahead of the 32-column codec: its blocks' own, as the codec's.
+    epilogue = quantized.BlockCodec(lambda acc, nan: quantized.quantize_mxfp8_epilogue()(acc + nan), 32)
 
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as routes):

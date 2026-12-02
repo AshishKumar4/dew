@@ -745,9 +745,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                              prologue=ba.arguments['hooks'].prologue, tabled=tabled))
 
     def _admits(self, ba, config, target):
-        return self.candidate(ba, config, target) and self._dense_hook_geometry(ba, config, target)
+        return self.candidate(ba, config, target) and self.dense_hook_geometry(ba, config, target)
 
-    def _dense_hook_geometry(self, ba, config, target):
+    def dense_hook_geometry(self, ba, config, target):
         from .templates.gemm import pricing, quantized
         from .templates.gemm.hooks import read_out
         from .templates.gemm.locality import dense_fits, dense_needs
@@ -1023,6 +1023,7 @@ class MosaicGmm(_Mosaic):
     exact sums too: an FP8 product's running sum promoted into fp32 every step (`product.eight`)."""
 
     STORES_FORMS: ClassVar[bool] = True
+    HANDED_EPILOGUE: ClassVar[bool] = True
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'joined')
     EXACT_SUMS: ClassVar[bool] = True
@@ -1986,7 +1987,7 @@ class GroupedCase:
         if bound is None:
             return True
         op, ba = bound
-        if not _GroupedLaunch.tiled_hooks(ba):
+        if not op.tiled_hooks(ba):
             return False
         from .templates.gemm.locality import dense_needs
         if self.kind.dense and dense_needs(ba.arguments['hooks']):
@@ -1995,9 +1996,7 @@ class GroupedCase:
                 return self.call.eligible(name)
             # A pin the hook's span refuses hands the call off; one refused for another reason is the
             # pin's own refusal (`tuning.taken` raises it).
-            geometry = getattr(op, '_dense_hook_geometry', None)
-            return (op.legal(ba, tile, self.call.target) or geometry is None
-                    or geometry(ba, tile, self.call.target))
+            return op.legal(ba, tile, self.call.target) or op.dense_hook_geometry(ba, tile, self.call.target)
         return True
 
     @property
@@ -2337,7 +2336,7 @@ def _output_launch(call, route, arguments, options):
         return dataclasses.replace(route, kernel='xla', refusal=why), XLA
     # Both emitters already store the epilogue of a zero accumulator past the groups.
     hooks = options['hooks']
-    if checked is not hooks.epilogue:
+    if checked is not ba.arguments['hooks'].epilogue:
         # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`).
         hooks = dataclasses.replace(hooks, epilogue=checked, epilogue_broadcast=())
     options = {**options, 'hooks': hooks}
