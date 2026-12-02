@@ -1240,7 +1240,8 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     high, remainder = np.float32(2. ** 120), np.float32(2. ** 97)
     x = jnp.zeros_like(x).at[:, 0].set(high).at[:, 1].set(remainder).at[:, 32].set(high)
     carry = jnp.zeros_like(h0).at[:, :, 0].set(-2 * high)
-    y, final = jax.jit(_routed_selective)(x, jnp.ones_like(x), a_zero, coefficient, coefficient, d_zero, carry)
+    y, final = jax.jit(_routed_selective)(x, jnp.ones_like(x), a_zero, coefficient, coefficient,
+                                         d_zero, carry)
     expected[0], expected[1:32], expected[32:] = -high, remainder - high, remainder
     np.testing.assert_array_equal(y, np.broadcast_to(expected[None, :, None], y.shape))
     np.testing.assert_array_equal(final[:, :, 0], remainder)
