@@ -8,7 +8,7 @@ them). The families and walks that compose them are `mosaic`'s."""
 import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 from jax import lax, numpy as jnp
@@ -314,7 +314,7 @@ class Turn:
     load: its slot, `counter % stages`, and its rotation, `counter // stages`, the phase of the slot's
     barriers its waits take. Every slot's barriers complete one phase a rotation, so the one rotation serves
     them all (`plgpu.barrier_wait`'s `phase`), with no phase tracked a barrier. A slot a Python int
-    where a walk knows it (a rotation unrolled: `rotated`), traced otherwise; the parities integer arithmetic
+    where a walk knows it (a rotation unrolled: `stepping`), traced otherwise; the parities integer arithmetic
     (a warp's Mosaic lowering takes no boolean not)."""
     counter: jax.Array | int
     slot: jax.Array | int
@@ -793,3 +793,86 @@ def released(rings: dict[str, Ring], turn: Turn) -> None:
     held past it (`Slots.held`)."""
     for group in held_together(rings):
         _lead(group).release(turn)
+
+
+class Loop(NamedTuple):
+    """A loop a walk runs in turn (`Family.accumulated`): `step(index, carry, accumulators)` from `lo` to
+    `hi`, then `then()` once inside the walk's scope where it is given (a ring segment's products done and
+    its slots given back before the next segment's steps wait for them, `ring_family.RingFamily._walked`)."""
+
+    step: Callable
+    lo: Any
+    hi: Any
+    then: Callable[[], None] | None = None
+
+
+def looped[C](segments, start: C, accumulators: tuple) -> C:
+    """A walk's `segments` (`Loop`s) in turn over `accumulators` its issuer holds out of the loops' carries
+    (wgmma's scoped refs, tcgen05's tensor memory), each loop carrying `start` alone, then its `then()`
+    (`Issuer.accumulated`). Returns the carry."""
+    carry = start
+    for loop in segments:
+        def stepped(index, carry, step=loop.step):
+            return step(index, carry, accumulators)[0]
+
+        carry = lax.fori_loop(loop.lo, loop.hi, stepped, carry)
+        if loop.then is not None:
+            loop.then()
+    return carry
+
+
+def stepping(turned: Callable, lo, hi, first, stages: int, *, unrolled: bool) -> tuple[Loop, ...]:
+    """Steps `lo` to `hi` of a ring of `stages` slots (its counters from `first`) as the loops a walk runs in
+    turn (`Loop`); `turned(index, turn, *state, before=0) -> state` takes each step at
+    its `Turn`, `before` the steps of its trip's, in its range, known to precede it. A loop of a step a trip,
+    its slot traced (`Turn.of`); or, `unrolled`, of a rotation of the ring a trip, its `stages` steps each at
+    its slot, a constant, and the trip's one parity, so no step of it forms a slot's address by arithmetic
+    or tests a barrier's phase (an H100's 128 x 256 GEMM mainloop took 15.5 instructions an HGMMA with a slot
+    formed each step, against CUTLASS's 13.5 and this form's 10.4, K40's SASS), the fewer than `stages`
+    steps before the range's whole rotations and after them one a trip. No step of a rotation is skipped by a
+    guard (`taken`): a cond between a warpgroup's products is one ptxas serializes them for (note C7514: a
+    wait after each HGMMA, 16 for 16, where the unguarded walk waits once a step, a dense 128 x 256 GEMM's
+    mainloop, whose 10.7 instructions an HGMMA were so a serialized loop's).
+
+    Unrolled only where a step is small beside its waits (a GEMM's: its products), as the copies multiply a
+    step's code: an attention or recurrence step's `stages` of them spilled 20 to 210 bytes with every slot
+    opaque (`opaque`), and 60 to 540 without, where a step a trip spilled none (K40-RING2)."""
+    def single(index, *state):
+        return turned(index, Turn.of(index - first, stages), *state)
+
+    if not unrolled:
+        return (Loop(single, lo, hi),)
+
+    def whole(rotation, *state):
+        for slot in range(stages):
+            counter = rotation * stages + slot
+            state = turned(counter + first, Turn(counter, slot, rotation), *state, before=slot)
+        return state
+
+    # The first rotation's start at or after `lo` and the last's end at or before `hi`, the first not past
+    # `hi` and the last not before the first (a range inside one rotation takes its steps one at a time).
+    begin = jnp.minimum(lo + (first - lo) % stages, hi)
+    end = jnp.maximum(hi - (hi - first) % stages, begin)
+    return (Loop(single, lo, begin), Loop(whole, (begin - first) // stages, (end - first) // stages),
+            Loop(single, end, hi))
+
+
+def taken(active, step: Callable, *state):
+    """`step(*state)` where `active`, `state` as it is otherwise (`lax.cond`): its arrays carried through the
+    branch, its refs (a warpgroup accumulator's) read where they are; `step` returns `state`'s structure,
+    its refs the same."""
+    leaves, tree = jax.tree.flatten(state)
+    refs = [isinstance(leaf, state_types.TransformedRef)
+            or isinstance(jax.typeof(leaf), state_types.AbstractRef) for leaf in leaves]
+
+    def rebuilt(values):
+        values = iter(values)
+        return jax.tree.unflatten(tree, [leaf if ref else next(values)
+                                         for leaf, ref in zip(leaves, refs, strict=True)])
+
+    def stepped(*values):
+        stepped = jax.tree.leaves(step(*rebuilt(values)))
+        return [leaf for leaf, ref in zip(stepped, refs, strict=True) if not ref]
+
+    carried = [leaf for leaf, ref in zip(leaves, refs, strict=True) if not ref]
+    return rebuilt(lax.cond(active, stepped, lambda *values: list(values), *carried))
