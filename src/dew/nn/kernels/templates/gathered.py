@@ -248,12 +248,12 @@ class _Tiled:
     the source's `strides`, its global `base` pointer, the element its addresses step (`gep`), a piece's
     bytes (`width`), and each piece's place in the slot and shared pointer (`transfers`)."""
 
-    slot: object
+    slot: mgpu_ir.Value
     swizzle: int
-    layout: object
+    layout: mgpu_fragments.TiledLayout
     strides: tuple[int, int]
-    base: object
-    gep: object
+    base: mgpu_ir.Value
+    gep: mgpu_ir.Type
     width: int
 
     @classmethod
