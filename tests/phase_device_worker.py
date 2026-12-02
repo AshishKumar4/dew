@@ -265,6 +265,17 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
                                       device_prefetch=2)
         report[f"resumed{stop}"] = trained(trainer(f"stopped{stop}").fit(
             scheduled, steps=steps, log_every=100, checkpoint_every=None, device_prefetch=2))
+    # Stopped inside its second phase, which the first's commit at `reach` opened, and resumed by phases whose
+    # first ends a token later, which its commits had passed too: the run's data starts again (its plan
+    # changed), at the phase its commits reached, the first ended where it resumes.
+    stop = reach + accumulation
+    trainer("moved").fit(data(end, 10**9), steps=stop, log_every=100, checkpoint_every=accumulation)
+    moved = trainer("moved")
+    moved.fit(data(end + 1, 10**9), steps=stop + accumulation, log_every=100)
+    assert moved.checkpoints is not None
+    _, saved = moved.checkpoints.restore(share=DataPartition.of(moved.device_mesh))
+    assert saved is not None
+    report["moved"] = {"stop": stop, "ends": json.loads(saved)[STEP_PHASES]["ends"]}
     return report
 
 
@@ -275,16 +286,14 @@ def phase_device_fit(args) -> dict:
 
 def token_phase_fit(args) -> dict:
     """`token_runs` as a rank of a pool, every rank's checkpoints in the pool's one directory."""
-    return token_runs(args.out.parent / "runs", args.accumulation)
+    return token_runs(args.out.parent / "runs")
 
 
 MODES = {"phase_device_fit": phase_device_fit, "token_phase_fit": token_phase_fit}
 
 
 def main(argv=None) -> None:
-    parser = worker_parser(MODES, __doc__)
-    parser.add_argument("--accumulation", type=int, default=1)
-    serve_mode(MODES, parser.parse_args(argv))
+    serve_mode(MODES, worker_parser(MODES, __doc__).parse_args(argv))
 
 
 if __name__ == "__main__":

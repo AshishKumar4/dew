@@ -3,9 +3,11 @@ token budget after steps that drop the rows that do not fit, so its order is eac
 read each its own stream (`dew.data.dataset.StepPhases`), opened at the step the phase before it ends, its
 position saved and resumed as its own; every batch says the phase it was read in (`dew.batch.PHASE`)."""
 
+import contextlib
 import dataclasses
 import itertools
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 import jax
@@ -30,7 +32,7 @@ from dew import _position
 from dew.batch import PHASE, VALID_ROWS, Phase
 from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, mix, phases
 from dew.data.compile import compile
-from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, Ramp
+from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, Ramp, StepPhases
 from dew.data.pipeline import Pipeline
 from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
@@ -760,6 +762,22 @@ def test_a_corpus_read_through_two_passes_of_a_prefix_continues_in_the_next_phas
         [1006, 1007], [1000, 1001]]
 
 
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_corpus_read_through_prefixes_spelled_otherwise_continues_at_the_pass_each_left(read):
+    """One corpus of eight records read two passes of its first two (`take(2)`), then one pass of them
+    spelled `take(4).take(2)`, which reads the same two a pass, then whole: the second phase reads the third
+    pass of the two, the fewest any of its bounds keeps, and the whole read then trains the rest of each of
+    the three passes and the fourth from its start (review of row 15073: by its first bound's four, the
+    second phase read the second pass again, and the whole read the first pass's third and fourth as
+    trained)."""
+    rows = Memory(Indexed(1, 8))
+    loader = compile(phases(DataPhase(Pipeline(rows, name="a").take(2).repeat().batch(2), Steps(2)),
+                            DataPhase(Pipeline(rows, name="a").take(4).take(2).repeat().batch(2), Steps(3)),
+                            DataPhase(Pipeline(rows, name="a").repeat().batch(2))), read=read, loading=READ)
+    rest = [[1002, 1003], [1004, 1005], [1006, 1007]]
+    assert taken(loader.train(DataPartition()), 13) == [[1000, 1001]] * 3 + rest * 3 + [[1000, 1001]]
+
+
 def _texts(stream, steps: int) -> list[list[int]]:
     """The one-token records of each of `steps` batches of `stream`, by their token."""
     return [np.asarray(batch["text"])[:, 0].tolist() for batch in itertools.islice(stream, steps)]
@@ -1160,35 +1178,46 @@ def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_r
     loader = compile(committed_phases(), read="indexed", loading=READ)
     held: list[list[int]] = []
     for index in range(shares):
-        before, stream = read(loader, 4, loader.train(DataPartition(index, shares)))
-        place = stream.get_state()
-        read(loader, 2, stream)  # read past the step the run's commit ends the phases at, never trained
-        stream.close()
-        ending = loader.train(DataPartition(index, shares))
-        ended = ending.ending(ending.ending(place))
-        after, ending = read(loader, 20, ending)
-        ending.close()
+        share = DataPartition(index, shares)
+        with own_streams(loader, share) as stream:
+            before, _ = read(loader, 4, stream)
+            place = stream.get_state()
+            read(loader, 2, stream)  # read past the step the run's commit ends the phases at, never trained
+        with own_streams(loader, share) as ending:
+            ended = ending.ending(ending.ending(place))
+            after, _ = read(loader, 20, ending)
         saved = json.loads(ended)[STEP_PHASES]
         assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
                                                                                    [10**6, 10**6 + 1]]
         assert {phase for _, phase in before} == {Phase(0)} and {phase for _, phase in after} == {Phase(2)}
-        resumed = loader.train(DataPartition(index, shares))
-        resumed.set_state(ended)
-        assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
-        assert read(loader, 20, resumed)[0] == after
-        resumed.close()
+        with own_streams(loader, share) as resumed:
+            resumed.set_state(ended)
+            assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
+            assert read(loader, 20, resumed)[0] == after
         first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))
         assert first and last and not set(first) & set(last)
         held.append(first + last)
-        moved = compile(committed_phases(second=10**6 + 2), read="indexed", loading=READ)
-        with pytest.raises(PlanChanged):
-            moved.train(DataPartition(index, shares)).set_state(ended)
+        with own_streams(compile(committed_phases(second=10**6 + 2), read="indexed", loading=READ),
+                         share) as moved, pytest.raises(PlanChanged):
+            moved.set_state(ended)
         earlier = compile(committed_phases(first=10**5, second=10**5 + 1), read="indexed", loading=READ)
-        earlier.train(DataPartition(index, shares)).set_state(place)
+        with own_streams(earlier, share) as before_its_end:
+            before_its_end.set_state(place)
     trained = sorted(itertools.chain(*held))
     assert len(trained) == len(set(trained))
     if shares == 1:
         assert trained == KEPT[:len(trained)]
+
+
+@contextlib.contextmanager
+def own_streams(loader, share: DataPartition) -> Iterator[StepPhases]:
+    """`loader`'s training read of `share`, phases read each on its own stream, closed after."""
+    stream = loader.train(share)
+    assert isinstance(stream, StepPhases)
+    try:
+        yield stream
+    finally:
+        stream.close()
 
 
 def shared_by_phase(batches) -> tuple[list[int], list[int], list[int]]:
@@ -1203,9 +1232,13 @@ def assert_switched_where_committed(report: dict) -> None:
     """A run of `phase_device_worker.token_runs`: its commit at its step `reach` reached both its first and
     its second phase's tokens, so its saved position ended both there, the second reading nothing; it landed
     where phases switching from its first to its last at that step on the step clock land, and each run
-    stopped before, at or after that step and resumed where the run nobody stopped landed, bit for bit."""
+    stopped before, at or after that step and resumed where the run nobody stopped landed, bit for bit; one
+    resumed by phases whose first ends at tokens its commits had passed starts its data again, the first
+    phase ended where it resumes, not a step later."""
     reach, end, committed = report["reach"], report["end"], report["committed"]
     assert committed[reach - 2] < end - 1 <= end <= committed[reach - 1]
+    # Resumed by phases whose first ends past where the run's commits stood, its data started again there.
+    assert report["moved"]["ends"][0] == report["moved"]["stop"]
     assert report["saved"]["ends"] == [reach, reach] and report["saved"]["tokens"] == [end - 1, end]
     whole = {name: np.asarray(value) for name, value in report["whole"].items()}
     assert_same(whole, {name: np.asarray(value) for name, value in report["switched"].items()},

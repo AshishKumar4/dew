@@ -35,7 +35,16 @@ from dew import _position
 from dew.batch import VALID_ROWS, freeze, thaw
 from dew.data import Files, Loading, Memory, Phase, Steps, Tokens, from_grain, phases, presets
 from dew.data.compile import compile, held, iterate, publish, validation
-from dew.data.dataset import CAPTION, DataPartition, GlobalStream, Loader, PhasedStream, Ramp, Stage
+from dew.data.dataset import (
+    CAPTION,
+    DataPartition,
+    GlobalStream,
+    Loader,
+    PhasedStream,
+    Ramp,
+    Stage,
+    StepPhases,
+)
 from dew.data.images import EncodeCaptions
 from dew.data.pipeline import Pipeline, mix
 from dew.data.plan import Manifest, Plan
@@ -2375,6 +2384,7 @@ def test_a_token_mixture_recurring_in_a_phase_the_token_clock_opens_continues_ea
     data = compile(phases(Phase(_short_and_long(), Tokens(40)), Phase(_short_and_long())).batch(1), read=read,
                    loading=READ)
     first = data.train(DataPartition())
+    assert isinstance(first, StepPhases)
     try:
         before = list(itertools.islice(first, 10))
         place = first.get_state()
@@ -2382,8 +2392,9 @@ def test_a_token_mixture_recurring_in_a_phase_the_token_clock_opens_continues_ea
     finally:
         first.close()
     then = data.train(DataPartition())
+    assert isinstance(then, StepPhases)
     try:
-        then.set_state(then.ending(place))
+        then.ending(place)
         after = list(itertools.islice(then, 30))
     finally:
         then.close()

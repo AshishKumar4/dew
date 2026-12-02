@@ -521,29 +521,6 @@ def _microbatch_of(opened: Callable, batch: Batch, part: int, split: int) -> tup
     return model_batch(micro), tokens, micro.get(CLOSES_WINDOW), consumed
 
 
-PROGRAM_MARK = " @ "
-"""What parts a shape's layout from what its step runs beside it (`PhasePasses.program`) in the name a
-checkpoint's rung records it by (`_rung_name`), which no layout holds (`batch_layout`)."""
-
-
-def _rung_name(layout: str, program: Hashable) -> str:
-    """The name a checkpoint's rung records the plan of a step of `layout` running `program` by
-    (`StepCompiler.checkpoint_rung`): its layout alone where its program tells no phases apart (None), so a
-    run of one program records as it always did; else beside it, so steps of one layout and other device
-    steps or pass counts each resume at their own rung (an A/B/A run's A at A's, not the last-saved B's)."""
-    return layout if program is None else f"{layout}{PROGRAM_MARK}{json.dumps(program)}"
-
-
-def _rung_key(name: str) -> tuple[str, Hashable]:
-    """The plan key (`StepCompiler._plan_key`) of a checkpoint's rung's `name` (`_rung_name`): a layout's
-    alone (None, any program's, where its run recorded none) or with its program."""
-    if PROGRAM_MARK not in name:
-        return name, None
-    layout, program = name.rsplit(PROGRAM_MARK, 1)
-    held = json.loads(program)
-    return layout, tuple(held) if isinstance(held, list) else held
-
-
 def planned_over(batch: Batch, shape: RunShape) -> Hashable:
     """What a step's plan is planned over beside the state: its batch's shapes and the run's shape (how its
     batches are cut and counted, which every compile of its step reads)."""
@@ -809,13 +786,18 @@ class StepCompiler[L, E]:
         """The rung a checkpoint records: the run's own, which every newly met
         shape starts from (`rung`'s fields as the first compile found them),
         and under `shapes` the rung each shape compiled at, by its layout
-        (`batch_layout`) and what its step runs beside it where that tells phases apart (`_rung_name`). The
-        split is the state's (`window_size`), and its link figures by placement (`link_figures`), a resume's
-        own there."""
+        (`batch_layout`), and under `programs` that of each whose step runs a program its phases tell apart
+        (`PhasePasses.program`), with its layout and program, so an A/B/A run resumes A at A's rung, not
+        the last-saved B's. The split is the state's (`window_size`), and its link figures by placement
+        (`link_figures`), a resume's own there."""
         base = self.rung() if self._base_rung is None else self._base_rung[3]
         links = link_figures(self._bandwidths)
-        shapes: dict[str, JSON] = {_rung_name(*key): plan.rung for key, plan in self._plans.items()}
-        return {**base, 'shapes': shapes, **({'links': links} if links else {})}
+        shapes: dict[str, JSON] = {layout: plan.rung for (layout, program), plan in self._plans.items()
+                                   if program is None}
+        programs: list[JSON] = [[layout, json.loads(json.dumps(program)), plan.rung]
+                                for (layout, program), plan in self._plans.items() if program is not None]
+        return {**base, 'shapes': shapes, **({'programs': programs} if programs else {}),
+                **({'links': links} if links else {})}
 
     def resume_rung(self, rung: JSON) -> None:
         """Take a checkpoint's rung (`checkpoint_rung`): the objective climbs
@@ -828,16 +810,27 @@ class StepCompiler[L, E]:
             _log.warning("the checkpoint's rung recomputes otherwise than the run's remat %r asks; searching "
                          "its own", self.remat)
             rung = None
-        shapes = {} if rung is None else record(record(rung, 'rung').get('shapes', {}), 'rung shapes')
-        admitted = {name: json_value(shape, f'rung of {name}') for name, shape in shapes.items()
-                    if remat_admits(self.objective, record(shape, f'rung of {name}'), self.remat)}
+        held = {} if rung is None else record(rung, 'rung')
+        # Each shape's rung by its layout, any program's, and those of programs its phases told apart.
+        shapes: dict[tuple[str, Hashable], JSON] = {
+            (name, None): json_value(shape, f'rung of {name}')
+            for name, shape in record(held.get('shapes', {}), 'rung shapes').items()}
+        programs = listed(held.get('programs', []), 'rung programs', read=json_value, what="a list of rungs")
+        for entry in programs:
+            match entry:
+                case [str(layout), program, dict() as shape]:
+                    shapes[(layout, tuple(program) if isinstance(program, list) else program)] = shape
+                case _:
+                    raise ValueError(f"a program's rung is its layout, program and rung, got {entry!r}")
+        admitted = {key: shape for key, shape in shapes.items()
+                    if remat_admits(self.objective, record(shape, f'rung of {key[0]}'), self.remat)}
         if len(admitted) < len(shapes):
+            refused = sorted({layout for layout, _ in set(shapes) - set(admitted)})
             _log.warning("the checkpoint's rungs of %s recompute otherwise than the run's remat %r asks; "
-                         "those shapes search their own", sorted(set(shapes) - set(admitted)), self.remat)
+                         "those shapes search their own", refused, self.remat)
         self.climb_to(rung)
         self._resumed_links = {} if rung is None else resumed_link_figures(rung)
-        self._plans.update({_rung_key(name): Plan(shape, None, resumed=True)
-                            for name, shape in admitted.items()})
+        self._plans.update({key: Plan(shape, None, resumed=True) for key, shape in admitted.items()})
 
     def at_base_rung(self, batch: Batch) -> JSON:
         """Put the objective at the rung a newly met shape starts from, and
