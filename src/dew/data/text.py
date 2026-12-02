@@ -457,7 +457,7 @@ def _pairs_of(backend: Backend, vocabulary: Mapping[str, int]) -> _Proved | None
     return proving(backend.normalizer, steps, post, vocabulary, added)
 
 
-def _splitting(steps: Sequence[Mapping[str, Any]]) -> bool:
+def _splitting(steps: Sequence[Mapping[str, object]]) -> bool:
     """Whether pre-tokenizer `steps` only split, keeping every character: a split only adds the splits
     every encoding makes."""
     return all(step.get("type") == "Split" and step.get("behavior") != "Removed" for step in steps)
@@ -468,7 +468,7 @@ def _spelled_pairs(texts: Sequence[str]) -> frozenset[str]:
     return frozenset(text[at:at + 2] for text in texts for at in range(len(text) - 1))
 
 
-def _byte_pairs(normalizer: Normalizer | None, steps: Sequence[Mapping[str, Any]], post: Mapping | None,
+def _byte_pairs(normalizer: Normalizer | None, steps: Sequence[Mapping[str, object]], post: Mapping | None,
                 vocabulary: Mapping[str, int], added: Sequence[AddedToken]) -> _Proved | None:
     """A byte-level pipeline's proof (`_pairs_of`): no normalizer or NFC, splits that keep every character
     and then the bytes (ByteLevel adding no space), a BPE holding every byte, and a ByteLevel post-processor
@@ -501,8 +501,9 @@ _BYTE_SPELLINGS = frozenset(f"<0x{byte:02X}>" for byte in range(256))
 `<{:#04X}>`)."""
 
 
-def _character_pairs(normalizer: Normalizer | None, steps: Sequence[Mapping[str, Any]], post: Mapping | None,
-                     vocabulary: Mapping[str, int], added: Sequence[AddedToken]) -> _Proved | None:
+def _character_pairs(normalizer: Normalizer | None, steps: Sequence[Mapping[str, object]],
+                     post: Mapping | None, vocabulary: Mapping[str, int], added: Sequence[AddedToken]
+                     ) -> _Proved | None:
     """A character pipeline's proof (`_pairs_of`), its BPE falling back to bytes (Gemma's): a normalizer
     replacing one character by one or none (`_rewritten`), splits that keep every character or none, a
     template's post-processor or none, which only adds tokens beside the text's, and every byte spelled in
