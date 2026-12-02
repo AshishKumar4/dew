@@ -296,31 +296,6 @@ def backend_option(name: str) -> str | None:
     return _xla_flags.backend_option(os.environ.get("XLA_FLAGS", ""), name)
 
 
-CPU_FUSION_UNBUDGETED = "--xla_backend_extra_options=xla_cpu_max_fusion_operands=0"
-"""XLA:CPU's loop fusions held to no operand budget (`unbudget_cpu_fusion`)."""
-
-
-def unbudget_cpu_fusion() -> None:
-    """Hold XLA:CPU's loop fusions to no operand budget, unless the run names one, where no TPU opens.
-
-    XLA's a4551439026 caps a CPU loop fusion at 96 operands to bound the
-    oversized fusions of its multi-output mode, which skips the pass's
-    code-duplication check, but applies the cap in the default mode too, where
-    that check bounds them already (xla/service/cpu/cpu_instruction_fusion.cc's
-    budget, `cpu_options.cc`'s 96). There it splits long elementwise chains into
-    many fusions that each recompute their shared inputs: Dew's compensated
-    sampler walk compiled into 582 fusions of 419,670 instructions in all where
-    it had been 117 of 16,644, its compile from 9.5 s to 62 s and 0.6 to 3.2 GiB,
-    which the CPU suite's 10 GiB tasks did not hold (train 1544); with the cap
-    off it is the same 117 fusions and bit-identical in every latent and
-    gradient. The fork keeps the cap for multi-output fusion alone (Dew's JAX
-    0.12.2.post3); the head that pins natives carrying it deletes this (row
-    14456). `import dew` sets it before anything it imports loads jaxlib, as
-    `keep_roundings`; never where a TPU opens, whose libtpu reads XLA_FLAGS too."""
-    if not backend_open() and not opens_tpu() and backend_option("xla_cpu_max_fusion_operands") is None:
-        apply_xla_flags(CPU_FUSION_UNBUDGETED)
-
-
 def divide_exactly() -> None:
     """Have the GPU divide fp32 to the nearest float, unless the run named
     XLA's backend options.
@@ -337,7 +312,7 @@ def divide_exactly() -> None:
     `import dew` sets it before the first computation, as it does
     `keep_roundings`, unless the run names the option itself (XLA merges every
     `--xla_backend_extra_options` into one map, so another option of it the run
-    names, or Dew's `unbudget_cpu_fusion`, leaves it to Dew)."""
+    names leaves it to Dew)."""
     if (not backend_open() and cuda_plugin() and not opens_tpu()
             and backend_option("-nvptx-prec-divf32") is None):
         apply_xla_flags("--xla_backend_extra_options=-nvptx-prec-divf32=2")

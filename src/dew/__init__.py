@@ -8,15 +8,12 @@ decoders and datasets load what they need when they are built.
 
 `import dew` does set XLA flags, before anything it imports loads jaxlib, so
 they hold for every XLA runtime the process loads (`dew._devices.flags_hold`):
-three everywhere but a TPU's and, when JAX's CUDA plugin is installed, two more.
+two everywhere but a TPU's and, when JAX's CUDA plugin is installed, two more.
 `--xla_allow_excess_precision=false` makes XLA round values declared in a
 narrow dtype such as bf16 where the program rounds them,
 `--xla_cpu_experimental_ynn_fusion_type=-individual_dot` sums a CPU's single
 dot products with XLA's own dot, not YNNPACK's, which rounds them further
-from exact, and `--xla_backend_extra_options=xla_cpu_max_fusion_operands=0`
-leaves XLA:CPU's loop fusions to its duplication check, not an operand budget
-that splits long chains into fusions recomputing their inputs (not on a TPU,
-whose libtpu reads XLA_FLAGS too). On CUDA,
+from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). On CUDA,
 `--xla_gpu_enable_allocator_spatial_partitioning=false` keeps a preallocated
 GPU pool in one piece for a step's temporaries, and
 `--xla_backend_extra_options=-nvptx-prec-divf32=2` divides fp32 to the nearest
@@ -65,14 +62,12 @@ from dew._devices import (
     divide_exactly as _divide_exactly,
     keep_roundings as _keep_roundings,
     preallocate_gpu_pool as _preallocate_gpu_pool,
-    unbudget_cpu_fusion as _unbudget_cpu_fusion,
     ungraph_multi_gpu as _ungraph_multi_gpu,
     unpartition_gpu_pool as _unpartition_gpu_pool,
 )
 from dew._exports import lookup as _lookup
 
 _keep_roundings()
-_unbudget_cpu_fusion()
 _divide_exactly()
 _unpartition_gpu_pool()
 _ungraph_multi_gpu()
