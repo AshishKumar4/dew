@@ -94,6 +94,46 @@ def test_cuda_attention_pins_require_the_placed_cuda_architecture(device, dense_
                 assert exc.value.first.code == 'capability'
 
 
+def test_an_explicit_abstract_gfx_target_does_not_inherit_its_outer_cuda_mesh():
+    from jax.experimental.pallas import triton
+
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.selection import KernelRefused
+
+    gpu, = generation.compile_only_gpus('sm90', multiprocessors=114)
+    cuda_mesh = Mesh(np.array([gpu]), ('x',))
+    gfx_mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
+        'gfx942', None, 'gpu', 'gfx942'))
+    q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
+    kv = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    @jax.jit
+    def decode(q, k, v, lengths):
+        return scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths)
+
+    def has_decode_kernel(platform):
+        lowered = decode.trace(q, kv, kv, lengths).lower(lowering_platforms=(platform,))
+        return any(call.target == triton.CUSTOM_CALL_TARGET_NAME for call in custom_calls(lowered))
+
+    with jax.set_mesh(cuda_mesh):
+        assert has_decode_kernel('cuda')
+        with jax.sharding.use_abstract_mesh(gfx_mesh):
+            with pytest.raises(KernelRefused) as exc:
+                attention.resolve_implementation('cudnn', kv, kv)
+            assert exc.value.first.code == 'capability'
+            assert not has_decode_kernel('rocm')
+            assert generation.device_memory() is None  # No local allocator for the target.
+        # With no target metadata JAX uses the default device. The outer topology still
+        # enumerates its physical devices, but cannot supply a CUDA decision for this scope.
+        with (jax.default_device(jax.local_devices(backend='cpu')[0]),
+              jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ('x',)))):
+            assert generation.placed_devices() == [gpu]
+            assert generation.device_generation() == 'cpu' and not generation.cuda_at_least(8, 0)
+        assert generation.gpu_target().multiprocessors == 114
+        assert has_decode_kernel('cuda')
+
+
 HEADS, KV_HEADS, WIDTH = 4, 2, 32
 MESH_TENSOR, MESH_HEADS = 4, 8
 """The tensor shards of the per-shard test's mesh, beside its `ROWS` data shards, and its query heads: two on
