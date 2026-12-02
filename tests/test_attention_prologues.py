@@ -193,6 +193,39 @@ def test_a_prologued_forward_compiles_spill_free_at_its_derived_config(kept, pro
     compiled_spill_free("sm90", (4096, 32, 8, 128), kept, prologue)
 
 
+@COMPILES_ON_CPU
+def test_a_prologue_reading_no_positions_lowers_where_its_consumers_take_it():
+    """A query prologue that reads its rows' positions not at all (each entry times its width's weight),
+    taken where an H100's consumers load the query at the config they derive (Qwen3-8B's heads, 128 wide):
+    its launch lowers, where an unread positions iota left Mosaic GPU no layout to infer (row 15127)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, failures
+
+    def scaled(x, positions, weight, frequency):
+        del positions, frequency
+        return x * weight
+
+    tokens, heads, kv_heads, width = 4096, 32, 8, 128
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
+    weight = jax.ShapeDtypeStruct((1, width), jnp.float32)
+
+    def forward(query, key, value, query_weight, key_weight):
+        hooked = hooks(query_weight, key_weight, width, scaled)
+        return attention_mosaic.forward(query, key, value, spans, hooked, residuals=template.Kept.NONE)
+
+    with generation.assumed("sm90"):
+        zeros = [jnp.zeros(array.shape, array.dtype) for array in (query, key, key)]
+        ones = jnp.ones((1, width))
+        op, _ = attention_mosaic._forward_call(*zeros, spans, hooks(ones, ones, width, scaled), scale=None,
+                                               natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE)
+        assert op.query_mod is not None  # its consumers take it
+        found = compile_mosaic_kernels([KernelCase("scaled prologue", lambda: (
+            forward, (query, key, key, weight, weight)))], "sm90")
+    assert not failures(found), failures(found)
+
+
 def compiled_spill_free(generation_name: str, shape: tuple[int, int, int, int], kept: template.Kept,
                         prologue: str) -> None:
     """The forward under `prologue` at `shape` (tokens, heads, key heads, width; causal) at its derived config
