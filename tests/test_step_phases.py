@@ -1448,8 +1448,8 @@ def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_wh
     step object, at eight rows and then sixteen: each later phase's step is read and planned on a thread of
     its own by its own key, its batch's shapes beside its pass count and device steps (`LaterPlans`,
     `phase_key`), and each boundary takes the executable planned for it, the loop's thread compiling none of
-    those programs once the planning began (row 5400: a plan kept by its program alone served the second
-    phase's rows, the third compiling at its boundary)."""
+    those programs once the planning began, the planning thread joined as the fit returns (row 5400: a plan
+    kept by its program alone served the second phase's rows, the third compiling at its boundary)."""
     heard: list[tuple[str, str | None]] = []
 
     def compiled(event: str, seconds: float, **fields) -> None:
@@ -1473,6 +1473,7 @@ def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_wh
         jax.monitoring.unregister_event_duration_listener(compiled)
     off = [index for index, (thread, _) in enumerate(heard) if thread.startswith("dew-later-phases")]
     assert off, "the later phases' steps are planned off the loop"
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("dew-later-phases")]
     planned = {name for thread, name in heard if thread.startswith("dew-later-phases")}
     assert [name for thread, name in heard[off[0]:]
             if not thread.startswith("dew-later-phases") and name in planned] == []
