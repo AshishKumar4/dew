@@ -694,7 +694,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         steps = self._steps(ba, config)
-        scope = self._scope(ba, config, family, steps)
+        scope = self._scope(ba, config, family, steps, target)
         shared = resources.program_shared(generation.shared_budget(target), config.programs)
         most = shared // ((config.block_m + config.block_n) * config.block_k)
         if steps is not None:
@@ -931,19 +931,23 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         ran, tile = self._ran(ba, config, target)
         ran_family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        return resources.shared_bytes(family, self._scope(ran, tile, ran_family, self._steps(ran, tile))(
-            config.stages))
+        scope = self._scope(ran, tile, ran_family, self._steps(ran, tile), target)
+        return resources.shared_bytes(family, scope(config.stages))
 
-    def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None) -> Callable:
+    def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None, target) -> Callable:
         """The launch's allocations at a ring depth (`_allocations`) on `family`, `steps` deep, the call as
         it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without the register model."""
 
+        from .templates.gemm.hooks import epilogue_scratch
+
+        scratch = epilogue_scratch(ba.arguments['hooks'], family, config, _stored_dtypes(ba), target)
         def scope(stages: int) -> resources.Scope:
             staged = dataclasses.replace(config, stages=stages)
             # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
             allocations = dataclasses.replace(self._allocations(ba, staged, family),
                                               carried=bool(ba.arguments.get('exact_sums')))
-            return allocations.scope(family, staged, steps, rewritten=self.rewritten(ba, family))
+            return allocations.scope(family, staged, steps, rewritten=self.rewritten(ba, family),
+                                     epilogue_scratch=scratch)
         return scope
 
     def _steps(self, ba, config: tiling.Tiles) -> int | None:
