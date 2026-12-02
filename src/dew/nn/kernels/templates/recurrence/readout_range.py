@@ -52,8 +52,8 @@ def needed(run, cotangent=None):
 
 def _narrow(x, dtype):
     """Round the significand as a score store does, leaving its exponent unlanded."""
-    fraction, exponent = jnp.frexp(x)
-    return jnp.ldexp(fraction.astype(dtype).astype(jnp.float64), exponent)
+    return jax.lax.reduce_precision(x, exponent_bits=jnp.finfo(x.dtype).nexp,
+                                    mantissa_bits=jnp.finfo(dtype).nmant)
 
 
 def _dot(a, b):
