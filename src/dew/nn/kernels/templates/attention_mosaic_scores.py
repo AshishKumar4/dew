@@ -41,6 +41,8 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     riding,
     score_stream,
     score_views,
+    tile_lifetimes,
+    tile_values,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
 from dew.nn.precision import scalar_power2
@@ -440,25 +442,15 @@ def _query_tile_loaded(family: mosaic.Family, refs: tuple, smem: tuple, loaded: 
 def _peak_live_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int]) -> int:
     """Peak live `tile`-shaped arrays across `jaxpr`, recursively counting nested-call transients beyond
     the inputs already live in the parent frame (`programs.live`, row 11993)."""
-    def is_tile(v) -> bool:
-        return not isinstance(v, jax_core.Literal) and getattr(v.aval, "shape", None) == tile
-
-    eqns = programs.live(jaxpr.eqns, jaxpr.outvars)
-    last_use = {v: pos for pos, eqn in enumerate(eqns) for v in eqn.invars if is_tile(v)}
-    last_use.update({v: len(eqns) for v in jaxpr.outvars if is_tile(v)})
-    live = {v for v in jaxpr.invars if is_tile(v) and v in last_use}
-    peak = len(live)
-    for pos, eqn in enumerate(eqns):
-        sub_extra = 0
+    peak = len(tile_values(jaxpr.outvars, tile))
+    for eqn, before, _, during in tile_lifetimes(jaxpr, tile):
+        peak = max(peak, len(during))
         for sub in jax_core.jaxprs_in_params(eqn.params):
-            sub_live = {v for e in programs.live(sub.eqns, sub.outvars) for v in e.invars if is_tile(v)}
-            sub_live.update(v for v in sub.outvars if is_tile(v))
-            shared_in = sum(1 for v in sub.invars if is_tile(v) and v in sub_live)
-            sub_extra = max(sub_extra, _peak_live_tiles(sub, tile) - shared_in)
-        peak = max(peak, len(live) + sub_extra)
-        live.update(v for v in eqn.outvars if is_tile(v))
-        peak = max(peak, len(live))
-        live = {v for v in live if last_use.get(v, -1) > pos}
+            used = tile_values(sub.outvars, tile)
+            for inner in programs.live(sub.eqns, sub.outvars):
+                used.update(tile_values(inner.invars, tile))
+            shared_in = len(tile_values(sub.invars, tile) & used)
+            peak = max(peak, len(before) + _peak_live_tiles(sub, tile) - shared_in)
     return peak
 
 def _score_param_avals(score_types: tuple[tuple[Kind, str], ...],
