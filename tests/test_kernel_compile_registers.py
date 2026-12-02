@@ -518,9 +518,13 @@ def test_rebuilt_judge_preserves_mixed_and_rejected_fallback_judgments(monkeypat
     assert not mixed_run["rejected"] and not mixed_run["unjudged"], mixed_run
     (module,) = mixed_run["modules"].values()
     (mosaic_kernel,) = [kernel for kernel in mixed_run["kernels"] if kernel["kind"] == "mosaic_gpu"]
-    expected = kc._assembly(module, "sm90", other).read
-    assert expected is not None and mosaic_kernel["ptxas"] == f"{other}'s compile of its PTX", mosaic_kernel
-    assert mosaic_kernel["registers"] == expected.registers, (mosaic_kernel, expected)
+    expected = kc._assembly(module, "sm90", other)
+    assert expected.read is not None and expected.binary is not None, expected
+    assert mosaic_kernel["ptxas"] == f"{other}'s compile of its PTX", mosaic_kernel
+    assert mosaic_kernel["registers"] == expected.read.registers, (mosaic_kernel, expected)
+    assert mosaic_kernel["binary_registers"] == expected.binary.registers, (mosaic_kernel, expected.binary)
+    assert mosaic_kernel["binary_spilled"] == expected.binary.spills, (mosaic_kernel, expected.binary)
+    assert tuple(mosaic_kernel["sass"]) == tuple(expected.binary.sass or ()), (mosaic_kernel, expected.binary)
 
     # Feed real invalid PTX into the alternate build's ptxas so rejection traverses real `_assembly` and
     # preserves both native decode (`uses_tmem is False`) and typed `rejected` failure evidence.

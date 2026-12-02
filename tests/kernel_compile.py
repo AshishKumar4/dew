@@ -509,6 +509,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     if expected is not None:
         record["route"] = _route(lowered, executable, _device(generation, expected.axes))
     record["thunks"] = [name for name, _ in thunks]
+    if directory is not None:
+        return None
     launched = [(name, kernel[1]) for name, proto in thunks
                 if (kernel := assembled.custom_kernel(proto)) is not None]
     return launched, triton_kernels(lowered)
