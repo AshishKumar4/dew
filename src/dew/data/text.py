@@ -16,6 +16,7 @@ import abc
 import dataclasses
 import functools
 import hashlib
+import itertools
 import json
 import re
 import tempfile
@@ -287,6 +288,71 @@ def taken_back(encoder: Tokenizer) -> int | None:
         return 0
     declared = vars(type(encoder)).get("taken_back")
     return declared if isinstance(declared, int) and not isinstance(declared, bool) else None
+
+
+def least_tokens(encoder: Tokenizer) -> Callable[[str], Callable[[int, int], int]] | None:
+    """Where it is proved, for a text, the fewest tokens any encoding by `encoder` of a text holding
+    `text[start:end]` spends wholly inside it, whatever stands beside it (`least_tokens(encoder)(text)(start,
+    end)`; `dew.decision.layout.SegmentLayout._cut` stops its walk where they overflow): no token holds a
+    pair of bytes its vocabulary holds in no token side by side, so every encoding splits there and each
+    stretch between two such splits inside the slice holds a token of its own; the slice's two ends, whose
+    tokens may run on into what stands beside it, are not counted. Proved where every token a fast
+    tokenizer writes is one of its vocabulary's and their bytes are the text's: no normalizer, a ByteLevel
+    pre-tokenizer adding no space, a BPE without dropout, affixes or byte fallback holding every byte, added
+    tokens that strip or widen nothing, and a ByteLevel post-processor or none (GPT-2's), its `encode` and
+    `offsets` not overridden; None for any other vocabulary, whose walk asks every longer cut."""
+    if not (isinstance(encoder, HFTokenizer) and type(encoder).encode is HFTokenizer.encode
+            and type(encoder).offsets is HFTokenizer.offsets):
+        return None
+    held = _pairs_held(encoder.tokenizer)
+    if held is None:
+        return None
+    from tokenizers import pre_tokenizers
+
+    as_bytes = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+
+    def of(text: str) -> Callable[[int, int], int]:
+        mapped = "".join(piece for piece, _ in as_bytes.pre_tokenize_str(text))
+        # Each character boundary's byte, and how many splits stand at or before each byte.
+        at = [0, *itertools.accumulate(len(character.encode()) for character in text)]
+        splits = [0, *itertools.accumulate(mapped[byte - 1:byte + 1] not in held
+                                           for byte in range(1, len(mapped)))]
+
+        def fewest(start: int, end: int) -> int:
+            first, last = at[start], at[end]
+            return max(0, splits[last - 1] - splits[first] - 1) if last - first > 1 else 0
+
+        return fewest
+
+    return of
+
+
+@functools.lru_cache(maxsize=16)
+def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> frozenset[str] | None:
+    """Each pair of byte-level characters some token of `tokenizer`'s vocabulary or an added token holds
+    side by side, where every token its fast pipeline writes is proved one of them (`least_tokens`); None
+    where it is not."""
+    from tokenizers import models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+
+    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+        return None
+    backend = tokenizer.backend_tokenizer
+    pre, model, post = backend.pre_tokenizer, backend.model, backend.post_processor
+    if (backend.normalizer is not None or not isinstance(pre, pre_tokenizers.ByteLevel)
+            or pre.add_prefix_space or not isinstance(model, models.BPE) or model.dropout is not None
+            or model.byte_fallback or model.continuing_subword_prefix or model.end_of_word_suffix
+            or not (post is None or isinstance(post, processors.ByteLevel))):
+        return None
+    vocabulary = backend.get_vocab(with_added_tokens=False)
+    added = list(backend.get_added_tokens_decoder().values())
+    if (not set(pre_tokenizers.ByteLevel.alphabet()) <= vocabulary.keys()
+            or any(token.lstrip or token.rstrip or token.single_word for token in added)):
+        return None
+    as_bytes = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+    texts = [*vocabulary, *("".join(piece for piece, _ in as_bytes.pre_tokenize_str(token.content))
+                            for token in added)]
+    return frozenset(text[at:at + 2] for text in texts for at in range(len(text) - 1))
 
 
 class ByteTokenizer:
