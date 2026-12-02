@@ -1027,12 +1027,15 @@ def test_titans_momentum_walk_keeps_cancelling_entering_pair_finite():
 
 
 def test_inner_memory_preserves_mixed_binades_cancellations_jvp_and_subnormals():
-    """Pass-1 regression witnesses for `recurrence_inner` (row 14200):
+    """Regression witnesses for `recurrence_inner` (row 14200):
     1. Mixed-binade prefix `[2^126, -2^126, 2^-30]` (and reverse transpose) keeps `2^-30`, and an absent
        momentum token with `S = 2^-30`, `W = 2^126` preserves `S = 2^-30`.
     2. One live token with `mu = a = 1`, `S = 2^25`, `W = -2^25`, `u = 1` (and fp64 `2^54`) returns `W' = 1`.
     3. Single-token JVP with `mu = 1`, `S = 2^127`, `dmu = 1`, `dS = -2^127`, `du = 2^127` stays `2^127`.
-    4. `_scaled_ratio` normalizes stored subnormals from bits (`2^-140 / 2^-100 = 2^-40` and derivatives)."""
+    4. `_scaled_ratio` normalizes stored subnormals from bits (`2^-140 / 2^-100 = 2^-40` and derivatives).
+    5. Two-token VJP with `mu = [0, 0]`, `a = [0.25, 1]`, `gW = [2^127, 2^127]` keeps `dW_init = 2^126`.
+    6. Single-token JVP with `S = 2^-120` and `dmu = 2^13` returns exact `2^-107` without FTZ flush.
+    7. Infinite gate `a = +inf` with `W = 1` returns `+inf` (not NaN), while `W = 0` preserves IEEE NaN."""
     # 1a. Mixed-binade forward and reverse-prefix transpose.
     steps = jnp.asarray([2.0 ** 126, -(2.0 ** 126), 2.0 ** -30], jnp.float32)
     zero = jnp.zeros((), jnp.float32)
@@ -1090,6 +1093,41 @@ def test_inner_memory_preserves_mixed_binades_cancellations_jvp_and_subnormals()
         sub64 = jax.lax.bitcast_convert_type(jnp.uint64(1 << 24), jnp.float64)  # 2^-1050
         r64 = recurrence_inner._scaled_ratio(1, jnp.asarray(2.0 ** -1010, jnp.float64), sub64)
         assert float(r64) == 2.0 ** -40, r64
+    # 5. Two-token reverse walk keeps wide banded adjoint through first-token retained-weight gate.
+    live2 = jnp.ones((1, 2), bool)
+    z_u2 = jnp.zeros((1, 2, 1), jnp.float32)
+    z_s = jnp.zeros((1, 1), jnp.float32)
+    _, pull_vjp = jax.vjp(
+        lambda m_, a_, u_, s_, w_: recurrence_inner.momentum_walk(m_, a_, live2, u_, s_, w_),
+        jnp.zeros((1, 2), jnp.float32), jnp.asarray([[0.25, 1.0]], jnp.float32), z_u2, z_s, z_s)
+    _, _, _, _, dw_init = pull_vjp((jnp.zeros((1, 2, 1), jnp.float32),
+                                    jnp.full((1, 2, 1), big, jnp.float32)))
+    assert float(dw_init[0, 0]) == np.float32(2.0 ** 126), dw_init
+
+    # 6. Small operand times large tangent gate stays in normal small band without FTZ flush.
+    s_tiny = jnp.asarray([[2.0 ** -120]], jnp.float32)
+    z_g1 = jnp.zeros((1, 1), jnp.float32)
+    z_u1 = jnp.zeros((1, 1, 1), jnp.float32)
+    _, (ds_small, dw_small) = jax.jvp(
+        lambda m_, a_, u_, s_, w_: recurrence_inner.momentum_walk(m_, a_, live1, u_, s_, w_),
+        (z_g1, z_g1, z_u1, s_tiny, z_s),
+        (jnp.asarray([[2.0 ** 13]], jnp.float32), z_g1, z_u1, z_s, z_s))
+    assert float(ds_small[0, 0, 0]) == np.float32(2.0 ** -107), ds_small
+    assert float(dw_small[0, 0, 0]) == np.float32(2.0 ** -107), dw_small
+
+    # 7. Infinite gate applies IEEE arithmetic once to the represented state (no inf * 0 from empty band).
+    _, w_inf = recurrence_inner.momentum_walk(
+        z_g1, jnp.asarray([[jnp.inf]], jnp.float32), live1, z_u1, z_s, jnp.ones((1, 1), jnp.float32))
+    assert np.isposinf(np.asarray(w_inf[0, 0, 0])), w_inf
+    _, w_nan = recurrence_inner.momentum_walk(
+        z_g1, jnp.asarray([[jnp.inf]], jnp.float32), live1, z_u1, z_s, z_s)
+    assert np.isnan(np.asarray(w_nan[0, 0, 0])), w_nan
+    # Large gate + high-band scaling back to normal range avoids overflow in reverse walk.
+    _, pull_vjp2 = jax.vjp(
+        lambda m_, a_, u_, s_, w_: recurrence_inner.momentum_walk(m_, a_, live2, u_, s_, w_),
+        jnp.zeros((1, 2), jnp.float32), jnp.asarray([[2.0 ** -30, 2.0 ** 30]], jnp.float32), z_u2, z_s, z_s)
+    _, _, _, _, dw_init2 = pull_vjp2((z_u2, jnp.full((1, 2, 1), 2.0 ** 100, jnp.float32)))
+    assert float(dw_init2[0, 0]) == np.float32(2.0 ** 100), dw_init2
 
 
 @pytest.mark.mesh(devices=2)
