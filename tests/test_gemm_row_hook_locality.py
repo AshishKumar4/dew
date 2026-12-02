@@ -253,15 +253,11 @@ def test_reversed_rows_and_features_have_distinct_shared_scale_pullbacks(axis):
     if axis==1:
         x[-1]=0
     s = jnp.asarray([1.,2.,4.,1.],jnp.float32)
-    w = jnp.eye(4,dtype=jnp.float32)[None]
     dy = jnp.broadcast_to(jnp.array([1.,-2.,3.,-4.],jnp.float32),x.shape)
     def scaled(a, scale):
         flipped = jax.lax.rev(a,(axis,))
         return (flipped/flipped.sum(axis=1,keepdims=True))*scale
-    def step(a, scale):
-        return gemm.gemm(a,w,jnp.array([3]),prologue=Hook(scaled,(Side(scale,('depth',)),)),out_dtype=a.dtype)
-    with generation.chosen(grouped_matmul='xla'):
-        dx, ds = jax.vjp(step,jnp.asarray(x),s)[1](dy)
+    dx, ds = _routed_gradients(scaled, x, s, dy, 3)
     selected = np.flip(x.astype(np.float64),axis=axis)[:3]
     v = np.asarray(dy[:3],np.float64)*np.asarray(s,np.float64)
     sums=selected.sum(axis=1,keepdims=True)
@@ -280,7 +276,6 @@ def test_a_feature_view_before_a_shared_scale_norm_keeps_only_routed_gradients(v
     # Each routed row's feature sums, whole or less its last, are powers of two: every gradient exact.
     x = np.array([[1., 1., 2., 4.], [2., 2., 4., 8.], [1., 3., 4., 8.], [0., 0., 0., 0.]], np.float32)
     s = jnp.asarray([1., 2., 4., 1.], jnp.float32)
-    w = jnp.eye(4, dtype=jnp.float32)[None]
     dy = jnp.broadcast_to(jnp.array([1., -2., 3., -4.], jnp.float32), x.shape)
     moves = {'reversed': lambda a: jax.lax.rev(a, (1,)),
              'rotated': lambda a: jnp.concatenate((a[:, 1:], a[:, :1]), axis=1),
@@ -292,12 +287,7 @@ def test_a_feature_view_before_a_shared_scale_norm_keeps_only_routed_gradients(v
         moved = moves[view](a)
         return (moved / moved.sum(axis=1, keepdims=True)) * scale
 
-    def step(a, scale):
-        return gemm.gemm(a, w, jnp.array([3]), prologue=Hook(scaled, (Side(scale, ('depth',)),)),
-                         out_dtype=a.dtype)
-
-    with generation.chosen(grouped_matmul='xla'):
-        dx, ds = jax.vjp(step, jnp.asarray(x), s)[1](dy)
+    dx, ds = _routed_gradients(scaled, x, s, dy, 3)
     want_dx, want_ds = jax.vjp(scaled, jnp.asarray(x[:3]), s)[1](dy[:3])
     np.testing.assert_array_equal(dx, jnp.concatenate((want_dx, jnp.zeros_like(want_dx[:1]))))
     np.testing.assert_array_equal(ds, want_ds)
@@ -318,7 +308,6 @@ def test_a_prologue_dividing_by_a_value_of_no_rows_keeps_routed_gradients(diviso
     x = jnp.asarray(np.stack([features - 4. if divisor == 'features' else -np.ones(4, np.float32),
                               unrouted, unrouted, unrouted]))
     s = jnp.asarray([1., 2., 4., 8.], jnp.float32)
-    w = jnp.eye(4, dtype=jnp.float32)[None]
     dy = jnp.broadcast_to(jnp.array([1., -2., 3., -4.], jnp.float32), x.shape)
 
     def scaled(a, scale):
@@ -332,12 +321,7 @@ def test_a_prologue_dividing_by_a_value_of_no_rows_keeps_routed_gradients(diviso
             offset = jnp.full_like(a, 3.)
         return scale / (a + offset)
 
-    def step(a, scale):
-        return gemm.gemm(a, w, jnp.array([1]), prologue=Hook(scaled, (Side(scale, ('depth',)),)),
-                         out_dtype=a.dtype)
-
-    with generation.chosen(grouped_matmul='xla'):
-        dx, ds = jax.vjp(step, x, s)[1](dy)
+    dx, ds = _routed_gradients(scaled, x, s, dy, 1)
     # The routed row's own gradients: the whole program's where unrouted rows' divisors are finite, else
     # (a value the same along the rows) the program over the routed row substituted for each unrouted one.
     reference = x if 'positions' in divisor else x.at[1:].set(x[0])
@@ -370,3 +354,16 @@ def test_a_prologue_selecting_by_a_shared_sides_mask_keeps_its_whole_pullback():
     want_dx, want_ds = jax.vjp(lambda a, scale: scaled(a, scale, mask), x, s)[1](dy.at[1:].set(0))
     np.testing.assert_array_equal(dx, want_dx)
     np.testing.assert_array_equal(ds, want_ds)
+
+
+def _routed_gradients(scaled, x, s, dy, routed: int):
+    """The gradients of a one-group GEMM of `routed` rows of `x` by the identity, its prologue `scaled`
+    with a shared depth-indexed side `s`, at cotangent `dy`, by XLA's program: `(dx, ds)`."""
+    w = jnp.eye(x.shape[1], dtype=x.dtype)[None]
+
+    def step(a, scale):
+        return gemm.gemm(a, w, jnp.array([routed]), prologue=Hook(scaled, (Side(scale, ('depth',)),)),
+                         out_dtype=a.dtype)
+
+    with generation.chosen(grouped_matmul='xla'):
+        return jax.vjp(step, jnp.asarray(x), s)[1](dy)
