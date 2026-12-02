@@ -209,21 +209,24 @@ def test_strided_readout_issuer_uses_rectangular_readout_shapes_and_prices_cheap
     with generation.assumed("sm90"):
         scalar_shapes = record_shapes(gated_delta, GATED, gated_draw)
         scalar_readout = scalar_shapes.get("scores", []) + scalar_shapes.get("readout_local", [])
-        assert any(left == (readouts, KEY) and right == (KEY, chunk) for left, right in scalar_readout)
+        scalar_scores = [(left, right) for left, right in scalar_readout if right[0] == KEY]
+        assert scalar_scores
+        assert all(left == (readouts, KEY) and right == (KEY, chunk) for left, right in scalar_scores)
         assert any(left == (readouts, chunk) and right == (chunk, VALUE) for left, right in scalar_readout)
-        assert all(left[0] <= readouts for left, _ in scalar_readout)
         assert scalar_shapes["gram"]
         assert all(left[0] == chunk and right[1] == chunk for left, right in scalar_shapes["gram"])
-        assert any(left == (readouts, KEY) and right == (KEY, VALUE)
+        assert scalar_shapes["readout_memory"]
+        assert all(left == (readouts, KEY) and right == (KEY, VALUE)
                    for left, right in scalar_shapes["readout_memory"])
 
         per_key_shapes = record_shapes(kimi_delta, KIMI, kimi_draw)
         per_key_readout = per_key_shapes.get("scores", []) + per_key_shapes.get("readout_local", [])
-        assert any(left[0] <= readouts and left[1] == KEY and right[0] == KEY
-                   for left, right in per_key_readout)
+        per_key_scores = [(left, right) for left, right in per_key_readout if right[0] == KEY]
+        assert per_key_scores
+        assert all(left[0] <= readouts and left[1] == KEY for left, _ in per_key_scores)
         assert any(left == (readouts, chunk) and right == (chunk, VALUE) for left, right in per_key_readout)
-        assert all(left[0] <= readouts for left, _ in per_key_readout)
-        assert any(left == (readouts, KEY) and right == (KEY, VALUE)
+        assert per_key_shapes["readout_memory"]
+        assert all(left == (readouts, KEY) and right == (KEY, VALUE)
                    for left, right in per_key_shapes["readout_memory"])
 
         for decay_keys in (1, KEY):
