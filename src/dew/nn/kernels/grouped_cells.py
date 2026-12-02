@@ -11,6 +11,8 @@ import math
 from collections.abc import Mapping
 from typing import NamedTuple
 
+import jax.numpy as jnp
+
 
 class Made(enum.Enum):
     """What a grouped call makes (`Kind`): a forward product, its input gradient (the matrix read transposed),
@@ -42,6 +44,11 @@ class Kind(NamedTuple):
     the algebra's recognition fused into the product, `fused_gemm`), its call one that reads the rows the
     prologue forms them from: a forward's or a kernel gradient's, a cell of its own where a receipt timed one
     (`MEASURED`)."""
+    epilogued: bool = False
+    """Whether an epilogue the kernel runs tile by tile writes its output from the product's (the elementwise
+    consumers the algebra's recognition fused into it, `fused_gemm`: a convert, a residual's adds), its call
+    one that writes no product for them to read back: a forward's, a cell of its own where a receipt timed
+    one so (`EPILOGUED`), a formed call's its formed cell's."""
     together: bool = False
     """Whether it is several products in one launch: matrices side by side (`gmm_call`'s `beside`, a layer's
     query, key and value), or their input gradient's products chained over their joined depths (`chained`),
@@ -55,7 +62,8 @@ class Kind(NamedTuple):
 
     def __str__(self) -> str:
         parts = (('fp8',) * self.fp8 + ('gathered',) * self.gathered + ('scattered',) * self.scattered
-                 + ('formed',) * self.formed + ('together',) * self.together)
+                 + ('formed',) * self.formed + ('epilogued',) * self.epilogued
+                 + ('together',) * self.together)
         rows = () if self.span is None else (f'at {self.span[0]}-{self.span[1]} rows',)
         timed = () if self.matrix is None else ('x'.join(map(str, self.matrix)), *rows)
         return ' '.join(('dense' if self.dense else 'grouped', self.made.value, *parts, *timed))
@@ -82,12 +90,16 @@ class Timed(NamedTuple):
     stored: str | None = None
     """The output's dtype it timed, which a launch's staging and memory read; None where its record states
     none."""
+    epilogue: tuple | None = None
+    """What the epilogue its products' launch ran computed, as the epilogue states it (`hooks.consumer_form`:
+    each consumer's primitive, operands and output dtype); None where it timed none."""
 
-    def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None) -> bool:
-        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, stored in `stored`, is one
-        these receipts timed."""
+    def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None,
+              epilogue: tuple | None = None) -> bool:
+        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, stored in `stored` through an
+        epilogue computing `epilogue` (where these receipts timed one), is one these receipts timed."""
         return (matrix in self.matrices and self.fewest <= rows <= self.most and dtype == self.dtype
-                and self.stored in (None, stored))
+                and self.stored in (None, stored) and self.epilogue in (None, epilogue))
 
     @property
     def span(self) -> tuple[int, int]:
@@ -135,9 +147,9 @@ TEMPLATE, REFERENCE = 'mosaic', 'xla'
 
 class Timing(NamedTuple):
     """One product a receipt timed, the one record its cell is recognized by (`MEASURED`, `Kind.span`) and
-    declared from (`grouped_matmul.DECLARED`): its `generation`, what it `made`, its `matrix` `[in, out]` and
-    whether a prologue formed its rows (`formed`), the rows and arithmetic it was timed at (`timed`), the
-    route that won it (`winner`) and the receipt (`evidence`)."""
+    declared from (`grouped_matmul.DECLARED`): its `generation`, what it `made`, its `matrix` `[in, out]`,
+    whether a prologue formed its rows (`formed`) and an epilogue wrote its output (`epilogued`), the rows and
+    arithmetic it was timed at (`timed`), the route that won it (`winner`) and the receipt (`evidence`)."""
 
     generation: str
     made: Made
@@ -146,6 +158,7 @@ class Timing(NamedTuple):
     winner: str
     evidence: str
     formed: bool = False
+    epilogued: bool = False
 
 
 class Scoreboard(NamedTuple):
@@ -299,88 +312,84 @@ M_NG_27_GH200 = Scoreboard('sm90', 8192, (
         'qwen3-32b gate_up': ((6.2557, 6.3101, 6.3473), (6.0850, 6.3026, 6.3305), (0, 33554688)),
     },
 })
-M_FS_51_G4 = Scoreboard('sm120', 8192, (
-    "M-FS-51-g4 (RTX PRO 6000, 356fea58c2a's square tiles, on main, rounds_window 5 rounds, CUPTI, XLA's "
-    "cuBLASLt compiled and tuned at run)"), {
+M_NG_33_G4 = Scoreboard('sm120', 8192, (
+    "M-NG-33b-g4 (RTX PRO 6000, aec6662b1 = GEMM 4157, rounds_window 5 rounds, CUPTI, XLA's cuBLASLt "
+    "compiled and tuned at run, Mosaic temporaries zero in all 39)"), {
     Made.FORWARD: {
-        'qwen3.5-4b key': ((0.1598, 0.1598, 0.1603), (0.1256, 0.1262, 0.1270), (0, 67109120)),
-        'llama-3-8b o': ((0.7566, 0.7592, 0.7617), (0.8349, 0.8476, 0.8500), (0, 134217984)),
-        'llama-3-8b qkv': ((1.1664, 1.1810, 1.1862), (1.3079, 1.3119, 1.3190), (0, 201326848)),
-        'qwen3.5-4b up': ((1.0574, 1.0630, 1.0700), (1.1808, 1.2108, 1.2144), (0, 0)),
-        'qwen3.5-4b down': ((1.1765, 1.1792, 1.1871), (1.0408, 1.0500, 1.0618), (0, 83886336)),
-        'qwen3-32b qkv': ((2.3044, 2.3186, 2.3235), (2.6022, 2.6114, 2.6208), (0, 335544576)),
-        'qwen3-8b down': ((2.3088, 2.3154, 2.3425), (2.1774, 2.2058, 2.2205), (0, 134217984)),
-        'llama-3-8b down': ((2.6780, 2.6846, 2.7008), (2.5559, 2.5889, 2.6080), (0, 134217984)),
-        'qwen3-8b gate_up': ((4.1425, 4.1615, 4.2775), (4.7123, 4.7312, 4.7905), (0, 805306624)),
-        'qwen3-32b down': ((5.6202, 5.6249, 5.6305), (5.1046, 5.1399, 5.1432), (0, 167772416)),
-        'llama-3-8b gate_up': ((4.8387, 4.8417, 4.8443), (5.5109, 5.5123, 5.6060), (0, 939524352)),
-        'llama-3-70b down': ((9.7028, 9.7057, 9.7438), (9.0756, 9.1148, 9.1195), (0, 268435712)),
-        'qwen3-32b gate_up': ((10.6567, 10.6624, 10.7137), (12.4728, 12.4901, 12.5182), (0, 1677721856)),
+        'qwen3.5-4b key': ((0.1622, 0.1623, 0.1712), (0.1238, 0.1253, 0.1254), (0, 67109120)),
+        'llama-3-8b o': ((0.7560, 0.7591, 0.8002), (0.7976, 0.7994, 0.8024), (0, 134217984)),
+        'llama-3-8b qkv': ((1.0876, 1.0907, 1.1571), (1.2345, 1.2378, 1.2398), (0, 201326848)),
+        'qwen3.5-4b up': ((1.0337, 1.0373, 1.0426), (1.2792, 1.2814, 1.2816), (0, 301990144)),
+        'qwen3.5-4b down': ((1.1769, 1.1781, 1.1790), (0.9719, 0.9749, 0.9766), (0, 83886336)),
+        'qwen3-32b qkv': ((2.1797, 2.1901, 2.1982), (2.3549, 2.3651, 2.3682), (0, 335544576)),
+        'qwen3-8b down': ((2.2458, 2.2531, 2.2608), (2.1401, 2.1462, 2.1500), (0, 134217984)),
+        'llama-3-8b down': ((2.6260, 2.6348, 2.6490), (2.4570, 2.4687, 2.4771), (0, 134217984)),
+        'qwen3-8b gate_up': ((4.2623, 4.2911, 4.3010), (4.6218, 4.6366, 4.6434), (0, 805306624)),
+        'qwen3-32b down': ((5.6739, 5.6994, 5.7462), (5.4109, 5.4420, 5.4565), (0, 167772416)),
+        'llama-3-8b gate_up': ((4.7642, 4.7911, 4.8059), (5.4014, 5.4241, 5.4348), (0, 939524352)),
+        'llama-3-70b down': ((9.5527, 9.7053, 9.7926), (9.5253, 9.5928, 9.6273), (0, 268435712)),
+        'qwen3-32b gate_up': ((10.4970, 10.5961, 10.6213), (11.4706, 11.5115, 11.5324), (0, 1677721856)),
+    },
+    Made.INPUT_GRADIENT: {
+        'qwen3.5-4b key': ((0.1577, 0.1580, 0.1691), (0.1648, 0.1653, 0.1658), (0, 83886336)),
+        'llama-3-8b o': ((0.8628, 0.8641, 0.9333), (0.7984, 0.8004, 0.8033), (0, 134217984)),
+        'llama-3-8b qkv': ((1.3132, 1.3141, 1.4222), (1.1479, 1.1528, 1.1542), (0, 134217984)),
+        'qwen3.5-4b up': ((1.3074, 1.3094, 1.3604), (0.9932, 0.9957, 1.0000), (0, 83886336)),
+        'qwen3.5-4b down': ((1.2790, 1.2829, 1.2879), (1.2824, 1.2836, 1.2849), (0, 301990144)),
+        'qwen3-32b qkv': ((2.5545, 2.5590, 2.5679), (2.1578, 2.1667, 2.1724), (0, 167772416)),
+        'qwen3-8b down': ((2.5311, 2.5356, 2.5383), (2.3866, 2.3999, 2.4047), (0, 402653440)),
+        'llama-3-8b down': ((2.6487, 2.6531, 2.6596), (2.7923, 2.8027, 2.8082), (0, 469762304)),
+        'qwen3-8b gate_up': ((5.0740, 5.0961, 5.1144), (4.1435, 4.1596, 4.1735), (0, 134217984)),
+        'qwen3-32b down': ((6.1353, 6.2071, 6.2227), (6.1342, 6.1646, 6.1800), (0, 838861056)),
+        'llama-3-8b gate_up': ((5.9237, 5.9571, 5.9774), (4.8127, 4.8292, 4.8473), (0, 134217984)),
+        'llama-3-70b down': ((10.3924, 10.7502, 10.7762), (10.3651, 10.4209, 10.4508), (0, 939524352)),
+        'qwen3-32b gate_up': ((12.4375, 12.8176, 13.0801), (10.7801, 10.8181, 10.8754), (0, 167772416)),
     },
     Made.KERNEL_GRADIENT: {
-        'qwen3.5-4b key': ((0.1379, 0.1381, 0.1385), (0.1372, 0.1382, 0.1394), (0, 75497728)),
-        'llama-3-8b o': ((0.8020, 0.8087, 0.8100), (0.8093, 0.8191, 0.8210), (0, 100663552)),
-        'llama-3-8b qkv': ((1.3182, 1.3197, 1.3273), (1.1348, 1.1410, 1.1556), (0, 100663552)),
-        'qwen3.5-4b up': ((1.0429, 1.0438, 1.0471), (1.0527, 1.0759, 1.0819), (0, 75497728)),
-        'qwen3.5-4b down': ((1.0850, 1.0922, 1.0987), (1.1688, 1.1759, 1.1877), (0, 184549632)),
-        'qwen3-32b qkv': ((2.3736, 2.3908, 2.4077), (2.2339, 2.2582, 2.2654), (0, 117440768)),
-        'qwen3-8b down': ((2.3772, 2.3872, 2.3993), (2.3220, 2.3577, 2.3622), (0, 234881280)),
-        'llama-3-8b down': ((2.5891, 2.6064, 2.6230), (2.5924, 2.5932, 2.5972), (0, 268435712)),
-        'qwen3-8b gate_up': ((4.3729, 4.3765, 4.3843), (4.0955, 4.1114, 4.1161), (0, 100663552)),
-        'llama-3-8b gate_up': ((5.1456, 5.1509, 5.1551), (4.6329, 4.6591, 4.6659), (0, 100663552)),
-        'qwen3-32b down': ((5.6801, 5.7087, 5.7119), (5.5771, 5.5909, 5.5931), (0, 452985088)),
-        'llama-3-70b down': ((9.9946, 10.0428, 10.1028), (9.7426, 9.7645, 9.7718), (0, 503316736)),
-        'qwen3-32b gate_up': ((11.0623, 11.1264, 11.1412), (10.0577, 10.0852, 10.1184), (0, 117440768)),
+        'qwen3.5-4b key': ((0.1363, 0.1373, 0.1442), (0.1145, 0.1149, 0.1150), (0, 33554688)),
+        'llama-3-8b o': ((0.7616, 0.7624, 0.8069), (0.7107, 0.7125, 0.7131), (0, 33554688)),
+        'llama-3-8b qkv': ((1.1930, 1.1956, 1.2005), (1.0197, 1.0234, 1.0251), (0, 33554688)),
+        'qwen3.5-4b up': ((1.1753, 1.1769, 1.1780), (0.9652, 0.9698, 0.9721), (0, 33554688)),
+        'qwen3.5-4b down': ((1.0197, 1.0222, 1.0238), (0.9494, 0.9518, 0.9533), (0, 33554688)),
+        'qwen3-32b qkv': ((2.2500, 2.2564, 2.2615), (2.0559, 2.0658, 2.0696), (0, 33554688)),
+        'qwen3-8b down': ((2.2310, 2.2372, 2.2433), (2.0245, 2.0298, 2.0337), (0, 33554688)),
+        'llama-3-8b down': ((2.4988, 2.5101, 2.5132), (2.2532, 2.2595, 2.2636), (0, 33554688)),
+        'qwen3-8b gate_up': ((4.2950, 4.3076, 4.3320), (3.8300, 3.8497, 3.8580), (0, 33554688)),
+        'qwen3-32b down': ((5.4806, 5.5106, 5.5276), (5.2102, 5.2303, 5.2488), (0, 33554688)),
+        'llama-3-8b gate_up': ((4.9462, 4.9736, 4.9839), (4.4934, 4.5161, 4.5234), (0, 33554688)),
+        'llama-3-70b down': ((9.6081, 9.6497, 9.7147), (9.3029, 9.3392, 9.3631), (0, 33554688)),
+        'qwen3-32b gate_up': ((10.6364, 10.7223, 10.7636), (10.2803, 10.3363, 10.3568), (0, 33554688)),
     },
 })
-M_NG_1_G4 = Scoreboard('sm120', 8192, (
-    "M-NG-1-g4 (RTX PRO 6000, main 8dc12dd528, rounds_window 5 rounds, CUPTI, XLA's cuBLASLt compiled and "
-    "tuned at run)"), {
-    Made.INPUT_GRADIENT: {
-        'qwen3.5-4b key': ((0.1532, 0.1546, 0.1558), (0.1401, 0.1413, 0.1432), (0, 0)),
-        'llama-3-8b o': ((0.8396, 0.8512, 0.8606), (0.8075, 0.8275, 0.8344), (0, 134217984)),
-        'llama-3-8b qkv': ((1.3186, 1.3221, 1.3315), (1.1584, 1.1691, 1.1854), (0, 134217984)),
-        'qwen3.5-4b up': ((1.3030, 1.3126, 1.3138), (1.0062, 1.0205, 1.0344), (0, 83886336)),
-        'qwen3.5-4b down': ((1.2616, 1.2622, 1.2699), (1.1923, 1.2274, 1.2404), (0, 0)),
-        'qwen3-32b qkv': ((2.5483, 2.5627, 2.5639), (2.3698, 2.4105, 2.4179), (0, 167772416)),
-        'qwen3-8b down': ((2.5406, 2.5424, 2.5505), (2.4796, 2.4899, 2.5320), (0, 0)),
-        'llama-3-8b down': ((2.6632, 2.6856, 2.7068), (2.9094, 2.9573, 2.9639), (0, 0)),
-        'qwen3-8b gate_up': ((5.1635, 5.2079, 5.2578), (4.3376, 4.3703, 4.4092), (0, 134217984)),
-        'qwen3-32b down': ((6.3138, 6.3413, 6.3883), (6.0680, 6.0972, 6.1092), (0, 838861056)),
-        'llama-3-8b gate_up': ((6.1589, 6.2052, 6.2498), (5.0662, 5.1166, 5.1246), (0, 134217984)),
-        'llama-3-70b down': ((10.9171, 10.9989, 11.0163), (10.1329, 10.1870, 10.2654), (0, 939524352)),
-        'qwen3-32b gate_up': ((13.1663, 13.2025, 13.2972), (11.4007, 11.4654, 11.5218), (0, 167772416)),
-    },
-})
-SCOREBOARDS = (M_NG_45_A100, M_NG_27_GH200, M_FS_51_G4, M_NG_1_G4)
+SCOREBOARDS = (M_NG_45_A100, M_NG_27_GH200, M_NG_33_G4)
 """The receipts timing a generation's dense projections against XLA's dot, each kind XLA's until every
 product it timed is at parity, its products at parity the template's (`Scoreboard`): an A100's, a GH200's
 and an RTX PRO 6000's at 8,192 tokens (records/scoreboard.md's GEMM rows)."""
 
-STEP_HELD: dict[tuple[str, Made], str] = {
-    ('sm90', Made.INPUT_GRADIENT): (
-        "tests/step_memory.py (lane/gemm 75fd93d24bd): a trainer step over two and four rematerialized "
-        "blocks on two compile-only H100s, its dense input gradients the template's, holds layers' "
-        "cotangents past their layer (attention and Kimi delta attention blocks: live growth 63-113 MB past "
-        "what the forward saves and the gradients hold), which XLA's dot there does not"),
-}
-"""Kinds the template's products are at parity in, in time and each product's temporaries (`SCOREBOARDS`),
-held on XLA's dot by evidence about the step around them, each with it (kernel-templates.md §1: peak
-memory). The GH200's dense input gradient's step leaked through the mapped projections' weight reductions
-(row 12898, fixed in `sharding.on_shards`); it stays held while an nGPT block's step still holds 13-17 MB
-more with it (tests/test_step_memory_3.py: its dense bf16 products' XLA dots, an fp32 product and a convert,
-whose output no reduction fuses) and the step's checkpoint names are lost through `platform_dependent`'s
-inlined branch (tests/test_miss_driven_rungs.py)."""
-
-M_FS_34 = {
+BEHIND = {
     'sm86': ("M-FS-34 / LF-P0-sm86-a10 (an A10, main 45131ca01, XLA tuned on the GPU): the template "
              "1.277x, 1.583x and 1.488x XLA's dot (forward, input and kernel gradient, medians of 13 "
              "projections at 8192 tokens)"),
     'sm89': ("M-FS-34 / LF-P0-sm89-l4 (an L4, main 45131ca01, XLA tuned on the GPU): the template 1.211x, "
              "1.445x and 1.214x XLA's dot (forward, input and kernel gradient, medians of 13 projections at "
              "8192 tokens)")}
-"""The generations whose dense products the template runs behind XLA's dot at every kind, by kind alone
-(their receipts' cells too noisy to part: spreads to 28%), each with its receipt."""
+"""The generations whose dense products the template runs behind XLA's dot at every kind, by kind alone,
+each with its receipt: each times the scoreboard's 13 projections (`PROJECTIONS`), as a scoreboard's kinds
+are (`Scoreboard.winner`), its cells too noisy to part (spreads to 28%)."""
+
+M_10152_V5E = ("row 10152's TPU GEMM cells (a Colab TPU v5e, main fca8874a26, JAX 0.12.0.1.post142, "
+               "jobs/tpu10152/out4: wall medians of 120 template and 240 XLA calls at 8192 tokens, "
+               "tools/timing_cases.py's dense products: bf16 forward and input gradient, the kernel gradient "
+               "into fp32)")
+V5E_TIMED = {
+    Made.FORWARD: {(2560, 9216): 1.573, (9216, 2560): 1.253, (2560, 1024): 1.421},
+    Made.INPUT_GRADIENT: {(2560, 9216): 1.252, (9216, 2560): 1.566, (2560, 1024): 1.813},
+    Made.KERNEL_GRADIENT: {(2560, 9216): 1.390, (9216, 2560): 1.399, (2560, 1024): 1.226}}
+"""A TPU v5e's dense products its receipt timed (`M_10152_V5E`), the template's time over XLA's dot's by
+what each makes and its matrix `[in, out]`: Qwen3.5-4B's up, down and key projections at 8,192 tokens, each
+a cell of its own XLA's dot holds over the rows timed; a product it did not time (another matrix, those at
+other rows, another arithmetic) takes the template (kernel-templates.md §7: a receipt is evidence for the
+shapes it measured; train 1536's review F3, where these three had declared every v5e dense kind XLA's)."""
 
 M_EM_2 = ("M-EM-2 (A100-SXM4-40GB at 1095 MHz, base/kernels 59b96a9b4c2, 400 role-swapped pairs, A/A within "
           "0.993-1.008): the template 1.07x CUTLASS's time, geomean of 5 grouped MoE rows (Qwen3-30B-A3B up "
@@ -388,36 +397,83 @@ M_EM_2 = ("M-EM-2 (A100-SXM4-40GB at 1095 MHz, base/kernels 59b96a9b4c2, 400 rol
           "45131ca01): Qwen3-30B-A3B down 1.025, up 1.181, GPT-OSS-20B up 1.138")
 """The A100's grouped forward, which CUTLASS's launches hold (row 5623)."""
 
-FOUR_B_TIMED = Timed(frozenset(FOUR_B), 24576, 49152)
-"""The rows M-EM-36, M-EM-52 and em35d timed the 4B's projections over (`FOUR_B_CELLS`)."""
+FOUR_B_TIMED = Timed(frozenset(FOUR_B), 24576, 24576)
+"""The rows M-EM-36, M-EM-52, em35d and the B200 grid timed the 4B's projections at (`FOUR_B_CELLS`): 24,576
+tokens each, no other count, so the cells hold there alone and a product over other rows takes its kind's
+route (kernel-templates.md §1: a cell over its timed rows; row 13167's audit: 24,576 to 49,152 claimed,
+32,768 never timed; M-EM-54's 49,152 a whole step's, not each product's)."""
 
 NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80', 'sm90')),
           (Timed(frozenset(NORMED_4B_8B), 4096, 12288), M_EM_67, ('sm90',)))
 """The normed projections' receipts: what they timed, the receipt, the generations they ran on, each a
 formed product's forward and kernel gradient the template's (M-EM-65, M-EM-67)."""
 
-Cell = tuple[str, Made, bool]
-"""A receipt's cells' generation, what they make and whether a prologue forms their rows (`MEASURED`)."""
+CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'), ('outputs', (('eqn', 0),)))
+"""An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16, that
+rounding its one output."""
+
+def _residual(place: int) -> tuple:
+    """A side of the product's own extents in fp32 (`hooks.consumer_form`'s), the `place`th."""
+    return ('side', place, 'float32', (True, True), 2)
+
+
+ADDED = (('add', (('acc',), _residual(0)), 'float32'), ('add', (('eqn', 0), _residual(1)), 'float32'),
+         ('convert_element_type', (('eqn', 1),), 'bfloat16'), ('outputs', (('eqn', 2),)))
+"""The other (`Timed.epilogue`): two fp32 residuals the product's own extents added to its sums in turn, then
+the convert to bf16, its one output (Qwen3.5-4B's region as the program pass prices it in its fine-tune
+step)."""
+
+EPILOGUED = (Timed(frozenset({(768, 3072)}), 8192, 8192, stored='bfloat16', epilogue=CONVERTED),
+             Timed(frozenset({(2560, 9728), (2560, 4096)}), 2048, 2048, stored='bfloat16',
+                   epilogue=CONVERTED),
+             Timed(frozenset({(1024, 2560)}), 2048, 2048, stored='bfloat16', epilogue=ADDED),
+             Timed(frozenset({(1024, 4096), (1024, 2816), (1024, 2048)}), 4096, 4096, stored='bfloat16',
+                   epilogue=CONVERTED))
+"""The dense bf16 forwards M-AL-7 timed on a GH200 with their elementwise consumers in the template's
+epilogue (`M_AL_7`), each one product's one bf16 output, `[in, out]` over the tokens each step held: DiT-B's
+MLP up at 32 images' 8,192 tokens, Qwen3.5-4B's MLP up, a 4,096-wide projection and a 1,024-wide projection
+into its residual (two adds) at a fine-tune's 2,048 tokens, and a dense and a hybrid LM's projections out of
+1,024 features at 4 x 1,024."""
+
+M_AL_7 = ("M-AL-7c-gh200 and M-AL-7d-gh200 (a GH200, main 3e92ca8fe, CUPTI medians of 5 x 20 interleaved, "
+          "the A/A within 0.5%, check 1 on 8 seeds against float64 truth): the product with its epilogue in "
+          "the template's launch against XLA's dot and its epilogue's fusion, 0.866x/0.863x at DiT-B's "
+          "8192 x 768 -> 3072 (a convert), 0.900x at Qwen3.5-4B's 2048 x 2560 -> 9728 (a convert), "
+          "0.896x/0.900x at its 2048 x 1024 -> 2560 (two adds and a convert), 0.927x/0.922x at a hybrid "
+          "LM's 4096 x 1024 -> 4096 (a convert), 0.961x at the 4B's 2048 x 2560 -> 4096, 0.955x at a dense "
+          "LM's 4096 x 1024 -> 2816 and 0.967x at a hybrid LM's 4096 x 1024 -> 2048 (each a convert, check 1 "
+          "on 8 seeds against float64 truth at M-NG-82u-gh200); the template with the epilogue apart "
+          "1.2-1.9x XLA's")
+
+Cell = tuple[str, Made, bool, bool]
+"""A receipt's cells' generation, what they make, and whether a prologue forms their rows and an epilogue
+writes their output (`MEASURED`)."""
 
 
 def timings() -> tuple[Timing, ...]:
-    """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), the normed projections'
-    (`NORMED`) and each scoreboard's (`SCOREBOARDS`), the one source `MEASURED` and
-    `grouped_matmul.DECLARED` both read."""
+    """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), a TPU v5e's (`V5E_TIMED`), the
+    normed projections' (`NORMED`), the epilogued ones' (`EPILOGUED`) and each scoreboard's (`SCOREBOARDS`),
+    the one source `MEASURED` and `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
+            *(Timing('v5e', made, matrix, Timed(frozenset(ratios), 8192, 8192, stored=STORED[made]),
+                     TEMPLATE if ratio <= 1 else REFERENCE,
+                     f"{M_10152_V5E}: the template {ratio:.3f}x XLA's dot")
+              for made, ratios in V5E_TIMED.items() for matrix, ratio in ratios.items()),
             *(Timing(generation, made, matrix, timed, TEMPLATE, evidence, formed=True)
               for timed, evidence, generations in NORMED for generation in generations
               for made in (Made.FORWARD, Made.KERNEL_GRADIENT) for matrix in sorted(timed.matrices)),
+            *(Timing('sm90', Made.FORWARD, matrix, timed, TEMPLATE, M_AL_7, epilogued=True)
+              for timed in EPILOGUED for matrix in sorted(timed.matrices)),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
 
 
 def _measured() -> dict[Cell, tuple[Timed, ...]]:
-    """Each receipt's scope by its cells' generation, what they make and whether a prologue forms their rows
-    (`MEASURED`), from `timings`."""
+    """Each receipt's scope by its cells' generation, what they make, and whether a prologue forms their rows
+    and an epilogue writes their output (`MEASURED`), from `timings`."""
     measured: dict[Cell, tuple[Timed, ...]] = {}
     for timing in timings():
-        key = (timing.generation, timing.made, timing.formed)
+        key = (timing.generation, timing.made, timing.formed, timing.epilogued)
         measured[key] = (*measured.get(key, ()), timing.timed)
     return measured
 
@@ -425,7 +481,7 @@ def _measured() -> dict[Cell, tuple[Timed, ...]]:
 QKV_8B_4B = (('chained', 4096, (1024, 1024, 4096)), ('chained', 2560, (1024, 1024, 8192)))
 """Llama-3.1-8B's and Qwen3.5-4B's query, key and value input gradient as M-EM-73 timed it chained: the
 launch's form, the features, and its products' widths in the launch's order (the value's, the key's, the
-query's: the reverse pass's, `gemm._one_launch`; the 4B's query doubled by its output gate)."""
+query's: the reverse pass's, `gemm_route._one_launch`; the 4B's query doubled by its output gate)."""
 
 M_EM_73 = ("M-EM-73-gh200 (a GH200, base/kernels b1ab251ac, CUPTI medians of 5 rounds): the query, key "
            "and value's bf16 input gradient chained in one launch 0.80x XLA's (cuBLAS's) three products at "
@@ -495,7 +551,7 @@ FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
     ('sm100', Made.KERNEL_GRADIENT, (2560, 1024)): (
         REFERENCE, f"{B200_GRID}: the template 1.148x XLA's dot (em35d 1.326x)"),
 }
-"""The 4B's projections (`FOUR_B`) at 24,576 to 49,152 tokens: (generation, what the product makes, its
+"""The 4B's projections (`FOUR_B`) at 24,576 tokens: (generation, what the product makes, its
 matrix) to its winner's route and the receipt, each a cell where its winner is not its kind's route
 (`grouped_matmul.DECLARED`)."""
 
@@ -505,3 +561,93 @@ MEASURED = _measured()
 prologue forms its rows: one of them is a cell of its own (`Kind.matrix` over `Kind.span`) where its winner
 is not its kind's route (`grouped_matmul.DECLARED`), its kind's otherwise (`grouped_matmul.GroupedCase.cell`);
 every other product its kind's."""
+
+
+class PackedRows(enum.Enum):
+    """An NVFP4 call's size as its receipts measure it (`gemm.PackedCase.cell`): decode-sized (at most
+    `NVFP4_DECODE_ROWS` rows, the packed matrix's bytes its time) or a prefill."""
+
+    DECODE = 'decode'
+    PREFILL = 'prefill'
+
+
+NVFP4_DECODE_ROWS = 64
+"""The most rows a decode-sized NVFP4 call has (`gemm.PackedCase.cell`): the receipts' largest decode row
+count."""
+
+PACKED_FASTER = ("W13-a100-4-M-NS-8b-a100 (base/kernels 8d23bb9872, CUPTI, arms rotated): Llama-3-8B's "
+                 "q/o, up and down projections at 1, 16 and 64 rows on an A100-SXM4-40GB, the packed kernel "
+                 "0.119-0.398 ms against the matrix decoded once a call's 0.309-1.418 (2.6-3.6x), its "
+                 "temporary memory 0.66-3.7 MB against 71-250 MB; at 4096 rows 4.4-4.7x slower, each row "
+                 "tile decoding the matrix again")
+"""The receipt behind the packed NVFP4 kernel's declared A100 cell (`NVFP4_CELLS`)."""
+PACKED_FASTER_SM90 = (
+    "W7-gh200-8-M-NS-8-h100 (base/kernels d4bb24d4f8, CUPTI, arms rotated): Llama-3-8B's q/o, up and down "
+    "projections at 1, 16 and 64 rows on a GH200, the packed kernel 0.059-0.193 ms against the matrix "
+    "decoded once a call's 0.142-0.505 (2.4x q/o, 4.5x up, 2.6x down), its temporary memory 0.2-3.7 MB "
+    "against 71-250 MB; at 4096 rows 5.2-5.3x slower, its stage decode unhidden under the products")
+"""The receipt behind the packed NVFP4 kernel's declared H100 cell (`NVFP4_CELLS`)."""
+
+NVFP4_CELLS: dict[tuple[str, PackedRows], str] = {
+    ('sm80', PackedRows.DECODE): PACKED_FASTER,
+    ('sm90', PackedRows.DECODE): PACKED_FASTER_SM90,
+}
+"""The NVFP4 product's declared cells (`gemm.NVFP4`), (device generation, call size) to the receipt by which
+the packed kernel runs them: a literal of them, which the selector reads and thresh's declared-set seam
+registers (.thresh/thresh.cue)."""
+
+
+class Blockwise(NamedTuple):
+    """A blockwise-scaled FP8 product as a receipt timed it (`BLOCKWISE_CELLS`, `gemm.ScaledCase`): its
+    `rows`, the `depth` its blocks' steps walk, its `width`, its `groups`' matrices and the columns a column
+    scale covers (`per`: a weight block's 128, or one), its launch's one for every output dtype (it stores
+    fp32, which XLA rounds after it)."""
+
+    rows: int
+    depth: int
+    width: int
+    groups: int
+    per: int
+
+    @classmethod
+    def of(cls, lhs, kernel, group_sizes, row_scales, column_scales, per: int) -> 'Blockwise | None':
+        """The product of these operands (`kernel` K-major, `[groups, width, depth]`, a column scale every
+        `per` columns) where the receipts' operands are theirs: E4M3 codes and fp32 scales, every one read
+        whole on every device as its launch reads it (`templates.gemm.launched_whole`); None for any other
+        (E5M2 codes, 16-bit scales, operands a mesh axis splits: a launch no receipt timed, or one that
+        cannot take them)."""
+        from dew.nn.kernels.templates.gemm import launched_whole
+
+        codes = lhs.dtype == kernel.dtype == jnp.float8_e4m3fn
+        scales = row_scales.dtype == column_scales.dtype == jnp.float32
+        if not (codes and scales and launched_whole(lhs, kernel, group_sizes, row_scales, column_scales)):
+            return None
+        return cls(lhs.shape[0], lhs.shape[1], kernel.shape[1], kernel.shape[0], per)
+
+
+M_NG_38C = ("M-NG-38c-gh200 (aa3869498, CUPTI medians, the template's A/A 0.997-1.002, check 1 green against "
+            "an independent float64 and per-block FP8 cuBLASLt in every cell, its six native scale-edge "
+            "cells passed): the template 0.020-0.038x XLA's arm of the same arithmetic "
+            "(xla_products.step_scaled), bfloat16 and float32 out alike")
+"""The receipt behind the blockwise FP8 product's cells (`BLOCKWISE_CELLS`, row 4518)."""
+
+ROUTED_GATE = Blockwise(8192, 7168, 2048, 256, 128)
+"""DeepSeek-V3's routed gate and up at 8192 rows over its 256 experts, a weight block's column scales."""
+ROUTED_DOWN = Blockwise(8192, 2048, 7168, 256, 128)
+"""DeepSeek-V3's routed down at 8192 rows (the gate's input gradient's launch extents)."""
+
+BLOCKWISE_CELLS: dict[tuple[str, Blockwise], str] = {
+    ('sm90', ROUTED_GATE): f"{M_NG_38C}: DeepSeek-V3's routed gate and up, 2626-2630 us against 87306-87388",
+    ('sm90', Blockwise(32768, 7168, 2048, 256, 128)):
+        f"{M_NG_38C}: DeepSeek-V3's routed gate and up, 6439-6545 us against 317330-317658",
+    ('sm90', ROUTED_DOWN): f"{M_NG_38C}: DeepSeek-V3's routed down, 2733-2824 us against 80877-80899",
+    ('sm90', Blockwise(32768, 2048, 7168, 256, 128)):
+        f"{M_NG_38C}: DeepSeek-V3's routed down, 6945-7311 us against 290202-290547",
+    ('sm90', Blockwise(8192, 2048, 768, 128, 128)):
+        f"{M_NG_38C}: Qwen3-30B-A3B's routed gate, 269-280 us against 7314-7316",
+}
+"""The blockwise FP8 products a receipt timed on a GH200, each its rows and matrices exactly (a product of
+others takes XLA's arm: kernel-templates.md §1, a cell over its timed rows), to the receipt by which the
+template's walk runs them (`gemm.BLOCKWISE_FP8`): the product's launch, whichever call makes it. The kernel
+gradient's walk (`gemm.blockwise_fp8_kernel_gradient`) and an epilogue's several outputs are other
+launches, untimed."""

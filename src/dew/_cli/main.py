@@ -51,12 +51,16 @@ class Export:
 
     def run_command(self) -> int:
         from dew.inference.tasks import SavedRun
-        from dew.interop.saved_sources import pooled_export
+        from dew.interop.saved_sources import export_admitted, refused_stores
 
+        # A store's location refused before the run is pinned, which writes this host's releases of the
+        # saved runs it names into the local cache (train 1478's review, P-F3).
+        refused_stores(self.destination)
         # A task that publishes its own released layout (a decision run's) writes it; any other
         # run writes its model in the source layout its family reads, both at the step pinned here.
-        # A pool sharing the destination publishes it from its first process (`pooled_export`).
-        pooled_export(SavedRun.pinned(self.run, self.step, self.trust), Path(self.destination), ema=self.ema)
+        # A pool sharing the destination publishes it from its first process (`export_run`).
+        # The destination as given: a store's URI (`gs://...`) taken as a path loses its `//` (row 14124).
+        export_admitted(SavedRun.pinned(self.run, self.step, self.trust), self.destination, ema=self.ema)
         emit(f"exported {self.run} to {self.destination}")
         return 0
 
@@ -123,7 +127,7 @@ class DataExport:
     tokenizer: str | None = None
     eos: bool = True
     """End each document's tokens with the tokenizer's EOS, as `dew.data.text.export_tokens` does; `--no-eos`
-    writes them as they are."""
+    writes them as they are, a token export's alone: a record export holds no tokens to end."""
     trust: tuple[str, ...] = ()
     """Packages outside Dew whose modules a chain's record may import (its own steps')."""
 
@@ -134,6 +138,8 @@ class DataExport:
         format = self.format or ("array_record" if self.tokenizer is not None else "parquet")
         if self.tokenizer is not None and format != "array_record":
             raise ValueError("token exports must use --format array_record")
+        if self.tokenizer is None and not self.eos:
+            raise ValueError("--no-eos writes a token export's documents unended; name its --tokenizer")
         pipeline = chain_of(self.data, self.branch, self.trust)
         if self.tokenizer is not None:
             from dew.data.text import export_tokens

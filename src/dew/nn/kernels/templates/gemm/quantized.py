@@ -9,14 +9,19 @@ import contextlib
 import contextvars
 import functools
 import math
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+from flax.typing import PrecisionLike
 
 from dew.algebra import bits
+from dew.nn.float_bits import largest_magnitude, magnitude_words
 from dew.nn.kernels import launches
 from dew.nn.kernels.templates import inline_forms, product as product_formats
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.formats import MxFp8, NvFp4Block
 
 _EPILOGUE_LAYOUT: contextvars.ContextVar[Any] = contextvars.ContextVar("gemm_epilogue_layout", default=None)
 """Active GPU accumulator register layout while tracing a compiled GEMM epilogue (`encode_tile`)."""
@@ -47,31 +52,35 @@ def epilogue_register_layout():
 
 
 def encode_tile(x: jax.Array, minifloat: bits.Minifloat) -> jax.Array:
-    """Encode fp32 tile `x` into `minifloat` codes via `bits.encode_form`: inline PTX
-    (`inline_forms.registers`) inside a compiled GPU epilogue, or `BitForm.traced` when interpreted or
-    running outside a GPU kernel (row 8547)."""
+    """Encode fp32 tile `x` into `minifloat` codes via `bits.encode_form`, each code its byte (uint8): inline
+    PTX (`inline_forms.registers`) inside a compiled GPU epilogue, or `BitForm.traced` when interpreted or
+    running outside a GPU kernel (row 8547). A launch stores a code as its byte and its caller views the
+    bytes as the minifloat (`gemm_quantized`, `minifloat_dtype`): a float8 value in an A100's kernel
+    (its codes bitcast to `float8_e4m3fn` and stored so) crashed the plugin's LLVM NVPTX code generation
+    (`GpuModuleToAssemblyPass`, SIGSEGV) where the same codes stored as bytes compile (row 14235)."""
     words = jax.lax.bitcast_convert_type(x.astype(jnp.float32), jnp.uint32)
     form = bits.encode_form(minifloat)
     layout = _EPILOGUE_LAYOUT.get() if launches.interpreting() is False else None
-    codes = (form.traced(words)[0] if layout is None
-             else inline_forms.registers(form, words, layout)[0]).astype(jnp.uint8)
-    target_dtype = _MINIFLOAT_DTYPES.get(minifloat)
-    return jax.lax.bitcast_convert_type(codes, target_dtype) if target_dtype is not None else codes
+    return (form.traced(words)[0] if layout is None
+            else inline_forms.registers(form, words, layout)[0]).astype(jnp.uint8)
 
 
 def _block_max(acc: jax.Array, block: int) -> jax.Array:
-    """Per-row maximum of `|acc|` over each `block`-column group, broadcast back to `acc.shape`: within a
-    kernel (or for a tile of no whole blocks, a launch identity's probe of a narrower one) one row reduction
-    a block (`_blocks_reduced`), elsewhere one reduction of the blocks' view."""
+    """Per-row maximum of `|acc|` over each `block`-column group, broadcast back to `acc.shape`, each
+    block's largest magnitude read on its words as every quantizer reads it (`float_bits.magnitude_words`):
+    a subnormal, an infinity and a NaN alike on every platform, in a kernel or out (train 1484's review: the
+    kernel's arm had reduced float magnitudes). Within a kernel (or for a tile of no whole blocks, a launch
+    identity's probe of a narrower one) one row reduction a block (`_blocks_reduced`), elsewhere one
+    reduction of the blocks' view (`float_bits.largest_magnitude`)."""
     rows, columns = acc.shape
-    magnitude = jnp.abs(acc)
     if _EPILOGUE_LAYOUT.get() is None and columns % block == 0:
-        return jnp.repeat(jnp.max(magnitude.reshape(rows, columns // block, block), axis=-1), block, axis=1)
+        return jnp.repeat(largest_magnitude(acc.reshape(rows, columns // block, block), -1), block, axis=1)
+    words = magnitude_words(acc)
     block_id = _block_ids(acc.shape, block)
-    peaks = jnp.zeros_like(acc)
-    for group, peak in enumerate(_blocks_reduced(magnitude, block, jnp.float32(0.0))):
+    peaks = jnp.zeros_like(words)
+    for group, peak in enumerate(_blocks_reduced(words, block, words.dtype.type(0))):
         peaks = jnp.where(block_id == group, jax.lax.broadcast_in_dim(peak, acc.shape, (0,)), peaks)
-    return peaks
+    return jax.lax.bitcast_convert_type(peaks, acc.dtype)
 
 
 def _block_ids(shape: tuple[int, ...], block: int) -> jax.Array:
@@ -120,7 +129,8 @@ def quantize_epilogue(minifloat: bits.Minifloat):
 
 def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[jax.Array, jax.Array]:
     """GEMM epilogue quantizing each 16-column block of fp32 `acc` (`[rows, cols]`, `cols % 16 == 0`) to
-    E2M1 nibbles (`uint8`) and E4M3 block scales (`float8_e4m3fn`, broadcast over each 16-column block) via
+    E2M1 nibbles and E4M3 block scales (broadcast over each 16-column block), each code its byte (uint8,
+    `encode_tile`; the caller's view `float8_e4m3fn`, `gemm_quantized`) via
     `bits.encode_form` inline PTX and IEEE division (`_divided`), bitwise matching
     `formats.NvFp4Block.quantized` at `tensor_scale` (rows 8547, 12037)."""
     from dew.nn.fake_quant import E2M1_MAX
@@ -130,45 +140,40 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
     ts = (jax.lax.broadcast_in_dim(ts_in, acc.shape, (0,)) if ts_in.ndim == 1
           else jnp.broadcast_to(ts_in, acc.shape))
     ratio = _divided(_divided(block_max, ts), float(E2M1_MAX))
-    nearest_f8 = encode_tile(ratio, bits.E4M3)
-    nearest = jax.lax.bitcast_convert_type(nearest_f8, jnp.uint8).astype(jnp.uint32)
-    scale_u32 = jnp.where(bits.scales_decoded(nearest) < ratio,
-                          jnp.minimum(nearest + jnp.uint32(1), jnp.uint32(bits.E4M3.largest)), nearest)
+    nearest = encode_tile(ratio, bits.E4M3).astype(jnp.uint32)
+    scale_u32 = bits.scales_rounded_up(nearest, ratio)
     each = bits.scales_decoded(scale_u32)
     pos = each > jnp.float32(0.0)
     safe_each = jnp.where(pos, each, jnp.float32(1.0))
     scaled = jnp.where(pos, _divided(_divided(acc, ts), safe_each), jnp.float32(0.0))
-    e2m1_codes = encode_tile(scaled, bits.E2M1)
-    scale_f8 = jax.lax.bitcast_convert_type(scale_u32.astype(jnp.uint8), jnp.float8_e4m3fn)
-    return e2m1_codes, scale_f8
+    return encode_tile(scaled, bits.E2M1), scale_u32.astype(jnp.uint8)
 
 
 def quantize_nvfp4_epilogue():
-    """GEMM epilogue returning `(e2m1_nibbles [uint8], block_scales [float8_e4m3fn])` for each 16-column
+    """GEMM epilogue returning `(e2m1_nibbles, block_scales)` (each its bytes, uint8) for each 16-column
     block at side operand `tensor_scale` via `bits.encode_form` inline PTX (rows 8547, 12037)."""
     return _nvfp4_quantize_epilogue
 
 
 def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
     """GEMM epilogue quantizing each 32-column block of fp32 `acc` (`[rows, cols]`, `cols % 32 == 0`) to
-    E4M3 codes (`float8_e4m3fn`) and OCP MX E8M0 block scales (`float8_e8m0fnu`, broadcast over each
-    32-column block) via `bits.encode_form` inline PTX, bitwise matching `formats.MxFp8.quantized` (rows
-    8547, 12037)."""
-    block_max = _block_max(acc, product_formats.MXFP8.depth)
-    biased = (jax.lax.bitcast_convert_type(block_max, jnp.uint32) >> jnp.uint32(23)) & jnp.uint32(0xFF)
-    # OCP MX rule: exponent = clip(max_exp - 8, -127, 127) -> biased E8M0 byte = clip(biased - 8, 0, 254).
-    scale_byte = jnp.where(biased > jnp.uint32(8), jnp.minimum(biased - jnp.uint32(8), jnp.uint32(254)),
-                           jnp.uint32(0))
-    # Multiply by exact normal float32 power 2^(127 - scale_byte) = bitcast((254 - scale_byte) << 23).
-    inv_scale = jax.lax.bitcast_convert_type((jnp.uint32(254) - scale_byte) << jnp.uint32(23), jnp.float32)
-    codes = encode_tile(acc * inv_scale, bits.E4M3)
-    scales = jax.lax.bitcast_convert_type(scale_byte.astype(jnp.uint8), jnp.float8_e8m0fnu)
-    return codes, scales
+    E4M3 codes and OCP MX E8M0 block scales (broadcast over each 32-column block), each its byte (uint8,
+    `encode_tile`; viewed as `float8_e4m3fn` and `float8_e8m0fnu` by `gemm_quantized`) via
+    `bits.encode_form` inline PTX, bitwise matching `formats.MxFp8.quantized` (rows 8547, 12037)."""
+    from dew.nn.kernels.formats import mxfp8_scale_bytes
+
+    # The scale's exponent and E8M0 byte from the block's largest magnitude's bits, as the quantizer takes
+    # them (`formats.mxfp8_scale_bytes`; rows 13164, 13249).
+    exponent, stored = mxfp8_scale_bytes(_block_max(acc, product_formats.MXFP8.depth))
+    # Multiply by the exact normal float32 power 2^-exponent, set in its exponent bits.
+    inv_scale = jax.lax.bitcast_convert_type((127 - exponent).astype(jnp.uint32) << jnp.uint32(23),
+                                             jnp.float32)
+    return encode_tile(acc * inv_scale, bits.E4M3), stored.astype(jnp.uint8)
 
 
 def quantize_mxfp8_epilogue():
-    """GEMM epilogue returning `(e4m3_codes [float8_e4m3fn], e8m0_scales [float8_e8m0fnu])` for each
-    32-column block via `bits.encode_form` inline PTX (rows 8547, 12037)."""
+    """GEMM epilogue returning `(e4m3_codes, e8m0_scales)` (each its bytes, uint8) for each 32-column block
+    via `bits.encode_form` inline PTX (rows 8547, 12037)."""
     return _mxfp8_quantize_epilogue
 
 
@@ -239,10 +244,34 @@ def _read_in_fp32(out_dtype) -> None:
 def _activated(acc: jax.Array, sides: tuple, activation, out_dtype) -> tuple[jax.Array, jax.Array]:
     """A quantizing epilogue's product rounded to `out_dtype`, and its next product's rows in fp32:
     `activation` of the side tiles and the rounded product, rounded to `out_dtype` again (the rounded product
-    itself where none), as a separate pass forms them from the stored products."""
+    itself where none), as a separate pass forms them from the stored products, its traced arithmetic rounded
+    step by step (`_rounding_as_traced`)."""
     rounded = acc.astype(out_dtype)
-    next_rows = rounded if activation is None else activation(*sides, rounded).astype(out_dtype)
+    if activation is None:
+        return rounded, rounded.astype(jnp.float32)
+    with _rounding_as_traced():
+        next_rows = activation(*sides, rounded).astype(out_dtype)
     return rounded, next_rows.astype(jnp.float32)
+
+
+def _rounding_as_traced():
+    """In a compiled GPU epilogue, a block whose traced float adds, subtracts and multiplies each round on
+    their own, as the traced program rounds them: the no-contract mark
+    (`jax.extend.backend.no_contract_attribute`, `set_xla_metadata`, a jitted call's key holding it), under
+    which Mosaic GPU lowers them without its `contract` flag, so neither LLVM nor ptxas fuses a product into
+    the add that reads it. Its arithmetic otherwise contracts, and gelu's `x + 0.044715 * x ** 3` ran as one
+    `fma.rn.bf16x2`, a rounding fewer: an NVFP4 chain's codes left the projections apart's (row 15029: c23's
+    28 codes, on an emulated B200). A power's own multiplies (`square`, `integer_pow`) are Mosaic's lowering
+    of it, unmarked, its parenthesization its own past a cube; the add reading it rounds on its own all the
+    same. Interpreted, or out of a kernel, nothing marked. The epilogue's forward alone, which no derivative
+    reads (a chain's is declared, `projections._recipe_chain`)."""
+    from jax.experimental.xla_metadata import set_xla_metadata
+    from jax.extend.backend import no_contract_attribute
+
+    name = no_contract_attribute()
+    if launches.interpreting() is not False or name is None:
+        return contextlib.nullcontext()
+    return set_xla_metadata(**{name: True})
 
 
 class Form(NamedTuple):
@@ -487,6 +516,18 @@ def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, dense: bool
     return typed, forms
 
 
+def output_bytes(dtypes: tuple, out_forms) -> float:
+    """`stored_bytes` of a call's outputs' `dtypes` under the forms it names (`forms_of` its `out_forms`)."""
+    return stored_bytes(dtypes, forms_of(out_forms, tuple(jnp.dtype(dtype) for dtype in dtypes)))
+
+
+def stored_bytes(dtypes: tuple, forms: tuple) -> float:
+    """The bytes a call's outputs store an element of its output: each dtype's over its form's divisor
+    (a packed output's two codes a byte, a reduced one's a value a block), none where a form is None."""
+    return sum(jnp.dtype(dtype).itemsize / (1 if form is None else form.divisor)
+               for dtype, form in zip(dtypes, forms or (None,) * len(dtypes), strict=True))
+
+
 def stored_all(outs, forms: tuple):
     """A call's outputs each as its form stores it (`stored`), the outputs as they are where none states
     one: a several-output call's alone (`forms_of`)."""
@@ -502,3 +543,59 @@ def declared_all(dtypes: tuple, forms: tuple, splits: int, tile, rows: int, colu
         raise ValueError("an output a form reduces is a call's of no depth split")
     return tuple(tile(dtype) if form is None else declared(dtype, form, rows, columns)
                  for dtype, form in zip(dtypes, forms, strict=True))
+
+
+def gemm_quantized(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None, *,
+                   minifloat: bits.Minifloat | type[MxFp8] | type[NvFp4Block] = bits.E4M3,
+                   tensor_scale: jax.Array | float | None = None,
+                   transpose_rhs: bool = False, precision: PrecisionLike = None,
+                   interpret_on_cpu: bool = False) -> tuple[jax.Array, jax.Array] | MxFp8 | NvFp4Block:
+    """GEMM whose epilogue quantizes fp32 accumulators directly to FP8 `(codes, scale)` (`bits.E4M3`/
+    `bits.E5M2`, dividing by `tensor_scale` on encode so `codes * scale ≈ acc`), block-scaled MXFP8
+    (`formats.MxFp8`, bitwise matching `MxFp8.quantized`), or block-scaled NVFP4 (`bits.E2M1` /
+    `formats.NvFp4Block`, bitwise matching `NvFp4Block.quantized` at `tensor_scale`; rows 8547, 12037,
+    12160)."""
+    from dew.nn.kernels.formats import MxFp8, NvFp4Block
+    from dew.nn.kernels.gemm import gemm
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    width = rhs.shape[-2] if transpose_rhs else rhs.shape[-1]
+    # Each launch stores its codes and scales as their bytes (`encode_tile`, row 14235), viewed as their
+    # float8 dtypes past it: a bitcast, no pass over them.
+    if minifloat in (bits.E4M3, bits.E5M2):
+        assert isinstance(minifloat, bits.Minifloat)
+        ts = jnp.asarray(1.0 if tensor_scale is None else tensor_scale, jnp.float32)
+        sides = (() if tensor_scale is None else (Side(jnp.broadcast_to(ts, (lhs.shape[0],)), ('rows',)),))
+        out = gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs,
+                   epilogue=Hook(quantize_epilogue(minifloat), sides),
+                   out_dtype=jnp.uint8, precision=precision, interpret_on_cpu=interpret_on_cpu)
+        assert isinstance(out, jax.Array)
+        return jax.lax.bitcast_convert_type(out, minifloat_dtype(minifloat)), ts
+    if minifloat is MxFp8:
+        if width % product_formats.MXFP8.depth != 0:
+            raise ValueError(f"gemm_quantized(MxFp8) requires width divisible by "
+                             f"{product_formats.MXFP8.depth}, got {width}")
+        out = gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs,
+                   epilogue=Hook(quantize_mxfp8_epilogue()), out_dtype=jnp.uint8,
+                   out_dtypes=(jnp.uint8, jnp.uint8), precision=precision, interpret_on_cpu=interpret_on_cpu)
+        assert isinstance(out, tuple)
+        codes, block_scales = out
+        return MxFp8(jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn),
+                     jax.lax.bitcast_convert_type(block_scales[..., ::32], jnp.float8_e8m0fnu))
+    if minifloat == bits.E2M1 or minifloat is NvFp4Block:
+        if width % product_formats.NVFP4.depth != 0:
+            raise ValueError(
+                f"gemm_quantized(NvFp4Block) requires width divisible by {product_formats.NVFP4.depth}, "
+                f"got {width}")
+        # The one boundary every given scale passes, as `NvFp4Block.quantized`'s does.
+        ts = bits.nvfp4_given_scale(1.0 if tensor_scale is None else tensor_scale)
+        out = gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs,
+                   epilogue=Hook(quantize_nvfp4_epilogue(),
+                                 (Side(jnp.broadcast_to(ts, (lhs.shape[0],)), ('rows',)),)),
+                   out_dtype=jnp.uint8, out_dtypes=(jnp.uint8, jnp.uint8),
+                   precision=precision, interpret_on_cpu=interpret_on_cpu)
+        assert isinstance(out, tuple)
+        nibbles, block_scales = out
+        return NvFp4Block.encoded(
+            nibbles, jax.lax.bitcast_convert_type(block_scales[..., ::16], jnp.float8_e4m3fn), ts)
+    raise ValueError(f"gemm_quantized supports E4M3, E5M2, E2M1, MxFp8, or NvFp4Block, got {minifloat}")

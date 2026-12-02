@@ -2,6 +2,7 @@
 `tests/test_algebra_fusion.py` so each file prepares well under the GPU tier's train bound (row 12643):
 plain-program attention, norms, SwiGLU recognition, barrier refusals, and unwritten-region reporting."""
 
+import contextlib
 import functools
 
 import jax
@@ -58,6 +59,75 @@ def test_a_region_whose_call_makes_other_types_is_reported_refused():
     assert spliced is closed.jaxpr and refused
     # Each reported as its call took it, its site the kernel's own dispatch's, not the report's (row 10856).
     assert all(route.site.split(":")[0] != fusion.__name__ for route in refused)
+
+
+def test_a_bodys_recognition_is_its_families_own():
+    """A body's recognition (`recognize.recognized`) and each region's choice in it are held by the family
+    asked: a norm's body asked for the norms' families writes the norm, and asked again for a family of the
+    same anchor naming the same candidates, none of whose calls takes a kernel, writes none, where a
+    recognition held by the families' anchors, or a region's choice held by its structure and candidates
+    alone, returned the norm's to it."""
+    from dew.algebra import fusion, recognize
+
+    closed = jax.make_jaxpr(_norm_of)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
+                                      jax.ShapeDtypeStruct((256,), jnp.bfloat16))
+    index = fusion.Index(closed)
+    (norms, *others) = recognize.NORMS
+
+    def untaken(index, place):
+        return (candidate._replace(taken=lambda: False) for candidate in norms.candidates(index, place))
+
+    with generation.assumed("sm90"):
+        assert recognize.recognized(closed, index, recognize.NORMS)
+        assert recognize.recognized(closed, index, (recognize.Family(norms.anchor, untaken), *others)) == []
+
+
+def test_recognition_finds_a_norm_beside_an_unrelated_constant_holding_call():
+    from dew.algebra import fusion, recognize
+
+    captured = jnp.arange(11, dtype=jnp.float32)
+
+    @jax.jit
+    def unrelated(y):
+        return captured + y
+
+    def step(x, weight, y):
+        return _norm_of(x, weight), unrelated(y)
+
+    body = jax.make_jaxpr(step)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
+                                jax.ShapeDtypeStruct((256,), jnp.bfloat16),
+                                jax.ShapeDtypeStruct((11,), jnp.float32))
+    with generation.assumed("sm90"):
+        (norm,) = recognize.recognized(body, fusion.Index(body), recognize.NORMS)
+    assert norm.outputs == (body.outvars[0],)
+
+
+def test_a_candidate_its_training_probe_refuses_hides_no_later_equal_one():
+    """A region's candidates are each weighed (`recognize.recognized`): the first, equal to a norm's region as
+    written but refused by its training probe, leaves the region to a later one equal to it only after
+    saturation (its row negated twice), which is written, where the joint check took the first equal one
+    alone and wrote none (row 14103)."""
+    from dew.algebra import fusion, recognize
+
+    closed = jax.make_jaxpr(_norm_of)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
+                                      jax.ShapeDtypeStruct((256,), jnp.bfloat16))
+    index = fusion.Index(closed)
+    (norms, *_) = recognize.NORMS
+
+    def negated_twice(rows, weight, implementation="xla"):
+        del implementation
+        widened = jnp.negative(jnp.negative(rows.astype(jnp.float32)))
+        return (widened * jax.lax.rsqrt(jnp.mean(widened * widened, axis=-1, keepdims=True) + 1e-6)
+                * weight).astype(rows.dtype)
+
+    def refused_then_equal(index, place):
+        first = next(iter(norms.candidates(index, place)))
+        yield first._replace(training_ok=lambda: False)
+        yield first._replace(declared=functools.partial(negated_twice, implementation="xla"))
+
+    family = recognize.Family(norms.anchor, refused_then_equal)
+    with generation.assumed("sm90"):
+        assert len(recognize.recognized(closed, index, (family,))) == 1
 
 
 def test_an_unwritten_regions_route_to_xla_is_reported_as_it_ran():
@@ -147,6 +217,7 @@ def test_a_plain_programs_attention_runs_dews_kernel_through_dew_jit(spelling):
     attend, key_heads, causal = SPELLINGS[spelling]
     shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((2, 128, key_heads, 64), jnp.bfloat16),) * 2)
+    recognized = dew.jit(attend)
 
     def own(q, k, v):
         return scaled_dot_product_attention(q, k, v, scale_logits=True, causal=causal)
@@ -155,14 +226,14 @@ def test_a_plain_programs_attention_runs_dews_kernel_through_dew_jit(spelling):
         assert not _routes("attention", lambda: jax.jit(attend).trace(*shapes))
         expected = {kernel for kernel in _routes("attention", lambda: jax.jit(own).trace(*shapes))
                     if kernel not in KEPT}
-        assert expected and set(_routes("attention", lambda: dew.jit(attend).trace(*shapes))) == expected
+        assert expected and set(_routes("attention", lambda: recognized.trace(*shapes))) == expected
         with generation.chosen(attention="template"):
-            assert "template" in _routes("attention", lambda: dew.jit(attend).trace(*shapes))
-    draw = normal_drawn(37, (2, 64, 4, 32), (2, 64, key_heads, 32), (2, 64, key_heads, 32), (2, 64, 4, 32),
-                        dtype=jnp.bfloat16)
+            assert "template" in _routes("attention", lambda: recognized.trace(*shapes))
+    q = (1, 16, 4, 32)
+    kv = (1, 16, key_heads, 32)
+    draw = normal_drawn(37, q, kv, kv, q, dtype=jnp.bfloat16)
     with generation.chosen(attention="template"):
-        attention_on_par(dew.jit(attend), attend, draw, f"dew.jit {spelling}",
-                         keep=kept(64, 64, causal=causal))
+        attention_on_par(recognized, attend, draw, f"dew.jit {spelling}", keep=kept(16, 16, causal=causal))
 
 
 def input_mask(q, k):
@@ -245,42 +316,52 @@ program, Dew's call and the oracle's keep set read."""
 FORMS = {
     "a mask of its inputs": (
         lambda q, k, v: jax.nn.dot_product_attention(q, k, v, mask=input_mask(q, k), implementation="xla"),
-        lambda q, k, v: {"mask": input_mask(q, k), "mask_fill": JAX_FILL}, jax_nn_written(mask=input_mask)),
+        lambda q, k, v: {"mask": input_mask(q, k), "mask_fill": JAX_FILL}, jax_nn_written(mask=input_mask),
+        frozenset()),
     "a mask of its inputs filled with -inf": (
         masked_attention(keyed_mask), lambda q, k, v: {"mask": keyed_mask(q, k), "mask_fill": -jnp.inf},
-        masked_attention(keyed_mask)),
+        masked_attention(keyed_mask), frozenset()),
     "a bias of its inputs": (
         lambda q, k, v: jax.nn.dot_product_attention(q, k, v, bias=input_bias(q, k), implementation="xla"),
-        lambda q, k, v: {"bias": input_bias(q, k)}, jax_nn_written(bias=input_bias)),
+        lambda q, k, v: {"bias": input_bias(q, k)}, jax_nn_written(bias=input_bias),
+        frozenset({"template", "inference"})),
     "twice the default scale": (
         lambda q, k, v: jax.nn.dot_product_attention(q, k, v, scale=2 * q.shape[-1] ** -0.5,
                                                      implementation="xla"),
-        None, jax_nn_written(scale=2)),
+        None, jax_nn_written(scale=2), frozenset()),
     "a causal window": (
         lambda q, k, v: jax.nn.dot_product_attention(q, k, v, is_causal=True,
                                                      local_window_size=(WINDOW - 1, 0), implementation="xla"),
         lambda q, k, v: {"causal": True, "sliding_window": WINDOW, "mask_fill": JAX_FILL},
-        jax_nn_written(causal=True, window=WINDOW - 1)),
+        jax_nn_written(causal=True, window=WINDOW - 1), None),
     "a softcap": (softcapped_attention,
                   lambda q, k, v: {"causal": True, "softcap": SOFTCAP, "mask_fill": -jnp.inf},
-                  softcapped_attention),
+                  softcapped_attention, None),
 }
 """Each plain program's attention under a form beside the default scale and a causal mask, the arguments
 Dew's own attention takes for it, its fill the program's (None where no call of Dew's computes it: a scale
-other than the default is another constant, which the compile point keeps as written), and the program
-whose run on float64 operands is its truth: itself where it is written at its operands' width, jax.nn's
-written out (`jax_nn_written`) where it is jax.nn's. The masks leave rows partly masked (a window,
-causality, -inf's mask) and wholly masked (jax.nn's mask, uniform rows under its finite fill); a row -inf
-masks wholly is NaN, as written, which check 1 does not compare."""
+other than the default is another constant, which the compile point keeps as written), the program whose
+run on float64 operands is its truth (itself where it is written at its operands' width, jax.nn's written
+out, `jax_nn_written`, where it is jax.nn's), and the kernels of Dew's own (none of `recognize.KEPT`) that
+read each row of the form's call as its program does, None where every one does. The masks leave rows
+partly masked (a window, causality, -inf's mask) and wholly masked (jax.nn's mask, uniform rows under its
+finite fill); a row -inf masks wholly is NaN, as written, which check 1 does not compare. A mask of the
+inputs can hide a row wholly: the program reads it as its fill makes it (jax.nn's finite fill, its values'
+mean; -inf, NaN), the template's masked walk, FlashAttention and cuDNN zero. A bias of the inputs can put
+-inf on a row's every key, NaN as written: the template reads it NaN (row 14116), and so the inference
+route, its forward the template's and its derivatives xla's softmax op for op; FlashAttention and cuDNN
+zero. A causal window or causality over as many queries as keys hides no row, every key a row sees a finite
+logit."""
 
 
 @pytest.mark.parametrize("form", list(FORMS))
 def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_call_takes(form):
     """A plain program's attention under a mask (filled as jax.nn fills it, or with -inf) or a bias it draws
     from its inputs, a causal window or a softcap, compiled through `dew.jit` on an H100, runs the kernel
-    Dew's own attention call under those arguments routes to (none where that is XLA's), and under a scale
-    no call of Dew's takes runs as written, XLA's; on this host, under the template, its output and
-    gradients on par with the program as written (check 1)."""
+    Dew's own attention call under those arguments routes to where that reads each row as the program does
+    (`FORMS`' keepers; none where it is XLA's or reads a row of no mass otherwise), and under a scale no
+    call of Dew's takes runs as written, XLA's; on this host, under the template, its output and gradients on
+    par with the program as written (check 1)."""
     from attention_oracle import attention_on_par, kept
     from contract_support import normal_drawn
 
@@ -288,8 +369,9 @@ def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_cal
     from dew.algebra.recognize import KEPT
     from dew.nn.attention import scaled_dot_product_attention
 
-    attend, arguments, exact = FORMS[form]
+    attend, arguments, exact, keepers = FORMS[form]
     shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),) * 3
+    recognized = dew.jit(attend)
 
     def own(q, k, v):
         return scaled_dot_product_attention(q, k, v, scale_logits=True, **arguments(q, k, v))
@@ -297,9 +379,10 @@ def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_cal
     with generation.assumed("sm90"):
         assert not _routes("attention", lambda: jax.jit(attend).trace(*shapes))
         expected = [] if arguments is None else [kernel for kernel in _routes(
-            "attention", lambda: jax.jit(own).trace(*shapes)) if kernel not in KEPT]
-        assert set(_routes("attention", lambda: dew.jit(attend).trace(*shapes))) == set(expected)
-    drawn = (2, 64, 4, 32)
+            "attention", lambda: jax.jit(own).trace(*shapes))
+            if kernel not in KEPT and (keepers is None or kernel in keepers)]
+        assert set(_routes("attention", lambda: recognized.trace(*shapes))) == set(expected)
+    drawn = (1, 32 if form == "a causal window" else 16, 1, 32)
     draw = normal_drawn(41, *(drawn,) * 4, dtype=jnp.bfloat16)
     # The draw's rows by its declared shape, no draw computed: a GPU tier part's prepare computes nothing on
     # its compile-only device (bible §8).
@@ -314,7 +397,241 @@ def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_cal
     else:
         oracle = {"truth": lambda *x: exact(*(a.astype(jnp.float64) for a in x))}
     with generation.chosen(attention="template"):
-        attention_on_par(dew.jit(attend), attend, draw, f"dew.jit {form}", **oracle)
+        attention_on_par(recognized, attend, draw, f"dew.jit {form}", **oracle)
+
+def massless_bias(q, k):
+    """`input_bias` with its first query's row -inf at every key: an unmasked row of no mass."""
+    return input_bias(q, k).at[:, :, 0, :].set(-jnp.inf)
+
+
+def biased_without_mass(q, k, v):
+    """jax.nn's attention under `massless_bias`, unmasked: its first query's rows read NaN, as written."""
+    return jax.nn.dot_product_attention(q, k, v, bias=massless_bias(q, k), implementation="xla")
+
+
+def test_a_plain_programs_row_of_no_mass_reads_as_written_under_the_pass():
+    """A plain program's attention whose bias is -inf on every key of a row, unmasked (`biased_without_mass`):
+    on an H100 whose call names the template, which reads such a row NaN as the program does (row 14116),
+    `dew.jit` writes it as Dew's call, and on this host computes NaN exactly where the program does."""
+    from contract_support import normal_drawn
+
+    import dew
+
+    shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),) * 3
+    with generation.assumed("sm90"), generation.chosen(attention="template"):
+        assert "template" in _routes("attention", lambda: dew.jit(biased_without_mass).trace(*shapes))
+    q, k, v = normal_drawn(43, *((2, 64, 4, 32),) * 3, dtype=jnp.bfloat16)(0)
+    written = np.isnan(np.asarray(biased_without_mass(q, k, v), np.float32))
+    with generation.chosen(attention="template"):
+        rewritten = np.isnan(np.asarray(dew.jit(biased_without_mass)(q, k, v), np.float32))
+    assert written[:, 0].all() and not written[:, 1:].any()
+    np.testing.assert_array_equal(rewritten, written)
+
+
+def windowed_without_fill(q, k, v):
+    """A causal window of WINDOW keys written out over the queries and keys as they come (each query `i` the
+    keys `i - WINDOW < j <= i`), its hidden logits -inf: a row its window passes every key of NaN, as
+    written."""
+    logits = jnp.einsum("bqhd,bkhd->bhqk", q, k, preferred_element_type=_wide(q)) * q.shape[-1] ** -0.5
+    rows, keys = jnp.arange(q.shape[1])[:, None], jnp.arange(k.shape[1])[None, :]
+    weights = jax.nn.softmax(jnp.where((keys <= rows) & (rows < keys + WINDOW), logits, -jnp.inf),
+                             axis=-1).astype(v.dtype)
+    return jnp.einsum("bhqk,bkhd->bqhd", weights, v)
+
+
+@pytest.mark.parametrize(("queries", "taken"), [(65, True), (79, True), (80, False), (96, False)])
+def test_a_window_over_more_queries_than_keys_runs_the_template_where_every_row_sees_a_key(queries, taken):
+    """`windowed_without_fill` over 64 keys, traced with a compile-only H100 the default device (a prepare's
+    trace, where no array can be placed) and the template named: up to 79 queries (the last, 78, seeing keys
+    63 and none past) take the template, and on this host its output and gradients are on par with the
+    program as written (check 1, the keys each query keeps); from 80, whose rows past 78 see no key and read
+    NaN as written where the template's read zero, they run as written, NaN exactly where the program is."""
+    from attention_oracle import attention_on_par, kept
+    from contract_support import normal_drawn
+
+    import dew
+
+    keys, width = 64, 32
+    q_shape, kv_shape = (1, queries, 1, width), (1, keys, 1, width)
+    shapes = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in (q_shape, kv_shape, kv_shape))
+    recognized = dew.jit(windowed_without_fill)
+    (gpu,) = generation.compile_only_gpus("sm90", 1)
+    with jax.default_device(gpu), generation.chosen(attention="template"):
+        routes = _routes("attention", lambda: recognized.trace(*shapes))
+    assert ("template" in routes) == taken
+    if taken:
+        draw = normal_drawn(47, q_shape, kv_shape, kv_shape, q_shape, dtype=jnp.bfloat16)
+        with generation.chosen(attention="template"):
+            attention_on_par(recognized, windowed_without_fill, draw,
+                             f"dew.jit {queries} queries' window", keep=kept(queries, keys, causal=True,
+                                                                              sliding_window=WINDOW))
+        return
+    q, k, v = normal_drawn(47, q_shape, kv_shape, kv_shape, dtype=jnp.bfloat16)(0)
+    written = np.isnan(np.asarray(windowed_without_fill(q, k, v), np.float32))
+    with generation.chosen(attention="template"):
+        rewritten = np.isnan(np.asarray(recognized(q, k, v), np.float32))
+    assert written[:, keys + WINDOW - 1:].all() and not written[:, :keys + WINDOW - 1].any()
+    np.testing.assert_array_equal(rewritten, written)
+
+
+def test_the_rows_a_window_reaches_are_those_whose_window_holds_a_key():
+    """`attention_masks.reaching_rows`, the number of leading query rows that see a key under a causal window
+    (recognition's reach, a number), against `visibility.visible`'s every query-key pair: the rows it counts
+    are exactly those whose causal window holds a key, None exactly where every row's does, at windows
+    shorter and longer than the keys (a NumPy one at int32's largest, which the keys' count plus wraps in its
+    own width) and queries before, at and past the keys' end; and `visible_rows`, the rows of a call without
+    a mask, says the same."""
+    from dew.nn.attention_masks import reaching_rows, visible_rows
+    from dew.nn.visibility import visible
+
+    for keys in (1, 5, 64):
+        for window in (None, 1, 3, 16, 100, np.int32(2**31 - 1)):
+            for queries in (1, keys, keys + 2, keys + 120):
+                truth = np.asarray(visible(np.arange(queries)[:, None], np.arange(keys)[None], causal=True,
+                                           window=window)).any(-1)
+                reaching = reaching_rows(keys, window)
+                counted = np.ones(queries, bool) if reaching is None else np.arange(queries) < reaching
+                np.testing.assert_array_equal(counted, truth)
+                assert (reaching is None) == (window is None)
+                rows = visible_rows(queries, keys, causal=True, sliding_window=window)
+                np.testing.assert_array_equal(
+                    np.ones(queries, bool) if rows is None else np.asarray(rows)[0, :, 0, 0], truth)
+
+
+def _kernels_taken(trace) -> list[str]:
+    """The attention kernels `trace()` writes calls of: its routes', or the GPU's this host refuses to write
+    (`Unlowerable`); none where the program runs as written."""
+    from dew.nn.kernels.selection import Unlowerable
+
+    try:
+        return _routes("attention", trace)
+    except Unlowerable as unlowered:
+        return [unlowered.kernel]
+
+
+@pytest.mark.parametrize(("form", "queries"), [("unmasked", 64), ("a causal window", 72)])
+def test_a_plain_programs_attention_differentiated_forward_takes_no_reverse_only_kernel(form, queries):
+    """`jax.jvp` of one retained `dew.jit(program)` over 64 keys, traced for any H100 whose call names cuDNN
+    (`generation.assumed`'s portable target, where cuDNN does not lower), which defines its reverse-mode
+    derivative alone (`attention_kernels.reverse_only`): the program is rewritten as it traces, a forward-mode
+    derivative taken past it, so cuDNN takes no call of it and its JVP traces as the program's as written does
+    (train 1515's P8-F1; 72 queries over a causal window the rectangular case), before and after the same jit
+    is traced under `forward_mode_attention`, where Dew's call supplies cuDNN's JVP and takes it, and at its
+    compile point (`trace`), past which nothing differentiates; and of a `dew.jit` around a `jax.jit` of the
+    program its own compile point's program shares, after that compile point."""
+    import dew
+    from dew.nn.attention import forward_mode_attention
+
+    program = unbiased if form == "unmasked" else FORMS[form][0]
+    shapes = (jax.ShapeDtypeStruct((2, queries, 4, 64), jnp.bfloat16),
+              *(jax.ShapeDtypeStruct((2, 64, 4, 64), jnp.bfloat16),) * 2)
+
+    def forward_of(jitted):
+        def traced():
+            return jax.make_jaxpr(lambda q, k, v: jax.jvp(jitted, (q, k, v), (q, k, v)))(*shapes)
+        return traced
+
+    with generation.assumed("sm90", portable=True), generation.chosen(attention="cudnn"):
+        held = dew.jit(program)
+        taken = [_kernels_taken(forward_of(held))]
+        with forward_mode_attention():
+            taken.append(_kernels_taken(forward_of(held)))
+        taken += [_kernels_taken(forward_of(held)), _kernels_taken(lambda: held.trace(*shapes)),
+                  _kernels_taken(forward_of(held))]
+        inner = jax.jit(program)
+        shared = dew.jit(lambda q, k, v: inner(q, k, v))
+        taken += [_kernels_taken(lambda: shared.trace(*shapes)), _kernels_taken(forward_of(shared))]
+    assert taken == [[], ["cudnn"], [], ["cudnn"], [], ["cudnn"], []]
+
+
+def a_plain_programs_forward_mode_attention_on_cudnn_is_on_par() -> None:
+    """On this GPU, its calls naming cuDNN: `jax.jvp` of a retained `dew.jit(unbiased)` in both orders, and of
+    a `dew.jit` around a `jax.jit(unbiased)` whose compile point's program ran first, outside
+    `forward_mode_attention` (the program as written, cuDNN taking none of it) and inside it (cuDNN's value,
+    the reference's JVP): its primal and tangent on par with the written program's JVP (check 1; train 1515's
+    P8-F1, cuDNN loading on no CPU host)."""
+    from contract_support import normal_drawn
+    from reference_error import assert_as_exact
+
+    import dew
+    from dew.nn.attention import forward_mode_attention
+    from dew.parity import FEWEST_SEEDS
+
+    draw = normal_drawn(1515, *((2, 64, 4, 64),) * 6, dtype=jnp.bfloat16)
+
+    def written(q, k, v, dq, dk, dv):
+        return jax.jvp(unbiased, (q, k, v), (dq, dk, dv))
+
+    def truth(*arrays):
+        # jax.nn's softmax runs in float32 whatever its operands': the function written out at float64.
+        wide = [array.astype(jnp.float64) for array in arrays]
+        return jax.jvp(jax_nn_written(), tuple(wide[:3]), tuple(wide[3:]))
+
+    inner = jax.jit(unbiased)
+    shared = dew.jit(lambda q, k, v: inner(q, k, v))
+    with generation.chosen(attention="cudnn"):
+        shared(*draw(0)[:3])
+        for case, held, orders in (("outside then in", dew.jit(unbiased), (False, True)),
+                                   ("in then outside", dew.jit(unbiased), (True, False)),
+                                   ("shared inner jit", shared, (False, True))):
+            def run(q, k, v, dq, dk, dv, held=held):
+                return jax.jvp(held, (q, k, v), (dq, dk, dv))
+
+            for supplied in orders:
+                with forward_mode_attention() if supplied else contextlib.nullcontext():
+                    routes = _routes("attention", lambda run=run: jax.jit(run).trace(*draw(0)))
+                    assert ("cudnn" in routes) == supplied, routes
+                    assert_as_exact(
+                        jax.jit(run), written, draw,
+                        f"dew.jit's jvp ({case}) {'in' if supplied else 'outside'} forward mode",
+                        seeds=FEWEST_SEEDS, truth_fn=truth)
+
+
+def unbiased(q, k, v):
+    """jax.nn's attention, unmasked and unbiased: no row of no mass on any route."""
+    return jax.nn.dot_product_attention(q, k, v, implementation="xla")
+
+
+def test_a_plain_programs_attention_compiled_for_cudnn_is_written_where_cudnn_keeps_its_rows():
+    """Plain programs traced for any H100 whose call names cuDNN (`generation.assumed`'s portable target, on
+    which cuDNN does not lower, whatever library this host holds), on this host: `biased_without_mass`, whose
+    row of no mass cuDNN reads 0 where the program reads NaN, is left as written, XLA's
+    (`attention_kernels.keeps_reference_rows`), where probing its kernel refused the whole compile; and
+    `unbiased`, whose rows cuDNN reads as the program does, is written as Dew's call, whose compile here
+    refuses as the GPU's own cuDNN program (`Unlowerable`, row 4616)."""
+    import dew
+    from dew.nn.kernels.selection import Unlowerable
+
+    shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),) * 3
+    with generation.assumed("sm90", portable=True), generation.chosen(attention="cudnn"):
+        assert not _routes("attention", lambda: dew.jit(biased_without_mass).trace(*shapes))
+        with pytest.raises(Unlowerable):
+            dew.jit(unbiased).trace(*shapes)
+
+
+def a_plain_programs_row_of_no_mass_is_left_off_cudnn() -> None:
+    """On this GPU, `biased_without_mass` under a call naming cuDNN: Dew's own biased call takes cuDNN, whose
+    row of no mass reads a number where the program reads NaN, and `dew.jit` leaves the program as written
+    (`attention_kernels.keeps_reference_rows`), NaN exactly where it is (row 14116;
+    tests/test_gpu_attention.py's fused routes' cell, cuDNN loading on no CPU host)."""
+    from contract_support import normal_drawn
+
+    import dew
+    from dew.nn.attention import scaled_dot_product_attention
+
+    def own(q, k, v):
+        return scaled_dot_product_attention(q, k, v, scale_logits=True, bias=massless_bias(q, k))
+
+    q, k, v = normal_drawn(43, *((2, 64, 4, 32),) * 3, dtype=jnp.bfloat16)(0)
+    written = np.isnan(np.asarray(biased_without_mass(q, k, v), np.float32))
+    with generation.chosen(attention="cudnn"):
+        assert "cudnn" in _routes("attention", lambda: jax.jit(own).trace(q, k, v))
+        on_cudnn = np.asarray(jax.jit(own)(q, k, v), np.float32)
+        assert not _routes("attention", lambda: dew.jit(biased_without_mass).trace(q, k, v))
+        kept = np.isnan(np.asarray(dew.jit(biased_without_mass)(q, k, v), np.float32))
+    assert np.isfinite(on_cudnn[:, 0]).all() and written[:, 0].all()
+    np.testing.assert_array_equal(kept, written)
+
 
 def written_out(*, fill=-jnp.inf, logits_cast=None, initial=-jnp.inf, other_rows=False, sum_cast=None,
                 root=None):
@@ -1035,6 +1352,8 @@ def test_outer_containers_never_anchor_recognition_and_swiglu_stays_inside_eleme
         assert list(recognize._swiglus(outer_index, place)) == []
         assert list(recognize._norms(outer_index, place)) == []
         assert list(recognize._attentions(outer_index, place)) == []
+    with generation.assumed("sm90"):
+        assert not recognize.recognized(closed.jaxpr, outer_index, recognize.NORMS)
 
     # Even directly around `pjit[layer]`, outer `_swiglus`/`_norms` emit 0 candidates (container holds dot).
     closed_call = jax.make_jaxpr(layer)(*shapes)
@@ -1165,6 +1484,13 @@ def _recurrence_rewritten(fn, *operands):
     return tuple(built(*operands))
 
 
+@functools.cache
+def recurrence_programs(fn):
+    import dew
+
+    return dew.jit(fn), jax.jit(fn), jax.jit(functools.partial(_recurrence_rewritten, fn))
+
+
 @pytest.mark.parametrize("case", ["natural", "grouped_scaled"])
 def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_jit(case):
     """A plain-JAX `jax.lax.scan` gated delta rule compiled through `dew.jit` on an assumed H100 lowers to
@@ -1173,7 +1499,6 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
     chunked call bit-for-bit, and its rewritten portable math holds check 1 against the plain scan."""
     from reference_error import assert_as_exact
 
-    import dew
     from dew.algebra.recognize import KEPT
     from dew.nn.kernels import recurrence, recurrence_chunk
 
@@ -1201,12 +1526,13 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
                 value=jnp.swapaxes(v_in, 0, 1), log_decay=jnp.swapaxes(neg_g, 0, 1),
                 beta=jnp.swapaxes(b_n, 0, 1)), dtype=jnp.bfloat16)
         return final, jnp.swapaxes(out, 0, 1)
+    recognized, written, portable = recurrence_programs(fn)
+    own = jax.jit(own)
     with generation.assumed("sm90"):
-        assert not _routes("gated_delta_rule", lambda: jax.jit(fn).trace(*shapes))
+        assert not _routes("gated_delta_rule", lambda: written.trace(*shapes))
         expected = {kernel for kernel in _routes(
-            "gated_delta_rule", lambda: jax.jit(own).trace(state_s, q_s, k_s, v_s, g_s, b_s))
-            if kernel not in KEPT}
-        assert expected and set(_routes("gated_delta_rule", lambda: dew.jit(fn).trace(*shapes))) == expected
+            "gated_delta_rule", lambda: own.trace(state_s, q_s, k_s, v_s, g_s, b_s)) if kernel not in KEPT}
+        assert expected and set(_routes("gated_delta_rule", lambda: recognized.trace(*shapes))) == expected
 
     def draw(seed: int):
         rng = np.random.default_rng(101 + seed)
@@ -1223,8 +1549,8 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
     own_sample = sample if case == "natural" else (sample[0], sample[3], sample[5], sample[2], sample[1],
                                                    sample[4])
     with generation.chosen(gated_delta_rule="mosaic_gpu"):
-        got_final, got_out = dew.jit(fn)(*sample)
-        ref_final, ref_out = jax.jit(own)(*own_sample)
+        got_final, got_out = recognized(*sample)
+        ref_final, ref_out = own(*own_sample)
     np.testing.assert_array_equal(np.asarray(got_final), np.asarray(ref_final))
     np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
 
@@ -1234,7 +1560,7 @@ def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_ji
         state, g, v, q, beta, k = args
         return _gdn_scan_f64_truth(state, q, k, v, g, beta, scale=scale, softplus=True)
 
-    assert_as_exact(jax.jit(functools.partial(_recurrence_rewritten, fn)), jax.jit(fn), draw,
+    assert_as_exact(portable, written, draw,
                     f"dew.jit gated delta scan ({case})", seeds=8, truth_fn=truth)
 
 
@@ -1244,8 +1570,6 @@ def test_recognized_recurrence_preserves_neginf_hard_reset():
     pre-reset values changes neither the final state nor any post-reset output), and passes check 1 against
     the plain scan."""
     from reference_error import assert_as_exact
-
-    import dew
 
     seq, batch, hv, dk, dv = 64, 1, 2, 64, 64
 
@@ -1264,11 +1588,10 @@ def test_recognized_recurrence_preserves_neginf_hard_reset():
     state, q, k, v, g, beta = draw(0)
     big_state = state * 100.0
     big_v = v.at[:16].set((v[:16].astype(jnp.float32) * 100.0).astype(jnp.bfloat16))
-    xla_fn = jax.jit(functools.partial(_recurrence_rewritten, _gdn_scan_natural))
+    mos_fn, written, xla_fn = recurrence_programs(_gdn_scan_natural)
     xla_final, xla_out = xla_fn(state, q, k, v, g, beta)
     xla_big_final, xla_big_out = xla_fn(big_state, q, k, big_v, g, beta)
     with generation.chosen(gated_delta_rule="mosaic_gpu"):
-        mos_fn = dew.jit(_gdn_scan_natural)
         mos_final, mos_out = mos_fn(state, q, k, v, g, beta)
         mos_big_final, mos_big_out = mos_fn(big_state, q, k, big_v, g, beta)
     for final_val, out_val in ((xla_final, xla_out), (mos_final, mos_out)):
@@ -1278,7 +1601,7 @@ def test_recognized_recurrence_preserves_neginf_hard_reset():
     np.testing.assert_array_equal(np.asarray(xla_out[16:]), np.asarray(xla_big_out[16:]))
     np.testing.assert_array_equal(np.asarray(mos_final), np.asarray(mos_big_final))
     np.testing.assert_array_equal(np.asarray(mos_out[16:]), np.asarray(mos_big_out[16:]))
-    assert_as_exact(xla_fn, jax.jit(_gdn_scan_natural), draw, "dew.jit gated delta scan (-inf reset)",
+    assert_as_exact(xla_fn, written, draw, "dew.jit gated delta scan (-inf reset)",
                     seeds=8, truth_fn=lambda *a: _gdn_scan_f64_truth(*a, scale=None, softplus=False))
 
 
@@ -1643,23 +1966,28 @@ def _scan_bf16_state_init(step):
     return scan_fn
 
 
+@jax.jit
+def forced_fla_delta(state, q, k, v, g, beta):
+    from dew.nn.kernels import recurrence, recurrence_chunk
+
+    return recurrence_chunk.chunk(
+        recurrence.Hooks(decay="scalar", delta=True),
+        recurrence_chunk.Chunk(
+            state=state, query=jnp.swapaxes(q, 0, 1), key=jnp.swapaxes(k, 0, 1),
+            value=jnp.swapaxes(v, 0, 1), log_decay=jnp.swapaxes(g, 0, 1),
+            beta=jnp.swapaxes(jax.nn.sigmoid(beta), 0, 1)), dtype=jnp.bfloat16)
+
+
 def _assert_fla_cancel_preserved(scan_fn, state, q, k, v, g, beta, *, token_idx: int, expected: float,
                                  fla_expected: float = 0.0):
     """Assert direct forced FLA rounds `token_idx` to `fla_expected` while `dew.jit(scan_fn)` preserves
     exact cancellation matching `jax.jit(scan_fn)` bit-for-bit."""
-    import dew
-    from dew.nn.kernels import recurrence, recurrence_chunk
-
     with generation.chosen(gated_delta_rule="fla"):
-        fla_out, _ = recurrence_chunk.chunk(
-            recurrence.Hooks(decay="scalar", delta=True),
-            recurrence_chunk.Chunk(
-                state=state, query=jnp.swapaxes(q, 0, 1), key=jnp.swapaxes(k, 0, 1),
-                value=jnp.swapaxes(v, 0, 1), log_decay=jnp.swapaxes(g, 0, 1),
-                beta=jnp.swapaxes(jax.nn.sigmoid(beta), 0, 1)), dtype=jnp.bfloat16)
+        fla_out, _ = forced_fla_delta(state, q, k, v, g, beta)
         assert float(np.asarray(fla_out, np.float32)[0, token_idx, 0, 0]) == fla_expected
-        ref_fin, ref_out = jax.jit(scan_fn)(state, q, k, v, g, beta)
-        got_fin, got_out = dew.jit(scan_fn)(state, q, k, v, g, beta)
+        recognized, written, _ = recurrence_programs(scan_fn)
+        ref_fin, ref_out = written(state, q, k, v, g, beta)
+        got_fin, got_out = recognized(state, q, k, v, g, beta)
         np.testing.assert_array_equal(np.asarray(got_fin), np.asarray(ref_fin))
         np.testing.assert_array_equal(np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32))
         assert float(np.asarray(got_out, np.float32)[token_idx, 0, 0, 0]) == expected
@@ -1792,7 +2120,6 @@ def test_recurrence_recognition_accurate_intra_chunk_and_observed_layout():
     """Intra-chunk 2-token and orthogonal score-cancellation witnesses are preserved under `forms="accurate"`
     while default `forms="fast"` holds finiteness and structural zeros under forced `mosaic_gpu` and `fla`
     routes; `chunk_forward.observed()` + `_recurrence_kernels` capture Mosaic `Call.held` & `Call.chunk`."""
-    import dew
     from dew.algebra import recognize
     from dew.nn.kernels import recurrence
     from dew.nn.kernels.templates.recurrence import chunk_forward
@@ -1823,11 +2150,12 @@ def test_recurrence_recognition_accurate_intra_chunk_and_observed_layout():
         jnp.bfloat16(129.0 / 2048.0)).at[1, :, :, 1].set(jnp.bfloat16(129.0 / 2048.0))
     v_orth = jnp.zeros((seq64, batch, hv, dv), jnp.bfloat16).at[0, :, :, 0].set(
         jnp.bfloat16(3.0 / 32.0)).at[1, :, :, 0].set(jnp.bfloat16(-0.125))
+    recognized, _, _ = recurrence_programs(scan_64)
     with generation.run_precision(Numerics(forms="accurate")):
         with generation.assumed("sm90"):
-            assert not _routes("gated_delta_rule", lambda: dew.jit(scan_64).trace(*shapes64))
+            assert not _routes("gated_delta_rule", lambda: recognized.trace(*shapes64))
         with generation.assumed("sm90"), generation.chosen(gated_delta_rule="fla"):
-            assert not _routes("gated_delta_rule", lambda: dew.jit(scan_64).trace(*shapes64))
+            assert not _routes("gated_delta_rule", lambda: recognized.trace(*shapes64))
         _assert_fla_cancel_preserved(
             scan_64, z_s, q_intra, k_intra, v_intra, z_g, z_b,
             token_idx=1, expected=float(jnp.bfloat16(-(2.0 ** -23))))
@@ -1836,10 +2164,10 @@ def test_recurrence_recognition_accurate_intra_chunk_and_observed_layout():
             token_idx=1, expected=0.0, fla_expected=float(jnp.bfloat16(-(2.0 ** -20))))
     for route in ("mosaic_gpu", "fla"):
         with generation.chosen(gated_delta_rule=route):
-            assert set(_routes("gated_delta_rule", lambda: dew.jit(scan_64).trace(*shapes64))) == {route}
+            assert set(_routes("gated_delta_rule", lambda: recognized.trace(*shapes64))) == {route}
             for qq, kk, vv, zero in ((q_intra, k_intra, v_intra, False), (q_orth, k_orth, v_orth, False),
                                      (z_q, k_intra, z_v, True), (q_orth, k_orth, z_v, True)):
-                got_f, got_o = dew.jit(scan_64)(z_s, qq, kk, vv, z_g, z_b)
+                got_f, got_o = recognized(z_s, qq, kk, vv, z_g, z_b)
                 assert np.isfinite(np.asarray(got_f)).all()
                 assert np.isfinite(np.asarray(got_o, np.float32)).all()
                 if zero:

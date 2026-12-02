@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from attention_oracle import attention_terms
+from attention_oracle import traced_attention_terms
 from gpu_flow import cell
 from kernel_matrix import AXES, head_shapes
 from reference_error import assert_as_exact
@@ -34,9 +34,10 @@ LENGTHS = (1, 63, 300, 512)
 several, every slot; a paged pool's pages `PAGE` slots each, which both paged kernels read (the Pallas
 kernel's pages at most its `BLOCK`, the template's several to a key tile)."""
 
-CHOICES = frozenset({"decode", "paged_decode", "attention_mainloop"})
+CHOICES = frozenset({"decode", "paged_decode", "attention_mainloop", "merge"})
 """The kernel choices (`generation.CHOICES`) its cells run: a dense cache's step's selector and a paged
-pool's, and the template's mainloop where a cell names the template's decode."""
+pool's, the template's mainloop where a cell names the template's decode, and the merge of its split walk's
+slices (`merged.merged_finished`) at its generation's lowering (`generation.chosen(merge=...)` unnamed)."""
 KERNELS = {"decode": frozenset({"decode", "cudnn", "template"}),
            "paged_decode": frozenset({"triton", "template", "tpu"})}
 """The kernels its cells run under test, each named by its choice (`generation.chosen`, the `kernel` axis):
@@ -150,14 +151,16 @@ def _step(case: dict[str, str], *, reference: bool):
 
 
 def _terms(case: dict[str, str]):
-    """The step's float64 terms (`attention_terms`): the output's, and a dense step's gradients'."""
+    """The step's float64 terms (`traced_attention_terms`, a program a GPU tier's prepare compiles ahead):
+    the output's, and a dense step's gradients'."""
     keep = (np.arange(CAPACITY)[None, :] < np.asarray(LENGTHS)[:, None])[:, None, None, :]
 
     def terms(query, key, value, dout, sinks):
         hooks = _hooks(case, sinks)
-        sunk = None if hooks["sinks"] is None else np.asarray(hooks["sinks"], np.float64)
-        out, dq, dk, dv, *_ = attention_terms(query, key, value, dout, keep, sinks=sunk,
-                                              softcap=hooks["softcap"])
+        with jax.enable_x64(new_val=True):
+            sunk = None if hooks["sinks"] is None else jnp.asarray(hooks["sinks"], jnp.float64)
+            out, dq, dk, dv, *_ = traced_attention_terms(query, key, value, dout, keep, sinks=sunk,
+                                                         softcap=hooks["softcap"])
         return (out,) if case["layout"] == "paged" else (out, dq, dk, dv)
 
     return terms

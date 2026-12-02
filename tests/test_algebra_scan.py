@@ -17,7 +17,7 @@ import pytest
 from reference_error import assert_as_exact
 
 from dew.algebra import SATURATION, linear_scan, program, scan
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.precision import float32_matmul
 
 TOKENS, STATE, WIDTH, CHUNK = 128, 16, 32, 32
@@ -98,21 +98,33 @@ def operands(x, dt, B, C) -> dict:
     return {"x": x, "dt": dt, "B": B, "C": C, "rate": jnp.float32(RATE), "skip": jnp.float32(SKIP)}
 
 
-def chunk_of(values: dict, index: int, axes: dict = OPERANDS) -> dict:
-    tokens = slice(index * CHUNK, (index + 1) * CHUNK)
+def chunk_of(values: dict, index: int, axes: dict = OPERANDS, chunk: int = CHUNK) -> dict:
+    tokens = slice(index * chunk, (index + 1) * chunk)
     return {name: value[tokens] if axes[name][:1] == ("time",) else value
             for name, value in values.items()}
 
 
-def walk(forms, values, chunks: range, state, axes: dict = OPERANDS):
-    outputs = []
-    # A walk that carries its transfer composes each chunk's transition.
+def stacked_chunks(chunked, values, chunks):
+    return jax.tree.map(lambda *leaves: jnp.stack(leaves), *(chunked(values, index) for index in chunks))
+
+
+def walk(forms, values, chunks: range, state, axes: dict = OPERANDS, size: int = CHUNK):
     transition = isinstance(state, scan.Walk) and state.transfer is not None
-    for index in chunks:
-        chunk = chunk_of(values, index, axes)
+    stacked = stacked_chunks(functools.partial(chunk_of, axes=axes, chunk=size), values, chunks)
+
+    def one(state, chunk):
         prepared = forms.prepare(chunk, transition=transition)
-        outputs.append(forms.mapped(prepared, state))
-        state = forms.step(state, prepared)[0]
+        return forms.step(state, prepared)[0], forms.mapped(prepared, state)
+
+    if isinstance(state, scan.Walk) and state.across is None and "e" in values:
+        # The first two-sided chunk installs the optional value-decay carry from a one-sided start.
+        first = jax.tree.map(lambda value: value[0], stacked)
+        state, head = one(state, first)
+        if len(chunks) == 1:
+            return head[None], state
+        state, tail = jax.lax.scan(one, state, jax.tree.map(lambda value: value[1:], stacked))
+        return jnp.concatenate((head[None], tail)), state
+    state, outputs = jax.lax.scan(one, state, stacked)
     return outputs, state
 
 
@@ -319,7 +331,7 @@ def gated_delta_written_as_error(h, q, k, v, g, beta):
 
 def gated_readout(h, q, k, v, g, beta):
     del k, v, g, beta
-    return (q @ h) * KEY ** -0.5
+    return (q @ h) * q.shape[-1] ** -0.5
 
 
 KEY, VALUE = 16, 32
@@ -327,13 +339,14 @@ GATED = {"q": ("time", "key"), "k": ("time", "key"), "v": ("time", "value"), "g"
          "beta": ("time",)}
 
 
-def gated_draw(seed):
-    """Unit keys (a correction of strength beta < 1 stays a contraction), decays to 1e-3 a token."""
+def gated_draw(seed, *, key: int = KEY, value: int = VALUE):
+    """Unit keys (a correction of strength beta < 1 stays a contraction), decays to 1e-3 a token, `key` keys
+    and `value` values wide."""
     rng = np.random.default_rng(seed)
-    k = rng.standard_normal((TOKENS, KEY))
-    return (jnp.asarray(rng.standard_normal((TOKENS, KEY)), jnp.float32),
+    k = rng.standard_normal((TOKENS, key))
+    return (jnp.asarray(rng.standard_normal((TOKENS, key)), jnp.float32),
             jnp.asarray(k / np.linalg.norm(k, axis=-1, keepdims=True), jnp.float32),
-            jnp.asarray(rng.standard_normal((TOKENS, VALUE)), jnp.float32),
+            jnp.asarray(rng.standard_normal((TOKENS, value)), jnp.float32),
             jnp.asarray(-(10.0 ** rng.uniform(-3, 0, TOKENS)), jnp.float32),
             jnp.asarray(rng.uniform(0.05, 0.95, TOKENS), jnp.float32))
 
@@ -348,7 +361,7 @@ def gated_tokenwise(update_fn, reads: str = "after", readout_fn=gated_readout):
             h = update_fn(h, *token)
             return h, readout_fn(h if reads == "after" else decayed, *token)
 
-        final, outputs = jax.lax.scan(one, jnp.zeros((KEY, VALUE), q.dtype), (q, k, v, g, beta))
+        final, outputs = jax.lax.scan(one, jnp.zeros((k.shape[-1], v.shape[-1]), q.dtype), (q, k, v, g, beta))
         return outputs, final
 
     return run
@@ -477,12 +490,12 @@ def replayed_of(forms, operands: dict):
     return replayed
 
 
-def gated_walk(forms, axes: dict):
-    """`forms`' chunks walked over a gated rule's operands (`axes`, `GATED`'s or `KIMI`'s) from a zero state:
-    the outputs and the final state, as `gated_tokenwise` gives them."""
+def gated_walk(forms, axes: dict, size: int = CHUNK):
+    """`forms`' chunks of `size` tokens walked over a gated rule's operands (`axes`, `GATED`'s or `KIMI`'s)
+    from a zero state: the outputs and the final state, as `gated_tokenwise` gives them."""
     def walked(q, k, v, g, beta):
         values = {"q": q, "k": k, "v": v, "g": g, "beta": beta}
-        outputs, state = walk(forms, values, range(TOKENS // CHUNK), forms.init({}), axes)
+        outputs, state = walk(forms, values, range(TOKENS // size), forms.init({}), axes, size)
         return jnp.concatenate(outputs), forms.finish(state, values)
 
     return walked
@@ -616,6 +629,29 @@ def test_a_chunk_form_any_target_extracts_computes_the_token_scan(update_fn, ope
                                            state=((KEY, VALUE), jnp.float32)), saturation=SATURATION)
         assert_as_exact(jax.jit(gated_walk(forms, operands)), jax.jit(gated_tokenwise(update_fn)), draw_fn,
                         f"{update_fn.__name__} on {target}", seeds=8)
+
+
+WIDE = 128
+"""A production gated delta net's head: its keys' and its values' width (Qwen3.5's)."""
+
+WIDE_CHUNK = recurrence_chunk.held_chunk(recurrence.CHUNK_SIZE, WIDE)
+"""The chunk the delta rule's portable walk takes at that width (`recurrence_chunk.held_chunk`)."""
+
+
+@pytest.mark.parametrize("target", ["sm75", "sm86", "sm89", "sm103"])
+def test_a_production_heads_chunks_split_on_every_target(target):
+    """The gated delta rule's chunks of its portable walk at a production head's width (`WIDE`, `WIDE_CHUNK`
+    tokens), derived priced for a T4, an A10, an L4 and a B300, whose prices made a forward substitution of
+    the values reading the entering state the cheapest form, which no split takes (its row walk over the
+    state, 'slice: an equation outside the language reads the carried state': lm-hybrid's step lowered for
+    each, the derivation catalogue's): each target's chunks are prepared and walked, on par with the token
+    scan, outputs and final state (check 1)."""
+    with generation.assumed(target):
+        forms = scan.derive_scan(scan.Scan(gated_delta, gated_readout, GATED, walked="time",
+                                           state=((WIDE, WIDE), jnp.float32)), saturation=SATURATION)
+        assert_as_exact(jax.jit(gated_walk(forms, GATED, WIDE_CHUNK)), jax.jit(gated_tokenwise(gated_delta)),
+                        functools.partial(gated_draw, key=WIDE, value=WIDE),
+                        f"a {WIDE}-wide gated delta rule on {target}", seeds=8)
 
 
 def test_a_scans_carry_derived_for_one_target_serves_no_other():
@@ -916,6 +952,75 @@ def test_equal_reader_scales_keep_their_own_dtypes_and_query_cotangents():
             np.testing.assert_array_equal(np.asarray(gradient), np.full((1, 1), 0.5, np.float32))
 
 
+@pytest.mark.parametrize("reads", ["before", "after"])
+@pytest.mark.parametrize("large", ["reader", "state"])
+def test_a_prepared_chunk_keeps_a_subnormal_read_scale_until_the_state_contraction(reads, large):
+    def read(h, q, b, v, g):
+        return np.float32(2.0 ** -128) * (q @ h)
+
+    declaration = scan.Scan(scalar_step, read, SCALAR_SSD, walked="time", state=((1, 1), jnp.float32),
+                            reads=reads)
+    forms = scan.derive_scan(declaration, saturation=SATURATION)
+    giant = np.float32(2.0 ** 127)
+    reader = np.full((2, 1), giant if large == "reader" else 1, np.float32)
+    memory = np.full((1, 1), giant if large == "state" else 1, np.float32)
+    cotangent = np.full_like(reader, 2.0 ** 126)
+
+    def run(q, h):
+        chunk = {"q": q, "b": jnp.zeros_like(q), "v": jnp.zeros_like(q), "g": jnp.zeros(2, q.dtype)}
+        state = (jnp.asarray(0, q.dtype), h)
+        prepared = forms.prepare(chunk)
+        _, held = forms.step(state, prepared)
+        mapped = forms.mapped(prepared, state, held)
+        replayed, _ = forms.replay(chunk, h)
+        return mapped, replayed
+
+    @jax.jit
+    def orders(q, h, ct):
+        outputs, pull = jax.vjp(run, q, h)
+        zero = jnp.zeros_like(ct)
+        return outputs, (pull((ct, zero)), pull((zero, ct)))
+
+    outputs, pullbacks = orders(reader, memory, cotangent)
+    for output, (dq, dh) in zip(outputs, pullbacks, strict=True):
+        np.testing.assert_array_equal(output, np.full_like(reader, 0.5))
+        np.testing.assert_array_equal(dq, np.broadcast_to(memory * 0.25, reader.shape))
+        np.testing.assert_array_equal(dh, reader[:1] * 0.5)
+
+
+def test_a_tiny_prepared_reader_leaves_a_steep_decays_factors_on_the_state():
+    def step(h, q, b, v, g):
+        return jax.lax.exp2(g) * h + jnp.outer(b, v)
+
+    def read(h, q, b, v, g):
+        return np.float32(2.0 ** -128) * (q @ h)
+
+    declaration = scan.Scan(step, read, SCALAR_SSD, walked="time", state=((1, 1), jnp.float32))
+    forms = scan.derive_scan(declaration, saturation=SATURATION)
+
+    @jax.jit
+    def run(q, h, g):
+        chunk = {"q": q, "b": jnp.zeros_like(q), "v": jnp.zeros_like(q), "g": g}
+        state = (jnp.zeros((), q.dtype), h)
+        prepared = forms.prepare(chunk)
+        leaving, kept = forms.step(state, prepared)
+        replayed, replayed_state = forms.replay(chunk, h)
+        cotangent = jnp.full_like(replayed, 2.0 ** 126)
+        dh, grads = forms.backward(chunk, state, jnp.zeros_like(h), cotangent)
+        return (forms.mapped(prepared, state, kept), leaving[1], replayed, replayed_state, dh, grads["q"])
+
+    giant = np.float32(2.0 ** 127)
+    rows = np.full((2, 1), giant, np.float32)
+    memory = np.full((1, 1), giant, np.float32)
+    output, leaving, replayed, replayed_state, dh, dq = run(rows, memory, np.asarray([-149.5, 0], np.float32))
+    for values in (output, replayed):
+        np.testing.assert_array_equal(values, np.full((2, 1), np.float32(2.0 ** -23.5)))
+    for state in (leaving, replayed_state):
+        np.testing.assert_array_equal(state, np.full((1, 1), np.float32(2.0 ** -22.5)))
+    np.testing.assert_array_equal(dh, np.full((1, 1), np.float32(2.0 ** -23.5)))
+    np.testing.assert_array_equal(dq, np.full((2, 1), np.float32(2.0 ** -24.5)))
+
+
 def ones_chunk(g, dtype=jnp.float32):
     """A chunk of unit readers, keys and writes at log decays `g`."""
     tokens = g.shape[0]
@@ -968,18 +1073,22 @@ def adjoint(forms, chunk_of_values, count: int):
         entering = values.pop("h0", None)
         d_outputs, d_final = cotangents
         init = forms.init({})
-        states = [init if entering is None else (init[0], entering)]
-        for index in range(count):
-            states.append(forms.step(states[-1], forms.prepare(chunk_of_values(values, index)))[0])
-        d_state, grads = d_final, []
-        for index in reversed(range(count)):
-            chunk = chunk_of_values(values, index)
-            d_state, d_chunk = forms.backward(chunk, states[index], d_state,
-                                              d_outputs[index * CHUNK:(index + 1) * CHUNK])
-            grads.append(d_chunk)
-        # A token operand's gradient each chunk's; a constant's (a rate, a skip) summed over them.
-        found = {name: jnp.concatenate([grad[name] for grad in reversed(grads)]) if grads[0][name].ndim
-                 else sum(grad[name] for grad in grads) for name in grads[0]}
+        start = init if entering is None else (init[0], entering)
+        chunks = stacked_chunks(chunk_of_values, values, range(count))
+        d_chunks = d_outputs.reshape(count, CHUNK, *d_outputs.shape[1:])
+
+        def forward(state, chunk):
+            return forms.step(state, forms.prepare(chunk))[0], state
+
+        def backward(d_state, operands):
+            chunk, state, d_out = operands
+            return forms.backward(chunk, state, d_state, d_out)
+
+        _, states = jax.lax.scan(forward, start, chunks)
+        d_state, grads = jax.lax.scan(backward, d_final, (chunks, states, d_chunks), reverse=True)
+        # Scalar parameters were accumulated in reverse order, unlike token operands.
+        found = {name: jnp.concatenate(grad) if grad.ndim > 1 else sum(grad[::-1])
+                 for name, grad in grads.items()}
         return found if entering is None else {**found, "h0": d_state}
 
     return run
@@ -1412,6 +1521,7 @@ def resets_of(seed) -> jax.Array:
     return jnp.asarray(first)
 
 
+@functools.cache
 def resetting(rule: str, reads: str = "after"):
     """`rule`'s chunk forms with a reset operand (`first`), each token reading the state after it or entering
     it (`reads`), its token scan whose state each reset token zeroes before its update, and each as a
@@ -1456,12 +1566,13 @@ def test_a_reset_walk_in_chunks_computes_the_token_scan_of_each_document(rule, r
 
     def derived(first, *tokens):
         given = values(first, tokens)
-        state, outputs = forms.init({}), []
-        for index in range(TOKENS // CHUNK):
-            chunk = chunked(given, index)
+        chunks = stacked_chunks(chunked, given, range(TOKENS // CHUNK))
+
+        def one(state, chunk):
             prepared = forms.prepare(chunk)
-            outputs.append(forms.mapped(prepared, state))
-            state = forms.step(state, prepared)[0]
+            return forms.step(state, prepared)[0], forms.mapped(prepared, state)
+
+        state, outputs = jax.lax.scan(one, forms.init({}), chunks)
         return jnp.concatenate(outputs), forms.finish(state, given)
 
     def draws(seed):
@@ -1517,28 +1628,17 @@ def test_a_reset_walks_chunk_adjoint_is_the_token_scans_gradient(rule, reads):
         _, pullback = jax.vjp(lambda *xs: tokens_run(first, *xs), *tokens)
         return pullback((d_out, d_final))
 
-    assert_as_exact(jax.jit(as_derived), jax.jit(as_tokens), draws, f"{rule} reset adjoint{READING[reads]}",
-                    seeds=16)
-
-
-@pytest.mark.parametrize("rule", RESETTING)
-def test_no_gradient_crosses_a_reset(rule):
-    """A walk with one reset inside its second chunk, the loss reading only the outputs from it on and the
-    final state: the chunk adjoint gives every operand of every token before it, and the reset token's own
-    decay where it is an operand of its own (the delta rules' `g`; Mamba-2's `dt` writes its token too), a
-    gradient of exactly zero (every decay spanning it `exp(RESET_DECAY)`, 0 in fp32)."""
-    forms, values, chunked, _ = resetting(rule)
-    names, (rows, width) = RESETTING[rule][5], RESETTING[rule][3]
-    reset = CHUNK + 9
-    first = jnp.zeros(TOKENS, bool).at[reset].set(True)
-    d_out, d_final = cotangents_of(0, (TOKENS, width), (rows, width))
-    d_out = d_out.at[:reset].set(0.0)
-    run = jax.jit(adjoint(forms, chunked, TOKENS // CHUNK))
-    grads = run(values(first, RESETTING[rule][4](0)), (d_out, d_final))
-    for name in names:
-        assert not np.any(np.asarray(grads[name][:reset])), f"{rule}: {name}'s gradient crosses the reset"
-    if "g" in grads:
-        assert not np.any(np.asarray(grads["g"][reset])), f"{rule}: the reset token's decay has a gradient"
+    run = jax.jit(as_derived)
+    assert_as_exact(run, jax.jit(as_tokens), draws, f"{rule} reset adjoint{READING[reads]}", seeds=16)
+    if reads == "after":
+        # A lone reset inside chunk two fences cotangents before it, including that token's decay.
+        reset = CHUNK + 9
+        first = jnp.zeros(TOKENS, bool).at[reset].set(True)
+        _, *tokens, d_out, d_final = draws(0)
+        grads = run(first, *tokens, d_out.at[:reset].set(0), d_final)
+        for name, grad in zip(names, grads, strict=True):
+            end = reset + (name == "g")
+            assert not np.any(np.asarray(grad[:end])), f"{rule}: {name}'s cotangent crosses the reset"
 
 
 def _cast(h, g, b, v, q):
@@ -1807,6 +1907,304 @@ def test_a_two_sided_decays_pairs_across_a_sub_chunk_are_decayed_before_they_are
     assert float(outputs[reader, 0]) == 2.0 ** 126
 
 
+@pytest.mark.parametrize("crossed", [False, True], ids=["cancelling", "crossed-key"])
+def test_a_portable_per_key_pair_keeps_the_finite_sum_and_left_adjoint(crossed):
+    from dew.nn.precision import FP32_SUMS
+
+    left = np.asarray([[np.inf if crossed else 2.0 ** 127, 1 if crossed else 2.0 ** 127]], np.float32)
+    right = np.asarray([[1, 1] if crossed else [2, -2]], np.float32)
+    decays = np.asarray([[[-0.0 if crossed else 1.0, 1.0]]], np.float32)
+    direction = np.asarray([[0, 1]] if crossed else [[1, 0]], np.float32)
+
+    def orders(a, b, d, da):
+        def pair(x):
+            return scan._paired(x, b, d).sum()
+
+        result, tangent = jax.jvp(pair, (a,), (da,))
+        return result, tangent, jax.grad(pair)(a)
+
+    with jax.default_matmul_precision(FP32_SUMS):
+        result, tangent, adjoint = jax.jit(orders)(left, right, decays, direction)
+    assert float(result) == (1 if crossed else 0)
+    assert float(tangent) == (1 if crossed else 2)
+    np.testing.assert_array_equal(adjoint, [[0, 1]] if crossed else [[2, -2]])
+
+
+def test_a_portable_per_key_transpose_sums_opposite_cotangents_before_they_land():
+    row = np.ones((2, 1), np.float32)
+    keys = np.asarray([[2.0 ** 127], [-2.0 ** 127]], np.float32)
+    decay = np.asarray([[[1.0], [-0.0]], [[1.0], [1.0]]], np.float32)
+    cotangent = np.asarray([[0, 0], [2, 2]], np.float32)
+
+    @jax.jit
+    def pull(q, k, factors, ct):
+        _, back = jax.vjp(lambda x: scan._portable_pairs((x, k, factors, None))[0], q)
+        return back(ct)[0]
+
+    np.testing.assert_array_equal(pull(row, keys, decay, cotangent), np.zeros_like(row))
+
+
+def test_portable_pair_groups_in_one_call_are_each_groups_own_pairs():
+    """Two groups of pairs in one call (`scan._portable_pairs`: `_factored`'s own blocks, one decay a pair,
+    and its earlier ones, the row's and the key's apart), one repair decision and one exact sum for both (row
+    14108): where neither group's decayed factor flushes, each group's pairs are its own call's; where the
+    earlier blocks' key decayed to 2^-140 flushes, both groups' pairs are their exact sums, the earlier
+    blocks' 2^-40 kept and the own blocks' `(1 - 2^-24)^2 (1 + 2^-23)` rounded once to one, where their dot
+    rounds the decayed key to one first and leaves `1 - 2^-24`."""
+    near = 1 - 2.0 ** -24
+    own = (jnp.asarray([[[near, 0.0], [0.0, 0.0]]], jnp.float32),
+           jnp.asarray([[[1 + 2.0 ** -23, 0.0], [0.0, 0.0]]], jnp.float32),
+           jnp.asarray([[[[near, 1.0], [-0.0, -0.0]], [[1.0, 1.0], [1.0, 1.0]]]], jnp.float32), None)
+
+    def earlier(key: float):
+        return (jnp.asarray([[[2.0 ** 100, 0.0], [1.0, 0.0]]], jnp.float32),
+                jnp.asarray([[[key, 0.0], [1.0, 0.0]]], jnp.float32),
+                jnp.ones((1, 2, 2), jnp.float32), jnp.asarray([[[key, 1.0], [1.0, 1.0]]], jnp.float32))
+
+    pairs = jax.jit(lambda *groups: scan._portable_pairs(*groups))
+    together = pairs(own, earlier(1.0))
+    np.testing.assert_array_equal(together[0], pairs(own)[0])
+    np.testing.assert_array_equal(together[1], pairs(earlier(1.0))[0])
+    assert float(together[0][0, 0, 0]) == near
+    repaired = pairs(own, earlier(2.0 ** -70))
+    assert float(repaired[0][0, 0, 0]) == 1.0
+    assert float(repaired[1][0, 0, 0]) == 2.0 ** -40
+    np.testing.assert_array_equal(repaired[1], pairs(earlier(2.0 ** -70))[0])
+
+
+def test_portable_pair_groups_take_each_groups_own_derivative():
+    """A call of two groups differentiates each at its own factors (`scan._portable_pair_jvp`): the earlier
+    blocks' row decay's cotangent sums two keys' products of 2^130 that cancel before it lands (zero, as one
+    group's call gives it, not two infinities), and a held group's tangent is a symbolic zero beside an
+    infinite key, which a `sqrt` of its crossed pair, zero, passes on as zero (an instantiated zero met
+    `0.5 / sqrt(0)` there, NaN: train 1484's K-F2; head review of row 14108)."""
+    own = (jnp.ones((1, 2, 1), jnp.float32), jnp.asarray([[[np.inf], [1.0]]], jnp.float32),
+           jnp.asarray([[[[1.0], [-0.0]], [[1.0], [1.0]]]], jnp.float32), None)
+    rows = jnp.asarray([[[2.0 ** 100], [0.0]]], jnp.float32)
+    keys = jnp.asarray([[[2.0 ** 30], [-(2.0 ** 30)]]], jnp.float32)
+    before = jnp.asarray([[[2.0 ** -10], [1.0]]], jnp.float32)
+    after = jnp.ones((1, 2, 1), jnp.float32)
+    cotangent = jnp.asarray([[[1.0, 1.0], [0.0, 0.0]]], jnp.float32)
+
+    @jax.jit
+    def pulled(before):
+        _, back = jax.vjp(lambda b: scan._portable_pairs(own, (rows, keys, b, after))[1], before)
+        return back(cotangent)[0]
+
+    np.testing.assert_array_equal(pulled(before), np.zeros((1, 2, 1), np.float32))
+
+    @jax.jit
+    def moved(direction):
+        return jax.jvp(lambda r: jnp.sqrt(scan._portable_pairs(own, (r, keys, before, after))[0]), (rows,),
+                       (direction,))[1]
+
+    np.testing.assert_array_equal(moved(jnp.ones_like(rows)), np.zeros((1, 2, 2), np.float32))
+
+
+@pytest.mark.parametrize("side", ["reader", "state"])
+def test_a_subnormal_read_scale_keeps_the_primal_and_pullback_in_range(side):
+    scale = np.float32(2.0 ** -128)
+    giant = np.float32(2.0 ** 127)
+    reader = np.asarray([giant if side == "reader" else 1], np.float32)
+    state = np.asarray([[giant if side == "state" else 1]], np.float32)
+    cotangent = np.asarray([giant], np.float32)
+
+    def read(q, h):
+        return scan._read(h, q, values_read=False, scale=scale)
+
+    def orders(q, h, ct):
+        out, pull = jax.vjp(read, q, h)
+        moved = jax.jvp(lambda q: read(q, h), (q,), (ct,))[1]
+        mixed = jax.jvp(lambda h: jax.grad(lambda x: (read(x, h) * ct).sum())(q), (h,), (ct[:, None],))[1]
+        return out, pull(ct), moved, mixed
+
+    out, (dq, dh), moved, mixed = jax.jit(orders)(reader, state, cotangent)
+    np.testing.assert_array_equal(out, [0.5])
+    np.testing.assert_array_equal(dq, state[:, 0] * 0.5)
+    np.testing.assert_array_equal(dh, reader[:, None] * 0.5)
+    np.testing.assert_array_equal(moved, state[:, 0] * 0.5)
+    np.testing.assert_array_equal(mixed, [2.0 ** 126])
+
+
+def test_a_mixed_width_subnormal_read_uses_the_first_multiply_dtype_for_admission():
+    scale = np.float32(2.0 ** -149)
+
+    def read(q, h):
+        return scan._read(h, q, values_read=False, scale=scale)
+
+    def orders(q, h, cotangent):
+        value, pull = jax.vjp(read, q, h)
+        return value, pull(cotangent)
+
+    with jax.enable_x64():
+        inputs = (np.asarray([0.25], np.float32), np.asarray([[2.0 ** 127]], np.float64),
+                  np.asarray([2.0 ** 100], np.float64))
+        value, (dq, dh) = jax.jit(orders)(*inputs)
+    assert value.dtype == jnp.float64
+    np.testing.assert_array_equal(value, [2.0 ** -24])
+    np.testing.assert_array_equal(dq, [2.0 ** 78])
+    np.testing.assert_array_equal(dh, [[2.0 ** -51]])
+
+
+def test_a_rank_one_subnormal_read_keeps_the_explicit_value_axis():
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec, use_abstract_mesh
+
+    mesh = AbstractMesh((2,), ("value",), axis_types=(AxisType.Explicit,))
+    whole = jax.ShapeDtypeStruct((3,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+    values = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("value")))
+
+    def read(q, left, right):
+        return scan._read((left, right), q, values_read=False, scale=np.float32(2.0 ** -128))
+
+    with use_abstract_mesh(mesh):
+        out = jax.eval_shape(read, whole, whole, values)
+    assert out.shape == (4,)
+    assert out.sharding == values.sharding
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_decayed_products_broadcast_keeps_independent_explicit_splits():
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2, 2), ('rows', 'values'), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    row, column = NamedSharding(mesh, P('rows', None)), NamedSharding(mesh, P('values'))
+
+    def value_and_pullback(a, b):
+        out, pull = jax.vjp(lambda a, b: scan._decayed_terms(((0, 1),), jnp.float32(0), a, b), a, b)
+        return out, pull(jnp.ones_like(out))
+
+    with jax.set_mesh(mesh):
+        a = jax.device_put(np.asarray([[2], [3]], np.float32), row)
+        b = jax.device_put(np.asarray([4, 5], np.float32), column)
+        out, (da, db) = jax.jit(value_and_pullback)(a, b)
+    assert out.sharding.is_equivalent_to(NamedSharding(mesh, P('rows', 'values')), 2)
+    assert da.sharding.is_equivalent_to(row, 2)
+    assert db.sharding.is_equivalent_to(column, 1)
+    np.testing.assert_array_equal(out, [[8, 10], [12, 15]])
+    np.testing.assert_array_equal(da, [[9], [9]])
+    np.testing.assert_array_equal(db, [5, 5])
+
+
+@pytest.mark.parametrize('partial', [None, 'reduced', 'unreduced'])
+def test_alignment_leaves_broadcast_lazy_without_a_split_or_with_a_partial_sum(partial):
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec as P, use_abstract_mesh
+
+    from dew.nn.sharding import placed_alike
+
+    mesh = AbstractMesh((2, 2), ('rows', 'values'), axis_types=(AxisType.Explicit,) * 2)
+    spec = P(None) if partial is None else P('values', **{partial: {'rows'}})
+    inputs = (jax.ShapeDtypeStruct((), jnp.float32, sharding=NamedSharding(mesh, P())),
+              jax.ShapeDtypeStruct((4,), jnp.float32, sharding=NamedSharding(mesh, spec)))
+    with use_abstract_mesh(mesh):
+        outputs = jax.eval_shape(lambda *xs: tuple(placed_alike(xs, broadcast=True)), *inputs)
+    assert [(x.shape, x.sharding) for x in outputs] == [(x.shape, x.sharding) for x in inputs]
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize('partial', ['decay', 'fp16 product', 'fp32 product'])
+def test_decayed_products_take_explicit_partial_sums_wide_and_transpose_to_both_inputs(partial):
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2, 2), ('rows', 'values'), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    exponent = partial == 'decay'
+    if partial == 'fp32 product':
+        dtype = np.float32
+        lhs = np.full(2, 2.0 ** 63, dtype)
+        rhs = np.tile(np.asarray([2.0 ** 64, 2.0 ** 63], dtype), (2, 1))
+    else:
+        dtype = np.float32 if exponent else np.float16
+        lhs = np.asarray([1, 1] if exponent else [192, 192], dtype)
+        rhs = np.asarray([[-1, -2], [1, 2]] if exponent else [[256, 128], [256, 128]], dtype)
+
+    def value_and_pullback(left, right):
+        def decay(left, right):
+            sums = jnp.einsum('r,rv->v', left, right, out_sharding=P('values', unreduced={'rows'}))
+            if exponent:
+                return scan._decayed_terms(((0,),), sums, np.asarray([2, 3], dtype))
+            return scan._decayed_terms(((0, 1),), dtype(0), sums, dtype(0.25))
+
+        value, pull = jax.vjp(decay, left, right)
+        return value, pull(jnp.ones_like(value))
+
+    with jax.set_mesh(mesh):
+        left = jax.device_put(lhs, NamedSharding(mesh, P('rows')))
+        right = jax.device_put(rhs, NamedSharding(mesh, P('rows', 'values')))
+        found, (dleft, dright) = jax.jit(value_and_pullback)(left, right)
+    assert found.sharding.is_equivalent_to(NamedSharding(mesh, P('values')), 1)
+    assert dleft.sharding.is_equivalent_to(left.sharding, 1)
+    assert dright.sharding.is_equivalent_to(right.sharding, 2)
+    if exponent:
+        np.testing.assert_array_equal(found, [2, 3])
+        np.testing.assert_array_equal(dleft, [-8, 8])
+        np.testing.assert_array_equal(dright, [[2, 3], [2, 3]])
+    elif partial == 'fp32 product':
+        np.testing.assert_array_equal(found, [2.0 ** 126, 2.0 ** 125])
+        np.testing.assert_array_equal(dleft, [3 * 2.0 ** 61, 3 * 2.0 ** 61])
+        np.testing.assert_array_equal(dright, np.full((2, 2), 2.0 ** 61))
+    else:
+        np.testing.assert_array_equal(found, [24576, 12288])
+        np.testing.assert_array_equal(dleft, [96, 96])
+        np.testing.assert_array_equal(dright, [[48, 48], [48, 48]])
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize(('per_shard', 'scale', 'expect'), [
+    (2.0 ** 126, 2.0 ** -127, 1),
+    (0.5, 2.0 ** -127, 2.0 ** -127),
+])
+def test_an_explicit_partial_sum_keeps_a_subnormal_scale_and_result(per_shard, scale, expect):
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    mesh = jax.make_mesh((2,), ('rows',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+
+    def scaled_sum(x, y, scale):
+        partial = jnp.einsum('r,r->', x, y, out_sharding=P(unreduced={'rows'}))
+        return scan._decayed_terms(((0, 1),), np.float32(0), partial, scale)
+
+    with jax.set_mesh(mesh):
+        split, whole = NamedSharding(mesh, P('rows')), NamedSharding(mesh, P())
+        x = jax.device_put(np.full(2, per_shard, np.float32), split)
+        y = jax.device_put(np.ones(2, np.float32), split)
+        scale = jax.device_put(np.float32(scale), whole)
+        value = jax.jit(scaled_sum)(x, y, scale)
+    np.testing.assert_array_equal(np.asarray(value).view(np.uint32), np.float32(expect).view(np.uint32))
+
+
+@pytest.mark.mesh
+def test_a_log_linear_read_across_chunks_and_its_pullback_on_an_explicit_mesh():
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels.log_linear import WITHIN, levels, log_linear_attention
+
+    length = WITHIN + 3
+    q, k = (np.zeros((2, length, 1, 1), jnp.bfloat16) for _ in range(2))
+    shape = (2, length, 2, 1)
+    v = np.zeros(shape, jnp.bfloat16)
+    q[:, -1, 0, 0] = [1, 2]
+    k[:, 0, 0, 0] = 2
+    v[:, 0, :, 0] = [[3, 5], [4, 6]]
+    decay = np.zeros(shape[:-1], np.float32)
+    weight = np.zeros((*shape[:-1], levels(length)), np.float32)
+    weight[:, -1, :, -1] = 1
+
+    def read(q, k, v, decay, weight):
+        out, pull = jax.vjp(lambda v: log_linear_attention(q, k, v, decay, weight, scale=1.0), v)
+        return out, pull(jnp.ones_like(out))[0]
+
+    mesh = jax.make_mesh((2,), ('rows',), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, P('rows'))
+    with jax.set_mesh(mesh):
+        out, dv = jax.jit(read)(*(jax.device_put(x, split) for x in (q, k, v, decay, weight)))
+    expect, value_gradient = (np.zeros(shape, jnp.bfloat16) for _ in range(2))
+    expect[:, -1, :, 0] = [[6, 10], [16, 24]]
+    value_gradient[:, 0, :, 0] = [[2, 2], [4, 4]]
+    assert out.sharding.is_equivalent_to(split, 4) and dv.sharding.is_equivalent_to(split, 4)
+    np.testing.assert_array_equal(out, expect)
+    np.testing.assert_array_equal(dv, value_gradient)
+
+
 DEPTHS = {"past the least normal": (2.0 ** 100, None), "past two normal factors": (2.0 ** 127, -58.375)}
 """The isolated write's size and its three gates (`isolated_draw`): about 2^100 through gates of -39 to -41
 (`e^-120`, past fp32's least normal, row 9660), or about 2^127 through three of -58.375 (`e^-175.125`, past
@@ -1862,7 +2260,7 @@ def test_a_large_write_through_a_later_walks_gates_is_kept_by_the_merge(side, de
     """Two-sided GLA's tokens walked in two halves, a large write the first's last token and three gates on
     its key's or its value's side the second's first (`isolated_draw`, `DEPTHS`), merged: the final state on
     par with the token scan's from float64 (check 1), the later walk's decay applied as normal factors in
-    turn (`scan._scaled_exp`), where a floor at the vanished exponent (-105) zeroed `e^-120` (row 9660) and
+    turn (`scan.scaled_exp`), where a floor at the vanished exponent (-105) zeroed `e^-120` (row 9660) and
     two factors' second past their reach (`e^-175.125`) was subnormal and flushed to zero."""
     forms = scan.derive_scan(TWO_SIDED_FORMS, saturation=SATURATION)
     half = TOKENS // CHUNK // 2

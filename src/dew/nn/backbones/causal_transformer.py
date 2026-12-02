@@ -58,7 +58,8 @@ from dew.nn.dense import Dense, pre_call_capture
 from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
-from ..attention_residuals import AttentionResiduals, DepthAttention
+from ..attention_residuals import AttentionResiduals
+from ..block_draft import BlockDrafter, MarkovBlockDraft
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
@@ -71,12 +72,19 @@ from ..inputs import LayerInputs, PredictionPhase, coordinates_of
 from ..kernels import generation
 from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
-from ..mla import MLAMixer
 from ..ngpt import NGPT
 from ..norms import NormSite
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
-from ..protocols import EXITS, ExitPasses, OutputTable, ProjectionGroup, RecomputeStatement, declared_groups
+from ..protocols import (
+    EXITS,
+    ExitPasses,
+    IndexedMixer,
+    OutputTable,
+    ProjectionGroup,
+    RecomputeStatement,
+    declared_groups,
+)
 from ..rope import Scaling
 from ..sharding import RESIDUAL, constrain
 from ..value_experts import ValueExperts
@@ -108,8 +116,8 @@ from .decoder_cache import named_caches, trunk_cache
 from .decoder_fields import refuse_unbuildable, settle_fields, softmax_attention_layers
 from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_collections, split_stages
 from .embeddings import prepared_embeddings
-from .layer_names import group_layers, layer_index
-from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, run_period, scan_groups
+from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
+from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, scan_groups
 from .looping import run_loop
 
 _INTERMEDIATES = "intermediates"
@@ -319,6 +327,15 @@ class CausalTransformer(LinearProducts):
     """A vocabulary bias added in fp32 after a tied or untied head's product, as
     Phi's, GPT-J's and ModernBERT's decoders add one (`output_table`'s `bias`)."""
     tie_embeddings: bool = True
+    vocab_head: bool = True
+    """Whether the decoder keeps its vocabulary head: none (False) is a backbone its release reads by a
+    readout of its own (fastino GLiDE's, `dew.decision.glide_source`), whose checkpoint stores no `lm_head`;
+    its call returns its final states, as a bare transformers model returns its last hidden state, and
+    nothing that scores the vocabulary (`logits_from_hidden`) reads it."""
+    output_vocab: int | None = None
+    """The head's logits' width where it is narrower than the table's rows (`vocab_size`): the head
+    keeps every row as stored and scores the first `output_vocab` alone (`logits_width`). Inkling 2's
+    head scores 200058 of its 201024 released rows, the rest padding no tokenizer id reaches."""
     # Kimi K2.5's text-only wrapper path, modeling_kimi_k25.py:686-690.
     embedding_zero_ids: tuple[int, ...] = ()
     """Placeholder ids that the embedding lookup reads as token zero. The labels
@@ -375,8 +392,9 @@ class CausalTransformer(LinearProducts):
     hyper_connections: HyperConnections | None = None  # mHC's stack of residual streams; None disables
     attention_residuals: AttentionResiduals | None = None
     """Kimi K3's attention residuals (`dew.nn.attention_residuals`): a softmax
-    over finished blocks of layers that replaces the running residual. None
-    disables them."""
+    over finished blocks of layers that replaces the running residual, or
+    DeepCrossAttention's rectified reads of every layer's output
+    (`AttentionResiduals.deep_cross`). None disables them."""
     engram: Engram | None = None
     """DeepSeek-V4.1's n-gram lookups or Qwen4-Exp's per-layer embedding (`dew.nn.engram`) before each named
     layer's attention, over the compressed vocabulary `constants` holds (`engram_hashes/token_map`)."""
@@ -392,6 +410,10 @@ class CausalTransformer(LinearProducts):
     through a `DSparkAttention` built from the V4 attention of its
     `layer_type` kind. Its target layers sow the stream means that the
     drafter reads (`draft_context`)."""
+    block_draft: MarkovBlockDraft | None = None
+    """A Markov block drafter (`dew.nn.block_draft`, Inkling 2's multi-token prediction draft), or None: its
+    layers read the residual the tapped visits of the trunk's layers are handed and its final norm's output
+    (`draft_context`), and draft with the trunk's embedding and head. A model has one drafter at most."""
     swiglu_limit: float | None = None  # GLM-5.3-Flash's clamp before every gated MLP's activation
     activation_sparsity_pattern: tuple[float, ...] | None = None
     """Gemma 3n's gaussian top-k activation sparsity, one fraction per layer."""
@@ -426,9 +448,17 @@ class CausalTransformer(LinearProducts):
 
     def __post_init__(self):
         settle_fields(self)
+        if self.output_vocab is not None and not 0 < self.output_vocab <= self.vocab_size:
+            raise ValueError(f"a head scores at most its table's {self.vocab_size} rows, got "
+                             f"output_vocab={self.output_vocab}")
         # The wiring checks its own combinations (`BlockWiring.__post_init__`) as the model is made.
         _ = self.wiring
         super().__post_init__()
+
+    @property
+    def logits_width(self) -> int:
+        """`LogitsWidth`: the head's logits' width, its first `output_vocab` rows or every row."""
+        return self.vocab_size if self.output_vocab is None else self.output_vocab
 
     @property
     def wiring(self) -> BlockWiring:
@@ -518,7 +548,12 @@ class CausalTransformer(LinearProducts):
             partial_rotary_factor=self._kind_rotary(kind),
             sinks=self.attention_sinks if kind.sinks is None else kind.sinks,
             qk_norm=self.qk_norm if kind.qk_norm is None else kind.qk_norm,
-            mixer=kind.mixer)
+            mixer=kind.mixer,
+            mixer_conv=kind.mixer_conv,
+            feedforward_conv=kind.feedforward_conv,
+            # DCA's query, key and value each read the depth through a site of their own.
+            depth_sites=kind.depth_sites or (self.attention_residuals is not None
+                                             and self.attention_residuals.query_fed))
 
     def _kind_rotary(self, kind: LayerKind) -> float | None:
         """The fraction of a kind's head its rotary turns, None for all of
@@ -629,11 +664,21 @@ class CausalTransformer(LinearProducts):
         bound to them reads them. `scanned` records whether those fetches are
         sequenced, which a host layout requires.
         """
-        return (DecoderBank((), self.stored_view(store), scanned=decoder_stages.scanned()),)
+        return (DecoderBank((), self._planned_view(store), scanned=decoder_stages.scanned()),)
 
     def stored_view(self, store: Variables) -> StackView:
-        """How `store` holds this decoder's layer stack (`bank_sites`), as a decoder bound to its shapes
-        plans its runs (`SteppedFeedForward`)."""
+        """How `store` holds this decoder's layer stack (`SteppedFeedForward`): where a one-stage state holds
+        its runs stacked by stage (a one-stage fit's, `dew.training.stages`), the view its runs were stacked
+        under (`stage_sites` at one stage), else as a decoder bound to its shapes plans its runs, a store
+        banked by run's among them (`bank_sites`)."""
+        if stage_count(store) == 1 and stacked_by_stage(dict(store).get('params', {})):
+            (site,) = self.stage_sites(store, 1)
+            return site.view
+        return self._planned_view(store)
+
+    @nn.nowrap
+    def _planned_view(self, store: Variables) -> StackView:
+        """The runs a decoder bound to `store`'s shapes plans (`groups`), as its banks hold them."""
         return self._view_of(store, lambda module: StackView(module.groups))
 
     @nn.nowrap
@@ -702,7 +747,7 @@ class CausalTransformer(LinearProducts):
         if self.embedding_features is not None:
             sites['project_in'] = (self.embedding_features, self.emb_features)
             sites['project_out'] = (self.emb_features, self.embedding_features)
-        if not self.tie_embeddings:
+        if not self.tie_embeddings and self.vocab_head:
             sites['lm_head'] = (self.embedding_features or self.emb_features, self.vocab_size)
         if self.head_transform is not None:
             sites['head_dense'] = (self.emb_features, self.emb_features)
@@ -796,13 +841,17 @@ class CausalTransformer(LinearProducts):
                                for index, key in enumerate(zip(specs, structures, strict=True)))
         self.block = block
         self.layers = [block(index, f'layers_{index}') for index in range(self.num_layers)]
-        self.groups = (tuple((first + start, count) for first, end in self._loop_spans()
+        self.groups = (tuple((first + start, count) for first, end in self.loop_spans()
                              for start, count in scan_groups(self.scan_keys[first:end], self.bank_layers))
                        if decoder_stages.scanned() else tuple((index, 1) for index in range(self.num_layers)))
         self.mtp = decoder_predictions.depths(self, types, kinds, mixer_spec, gated_mlp, routed, wiring)
         if self.dspark is not None:
             assert routed is not None
             self.dspark_stages = decoder_drafts.drafting_stages(self, kinds, mixer_spec, routed, wiring)
+        if self.block_draft is not None:
+            self.block_drafter = BlockDrafter(self.block_draft, self.emb_features, self.vocab_size,
+                                              self.kv_cache, self.max_seq_len, dtype=self.dtype,
+                                              precision=self.precision)
         if self.altup is not None:
             # The copies past the first enter through their own projections
             # and leave through their own (modeling_gemma3n.py,
@@ -821,9 +870,8 @@ class CausalTransformer(LinearProducts):
         if hc is not None and self.streams_end_stack and hc.head in ('weighted', 'gated'):
             self.hc_head = stream_head(hc, self.emb_features, self.norm_eps, name='hc_head')
         if self.attention_residuals is not None:
-            self.output_res = DepthAttention(emb_features=self.emb_features, norm_eps=self.norm_eps,
-                                             normalize_values=self.attention_residuals.normalize_values,
-                                             name='output_res')
+            self.output_res = self.attention_residuals.output_read(self.emb_features, self.norm_eps,
+                                                                   self.num_layers, name='output_res')
         if self.engram is not None:
             self.engram_hashes = EngramHashes(spec=self.engram, vocab_size=self.vocab_size,
                                               name='engram_hashes')
@@ -874,7 +922,7 @@ class CausalTransformer(LinearProducts):
                 cross=((self.cross_attention.layer_key(self, index),)
                        if self.cross_attention is not None and index in self.cross_attention.layer_ids
                        else None),
-                prediction_target=(index if self.dspark is not None and index in self.dspark.target_layers
+                prediction_target=(index if self.drafts_blocks and index in decoder_drafts.tap_layers(self)
                                    else None),
                 attention_norm=index > 0 or self.first_attention_norm,
                 dex=None if self.dex is None else self.dex.layer(index),
@@ -887,7 +935,7 @@ class CausalTransformer(LinearProducts):
         """Whether layer `index` is in a looped block that passes messages (`Loop.messages`)."""
         if self.loop is None or self.loop.messages is None:
             return False
-        first, end = self.loop.layers or (0, self.num_layers)
+        first, end = self.loop.span(self.num_layers)
         return first <= index < end
 
     @nn.nowrap
@@ -929,7 +977,8 @@ class CausalTransformer(LinearProducts):
             cross=(self.cross_attention.block(self, index)
                    if spec.cross is not None and self.cross_attention is not None else None),
             prediction_target=spec.prediction_target is not None,
-            prediction_site='input' if self.dspark is None else self.dspark.reads,
+            prediction_site=('visits' if self.block_draft is not None
+                             else 'input' if self.dspark is None else self.dspark.reads),
             attention_norm=spec.attention_norm,
             emb_features=self.emb_features,
             norm_eps=self.norm_eps,
@@ -947,6 +996,9 @@ class CausalTransformer(LinearProducts):
             hyper_connections=None if spec.streams is None else self.hyper_connections,
             streams_at_ends=(False, False) if spec.streams is None else spec.streams,
             residual_site=spec.residual_site,
+            depth_sites=spec.kind.depth_sites,
+            mixer_conv=spec.kind.mixer_conv,
+            feedforward_conv=spec.kind.feedforward_conv,
             cross_pass=self.loop.messages if spec.messaged and self.loop is not None else None,
             dropout_rate=self.dropout_rate,
             remat=self.remat,
@@ -1007,7 +1059,7 @@ class CausalTransformer(LinearProducts):
             return enter_streams(x, hc)
         if depth is not None:
             # The embeddings as the first partial sum after empty blocks: [B, S, blocks + 1, D].
-            return jnp.pad(x[:, :, None], ((0, 0), (0, 0), (depth.blocks(self.num_layers), 0), (0, 0)))
+            return depth.entered(x, self.num_layers)
         return x
 
     @property
@@ -1062,7 +1114,7 @@ class CausalTransformer(LinearProducts):
             attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
             coordinates=coordinates, conditioning=conditioning,
             progress=progress, routed_experts=routed_experts, routed=routed, loop_passes=loop_passes)
-        if self.is_initializing() and self.dspark is not None:
+        if self.is_initializing() and self.drafts_blocks:
             decoder_drafts.reach(self, tokens, x.dtype)
         if self.is_initializing() and self.mtp:
             # Flax creates a parameter where a call first reaches it, and the
@@ -1073,7 +1125,7 @@ class CausalTransformer(LinearProducts):
                 self, prediction, tokens, train=train, input_embeddings=input_embeddings,
                 image_groups=image_groups, block_groups=block_groups, rotary_positions=rotary_positions,
                 coordinates=coordinates)
-        return self.logits_from_hidden(x)
+        return self.logits_from_hidden(x) if self.vocab_head else x
 
     def states_and_logits(self, tokens, **kwargs):
         """Return the prediction-input states and the logits from one forward pass.
@@ -1139,6 +1191,10 @@ class CausalTransformer(LinearProducts):
         return level_of(self.continuum_level, index).step_terms(
             hidden, parts, functools.partial(decoder_head.quantizer, self), passed)
 
+    def head_scores(self, x):
+        """The head's scores of `x` before the final logit cap (`decoder_head.head_scores`)."""
+        return decoder_head.head_scores(self, x)
+
     def head_logits(self, x):
         """The fp32 head over states past the continuum levels (`continuum_states`), or final states
         (`decoder_head.head_logits`)."""
@@ -1193,24 +1249,49 @@ class CausalTransformer(LinearProducts):
 
     def draft(self, context, tokens, *, decode: bool = True, coordinates: Coordinates | None = None,
               choose=None):
-        """Draft a DSpark block after each row's last context position (`decoder_drafts.draft`)."""
+        """Draft a block after each row's last context position (`decoder_drafts.draft`)."""
         return decoder_drafts.draft(self, context, tokens, decode=decode, coordinates=coordinates,
                                     choose=choose)
 
     def reach_drafter(self, tokens, dtype):
-        """Create the DSpark drafter's parameters, which no forward pass reaches (`decoder_drafts.reach`)."""
+        """Create the block drafter's parameters, which no forward pass reaches (`decoder_drafts.reach`)."""
         return decoder_drafts.reach(self, tokens, dtype)
 
     def draft_context(self, prediction_inputs: Mapping) -> jax.Array:
-        """DSpark's context `[B, S, targets * D]` from `prediction_inputs`
+        """The block drafter's context `[B, S, targets * D]` from `prediction_inputs`
         (`decoder_drafts.draft_context`)."""
         return decoder_drafts.draft_context(self, prediction_inputs)
 
     def init_draft_cache(self, batch_size: int):
-        """Open the drafter's window caches for `batch_size` rows, apart from the trunk's, as its stages
-        state them (`decoder_cache.named_caches`), tracing no forward."""
+        """Open the block drafter's caches for `batch_size` rows, apart from the trunk's, as its stages (or
+        its Markov drafter) state them (`decoder_cache.named_caches`), tracing no forward."""
+        if self.block_draft is not None:
+            put_opened(self, named_caches([self.block_drafter], batch_size))
+            return
         assert self.dspark is not None
         put_opened(self, named_caches(self.dspark_stages, batch_size))
+
+    @property
+    def drafts_blocks(self) -> bool:
+        """Whether the model carries a block drafter (`dspark` or `block_draft`; `BlockDrafting`)."""
+        return self.dspark is not None or self.block_draft is not None
+
+    @nn.nowrap
+    def visits(self) -> tuple[int, ...]:
+        """The layer each run of a forward runs, in order: a looped block's once a pass (`Loop.steps`), the
+        layers before and after it once; what a Markov block drafter's taps index (`MarkovBlockDraft`)."""
+        if self.loop is None:
+            return tuple(range(self.num_layers))
+        visits, following = [], 0
+        for first, end in self.loop.schedule(self.num_layers):
+            visits += [*range(following, first), *tuple(range(first, end)) * self.loop.steps]
+            following = end
+        return (*visits, *range(following, self.num_layers))
+
+    def anchor_embeddings(self, tokens):
+        """`tokens` `[B]` embedded as the first layer reads them (`token_embeddings`, `scaled_embeddings`):
+        a Markov block drafter's anchors (vLLM's `Inkling2DSparkDecoder.embed_block`)."""
+        return self.scaled_embeddings(self.token_embeddings(tokens))
 
     def init_mtp_cache(self, batch_size: int):
         """Open the prediction depths' caches for `batch_size` rows, apart from the trunk's, as the depths
@@ -1265,7 +1346,8 @@ class CausalTransformer(LinearProducts):
 
     def logits_from_hidden(self, hidden):
         """Return the logits of final states `hidden`: the head `__call__` and every MTP depth score with,
-        the continuum level first where the model has one."""
+        the continuum level first where the model has one; refused where the decoder keeps no vocabulary
+        head (`vocab_head`)."""
         return decoder_head.head_logits(
             self, hidden if self.continuum is None else chain_states(self.continuum_level, hidden))
 
@@ -1400,9 +1482,13 @@ class CausalTransformer(LinearProducts):
             # nothing unless a caller opens the collection.
             self.sow(_FINAL, 'states', residual, reduce_fn=lambda _, value: value, init_fn=lambda: None)
         streams, x = self._collapse(residual)
-        hidden = self.exit_states(x)
-        self._gate_exit(hidden)
-        hidden = self.head_states(hidden)
+        normed = self.exit_states(x)
+        if (self.block_draft is not None and not self.is_initializing()
+                and self.is_mutable_collection('prediction_inputs')):
+            # A Markov block drafter's last tap (`decoder_drafts.draft_context`).
+            self.sow('prediction_inputs', decoder_drafts.FINAL_STATES, normed,
+                     reduce_fn=lambda _, value: value, init_fn=lambda: normed)
+        hidden = self.head_states(normed)
         # V4's depth input: inference/model.py MTPBlock.forward at b5968e9.
         prediction = hidden if self.mtp_hyper_connections is None else streams
         if (self.mtp_hyper_connections is not None and not self.is_initializing()
@@ -1415,14 +1501,6 @@ class CausalTransformer(LinearProducts):
         """Run the layer stack over `x` once, or as `loop` says (`looping.run_loop`): its block's later
         passes under one scan, so a step's program holds two passes whatever the loop's count."""
         return run_loop(self, x, **stack)
-
-    def _gate_exit(self, normed):
-        """Sow the exit gate's logit for the output's states into `exits`, after each earlier pass's."""
-        if self.loop is None or not self.loop.exit_gate:
-            return
-        logit = self.early_exit_gate(normed)
-        if not self.is_initializing():
-            self.sow(EXITS, 'logits', logit)
 
     def exit_states(self, x):
         """The stack's one residual `x` as it leaves for the head and the exit gate: through the final norm
@@ -1455,12 +1533,14 @@ class CausalTransformer(LinearProducts):
         return normed.astype(wide) / jnp.asarray(self.logits_scaling, wide)
 
     def stack(self, x, *, train: bool, decode: bool, per_layer_input, attention_metadata=None,
-              span: tuple[int, int] | None = None, prior_bank=None):
+              span: tuple[int, int] | None = None, prior_bank=None, kv_store=None):
         """Run the layer stack over `x` as the plain loop, as scanned runs, or as a pipeline over the stages
         (`decoder_stages.stack`), each layer of a looped block that passes messages reading `prior_bank`
-        (`Loop.messages`)."""
+        (`Loop.messages`), its layers' providers' publications read from and left in `kv_store` (a loop's
+        part's, `dew.nn.backbones.looping`; a fresh one where None)."""
         return decoder_stages.stack(self, x, train=train, decode=decode, per_layer_input=per_layer_input,
-                                    attention_metadata=attention_metadata, span=span, prior_bank=prior_bank)
+                                    attention_metadata=attention_metadata, span=span, prior_bank=prior_bank,
+                                    kv_store=kv_store)
 
     def residual_summary(self, x) -> jax.Array:
         """The `[B, S, D]` summary of the residual `x` a block of a looped pass leaves its pass after
@@ -1470,10 +1550,12 @@ class CausalTransformer(LinearProducts):
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """Where the run a pipeline over `stages` (or one stage's scan) stacks is stored in `store`, the
-        variables a stage-local state is made from (`decoder_stages.stage_view`): none for a looped stack, nor
-        on one stage where no scan stacks a run (a stack that does not scan, or whose runs are one layer
-        each)."""
-        if self.loop is not None:
+        variables a stage-local state is made from (`decoder_stages.stage_view`): on one stage each run its
+        scan reads, a looped stack's each part's apart (`loop_spans`), a block whose training passes read
+        it gathered by layer marked so (`DecoderBank.gathered`, `Loop.gathered`), which a decode reads
+        stacked; none for a looped stack over a pipeline, which runs it whole, nor on one stage where no
+        scan stacks a run (a stack that does not scan, or whose runs are one layer each)."""
+        if self.loop is not None and stages > 1:
             return ()
         # A one-stage state another run stacked, which this stack does not scan, holds the runs this stack
         # scanning would (its periods among them): read as that stack's, it goes back onto its layers.
@@ -1483,18 +1565,25 @@ class CausalTransformer(LinearProducts):
             view = self._view_of(store, lambda module: decoder_stages.stage_view(module, stages))
         if stages == 1 and not (scans and any(count > 1 for _, count in view.groups)):
             return ()
-        return (DecoderBank((), view),)
+        frozen = (stages == 1 and not view.holds(dict(store).get('params', {}))
+                  and any(isinstance(tree, Mapping) and view.holds(tree)
+                          for name, tree in store.items() if name != 'params'))
+        return (DecoderBank((), view, frozen=frozen, gathered=self.loop is not None and self.loop.gathered),)
 
-    def _loop_spans(self) -> tuple[tuple[int, int], ...]:
+    @nn.nowrap
+    def loop_spans(self) -> tuple[tuple[int, int], ...]:
         """The layer ranges this decoder runs separately (`run_loop`), in order: the whole stack without a
-        loop, or its prelude, its block (each message block apart under `Loop.messages`) and its coda."""
+        loop, or its prelude, its block (each message block apart under `Loop.messages`) and its coda: no
+        scanned run crosses from one into the next (`groups`, `decoder_stages.one_stage_runs`)."""
         if self.loop is None:
             return ((0, self.num_layers),)
-        first, end = self.loop.layers or (0, self.num_layers)
-        block = (self.loop.messages.blocks(first, end) if self.loop.messages is not None
-                 else ((first, end),) if end > first else ())
-        return (*(((0, first),) if first > 0 else ()), *block,
-                *(((end, self.num_layers),) if end < self.num_layers else ()))
+        spans, following = [], 0
+        for first, end in self.loop.schedule(self.num_layers):
+            spans += [*(((following, first),) if following < first else ()),
+                      *(self.loop.messages.blocks(first, end) if self.loop.messages is not None
+                        else ((first, end),) if end > first else ())]
+            following = end
+        return (*spans, *(((following, self.num_layers),) if following < self.num_layers else ()))
 
     def banked_collections(self, span: tuple[int, int] | None = None) -> tuple[str, ...]:
         """Return the collections whose layer subtrees the store holds as banks.
@@ -1518,7 +1607,7 @@ class CausalTransformer(LinearProducts):
         return banked_collections(groups, self.variables)
 
     def residual_dtype(self, x, *, train: bool, decode: bool, per_layer_input,
-                       attention_metadata=None, first: int = 0) -> jnp.dtype:
+                       attention_metadata=None, first: int = 0, kv_store=None) -> jnp.dtype:
         """Return the dtype the residual stream settles in: `x`'s promoted with layer `first`'s output.
 
         A scan carries one dtype through, and each pipeline stage takes the
@@ -1531,8 +1620,10 @@ class CausalTransformer(LinearProducts):
         call's own path: opened beyond them, an attention sowing its QK-Clip
         maxima decided a kernel for a mask the call never builds (a cache made
         under a chosen template refused, row 4101). Its routes are no route the
-        call takes (`generation.routes`, alone). A banked store answers from
-        its bank's first row without fetching it.
+        call takes (`generation.routes`, alone). It reads a copy of the
+        publications the span enters with (`kv_store`), so a span opening on
+        a layer that reads its provider's reads them. A banked store answers
+        from its bank's first row without fetching it.
         """
         layer = self.layers[first]
         streams = x.streams if isinstance(x, Carried) else x
@@ -1541,80 +1632,60 @@ class CausalTransformer(LinearProducts):
         with generation.routes(alone=True):
             output = jax.eval_shape(lambda held: layer.apply(
                 held, x, mutable=opened, rngs={'params': jax.random.key(0)},
-                train=train, decode=decode, kv_store={} if self.provides else None,
+                train=train, decode=decode,
+                kv_store=dict(kv_store) if kv_store is not None else ({} if self.provides else None),
                 per_layer_input=None if per_layer_input is None else per_layer_input.layer(first),
-                attention_metadata=attention_metadata), self._layer_shapes_at(first))
+                attention_metadata=attention_metadata), self.layer_shapes((first,))[0])
         output = output if opened is False else output[0]
         output = output.streams if isinstance(output, Carried) else output
         return jnp.result_type(streams.dtype, output.dtype)
 
-    def first_layer_shapes(self) -> dict:
-        """Return the stack's first layer's variables as shape/dtype structs (`layer_shapes`)."""
-        return self.layer_shapes(0)
-
-    def layer_shapes(self, run: int) -> dict:
-        """Return the first layer of the stack's run `run` (`groups`) as shape/dtype structs.
-
-        These are the layer's variables, a bank's first row with the layer axis
-        dropped, or the layer's variables completed by the bank's
-        (`banked_collections`), or a stage-local store's first stage's first
-        row of the run that holds the layer (`StackView.stage_form`), on one
-        stage too. Nothing is read, fetched or sliced.
-        """
-        return self._layer_shapes_at(self.groups[run][0], run=run)
-
     @nn.nowrap
-    def _layer_shapes_at(self, index: int, *, run: int | None = None) -> dict:
-        """Layer `index`'s stored variables as shape/dtype structs (`layer_shapes`), skipping captured
-        intermediates, which are outputs a layer never reads (and may hold non-array returns, row 11882)."""
-        if run is None:
-            run = next(position for position, (start, count) in enumerate(self.groups)
-                       if start <= index < start + count)
-        start, count = self.groups[run]
-        # The banks the run holding the layer keeps, its own alone: a looped pass's view hides the other
-        # spans' (`PassView`), which a whole-stack classification would refuse.
-        banked = self.banked_collections((start, start + count))
-        bank = StackView(self.groups).bank_names()[run]
-        layer = f'layers_{index}'
-        reader = self.variables.get('streaming', {}).get(bank, {}).get('bank')
-        if reader is not None:
-            return reader.shapes()
-        stacked = count > 1
+    def layer_shapes(self, layers: Sequence[int] | None = None) -> tuple[dict, ...]:
+        """Return stored layers `layers`' variables as shape/dtype structs, by default each run's first
+        (`groups`): what a decode cache's holders bind a run's layer to (`decoder_cache.trunk_cache`) and a
+        span's first layer runs over abstractly (`residual_dtype`).
 
-        def shapes(leaf, drop: bool):
-            return jax.ShapeDtypeStruct(leaf.shape[1:] if drop else leaf.shape, leaf.dtype)
+        In each collection, skipping captured intermediates (outputs a layer never reads, which may hold
+        non-array returns, row 11882), a layer's own entry joined with its row of each run that holds it,
+        the row's axes dropped: a bank's (a store banked by run, a bank beside its layers' rows, at a
+        collection's top alone), a stage-local store's, a pipeline's or one stage's, or a run as one stage's
+        scan reads it (`stage_sites`: a decode cache opened so, a periodic run's at the layer's position),
+        each found through the view that holds it (`StackView.run_at`); a streamed bank's from its reader.
+        The views are planned once for every layer asked (row 14302), and nothing is read, fetched or
+        sliced."""
+        groups = self.groups
+        layers = tuple(start for start, _ in groups) if layers is None else tuple(layers)
+        banks = StackView(groups)
+        names = banks.bank_names()
+        streamed = self.variables.get('streaming', {})
+        readers = [streamed.get(names[next(run for run, (start, count) in enumerate(groups)
+                                         if start <= index < start + count)], {}).get('bank')
+                   for index in layers]
+        views = () if all(reader is not None for reader in readers) else tuple(
+            site.view for site in self.stage_sites(self.variables, stage_count(self.variables)))
+        # The decoder's banks are its runs' names at the top of a collection alone: under `stages` a
+        # pipeline's runs are named within their stage, and only the stage views read them.
+        collections = {collection: (tree, {key: node for key, node in tree.items() if key != 'stages'})
+                       for collection, tree in self.variables.items() if collection != _INTERMEDIATES}
 
-        variables = {}
-        for collection, tree in self.variables.items():
-            if collection == _INTERMEDIATES:
-                continue
-            if collection in banked:
-                # A banked cache holds no entry for a layer that caches nothing.
-                if bank in tree:
-                    variables[collection] = jax.tree.map(
-                        functools.partial(shapes, drop=stacked), tree[bank])
-                continue
-            held = {}
-            if stacked and bank in tree:
-                held = jax.tree.map(functools.partial(shapes, drop=True), tree[bank])
-            if layer in tree:
-                held = merge(held, jax.tree.map(functools.partial(shapes, drop=False), tree[layer]))
-            for name, stage in tree.get('stages', {}).items():
-                layers = group_layers(name)
-                # A run that holds the layer: a one-stage run its group stacks, beside the leaves its
-                # stage-local state keeps on the layer itself (a frozen base joined in), or a pipeline's run
-                # where no such layer runs before it.
-                if layers is not None and layers.start == index and (stacked or layer not in tree):
-                    # The stage axis, a run's own layer axis; a periodic run's first layer at its first
-                    # position.
-                    rows = 1 + (len(layers) > 1)
-                    if run_period(self.scan_keys, index, len(layers)) > 1:
-                        stage, rows = stage['layers_0'], 2
-                    held = merge(held, jax.tree.map(
-                        lambda leaf, rows=rows: jax.ShapeDtypeStruct(leaf.shape[rows:], leaf.dtype), stage))
-            if held:
-                variables[collection] = held
-        return variables
+        def row_shapes(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...]):
+            node = functools.reduce(lambda node, key: node[key], keys, tree)
+            return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape[len(rows):], leaf.dtype), node)
+
+        def shapes(index: int) -> dict:
+            layer, variables = f'layers_{index}', {}
+            for collection, (tree, top) in collections.items():
+                found = (banks.run_at(top, layer), *(view.run_at(tree, layer) for view in views))
+                places = [*([((layer,), ())] if layer in tree else []),
+                          *dict.fromkeys(place for place in found if place is not None)]
+                if places:
+                    variables[collection] = functools.reduce(
+                        merge, [row_shapes(tree, keys, rows) for keys, rows in places])
+            return variables
+
+        return tuple(reader.shapes() if reader is not None else shapes(index)
+                     for index, reader in zip(layers, readers, strict=True))
 
     @nn.nowrap
     def stage_split(self, stages: int) -> StageSplit:
@@ -1910,8 +1981,9 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def generation_refusal(self) -> str | None:
-        """Why a generation loop cannot continue this decoder's rows (`decoder_refusals.generation`)."""
-        return decoder_refusals.generation(self)
+        """Why a generation loop cannot continue this decoder's rows (`decoder_refusals.generation`): none
+        where it keeps no vocabulary head (`vocab_head`)."""
+        return decoder_head.HEADLESS if not self.vocab_head else decoder_refusals.generation(self)
 
     @nn.nowrap
     def fork_refusal(self, train: bool = False) -> str | None:
@@ -1945,7 +2017,7 @@ class CausalTransformer(LinearProducts):
                      if mixer is not None)
 
     @property
-    def indexed_mixers(self) -> tuple[MLAMixer, ...]:
+    def indexed_mixers(self) -> tuple[IndexedMixer, ...]:
         return tuple(indexed for mixer in self.declared_mixers for indexed in mixer.indexed_mixers)
 
     @property

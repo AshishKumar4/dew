@@ -21,7 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from attention_oracle import attention_terms, kept
+from attention_oracle import kept, traced_attention_terms
 from gpu_flow import cell
 from kernel_matrix import AXES
 from reference_error import assert_as_exact
@@ -29,6 +29,7 @@ from test_attention_mosaic import FED, WGMMA, _residuals
 
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_route, report
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 MAINLOOP = "attention_mainloop"
 """The choice of the mainloop the route's passes run on (`attention_route.MAINLOOP`)."""
@@ -82,9 +83,9 @@ def _hooks(case: dict[str, str], params: tuple) -> template.Hooks | None:
     """`case`'s hook over its drawn `params`: one function a hook, so every case's call of it is the one the
     template's analyses of a hook (its legality, traced at each tile shape) are kept for."""
     if case["hook"] == "softcap":
-        return template.Hooks(_softcapped)
+        return template.Hooks(score=Hook(_softcapped))
     if case["hook"] in BIAS:
-        return template.Hooks(_biased, tuple(template.Param(param, BIAS[case["hook"]]) for param in params))
+        return template.Hooks(score=Hook(_biased, tuple(Side(param, BIAS[case["hook"]]) for param in params)))
     return None
 
 
@@ -94,22 +95,26 @@ def _param_shape(kind: template.Kind, heads: int) -> tuple:
 
 
 def terms_of(keep, heads: int, *, kind: template.Kind | None = None, softcap: float | None = None):
-    """The output's and the gradients' float64 terms (`attention_terms`) of a step `s + a + 2 b` under two
-    parameters of `kind` (a bias of the logits, its terms an entry's, summed over the queries a key's
-    shares, twice them for `b`), or under a `softcap`, or neither."""
+    """The output's and the gradients' float64 terms (`traced_attention_terms`, a program a GPU tier's
+    prepare compiles ahead) of a step `s + a + 2 b` under two parameters of `kind` (a bias of the logits, its
+    terms an entry's, summed over the queries a key's shares, twice them for `b`), or under a `softcap`, or
+    neither."""
     def terms(query, key, value, dout, *params):
-        bias = None
-        if kind is not None:
-            def tile(param):
-                param = np.asarray(param, np.float64)
-                return param[:, :, None, :] if kind is template.Kind.KEY else param
+        with jax.enable_x64(new_val=True):
+            bias = None
+            if kind is not None:
+                def tile(param):
+                    param = jnp.asarray(param, jnp.float64)
+                    return param[:, :, None, :] if kind is template.Kind.KEY else param
 
-            bias = np.broadcast_to(tile(params[0]) + 2.0 * tile(params[1]), (1, heads, LENGTH, LENGTH))
-        out, dq, dk, dv, *entries = attention_terms(query, key, value, dout, keep, softcap=softcap, bias=bias)
-        if kind is None:
-            return out, dq, dk, dv
-        shared = np.sqrt(np.sum(np.square(entries[0]), axis=2)) if kind is template.Kind.KEY else entries[0]
-        return out, dq, dk, dv, shared, 2.0 * shared
+                bias = jnp.broadcast_to(tile(params[0]) + 2.0 * tile(params[1]), (1, heads, LENGTH, LENGTH))
+            out, dq, dk, dv, *entries = traced_attention_terms(query, key, value, dout, keep, softcap=softcap,
+                                                               bias=bias)
+            if kind is None:
+                return out, dq, dk, dv
+            shared = (jnp.sqrt(jnp.sum(jnp.square(entries[0]), axis=2)) if kind is template.Kind.KEY
+                      else entries[0])
+            return out, dq, dk, dv, shared, 2.0 * shared
 
     return terms
 

@@ -9,6 +9,7 @@ import contextvars
 import dataclasses
 import functools
 import os
+import weakref
 from collections.abc import Callable, Mapping
 
 import jax
@@ -71,8 +72,21 @@ class _Windowed:
                             for index in range(_window_count(arguments))])
 
 
+class _Adapting:
+    """An arm adapting another (`fn`), whose marks and mode are its arm's (`_RunToRun`, `_LibraryChecked`)."""
+
+    fn: Callable
+
+    def __getattr__(self, name):
+        # Its arm's marks and mode; its own field, before it is set, and no dunder (a jit's `__wrapped__`,
+        # which would state the record as the wrapper it is not, `dew._stated.stated`).
+        if name == "fn" or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.fn, name)
+
+
 @dataclasses.dataclass(frozen=True)
-class _RunToRun:
+class _RunToRun(_Adapting):
     """An arm whose outputs vary in their last bits from run to run on the same inputs (`run_to_run`):
     the gate compiles `fn` as it compiles any arm (`_arms`) and judges each draw by the one run it makes. A
     frozen record, stated by its arm and its reason (`truths_ahead.arm_role`)."""
@@ -83,20 +97,14 @@ class _RunToRun:
     def __call__(self, *inputs, **options):
         return self.fn(*inputs, **options)
 
-    def __getattr__(self, name):
-        # Its arm's marks and mode; its own field, before it is set, and no dunder (a jit's `__wrapped__`,
-        # which would state the record as the wrapper it is not, `dew._stated.stated`).
-        if name == "fn" or name.startswith("__"):
-            raise AttributeError(name)
-        return getattr(self.fn, name)
-
 
 def _layers(fn):
-    """`fn` and every arm it adapts, outermost first: through a declaration (`_RunToRun`), a window loop
-    (`_Windowed`) and a reference's unrewritten scope (`Unrewritten`)."""
+    """`fn` and every arm it adapts, outermost first: through an arm adapting it (`_Adapting`: a declaration,
+    a library arm's check), a window loop (`_Windowed`) and a reference's unrewritten scope
+    (`Unrewritten`)."""
     while True:
         yield fn
-        if isinstance(fn, _RunToRun | _Windowed):
+        if isinstance(fn, _Adapting | _Windowed):
             fn = fn.fn
         elif isinstance(fn, Unrewritten):
             fn = fn.wrapped
@@ -175,11 +183,31 @@ def without_ynn(fn, **jit_options):
 
     if getattr(fn, "without_ynn", False):
         return fn
+    own = jit_options.get("compiler_options")
     if placed_platform() == "cpu":
-        jit_options["compiler_options"] = {**switched_off(), **(jit_options.get("compiler_options") or {})}
+        jit_options["compiler_options"] = {**switched_off(), **(own or {})}
     compiled = jax.jit(fn, **jit_options)
     compiled.without_ynn = True
-    return compiled
+    return with_own_options(compiled, own)
+
+
+_OWN_OPTIONS: "weakref.WeakKeyDictionary[Callable, dict]" = weakref.WeakKeyDictionary()
+"""Each program's caller's own compiler options (`without_ynn`'s: a cuBLAS reference's), which its twin as
+written keeps (`own_options`), as the program it is compiled from."""
+
+
+def with_own_options[Fn: Callable](fn: Fn, options: Mapping | None) -> Fn:
+    """`fn`, its caller's `options` (none where empty) kept for its twin as written (`own_options`)."""
+    if options:
+        _OWN_OPTIONS[fn] = dict(options)
+    return fn
+
+
+def own_options(fn) -> dict | None:
+    """The compiler options `fn`'s caller gave it (`with_own_options`), which its twin as written compiles
+    with over `as_written`'s; None where it gave none (an attention arm's, whose twin compiles as written
+    alone)."""
+    return _OWN_OPTIONS.get(fn)
 
 
 def as_recorded[Arm: Callable](fn: Arm, pilots: range | None = None) -> Arm:
@@ -372,6 +400,7 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     run = unrewritten if reference and not _declared(fn) else _as_is
     if isinstance(fn, _RunToRun):
         return _RunToRun(_compiled(fn.fn, compile, pairing, reference=reference, written=written), fn.why)
+    own = own_options(fn) if written else None
     fn = _own_function(fn) if written else fn
     if _given(fn) or getattr(fn, "without_ynn", False):
         return run(fn)
@@ -386,8 +415,8 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     if isinstance(fn, _Windowed):
         return _Windowed(_compiled(fn.fn, compile, pairing, reference=reference, written=written))
     if written:
-        return run(Written(fn)) if compile is jax.jit else _Paired(pairing, run(Written(fn, compile)),
-                                                                   run(Written(fn)))
+        return run(Written(fn, own_options=own)) if compile is jax.jit else _Paired(
+            pairing, run(Written(fn, compile, own_options=own)), run(Written(fn, own_options=own)))
     return run(compile(fn)) if compile is jax.jit else _Paired(pairing, run(compile(fn)), run(jax.jit(fn)))
 
 
@@ -439,16 +468,37 @@ class _Paired:
         return not self.pairing.with_ynn
 
     def __call__(self, *inputs, **options):
-        if self.pairing.with_ynn:
-            return self.plain(*inputs, **options)
-        compiled = self.ahead.get(_signature(inputs)) if self.ahead and not options else None
-        return (compiled or self.without)(*inputs, **options)
+        # Keyword options a call passes its program take no compile ahead, whose signature held none.
+        return ((None if options else self._ahead(inputs)) or self.selected)(*inputs, **options)
+
+    def _ahead(self, inputs) -> jax.stages.Compiled | None:
+        """The arm's compile ahead at `inputs`' signature (`ahead`, `_ynn_decided`) where its pairing runs
+        without the fusions and holds one; None otherwise: the one choice of its call and its executable."""
+        return None if self.pairing.with_ynn else self.ahead.get(_signature(inputs))
+
+    @property
+    def selected(self) -> Callable:
+        """The program the arm runs (`plain` or `without`, as its pairing decided), whose trace and lowering
+        are its own."""
+        return self.plain if self.pairing.with_ynn else self.without
+
+    def executable(self, inputs) -> jax.stages.Compiled:
+        """The executable the arm runs at `inputs`: its compile ahead (`_ahead`), else its selected program's
+        (`selected`)."""
+        held = self._ahead(inputs)
+        return held if held is not None else self.selected.lower(*inputs).compile()
 
     @property
     def trace(self):
         """The trace of the arm the site runs (JAX's `jit(...).trace`), where it is a compiled program's:
         an arm of Dew's own programs has none."""
-        return (self.plain if self.pairing.with_ynn else self.without).trace
+        return self.selected.trace
+
+    @property
+    def lower(self):
+        """The lowering of the program the arm runs (`selected`), where it is a compiled program's: an arm of
+        Dew's own programs has none."""
+        return self.selected.lower
 
 
 def _signature(inputs) -> tuple:
@@ -464,6 +514,43 @@ def _signature(inputs) -> tuple:
         return type(leaf), getattr(leaf, "shape", ()), getattr(leaf, "dtype", None)
 
     return jax.dtypes.canonicalize_dtype(np.float64), tree, tuple(taken(leaf) for leaf in leaves)
+
+
+class _LibraryChecked(_Adapting):
+    """A library arm (`fn`, as the gate runs it; its `mark`, `truths_ahead.library_arm`'s) whose executable
+    at each call's signature (`_signature`) is checked to make its library's call where it runs on the
+    platform that makes it (`truths_ahead.library_checked`), then run: the executable the arm runs, a pair's
+    compile ahead where it holds one (`_Paired.executable`), else its program's (its `lower`, under its
+    switches: `Unrewritten`'s, a twin's as written), once a signature; the gate's layers see through it
+    (`_layers`), so its pairing is decided as the bare arm's (`_ynn_decided`). Its other attributes are the
+    arm's (row 14096, train 1472's review)."""
+
+    def __init__(self, fn, mark: tuple[str, str], label: str):
+        self.fn, self.mark, self.label, self.executables = fn, mark, label, {}
+
+    def __call__(self, *inputs):
+        from truths_ahead import library_checked
+
+        key = _signature(inputs)
+        if key not in self.executables:
+            executable = (self.fn.executable(inputs) if isinstance(self.fn, _Paired)
+                          else self.fn.lower(*inputs).compile())
+            library_checked(executable, self.mark, self.label)
+            self.executables[key] = executable
+        return self.executables[key](*inputs)
+
+
+def _unchecked(arm):
+    """`arm` without its library check (`_LibraryChecked`), within a declaration and a window loop: the arm a
+    truth that names none runs as its reference, on widened inputs, whose executable is no library's
+    (`reference_error._drawn`)."""
+    if isinstance(arm, _LibraryChecked):
+        return arm.fn
+    if isinstance(arm, _RunToRun):
+        return _RunToRun(_unchecked(arm.fn), arm.why)
+    if isinstance(arm, _Windowed):
+        return _Windowed(_unchecked(arm.fn))
+    return arm
 
 
 def _paired_arms(arms) -> list[_Paired]:
@@ -510,8 +597,9 @@ def _ynn_decided(label: str, arms, inputs) -> None:
     _ynn_option_held()
     refused = None
     for arm in arms:
-        # Through a declaration alone: a window loop's arm takes each window's slices, which the draw is not.
-        arm = arm.fn if isinstance(arm, _RunToRun) else arm
+        # Through the arms that adapt it alone (a declaration, a library arm's check): a window loop's arm
+        # takes each window's slices, which the draw is not.
+        arm = next(layer for layer in _layers(arm) if not isinstance(layer, _Adapting))
         if not isinstance(arm, _Paired) or not hasattr(arm.without, "lower"):
             continue
         try:

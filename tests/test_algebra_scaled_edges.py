@@ -73,34 +73,59 @@ CONSTRUCT = {
 }
 """Each binary operation of the construct, floats in and out, and its truth in float64."""
 
-CONSTRUCT_CELLS = [(name, a, b) for name in CONSTRUCT for a, b in itertools.product(POINTS, repeat=2)
-                   if name != "div" or POINTS[b] != 0]
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_a_base2_exponent_in_the_top_binade_keeps_its_finite_product_and_differentials(dtype):
+    factor = math.log2(math.e)
+    top = 2.0 ** (np.finfo(dtype).maxexp - 1)
+    x = np.asarray([top, -top, top / 2, -top / 2], dtype)
+    direction = np.asarray([1, -2, 0, 4], dtype)
+
+    def orders(x, direction):
+        value, tangent = jax.jvp(scaled.base2, (x,), (direction,))
+        _, pullback = jax.vjp(scaled.base2, x)
+        (cotangent,) = pullback((direction, direction))
+        return value, tangent, cotangent
+
+    with jax.enable_x64(dtype is np.float64):
+        (high, low), (dh, dl), cotangent = jax.jit(orders)(x, direction)
+    leading = dtype(factor)
+    residual = dtype(factor - float(leading))
+    # Normalizing each limb before comparison avoids overflowing the float64 oracle's own product.
+    normalized = x / top
+    np.testing.assert_array_equal(np.asarray(high) / top, normalized * leading)
+    np.testing.assert_array_equal(np.asarray(low) / top, normalized * residual)
+    np.testing.assert_array_equal(dh, direction * leading)
+    np.testing.assert_array_equal(dl, direction * residual)
+    np.testing.assert_array_equal(cotangent, direction * leading)
 
 
-@pytest.mark.parametrize(("name", "x", "y"), CONSTRUCT_CELLS,
-                         ids=[f"{n}-{a}-{b}" for n, a, b in CONSTRUCT_CELLS])
-def test_a_scaled_operation_at_degenerate_inputs_lands_its_float64_truth(name, x, y):
-    """The construct's operation `name` at operands `x` and `y`, jitted: its float64 truth landed once, a zero
-    +0 (`scaled`'s account)."""
+def test_nonfinite_base2_exponents_have_no_rounding_residual():
+    x = np.asarray([-np.inf, np.inf, np.nan, np.finfo(np.float32).max], np.float32)
+    high, low = jax.jit(scaled.base2)(x)
+    np.testing.assert_array_equal(np.asarray(high), [-np.inf, np.inf, np.nan, np.inf])
+    np.testing.assert_array_equal(np.asarray(low), np.zeros_like(x))
+
+
+@pytest.mark.parametrize("name", list(CONSTRUCT))
+def test_a_scaled_operation_at_degenerate_inputs_lands_its_float64_truth(name):
     fn, truth = CONSTRUCT[name]
-    got = float(jax.jit(fn)(np.float32(POINTS[x]), np.float32(POINTS[y])))
-    assert_bits(got, _unsigned_land(truth(POINTS[x], POINTS[y])), "value")
+    cells = [(a, b) for a, b in itertools.product(POINTS, repeat=2) if name != "div" or POINTS[b] != 0]
+    x, y = zip(*((POINTS[a], POINTS[b]) for a, b in cells), strict=True)
+    got = np.asarray(jax.jit(fn)(np.asarray(x, np.float32), np.asarray(y, np.float32)))
+    for made, (a, b) in zip(got, cells, strict=True):
+        assert_bits(made, _unsigned_land(truth(POINTS[a], POINTS[b])), f"{name}({a}, {b})")
 
 
 def _orders(fn, direction):
     """`fn`'s value, its derivative along `direction`, and its second along it twice, one function."""
     def along(moved):
-        return jax.jvp(fn, (moved,), (direction,))[1]
+        return jax.jvp(fn, (moved,), (direction,))
 
     def orders(moved):
-        return fn(moved), along(moved), jax.jvp(along, (moved,), (direction,))[1]
+        (value, first), (_, second) = jax.jvp(along, (moved,), (direction,))
+        return value, first, second
 
     return orders
-
-
-def _derivatives(fn, operand, direction):
-    """`fn`'s value at `operand` and its first two derivatives along `direction` (`_orders`), jitted."""
-    return [float(v) for v in jax.jit(_orders(fn, direction))(operand)]
 
 
 LAW = {
@@ -109,19 +134,17 @@ LAW = {
 }
 """Each binary operation of the law, a ratio of one state."""
 
-LAW_CELLS = [(name, a, b, t)
-             for name in LAW for a, b in itertools.product(POINTS, repeat=2) for t in TANGENTS]
+@pytest.mark.parametrize("name", list(LAW))
+def test_a_finished_and_a_resumed_state_at_degenerate_inputs_hold_their_contract(name):
+    """All pairs and directions, each element and derivative certified by the same arithmetic walk."""
+    cells = [(a, b, t) for a, b in itertools.product(POINTS, repeat=2) for t in TANGENTS]
+    pairs = np.asarray([(POINTS[a], POINTS[b]) for a, b, _ in cells], np.float32)
+    directions = np.asarray([(TANGENTS[t],) * 2 for _, _, t in cells], np.float32)
 
+    def orders(pair, direction):
+        return _orders(lambda x: LAW[name](x[0], x[1]), direction)(pair)
 
-@pytest.mark.parametrize(("name", "x", "y", "tangent"), LAW_CELLS,
-                         ids=[f"{n}-{a}-{b}-d{t}" for n, a, b, t in LAW_CELLS])
-def test_a_finished_and_a_resumed_state_at_degenerate_inputs_hold_their_contract(name, x, y, tangent):
-    """A finished or a resumed state at operands `x` and `y`, both moving by `tangent`: its value and its
-    first and second derivatives, each ratio held to its contract (check 2)."""
-    direction = np.full(2, TANGENTS[tangent], np.float32)
-    orders = _orders(lambda pair: LAW[name](pair[0], pair[1]), direction)
-    pair = np.asarray([POINTS[x], POINTS[y]], np.float32)
-    assert_certified(orders, lambda seed: (pair,), f"{name} at {x}, {y}, d{tangent}", seeds=1)
+    assert_certified(jax.vmap(orders), lambda _: (pairs, directions), name, seeds=1)
 
 
 MERGES = {
@@ -149,23 +172,36 @@ ALONG = ("outputs", "totals", "anchors")
 """The operand a merge moves along."""
 
 
-MERGE_CELLS = [(case, along, tangent) for case in MERGES for along in ALONG for tangent in TANGENTS]
+MERGE_GEOMETRIES = sorted({(len(outputs), scale) for outputs, _, _, scale in MERGES.values()})
 
 
-@pytest.mark.parametrize(("case", "along", "tangent"), MERGE_CELLS,
-                         ids=[f"{case}-{along}-d{tangent}" for case, along, tangent in MERGE_CELLS])
-def test_a_merge_at_degenerate_states_holds_its_contract(case, along, tangent):
-    """The law (`means.merged_output`) at degenerate states, its outputs, totals or anchors moving by
-    `tangent`: its value and its first and second derivatives, each ratio held to its contract (check 2)."""
-    outputs, totals, anchors = (np.asarray(v, np.float32) for v in MERGES[case][:3])
-    units = windows.Units(scale=MERGES[case][3])
-    operands = {"outputs": outputs, "totals": totals, "anchors": anchors}
+def merge_cells(geometry):
+    return [(case, tuple(np.asarray(v, np.float32) for v in MERGES[case][:3]), tangent)
+            for case, (outputs, _, _, scale) in MERGES.items() if (len(outputs), scale) == geometry
+            for tangent in TANGENTS]
 
-    def fn(moved):
-        return means.merged_output(**{**operands, along: moved}, units=units, axis=0)[0]
 
-    orders = _orders(fn, np.full_like(operands[along], TANGENTS[tangent]))
-    assert_certified(orders, lambda seed: (operands[along],), f"{case} along {along}, d{tangent}", seeds=1)
+@pytest.mark.parametrize("geometry", MERGE_GEOMETRIES)
+@pytest.mark.parametrize("along", ALONG)
+def test_a_merge_at_degenerate_states_holds_its_contract(geometry, along):
+    """Certify each element and its two tangents, keeping different directional programs separate."""
+    units = windows.Units(scale=geometry[1])
+    cells = merge_cells(geometry)
+    i = ALONG.index(along)
+
+    def orders(output, weight, anchor, direction):
+        operands = (output, weight, anchor)
+
+        def selected(moved):
+            inputs = (*operands[:i], moved, *operands[i + 1:])
+            return means.merged_output(*inputs, units=units, axis=0)[0]
+
+        return _orders(selected, direction)(operands[i])
+
+    operands = tuple(np.stack(parts) for parts in zip(*(args for _, args, _ in cells), strict=True))
+    directions = np.stack([np.full_like(args[i], TANGENTS[t]) for _, args, t in cells])
+    assert_certified(jax.vmap(orders), lambda _: (*operands, directions),
+                     f"{geometry} along {along}", seeds=1)
 
 
 def test_a_merge_past_its_anchors_resolution_lands_an_infinite_total():
@@ -285,6 +321,89 @@ def test_a_merge_of_anchors_whose_difference_passes_the_format_weighs_its_scaled
         assert float(landed) == anchor
         merges.append([np.asarray(x).tolist() for x in (output(outputs, totals, anchors), merged, total)])
     assert merges[0] == merges[1]
+
+
+@pytest.mark.parametrize(("dtype", "power", "shift"), [
+    (np.float32, 127, 128), (np.float32, 127, 129), (jnp.bfloat16, 127, 128), (np.float16, 15, 16),
+])
+def test_a_merge_keeps_tiny_units_at_opposite_binade_edges(dtype, power, shift):
+    from reference_error import assert_as_exact
+
+    units = windows.Units(scale=2.0 ** -shift)
+
+    def found(y, t, a, dt):
+        def mean(weight):
+            return means.merged_output(y, weight, a, units, 0)[0]
+
+        value, tangent = jax.jvp(mean, (t,), (dt,))
+        return value, tangent, jax.grad(mean)(t)
+
+    def reference(y, t, a, dt):
+        # Independent factors: both powers are normal in f32, so no subnormal constant is multiplied.
+        first = shift // 2
+        x = a.astype(jnp.result_type(a.dtype, jnp.float32))
+        x = (x * (2.0 ** -first)) * (2.0 ** (first - shift))
+        factors = jnp.exp(x - jnp.max(x))
+
+        def mean(weight):
+            mass = factors * weight
+            return (jnp.sum(mass * y[:, 0]) / jnp.sum(mass)).astype(y.dtype)
+
+        value, tangent = jax.jvp(mean, (t,), (dt,))
+        return value, tangent, jax.grad(mean)(t)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (np.asarray([[0.], [2.]], dtype), np.asarray(rng.uniform(0.75, 1.25, 2), dtype),
+                np.asarray([-2.0 ** power, 2.0 ** power], dtype), np.asarray([1, 0], dtype))
+
+    assert_as_exact(found, reference, draw, "tiny merge units and mass derivatives",
+                    seeds=8, truth_fn=reference)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+def test_a_narrow_finished_state_lands_mean_and_mass_in_its_own_format(dtype):
+    def run(y, t, a):
+        return means.merged_state(y, t, a, windows.Units(), 0)
+
+    inputs = (np.asarray([[0], [2]], dtype), np.asarray([1, 3], dtype), np.asarray([1, 1], dtype))
+    for result, expected in zip(jax.jit(run)(*inputs), ([1.5], 4, 1), strict=True):
+        assert result.dtype == dtype
+        np.testing.assert_array_equal(result, np.asarray(expected, dtype))
+
+
+@pytest.mark.parametrize(("dtype", "mantissa"), [(jnp.bfloat16, 7), (np.float16, 10)])
+def test_a_narrow_merged_total_rounds_once_above_its_midpoint(dtype, mantissa):
+    totals = np.asarray([[1, 2.0 ** -(mantissa + 1), 0], [1, 2.0 ** -(mantissa + 1), 2.0 ** -24]], dtype)
+    anchors = np.zeros_like(totals)
+    run = jax.jit(lambda t, a: means.merged_total(t, a, windows.Units(scale=0), 1)[0])
+    np.testing.assert_array_equal(run(totals, anchors), np.asarray([1, 1 + 2.0 ** -mantissa], dtype))
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, np.float16])
+def test_two_words_at_narrow_underflow_and_overflow_boundaries_round_once(dtype):
+    limits = jnp.finfo(dtype)
+    boundary = 2 - 2.0 ** -(limits.nmant + 1)
+    heads = np.asarray([1, 1, -1, boundary, boundary], np.float32)
+    tails = np.asarray([-2.0 ** -24, 2.0 ** -24, -2.0 ** -24, -2.0 ** -24, 2.0 ** -24], np.float32)
+    halfway = limits.minexp - limits.nmant - 1
+    exponents = np.asarray([halfway, halfway, halfway, limits.maxexp - 1, limits.maxexp - 1], np.int32)
+    landed = jax.jit(lambda a, b, e: windows._landed((a, b, e), dtype))(heads, tails, exponents)
+    smallest = limits.smallest_subnormal
+    expected = np.asarray([0, smallest, -smallest, limits.max, np.inf], dtype)
+    np.testing.assert_array_equal(np.asarray(landed).view(np.uint16), expected.view(np.uint16))
+
+
+def test_a_narrow_mass_relocates_before_rounding_past_its_last_binade():
+    totals, anchors = np.asarray([65504, 16], np.float16), np.zeros(2, np.float16)
+    total, anchor = jax.jit(lambda t, a: means.merged_total(t, a, windows.Units(), 0))(totals, anchors)
+    move = 2 * math.log(2)
+    landed_at = np.float16(move)
+    if float(landed_at) < move:
+        landed_at = np.nextafter(landed_at, np.float16(np.inf))
+    reconstructed = np.float64(totals).sum() * np.exp(-float(landed_at))
+    np.testing.assert_array_equal(anchor, landed_at)
+    np.testing.assert_array_equal(total, np.float16(reconstructed))
 
 
 @pytest.mark.parametrize(("outputs", "totals", "anchors"), [((2, 2, 1), (1, 2), (2, 2)),
@@ -452,6 +571,55 @@ def test_an_empty_rows_anchor_is_chosen_by_the_law_before_its_mass_and_tangent()
     assert float(empty) == -math.inf
 
 
+def test_nonfinite_anchors_remove_stale_mass_and_its_derivatives():
+    units = windows.Units()
+    outputs = np.broadcast_to(np.asarray([2, 13, 4], np.float32)[:, None, None], (3, 3, 1))
+    totals = np.ones((3, 3), np.float32)
+    anchors = np.asarray([[0, 0, 0], [-np.inf, np.inf, np.nan], [0, 0, 0]], np.float32)
+    direction = np.broadcast_to(np.asarray([1, 2.0 ** 127, 0], np.float32)[:, None], totals.shape)
+
+    def orders(y, t, a, dt):
+        def run(w):
+            return means.merged_state(y, w, a, units, 0)
+
+        def forward(w):
+            return jax.jvp(run, (w,), (dt,))
+
+        found, tangent = forward(t)
+        mixed = jax.jvp(lambda w: forward(w)[1][0], (t,), (dt,))[1]
+        transpose = jax.grad(lambda w: run(w)[0].sum())(t)
+        return found, tangent, mixed, transpose
+
+    (mean, mass, peak), (dm, dmass, dpeak), mixed, transpose = jax.jit(orders)(outputs, totals, anchors,
+                                                                             direction)
+    np.testing.assert_array_equal(mean, np.full((3, 1), 3))
+    np.testing.assert_array_equal(mass, [2, 2, 2])
+    np.testing.assert_array_equal(peak, [0, 0, 0])
+    np.testing.assert_array_equal(dm, np.full((3, 1), -0.5))
+    np.testing.assert_array_equal(dmass, [1, 1, 1])
+    np.testing.assert_array_equal(dpeak, [0, 0, 0])
+    np.testing.assert_array_equal(mixed, np.full((3, 1), 0.5))
+    np.testing.assert_array_equal(transpose, np.broadcast_to([[-0.5], [0], [0.5]], totals.shape))
+
+
+def test_a_streamed_empty_walk_does_not_put_stale_readouts_in_its_hull():
+    from dew.nn.kernels.templates import attention_algebra
+
+    units = windows.Units()
+    outputs = np.asarray([[[2.], [17.]], [[13.], [19.]]], np.float32)
+    totals = np.asarray([[0., 2.], [1., 1.]], np.float32)
+    anchors = np.asarray([[0., 8.], [-np.inf, np.nan]], np.float32)
+    valid = np.asarray([[True, False], [True, True]])
+
+    @jax.jit
+    def merged(y, t, a, v):
+        return attention_algebra.finished_merged_chunked(units, lambda i: (y[i], a[i], t[i], v[i]), 2)
+
+    mean, peak, mass, *_ = merged(outputs, totals, anchors, valid)
+    np.testing.assert_array_equal(mean, [0.])
+    assert float(mass) == 0.0 and float(peak) == 0.0
+
+
 @pytest.mark.parametrize("jitted", [True, False], ids=["jitted", "op by op"])
 def test_a_merged_totals_anchor_and_move_are_formed_together_in_its_units(jitted):
     """64 float32 totals of `2^127` at anchors `-2^127`, at a scale of `2^-126`: the move their mass `2^133`
@@ -598,25 +766,26 @@ def test_a_ratios_own_sum_transposes_to_its_cotangent_repeated():
     assert (np.asarray(value).tolist(), np.asarray(gradient).tolist()) == ([15.0], [[1.0] * 3] * 2)
 
 
+@jax.jit
+def merged_outputs_and_state(output, total, anchor):
+    units = windows.Units(scale=1.0)
+    return (means.merged_output(output, total, anchor, units=units, axis=0),
+            means.merged_state(output, total, anchor, units=units, axis=0)[0])
+
+
 @pytest.mark.parametrize("states", [7, 8, 9, 17, 33])
-@pytest.mark.parametrize("case", list(CANCELLING_PAIRS := {
-    "a pair past 2^127": 2.0 ** 127 * (1 + 2.0 ** -23), "the largest pair": float(np.finfo(np.float32).max)}))
-def test_states_cancelling_across_a_long_row_merge_to_their_truth(case, states):
+def test_states_cancelling_across_a_long_row_merge_to_their_truth(states):
     """A row of many states, all but three of no mass, whose two largest outputs cancel exactly at its first
     and middle states beside a least normal at its last: the merged output and the merged state's are the
     least normal, bit for bit, however the law reads the row's states (`means._streamed`, a chunk at a
     time: the pair and the least normal in different chunks, where a merge of chunks' landed merges lost
     the least normal to the first chunk's landing, the decode merge's design question)."""
-    big = CANCELLING_PAIRS[case]
-    outputs, totals = np.zeros((states, 1), np.float32), np.zeros(states, np.float32)
-    for place, value in ((0, big), (states // 2, -big), (states - 1, 3 * LEAST)):
-        outputs[place, 0], totals[place] = value, 1.0
-    anchors = np.zeros(states, np.float32)
-    units = windows.Units(scale=1.0)
-    merged = jax.jit(lambda o, w, m: means.merged_output(o, w, m, units=units, axis=0))
-    state = jax.jit(lambda o, w, m: means.merged_state(o, w, m, units=units, axis=0)[0])
-    merged, state = merged(outputs, totals, anchors), state(outputs, totals, anchors)
-    assert [float(np.asarray(merged)[0]), float(np.asarray(state)[0])] == [LEAST, LEAST]
+    for big in (2.0 ** 127 * (1 + 2.0 ** -23), LARGEST):
+        outputs, totals = np.zeros((states, 1), np.float32), np.zeros(states, np.float32)
+        for place, value in ((0, big), (states // 2, -big), (states - 1, 3 * LEAST)):
+            outputs[place, 0], totals[place] = value, 1.0
+        found = merged_outputs_and_state(outputs, totals, np.zeros(states, np.float32))
+        np.testing.assert_array_equal(np.asarray(found), [[LEAST], [LEAST]], err_msg=f"{big=}, {states=}")
 
 
 CANCELLING = {
@@ -627,43 +796,44 @@ CANCELLING = {
 """Each pair of outputs that cancel exactly beside three least normals (the cancelling states' cells)."""
 
 
-@pytest.mark.parametrize("case", list(CANCELLING))
-@pytest.mark.parametrize("order", list(itertools.permutations(range(3))), ids=str)
-def test_states_cancelling_beside_a_least_normal_merge_to_their_truth(case, order):
+def test_states_cancelling_beside_a_least_normal_merge_to_their_truth():
     """States of equal mass whose two largest outputs cancel exactly beside one of three least normals
     (attention's slices near fp32's largest, row 6909's class), in every order: the merged output and the
     merged state's are the least normal, the remaining output over the total mass, bit for bit, as fp32's
     plain merge keeps it (a sum placed beneath the pair's magnitudes flushed the least-normal output, and the
     merge came to 0: attention's check 1 at the law's 513aad8eb, which this sweep's contract cells passed)."""
-    big = CANCELLING[case]
-    outputs = np.asarray([[big], [-big], [3 * LEAST]], np.float32)[list(order)]
     totals, anchors = np.ones(3, np.float32), np.zeros(3, np.float32)
-    units = windows.Units(scale=1.0)
-    merged = jax.jit(lambda o, w, m: means.merged_output(o, w, m, units=units, axis=0))
-    state = jax.jit(lambda o, w, m: means.merged_state(o, w, m, units=units, axis=0)[0])
-    merged, state = merged(outputs, totals, anchors), state(outputs, totals, anchors)
-    assert [float(np.asarray(merged)[0]), float(np.asarray(state)[0])] == [LEAST, LEAST]
+    for case, big in CANCELLING.items():
+        for order in itertools.permutations(range(3)):
+            outputs = np.asarray([[big], [-big], [3 * LEAST]], np.float32)[list(order)]
+            found = merged_outputs_and_state(outputs, totals, anchors)
+            np.testing.assert_array_equal(np.asarray(found), [[LEAST], [LEAST]],
+                                          err_msg=f"{case}: {order}")
 
 
-@pytest.mark.parametrize("case", list(MERGES))
-@pytest.mark.parametrize("tangent", list(TANGENTS))
-def test_a_merged_total_at_degenerate_states_holds_its_contract(case, tangent):
-    """The merged total (`means.merged_total`) at degenerate states, its totals moving by `tangent`: its
-    value the sum of its masses at the anchor it lands at, its factors to it as formed, landed once, and
-    finite, the anchor moved where the sum at the joined one passes the format (the largest total beside
-    three of 2^102 landed past it where its landing read a rounded sum that lost them, the law's review);
-    and its derivatives (linear in the totals) the factors' sum along them, then none."""
-    _, totals, anchors = (np.asarray(v, np.float32) for v in MERGES[case][:3])
-    units = windows.Units(scale=MERGES[case][3])
-    along = np.full_like(totals, TANGENTS[tangent])
-    got = _derivatives(lambda w: means.merged_total(w, anchors, units, 0)[0], totals, along)
-    landing = float(means.merged_total(jnp.asarray(totals), jnp.asarray(anchors), units, 0)[1])
-    significand, exponent = windows._factors_value(jnp.asarray(anchors), jnp.full((1,), landing, jnp.float32),
-                                                  units=units)
-    factors = np.ldexp(np.asarray(significand, np.float64), np.asarray(exponent))
-    value = _unsigned_land(np.sum(totals.astype(np.float64) * factors))
-    assert_bits(got, [value, _unsigned_land(np.sum(factors * along)), 0.0], "value, first, second")
-    assert np.isfinite(got[0]), f"{case}: a total landed past the format"
+@pytest.mark.parametrize("geometry", MERGE_GEOMETRIES)
+def test_a_merged_total_at_degenerate_states_holds_its_contract(geometry):
+    """Each total lands once at its own anchor; the tangent sums its factors, with no second derivative."""
+    units = windows.Units(scale=geometry[1])
+    cells = merge_cells(geometry)
+
+    def orders(totals, anchors, direction):
+        def merged(weights):
+            return means.merged_total(weights, anchors, units, 0)[0]
+
+        return _orders(merged, direction)(totals), means.merged_total(totals, anchors, units, 0)[1]
+
+    totals, anchors = (np.stack(parts) for parts in zip(*(args[1:] for _, args, _ in cells), strict=True))
+    directions = np.stack([np.full_like(args[1], TANGENTS[t]) for _, args, t in cells])
+    got, landed = jax.jit(jax.vmap(orders))(totals, anchors, directions)
+    for i, (case, _, tangent) in enumerate(cells):
+        significand, power = windows._factors_value(anchors[i], landed[i:i + 1], units=units)
+        factors = np.ldexp(np.asarray(significand, np.float64), np.asarray(power))
+        value = _unsigned_land(np.sum(totals[i].astype(np.float64) * factors))
+        expected = [value, _unsigned_land(np.sum(factors * directions[i])), 0.0]
+        actual = [part[i] for part in got]
+        assert_bits(actual, expected, f"{case}, d{tangent}: value, first, second")
+        assert np.isfinite(actual[0]), f"{case}: a total landed past the format"
 
 
 def test_applied_preserves_single_rounding_under_gradual_underflow():
@@ -680,30 +850,17 @@ def test_applied_preserves_single_rounding_under_gradual_underflow():
         assert int(got.view(np.uint32)) == 0x00000000
 
 
-def _unprotected_primitives(jaxpr):
-    """Primitives reachable from `jaxpr` recursing through all nested bodies except `Protected` spans
-    (preserving precision-transform barriers while checking that no window loop or barrier leaks out)."""
-    from dew.nn.derivatives import Protected, marked_call_p
-    from dew.nn.programs import bodies
-
-    seen = set()
-    stack = [jaxpr]
-    while stack:
-        body = stack.pop()
-        for eq in body.eqns:
-            seen.add(eq.primitive)
-            if eq.primitive is marked_call_p and isinstance(eq.params["kind"], Protected):
-                continue
-            stack.extend(bodies(eq))
-    return seen
-
-
 def test_singleton_ratios_emit_no_window_loop_and_hold_degenerate_values():
     """Any 1-state ratio (`means.finished`, `means.resumed`, 1-state `merged_output`, 1-state `merged_state`,
     and an arbitrary signed 1-state `ratios.Ratio`) lowers through `_streamed`'s general singleton path
     without a `while` loop anywhere or any unprotected window `optimization_barrier`, and matches float64
     truth at zero, negative zero, subnormals, and extreme magnitudes (rows 12223, 12269, 12331)."""
-    from dew.nn.programs import equations
+    from reference_error import equations
+
+    from dew.nn.derivatives import Protected, marked_call_p
+
+    def protected(equation):
+        return equation.primitive is marked_call_p and isinstance(equation.params["kind"], Protected)
 
     signed_form = ratios.Ratio(numerator=((-1.0, (("v", 0),)),), denominator=((1.0, (("v", 1),)),),
                                axis=0, reduced=True, units=windows.Units())
@@ -715,9 +872,9 @@ def test_singleton_ratios_emit_no_window_loop_and_hold_degenerate_values():
         (lambda x, y: ratios._ratio_sums((x, y), signed_form), (a, b)),
     ):
         traced = jax.make_jaxpr(sum_fn)(*args).jaxpr
-        all_prims = {eq.primitive for eq in equations(traced)}
-        assert jax.lax.while_p not in all_prims
-        assert jax.lax.optimization_barrier_p not in _unprotected_primitives(traced)
+        assert all(eq.primitive is not jax.lax.while_p for eq in equations(traced))
+        exposed = equations(traced, prune=protected)
+        assert all(eq.primitive is not jax.lax.optimization_barrier_p for eq in exposed)
     merged_traced = jax.make_jaxpr(
         lambda o, w, m: means._merged_state_value(o, w, m, units=windows.Units(), axis=0))(
             a, b[:, 0], np.asarray([-3.0], np.float32)).jaxpr

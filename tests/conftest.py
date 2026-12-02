@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from datetime import timedelta
 from pathlib import Path
@@ -194,11 +195,7 @@ def pytest_runtest_makereport(item, call):
     if (call.when == "call" and call.excinfo is not None
             and not call.excinfo.errisinstance(pytest.skip.Exception) and tier_wire.preparing()
             and (store := _sites_store(item)) is not None and not any(store.glob("*/site.json"))):
-        from truths_ahead import UNPREPARED, unprepared
-
-        frames = [(str(entry.path), entry.lineno + 1) for entry in reversed(call.excinfo.traceback)]
-        unprepared(store, item.nodeid, frames, call.excinfo.exconly().splitlines()[0][:400])
-        where = json.loads((store / UNPREPARED).read_text())["where"]
+        where = recorded_unprepared(store, item.nodeid, call.excinfo)
         report = outcome.get_result()
         report.outcome, report.longrepr = "skipped", (str(item.path), item.location[1] or 0,
                                                       f"computes before its first check-1 site, at {where}: "
@@ -236,8 +233,8 @@ def pytest_runtest_makereport(item, call):
     # A GPU flow's counts (`gpu_flow.REPORTED`), the JUnit property `cells`: a flow none of whose cells ran is
     # unqualified on the GPU it ran for, never green.
     if call.when == "call" and flow is not None and flow.REPORTED:
-        counted = ("cells", json.dumps({key: sum(run[key] for run in flow.REPORTED)
-                                        for key in ("passed", "failed", "skipped")}
+        counted = ("cells", json.dumps({key: sum(run.get(key, 0) for run in flow.REPORTED)
+                                        for key in ("passed", "failed", "skipped", "deferred")}
                                        | {"device": flow.REPORTED[-1]["device"]}))
         flow.REPORTED.clear()
         outcome.get_result().user_properties.append(counted)
@@ -307,6 +304,11 @@ def pytest_runtest_setup(item):
     if jax.device_count() < needed:
         pytest.skip(f"needs a {needed}-device mesh; this run has "
                     f"{jax.device_count()} {jax.default_backend()} device(s)")
+    # A GPU tier runs and prepares a file's gpu-marked tests alone (`tier_wire.GPU_TIER`); the file's other
+    # tests are other lanes'. Skipped at setup, not deselected, so a file's split cuts and keys stay as
+    # they are.
+    if os.environ.get(tier_wire.GPU_TIER) == "1" and item.get_closest_marker("gpu") is None:
+        pytest.skip("the GPU tier runs gpu-marked tests alone")
     users = os.environ.get(lane_environment.USERS_ARITHMETIC) == "1"
     if item.get_closest_marker("gpu") and users != bool(item.get_closest_marker("users_process")):
         # A GPU test runs in the process of its variant alone (tests/model_flows.py): XLA parses a process's
@@ -346,6 +348,17 @@ def judged_on_zeros(excinfo) -> bool:
 
     store = store_wire.COMPILED.get()
     return store is not None and store.judged_its_zeros(excinfo.value)
+
+
+def recorded_unprepared(store: Path, test: str, excinfo) -> str:
+    """A test's failure in its prepare (`excinfo`) recorded unprepared in its `store`
+    (`truths_ahead.unprepared`), and where it stood: the Check 1 site the failure escaped its identity
+    (`truths_ahead.stopped_in`, the innermost site's), its line's text alone where it escaped none."""
+    from truths_ahead import UNPREPARED, stopped_in, unprepared
+
+    frames = [(str(entry.path), entry.lineno + 1) for entry in reversed(excinfo.traceback)]
+    unprepared(store, test, frames, excinfo.exconly().splitlines()[0][:400], site=stopped_in(excinfo.value))
+    return json.loads((store / UNPREPARED).read_text())["where"]
 
 
 def _sites_store(item) -> Path | None:
@@ -391,8 +404,8 @@ def stack_scan(request):
 @pytest.fixture(autouse=True)
 def compiled_ahead(request):
     """A GPU tier part's test's check-1 sites on the part's store of programs compiled ahead
-    (tests/truths_ahead.py, its own directory of the part's, `DEW_TIER_TRUTHS`), whatever marks the test (a
-    `gpu`, `kernel` or `runs` test alike: the part runs each on its GPU), but a flow's, which opens its own
+    (tests/truths_ahead.py, its own directory of the part's, `DEW_TIER_TRUTHS`), a gpu-marked test's, the
+    only kind the part runs (`tier_wire.GPU_TIER`), but a flow's, which opens its own
     (tests/model_flows.py): its prepare, on the node's CPU, compiles each site's truths and arms for the
     node's GPU with that GPU's compile-only device this process's default, on which nothing computes, so a
     test computing more than its draws before its sites fails there (bible §8: no dense math on a node's
@@ -577,8 +590,8 @@ def with_deterministic_ops(monkeypatch):
     """--xla_gpu_deterministic_ops set for the test, whatever the lane's flags: a test of a kernel's
     deterministic schedule, which Dew's kernels choose from the flag as they trace (on a CPU lane too,
     which sets no flag of its own)."""
-    flags = lane_environment.without_deterministic_ops(os.environ.get("XLA_FLAGS", ""))
-    monkeypatch.setenv("XLA_FLAGS", f"{flags} {lane_environment.DETERMINISTIC_OPS}".strip())
+    flags, deterministic = os.environ.get("XLA_FLAGS", ""), lane_environment.DETERMINISTIC_OPS
+    monkeypatch.setenv("XLA_FLAGS", lane_environment.xla_flags.overridden(flags, deterministic))
 
 
 @pytest.fixture
@@ -621,6 +634,10 @@ class WorkerRequests(list):
     def __init__(self):
         super().__init__()
         self.connections: set[int] = set()
+        # The writes the Worker answers 503, as an unavailable one does: each to a path holding one of these.
+        self.refusing: set[str] = set()
+        # The writes the Worker holds unanswered that long, as a stalled one does: path part to seconds.
+        self.stalling: dict[str, float] = {}
 
 
 @pytest.fixture
@@ -686,6 +703,12 @@ def cache_worker():
         def do_PUT(self):
             if not self._authorized():
                 return
+            if any(part in self.path for part in seen.refusing):
+                self._answer(503, close=True)
+                return
+            for part, seconds in seen.stalling.items():
+                if part in self.path:
+                    time.sleep(seconds)
             if not bounds["min_bytes"] <= int(self.headers["Content-Length"]) <= bounds["max_bytes"]:
                 self._answer(413, close=True)
                 return

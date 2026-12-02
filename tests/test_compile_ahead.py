@@ -27,7 +27,7 @@ import process_support
 import pytest
 from lane_environment import without_flags
 from generation_support import COMPILES_ON_CPU
-from jax.extend import custom_call_targets, xla
+from jax.extend import custom_call_targets
 from kernel_compile import gate_generations
 from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
@@ -40,6 +40,7 @@ from dew.nn.sharding import Link
 from dew.objectives.lm import LMObjective
 from dew.optim import AdamW, OptimConfig
 from dew.registry import models
+from dew.telemetry import hlo
 from dew.telemetry.compiles import Compiles
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.targets import AheadTarget, LowerFor
@@ -200,19 +201,13 @@ def test_a_program_compiled_ahead_runs_in_place_of_compiling():
     shapes = jax.ShapeDtypeStruct((4,), jnp.float32, sharding=placed)
     lowered = built.lower(shapes)
     compiled = lowered.compile()
-    loads = []
-
-    def loaded():
-        loads.append(True)
-        return compiled
-
     values = jax.device_put(jnp.arange(4, dtype=jnp.float32), placed)
-    with taking({program_digest(lowered): loaded}), Compiles(None) as compiles:
+    kept = {program_digest(lowered): lambda: compiled}
+    with taking(kept), Compiles(None) as compiles:
         answered = owned_program(lambda values: values * 2 + 1, out_shardings=placed)(values)
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
-    assert loads == [True]
     np.testing.assert_array_equal(np.asarray(answered), np.arange(4) * 2 + 1)
-    with taking({program_digest(lowered): loaded}), Compiles(None) as compiles:
+    with taking(kept), Compiles(None) as compiles:
         owned_program(lambda values: values * 3, out_shardings=placed)(values)
     assert [program.kind for program in compiles.programs].count("compiled") == 1
 
@@ -669,7 +664,7 @@ def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
 
 def test_a_step_compiled_ahead_over_phases_of_other_batches_takes_a_split_that_cuts_each():
     """A run over phases of 12, then 8 rows a step compiles its step ahead in a split that cuts every
-    phase's batch (`Trainer.reading`'s `Loader.batches`), as its fit plans it: a fixed split of 2 compiles,
+    phase's batch (`Trainer._reading`'s `Loader.batches`), as its fit plans it: a fixed split of 2 compiles,
     and one of 3, which cuts the first phase's 12 rows and not the second's 8, is refused, where it was
     compiled ahead for a run that then plans another program (row 4812's review)."""
     from dew.data import Memory, phases
@@ -964,7 +959,7 @@ def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_few
 @pytest.mark.shared_setup("sm90_full_tiled_needs")
 @pytest.mark.parametrize("several", [False, True], ids=["one microbatch", "several"])
 def test_a_frontier_at_the_ladders_top_lists_its_offloaded_sibling_at_its_last_fit(tmp_path, monkeypatch,
-                                                                                    several):
+                                                                                    several, scanned_stacks):
     """A step whose plan is the remat ladder's top ('full') lists, past it, the sibling that keeps what
     'minimal' saves in pinned host memory in place of recomputing it ('minimal_offloaded'): as many device
     bytes as 'full', so no fit rung, but another speed, which the GPUs' timing chooses (row 1932). It is
@@ -975,7 +970,7 @@ def test_a_frontier_at_the_ladders_top_lists_its_offloaded_sibling_at_its_last_f
     compile at one did not fit. Its head tiled from the start, as the fused tiled head's plan beside it
     is: the untiled head's need falls with every microbatch, of which its rows allow any count they divide
     (`planning.splits`), so its own rung fits at some count, and only a step starting at the tiled head has
-    a room where 'full' takes two microbatches and the sibling fits."""
+    a room where 'full' takes two microbatches and the sibling fits. Its stack scanned until row 14457."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, remat_record
     from dew.objectives.base import head_fused_of, head_tile_of
     from dew.training.ahead import compile_ahead
@@ -1228,7 +1223,7 @@ def test_a_compile_only_gpu_holds_the_accumulator_a_step_builds_once(tmp_path, m
     # The run's state as its step holds it (`Trainer.staged`): `fit` hands it back stored, a scanned stack's
     # layers each on its own name again, whose leaves the pool charges apart.
     stepper = fine_tune(MeshSpec().build(jax.devices()[:1]), split=2)
-    run = stepper.staged(stepper.fit(rows, steps=1))
+    run = stepper._as_step(stepper.fit(rows, steps=1))
     built = [part for part in (run.compute, run.window) if part is not None]
     assert probe["fits"] is True
     assert probe["headroom"] == (capacity - ahead.argument_bytes - (ahead.output_bytes - ahead.alias_bytes)
@@ -1294,21 +1289,21 @@ def test_a_step_compiled_ahead_saves_and_loads_whole_and_runs_only_on_its_own_gp
 
 
 GATED_DELTA_AHEAD = """
-import dataclasses, json, sys
+import dataclasses, functools, json, sys
 from pathlib import Path
 from run_kinds import lm
 from dew.config.lm import LMRunConfig
 from dew.nn.kernels.generation import routes
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.registry import ModelConfig
 from dew.training.ahead import AheadOfTime, CompiledAhead
 from dew.training.targets import AheadTarget
 
 root = Path(sys.argv[1])
-model = ModelConfig("causal_transformer", {
-    "emb_features": 128, "num_layers": 1, "num_heads": 2, "head_dim": 64, "mlp_features": 256,
-    "dtype": "bfloat16", "layer_types": ["linear_attention"], "kinds": {"linear_attention": {"mixer": {
-        "class": "gated_delta_net", "fields": {"linear_num_key_heads": 2, "linear_num_value_heads": 2,
-                                               "linear_key_head_dim": 64, "linear_value_head_dim": 64}}}}})
+model = ModelConfig(functools.partial(CausalTransformer, emb_features=128, num_layers=1, num_heads=2,
+    head_dim=64, mlp_features=256, dtype="bfloat16", layer_types=["linear_attention"], kinds={
+    "linear_attention": {"mixer": {"class": "gated_delta_net", "fields": {"linear_num_key_heads": 2,
+    "linear_num_value_heads": 2, "linear_key_head_dim": 64, "linear_value_head_dim": 64}}}}))
 run = LMRunConfig.cli(["--trainer.name", "ahead", "--trainer.checkpoint-dir", str(root / "runs"),
                        "--trainer.steps", "2"],
                       default=dataclasses.replace(lm(root, drawn=False), model=model))
@@ -1428,7 +1423,7 @@ def test_tokamaxs_triton_attention_compiles_ahead_for_a_gpu_with_none_attached(g
     with assumed(generation), jax.sharding.use_abstract_mesh(mesh.abstract_mesh), routes() as taken:
         lowered = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2))).trace(*shapes).lower()
     assert {route.kernel for route in taken} == {"triton"}
-    targets = {instruction.custom_call_target for instruction in xla.instructions(lowered.compiler_ir("hlo"))}
+    targets = {read.custom_call_target for read in hlo.instructions(lowered.compiler_ir("hlo"))}
     assert custom_call_targets.TRITON in targets
     lowered.compile()
 
@@ -1642,11 +1637,11 @@ def test_a_configured_run_compiles_ahead_for_the_multiprocessors_it_states_and_l
     generation (an H100 PCIe's 114 against the canonical H100's 132, rows 3606 and 3669): XLA compiles the
     step and its sampled step over compile-only GPUs of 114 (as they state), and the saved build target and
     the facts its launches derived for are that GPU's, so a GPU of 114 runs it and the canonical one is
-    refused; the rung its plan recorded is that GPU's, which a second build for it reuses, apart from the
-    canonical build's beside it in one record directory. Its runs score no split midway, whose programs a
-    build compiles too (row 4752), so its three builds are their steps' alone (row 3981); the first alone
-    inspects, so compiles a sampled step, which no rung record's key holds. Its GPUs' room is what the step
-    needs at two microbatches, less than one needs (each measured, `need_run`)."""
+    refused; the rung its plan recorded is that GPU's, apart from the canonical build's beside it in one
+    record directory. Its runs score no split midway, whose programs a build compiles too (row 4752), so its
+    three builds are their steps' alone (row 3981); the first alone inspects, so compiles a sampled step
+    and keeps a record of its own (the rung key states inspection) beside the second's for the same GPU.
+    Its GPUs' room is what the step needs at two microbatches, less than one needs (`need_run`)."""
     import dataclasses
 
     from run_kinds import lm
@@ -1694,7 +1689,7 @@ def test_a_configured_run_compiles_ahead_for_the_multiprocessors_it_states_and_l
     assert pcie.derived_for(held) == pcie.target
     with pytest.raises(ValueError):
         pcie.derived_for(gpu_target("sm90"))
-    assert len(list(records.rglob("*.json"))) == 2
+    assert len(list(records.rglob("*.json"))) == 3  # inspected, uninspected and canonical: one record each
 
 
 def test_a_build_holds_a_call_to_the_memory_it_states_else_to_its_least_part_and_loads_where_that_is_held():
@@ -1792,7 +1787,7 @@ def test_a_configured_run_compiles_its_step_ahead_for_a_tpu_topology_with_its_st
 def test_a_run_on_the_examples_clock_compiles_its_step_ahead_reading_its_progress(tmp_path):
     """A decision run bounded in examples, which its objective expands after its bound so no pass counts
     its steps, keeps its progress on the examples clock: compiled ahead for a GPU it lacks, its step reads
-    that progress as fit's does (`Trainer.reading`), under a schedule over the run (`Linear`), and the run
+    that progress as fit's does (`Trainer._reading`), under a schedule over the run (`Linear`), and the run
     ends with the step saved, where it was compiled over no clock and refused the schedule (row 2434). Its
     tickets stream, of no record count, so its evaluations and checkpoints are counted in steps, as its run
     reads them (`CLOCKED`), which its compile reads too to compile its evaluations (row 4752)."""
@@ -1845,7 +1840,7 @@ def test_a_decision_runs_step_compiled_ahead_is_the_program_its_run_lowers_as_fi
                                      default=decision(tmp_path, drawn=False))
     with pytest.raises(Lowered) as lowered:
         lowering.lower(LowerFor("sm90"))
-    assert program_digest(lowered.value.lowered) == AheadOfTime.load(path).program
+    assert program_digest(lowered.value.lowered, lowered.value.options) == AheadOfTime.load(path).program
 
 
 def a_clocked_run_with_a_cooldown_trains_from_its_step_compiled_ahead_compiling_no_other(tmp_path):
@@ -1926,13 +1921,13 @@ each buffer of a value a parameter is then larger than one microbatch's activati
 
 @pytest.mark.parametrize(("generation", "dtype"), ACCUMULATION_CELLS)
 def test_an_accumulating_step_holds_its_gradient_sum_and_no_other_buffer_a_parameter(generation, dtype):
-    """Row 1900: a step that pools four microbatches into a commit, compiled ahead for a GPU, holds
-    beyond the step that commits each one its window's gradient sum, a value a parameter in the
-    parameter's dtype, among its arguments, and no more temporaries than one microbatch's activations,
-    nor more at its peak, outputs included, as XLA's memory analysis of both programs states them. A
-    resident copy of the parameters, a second gradient buffer or a narrow copy kept beside the sum,
-    each two bytes a parameter or more, exceeds that: row 1661's 14 GB on a 4B run surfaced only on a
-    GPU, and this finds its kind on a CPU host."""
+    """Row 1900: a step that pools four microbatches into a commit, compiled ahead for a GPU, holds beyond the
+    step that commits each one its window's gradient sum, a value a parameter in the parameter's dtype, among
+    its arguments, and no more temporaries than one microbatch's activations, nor more at its peak, outputs
+    included, as XLA's memory analysis of both programs states them. A resident copy of the parameters, a
+    second gradient buffer or a narrow copy kept beside the sum, each two bytes a parameter or more, exceeds
+    that: row 1661's 14 GB on a 4B run surfaced only on a GPU, and this finds its kind on a CPU host. Its need
+    holds the window its builder outputs twice at most (row 12400)."""
     from dew.training.ahead import compile_ahead
 
     model = models.build("causal_transformer", vocab_size=VOCAB, **WIDE_MLP, num_kv_heads=2, dtype=dtype)
@@ -1941,8 +1936,7 @@ def test_an_accumulating_step_holds_its_gradient_sum_and_no_other_buffer_a_param
         trainer = Trainer(LMObjective(model, SEQ_LEN), OptimConfig(optimizer=AdamW(), lr=1e-3),
                           key=jax.random.key(0), mesh=MeshSpec().build(gpus(generation)),
                           advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)),
-                          accumulation=accumulation,
-                          split=1)
+                          accumulation=accumulation, split=1)
         trainer.validate(steps=8)
         return compile_ahead(trainer, token_rows(VOCAB, rows, SEQ_LEN + 1))
 
@@ -1956,13 +1950,15 @@ def test_an_accumulating_step_holds_its_gradient_sum_and_no_other_buffer_a_param
     # The window's arguments: its gradient sum, and at most a token row a microbatch it holds to replay.
     assert window.argument_bytes - one.argument_bytes <= gradient + held
     # Its temporaries beside the committing step's: fewer than the smallest buffer the cell catches, a narrow
-    # copy's two bytes a parameter. XLA schedules for a target of stated memory, which may hold a
-    # microbatch's working set a little longer, so they are not held to one microbatch's activations.
+    # copy's two bytes a parameter (XLA's schedule for a stated memory may hold a microbatch's working set
+    # longer, so not one microbatch's activations).
     narrow = 2 * sum(leaf.size for leaf in jax.tree.leaves(shapes))
     assert window.temp_bytes - one.temp_bytes < narrow
-    # Its whole peak, outputs that alias no argument among it: the sum and the rows beside the committing
-    # step's, and less than a narrow copy more.
+    # Its whole peak, outputs aliasing no argument: the sum and rows beside the step's, less a narrow copy.
     assert window.peak_bytes - one.peak_bytes < gradient + held + narrow
+    (built,) = [window.starts[digest].memory for digest in set(window.starts) - set(one.starts)
+                if window.starts[digest].memory.argument == 0]
+    assert window.built.memory - one.built.memory <= 2 * built.output + held + narrow
 
 
 def a_step_compiled_ahead_and_saved_runs_on_its_gpu_in_the_run_s_place(tmp_path):
@@ -2087,7 +2083,6 @@ def test_a_run_takes_an_untuned_step_only_where_its_own_compile_tunes_nothing(tm
     assert at_run.runnable(here) is None
     with pytest.raises(ValueError):
         own.runnable(here)
-
 
 
 def test_a_watched_runs_step_compiled_ahead_carries_its_sampled_step():

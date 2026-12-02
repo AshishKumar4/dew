@@ -10,6 +10,7 @@ from flax import linen as nn
 from dew.batch import Variables
 from dew.mesh import LayoutRefused
 
+from ..attention_residuals import AttentionResiduals, ResidualSite
 from ..dit import ROPE_THETA, ModulatedBlock, _DiTStackOptions, remat_block, rope_for_scan
 from ..flops import MissingFlopsCount, counted_flops, patch_lengths
 from ..precision import at_least_fp32
@@ -41,6 +42,17 @@ class SimpleDiT(_DiTStackOptions):
       time, for MeanFlow and shortcut models (`Process.interval`).
     - `time_scale` scales the Fourier frequencies; keep it small for a model
       trained through a JVP in time.
+    - `attention_residuals` is a depth state the blocks read in place of the
+      running residual (`dew.nn.attention_residuals`, `ModulatedBlock`), read
+      once more before the output layer: DeepCrossAttention's
+      (`AttentionResiduals.deep_cross`), which a DiT carries as Dew's extension of
+      the paper's decoder and ViT. TREAD's routes take each kept token's whole
+      state through their span; every other token's span adds nothing to it,
+      its skipped layers' entries empty in their own slots
+      (`AttentionResiduals.skipped`). A pipeline's stages carry the state as
+      they carry the tokens where each stage's layers read it as every other
+      stage's do (`stage_kinds`: a window over blocks of one layer); a stack
+      whose stages differ runs whole on every stage.
     """
     adaln_silu: bool = True
     text_pooling: Literal["real", "all"] = "real"
@@ -48,6 +60,7 @@ class SimpleDiT(_DiTStackOptions):
     patch_bottleneck: int | None = None
     interval: bool = False
     time_scale: float = 16
+    attention_residuals: AttentionResiduals | None = None
 
     block_prefixes: ClassVar[tuple[str, ...]] = ("dit_block_",)
     """The names the stack's blocks are stored under, `{prefix}N`, one prefix a mixer."""
@@ -80,8 +93,18 @@ class SimpleDiT(_DiTStackOptions):
                 if start <= index <= end:
                     active = active - np.floor(active * ratio).astype(np.int64)
             total += counted_flops(block, active)
+        if self.attention_residuals is not None:
+            read = self._output_read(parent=None)
+            total += read.depth_flops(lengths, read.sources)
         return total + self._output(self.patch_size, self.output_channels).model_flops(
             lengths, self.emb_features)
+
+    @nn.nowrap
+    def _output_read(self, **module):
+        """The depth state's read after the last block (`attention_residuals`), over the whole state."""
+        assert self.attention_residuals is not None
+        return self.attention_residuals.output_read(self.emb_features, self.norm_epsilon, self.num_layers,
+                                                    name='output_res', **module)
 
 
     def setup(self):
@@ -90,6 +113,8 @@ class SimpleDiT(_DiTStackOptions):
         self.conditioning = self._conditioning(self.emb_features, text_pooling=self.text_pooling,
                                               interval=self.interval, time_scale=self.time_scale)
         self.blocks = self.stack()
+        if self.attention_residuals is not None:
+            self.output_res = self._output_read()
         self.output = self._output(self.patch_size, self.output_channels)
 
     def stack(self, *, counted: bool = False) -> list[ModulatedBlock]:
@@ -103,17 +128,27 @@ class SimpleDiT(_DiTStackOptions):
         return ['attn'] * self.num_layers
 
     @nn.nowrap
+    def stage_kinds(self) -> list[tuple[str, ResidualSite | None]]:
+        """Each layer's mixer and depth site (`attention_residuals`), in order: what a pipeline's stages
+        repeat, as each stage runs one program over its local blocks (`pipelines`, `stage_sites`)."""
+        depth = self.attention_residuals
+        return [(kind, None if depth is None else depth.site(index))
+                for index, kind in enumerate(self.kinds())]
+
+    @nn.nowrap
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """`StagedStacks`: the blocks, where `stages` split them (`pipelined`)."""
-        return block_sites((), self.block_prefixes, self.kinds(), stages)
+        return block_sites((), self.block_prefixes, self.stage_kinds(), stages)
 
     @nn.nowrap
     def layer(self, index: int, kind: str, *, counted: bool = False) -> ModulatedBlock:
         """Layer `index`'s block, of mixer `kind`, stored as `dit_block_{index}`; `counted`, unbound
         and without remat."""
+        depth = self.attention_residuals
         block = functools.partial(ModulatedBlock if counted else remat_block(ModulatedBlock, self.remat),
                                   features=self.emb_features, num_heads=self.num_heads, mixer='attention',
                                   adaln_silu=self.adaln_silu, **self._block_options(),
+                                  residual_site=None if depth is None else depth.site(index),
                                   name=f"dit_block_{index}")
         return block(parent=None) if counted else block()
 
@@ -129,17 +164,21 @@ class SimpleDiT(_DiTStackOptions):
         starts = (
             {int(start): (ratio, int(end)) for ratio, start, end in self.checked_routes()} if train else {}
         )
-        if pipelines(self, self.kinds()):
+        # The blocks' residual: the tokens, or the depth state they enter (`attention_residuals`).
+        depth = self.attention_residuals
+        x_seq = x_seq if depth is None else depth.entered(x_seq, self.num_layers)
+        if pipelines(self, self.stage_kinds()):
             if starts:
                 raise LayoutRefused(
                     "TREAD's routes take part of the tokens through a span of the blocks, and a pipeline's "
                     "stages over the stage axis run one program over every token; train the routed model "
                     "on a mesh without a stage axis")
-            return self.output(self.pipelined(x_seq, cond_emb, freqs_cis, train), inv_idx, H, W)
-        rotation, held, kept, end = freqs_cis, None, None, None
+            return self.output(self._depth_left(self.pipelined(x_seq, cond_emb, freqs_cis, train)),
+                               inv_idx, H, W)
+        rotation, held, kept, start, end = freqs_cis, None, None, None, None
         for index, block in enumerate(self.blocks):
             if index in starts:
-                ratio, end = starts[index]
+                (ratio, end), start = starts[index], index
                 held, kept = x_seq, self.kept_tokens(x_seq, ratio, index)
                 # TREAD's `Router.start_route`: the tokens the router keeps.
                 x_seq = gather_positions(x_seq, kept)
@@ -148,10 +187,19 @@ class SimpleDiT(_DiTStackOptions):
                                             dtype=at_least_fp32(x_seq.dtype))
             x_seq = block(x_seq, cond_emb, rotation, train)
             if index == end:
-                x_seq = scatter_tokens(held, kept, x_seq)
-                rotation, held, kept, end = freqs_cis, None, None, None
+                # A token routed past the span keeps what it entered with, the span adding nothing to it: a
+                # depth state's skipped layers close their (empty) entries in their own slots.
+                assert start is not None and end is not None
+                passed = held if depth is None else depth.skipped(held, range(start, end + 1))
+                x_seq = scatter_tokens(passed, kept, x_seq)
+                rotation, held, kept, start, end = freqs_cis, None, None, None, None
 
-        return self.output(x_seq, inv_idx, H, W)
+        return self.output(self._depth_left(x_seq), inv_idx, H, W)
+
+    def _depth_left(self, state):
+        """The stack's output as the output layer reads it: the depth state's last read where the blocks
+        carried one, else the tokens."""
+        return state if self.attention_residuals is None else self.output_res(state)
 
     def pipelined(self, tokens, conditioning, freqs_cis, train: bool):
         """The blocks over `tokens` as a pipeline over the stage axis (`pipelined_blocks`), each row
@@ -185,7 +233,7 @@ class SimpleDiT(_DiTStackOptions):
 
         As in the reference, these are the first `keep` of a uniform shuffle,
         in sequence order."""
-        batch, count, _ = tokens.shape
+        batch, count = tokens.shape[:2]
         noise = jax.random.uniform(self.make_rng("dropout"), (batch, count))
         kept = jnp.sort(jnp.argsort(noise, axis=1)[:, :count - int(count * ratio)], axis=1)
         self.sow("intermediates", f"route_{start}", kept)

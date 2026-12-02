@@ -11,19 +11,17 @@ guided at its default scale.
 
 The native transformer takes channels-last latents and Dew's model time,
 which is the timestep the source's pipeline passes, and returns the flow the
-source returns. Dew in float32 is held to tests/reference_error.py's rule,
-within twice the reference's own RMS distance from float64. Observed on CPU
-(Dew's RMS error over the reference's, Diffusers 0.39.0's recording): the
-forward 1.02 published and 1.01 variant; in bfloat16, 1.18 and 1.13 against
-the source's own bfloat16 run. The variant names `qk_norm` None, which
-Diffusers norms across heads from 0.35.0 on as Dew does (`WanTransformer`).
-The truth is float64 throughout:
-Dew run in float64 with a float64 rotary table lands 3e-16 (RMS) from it.
+source returns. Each recorded arm (published and variant, float32 and
+bfloat16) is held to the source's recording by check 1 over its declared
+seeds (`WAN_SEEDS`, `recorded_runs`), its drawn latents, prompt states and
+times recorded with the source's float64 truth. The variant names `qk_norm`
+None, which Diffusers norms across heads from 0.35.0 on as Dew does
+(`WanTransformer`).
 
 The pipeline walk composes the UMT5 encoder, the transformer, UniPC and the
-VAE as the source composes them; like the other pipeline walks it is held to
-the largest difference over the largest value, 1e-5. Observed: prompt states
-3.2e-7, final latents 2.8e-6, decoded frames 2.7e-6.
+VAE as the source composes them, over drawn prompts and starting latents,
+on par with the source pipeline's own call by check 1, the whole pipeline's
+float64 run the truth (`assert_walked_as_the_source`).
 """
 
 import contextlib
@@ -201,21 +199,17 @@ def streamed(walk):
 
 @pytest.fixture(scope="module")
 def sources(walk):
-    """The saved pipeline Diffusers loads in float32, and read back in float64 inside `float64` with its
-    UniPC tables widened (the recorder's `float64_scheduler`), with the context that widens a call into it."""
+    """The saved pipeline Diffusers loads in float32, and read back in float64 inside `float64`, its UniPC
+    scheduler the class's independent float64 oracle (tools/float64_schedulers.py), with the context that
+    widens a call into it."""
     import torch
     from diffusers import WanPipeline
-    from diffusers.schedulers import scheduling_unipc_multistep
 
     from _dew_torch.precision import float64
 
-    with pytest.MonkeyPatch.context() as patched:
-        patched.syspath_prepend(str(ROOT / "tools"))
-        tool = tool_support.load("diffusers_wan_reference")
-
     @contextlib.contextmanager
     def widening():
-        with float64(), tool.float64_scheduler(scheduling_unipc_multistep):
+        with float64():
             yield
 
     def read(dtype):
@@ -224,6 +218,7 @@ def sources(walk):
     narrow = read(torch.float32)
     with widening():
         wide = read(torch.float64)
+    wide.scheduler = tool_support.scheduler_oracles().oracle_of(wide.scheduler)
     for pipe in (narrow, wide):
         pipe.set_progress_bar_config(disable=True)
     return narrow, wide, widening
@@ -399,9 +394,9 @@ class Replay(nn.Module):
 def test_the_scheduler_steps_as_the_source_on_the_same_model_outputs(pipeline, walk, sources, steps):
     """The grid and solver `text_to_image()` walks, stepped on drawn model outputs as the source's own UniPC
     scheduler steps on them: the same timesteps, and every step's sample on par with the scheduler's float32
-    run over the draws (check 1), its float64 run (its tables widened) the truth. No sample feeds back into a
-    model, so this isolates the flow-shifted sigmas, the timesteps and the bh2 update arithmetic. UniPC of
-    order 1, or bh1, lands 1e4 to 1e5 times further."""
+    run over the draws (check 1), its class's independent float64 oracle's run the truth. No sample feeds
+    back into a model, so this isolates the flow-shifted sigmas, the timesteps and the bh2 update
+    arithmetic. UniPC of order 1, or bh1, lands 1e4 to 1e5 times further."""
     import torch
     from diffusers import UniPCMultistepScheduler
     from diffusion_support import walk as step_by_step
@@ -425,7 +420,9 @@ def test_the_scheduler_steps_as_the_source_on_the_same_model_outputs(pipeline, w
         return np.asarray(step_by_step(pipeline.solver, process, model, jnp.asarray(x_T), times))
 
     def scheduled(pipe, dtype, x_T, outputs):
-        scheduler = UniPCMultistepScheduler.from_config(config)
+        library = UniPCMultistepScheduler.from_config(config)
+        scheduler = (tool_support.scheduler_oracles().oracle_of(library) if dtype == torch.float64
+                     else library)
         scheduler.set_timesteps(steps)
         x, latents = torch.from_numpy(x_T).to(dtype), []
         for index, time in enumerate(scheduler.timesteps):

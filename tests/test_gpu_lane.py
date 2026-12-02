@@ -6,16 +6,18 @@ import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 import jax
 import pytest
 import tier_wire
 import truths_ahead
-from armada_support import LANE_TEST, cached, fetcher, gpu_driver, gpu_lane_at, interpreter, loaded
+from armada_support import LANE_TEST, cached, commit, fetcher, gpu_driver, gpu_lane_at, interpreter, loaded
 from tool_support import load
 
 
@@ -79,15 +81,22 @@ def test_a_network_lane_runs_the_network_marked_tests_with_the_hub_open_and_reco
         "import os, pytest\nfrom pathlib import Path\n"
         "@pytest.mark.network\ndef test_reads_the_hub():\n"
         "    assert not {'HF_HUB_OFFLINE', 'HF_ENDPOINT'} & set(os.environ), 'the Hub is closed'\n"
-        "    Path('hub').write_text('ran')\n"
+        f"    Path('hub').write_text(os.environ.get('{tier_wire.GPU_TIER}', '-'))\n"
         "def test_offline():\n"
         "    assert os.environ['HF_HUB_OFFLINE'] == '1'\n"
-        "    Path('offline').write_text('ran')\n")
+        f"    Path('offline').write_text(os.environ.get('{tier_wire.GPU_TIER}', '-'))\n")
     hub, offline = tmp_path / "hub", tmp_path / "offline"
     lane = functools.partial(lane_rows, ci, tmp_path, ["tests/test_hub.py"], [hub, offline])
     assert lane(network=True) == [("3.12:tests/test_hub.py", 0)]
-    assert hub.is_file() and not offline.exists()
+    assert hub.read_text() == "-" and not offline.exists()
+    # A lane runs under its caller's word alone (`tier_wire.GPU_TIER`): a submitted job's, none, a tier's, its
+    # word, each a row of its own (a job's run of every test it names no tier's row, nor a tier's a job's).
     assert lane() == [("3.12:tests/test_hub.py", 0)]
+    assert offline.read_text() == "-", "a submitted job's lane runs as named"
+    monkeypatch.setenv(tier_wire.GPU_TIER, "1")
+    assert lane() == [("3.12:tests/test_hub.py", 0)]
+    assert offline.read_text() == "1", "a tier's lane passes its word to its files"
+    monkeypatch.delenv(tier_wire.GPU_TIER)
     assert offline.is_file() and not hub.exists(), "the CUDA lane's run is its own"
     assert lane(network=True) == [("3.12:tests/test_hub.py", 0)]
     assert not hub.exists(), "the network lane reuses its own green run on the same inputs"
@@ -108,6 +117,137 @@ def test_a_gpu_lane_given_the_whole_gpu_hands_its_files_jaxs_default_share(ci, t
     assert ci.gpu_lane("3.12", [name], out, cache="on", processes=1, deadline=600.0) == 0
     [[share, *_]] = lane_runs(tmp_path, Path(name).stem)
     assert float(share) == float(ci.WHOLE_GPU)
+
+
+@pytest.mark.parametrize("lane", ["gpu", "cpu"])
+def test_the_gpu_lane_runs_a_files_gpu_marked_tests_alone(tmp_path, lane):
+    """The suite's conftest under a GPU tier's word (`tier_wire.GPU_TIER`, which what runs a tier sets and its
+    lane's processes inherit): a file's test not marked gpu is skipped as another lane's, so
+    a CPU test in a file that also holds a GPU one is neither prepared on the tier's compute-nothing device
+    (#4577, train 1448) nor run on a GPU beside the CPU lane's run of it, and its gpu-marked test runs; the
+    CPU lane, without the word, runs the CPU test. On this CPU host the GPU lane's side is its prepare (its
+    run's conftest reads the host's GPUs first), its GPU test one that prepares on the CPU."""
+    site = tmp_path / "test_mixed.py"
+    site.write_text("import pytest\n\n\n@pytest.mark.gpu\n@pytest.mark.prepares\n"
+                    "def test_gpu():\n    pass\n\n\ndef test_cpu():\n    pass\n")
+    tests = Path(__file__).resolve().parent
+    environ = {key: value for key, value in os.environ.items()
+               if key not in (tier_wire.GPU_TIER, tier_wire.TRUTHS, tier_wire.PREPARE)}
+    environ.update({"PYTHONPATH": os.pathsep.join([str(tests), os.environ.get("PYTHONPATH", "")]),
+                    "JAX_PLATFORMS": "cpu", "CUDA_VISIBLE_DEVICES": "0"})
+    if lane == "gpu":
+        environ.update({tier_wire.GPU_TIER: "1", tier_wire.PREPARE: "1"})
+    report = tmp_path / "report.xml"
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-p", "no:cacheprovider",
+                           f"--junitxml={report}", str(site)], cwd=tmp_path, env=environ, capture_output=True,
+                          text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    outcomes = {}
+    for case in ElementTree.parse(report).iter("testcase"):
+        skipped = case.find("skipped")
+        outcomes[case.get("name")] = "passed" if skipped is None else skipped.get("message", "")
+    why = "the GPU tier runs gpu-marked tests alone"
+    if lane == "gpu":
+        assert outcomes["test_gpu"] == "passed" and why in outcomes["test_cpu"], outcomes
+    else:
+        assert outcomes["test_cpu"] == "passed" and why not in outcomes["test_gpu"], outcomes
+
+
+@pytest.mark.parametrize(("inherited", "owned", "set"), [
+    ('--a=1 --xla_dump_to="/logs/two  spaces" --a=2', "--a=3", '--xla_dump_to="/logs/two  spaces" --a=3'),
+    ("--xla_dump_to='/x y' --b --xla_dump_to='/z'", "--c=1",
+     "--xla_dump_to='/x y' --b --xla_dump_to='/z' --c=1"),
+    ('--p="a \\" b" --q=1 --p=2', "--p=3 --p=4", "--q=1 --p=4"),
+    ("  --x=1   --x=2  ", "", "--x=1 --x=2"),
+    ("--x=1 stray --y=2", "--z=1", "--x=1 --z=1 stray --y=2"),
+    ("--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=1", "--a=2",
+     "--xla_gpu_enable_command_buffer=FUSION --xla_gpu_enable_command_buffer=-FUSION --a=2"),
+    ("--a=1 --xla_dump_to='/logs/run", "--b=1", "--a=1 --xla_dump_to='/logs/run' --b=1"),
+    ('--xla_dump_to="/logs/a\\', "--b=1", '--xla_dump_to="/logs/a\\\\" --b=1'),
+    ('--xla_dump_to="/logs/end\\"', "--b=1", '--xla_dump_to="/logs/end\\"" --b=1')])
+def test_the_lanes_flags_replace_their_own_names_and_keep_the_rest_as_inherited(inherited, owned, set):
+    """The lane's flags (`owned`) set over the inherited ones as XLA reads XLA_FLAGS
+    (xla/parse_flags_from_env.cc, `_xla_flags.overridden`): each of its names replaces every inherited
+    occurrence of that name, its own last value once; every other inherited flag kept in its order, repeats
+    and all, a list flag's occurrences amending one another as stated (18:00Z audit C10); a quoted value
+    holding spaces one flag; the lane's set before a span that is no flag, past which XLA reads nothing; a
+    quoted value the flags end before its closing quote, which XLA ends there, closed before the lane's
+    (a trailing backslash and an escaped quote kept as the ones XLA reads), never swallowing them."""
+    import lane_environment
+
+    assert lane_environment.xla_flags.overridden(inherited, owned) == set
+
+
+@pytest.mark.parametrize(("flags", "kept"), [
+    ('--xla_dump_to="/logs/a --xla_gpu_deterministic_ops b" --xla_gpu_deterministic_ops=true --y=1',
+     '--xla_dump_to="/logs/a --xla_gpu_deterministic_ops b" --y=1'),
+    ("--xla_gpu_deterministic_ops=true\t--y='1 2'", "--y='1 2'"),
+    ("--y=1\x0b--xla_gpu_deterministic_ops=true", "--y=1\x0b--xla_gpu_deterministic_ops=true")])
+def test_a_flag_taken_out_is_read_whole_as_xla_reads_it(flags, kept):
+    """A flag taken out of XLA's flags (`without_flags`) is the flag XLA reads: a quoted value naming it is no
+    flag of its own and stays whole, a tab parts two flags, and a vertical tab, which XLA reads as no space,
+    parts none (the run of flags read as one, the flag within it untouched)."""
+    import lane_environment
+
+    assert lane_environment.without_flags(flags, "--xla_gpu_deterministic_ops") == kept
+
+
+@pytest.mark.parametrize(("flags", "asked"), [
+    ('--xla_dump_to="/logs/a --xla_gpu_deterministic_ops b"', False),
+    ("--xla_dump_to='/logs/--xla_gpu_deterministic_ops=true'", False),
+    ('--xla_dump_to="/logs/a --xla_gpu_deterministic_ops" --xla_gpu_deterministic_ops', True),
+    ("--xla_gpu_deterministic_ops=true\t--xla_gpu_deterministic_ops=false", False),
+    ('--xla_gpu_deterministic_ops="true"', True)])
+def test_deterministic_ops_are_asked_for_as_xla_reads_its_flags(monkeypatch, flags, asked):
+    """Dew's kernels choose their deterministic schedules where XLA reads the flag set
+    (`dew._devices.deterministic_ops_requested`), by the one lexer the lane filters flags by: a quoted dump
+    path naming the flag is no flag, a tab parts two flags whose last wins, and a quoted value is its
+    content."""
+    from dew._devices import deterministic_ops_requested
+
+    monkeypatch.setenv("XLA_FLAGS", flags)
+    assert deterministic_ops_requested() is asked
+
+
+def test_a_flags_file_xla_flags_names_is_read_for_its_flags_and_the_lanes_set_over_them(tmp_path):
+    """XLA_FLAGS naming a file of flags (a value that is no flag, xla/parse_flags_from_env.cc's
+    `SetArgvFromEnv`) is read for the file's flags, as XLA reads it: the lane's own set over them, every other
+    one kept, in a value XLA reads them all from (train 1525 F1: the lane's flags joined before the file's
+    name, XLA read them and never the file). A name no file answers to is refused, as XLA ends the process
+    there."""
+    import lane_environment
+
+    flags = tmp_path / "xla.flags"
+    flags.write_bytes(b'--xla_dump_to="/logs/two\r\n  spaces"\r\n--xla_allow_excess_precision=true\r\n'
+                      b"--xla_force_host_platform_device_count=3\r\n")
+    environ = lane_environment.configured({"JAX_PLATFORMS": "cpu", "XLA_FLAGS": str(flags)})
+    read = {name: lane_environment.xla_flags.flag(environ["XLA_FLAGS"], name)
+            for name in ("xla_dump_to", "xla_allow_excess_precision", "xla_force_host_platform_device_count")}
+    # Its bytes as XLA reads them: a quoted value's own line ending kept, the lines' parting flags.
+    assert read == {"xla_dump_to": "/logs/two\r\n  spaces", "xla_allow_excess_precision": "true",
+                    "xla_force_host_platform_device_count": str(lane_environment.MESH_DEVICES)}
+    absent = tmp_path / "absent.flags"
+    with pytest.raises(OSError) as refused:
+        lane_environment.configured({"JAX_PLATFORMS": "cpu", "XLA_FLAGS": str(absent)})
+    assert refused.value.filename == str(absent)
+
+
+def test_a_lane_configured_again_states_each_xla_flag_once():
+    """The suite's environment (tests/lane_environment.py's `configured`), set again on an environment it
+    set (a second import of the suite's conftest, or a child of a process that ran it): each XLA flag it sets
+    is named once, its value its last, never beside the one it inherited (Main, 2026-11-28: the CPU
+    scheduler's flag appended at each import)."""
+    import lane_environment
+
+    environ = {"JAX_PLATFORMS": "cpu",
+               "XLA_FLAGS": "--xla_force_host_platform_device_count=3 --xla_dump_to=x"}
+    once = lane_environment.configured(dict(environ))
+    twice = lane_environment.configured(dict(once))
+    names = [flag.partition("=")[0] for flag in twice["XLA_FLAGS"].split()]
+    assert sorted(names) == sorted(set(names)) and twice["XLA_FLAGS"] == once["XLA_FLAGS"]
+    assert "--xla_dump_to=x" in twice["XLA_FLAGS"].split()
+    devices = f"--xla_force_host_platform_device_count={lane_environment.MESH_DEVICES}"
+    assert devices in twice["XLA_FLAGS"].split()
 
 
 def test_a_lanes_prepare_runs_on_the_cpu_what_its_run_will_hold_and_records_nothing(
@@ -142,7 +282,8 @@ def test_a_lanes_prepare_runs_on_the_cpu_what_its_run_will_hold_and_records_noth
         "        log.write(' '.join([name, os.environ.get('JAX_PLATFORMS', '-'),\n"
         f"                            os.environ.get('{tier_wire.TRUTHS}', '-'),\n"
         f"                            os.environ.get('{tier_wire.UNIT}', '-'),\n"
-        f"                            os.environ.get('{tier_wire.PREPARE_BY}') or '-']) + chr(10))\n"
+        f"                            os.environ.get('{tier_wire.PREPARE_BY}') or '-',\n"
+        f"                            os.environ.get('{tier_wire.GPU_TIER}', '-')]) + chr(10))\n"
         + "".join(f"{'@pytest.mark.prepares' + chr(10) if index % 2 else ''}"
                   f"def test_{index}():\n    said('test_{index}')\n" for index in range(6)))
     (tmp_path / "tests/test_plain.py").write_text(LANE_TEST)
@@ -163,6 +304,8 @@ def test_a_lanes_prepare_runs_on_the_cpu_what_its_run_will_hold_and_records_noth
     monkeypatch.setenv("ARMADA_RESUME", str(resume))
     # A cap the lane's own environment carries, expired: its prepare clears it.
     monkeypatch.setenv(tier_wire.PREPARE_BY, "1.0")
+    # A tier's prepare, as dew-ops' tier job runs it (`tier_wire.GPU_TIER`): each file's process inherits it.
+    monkeypatch.setenv(tier_wire.GPU_TIER, "1")
     prepared = {}
     for group in ("1/2", "2/2"):
         name = f"tests/test_flows.py#{group}"
@@ -172,7 +315,8 @@ def test_a_lanes_prepare_runs_on_the_cpu_what_its_run_will_hold_and_records_noth
         lines = said("prepared")
         # Each told the unit it prepares, as the lane names it, under which its programs' memory is filed;
         # no time cap, as its run reads every program it prepares (only a dry prepare's is capped).
-        assert {tuple(line[1:]) for line in lines} == {("cpu", str(tmp_path / "truths"), name, "-")}
+        # And each under the tier's word (`tier_wire.GPU_TIER`), inherited: gpu-marked tests alone.
+        assert {tuple(line[1:]) for line in lines} == {("cpu", str(tmp_path / "truths"), name, "-", "1")}
         prepared[group] = {line[0] for line in lines}
     assert fetched.is_file() and not lane_runs(tmp_path, "test_plain"), "one that prepares nothing is skipped"
     assert not stored, "a prepare records no row"
@@ -182,7 +326,9 @@ def test_a_lanes_prepare_runs_on_the_cpu_what_its_run_will_hold_and_records_noth
     for group in ("1/2", "2/2"):
         assert ci.gpu_lane("3.12", [f"tests/test_flows.py#{group}"], out, cache="on", processes=1,
                            deadline=600.0) == 0
-        assert {line[0] for line in said("ran")} & marked == prepared[group], group
+        ran = said("ran")
+        assert {line[0] for line in ran} & marked == prepared[group], group
+        assert {line[-1] for line in ran} == {"1"}, "its run under the lane's word as its prepare"
     assert stored, "its run's rows are recorded as any lane's"
 
 
@@ -267,6 +413,31 @@ def test_a_dry_prepare_runs_the_tiers_processes_for_one_compile_only_gpu_and_kee
     assert not log.exists(), "each row was reused from its record"
 
 
+def test_a_dry_prepare_tasks_rows_each_run_on_the_commits_checkout(ci, tmp_path, monkeypatch, cache_worker):
+    """A dry prepare task's rows (prepares.py's `run`) each run on the commit's checkout, not on what the row
+    before it left: a tracked file it changed is checked out again and a file it made removed
+    (`ci.restored`), so no later row's green, which publishes a prepare's baseline, ran on a checkout the
+    commit does not hold (row 13000)."""
+    url, _, _ = cache_worker
+    cached(monkeypatch, url)
+    monkeypatch.setattr(ci, "mainline", lambda: "f" * 40)
+    dry_checkout(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data/state.txt").write_text("good")
+    gpu = "import pytest\nfrom pathlib import Path\npytestmark = pytest.mark.gpu\ndef test_it():\n{}"
+    (tmp_path / "tests/test_gpu_writes.py").write_text(gpu.format(
+        "    Path('data/state.txt').write_text('bad')\n    Path('left.txt').write_text('x')\n"))
+    (tmp_path / "tests/test_gpu_reads.py").write_text(gpu.format(
+        "    assert Path('data/state.txt').read_text() == 'good' and not Path('left.txt').exists()\n"))
+    commit(tmp_path, "the commit")
+    interpreter(tmp_path, "3.12")
+    out = tmp_path / "verdict.json"
+    ci.prepares.run(ci, "3.12", ["prepare:tests/test_gpu_writes.py", "prepare:tests/test_gpu_reads.py"],
+                    "@prepare-sm90", out, 600.0, "off")
+    rows = {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]}
+    assert rows == {f"3.12:tests/test_gpu_{name}.py#@prepare-sm90": 0 for name in ("writes", "reads")}
+
+
 def test_a_flows_deferred_cell_is_read_unprepared_and_a_row_left_no_time_is_stale(ci, tmp_path):
     """A dry prepare reads a flow's cell its prepare deferred to its run (tests/tier_wire.py's `DEFERRED`,
     which the run names unprepared) as unprepared, beside the tests recorded so (`UNPREPARED`), each with its
@@ -279,12 +450,13 @@ def test_a_flows_deferred_cell_is_read_unprepared_and_a_row_left_no_time_is_stal
         for cell in cells:
             truths_ahead.reasoned(store / name / record, test, "tests/test_gpu_vae.py:9",
                                   f"{cell or 'a site'}: lowered", cell)
-    found = ci.prepares.unprepared_in(tmp_path, (ci.tier_wire().UNPREPARED, ci.tier_wire().DEFERRED),
-                                      ci.grading.owning)
-    # The flow's two cells deferred at one line are each their own.
-    assert sorted(ci.prepares.identity(record) for record in found["tests/test_gpu_vae.py"]) == [
-        f"{encodes} @ tests/test_gpu_vae.py:9", f"{flow} @ tests/test_gpu_vae.py:9 [one]",
-        f"{flow} @ tests/test_gpu_vae.py:9 [two]"]
+    found = ci.prepares.unprepared_in(
+        tmp_path, {ci.tier_wire().UNPREPARED: "site", ci.tier_wire().DEFERRED: "flow"}, ci.grading.owning)
+    # The flow's two cells deferred at one line are each their own, each of its record's kind.
+    records = found["tests/test_gpu_vae.py"]
+    assert sorted((ci.prepares.identity(record), record["kind"]) for record in records) == [
+        (f"{encodes} @ tests/test_gpu_vae.py:9", "site"), (f"{flow} @ tests/test_gpu_vae.py:9 [one]", "flow"),
+        (f"{flow} @ tests/test_gpu_vae.py:9 [two]", "flow")]
     out = tmp_path / "verdict.json"
     assert ci.prepares.run(ci, "3.12", ["prepare:tests/test_gpu_vae.py"], "@prepare-sm90", out, 1.0,
                            "off") == 3
@@ -323,6 +495,107 @@ def test_a_dry_prepares_row_is_red_for_each_cell_it_left_unprepared_that_mains_r
         assert graded(ci.prepares.UNREAD, reused=reused, records=[])["exitCode"] == 0
     assert graded(set(cells), code=1)["exitCode"] == 1
     assert graded(set(cells), code=1, kind=ci.grading.STALE)["kind"] == ci.grading.STALE
+
+
+def test_a_cell_moved_by_an_edit_above_it_is_main_s_cell_and_a_new_one_beside_it_is_new(ci):
+    """An unprepared cell is its test, its file, its label and its site, the source text of its line, at
+    whatever line an edit above it moves it to (prepares.py's `knowing`): three lines added above a test's
+    cell move it from :83 to :86 and the row stays green (train 1489 read it as new); a run that fixed main's
+    site of a test and broke another of it is red for the other (train 1493's P-F7); a second cell of one
+    site beside it is new, main's one cell answering one of the run's alone; a cell left twice at one where is
+    one; and against a baseline that kept no sites, a cell of the place counts as main's (its count alone)."""
+    name = "3.12:tests/test_gpu_attention.py#5/25@prepare-sm90"
+    test = "tests/test_gpu_attention.py::test_merged"
+    file = "tests/test_gpu_attention.py"
+
+    def graded(cells, before):
+        records = [{"test": test, "where": where, "error": "lowered", "kind": "site", "site": site}
+                   for where, site in cells]
+        found = {"name": name, "exitCode": 0, "output": ""}
+        [row] = ci.prepares.graded([found], {file: records}, before, "sm90",
+                                   lambda named: ci.grading.owning(ci.parsed_row(named)[1]),
+                                   ci.grading.STALE, ci.tier_wire().CAPPED)
+        return row
+    main = {(test, f"{file}:83", None, "site", "out = merged(a)")}
+    assert graded([(f"{file}:86", "out = merged(a)")], main)["exitCode"] == 0
+    assert graded([(f"{file}:86", "out = merged(a)")] * 2, main)["exitCode"] == 0
+    swapped = graded([(f"{file}:90", "out = merged(b)")], main)
+    assert swapped["new_unprepared"] == [f"{test} @ {file}:90"]
+    beside = graded([(f"{file}:86", "out = merged(a)"), (f"{file}:120", "out = merged(a)")], main)
+    assert beside["new_unprepared"] == [f"{test} @ {file}:120"]
+    unsited = {(test, f"{file}:83", None, "site")}
+    assert graded([(f"{file}:90", "out = merged(b)")], unsited)["exitCode"] == 0
+    two = graded([(f"{file}:90", "x"), (f"{file}:91", "y")], unsited)
+    assert two["new_unprepared"] == [f"{test} @ {file}:91"]
+    elsewhere = graded([("src/dew/nn/attention.py:86", "out = merged(a)")], main)
+    assert elsewhere["new_unprepared"] == [f"{test} @ src/dew/nn/attention.py:86"]
+
+
+def test_two_sites_opening_on_one_line_are_two_cells_by_their_labels(ci, tmp_path):
+    """A test's unprepared sites are told apart by their Check 1 labels (tests/truths_ahead.py's `unprepared`,
+    `site`), never by their line's text alone: two multiline calls opening on one line, `assert_as_exact(`
+    each, are two cells, and a run that leaves the second where main left the first is red for it (train
+    1497's F1)."""
+    test = "tests/test_gpu_attention.py::test_merged"
+    frames = [(str(Path(__file__).resolve().parent / "test_gpu_attention.py"), 83)]
+    for label in ("merged forward", "merged backward"):
+        truths_ahead.unprepared(tmp_path / label.replace(" ", "-"), test, frames, f"{label}: not reached",
+                                site=label)
+    (first,), (second,) = (json.loads((tmp_path / name / tier_wire.UNPREPARED).read_text())["reasons"]
+                           for name in ("merged-forward", "merged-backward"))
+    at = "tests/test_gpu_attention.py:83"
+    assert (first["where"], first["check"]) == (at, "merged forward")
+    assert (second["where"], second["check"]) == (at, "merged backward")
+    main = {(test, first["where"], None, "site", first.get("site"), first["check"])}
+    found = {"name": "3.12:tests/test_gpu_attention.py#5/25@prepare-sm90", "exitCode": 0, "output": ""}
+    left = {"test": test, "where": second["where"], "error": second["error"], "kind": "site",
+            "site": second.get("site"), "check": second["check"]}
+    [row] = ci.prepares.graded([found], {"tests/test_gpu_attention.py": [left]}, main, "sm90",
+                               lambda named: ci.grading.owning(ci.parsed_row(named)[1]), ci.grading.STALE,
+                               ci.tier_wire().CAPPED)
+    assert row["new_unprepared"] == [f"{test} @ tests/test_gpu_attention.py:83"]
+
+
+def test_a_sites_label_is_compared_as_a_label_and_else_its_lines_text(ci):
+    """A site's identity is its Check 1 label (`check`) where both sides kept one, else its line's source text
+    (`site`), a field either side kept none of answering any (prepares.py's `knowing`): a site unchanged
+    since a baseline that kept no labels stays green by its text, as does one read back from a record that
+    held its label in its text (train 1499's "label:<label>\n<text>"); a label held to an older baseline's
+    other site is red by its text (train 1499's F1: main left `verify_a()` unprepared, the head fixed it and
+    left site B); two labels are compared as labels, an A→B swap red, a line's text beginning "label:" no
+    label (train 1503); and a flow's cell is its label (`cell`) whatever its site says (train 1498's F1)."""
+    name = "3.12:tests/test_gpu_attention.py#5/25@prepare-sm90"
+    test = "tests/test_gpu_attention.py::test_merged"
+    where = "tests/test_gpu_attention.py:83"
+
+    def graded(records, before):
+        found = {"name": name, "exitCode": 0, "output": ""}
+        [row] = ci.prepares.graded([found], {"tests/test_gpu_attention.py": records}, before, "sm90",
+                                   lambda named: ci.grading.owning(ci.parsed_row(named)[1]),
+                                   ci.grading.STALE, ci.tier_wire().CAPPED)
+        return row
+    site = {"test": test, "where": where, "error": "e", "kind": "site", "site": "assert_as_exact(",
+            "check": "merged forward"}
+    assert graded([site], {(test, where, None, "site", "assert_as_exact(")})["exitCode"] == 0
+    legacy = {ci.prepares.decoded([test, where, None, "site", "label:merged forward\nassert_as_exact("])}
+    assert legacy == {(test, where, None, "site", "assert_as_exact(", "merged forward")}
+    # A label of several lines kept whole, the text its last line.
+    multiline = ci.prepares.decoded([test, where, None, "site", "label:merged\nforward\nassert_as_exact("])
+    assert multiline[4:] == ("assert_as_exact(", "merged\nforward")
+    assert graded([site], legacy)["exitCode"] == 0
+    swapped = {(test, where, None, "site", "assert_as_exact(", "merged backward")}
+    assert graded([site], swapped)["new_unprepared"] == [f"{test} @ {where}"]
+    later = "tests/test_gpu_attention.py:112"
+    site_b = {"test": test, "where": later, "error": "e", "kind": "site", "site": "verify_b()", "check": "B"}
+    assert graded([site_b], {(test, where, None, "site", "verify_a()")})["new_unprepared"] == [
+        f"{test} @ {later}"]
+    texted = {"test": test, "where": where, "error": "e", "kind": "site", "site": "label: x = 1"}
+    assert ci.prepares.cell_of(texted)[4:] == ("label: x = 1", None)
+    flow = {"test": test, "where": where, "error": "e", "kind": "flow", "cell": "merged forward",
+            "site": "run(cells)"}
+    assert graded([flow], {(test, where, "merged forward", "flow", "assert_as_exact(")})["exitCode"] == 0
+    other_flow = {(test, where, "merged backward", "flow", "run(cells)")}
+    assert graded([flow], other_flow)["new_unprepared"] == [f"{test} @ {where} [merged forward]"]
 
 
 def test_a_cell_its_prepares_cap_left_is_named_and_counted_but_reds_no_row(ci):
@@ -364,14 +637,163 @@ def test_a_cell_its_prepares_cap_left_is_named_and_counted_but_reds_no_row(ci):
     red = graded([capped, lowered])
     assert (red["exitCode"], red["new_unprepared"]) == (1, [ci.prepares.identity(lowered)])
     assert graded([named])["new_unprepared"] == [ci.prepares.identity(named)]
+    # A test main's run skipped whole at its cap (its node id at the cap, unlabeled) was never tried there:
+    # this run's cells of it red nothing, fresh or reused, and a cell of another test still does. A cell
+    # main capped (labeled) exempts no sibling, nor does a node id merely holding the cap's words.
+    skipped = {"test": "tests/test_gpu_vae.py::test_flow", "where": wire.CAPPED, "error": "capped"}
+    other = {"test": "tests/test_gpu_vae.py::test_other", "where": "cell one", "error": "lowered"}
+    whole = {ci.prepares.identity(skipped)}
+    assert graded([lowered], before=whole)["exitCode"] == 0
+    assert graded([lowered, other], before=whole)["new_unprepared"] == [ci.prepares.identity(other)]
+    found = {"name": name, "exitCode": 0, "output": "", "unprepared": [ci.prepares.identity(lowered)]}
+    assert graded([], before=whole, found=found)["exitCode"] == 0
+    for masks in ({ci.prepares.identity(capped)}, {ci.prepares.identity(named)}):
+        assert graded([lowered], before=masks)["exitCode"] == 1
+    # A cell main capped (labeled) was never tried there: this run's same cell of that test, reached at its
+    # own site, reds nothing, fresh or reused (train 1355: ten cells train 1352 capped, read as new); its
+    # sibling cell still reds, fresh or reused.
+    reached = {"test": "tests/test_gpu_vae.py::test_flow", "where": "tests/test_gpu_vae.py", "error": "e",
+               "cell": "two"}
+    sibling = {**reached, "cell": "three"}
+    main_capped = {ci.prepares.identity(capped)}
+    assert graded([reached], before=main_capped)["exitCode"] == 0
+    assert graded([reached, sibling], before=main_capped)["new_unprepared"] == [ci.prepares.identity(sibling)]
+    for record, red_ in ((reached, 0), (sibling, 1)):
+        again = {"name": name, "exitCode": 0, "output": "", "unprepared": [ci.prepares.identity(record)]}
+        assert graded([], before=main_capped, found=again)["exitCode"] == red_
+    # Parameter ids sharing a start: main skipping test_flow[x] exempts no cell of test_flow[x] @ y] nor of
+    # test_flow[x] @ y [z], fresh or reused.
+    skipped_x = {ci.prepares.identity({**skipped, "test": "tests/test_gpu_vae.py::test_flow[x]"})}
+    for param in ("x] @ y", "x] @ y [z"):
+        sharing = {"test": f"tests/test_gpu_vae.py::test_flow[{param}]", "where": "a site", "error": "e"}
+        assert graded([sharing], before=skipped_x)["exitCode"] == 1
+        reused_sharing = {"name": name, "exitCode": 0, "output": "",
+                          "unprepared": [ci.prepares.identity(sharing)]}
+        assert graded([], before=skipped_x, found=reused_sharing)["exitCode"] == 1
+
+
+def test_a_baseline_keeps_its_cells_by_their_fields_and_main_s_capped_cells_are_read_so(ci):
+    """A graded row keeps its cells by their fields (`unprepared_cells`), which its baseline gives back so
+    (prepares.py's `cells_of`), and main's capped cells are read from those fields: a baseline cell whose
+    node id merely holds " @ <cap> [" (a parameter id), at a site of its own, is no cell main capped, where
+    its identity read back as a string named one; a cell main did cap still exempts the same cell reached
+    elsewhere (train 1361's review)."""
+    name = "3.12:tests/test_gpu_vae.py#@prepare-sm90"
+    wire = ci.tier_wire()
+
+    def graded(records, before, found=None):
+        found = found or {"name": name, "exitCode": 0, "output": "ran"}
+        [row] = ci.prepares.graded(
+            [found], {} if "unprepared" in found else {"tests/test_gpu_vae.py": records}, before, "sm90",
+            lambda named_: ci.grading.owning(ci.parsed_row(named_)[1]), ci.grading.STALE, wire.CAPPED)
+        return row
+
+    def kept(*cells):
+        """Main's baseline keeping `cells` by their fields, as it is read back (`cells_of`)."""
+        return ci.prepares.cells_of({"unprepared_cells": [list(cell) for cell in cells]})
+    # A parameter id holding " @ <cap> [": main's cell of it at an ordinary site, labeled.
+    lookalike = ("tests/test_gpu_vae.py::test_flow[p] @ " + wire.CAPPED + " [q", "a site", "c")
+    # This run's cell that main's lookalike, read as a string, names as one main capped.
+    reached = {"test": "tests/test_gpu_vae.py::test_flow[p]", "where": "a site", "error": "e",
+               "cell": "q @ a site [c"}
+    assert graded([reached], before=kept(lookalike))["new_unprepared"] == [ci.prepares.identity(reached)]
+    # A cell main capped, by its fields, exempts its same cell wherever this run reached it, fresh or reused.
+    capped = ("tests/test_gpu_vae.py::test_flow", wire.CAPPED, "two")
+    same = {"test": "tests/test_gpu_vae.py::test_flow", "where": "tests/test_gpu_vae.py", "error": "e",
+            "cell": "two"}
+    row = graded([same], before=kept(capped))
+    assert row["exitCode"] == 0
+    assert json.loads(json.dumps(row))["unprepared_cells"] == [
+        ["tests/test_gpu_vae.py::test_flow", "tests/test_gpu_vae.py", "two", None, None, None]]
+    assert ci.prepares.cells_of(json.loads(json.dumps(row))) == {
+        ("tests/test_gpu_vae.py::test_flow", "tests/test_gpu_vae.py", "two", None, None, None)}
+    assert graded([], before=kept(capped), found=json.loads(json.dumps(row)))["exitCode"] == 0
+    sibling = {**same, "cell": "three"}
+    assert graded([same, sibling], before=kept(capped))["new_unprepared"] == [ci.prepares.identity(sibling)]
+    # A cut kept by fields beside an older one kept by identities: each read as it is, so the lookalike's
+    # fields still name no cap, and an older identity at the cap still exempts as before.
+    older = f"tests/test_gpu_vae.py::test_other @ {wire.CAPPED}"
+    mixed = graded([reached], before=kept(lookalike) | {older})
+    assert mixed["new_unprepared"] == [ci.prepares.identity(reached)]
+    other = {"test": "tests/test_gpu_vae.py::test_other", "where": "x", "error": "e"}
+    assert graded([other], before=kept(lookalike) | {older})["exitCode"] == 0
+    # Two cells whose fields differ but render alike: compared by field, one is never the other.
+    one = {"test": "t @ a", "where": "b", "error": "e"}
+    assert ci.prepares.identity(one) == ci.prepares.identity(
+        ci.prepares.record_of(ci.prepares.decoded(("t", "a @ b", None))))
+    assert graded([one], before=kept(("t", "a @ b", None)))["new_unprepared"] == [ci.prepares.identity(one)]
+
+
+def test_a_site_s_cap_excuses_no_flow_cell_and_a_cap_is_judged_by_its_fields(ci, tmp_path):
+    """A cell keeps the kind of record it came from (prepares.py's `unprepared_in`: a Check 1 site's
+    `UNPREPARED`, a flow's `DEFERRED`) through its row and baseline: main capping a site labeled as a flow's
+    cell excuses no new failure of that cell elsewhere, fresh or reused, where main capping the cell does, and
+    a baseline of the older three fields still does; a reused row of the older three fields is main's
+    same cell, and a site's cell is no flow's at one where and label (PT01). This run's capped cells are
+    told by their where, a field, so a cell merely rendered as a capped one is still judged, fresh or reused
+    (CC06)."""
+    name = "3.12:tests/test_gpu_vae.py#@prepare-sm90"
+    wire = ci.tier_wire()
+    test, line = "tests/test_gpu_vae.py::test_flow", "tests/test_gpu_vae.py:9"
+    kinds = {wire.UNPREPARED: "site", wire.DEFERRED: "flow"}
+    runs = iter(range(100))
+
+    def prepared(*reasons):
+        """The cells a prepare left whose store holds `reasons` (record, where, label), as a dry prepare reads
+        them."""
+        store = tmp_path / str(next(runs))
+        for index, (record, where, label) in enumerate(reasons):
+            truths_ahead.reasoned(store / str(index) / record, test, where, f"{label}: e", label)
+        return ci.prepares.unprepared_in(store, kinds, ci.grading.owning)["tests/test_gpu_vae.py"]
+
+    def graded(records, before, found=None):
+        found = found or {"name": name, "exitCode": 0, "output": "ran"}
+        [row] = ci.prepares.graded(
+            [found], {} if "unprepared" in found else {"tests/test_gpu_vae.py": records}, before, "sm90",
+            lambda named_: ci.grading.owning(ci.parsed_row(named_)[1]), ci.grading.STALE, wire.CAPPED)
+        return json.loads(json.dumps(row))
+
+    def baseline(*reasons):
+        """Main's green prepare's baseline, leaving `reasons`, as it is written and read back."""
+        row = graded(prepared(*reasons), ci.prepares.BOOTSTRAP)
+        assert row["exitCode"] == 0
+        return ci.prepares.cells_of({field: row[field] for field in ("unprepared", "unprepared_cells")})
+
+    site_capped = baseline((wire.UNPREPARED, wire.CAPPED, "two"))
+    flow_capped = baseline((wire.DEFERRED, wire.CAPPED, "two"))
+    failed = prepared((wire.DEFERRED, line, "two"))
+    assert graded(failed, site_capped)["new_unprepared"] == [ci.prepares.identity(failed[0])]
+    row = graded(failed, flow_capped)
+    assert row["exitCode"] == 0
+    assert graded([], site_capped, found=row)["exitCode"] == 1
+    assert graded([], flow_capped, found=row)["exitCode"] == 0
+    older = ci.prepares.cells_of({"unprepared_cells": [[test, wire.CAPPED, "two"]]})
+    assert graded(failed, older)["exitCode"] == 0
+    # An older reused row, its cell's three fields, against main's baseline of that cell with its kind.
+    main_failed = baseline((wire.DEFERRED, line, "two"))
+    reused = {"name": name, "exitCode": 0, "output": "", "unprepared": [ci.prepares.identity(failed[0])],
+              "unprepared_cells": [[test, line, "two"]]}
+    assert graded([], main_failed, found=reused)["exitCode"] == 0
+    assert graded(prepared((wire.UNPREPARED, line, "two")), main_failed)["exitCode"] == 1
+    # This run's cap, and a site's cell whose where reads as the cap rendered: only the cap is left unjudged.
+    records = prepared((wire.DEFERRED, wire.CAPPED, "c"), (wire.UNPREPARED, f"{wire.CAPPED} [c]", None))
+    assert len({ci.prepares.identity(record) for record in records}) == 1
+    said = [ci.prepares.identity(records[0])]
+    row = graded(records, set())
+    assert (row["exitCode"], row["capped"], row["new_unprepared"]) == (1, said, said)
+    saved = graded(records, ci.prepares.BOOTSTRAP)
+    assert saved["exitCode"] == 0
+    again = graded([], set(), found=saved)
+    assert (again["exitCode"], again["capped"], again["new_unprepared"]) == (1, said, said)
 
 
 @pytest.mark.parametrize("capped", [False, True])
 def test_only_a_dry_prepare_runs_under_a_time_cap(ci, tmp_path, monkeypatch, capped):
     """A dry prepare's process (prepares.py's `process`, `capped`) runs under a cap (tests/tier_wire.py's
-    `PREPARE_BY`, on the monotonic clock) its end's margin short of the time it has, past which it starts
-    nothing more; a GPU tier part's prepare (ci.py's `gpu_prepared`), whose run reads every program it
-    prepares, never."""
+    `PREPARE_BY`, on the monotonic clock) past which it starts nothing more (`cap_after`): its end's
+    `CAP_MARGIN` short of the time it has past its grace, settling and reader, 260 s into `PREPARE_WALL`'s
+    600 s, or half that time where the margin would take more; a GPU tier part's prepare (ci.py's
+    `gpu_prepared`), whose run reads every program it prepares, has all its caller gives it and no cap."""
     import time
 
     seen = {}
@@ -380,16 +802,40 @@ def test_only_a_dry_prepare_runs_under_a_time_cap(ci, tmp_path, monkeypatch, cap
         seen["seconds"], seen["environ"] = seconds, args[3]
         return 0
     monkeypatch.setattr(ci, "tested", tested)
-    began = time.monotonic()
-    ci.prepares.process(ci, "3.12", "tests/test_gpu_vae.py", "", tmp_path / "v.json", 1500.0, unit="u",
-                        threads="1", users=False, variant="@prepare-sm90", capped=capped)
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
     wire = ci.tier_wire()
-    if not capped:
-        # Cleared, so a cap the caller's environment carries reaches no part's prepare.
-        assert seen["environ"][wire.PREPARE_BY] == "" and not wire.past_cap(seen["environ"])
-        return
-    cap = float(seen["environ"][wire.PREPARE_BY])
-    assert began + seen["seconds"] - ci.prepares.CAP_MARGIN <= cap <= time.monotonic() + seen["seconds"]
+    for left, after in ((ci.prepares.PREPARE_WALL, 260.0), (200.0, 50.0)):
+        ci.prepares.process(ci, "3.12", "tests/test_gpu_vae.py", "", tmp_path / "v.json", left, unit="u",
+                            threads="1", users=False, variant="@prepare-sm90", capped=capped)
+        assert seen["seconds"] == left - ci.session.GRACE - ci.SETTLE - 10.0
+        if capped:
+            assert float(seen["environ"][wire.PREPARE_BY]) == 1000.0 + after
+        else:
+            # Cleared, so a cap the caller's environment carries reaches no part's prepare.
+            assert seen["environ"][wire.PREPARE_BY] == "" and not wire.past_cap(seen["environ"])
+
+
+def test_a_dry_prepare_task_runs_within_its_wall_whatever_its_deadline(ci, tmp_path, monkeypatch,
+                                                                       cache_worker):
+    """A dry prepare task (prepares.py's `run`) takes at most `PREPARE_WALL` whatever its deadline: its
+    topology, its baseline's lookup and its rows' processes all within it, so none sets a train's wall."""
+    url, _, _ = cache_worker
+    cached(monkeypatch, url)
+    monkeypatch.setattr(ci, "mainline", lambda: "f" * 40)
+    interpreter(tmp_path, "3.12")
+    dry_checkout(tmp_path)
+    seen = []
+
+    def tested(python, files, group, verdict, seconds, *args, **kwargs):
+        seen.append(seconds)
+        verdict.write_text(json.dumps({"rows": []}))
+        return 0
+    monkeypatch.setattr(ci, "tested", tested)
+    # A fixed clock: its process is given the wall's whole budget but its end's.
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    ci.prepares.run(ci, "3.12", ["prepare:tests/test_gpu_vae.py"], "@prepare-sm90", tmp_path / "v.json",
+                    1680.0, "off")
+    assert seen == [ci.prepares.PREPARE_WALL - ci.session.GRACE - ci.SETTLE - 10.0]
 
 
 def cgroup_tree(root, levels):
@@ -428,8 +874,8 @@ def test_a_dry_prepare_is_past_its_memory_cap_where_a_limit_binding_its_task_is_
     membership = tmp_path / "cgroup"
     membership.write_text(cgroup_tree(root, levels))
     reader = ci.host.cgroups()
-    real_own = reader.own
-    monkeypatch.setattr(reader, "own", lambda root: real_own(root, membership))
+    real_limits = reader.memory_limits
+    monkeypatch.setattr(reader, "memory_limits", lambda root: real_limits(root, membership))
     monkeypatch.setenv("DEW_CGROUP_ROOT", str(root))
     seen = []
 
@@ -445,6 +891,28 @@ def test_a_dry_prepare_is_past_its_memory_cap_where_a_limit_binding_its_task_is_
     for limit in root.rglob("memory.max"):
         limit.unlink()
     assert part == "" and tier_wire.past_cap({tier_wire.PREPARE_HOLDS: dry}) is past
+
+
+def test_a_v1_groups_working_set_past_its_limits_share_is_past_its_prepares_cap(ci, tmp_path, monkeypatch):
+    """A dry prepare's cap of a v1 group (prepares.py's `held_caps`: `HELD_SHARE` of its memory controller's
+    `memory.limit_in_bytes`) is judged by what the group holds (tests/tier_wire.py's `past_cap`): its
+    `memory.usage_in_bytes` less the inactive page cache under it (`memory.stat`'s `total_inactive_file`),
+    8,000 of a 7,500 cap, where a v1 group's charge read as none passed every cap (row 13035)."""
+    membership = tmp_path / "cgroup"
+    membership.write_text("5:memory:/job\n")
+    job = tmp_path / "memory/job"
+    job.mkdir(parents=True)
+    (job / "memory.limit_in_bytes").write_text("10000\n")
+    (job / "memory.usage_in_bytes").write_text("9000\n")
+    # The group's own inactive cache, beside the hierarchy's its usage counts.
+    (job / "memory.stat").write_text("inactive_file 4000\ntotal_inactive_file 1000\n")
+    reader = ci.host.cgroups()
+    real_limits = reader.memory_limits
+    monkeypatch.setattr(reader, "memory_limits", lambda root: real_limits(root, membership))
+    monkeypatch.setenv("DEW_CGROUP_ROOT", str(tmp_path))
+    caps = ci.prepares.held_caps(ci)
+    assert json.loads(caps) == [[str(job), 7500]]
+    assert tier_wire.past_cap({tier_wire.PREPARE_HOLDS: caps})
 
 
 def test_the_plan_prepares_each_gpu_tier_file_dry_for_each_generation(ci, tmp_path):
@@ -474,11 +942,11 @@ def test_a_kept_prepare_rows_token_keeps_its_group_and_a_slow_prepare_is_cut_by_
     """A kept dry prepare's token (`kept_token`, its group a process variant's, `@prepare-<gen>`) reads back
     its file, its whole group and where its green run is kept (`kept_of`, the locator after the last `@`). The
     plan's dry prepares (`entries`) cut a file by its work, at the plan's target of 120 s each group within
-    480 s (`PREPARE_TARGETS` targets, under `PREPARE_SHARE` of a task's deadline): the rows `measured_cut`
-    sums (`measured_rows`), never an older cut's, and where the longest of them ran out of its time (past
-    `CUT_SHORT` of it) twice what they took, a floor of its work (train 1247: seven groups cut to their whole
-    deadline were killed at it, and timed so, would be cut alike again); never capped by a record's count of
-    its tests. Before any run is timed, one group a `gpu`-marked test of the record."""
+    260 s (`PREPARE_TARGETS` targets, under a dry prepare's cap, `cap_after` of `PREPARE_WALL`): the rows
+    `measured_cut` sums (`measured_rows`), never an older cut's, and where the longest of them ran out of its
+    time (past `CUT_SHORT` of the cap) twice what they took, a floor of its work (train 1247: seven groups cut
+    to their whole deadline were killed at it, and timed so, would be cut alike again); never capped by a
+    record's count of its tests. Before any run is timed, one group a `gpu`-marked test of the record."""
     token = ci.kept_token("tests/test_gpu_a.py", "1/2@prepare-sm90-users", "AuthenticAMD-25-17:feed")
     assert ci.kept_of([token]) == ([], {("tests/test_gpu_a.py", "1/2@prepare-sm90-users"):
                                         ("AuthenticAMD-25-17", "feed")})
@@ -492,11 +960,14 @@ def test_a_kept_prepare_rows_token_keeps_its_group_and_a_slow_prepare_is_cut_by_
                                                            for group, seconds in rows.items()}},
                                     120.0, "off", {})
         return [entry["split"] for entry in found if entry["tests"] == f"prepare:{name}"]
-    # Timed at two cuts: the two groups' 400 s, one group; the whole file's older 1,583 s, which ran out of
-    # its time, doubles nothing.
-    assert planned({"": 1583.0, "1/2": 200.0, "2/2": 200.0}) == ["@prepare-sm90"]
-    # Two groups killed at their deadline: 6,332 s of work at least, fourteen groups of six tests' record.
-    assert len(planned({"1/2": 1583.0, "2/2": 1583.0})) == 14
+    # Timed at two cuts: the two groups' 400 s, each past CUT_SHORT of the 260 s cap, so 800 s of work at
+    # least, four groups; the whole file's older 1,583 s, an older cut's, counts nothing.
+    assert planned({"": 1583.0, "1/2": 200.0, "2/2": 200.0}) == [f"{index}/4@prepare-sm90"
+                                                                 for index in range(1, 5)]
+    # Two groups past the cap: 6,332 s of work at least, twenty-five groups of six tests' record; two well
+    # within it, one group.
+    assert len(planned({"1/2": 1583.0, "2/2": 1583.0})) == 25
+    assert planned({"1/2": 100.0, "2/2": 100.0}) == ["@prepare-sm90"]
     assert planned({}) == [f"{index}/6@prepare-sm90" for index in range(1, 7)]
     text = ("import pytest\n@pytest.mark.gpu\ndef test_a(): pass\ndef test_cpu(): pass\n"
             "@pytest.mark.gpu(reason='x')\nclass TestB:\n"
@@ -508,6 +979,37 @@ def test_a_kept_prepare_rows_token_keeps_its_group_and_a_slow_prepare_is_cut_by_
              "tests/x.py::TestB::test_b"]
     assert ci.prepares.gpu_tests("tests/x.py", text, nodes) == 3
     assert ci.prepares.gpu_tests("tests/x.py", text, []) == 4
+    # A file the record holds none of counts each function's tests as pytest collects them, by its parametrize
+    # decorators' values where the source states them (stacked, a class's, a name bound to them, a range, a
+    # comprehension over one), one where it does not: eight kernel parts one parametrized function are eight.
+    text = ("import pytest\nPARTS: tuple[int, ...] = tuple(range(8))\nWIDTHS = [16, *(32, 64)]\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize('part', PARTS)\ndef test_kernels(part): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize('w', WIDTHS)\n"
+            "@pytest.mark.parametrize('d', [pytest.param(1, id='one'), 2])\ndef test_grid(w, d): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize(('a', 'b'), [(x, x) for x in range(1, 7, 2)])\n"
+            "class TestC:\n    def test_c(self, a, b): pass\n"
+            "    @pytest.mark.parametrize('e', (0, 1))\n    def test_e(self, a, b, e): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize('f', make())\ndef test_f(f): pass\n")
+    assert ci.prepares.gpu_tests("tests/y.py", text, []) == 8 + 3 * 2 + 3 + 3 * 2 + 1
+    assert ci.prepares.gpu_tests("tests/y.py", text, ["tests/y.py::test_kernels[0]"]) == 1
+    # Read where each function is defined, as pytest collects it (train 1578's F4): a name rebound after
+    # the decorator leaves its count; one rebound before by a plain assignment, at module or class level,
+    # gives the new one; one rebound otherwise (augmented, a builtin an import shadows) is unknown, a
+    # floor of one.
+    def parts(after: str, rebinding: str = "") -> int:
+        return ci.prepares.gpu_tests("tests/z.py", "import pytest\nPARTS = tuple(range(8))\n" + rebinding
+                                     + "@pytest.mark.gpu\n@pytest.mark.parametrize('part', PARTS)\n"
+                                     + "def test_part(part): pass\n" + after, [])
+    assert parts("PARTS = (0,)\n") == 8
+    assert parts("", "PARTS = (0,)\n") == 1
+    assert parts("", "PARTS += (8,)\n") == 1
+    assert parts("", "from elsewhere import PARTS\n") == 1
+    shadowed = ("import pytest\nfrom elsewhere import range\n@pytest.mark.gpu\n"
+                "@pytest.mark.parametrize('r', range(5))\ndef test_r(r): pass\n")
+    assert ci.prepares.gpu_tests("tests/z.py", shadowed, []) == 1
+    classed = ("import pytest\nPARTS = (0,)\nclass TestD:\n    PARTS = (1, 2)\n    @pytest.mark.gpu\n"
+               "    @pytest.mark.parametrize('p', PARTS)\n    def test_d(self, p): pass\n")
+    assert ci.prepares.gpu_tests("tests/z.py", classed, []) == 2
 
 
 FLOWS_FILE = (
@@ -536,7 +1038,14 @@ def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
     interpreter(tmp_path, "3.12")
     dry_checkout(tmp_path)
     name = "tests/test_gpu_flows_x.py"
-    (tmp_path / name).write_text(FLOWS_FILE.format(flows=6))
+
+    def flows(count: int) -> None:
+        (tmp_path / name).write_text(FLOWS_FILE.format(flows=count))
+        # Its bytecode cached by the last run goes: a file rewritten at its size within its second passes
+        # pytest's check of it, and its run would collect the flows it held before.
+        shutil.rmtree(tmp_path / "tests" / "__pycache__", ignore_errors=True)
+
+    flows(6)
     nodes = [f"{name}::test_cpu", *(f"{name}::test_flow[{index}]" for index in range(6))]
     (tmp_path / "tests/test_durations.json").write_text(json.dumps(
         {node: [0.002 if node.endswith("[1]") else 0.0, None, 0] for node in nodes}))
@@ -563,11 +1072,11 @@ def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
     # Its row's tests unchanged, it is reused.
     assert ran("1/3")[0] == []
     # A flow collected since, which no record names: its group runs it, its record keeps no key.
-    (tmp_path / name).write_text(FLOWS_FILE.format(flows=7))
+    flows(7)
     assert ran("3/3")[0] == ["test_flow[4]", "test_flow[5]", "test_flow[6]"]
     assert record("3/3")["key"] is None
     # A flow gone since, which the record still names: its groups run as collected, keyed by none.
-    (tmp_path / name).write_text(FLOWS_FILE.format(flows=5))
+    flows(5)
     assert ran("1/3")[0] == ["test_cpu", "test_flow[0]"]
     assert record("1/3")["key"] is None
     # Cut finer than it has tests, a group holds none: green at no seconds.
@@ -731,6 +1240,49 @@ def test_a_task_takes_mains_commit_from_its_plan_its_checkout_holding_no_origin_
         "a" * 40, "b" * 40]
 
 
+def test_a_whole_cut_of_fields_and_older_identities_is_read_and_graded_apart(ci, monkeypatch):
+    """A whole cut whose one group's baseline keeps its cells by their fields and the other's an older one's
+    identities (`before`) is read with the two apart, and graded so: a cell whose node id holds " @ <cap> ["
+    names no cap, and the older group's capped test still exempts its own (the review of #4464)."""
+    wire = ci.tier_wire()
+    lookalike = ["tests/test_gpu_a.py::test_flow[p] @ " + wire.CAPPED + " [q", "a site", "c"]
+    older = f"tests/test_gpu_a.py::test_other @ {wire.CAPPED}"
+    kept = {"3.12:tests/test_gpu_a.py#1/2@prepare-sm90": {
+                "unprepared": [ci.prepares.identity(ci.prepares.record_of(ci.prepares.decoded(lookalike)))],
+                "unprepared_cells": [lookalike]},
+            "3.12:tests/test_gpu_a.py#2/2@prepare-sm90": {"unprepared": [older]}}
+
+    class Store:
+        def __init__(self, url: str, token: str, bucket: str, *, timeout: float, send) -> None:
+            pass
+
+        def keys(self, prefix: str, until: float):
+            for row_name in kept if "-baseline/" in prefix else []:
+                yield ci.row_place(row_name, "cls").rpartition("/")[2]
+
+        def get(self, key: str, limit: int, until: float) -> bytes | None:
+            place = key.partition("/")[2]
+            return json.dumps(kept[place]).encode() if place in kept else None
+
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", "http://cache")
+    monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "token")
+    monkeypatch.setattr(ci.r2, "Store", Store)
+    monkeypatch.setattr(ci, "mainline", lambda: "main")
+    monkeypatch.setattr(ci.run_keys, "device_class", lambda: "cls")
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "head")
+    monkeypatch.setattr(ci, "baseline_key", lambda commit, python, place, held: f"baseline/{place}")
+    found = ci.prepares.before(ci, "3.12", "tests/test_gpu_a.py", "@prepare-sm90", time.monotonic() + 600)
+    assert found == {(*lookalike, None, None, None), older}
+    reached = {"test": "tests/test_gpu_a.py::test_flow[p]", "where": "a site", "error": "e",
+               "cell": "q @ a site [c"}
+    other = {"test": "tests/test_gpu_a.py::test_other", "where": "x", "error": "e"}
+    [row] = ci.prepares.graded(
+        [{"name": "3.12:tests/test_gpu_a.py#@prepare-sm90", "exitCode": 0, "output": "ran"}],
+        {"tests/test_gpu_a.py": [reached, other]}, found, "sm90",
+        lambda named_: ci.grading.owning(ci.parsed_row(named_)[1]), ci.grading.STALE, wire.CAPPED)
+    assert row["new_unprepared"] == [ci.prepares.identity(reached)]
+
+
 def test_a_commits_baseline_is_its_green_prepares_and_a_red_run_writes_none(ci, monkeypatch, cache_worker):
     """A dry prepare's green row keeps the cells it left unprepared as the commit's baseline (`baselined`,
     `baseline_key`); a red run of the same inputs, which writes over the green record, writes no baseline,
@@ -746,6 +1298,26 @@ def test_a_commits_baseline_is_its_green_prepares_and_a_red_run_writes_none(ci, 
     assert json.loads(stored[baseline]) == {"unprepared": ["a @ x"]}
     assert ci.run_keys.baselined("3.12", place, "cls", "token", {"exitCode": 0})
     assert json.loads(stored[baseline]) == {"unprepared": ["a @ x"]}
+    # A row keeping its cells by their fields publishes them so, and its baseline reads them back by field.
+    fields = [["tests/test_gpu_a.py::t[p] @ " + ci.tier_wire().CAPPED + " [q", "a site", "c"]]
+    assert ci.run_keys.baselined("3.12", place, "cls", "token",
+                                 {"exitCode": 0, "unprepared": ["a @ x"], "unprepared_cells": fields})
+    assert ci.prepares.cells_of(json.loads(stored[baseline])) == {(*fields[0], None, None, None)}
+    # Its kind kept too: a row's four fields published and read back whole.
+    kinded = [[*fields[0], "flow"]]
+    assert ci.run_keys.baselined("3.12", place, "cls", "token",
+                                 {"exitCode": 0, "unprepared": ["a @ x"], "unprepared_cells": kinded})
+    assert ci.prepares.cells_of(json.loads(stored[baseline])) == {(*kinded[0], None, None)}
+    # And its site: a row's five fields published and read back whole.
+    sited = [[*kinded[0], "out = merged(a)"]]
+    assert ci.run_keys.baselined("3.12", place, "cls", "token",
+                                 {"exitCode": 0, "unprepared": ["a @ x"], "unprepared_cells": sited})
+    assert ci.prepares.cells_of(json.loads(stored[baseline])) == {(*sited[0], None)}
+    # And its Check 1 label: a row's six fields published and read back whole.
+    checked = [[*sited[0], "merged forward"]]
+    assert ci.run_keys.baselined("3.12", place, "cls", "token",
+                                 {"exitCode": 0, "unprepared": ["a @ x"], "unprepared_cells": checked})
+    assert ci.prepares.cells_of(json.loads(stored[baseline])) == {tuple(checked[0])}
 
 
 @pytest.mark.parametrize("taken", [True, False])
@@ -772,31 +1344,138 @@ def test_a_green_dry_row_keeps_its_baseline_whatever_its_record_does(ci, monkeyp
         (set(), True) if taken else ({place}, False))
 
 
+@pytest.mark.parametrize("asked", ["tested", "another", "none", "refused", "tokenless"])
+def test_a_records_off_run_writes_the_baselines_the_stale_row_pass_asks_of_its_own_commit_alone(
+        ci, monkeypatch, tmp_path, cache_worker, asked):
+    """A run keeping no record (DEW_RECORDS off, ops queue/suspect.sh) writes its green dry prepare's
+    baseline only where the land queue's stale-row pass names the commit it tests (`run_keys.BASELINES`),
+    keyed by that commit, graded against the mainline it was given, an earlier one: a train's stale
+    prepare row wrote none, so main's baseline stood part-written once it published (row 13049). It writes
+    nothing else, and nothing at all where another commit or none is named (a suspect's comparisons); a
+    baseline the Worker refuses, or a store the run cannot use (its token gone), leaves its row stale."""
+    url, stored, seen = cache_worker
+    cached(monkeypatch, url)
+    monkeypatch.setenv(ci.RECORDS, "off")
+    (tmp_path / "tests/test_gpu_a.py").write_text("def test_a():\n    pass\n")
+    interpreter(tmp_path, "3.12")
+    commit(tmp_path, "the commit")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True,
+                          check=True).stdout.strip()
+    monkeypatch.setenv(ci.MAINLINE, "1" * 40)
+    if asked != "none":
+        monkeypatch.setenv(ci.run_keys.BASELINES, "2" * 40 if asked == "another" else head)
+    if asked == "refused":
+        seen.refusing.add("-baseline/")
+    if asked == "tokenless":
+        monkeypatch.delenv("DEW_XLA_CACHE_TOKEN")
+    before = set(stored)
+    out = tmp_path / "rows.json"
+    ci.tested("3.12", ["tests/test_gpu_a.py"], "", out, 60.0, "off", 5.0, "common", {},
+              variant=ci.prepares.variant("sm90", users=False),
+              judged=lambda rows: [{**each, "unprepared": ["a @ x"]} for each in rows])
+    [row] = json.loads(out.read_text())["rows"]
+    # The Worker's stand-in keeps each object by its request's path.
+    written = {key.removeprefix("/") for key in set(stored) - before}
+    if asked == "tested":
+        held = ci.run_keys.device_class(network=False)
+        assert written == {ci.records.baseline_key(head, "3.12", row["name"], held)}
+        assert row["exitCode"] == 0
+    else:
+        assert written == set()
+        stale = (1, ci.grading.STALE) if asked in ("refused", "tokenless") else (0, None)
+        assert (row["exitCode"], row.get("kind")) == stale
+
+
+def test_a_dry_prepares_records_publish_within_its_budget_a_stalled_baseline_leaving_its_row_stale(
+        ci, monkeypatch, tmp_path, cache_worker):
+    """A dry prepare's row publishes its records within its task's budget (`tested`'s `publish_by`, row
+    13014): a Worker that stalls on every write holds the task no longer than its budget (each write tried
+    again past a stall otherwise, 10 s a try), and its green row, its baseline unwritten, stands stale
+    (`unbaselined`), never named the commit's."""
+    import time
+
+    url, stored, seen = cache_worker
+    cached(monkeypatch, url)
+    (tmp_path / "tests/test_gpu_a.py").write_text("def test_a():\n    pass\n")
+    interpreter(tmp_path, "3.12")
+    commit(tmp_path, "the commit")
+    seen.stalling["/testcache/"] = 30.0
+    out = tmp_path / "rows.json"
+    began = time.monotonic()
+    ci.tested("3.12", ["tests/test_gpu_a.py"], "", out, 60.0, "off", 5.0, "common", {},
+              variant=ci.prepares.variant("sm90", users=False), publish_by=time.monotonic() + 20.0,
+              judged=lambda rows: [{**each, "unprepared": ["a @ x"]} for each in rows])
+    [row] = json.loads(out.read_text())["rows"]
+    assert time.monotonic() - began < 45.0
+    assert row.get("kind") == ci.grading.STALE
+    assert not [key for key in stored if "-main/" in key]
+
+
+def test_a_dry_prepares_red_row_revokes_its_green_epoch_past_its_publication_budget(
+        ci, monkeypatch, tmp_path, cache_worker):
+    """A dry prepare's red row begins its row's next epoch however late (row 13014's review): its publication
+    budget (`publish_by`) spent, the green run recorded before it stands no more."""
+    import time
+
+    url, _, _ = cache_worker
+    cached(monkeypatch, url)
+    (tmp_path / "tests/test_gpu_a.py").write_text("def test_a():\n    pass\n")
+    interpreter(tmp_path, "3.12")
+    commit(tmp_path, "the commit")
+    out = tmp_path / "rows.json"
+    variant = ci.prepares.variant("sm90", users=False)
+
+    def run(code: int, publish_by: float | None) -> str | None:
+        ci.tested("3.12", ["tests/test_gpu_a.py"], "", out, 60.0, "off", 5.0, "common", {}, variant=variant,
+                  publish_by=publish_by,
+                  judged=lambda rows: [{**each, "exitCode": code, "unprepared": ["a @ x"]} for each in rows])
+        [row] = json.loads(out.read_text())["rows"]
+        held = ci.run_keys.device_class(network=False)
+        return ci.run_keys.epoch("3.12", row["name"], held, "common", "token")[0]
+    green = run(0, None)
+    red = run(1, time.monotonic() - 1.0)
+    assert green is not None and red is not None and red != green
+
+
 @pytest.mark.parametrize(("exit_code", "taken"), [(0, True), (1, True), (0, False)])
 def test_a_reused_row_is_named_the_commits_only_as_its_grade_leaves_it_green(ci, monkeypatch, tmp_path,
-                                                                          exit_code, taken):
-    """A row reused from its record is named the commit's (`named_at_commit`) only after it is graded, where
-    its grade leaves it green and its baseline is written (`baselined`): a reuse graded red publishes
-    nothing, and a green one whose baseline the store did not take is named nowhere and stands stale."""
-    row = {"name": "3.12:tests/test_gpu_a.py#@prepare-sm90", "exitCode": 0, "unprepared": ["a @ x"]}
-    calls = []
+                                                                          cache_worker, exit_code, taken):
+    """A dry prepare's row reused from its record (`tested` again on the same inputs, the cache Worker's) is
+    named the commit's (`named_at_commit`) only after it is graded, where its grade leaves it green and the
+    Worker takes its baseline (`baselined`): a reuse graded red publishes nothing, and a green one whose
+    baseline the Worker refused is named nowhere and stands stale (row 13005: through the Worker, not its
+    writers replaced)."""
+    url, stored, seen = cache_worker
+    cached(monkeypatch, url)
+    (tmp_path / "tests/test_gpu_a.py").write_text("def test_a():\n    pass\n")
+    interpreter(tmp_path, "3.12")
+    commit(tmp_path, "the commit")
+    out = tmp_path / "rows.json"
 
-    def reused_rows(python, tests, group, common, network, kept, named, reading):
-        named[row["name"]] = ("cls", "key")
-        return [{**row, "cached": "key"}]
+    def run(code: int) -> dict:
+        ci.tested("3.12", ["tests/test_gpu_a.py"], "", out, 60.0, "on", 5.0, "common", {},
+                  variant=ci.prepares.variant("sm90", users=False),
+                  judged=lambda rows: [{**each, "exitCode": code, "unprepared": ["a @ x"]} for each in rows])
+        [row] = json.loads(out.read_text())["rows"]
+        return row
 
-    monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "token")
-    monkeypatch.setattr(ci, "reused_rows", reused_rows)
-    monkeypatch.setattr(ci, "row", lambda python, name, group: row["name"])
-    monkeypatch.setattr(ci.run_keys, "baselined", lambda *args: taken)
-    monkeypatch.setattr(ci.run_keys, "named_at_commit", lambda *args: calls.append(args))
-    ci.tested("3.12", ["tests/test_gpu_a.py"], "", tmp_path / "rows.json", 60.0, "on", 5.0, "common", {},
-              judged=lambda rows: [{**found, "exitCode": exit_code} for found in rows])
-    named = [(row["name"], "cls", "key")] if exit_code == 0 and taken else []
-    assert [call[1:4] for call in calls] == named
-    [written] = json.loads((tmp_path / "rows.json").read_text())["rows"]
-    assert (written["exitCode"], written.get("kind")) == ((0, None) if exit_code == 0 and taken else
-                                                          (1, None) if exit_code else (1, ci.grading.STALE))
+    def published() -> set[str]:
+        return {key for key in stored if "-baseline/" in key or "-main/" in key}
+    first = run(0)
+    for key in published():
+        del stored[key]
+    if not taken:
+        seen.refusing.add("-baseline/")
+    row = run(exit_code)
+    named = exit_code == 0 and taken
+    # The second run reused the first's green record: a reuse graded green keeps it (`cached`), and one whose
+    # baseline the Worker refused stands stale in its place.
+    assert first["exitCode"] == 0 and first["name"] == row["name"]
+    assert ("cached" in row) == (exit_code != 0 or taken)
+    kinds = {key.split("-")[2].split("/")[0] for key in published()}
+    assert kinds == ({"baseline", "main"} if named else set())
+    assert (row["exitCode"], row.get("kind")) == ((0, None) if named else
+                                                  (1, None) if exit_code else (1, ci.grading.STALE))
 
 
 def test_a_file_that_does_not_collect_is_its_own_red_row_and_the_lanes_other_files_run(
@@ -1425,7 +2104,7 @@ def test_a_unit_is_given_no_less_than_dews_admission_of_the_programs_its_prepare
         7 * gib, 14 * gib)
     # Programs past the lane's share: none runs, none with a verdict, its row naming its need and the GPU,
     # and saying a lane of the whole GPU holds it only where that lane's (JAX's 75%) does.
-    for temporaries in (12 * gib, 70 * gib):
+    for temporaries in (70 * gib, 12 * gib):
         filed((gib, gib, temporaries))
         need = admitted((gib, gib, temporaries))
         runs = len(lane_runs(tmp_path, "test_flow"))
@@ -1435,6 +2114,29 @@ def test_a_unit_is_given_no_less_than_dews_admission_of_the_programs_its_prepare
         assert row["kind"] == ci.grading.STALE and f"{need / gib:.2f} GiB" in row["output"]
         held = ci.run_keys.device_class()
         assert held in row["output"] and ("holds it" in row["output"]) == (need <= whole)
+        # Its need filed where the tier sizes its next part (gpu_holds.py), which no run measured: that part
+        # holds it (rows 12893 and after: sized by its measured peak alone, each part refused it again).
+        key = "/" + ci.records.need_key("3.12", "3.12:tests/test_flow.py", held)
+        assert json.loads(stored[key])["need"] == need
+        holds = load("gpu_holds", "tools/armada").holds
+        assert holds(["tests/test_flow.py", "tests/test_old.py"]) == {"tests/test_flow.py": need}
+    # A need filed past NEED_DAYS sizes nothing: its file may have been cut otherwise since.
+    old = "/" + ci.records.need_key("3.12", "3.12:tests/test_old.py", "NVIDIA-A10-x86")
+    past = time.time() - (ci.records.NEED_DAYS + 1) * 86400
+    stored[old] = json.dumps({"need": 50 * gib, "at": past}).encode()
+    assert holds(["tests/test_flow.py", "tests/test_old.py"]) == {"tests/test_flow.py": need}
+    # Held by a lane given more of its GPU, its programs unchanged (the 12 GiB refused last), its need stands,
+    # filed again then: its run's measured peak is no admission's need; the part after is sized by it still.
+    stored[key] = json.dumps({"need": need, "at": past + 86400}).encode()
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.5")
+    assert need <= 0.5 * total and lane()[1]["exitCode"] == 0
+    refiled = json.loads(stored[key])
+    assert refiled["need"] == need and refiled["at"] > past + 86400
+    assert holds(["tests/test_flow.py"]) == {"tests/test_flow.py": need}
+    # Its programs shrunk, it is filed at what they need now.
+    filed((gib, gib // 2, gib // 4))
+    assert lane()[1]["exitCode"] == 0
+    assert json.loads(stored[key])["need"] == admitted((gib, gib // 2, gib // 4))
 
 
 def test_gpu_holds_says_what_a_lane_needs_to_run_each_file_as_its_largest_measured_class_held_it(

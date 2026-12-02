@@ -1,29 +1,33 @@
 """RunConfig: the typed record of a run, its round trip, and what it builds."""
 
 import dataclasses
+import functools
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import TimingRegression as Regression, batches
+from affine_run import Counting, TimingRegression as Regression, batches
 from diffusion_support import images_of
 from flax import linen as nn
 from model_support import attending
 
 import dew.config
 import dew.nn.backbones
+from dew import registry
 from dew.checkpoints import RUN_FILE
 from dew.config import RunConfig, TrainerConfig
 from dew.config.diffusion import DiffusionRunConfig
 from dew.data.dataset import Loader, Ramp
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.dit import SimpleDiT
+from dew.nn.backbones.uvit import UViT
 from dew.nn.precision import Dtypes, Numerics
 from dew.nn.vision import GemmaProjector, SiglipVision
 from dew.optim import Adam, AdamW, Cosine, GaussNewton, Lamb, Muon, MuonClip, Optax, OptimConfig, ParamGroup
@@ -53,7 +57,7 @@ def test_to_dict_and_from_dict_round_trip_a_run(dataset, tmp_path):
                                     format="array_record").pipe(presets.images, 64, batch=32),
     }[dataset]
     config = RunConfig(
-        model=ModelConfig("simple_dit", {"patch_size": 4, "emb_features": 64}),
+        model=ModelConfig(functools.partial(SimpleDiT, patch_size=4, emb_features=64)),
         data=data,
         optim=OptimConfig(optimizer=Lamb(b1=0.8, b2=0.99, weight_decay=0.1), lr=1e-3),
         trainer=TrainerConfig(name="run", steps=10, mesh=MeshSpec(fsdp=2),
@@ -171,6 +175,24 @@ def test_a_token_budget_refuses_a_ramp_or_a_budget_under_one_token():
         TrainerConfig(update_tokens=96, batch_ramp=Ramp(start=8, increment=8, samples=8))
 
 
+def test_a_stop_naming_no_class_reads_as_the_one_class_its_fields_build():
+    """A run record's `trainer.stop` naming no class reads through the registry's one rule, as an override
+    gives it (row 12115): a pause's fraction a `Pause`, as a record written while `stop` held a Pause alone
+    does (ledger 1552), and a plateau's metric and evaluations a `Plateau`, which a pause's legacy reading
+    refused as a Pause of unknown fields; fields neither builds from are refused, read or overridden, not
+    trained past to the full budget."""
+    from dew.training.budget import Pause, Plateau
+
+    record = RunConfig().to_dict()
+    for stop, kind in (({"fraction": 0.5}, Pause), ({"metric": "val/loss", "evals": 3}, Plateau)):
+        read = RunConfig.from_dict({**record, "trainer": {**record["trainer"], "stop": stop}}).trainer.stop
+        assert isinstance(read, kind), read
+    with pytest.raises(TypeError):
+        RunConfig.from_dict({**record, "trainer": {**record["trainer"], "stop": {"fracton": 0.5}}})
+    with pytest.raises(TypeError):
+        RunConfig().override({"trainer.stop": {"fracton": 0.5}})
+
+
 def test_a_token_budget_sets_the_accumulation_over_its_datas_token_batches():
     """The data's batch stage is the run's one batch: a budget of tokens an update sets the
     accumulation to that many of the data's token batches (`TrainerConfig.accumulation`), and refuses
@@ -217,7 +239,8 @@ def test_save_and_load_carry_a_subclass_with_its_own_knobs(tmp_path):
 @attending("xla")
 def test_the_model_config_builds_with_its_own_dtype_and_attention():
     fields = {"vocab_size": 64, "emb_features": 32, "num_layers": 1, "num_heads": 2}
-    config = ModelConfig("causal_transformer", {**fields, "dtype": "bfloat16"})
+    config = ModelConfig(
+        functools.partial(CausalTransformer, **{**fields, "dtype": "bfloat16"}))
     model = config.build()
     import jax
     ids = jnp.asarray([[1, 2, 3, 4]], jnp.int32)
@@ -263,7 +286,7 @@ class Unprecise(nn.Module):
 
 def test_a_model_without_dtype_builds_and_refuses_a_dtype_override():
     unprecise = f"{__name__}:Unprecise"
-    config = ModelConfig(unprecise, {"features": 2})
+    config = ModelConfig(functools.partial(registry.models[unprecise], features=2))
     with pytest.raises(ValueError):
         config.with_dtype("float32")
     assert isinstance(config.build(), Unprecise)
@@ -271,7 +294,7 @@ def test_a_model_without_dtype_builds_and_refuses_a_dtype_override():
 
 def test_an_unknown_model_field_is_refused():
     with pytest.raises(ValueError):
-        ModelConfig("simple_dit", {"depth": 3}).build()
+        ModelConfig(functools.partial(SimpleDiT, depth=3)).build()
 
 
 def test_the_run_length_is_steps_or_epochs():
@@ -300,7 +323,7 @@ def test_a_setting_of_an_unset_layout_sets_it_from_its_defaults():
 
 def test_the_cli_parses_the_mesh_and_the_layout_over_a_runs_model_and_chain():
     default = RunConfig(data=images_of("tfds://oxford_flowers102", 64),
-                        model=ModelConfig("uvit", {"emb_features": 32}))
+                        model=ModelConfig(functools.partial(UViT, emb_features=32)))
     config = RunConfig.cli(["--trainer.mesh.fsdp", "2", "--trainer.layout.min-shard", "8",
                             "--trainer.steps", "5"], default=default)
     assert config.trainer.mesh == MeshSpec(fsdp=2)
@@ -439,6 +462,159 @@ def test_a_run_that_must_start_afresh_refuses_a_directory_that_holds_one_before_
     with pytest.raises(ValueError):
         run("never", steps=2).train(Regression(), data, name="kept")
     assert (tmp_path / "kept" / RUN_FILE).read_bytes() == record
+
+
+def test_a_resume_under_another_effective_precision_is_refused_before_its_record_is_replaced(tmp_path):
+    """A configured run resumed under numerics that declare as it did (`trainer.precision`, its products at
+    "default") but compute otherwise (JAX's own precision changed beneath them: "highest" trained, "high"
+    resumed), a resumable setting changed beside them (its step budget), is refused before its record is
+    replaced (row 13708: the declarations compared alike, `run.json` was rewritten, then the trainer
+    refused); under JAX's "highest" again, named otherwise ("float32"), it resumes."""
+    from dew.nn.precision import DTYPE_PRESETS, Numerics
+
+    declared = Numerics(DTYPE_PRESETS["32-true"], matmul="default")
+
+    def run(steps: int) -> RunConfig:
+        return RunConfig(trainer=TrainerConfig(steps=steps, checkpoint_dir=str(tmp_path), eval_every=None,
+                                               checkpoint_every=None, precision=declared))
+
+    from affine_run import dataset
+
+    data = dataset()
+    with jax.default_matmul_precision("highest"):
+        assert int(run(1).train(Regression(), data, name="ambient").step) == 1
+    record = (tmp_path / "ambient" / RUN_FILE).read_bytes()
+    with jax.default_matmul_precision("high"), pytest.raises(ValueError):
+        run(2).train(Regression(), data, name="ambient")
+    assert (tmp_path / "ambient" / RUN_FILE).read_bytes() == record
+    with jax.default_matmul_precision("float32"):
+        assert int(run(2).train(Regression(), data, name="ambient").step) == 2
+    # Declared otherwise but computing alike ("highest" named where "default" left JAX's "highest"), it
+    # resumes: the precision its products computed at is what a resume is held to (row 13708).
+    with jax.default_matmul_precision("highest"):
+        declared = Numerics(DTYPE_PRESETS["32-true"], matmul="highest")
+        assert int(run(3).train(Regression(), data, name="ambient").step) == 3
+
+
+class StaleRevision(ValueError):
+    """`RevisionedRun`'s refusal of a resume across its data's revisions."""
+
+
+@dataclasses.dataclass(frozen=True)
+class RevisionedRun(RunConfig):
+    """An outside project's run (docs/key-concepts.md: a `RunConfig` subclass `dew train` runs) whose data an
+    outside store keeps by revision, outside Dew's record: its own resume check refuses a resume across
+    revisions (`check_resume` overridden, its base's check kept), the revision read here (`moved`)."""
+
+    moved: ClassVar[list[bool]] = [False]
+
+    def check_resume(self, saved: Mapping[str, object], *, numerics_stated: bool = False) -> None:
+        super().check_resume(saved, numerics_stated=numerics_stated)
+        if self.moved[0]:
+            raise StaleRevision("the run's data moved to another revision since it was saved")
+
+
+def test_a_configured_resume_runs_its_runs_own_resume_check_before_its_record_is_replaced(tmp_path,
+                                                                                       monkeypatch):
+    """A configured run of a `RunConfig` subclass overriding `check_resume` is resumed through that
+    override: refused where it refuses, before the run's record is replaced, and resumed where it admits
+    (train 1534's F5: the resume's admission called the base's own check, and the override never ran)."""
+    from affine_run import dataset
+
+    data = dataset()
+
+    def run(steps: int) -> RevisionedRun:
+        return RevisionedRun(trainer=TrainerConfig(steps=steps, checkpoint_dir=str(tmp_path), eval_every=None,
+                                                   checkpoint_every=None))
+
+    assert int(run(1).train(Regression(), data, name="revisioned").step) == 1
+    record = (tmp_path / "revisioned" / RUN_FILE).read_bytes()
+    monkeypatch.setattr(RevisionedRun, "moved", [True])
+    with pytest.raises(StaleRevision):
+        run(2).train(Regression(), data, name="revisioned")
+    assert (tmp_path / "revisioned" / RUN_FILE).read_bytes() == record
+    monkeypatch.setattr(RevisionedRun, "moved", [False])
+    assert int(run(2).train(Regression(), data, name="revisioned").step) == 2
+
+
+class Tagged(Counting):
+    """A stream whose saved position carries `tag` beside its count, each restored one's tag kept in
+    `restored`, and `on_restore` taken at the first restore."""
+
+    tag = "A"
+    restored: ClassVar[list[str]] = []
+    on_restore: ClassVar[list[Callable[[], None]]] = []
+
+    def get_state(self):
+        return json.dumps({"index": self.index, "tag": Tagged.tag}).encode()
+
+    def set_state(self, state):
+        held = json.loads(state)
+        Tagged.restored.append(held["tag"])
+        while Tagged.on_restore:
+            Tagged.on_restore.pop()()
+        super().set_state(state)
+
+
+def test_a_configured_resume_reads_its_saved_data_position_once(tmp_path, monkeypatch):
+    """A configured run reads the data position of the step it resumes once, before it replaces its record
+    (its admission, row 13708), and its fit's stream restores that reading: the step's checkpoint replaced,
+    as its admission reads its data, by the same step of a twin run whose position differs only by its tag,
+    the fit restores the position its admission read."""
+    import shutil
+
+    from affine_run import dataset
+
+    from dew.checkpoints import Checkpoints
+
+    def run(root, steps: int) -> RunConfig:
+        return RunConfig(trainer=TrainerConfig(steps=steps, checkpoint_dir=str(root), eval_every=None,
+                                               checkpoint_every=None))
+
+    monkeypatch.setattr(Tagged, "restored", [])
+    monkeypatch.setattr(Tagged, "on_restore", [])
+    for root, tag in ((tmp_path / "a", "A"), (tmp_path / "b", "B")):
+        monkeypatch.setattr(Tagged, "tag", tag)
+        run(root, 1).train(Regression(), dataset(Tagged), name="tagged")
+    mine, twin = (Path(Checkpoints(str(root / "tagged")).path(1))
+                  for root in (tmp_path / "a", tmp_path / "b"))
+
+    def replaced() -> None:
+        shutil.rmtree(mine)
+        shutil.copytree(twin, mine)
+
+    Tagged.on_restore.append(replaced)
+    run(tmp_path / "a", 3).train(Regression(), dataset(Tagged), name="tagged")
+    # Restored twice, by its admission and by its fit, each from the position its admission read.
+    assert Tagged.restored == ["A", "A"], Tagged.restored
+
+
+def test_a_launch_into_a_weights_only_directory_under_another_precision_keeps_its_record(tmp_path):
+    """A configured run launched into a directory that holds a best checkpoint's weights alone (`Best`'s
+    `weights_only`, ranked so its first evaluation wins and no resumable step is kept), whose products
+    computed at "highest", declared, is refused when it declares "high" under JAX's own "highest" before its
+    record is replaced: the directory's guard is taken under the numerics its steps trace under, as `fit`
+    takes it, where JAX's own setting alone would read the run as computing alike (row 13708)."""
+    from affine_run import dataset, val_batches
+
+    from dew.checkpoints import Checkpoints
+    from dew.nn.precision import Numerics
+    from dew.training import Best
+
+    def run(steps: int, matmul: str) -> RunConfig:
+        return RunConfig(trainer=TrainerConfig(
+            steps=steps, checkpoint_dir=str(tmp_path), eval_every=1, checkpoint_every=None,
+            checkpoint_final=False, best=Best("val/loss", mode="max", weights_only=True),
+            precision=Numerics(matmul=matmul)))
+
+    with jax.default_matmul_precision("highest"):
+        run(2, "highest").train(Regression(), dataset(val=val_batches()), name="weights")
+        held = Checkpoints(str(tmp_path / "weights"))
+        assert held.best is not None and held.latest is None
+        record = (tmp_path / "weights" / RUN_FILE).read_bytes()
+        with pytest.raises(ValueError):
+            run(3, "high").train(Regression(), dataset(val=val_batches()), name="weights")
+    assert (tmp_path / "weights" / RUN_FILE).read_bytes() == record
 
 
 def test_publishing_requires_a_final_checkpoint_policy():
@@ -692,12 +868,11 @@ def test_a_saved_model_retains_nested_mixer_behavior(tmp_path):
     mixer = GatedDeltaNetMixer(
         linear_num_key_heads=1, linear_num_value_heads=1,
         linear_key_head_dim=4, linear_value_head_dim=4, linear_conv_kernel_dim=2)
-    run = RunConfig(model=ModelConfig("causal_transformer", {
-        "vocab_size": 8, "emb_features": 4, "num_layers": 1, "num_heads": 1,
-        "max_seq_len": 8, "mlp_features": 8, "mixer": AttentionMixer(),
-        "kinds": {"full_attention": LayerKind(mixer=mixer)},
-        "dtype": "float32",
-    }))
+    run = RunConfig(model=ModelConfig(functools.partial(CausalTransformer, vocab_size=8,
+                                                        emb_features=4, num_layers=1, num_heads=1,
+                                                        max_seq_len=8, mlp_features=8, mixer=AttentionMixer(),
+                                                        kinds={"full_attention": LayerKind(mixer=mixer)},
+                                                        dtype="float32")))
     model = run.model.build()
     tokens = jnp.asarray([[0, 1, 2, 3]], jnp.int32)
     variables = model.init(jax.random.key(1), tokens)
@@ -849,8 +1024,9 @@ def test_every_kind_of_run_scores_its_own_metrics_unless_it_names_each_splits(tm
     assert LMRunConfig().evaluation_suites(stream, splits) is None
     named = DecisionRunConfig.cli(["--val-metrics", '[{"name": "accuracy"}]', "--suites",
                                    '{"test": {"metrics": [{"name": "accuracy"}, {"name": "brier"}]}}'])
-    assert named.val_metrics == (MetricConfig("accuracy"),)
-    assert named.suites == {"test": Suite(metrics=(MetricConfig("accuracy"), MetricConfig("brier")))}
+    assert named.val_metrics == (MetricConfig(functools.partial(Accuracy)),)
+    assert named.suites == {"test": Suite(metrics=(MetricConfig(functools.partial(
+        registry.metrics["accuracy"])), MetricConfig(functools.partial(Brier))))}
     suites = named.evaluation_suites(stream, splits)
     assert {split: (suite.data, kinds(suite.metrics)) for split, suite in suites.items()} == {
         "val": (splits["val"], [Accuracy]), "test": (splits["test"], [Accuracy, Brier])}
@@ -862,14 +1038,16 @@ def test_every_kind_of_run_scores_its_own_metrics_unless_it_names_each_splits(tm
     del saved["suites"]
     (tmp_path / "run.json").write_text(json.dumps({**record, "fields": saved}))
     assert DecisionRunConfig.load(str(tmp_path)) == named
-    only = LMRunConfig(val_metrics=[], suites={"test": Suite(metrics=(MetricConfig("perplexity"),))})
+    only = LMRunConfig(val_metrics=[],
+                       suites={"test": Suite(metrics=(MetricConfig(functools.partial(
+                           registry.metrics["perplexity"])),))})
     scored = only.evaluation_suites(stream, splits)
     assert {split: kinds(suite.metrics) for split, suite in scored.items()} == {
         "val": [], "test": [Perplexity]}
     assert LMRunConfig(val_metrics=[]).evaluation_suites(types.SimpleNamespace(val=None), None) == {}
     # Metrics named where no split is validated would score nothing: refused.
     with pytest.raises(ValueError):
-        LMRunConfig(val_metrics=[MetricConfig("perplexity")]).evaluation_suites(
+        LMRunConfig(val_metrics=[MetricConfig(functools.partial(Perplexity))]).evaluation_suites(
             types.SimpleNamespace(val=None), None)
     with pytest.raises(ValueError):
         LMRunConfig(suites={"holdout": Suite(metrics=())}).evaluation_suites(stream, splits)
@@ -972,7 +1150,7 @@ def test_a_run_whose_model_names_a_component_by_its_alias_reads_back_and_takes_a
 
     fields = {"emb_features": 16, "num_layers": 1, "num_heads": 2,
               "mixer": {"class": "attention", "fields": {}}}
-    run = LMRunConfig(model=ModelConfig("causal_transformer", fields),
+    run = LMRunConfig(model=ModelConfig(functools.partial(CausalTransformer, **fields)),
                       trainer=TrainerConfig(steps=1))
     assert LMRunConfig.from_dict(json.loads(json.dumps(run.to_dict()))).model == run.model
     assert run.override({"trainer.steps": 3}).model == run.model
@@ -1576,3 +1754,42 @@ def test_a_run_saved_before_its_surface_named_its_settings_loads_as_the_run_it_w
     path = tmp_path / "run.json"
     path.write_text(json.dumps(record))
     assert LMRunConfig.load(str(path)) == expected
+
+
+@dataclasses.dataclass
+class _Left:
+    x: int = 0
+
+
+@dataclasses.dataclass
+class _Right:
+    y: int = 0
+
+
+@dataclasses.dataclass
+class _Sections:
+    """A record whose section `one` declares one dataclass beside None, `either` two, and `table` a
+    mapping."""
+
+    one: _Left | None = None
+    either: _Left | _Right | None = None
+    table: dict[str, int] = dataclasses.field(default_factory=lambda: {"a": 1})
+
+
+def test_an_override_path_through_a_section_its_point_sets_is_placed_by_its_one_declared_class():
+    """An override's path under a section the run holds unset that a shallower path of its point sets
+    (`_placed`'s `record`) is placed by the one dataclass the section's field declares beside None, the run
+    building none (row 12908: one walker, no fallback); a field that class lacks, and a section declaring
+    two dataclasses, which no record names apart, are refused rather than guessed."""
+    from dew.config import _placed
+
+    record = {"one": {}, "either": {}}
+    assert _placed(_Sections(), "one.x", record) == (["one", "x"], {})
+    with pytest.raises(KeyError):
+        _placed(_Sections(), "one.y", record)
+    with pytest.raises(KeyError):
+        _placed(_Sections(), "either.x", record)
+    # A mapping field (a run's `TrainerConfig.links`) holds no record section a path steps into: refused as a
+    # path naming none, not read as a dataclass's record.
+    with pytest.raises(KeyError):
+        _placed(_Sections(), "table.a.value", record)

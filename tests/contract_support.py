@@ -19,7 +19,7 @@ import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -27,6 +27,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import drawn_on_the_host, on_float64_device, widened
 from float64_terms import float64_signed_sums
+from generation_support import interprets
 
 LEAST = float(np.finfo(np.float32).tiny)
 """Float32's least normal value: a held position's truth is at least it (testing.md's derivative
@@ -184,6 +185,13 @@ every order through a forward derivative, and reverse over reverse, its backward
 (a fused attention kernel's, ledger 2654, which `forward_mode_attention` serves forward)."""
 
 
+INTERPRETED_REMAT = ("jvp of grad, remat", "second jvp, remat") if interprets() else ()
+"""The orders a kernel Mosaic GPU's interpreter runs takes on no CPU: JAX's checkpoint takes no ordered
+effect, which the interpreter's callbacks carry (`NotImplementedError: Effects not supported in AD of
+checkpoint`); a GPU's kernel carries none, and a GPU tier part's prepare states its kernels as the node's GPU
+runs them (`generation_support.interprets`)."""
+
+
 ORDER_SETS = {"first orders": ("primal", "jvp", "vjp"), "jvp of grad": ("jvp of grad",),
               "second jvp": ("second jvp",), "grad of grad": ("grad of grad",),
               "jvp of grad, remat": ("jvp of grad, remat",), "second jvp, remat": ("second jvp, remat",),
@@ -261,9 +269,15 @@ def running(label: str, name: str):
         raise AssertionError(f"{label}: its {name} does not run: {type(error).__name__}: {error}") from error
 
 
+def _order_result(order: Callable, result_leaf: Callable | None):
+    result = order()
+    return result if result_leaf is None else result_leaf(result)
+
+
 def assert_contract(fn, primals, direction, cotangent, label: str, *, truth_fn=None, plain_fn=None,
                     taking: tuple[str, ...] | None = None, without: tuple[str, ...] = (), draw=None,
-                    seeds: int | None = None) -> None:
+                    seeds: int | None = None, placement: Literal["both", "local", "mesh"] = "both",
+                    result_leaf: Callable | None = None) -> None:
     """Every order of `fn` runs at the draw, and each leaf is finite at every position the contract holds:
     where the same order of its float64 run is a normal float32; where, given `plain_fn` (the plain float32
     formula, JAX's own derivatives of it), the plain formula's is finite; and where no order of summation
@@ -282,11 +296,15 @@ def assert_contract(fn, primals, direction, cotangent, label: str, *, truth_fn=N
     head brings its own test). A name of no order (`orders`) in either is refused, and so is a case they leave
     no order (`order_set`).
 
-    And every order runs on training's mesh of two devices (`_on_a_mesh`), as a training step runs it (row
-    7973: a launch whose specs left out two of its operands raised under any mesh, and the suite, run off
-    one, passed it), a check-1 site there over the cell's seeded `draw` where it gives one, of `seeds` where
-    given (a cell sharded across CI's map tasks, its mark's count: `map_judge.marked_seeds`)."""
+    Each order also runs on training's mesh of two devices (`_on_a_mesh`) by default, as a training step
+    runs it (row 7973). A slow case can name the two placements separately: `local` runs only the
+    unpartitioned program, `mesh` requires the two-device program. Both use the same finiteness checks
+    against plain and float64 reference arms, and keep the mesh's Check 1 where `draw` gives one.
+    `result_leaf` is a named projection of an order's result. It runs after the entire derivative is
+    formed so separate cells can check its leaves without changing directions or cotangents."""
 
+    if result_leaf is not None:
+        label = f"{label}, result leaf {result_leaf.__name__}"
     every = set(orders(fn, primals, direction, cotangent))
     named = {*(taking or ()), *without} - every
     if named:
@@ -297,7 +315,8 @@ def assert_contract(fn, primals, direction, cotangent, label: str, *, truth_fn=N
         raise ValueError(f"{label}: takes no order, {sorted(taking or ())} all left out by {sorted(without)}")
 
     def orders_of(f, *drawn):
-        return {name: order for name, order in orders(f, *drawn).items() if name in taken}
+        return {name: functools.partial(_order_result, order, result_leaf)
+                for name, order in orders(f, *drawn).items() if name in taken}
 
     # Each arm's run of each order, built once for its compile ahead and its run (`_Run`): each order one
     # program, made once a function and an order (`_mesh_program`), so a cell's edges, one shape at three
@@ -309,13 +328,16 @@ def assert_contract(fn, primals, direction, cotangent, label: str, *, truth_fn=N
     in_order = [name for name in orders(fn, *given) if name in taken]
 
     def runs(f, arguments, context, site):
-        return {name: _Run(_mesh_program(f, name), arguments, context, site(name), name) for name in in_order}
+        return {name: _Run(_mesh_program(f, name, result_leaf), arguments, context, site(name), name)
+                for name in in_order}
 
-    narrow = runs(fn, given, contextlib.nullcontext, lambda _: label)
+    narrow = {} if placement == "mesh" else runs(fn, given, contextlib.nullcontext, lambda _: label)
     plainly = {} if plain_fn is None else runs(plain_fn, given, contextlib.nullcontext,
                                                lambda _: f"{label}, plainly")
     wide_runs = runs(truth_fn or fn, wide_given, _on_float64, lambda _: f"{label} in float64")
-    mesh = _training_mesh()
+    mesh = None if placement == "local" else _training_mesh()
+    if placement == "mesh" and (mesh is None or mesh.size != 2):
+        raise ValueError(f"{label}: the mesh contract needs two training devices")
     meshed = {} if mesh is None else runs(fn, _placed(mesh, given), functools.partial(jax.set_mesh, mesh),
                                          lambda name: f"{label}, {name}, on training's mesh of two")
     _compiled_ahead([*narrow.values(), *plainly.values(), *wide_runs.values(), *meshed.values()])
@@ -354,7 +376,8 @@ def assert_contract(fn, primals, direction, cotangent, label: str, *, truth_fn=N
     for name, run in narrow.items():
         held(jax.tree.leaves(run()), name, label)
     if mesh is not None:
-        _on_a_mesh(fn, mesh, meshed, truth_fn=truth_fn, draw=draw, seeds=seeds, held=held)
+        _on_a_mesh(fn, mesh, meshed, truth_fn=truth_fn, draw=draw, seeds=seeds, held=held,
+                   result_leaf=result_leaf)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -388,7 +411,7 @@ class _Run:
                        self.name)
 
 
-def _on_a_mesh(fn, mesh, meshed: dict, *, truth_fn, draw, seeds, held) -> None:
+def _on_a_mesh(fn, mesh, meshed: dict, *, truth_fn, draw, seeds, held, result_leaf: Callable | None) -> None:
     """Each order of `fn` the contract takes (`meshed`, each its run on `mesh`, `_Run`) on training's mesh of
     two of this process's devices (`MeshSpec`'s, its data axis two), its inputs placed on it whole: at the
     cell's own inputs held to the
@@ -421,10 +444,10 @@ def _on_a_mesh(fn, mesh, meshed: dict, *, truth_fn, draw, seeds, held) -> None:
         # The same program off the mesh: one of Dew's own paths, an invariance claim (`dew_path`).
         @dew_path
         def off(primals, direction, cotangent, name=name):
-            return orders(fn, primals, direction, cotangent)[name]()
+            return _order_result(orders(fn, primals, direction, cotangent)[name], result_leaf)
 
         def truth(primals, direction, cotangent, name=name):
-            return orders(truth_fn, primals, direction, cotangent)[name]()
+            return _order_result(orders(truth_fn, primals, direction, cotangent)[name], result_leaf)
 
         truth_of = None if truth_fn is None else truth
         count = seeds_for(off, draw, site, truth_fn=truth_of, dew_fn=on) if seeds is None else seeds
@@ -481,12 +504,15 @@ def _compiled_ahead(runs: list[_Run]) -> None:
 
 
 @functools.lru_cache(maxsize=256)
-def _mesh_program(fn, name: str):
+def _mesh_program(fn, name: str, result_leaf: Callable | None):
     """Order `name` of `fn` (`orders`) as one jitted program of its primals, direction and cotangent, made
     once a function and an order: compiled once a shape, each seed's draw and each of a cell's edges (`EDGES`,
     one shape at three scales) running it (rows 9806, 9807, 10132: the convex mean's mesh runs compiled each
     order again at every edge, a third of its cell)."""
-    return jax.jit(lambda primals, direction, cotangent: orders(fn, primals, direction, cotangent)[name]())
+    def applied(primals, direction, cotangent):
+        return _order_result(orders(fn, primals, direction, cotangent)[name], result_leaf)
+
+    return jax.jit(applied)
 
 
 EDGES = {"normal": 1.0, "near the largest": 2.0**63, "near the least normal": 2.0**-63}
@@ -525,6 +551,18 @@ def normal_draw(seed, *shapes, scale: float = 1.0, dtype=jnp.float32) -> tuple:
         return tuple(jnp.asarray(rng.standard_normal(shape) * scale, dtype) for shape in shapes)
 
     return drawn_on_the_host(drawn, seed)
+
+
+def contract_draw(salt: int, shapes: tuple[tuple[int, ...], ...], cotangent: tuple[int, ...]):
+    """A drawn contract's inputs (`assert_drawn_contract`'s `inputs(seed, scale)`): standard normal primals
+    of `shapes` and their direction at `scale`, and a unit cotangent of shape `cotangent`, each its own
+    stream (`salt`, `salt + 1` and `salt + 2` beside the seed, `normal_draw`)."""
+    def inputs(seed, scale):
+        return (normal_draw((salt, seed), *shapes, scale=scale),
+                normal_draw((salt + 1, seed), *shapes, scale=scale),
+                normal_draw((salt + 2, seed), cotangent)[0])
+
+    return inputs
 
 
 def normal_drawn(salt: int, *shapes, dtype=jnp.float32):

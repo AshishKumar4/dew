@@ -22,7 +22,7 @@ from jax.tree_util import KeyPath
 
 from dew.batch import Variables
 from dew.distributed.pages import evict
-from dew.distributed.placement import Placement
+from dew.distributed.placement import Layout, Placement
 from dew.nn.kernels.options import program
 from dew.nn.programs import on_host
 
@@ -193,6 +193,79 @@ def stream(tree: Variables, placement, held: Variables | None = None, *,
         return placed
 
     return placed_leaves(tree, landed, in_place=True, rebuilt=handed)
+
+
+def onto_default_device(tree: Variables, cast: Callable[[KeyPath, Leaf], Leaf] | None = None) -> Variables:
+    """`tree`, the caller's to give up, with each host leaf on JAX's default device as a `jnp` array is,
+    uncommitted, one leaf at a time, each as `cast(path, leaf)` makes it where given, cast as it is placed
+    (`placed_leaves`)."""
+    def put(path: KeyPath, leaf: Leaf) -> Leaf:
+        if not isinstance(leaf, (np.ndarray, np.generic)):
+            return leaf
+        return jax.device_put(leaf if cast is None else cast(path, leaf))
+    return placed_leaves(tree, put, in_place=True)
+
+
+def host_cast(dtypes: Callable[[KeyPath, np.dtype], np.dtype]) -> Callable[[KeyPath, Leaf], Leaf]:
+    """The one cast a load gives a leaf as it places it: a host array to the dtype `dtypes` gives its path,
+    where that is another, any other leaf as it is."""
+    def cast(path: KeyPath, leaf: Leaf) -> Leaf:
+        if not isinstance(leaf, (np.ndarray, np.generic)):
+            return leaf
+        dtype = dtypes(path, np.dtype(leaf.dtype))
+        return leaf if dtype == leaf.dtype else leaf.astype(dtype)
+    return cast
+
+
+@dataclasses.dataclass(frozen=True)
+class HostPlacement:
+    """Where a load places host weights: over `mesh`, each leaf where `shardings` places the leaf at its
+    path, where given (a run's step's placement, resolved at the step's own paths and collections,
+    `dew.checkpoints.Checkpoints.placement`, and projected with the part of it a load holds, `projected`),
+    else where `layout` places the tree's own leaves by the axes in context or the tree's own; or on JAX's
+    default device, uncommitted, where `mesh` is None. Resolved where the load reads its weights, it reads
+    nothing but the tree it is handed after: a task places the host weights it holds again by it once its
+    run's step is gone."""
+
+    mesh: Mesh | None = None
+    layout: Layout | None = None
+    shardings: Variables | None = None
+
+    def projected(self, project: Callable[[Variables], Variables]) -> HostPlacement:
+        """This placement of the tree `project` makes of the one it was resolved over (a run's model part,
+        `Objective.model_tree`; its frozen collection merged into its parameters, `dew.batch.thaw`), each
+        leaf kept where it was resolved at its own path: a projection moves a leaf to no other path's
+        placement. One that resolves over the tree it is handed (no `shardings`: a release's, whose tree is
+        its model's own) resolves over the projected tree as it is, and is itself."""
+        if self.shardings is None:
+            return self
+        return dataclasses.replace(self, shardings=project(self.shardings))
+
+    def place(self, tree: Variables, *, dtypes: Callable[[KeyPath, np.dtype], np.dtype] | None = None,
+              in_place: bool = False) -> Variables:
+        """`tree` placed, one leaf at a time, each host leaf cast as it is placed to the dtype `dtypes`
+        gives its path (`host_cast`), its placement chosen and checked at that dtype before any leaf moves.
+        With `in_place` the tree is the caller's to give up (`placed_leaves`, `stream`); without it the
+        caller's tree, its host arrays included, stays as it was beside the placed one, a memory-mapped
+        leaf's pages let go once its copy lands as either way (`evict`)."""
+        cast = None if dtypes is None else host_cast(dtypes)
+        if not in_place:
+            tree = jax.tree.map(lambda leaf: leaf, tree)
+        if self.mesh is None:
+            return onto_default_device(tree, cast)
+        if self.shardings is not None:
+            # Resolved and checked where the step was read (`Checkpoints.placement`), at its own paths.
+            return stream(tree, self.shardings, cast=cast)
+        layout = Layout() if self.layout is None else self.layout
+
+        def shaped(path: KeyPath, leaf: Leaf) -> Leaf | jax.ShapeDtypeStruct:
+            return (jax.ShapeDtypeStruct(leaf.shape, dtypes(path, np.dtype(leaf.dtype)))
+                    if dtypes is not None and isinstance(leaf, (np.ndarray, np.generic)) else leaf)
+
+        shapes = jax.tree_util.tree_map_with_path(shaped, tree)
+        shardings = layout.shardings(self.mesh, shapes)
+        layout.check(shapes, shardings, self.mesh)
+        return stream(tree, shardings, cast=cast)
 
 
 def target(placement, path: KeyPath) -> Sharding | Format:

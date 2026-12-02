@@ -2,18 +2,19 @@
 each equation its primitive bound at its own parameters (`lax.<name>_p.bind`), so the function computes
 exactly what the jaxpr does, bit for bit, but for a choice by the platform it lowers for, printed as its
 default branch (a GPU's and a TPU's: Dew's products under a CPU's wide arithmetic choose the CPU's own,
-`dew.nn.precision`); and the same function with its float sums compensated
-(`compensated`: the error-free derivation, §6.9), each addition's rounding carried beside it as a double word
-(`dew.nn.precision.compensated_add`) and each sum's reduction compensated (`compensated_sum`), both protected
-from the pass. What the generator writes and what dev time measures are one text (`source`, `loaded`)."""
+`dew.nn.precision`); and a compensated candidate (`compensated`, §6.9) whose elementwise sums carry
+their own and their direct products' rounding residuals, and whose reductions compensate their sums.
+The transforms are protected from the pass. Generation and dev-time admission measure the same text.
+"""
 
 from __future__ import annotations
 
 import dataclasses
 import enum
+import functools
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 
 import jax
 import jax.numpy as jnp
@@ -30,9 +31,9 @@ INLINED = frozenset({"pjit", "jit", "closed_call", "core_call"})
 """The call primitives whose body is printed in their place: a call that computes its body, no rule of its
 own (a custom derivative's call is refused, its rule not a value's)."""
 
-IMPORTS = ({"Callable": "from collections.abc import Callable"},
+IMPORTS = ({"functools": "import functools", "Callable": "from collections.abc import Callable"},
            {"jnp": "import jax.numpy as jnp", "np": "import numpy as np", "lax": "from jax import lax"},
-           {"precision": "from dew.nn import precision"})
+           {"_generated": "from dew.algebra import _generated", "precision": "from dew.nn import precision"})
 """The imports a printed function or a generated module may read, by the name it reads, in the tree's
 sections (the standard library's, the third parties', Dew's) and order (`imports`)."""
 
@@ -51,18 +52,150 @@ class Unprintable(ValueError):
     a primitive JAX does not export, a parameter of no literal form)."""
 
 
+@dataclasses.dataclass(frozen=True)
+class Ref:
+    name: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Extent:
+    operand: Ref
+    axis: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Layout:
+    dimensions: tuple[int | Extent, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class Literal:
+    dtype: str | Ref
+    shape: tuple[int, ...]
+    data: bytes
+    integer: int | Ref | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Primitive:
+    value: jcore.Primitive
+
+
+@dataclasses.dataclass(frozen=True)
+class Call:
+    callee: str | Ref | Primitive
+    operands: tuple[Operand, ...]
+    keywords: tuple[tuple[str, Operand], ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class ScalarParameter:
+    """Boolean or float static parameter; equality preserves its original spelling, including -0."""
+
+    value: bool | str
+
+@dataclasses.dataclass(frozen=True)
+class StaticTuple:
+    values: tuple[Operand, ...]
+
+
+type Operand = (Ref | Extent | Layout | Literal | Primitive | Call | ScalarParameter | StaticTuple
+                | int | str | np.dtype | enum.Enum | None)
+
+
+@dataclasses.dataclass(frozen=True)
+class Binding:
+    targets: tuple[str, ...]
+    value: Operand
+    unpack: bool = False
+    constant: bool = False
+
+    def lines(self) -> list[str]:
+        names = ", ".join(self.targets)
+        if self.unpack and len(self.targets) == 1:
+            names += ","
+        head = f"    {names} = " if names else "    "
+        if isinstance(self.value, Call):
+            return wrapped(head + _callee(self.value.callee) + "(", _arguments(self.value), ")")
+        if self.constant and isinstance(self.value, Literal):
+            assert isinstance(self.value.dtype, str)
+            held = np.frombuffer(self.value.data, np.dtype(self.value.dtype)).reshape(self.value.shape)
+            return _constant(names, held)
+        return [head + expression(self.value)]
+
+
+@dataclasses.dataclass(frozen=True)
+class Body:
+    inputs: tuple[str, ...]
+    statements: tuple[Binding | str, ...]
+    outputs: tuple[Operand, ...]
+
+    def render(self, name: str) -> str:
+        lines = wrapped(f"def {name}(", list(self.inputs), "):")
+        for statement in self.statements:
+            lines.extend([statement] if isinstance(statement, str) else statement.lines())
+        lines.extend(wrapped("    return (", list(map(expression, self.outputs)),
+                             ",)" if len(self.outputs) == 1 else ")"))
+        return "\n".join(lines) + "\n"
+
+
+def _callee(callee: str | Ref | Primitive) -> str:
+    return callee if isinstance(callee, str) else expression(callee) + (".bind")
+
+
+def _arguments(call: Call) -> list[str]:
+    return [*map(expression, call.operands),
+            *(f"{name}={expression(value)}" for name, value in call.keywords)]
+
+
+def expression(value: Operand) -> str:
+    if isinstance(value, Ref):
+        return value.name
+    if isinstance(value, Extent):
+        return f"{value.operand.name}.shape[{value.axis}]"
+    if isinstance(value, ScalarParameter):
+        return repr(value.value) if isinstance(value.value, bool) else _float(float.fromhex(value.value))
+    if isinstance(value, Primitive):
+        return f"lax.{value.value.name}_p"
+    if isinstance(value, Call):
+        return f"{_callee(value.callee)}({', '.join(_arguments(value))})"
+    if isinstance(value, Layout):
+        return _tuple(map(expression, value.dimensions))
+    if isinstance(value, StaticTuple):
+        return _tuple(map(expression, value.values))
+    if isinstance(value, Literal):
+        if isinstance(value.integer, Ref):
+            dtype = value.dtype.name if isinstance(value.dtype, Ref) else f"jnp.dtype({value.dtype!r})"
+            return f"np.array({value.integer.name}, dtype={dtype})"
+        assert isinstance(value.dtype, str)
+        held = np.frombuffer(value.data, np.dtype(value.dtype)).reshape(value.shape)
+        return _value(held, np.dtype(value.dtype))
+    return _param(value)
+
+
+def _tuple(parts) -> str:
+    parts = tuple(parts)
+    return f"({', '.join(parts)}{',' if len(parts) == 1 else ''})"
+
+
+def _literal(value, dtype=None) -> Literal:
+    held = np.asarray(value, dtype=dtype)
+    scalar = int(held) if not held.ndim and jnp.issubdtype(held.dtype, jnp.integer) else None
+    return Literal(held.dtype.name, tuple(held.shape), held.tobytes(), scalar)
+
+
 @dataclasses.dataclass
 class _Printer:
     """One function's text as it is printed: its lines, each value's name, each platform choice's index
     (`platforms`: the platforms its `platform_index` equation names), and, compensated, each sum's double word
     by the value it computes and the values already read from one."""
 
-    compensated: bool
-    lines: list[str] = dataclasses.field(default_factory=list)
+    lines: list[Binding | str] = dataclasses.field(default_factory=list)
     names: dict[jcore.Var, str] = dataclasses.field(default_factory=dict)
     platforms: dict[jcore.Var, tuple] = dataclasses.field(default_factory=dict)
     pairs: dict[jcore.Var, str] = dataclasses.field(default_factory=dict)
     read: set[jcore.Var] = dataclasses.field(default_factory=set)
+    dimensions: dict[int, Extent] = dataclasses.field(default_factory=dict)
     count: int = 0
     used: bool = False
 
@@ -73,14 +206,16 @@ class _Printer:
     def emit(self, target: str, call: str, arguments: list[str]) -> None:
         self.lines.extend(wrapped(f"    {target} = {call}(", arguments, ")"))
 
-    def atom(self, atom) -> str:
-        """An operand's text: a literal's value, or a value's name, a double word read as its high word."""
+    def operand(self, atom) -> Operand:
         if isinstance(atom, jcore.Literal):
-            return _value(atom.val, _dtype(atom))
+            return _literal(atom.val, _dtype(atom))
         if atom in self.pairs and atom not in self.read:
             self.read.add(atom)
             self.lines.append(f"    {self.names[atom]} = {self.pairs[atom]}[0]")
-        return self.names[atom]
+        return Ref(self.names[atom])
+
+    def atom(self, atom) -> str:
+        return expression(self.operand(atom))
 
     def pair(self, atom, negated: bool = False) -> str:
         """An operand as a double word (its own, or the value beside a zero), negated where `negated`."""
@@ -91,22 +226,35 @@ class _Printer:
         return f"({'-' if negated else ''}{value}, jnp.zeros_like({value}))"
 
 
-def source(closed: core.Jaxpr, name: str, *, compensated: bool = False) -> tuple[str, bool]:
+def source(closed: core.Jaxpr, name: str, *, compensated: bool = False,
+           borrow_shapes: bool = False) -> tuple[str, bool]:
     """`closed` printed as a function `name` over its inputs returning its outputs as a tuple, and whether a
     sum was compensated (`compensated`: always False where it is not asked). Raises `Unprintable` for an
     equation no plain call writes."""
-    printer = _Printer(compensated)
+    body, used = formed(closed, compensated=compensated, borrow_shapes=borrow_shapes)
+    text = body.render(name)
+    held(loaded(text, name), closed)
+    return text, used
+
+
+def formed(closed: core.Jaxpr, *, compensated: bool = False,
+           borrow_shapes: bool = False) -> tuple[Body, bool]:
+    """Collect bindings and their typed operands before rendering any component source."""
+    printer = _Printer()
     inputs = [printer.fresh("x") for _ in closed.jaxpr.invars]
     printer.names.update(zip(closed.jaxpr.invars, inputs, strict=True))
+    if borrow_shapes:
+        for var, arg in zip(closed.jaxpr.invars, inputs, strict=True):
+            for axis, extent in enumerate(_shaped(var).shape):
+                if isinstance(extent, int) and extent > 1:
+                    printer.dimensions.setdefault(extent, Extent(Ref(arg), axis))
     for var, value in zip(closed.jaxpr.constvars, closed.consts, strict=True):
         printer.names[var] = printer.fresh("c")
-        printer.lines.extend(_constant(printer.names[var], np.asarray(value)))
-    _body(printer, closed.jaxpr)
-    outputs = [printer.atom(atom) for atom in closed.jaxpr.outvars]
-    returned = wrapped("    return (", outputs, ",)" if len(outputs) == 1 else ")")
-    text = "\n".join([f"def {name}({', '.join(inputs)}):", *printer.lines, *returned]) + "\n"
-    _held(text, name, closed)
-    return text, printer.used
+        printer.lines.append(Binding((printer.names[var],), _literal(value), constant=True))
+    uses = _sum_uses(closed.jaxpr) if compensated else None
+    _body(printer, closed.jaxpr, uses)
+    outputs = tuple(printer.operand(atom) for atom in closed.jaxpr.outvars)
+    return Body(tuple(inputs), tuple(printer.lines), outputs), printer.used
 
 
 def _typed(aval: ShapedArray | jax.ShapeDtypeStruct) -> tuple:
@@ -120,11 +268,11 @@ def _shaped(atom) -> ShapedArray:
     return atom.aval
 
 
-def _held(text: str, name: str, closed: core.Jaxpr) -> None:
+def held(function: Callable, closed: core.Jaxpr) -> None:
     """Refuses a printed text whose outputs are not the program's in shape, dtype and weak type (a literal
     the program holds weak, printed strong, that reaches an output): what a plain call cannot write as the
     jaxpr holds it."""
-    shaped = jax.eval_shape(loaded(text, name), *(
+    shaped = jax.eval_shape(function, *(
         jax.ShapeDtypeStruct(aval.shape, aval.dtype, weak_type=aval.weak_type)
         for aval in map(_shaped, closed.jaxpr.invars)))
     found = [_typed(leaf) for leaf in shaped]
@@ -133,14 +281,14 @@ def _held(text: str, name: str, closed: core.Jaxpr) -> None:
         raise Unprintable(f"its printed outputs are {found}, the program's {expected}")
 
 
-def _body(printer: _Printer, jaxpr: jcore.Jaxpr) -> None:
+def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
     """Each equation of `jaxpr` printed in order, a call's body in its place (`INLINED`)."""
-    for equation in jaxpr.eqns:
+    for place, equation in enumerate(jaxpr.eqns):
         primitive = equation.primitive
         if primitive is jcore.primitives.platform_index_p:
             printer.platforms[equation.outvars[0]] = tuple(equation.params["platforms"])
             continue
-        inner, operands = _inlined(printer, equation)
+        inner, operands = _inlined(printer.platforms, equation)
         if inner is not None:
             # A program's own constants with it (JAX's closed program is its jaxpr's alias).
             body: core.Jaxpr = inner.jaxpr
@@ -148,37 +296,62 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr) -> None:
             _forget(printer, body)
             for var, value in zip(body.constvars, consts, strict=True):
                 printer.names[var] = printer.fresh("c")
-                printer.lines.extend(_constant(printer.names[var], np.asarray(value)))
+                printer.lines.append(Binding((printer.names[var],), _literal(value), constant=True))
             for var, atom in zip(body.invars, operands, strict=True):
                 _alias(printer, var, atom)
-            _body(printer, body)
+            _body(printer, body, uses.nested[place] if uses is not None else None)
             for var, atom in zip(equation.outvars, body.outvars, strict=True):
                 _alias(printer, var, atom)
             continue
-        if printer.compensated and _compensates(equation):
-            _compensated(printer, equation)
+        if uses is not None and (transform := _eft(equation, uses.summed)) is not None:
+            _compensated(printer, equation, transform)
             continue
         if getattr(lax, f"{primitive.name}_p", None) is not primitive:
             raise Unprintable(f"no plain call writes a {primitive.name} equation")
         outputs = [printer.fresh() for _ in equation.outvars]
         for var, named in zip(equation.outvars, outputs, strict=True):
             printer.names[var] = named
-        arguments = [printer.atom(atom) for atom in equation.invars]
-        arguments += [f"{key}={_param(value)}" for key, value in equation.params.items()]
-        # A primitive of several results binds a sequence, unpacked even where it holds one.
-        target = (", ".join(outputs) + ("," if len(outputs) == 1 else "") if primitive.multiple_results
-                  else outputs[0])
-        printer.emit(target, f"lax.{primitive.name}_p.bind", arguments)
+        operands = tuple(printer.operand(atom) for atom in equation.invars)
+        keywords = tuple((key, _layout(printer, value) if key == "shape" else _parameter(value))
+                         for key, value in equation.params.items())
+        printer.lines.append(Binding(tuple(outputs), Call(Primitive(primitive), operands, keywords),
+                                     unpack=primitive.multiple_results))
 
 
-def _inlined(printer: _Printer, equation: jcore.JaxprEqn) -> tuple:
+def _layout(printer: _Printer, value) -> Operand:
+    """Identical emitted bodies may share extents read from their declared input shapes."""
+    if not printer.dimensions or not isinstance(value, tuple):
+        return _parameter(value)
+    extents: list[int | Extent] = []
+    for size in value:
+        if not isinstance(size, int):
+            return _parameter(value)
+        extents.append(printer.dimensions.get(size, size))
+    return Layout(tuple(extents))
+
+
+def _parameter(value) -> Operand:
+    if isinstance(value, tuple | list):
+        return StaticTuple(tuple(map(_parameter, value)))
+    if isinstance(value, type) and issubclass(value, np.generic):
+        return np.dtype(value)
+    if isinstance(value, bool):
+        return ScalarParameter(value)
+    if isinstance(value, float):
+        return ScalarParameter(value.hex())
+    if value is None or isinstance(value, int | str | np.dtype | enum.Enum):
+        return value
+    raise Unprintable(f"no literal form of a {type(value).__name__} parameter")
+
+
+def _inlined(indices: Mapping[jcore.Var, tuple], equation: jcore.JaxprEqn) -> tuple:
     """The body an equation is printed as in its place and the operands its inputs are, or `(None, ())`: a
     call's body (`INLINED`), or a platform choice's default branch (a `cond` on a `platform_index` that names
     one, `printer.platforms`), its index dropped."""
     if equation.primitive.name in INLINED:
         return equation.params.get("jaxpr", equation.params.get("call_jaxpr")), equation.invars
     index = equation.invars[0] if equation.primitive is lax.cond_p and equation.invars else None
-    platforms = printer.platforms.get(index) if isinstance(index, jcore.Var) else None
+    platforms = indices.get(index) if isinstance(index, jcore.Var) else None
     if platforms is not None and None in platforms:
         return equation.params["branches"][platforms.index(None)], equation.invars[1:]
     return None, ()
@@ -198,7 +371,7 @@ def _alias(printer: _Printer, var: jcore.Var, atom) -> None:
     """`var` named as `atom` is: a call's input as its operand, its output as its body's."""
     if isinstance(atom, jcore.Literal):
         printer.names[var] = printer.fresh()
-        printer.lines.append(f"    {printer.names[var]} = {_value(atom.val, _dtype(atom))}")
+        printer.lines.append(Binding((printer.names[var],), _literal(atom.val, _dtype(atom))))
         return
     printer.names[var] = printer.names[atom]
     if atom in printer.pairs:
@@ -217,30 +390,84 @@ def _floating(var) -> bool:
     return isinstance(var.aval, ShapedArray) and jnp.issubdtype(var.aval.dtype, jnp.floating)
 
 
-def _compensates(equation: jcore.JaxprEqn) -> bool:
-    """Whether a compensated program carries `equation` as a double word: a float addition or subtraction,
-    or a float sum's reduction."""
-    if equation.primitive in (lax.add_p, lax.sub_p):
-        return all(_floating(var) for var in (*equation.invars, *equation.outvars))
+@dataclasses.dataclass
+class _SumUses:
+    summed: set[jcore.Var]
+    nested: dict[int, _SumUses]
+
+
+def _sum_uses(jaxpr: jcore.Jaxpr, returns: Iterable[jcore.Var] = ()) -> _SumUses:
+    """The printed program's summands, including either side of an inlined argument or return alias."""
+    indices = {eq.outvars[0]: tuple(eq.params["platforms"]) for eq in jaxpr.eqns
+               if eq.primitive is jcore.primitives.platform_index_p}
+    summed = set(returns)
+    nested = {}
+    for place in range(len(jaxpr.eqns) - 1, -1, -1):
+        equation = jaxpr.eqns[place]
+        if _sum_pair(equation) or _sum_reduction(equation):
+            summed.update(atom for atom in equation.invars if isinstance(atom, jcore.Var))
+        inner, operands = _inlined(indices, equation)
+        if inner is not None:
+            outputs = zip(equation.outvars, inner.jaxpr.outvars, strict=True)
+            returned = (var for out, var in outputs if out in summed and isinstance(var, jcore.Var))
+            uses = _sum_uses(inner.jaxpr, returned)
+            nested[place] = uses
+            summed.update(atom for var, atom in zip(inner.jaxpr.invars, operands, strict=True)
+                          if var in uses.summed and isinstance(atom, jcore.Var))
+    return _SumUses(summed, nested)
+
+
+def _sum_pair(equation: jcore.JaxprEqn) -> bool:
+    return (equation.primitive in (lax.add_p, lax.sub_p)
+            and all(_floating(var) for var in (*equation.invars, *equation.outvars)))
+
+
+def _sum_reduction(equation: jcore.JaxprEqn) -> bool:
     return equation.primitive is lax.reduce_sum_p and _floating(equation.invars[0])
 
 
-def _compensated(printer: _Printer, equation: jcore.JaxprEqn) -> None:
-    """`equation` printed compensated (`_compensates`): an addition's double word, its operands' own, or a
-    reduction's compensated sum, rounded once."""
+def _eft(equation: jcore.JaxprEqn, summands: set[jcore.Var]) -> str | None:
+    """The dev-time transform rules, keeping a residual as a separate word, not in a real e-class."""
+    primitive = equation.primitive
+    if _sum_pair(equation):
+        return "sum"
+    if _sum_reduction(equation):
+        return "reduction"
+    if (primitive is lax.mul_p and equation.outvars[0] in summands
+            and equation.params.get("out_dtype") is None):
+        left, right = equation.invars
+        out = equation.outvars[0].aval
+        if (isinstance(out, ShapedArray) and not out.weak_type and out.dtype in (jnp.float32, jnp.float64)
+                and all(isinstance(atom.aval, ShapedArray) and not atom.aval.weak_type
+                        and atom.aval.dtype == out.dtype for atom in (left, right))):
+            return "product"
+    return None
+
+
+def _compensated(printer: _Printer, equation: jcore.JaxprEqn, transform: str) -> None:
+    """Emit protected TwoSum, TwoProduct, pair addition or compensated reduction."""
     printer.used = True
     (out,) = equation.outvars
     printer.names[out] = printer.fresh()
-    if equation.primitive is lax.reduce_sum_p:
-        axes = tuple(equation.params["axes"])
-        printer.emit(printer.names[out], "precision.compensated_sum",
-                     [printer.atom(equation.invars[0]), _param(axes)])
+    if transform == "reduction":
+        (operand,) = equation.invars
+        args = [printer.atom(operand), _param(tuple(equation.params["axes"]))]
+        if isinstance(operand, jcore.Var) and (pair := printer.pairs.get(operand)) is not None:
+            args.append(f"residual={pair}[1]")
+        printer.emit(printer.names[out], "precision.compensated_sum", args)
         return
     left, right = equation.invars
     pair = printer.fresh("p")
     printer.pairs[out] = pair
-    printer.emit(pair, "precision.compensated_add",
-                 [printer.pair(left), printer.pair(right, negated=equation.primitive is lax.sub_p)])
+    if transform == "product":
+        printer.emit(pair, "_generated.multiplied_words", [printer.atom(left), printer.atom(right)])
+    elif any(isinstance(atom, jcore.Var) and atom in printer.pairs for atom in (left, right)):
+        printer.emit(pair, "_generated.added_words",
+                     [printer.pair(left), printer.pair(right, negated=equation.primitive is lax.sub_p)])
+    else:
+        left, right = printer.atom(left), printer.atom(right)
+        signed_right = f"-({right})" if equation.primitive is lax.sub_p else right
+        printer.emit(pair, "_generated.added_words", [left, signed_right])
 
 
 def refused(closed: core.Jaxpr, *, compensated: bool = False) -> str | None:
@@ -253,25 +480,33 @@ def refused(closed: core.Jaxpr, *, compensated: bool = False) -> str | None:
     return None
 
 
-def reprinted(function: Callable, operands, tree) -> Callable | None:
+def reprinted(function: Callable, operands, tree) -> tuple[Callable, str] | None:
     """`function` over operands of `operands`' shapes as its printed text computes it (`source`, `loaded`),
     returning its outputs in their structure `tree`: what a generated module of it would compute, where a
-    platform's choice takes its default branch; None where it is not printable (`refused`)."""
+    platform's choice takes its default branch; and that text, the program it computes. None where it is not
+    printable (`refused`)."""
     closed = jax.make_jaxpr(function)(*operands)
     if refused(closed) is not None:
         return None
-    flat = loaded(source(closed, "reprinted")[0], "reprinted")
-    return lambda *values: jax.tree.unflatten(tree, list(flat(*values)))
+    text = source(closed, "reprinted")[0]
+    flat = loaded(text, "reprinted")
+    return (lambda *values: jax.tree.unflatten(tree, list(flat(*values)))), text
 
 
-def loaded(text: str, name: str) -> Callable:
-    """The function `name` a printed text defines (`source`), over the imports a printed module reads."""
+def loaded_module(text: str, name: str) -> Mapping[str, object]:
+    """Compile the rendered module once, so every case runs its actual dispatch entrypoint."""
+    from dew.algebra import _generated
     from dew.nn import precision
 
     namespace: dict[str, object] = {"Callable": Callable, "jax": jax, "jnp": jnp, "np": np, "lax": lax,
-                                    "precision": precision}
+                                    "precision": precision, "functools": functools, "_generated": _generated}
     exec(compile(text, f"<printed {name}>", "exec"), namespace)
-    function = namespace[name]
+    return namespace
+
+
+def loaded(text: str, name: str) -> Callable:
+    """The function a rendered program defines, over the imports a printed module reads."""
+    function = loaded_module(text, name)[name]
     if not callable(function):
         raise TypeError(f"the printed text defines no function {name!r}")
     return function
@@ -284,7 +519,7 @@ def _value(value, dtype) -> str:
         return _bytes(held)
     named = f"jnp.dtype({np.dtype(dtype).name!r})"
     if np.dtype(dtype) == np.bool_:
-        return f"np.array({bool(held)}, dtype={named})"
+        return f"np.array(np.{bool(held)}_, dtype={named})"
     if jnp.issubdtype(dtype, jnp.integer):
         return f"np.array({int(held)}, dtype={named})"
     if jnp.issubdtype(dtype, jnp.floating) and not np.isnan(held):

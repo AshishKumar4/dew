@@ -35,6 +35,25 @@ xla/hlo/utils/hlo_query.cc's `IsCollectiveCommunicationOp` and the send and recv
 collectives take (`IsAsyncCollectiveStartOp`), each spelled as xla/hlo/ir/hlo_opcode.h prints it."""
 
 
+REDUCING = ("all-reduce", "reduce-scatter", "collective-reduce")
+"""The collectives (`COLLECTIVES`) that compute as they move data, reducing it; every other moves alone."""
+
+TRANSFERS = ("copy", "infeed", "outfeed")
+"""The HLO ops other than a collective that move data and compute none: a copy, and a host's infeed and
+outfeed."""
+
+
+def moves_only(op: str) -> bool:
+    """Whether the HLO op `op` (an opcode as XLA prints it) moves data and computes none, or runs half of one
+    (`<op>-start`, `<op>-done`): a transfer (`TRANSFERS`) or a collective (`collective`) that reduces nothing
+    (`REDUCING`). An `async-start` is none, its wrapped op unnamed by its opcode: a reader names it first
+    (`benchmark._opcodes`, from its module's typed instructions)."""
+    kind = collective(op)
+    if kind is not None:
+        return kind not in REDUCING
+    return op.removesuffix("-start").removesuffix("-done") in TRANSFERS
+
+
 def collective(op: str) -> str | None:
     """The collective (`COLLECTIVES`) HLO op `op` is, or runs half of; None for any other."""
     kind = op.removesuffix("-start").removesuffix("-done")
@@ -59,7 +78,8 @@ class Kernel:
     stats: tuple[tuple[str, object], ...]
 
 
-def device_events(directory: str | Path) -> tuple[dict[str, list[Kernel]], list[str]]:
+def device_events(directory: str | Path, tpu_line: str = "XLA Ops"
+                  ) -> tuple[dict[str, list[Kernel]], list[str]]:
     """The kernel events of the newest JAX trace under `directory`, by device
     plane (`/device:GPU:0`) in the trace's order, and the names of every
     device line.
@@ -68,16 +88,17 @@ def device_events(directory: str | Path) -> tuple[dict[str, list[Kernel]], list[
     Modules` lines are derived from the same kernels, and a module's span
     runs across the idle gaps between them, so only stream lines count. A TPU
     plane runs its HLO ops on one `XLA Ops` line, named after the HLO
-    instruction (`fusion.12`, `convolution.3`)."""
-    from jax.profiler import ProfileData
+    instruction (`fusion.12`, `convolution.3`); `tpu_line` reads another of its
+    lines instead (`XLA Modules`, a program's runs, each named after its module)."""
+    return planes_of(newest(directory), tpu_line)
 
-    traces = sorted(Path(directory).rglob("*.xplane.pb"), key=os.path.getmtime)
-    if not traces:
-        raise FileNotFoundError(f"no xplane.pb under {directory}")
+
+def planes_of(capture, tpu_line: str = "XLA Ops") -> tuple[dict[str, list[Kernel]], list[str]]:
+    """`device_events`' events and lines of one read capture (`newest`'s), so several views of one capture
+    are read from it alone."""
     planes: dict[str, list[Kernel]] = {}
     lines = set()
-    # The trace's planes, lines and events are views into `capture`, which lives to the loop's end.
-    capture = ProfileData.from_file(str(traces[-1]))
+    # The trace's planes, lines and events are views into `capture`, which outlives the loop.
     for plane in capture.planes:
         match = re.match(r"/device:(GPU|TPU):\d+", plane.name)
         if match is None:
@@ -85,11 +106,98 @@ def device_events(directory: str | Path) -> tuple[dict[str, list[Kernel]], list[
         for line in plane.lines:
             lines.add(f"{plane.name}:{line.name}")
             if (line.name.lower().startswith("stream") if match.group(1) == "GPU"
-                    else line.name == "XLA Ops"):
+                    else line.name == tpu_line):
                 planes.setdefault(plane.name, []).extend(
                     Kernel(event.name, event.start_ns, event.end_ns, event.duration_ns, tuple(event.stats))
                     for event in line.events)
     return planes, sorted(lines)
+
+
+def newest(directory: str | Path):
+    """The newest JAX trace under `directory`, read (`jax.profiler.ProfileData`)."""
+    from jax.profiler import ProfileData
+
+    traces = sorted(Path(directory).rglob("*.xplane.pb"), key=os.path.getmtime)
+    if not traces:
+        raise FileNotFoundError(f"no xplane.pb under {directory}")
+    return ProfileData.from_file(str(traces[-1]))
+
+
+EXECUTE = "PJRT_LoadedExecutable_Execute"
+"""The PJRT C API's execute as a host's XProf names it: its caller's thread's linkage event (`EXECUTE
+linkage`) the flow's producer, the runtime thread's execute its consumer (`enqueued`)."""
+
+
+def enqueued(capture, annotation: str) -> dict[int, set[int]]:
+    """The TPU programs a host call enqueued within its event `annotation` (a `jax.profiler.TraceAnnotation`)
+    in `capture` (`newest`'s), by device ordinal: each run id its `DoEnqueueProgram`s state, which the
+    device's run of it on `XLA Modules` states too. A v5e's XProf links the call to them by its flows: the
+    annotation's own thread holds, within it, the PJRT C API's execute linkage (its `_pt`/`_p` flow), the
+    runtime's thread the execute that consumes it (its `_ct`/`_c`), and the call's work is that execute's
+    span and, flow by flow, the span of each event consuming a flow an event of it produces, on whatever
+    thread: an enqueue the execute issues itself (M-FS-104) or one a queue's thread issues once its inputs'
+    transfer is done (`tpu::System::Execute` to `=>IssueSequencedEvent`, M-FS-105, M-FS-106: an executable
+    taking a tuple index table). Another call's linkage, on another thread, roots none of it. The host's
+    clock is not the device's, so the host's events alone are read by time (`_flows`)."""
+    roots, consumers, marks = _flows(capture, annotation)
+    work = [(thread, event) for flow in roots for thread, event in consumers.get(flow, ())
+            if event.name == EXECUTE]
+    followed = set(roots)
+    found: dict[int, set[int]] = {}
+    while work:
+        thread, outer = work.pop()
+        for event, produced, run in marks[thread]:
+            if not _within(event, outer):
+                continue
+            if run is not None:
+                found.setdefault(run[0], set()).add(run[1])
+            if produced is not None and produced not in followed:
+                followed.add(produced)
+                work += consumers.get(produced, ())
+    return found
+
+
+def _within(event, outer) -> bool:
+    return outer.start_ns <= event.start_ns and event.start_ns + event.duration_ns <= (
+        outer.start_ns + outer.duration_ns)
+
+
+def _flows(capture, annotation: str) -> tuple[set, dict[tuple, list], list[list]]:
+    """What `enqueued` walks of the host's events starting within an `annotation` event's time, each one's
+    stats read once: the flows of the execute linkages within the annotation on its own thread (the call's
+    roots), every event consuming a flow by that flow (with its thread's index), and each thread's events
+    that produce a flow or enqueue a run, each `(event, flow or None, (device, run id) or None)`."""
+    threads = [list(line.events) for plane in capture.planes if plane.name.startswith("/host:")
+               for line in plane.lines]
+    annotated = [[event for event in events if event.name == annotation] for events in threads]
+    spans = [(event.start_ns, event.start_ns + event.duration_ns) for events in annotated for event in events]
+    roots: set = set()
+    consumers: dict[tuple, list] = {}
+    marks: list[list] = []
+    for thread, events in enumerate(threads):
+        held = []
+        for event in events:
+            if not any(lo <= event.start_ns <= hi for lo, hi in spans):
+                continue
+            stats = dict(event.stats)
+            if "_c" in stats:
+                consumers.setdefault((stats.get("_ct"), stats["_c"]), []).append((thread, event))
+            produced = (stats.get("_pt"), stats["_p"]) if "_p" in stats else None
+            if produced is not None and event.name == f"{EXECUTE} linkage" and any(
+                    _within(event, outer) for outer in annotated[thread]):
+                roots.add(produced)
+            device, run = stats.get("device_ordinal"), stats.get("run_id")
+            ran = ((device, run) if event.name == "DoEnqueueProgram" and isinstance(device, int)
+                   and isinstance(run, int) else None)
+            if produced is not None or ran is not None:
+                held.append((event, produced, ran))
+        marks.append(held)
+    return roots, consumers, marks
+
+
+def run_of(event: Kernel) -> int | None:
+    """The run a TPU program's `XLA Modules` event is, by its `run_id` stat (`enqueued`'s)."""
+    return next((value for name, value in event.stats if name == "run_id" and isinstance(value, int)), None)
 
 
 def program_of(event: Kernel) -> str | None:

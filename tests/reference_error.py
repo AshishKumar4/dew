@@ -97,6 +97,7 @@ from arm_forms import (
     _one_draws_program,
     _refuse_numpy_arms,
     _RunToRun,
+    _unchecked,
     _varies,
     _window_count,
     _Windowed,
@@ -405,26 +406,31 @@ def _platform_branch(equation, platform: str | None):
     return None if chosen is None else programs.branches(equation)[programs.platform_branch(chosen, platform)]
 
 
-def equations(graph, *, platform: str | None = None, skip=None):
+def equations(graph, *, platform: str | None = None, skip=None, prune=None):
     """Every equation of a jaxpr, its sub-jaxprs' (scan, cond, custom rules) in turn. With `platform`
     (a lowering platform's name: 'cpu', 'cuda', 'tpu'), a platform-dependent cond
     (`jax.lax.platform_dependent`) gives only the branch that platform runs, as lowering keeps it. With
-    `skip`, an equation it holds and every equation within it are passed over."""
+    `skip`, an equation it holds and every equation within it are passed over; with `prune`, an equation it
+    holds is given and the equations within it passed over (a kernel's launch, its outputs the memory the
+    program reads and writes, never its body's)."""
     if hasattr(graph, "eqns"):
         for equation in graph.eqns:
             if skip is not None and skip(equation):
                 continue
             yield equation
+            if prune is not None and prune(equation):
+                continue
             kept = _platform_branch(equation, platform)
-            yield from equations(equation.params if kept is None else kept, platform=platform, skip=skip)
+            yield from equations(equation.params if kept is None else kept, platform=platform, skip=skip,
+                                 prune=prune)
     elif hasattr(graph, "jaxpr"):
-        yield from equations(graph.jaxpr, platform=platform, skip=skip)
+        yield from equations(graph.jaxpr, platform=platform, skip=skip, prune=prune)
     elif isinstance(graph, dict):
         for value in graph.values():
-            yield from equations(value, platform=platform, skip=skip)
+            yield from equations(value, platform=platform, skip=skip, prune=prune)
     elif isinstance(graph, (tuple, list)):
         for value in graph:
-            yield from equations(value, platform=platform, skip=skip)
+            yield from equations(value, platform=platform, skip=skip, prune=prune)
 
 
 def _ulp(magnitude: np.ndarray, dtype) -> np.ndarray:
@@ -713,21 +719,28 @@ def _of_its_inputs(label: str, name: str, fn, inputs, first) -> None:
                            f"depends on more than them")
 
 
-def _paired_most(reference_fn, most: int = MOST_SEEDS, *, paired: bool = True) -> int | None:
-    """The most seeds a sizing of `reference_fn` takes (`seeds_for`'s, its draws from SIZING_FROM on,
-    `parity._sized_count`: twice it paired, four times it of the reference compared with itself): `most`, a
-    recording's pilots' share where it holds fewer; None for a recording without pilots, which no sizing
-    takes (`_qualified`), its count its recording's."""
-    if not getattr(reference_fn, "recorded", False):
-        return most
-    pilots = getattr(reference_fn, "pilots", None)
-    return None if pilots is None else min(most, len(pilots) // (2 if paired else 4))
+def _paired_most(*arms, most: int = MOST_SEEDS, paired: bool = True) -> int | None:
+    """The most seeds a sizing of a site's `arms` takes (`seeds_for`'s, its draws from SIZING_FROM on,
+    `parity._sized_count`: twice paired, four times a reference compared with itself): `most`, or the
+    fewest any recorded arm's pilots hold a share of; None where an arm is a recording without pilots (a
+    judged recording, Dew's arm, among them), which no sizing takes (`_qualified`), its count its
+    recording's. The one reading of the pair's pilot budget: a qualification's (`_qualified`), a sizing's
+    (`seeds_for`) and a prepare's (`_sizing_seeds`). An arm of None (an unpaired sizing's Dew) is none."""
+    held = most
+    for fn in arms:
+        if fn is None or not getattr(fn, "recorded", False):
+            continue
+        pilots = getattr(fn, "pilots", None)
+        if pilots is None:
+            return None
+        held = min(held, len(pilots) // (2 if paired else 4))
+    return held
 
 
-def _sizing_seeds(reference_fn) -> range:
+def _sizing_seeds(dew_fn, reference_fn) -> range:
     """The seeds a qualification run's paired sizing of a site may draw (`_qualified`, `seeds_for`), none
-    where it takes none (`_paired_most`)."""
-    most = _paired_most(reference_fn)
+    where it takes none (`_paired_most` of the pair)."""
+    most = _paired_most(dew_fn, reference_fn)
     return range(0) if most is None else range(SIZING_FROM, SIZING_FROM + 2 * most)
 
 
@@ -1048,7 +1061,10 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
     prepared_followed = None if followed is None else _truth_program(followed.truth)
     stacked, stacked_rows = ([None for _ in arms] for _ in range(2))
     evidence, per_example, per_example_rows = ([[] for _ in arms] for _ in range(3))
-    truth_and_terms = functools.partial(_truth_and_terms, truth_fn or reference_fn, terms_fn)
+    # A truth the site names none of, its reference's arm without its library check: run on widened inputs,
+    # its executable is no library's (row 14096).
+    truth_or_reference = truth_fn or _unchecked(reference_fn)
+    truth_and_terms = functools.partial(_truth_and_terms, truth_or_reference, terms_fn)
     def rows_at(at, seed):
         """Every arm's evidence on the draw at `seed`, the `at`th, its orders' worst rows the larger."""
         nonlocal names, widths
@@ -1062,8 +1078,8 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
             _ynn_decided(label, [dew_fn, *arms], inputs)
         truth, terms, ran = _draw_truth(truth_and_terms, prepared_followed, followed, dew_fn, inputs)
         # Else held (`arm_store.compile_site`).
-        if site_first and (running() is None or _given(truth_fn or reference_fn)):
-            _of_float64(label, _truth_read(truth_fn or reference_fn, followed, ran), inputs, truth)
+        if site_first and (running() is None or _given(truth_or_reference)):
+            _of_float64(label, _truth_read(truth_or_reference, followed, ran), inputs, truth)
         if reference_seeds is None:
             their_inputs, their_truth, their_terms = inputs, truth, terms
         else:
@@ -1488,19 +1504,20 @@ def _qualified(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn, 
     here, Dew paired with its reference as the verdict pairs them, on sizing seeds no verdict draws, as every
     site's count is sized (without its terms: `seeds_for` reads none); above the site's declared `seeds` it
     raises StaleSeeds. Each site appends a line to the run's file (`QUALIFY`'s value): its test, its label,
-    its declared count and the count sized, or why it is not sized: its reference is a recording without
-    pilots, whose count is its recording's, or its verdict is not the `plain` pair's (a library arm, further
-    references, terms of its own, a weighed check), which this sizing does not judge. A site whose draw
+    its declared count and the count sized, or why it is not sized: either arm is a recording without
+    pilots (a judged recording is Dew's arm), whose count is its recording's, or its verdict is not the
+    `plain` pair's (a library arm, further references, terms of its own, a weighed check), which this sizing
+    does not judge. A site whose draw
     cannot draw a sizing seed (one that indexes a fixed set of draws) fails with its draw's own error: it has
     no pilot stream, so its count cannot be sized again (`seeds_for`'s contract). A site judged under a
     store of programs compiled ahead (`truths_ahead.compiled_truths`: a GPU flow's) sizes in its run, its
     sizing draws' truths computed here from its own `truth_fn`, on the host as a sizing's are; none sizes in
     a prepare, a map task or its judge, its arms the programs its prepare compiled at its sizing draws'
-    shapes (`_stored_arms`), never compiled in the run."""
+    shapes (`_routed_arms`), never compiled in the run."""
 
     record = {"site": os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0], "label": label,
               "declared": seeds}
-    recorded = _paired_most(reference_fn) is None
+    recorded = _paired_most(dew_fn, reference_fn) is None
     if not plain or recorded:
         record["unsized"] = "its verdict is not the plain pair's" if not plain else "a recording's count"
     else:
@@ -1514,16 +1531,16 @@ def _qualified(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn, 
             truth_fn = _truth_program(truth_fn if truth_fn is not None else reference_fn,
                                       jax.local_devices(backend="cpu")[0])
             if store.holds(label):
-                from arm_store import _stored_arms
+                from arm_store import _routed_arms
 
                 # Its arms the programs its prepare compiled at the sizing draws' shapes too
                 # (`_compile_arms`'s `sizing`), never compiled here.
-                arms = _stored_arms(store, label, dew_fn, reference_fn, {},
+                arms = _routed_arms(store, label, dew_fn, reference_fn, {},
                                     _arms_with(dew_fn, reference_fn, [], label))[:2]
             else:
                 # A site its prepare did not reach sizes and runs unprepared, recorded before its sizing
                 # compiles (a sizing that fails reaches no verdict to record it, `truths_ahead.running`).
-                store.unprepared(f"{label}: its prepare did not reach this site")
+                store.unprepared(f"{label}: its prepare did not reach this site", site=label)
         # An accuracy claim's bound sized too (`arm_forms._bounded`), Dew paired with the reference as written
         # (`_written_twin`; a store's, its prepare's twin at the sizing draws' shapes), the larger declared.
         pairs = {False: arms}
@@ -1548,17 +1565,22 @@ def _qualified(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn, 
 
 def _written_pair(store, label: str, dew_fn, reference_fn, draw, arms):
     """A qualification run's pair of Dew and its reference as written (`_qualified`), and beside it the pair
-    compiled alike: a store's prepared arms and twin where `arms` are its (`_stored_arm`), else both compiled
+    compiled alike: a store's prepared arms and twin where `arms` are its (`_routed_arm`), else both compiled
     here, their CPU mode decided once over all three arms (`_ynn_decided`) on a sizing draw, as the verdict
     decides it over all of them, so neither sizing takes another arithmetic than its verdict's.
     `(dew, twin, (dew, reference))`."""
     twin = _written_twin(dew_fn, reference_fn)
     if arms is not None:
-        from arm_store import _stored_arm
+        from arm_store import _routed_arm
 
-        return arms[0], _stored_arm(store, label, reference_fn, twin, _written_role(None), written=True), arms
+        return arms[0], _routed_arm(store, label, reference_fn, twin, _written_role(None), written=True), arms
     _refuse_numpy_arms(draw, dew_fn, reference_fn)
-    alike = _arms_with(dew_fn, reference_fn, [], label)[:2]
+    from arm_store import _routed_arm, _routed_arms
+
+    # Each its sizing's own compile, a library arm held to its call (`arm_store._routed_arm`, row 14096).
+    compiled = _arms_with(dew_fn, reference_fn, [], label)
+    alike = _routed_arms(None, label, dew_fn, reference_fn, {}, compiled)[:2]
+    twin = _routed_arm(None, label, reference_fn, twin, _written_role(None), written=True)
     with summed_as_run():
         _ynn_decided(label, [*alike, twin], draw(SIZING_FROM))
     return alike[0], twin, alike
@@ -1597,24 +1619,23 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
     # programs take the arms' place: a reference arm read from the store is its own program at its own
     # inputs alone, which a truth its run computes (its truths at run, `truths_ahead.running`) never is.
     truth_program = truth_program if truth_program is not None else compiled[1]
-    # The arms read from the store wherever its prepare reached the site, its truths' at run or not.
-    if (ahead := reading()) is None:
+    # The arms read from the store wherever its prepare reached the site, its truths' at run or not; else each
+    # its run's own compile, a library arm held to its call on it (`arm_store._routed_arm`, row 14096).
+    store = None if (ahead := reading()) is None else ahead[0]
+    if store is None:
         _refuse_numpy_arms(draw, dew_fn, reference_fn, *([] if library_fn is None else [library_fn]),
                            *also.values())
-    else:
-        from arm_store import _stored_arm, _stored_arms
+    from arm_store import _routed_arm, _routed_arms
 
-        # Each arm's draws run by the programs its prepare compiled (`_compile_arms`), whose trace refused an
-        # arm computing in NumPy.
-        compiled = _stored_arms(ahead[0], label, dew_fn, reference_fn, also, compiled)
-        twins = [_stored_arm(ahead[0], label, fn, twin, _written_role(name), written=True)
-                 for (name, fn), twin in zip(written, twins, strict=True)]
-    dew_fn, reference_fn, further = compiled
+    # Each arm's draws run by the programs its prepare compiled (`_compile_arms`), whose trace refused an arm
+    # computing in NumPy; every role routed once.
+    dew_fn, reference_fn, further = _routed_arms(store, label, dew_fn, reference_fn, also, compiled)
+    twins = [_routed_arm(store, label, fn, twin, _written_role(name), written=True)
+             for (name, fn), twin in zip(written, twins, strict=True)]
     further = [*further, *twins]
-    library = None if library_fn is None else _arms(library_fn, library_fn)[1]
-    # A library arm's draws run by the program its prepare compiled, as the other arms' are (row 8468).
-    library_fn = library if library is None or ahead is None else _stored_arm(ahead[0], label, library_fn,
-                                                                              library, "library")
+    # A library arm's draws run as the other arms' are (row 8468).
+    library_fn = (None if library_fn is None
+                  else _routed_arm(store, label, library_fn, _arms(library_fn, library_fn)[1], "library"))
     truth_fn = truth_program
     # Each range's draws, every reference's, computed once for the stages of them all.
     ranges: dict[tuple[int, int], list[_Draws]] = {}
@@ -1625,6 +1646,10 @@ def _site_judged(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth_fn
 
     def conditioning_now():
         if weighing is not None and "of" not in weighed:
+            # The site's arms' mode decided before the weighing runs its reference, on the draw and the
+            # programs the verdict decides it on (`_drawn`), so both measure the executables the arms run.
+            with summed_as_run():
+                _ynn_decided(label, arms, draw(0))
             began = time.perf_counter()
             weighed["of"] = weighing(given, truth_fn, ran=reference_fn)
             weighed["seconds"] = time.perf_counter() - began
@@ -1755,7 +1780,7 @@ def seeds_for(reference_fn, draw, label: str, *, start: int = FEWEST_SEEDS, most
     against its second), and the reference on the same inputs runs once. `orders` sizes a site whose
     verdict sweeps them (`assert_as_exact`'s `orders`): each seed's evidence is its draw's over every
     order, as the verdict reads it. `examples` sizes a site that stacks them as its verdict judges it.
-    `arms`, where given, are the pair as compiled (Dew's and the reference's, a store's, `_stored_arms`; with
+    `arms`, where given, are the pair as compiled (Dew's and the reference's, a store's, `_routed_arms`; with
     `written` the reference's twin as written), taken in place of compiling them here, an arm computing in
     NumPy refused where they were made. `progress`, where given, is told each count before its draws are
     drawn (`parity.Sized`)."""
@@ -1765,10 +1790,10 @@ def seeds_for(reference_fn, draw, label: str, *, start: int = FEWEST_SEEDS, most
     paired = dew_fn is not None
     refuse_rounded(label, reference_fn, truth_fn=truth_fn, followed=followed, conditioning=conditioning,
                    beside_dew=paired)
-    held = _paired_most(reference_fn, most, paired=paired)
+    held = _paired_most(dew_fn, reference_fn, most=most, paired=paired)
     if held is None:
-        raise ValueError(f"{label}: a recorded reference holds its recorded seeds alone, never a sizing's "
-                         f"from SIZING_FROM; its site keeps its recorded count")
+        raise ValueError(f"{label}: a recorded arm without pilots holds its recorded seeds alone, never a "
+                         f"sizing's from SIZING_FROM; its site keeps its recorded count")
     most = held
     if arms is None:
         _refuse_numpy_arms(draw, *([dew_fn] if paired else []), reference_fn)
@@ -1779,8 +1804,17 @@ def seeds_for(reference_fn, draw, label: str, *, start: int = FEWEST_SEEDS, most
     # elements classed over its first stages' draws.
     weighing = (_conditioning(reference_fn, truth_fn, draw, range(staged_units(max(start, FEWEST_SEEDS))),
                               scale=conditioning_scale) if conditioning else None)
-    dew_fn, reference_fn = (arms if arms is not None
-                            else _arms(dew_fn if paired else reference_fn, reference_fn))
+    if arms is None:
+        from arm_store import _routed_arm
+
+        # The pair its sizing compiles, a library arm held to its call on the executable it runs, as the
+        # verdict's are (`arm_store._routed_arm`, row 14096).
+        given = dew_fn if paired else reference_fn
+        compiled = _arms(given, reference_fn)
+        arms = (_routed_arm(None, label, given, compiled[0], "dew"),
+                _routed_arm(None, label, reference_fn, compiled[1], "reference"))
+        twin = twin and _routed_arm(None, label, reference_fn, twin, _written_role(None), written=True)
+    dew_fn, reference_fn = arms
     reference_fn = twin or reference_fn
     dew_fn = dew_fn if paired else None
     truth_fn = _truth_program(truth_fn)
@@ -1805,6 +1839,11 @@ def recording(path) -> dict[str, np.ndarray]:
     recording at each of its calls (`declared_seeds`, `indexed_recording`), the fla template's 41 MB 24
     times in one map task (16.4 s)."""
     return {name: value.copy() for name, value in _read_recording(str(path)).items()}
+
+
+def recorded_names(path) -> frozenset[str]:
+    """The arrays a recording (`recording`) holds, by name: read once a process, none copied."""
+    return frozenset(_read_recording(str(path)))
 
 
 @functools.cache

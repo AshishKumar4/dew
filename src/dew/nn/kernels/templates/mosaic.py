@@ -22,12 +22,14 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import math
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple, Self
 
 import jax
 from jax import lax, numpy as jnp
+from jax._src import core as jax_core
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
@@ -48,14 +50,16 @@ from dew.nn.kernels.templates import (
     handoffs,
     inline_forms,
     outputs,
+    persistent,
     product,
     report,
     resources,
     swizzling,
 )
 from dew.nn.kernels.templates.cost import Stated
-from dew.nn.kernels.templates.rings import CLUSTER, Ref, Turn, besides, drain, loaded_once
-from dew.nn.kernels.templates.stores import Output, column_chunks, column_spans, written
+from dew.nn.kernels.templates.product import Support
+from dew.nn.kernels.templates.rings import CLUSTER, Ref, Turn, besides, drain, loaded_once, released_once
+from dew.nn.kernels.templates.stores import Output, column_spans, written
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
 Operand = Ref | jax.Array
@@ -82,6 +86,10 @@ def compiler_params(*, approx_math: bool = False, reduction_scratch: int = 0,
 def cluster_index(cluster: int) -> jax.Array | int:
     """This program's index among its cluster's `cluster` programs (`CLUSTER`): 0 alone."""
     return lax.axis_index(CLUSTER) if cluster > 1 else 0
+
+
+def _nothing() -> None:
+    """An await with nothing in flight (`Family.loading`'s, where its copies completed at their issue)."""
 
 
 def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
@@ -113,6 +121,12 @@ def _is_ref(operand) -> bool:
     return isinstance(jax.typeof(operand), state_types.AbstractRef)
 
 
+def model_declared(model_flops: int | None) -> dict[str, str]:
+    """The frontend attribute a launch's call declares `model_flops` in, the model's share of the work its
+    cost states (`instrumentation.MODEL_FLOPS`, which Dew's FLOP count reads); none where it states none."""
+    return {} if model_flops is None else {MODEL_FLOPS: str(model_flops)}
+
+
 def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | None = None, *,
             moves: bool = True, out_type=None) -> Callable:
     """The launch `built` (`launches.kernel`, which holds each call per shard), each call traced at its
@@ -124,7 +138,7 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
     frontend attribute (`instrumentation.MODEL_FLOPS`), which Dew's FLOP count reads; and, where its
     `out_type` states its outputs as its operands' axes (`outputs.Output`), the dimensions each descends from
     (`outputs.OUTPUT_DIMS`), which a compile's live buffers read."""
-    declared = {} if model_flops is None else {MODEL_FLOPS: str(model_flops)}
+    declared = model_declared(model_flops)
 
     def launch(*operands):
         stated = {**declared, **outputs.declared(out_type, operands)}
@@ -179,14 +193,6 @@ class Exchange:
 
 _STAGING: contextvars.ContextVar[bool] = contextvars.ContextVar("staging", default=False)
 """Whether a consumer's staged tiles are stored unpublished (`Family.staged_together`)."""
-
-
-def _disjoint(buffers: Sequence) -> None:
-    """Refuse `buffers` where two may alias: two views of one ref."""
-    roots = [id(buffer.ref if isinstance(buffer, state_types.TransformedRef) else buffer)
-             for buffer in buffers]
-    if len(set(roots)) != len(roots):
-        raise ValueError("a staged batch's buffers alias one another: each a buffer of its own")
 
 
 def issuing() -> None:
@@ -336,59 +342,15 @@ def taken(active, step: Callable, *state):
     return rebuilt(lax.cond(active, stepped, lambda *values: list(values), *carried))
 
 
+ACCUMULATOR_COLUMNS = 8
+"""The columns an MMA accumulator's register fragment holds together (mma.sync's n8, a warpgroup MMA's
+8-column tiles): a slice of the accumulator takes whole fragments (`Issuer.sliced_columns`), so an fp32
+staged chunk of 4 columns, whole TMA stores, is still none (`gemm.tiling.Tiles.staging_refusal`)."""
+
 HOOK_COLUMNS = 64
 """The columns of a register accumulator an epilogue's hook takes at a time (`Issuer.hook_columns`): whole
 tiles of every family's accumulator layout (WGMMA's 8 columns, mma.sync's 8 a warp along them) and a wide
 gated product's gate and up runs a pair (`templates.gemm.wide.UNIT`)."""
-
-
-def loaded(copies, issued: jax.Array | bool = True) -> None:
-    """Each `(view, ref, barrier)` copied whole into shared memory, every copy issued before any is
-    awaited: issued where `issued` (a role loading `ref` for every role that shares it), awaited by every
-    caller."""
-    @pl.when(issued)
-    def _():
-        for view, ref, barrier in copies:
-            plgpu.copy_gmem_to_smem(view, ref, barrier)
-
-    for _, _, barrier in copies:
-        plgpu.barrier_wait(barrier)
-
-
-def chunked(value: jax.Array, view, smem) -> list[tuple[jax.Array, Ref]]:
-    """`value` and its `view` a chunk of `smem`'s columns at a time (`column_chunks`)."""
-    width = smem.shape[-1]
-    if width >= value.shape[-1]:
-        return [(value, view)]
-    return [(piece, view.at[..., pl.ds(first, width)]) for first, piece in column_chunks(value, width)]
-
-@dataclasses.dataclass(frozen=True)
-class StagedWriter:
-    """A staged epilogue writer passed to `stored` / `Family.stored` in place of a register array:
-    `write(smem)` populates the shared staging buffer `smem` (or writes directly when `smem is None`)."""
-
-    write: Callable[[Ref | None], None]
-
-
-def stored(parts, views, *, smem, wait: bool = True) -> None:
-    """Each of `parts` (a register array or a `StagedWriter`) written whole to its view of `views` through
-    the shared buffer `smem`, in turn, a chunk of its columns at a time where `smem` is narrower (`chunked`),
-    the buffer reused once its copy has read it; the last copy waited for unless `wait` is false, when it
-    stays in flight, one store group (`Family.store_wait`)."""
-    pieces = [piece for part, view in zip(parts, views, strict=True)
-              for piece in ([(part, view)] if isinstance(part, StagedWriter) else chunked(part, view, smem))]
-    last = len(pieces) - 1
-    for index, (part, view) in enumerate(pieces):
-        if isinstance(part, StagedWriter):
-            part.write(smem)
-        else:
-            smem[...] = part.astype(smem.dtype)
-        plgpu.commit_smem()
-        plgpu.copy_smem_to_gmem(smem, view)
-        if index < last:
-            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
-        elif wait:
-            plgpu.wait_smem_to_gmem(0)
 
 
 _COMMITTED = _cache.untraced(contextvars.ContextVar("committed", default=0))
@@ -406,6 +368,10 @@ _UNSURE = _cache.untraced(contextvars.ContextVar("unsure", default=0))
 _ONCE_PREDICATED = _cache.untraced(contextvars.ContextVar("once_predicated", default=0))
 """The product groups committed under one predicate alone, none within it (`issued_one_of`'s cases'
 own)."""
+
+_HERE = _cache.untraced(contextvars.ContextVar[tuple[list, ...]]("here", default=()))
+"""The blocks counting the product groups committed in their own trace (`committed_here`), each its trace
+and its count so far."""
 
 
 def refuse_staging(family, chunks: tuple[int, int] | None, outputs: tuple = ()) -> tuple[tuple, ...]:
@@ -439,6 +405,10 @@ def committed() -> None:
         _UNSURE.set(_UNSURE.get() + 1)
     if _PREDICATED.get() == 1:
         _ONCE_PREDICATED.set(_ONCE_PREDICATED.get() + 1)
+    here = jax_core.find_top_trace(())
+    for block in _HERE.get():
+        if block[0] is here and not _PREDICATED.get():
+            block[1] += 1
 
 
 def commits() -> int:
@@ -453,6 +423,22 @@ def sure_commits() -> int:
     group, whichever predicated ones a run commits too, as groups complete in their order (theme K01-e's
     review P0: a wait counting a predicated group a run skipped read the group before it unfinished)."""
     return _COMMITTED.get() - _UNSURE.get()
+
+
+@contextlib.contextmanager
+def committed_here() -> Iterator[Callable[[], int]]:
+    """Within the block, the product groups committed in its own trace (`committed`), a count read by the
+    callable it yields: none in a trace inside it (a branch's or a loop's, which a run may take none or many
+    of; a scope's too, which runs once but traces apart) nor under a predicate a run decides
+    (`predicated`), so every run of the block commits each it counts. A read of a product leaving that many
+    groups in flight waits on the product's own (`Issuer.product_with`), where a declared count a branch
+    committed fewer than read the product unfinished (row 10851)."""
+    block = [jax_core.find_top_trace(()), 0]
+    token = _HERE.set((*_HERE.get(), block))
+    try:
+        yield lambda: block[1]
+    finally:
+        _HERE.reset(token)
 
 
 def predicated(issue: Callable):
@@ -484,10 +470,15 @@ def laid(condition, like: jax.Array) -> jax.Array:
     return (jnp.zeros_like(like, jnp.float32) + jnp.asarray(condition, jnp.float32)) != 0.0
 
 
-def _warpgroup_barrier(ctx) -> None:
-    """A warpgroup's barrier (`synced`), inlined: synchronization alone, no work a count prices."""
-    del ctx
-    mgpu_utils.warpgroup_barrier()
+@dataclasses.dataclass(frozen=True)
+class WarpgroupBarrier:
+    """A warpgroup's barrier (`synced`), inlined, collective: every thread of the warpgroup reaches it from
+    one program point, so the fork drops a repeat of it (`core._drop_repeated_barriers`); synchronization
+    alone, no work a count prices. A type of its own, which a checker reads it by (tests/ring_protocol.py)."""
+
+    def __call__(self, ctx) -> None:
+        del ctx
+        mgpu_utils.warpgroup_barrier(collective=True)
 
 
 def synced(interpret: bool) -> None:
@@ -498,7 +489,7 @@ def synced(interpret: bool) -> None:
     tile at once."""
     if interpret:
         return
-    plgpu.inline_mgpu()(_warpgroup_barrier)()
+    plgpu.inline_mgpu()(WarpgroupBarrier())()
 
 
 MAGIC_INT, MAGIC_FLOAT = 0x4B400000, 12582912.0
@@ -529,6 +520,11 @@ def converts(dtype) -> bool:
 step_index = derivatives.marked(derivatives.WalkStep(), lambda index: index)
 """A walk step's index through its mark (`derivatives.WalkStep`), the identity inlined as it lowers: the one
 marker every kernel's walk takes its steps by (`stepped`; the decode merge's chunks, `merged._chunks`)."""
+
+share_issues = derivatives.marked(derivatives.Issued(), jnp.logical_not)
+"""Whether a consumer's share issues its products, of whether it is `idle` (`Issuer.issued_unless`), through
+its mark (`derivatives.Issued`), its negation inlined as it lowers: the predicate a count of its launch's work
+takes at the steps its launch states issue (`cost.Stated.issued`, row 14227)."""
 
 
 def stepped(segments) -> tuple:
@@ -607,7 +603,7 @@ class Walk:
     of its own for some of them). Where a `prologue` is given, the consumer runs it before its walk waits on
     the streams' first tiles, and each step takes what it returns (`loaded`): its own loads from global
     memory in flight beside the streams', not after them. A launch runs it on its roles (`Transport.run`),
-    a persistent launch's tile through `persist`'s walk (`persisted`)."""
+    a persistent launch's tile the same plan through `persist`'s walk (`persisted`; row 14188)."""
 
     views: dict
     step: Callable
@@ -637,15 +633,20 @@ class Walk:
         return tuple((_besides(step if loaded is None else functools.partial(step, loaded=loaded), held),
                       lo, hi) for step, lo, hi in (self.segments or ((self.step, 0, self.steps),)))
 
-    def persisted(self, walk: Callable) -> None:
-        """Its one step walked by a persistent tile's `walk(step, start, shapes)` (`Transport.persist`'s)."""
-        if self.segments or self.once:
-            raise ValueError("a persistent tile walks its one step, not segments of its own nor once "
-                             "streams")
-        if self.sums or self.read is not None:
-            raise ValueError("a persistent tile's sums are its own accumulators (`Transport.persist`'s)")
-        ((step, _, _),) = self.stepped()
-        walk(step, self.carry, ())
+    def persisted(self, walk: persistent.PersistentWalk) -> tuple:
+        """Walked on a persistent tile (`Transport.persist`'s `walk`, a `persistent.PersistentWalk`), as `run`
+        walks it on a launch's roles: its steps or segments, its prologue first, its once streams' slots the
+        tile's (`PersistentWalk.once`, acquired after the prologue's loads start), its sums held across the
+        steps and then read (`read`) once, after its last step. Its carry and sums. A tile whose roles walk it
+        apart (`PersistentWalk.whole`: tcgen05's products and their read, two roles') walks no prologue or
+        read: each role would run them, one at the carry it never computed."""
+        if not walk.whole and (self.prologue is not None or self.read is not None):
+            raise NotImplementedError("a tile walked apart by two roles takes no prologue or read: each role "
+                                      "would run it, one on a carry the other computed")
+        carry, sums = walk(self.stepped(walk.once if self.once else None), self.carry, self.sums)
+        if self.read is not None:
+            self.read(carry, sums)
+        return carry, sums
 
 
 def _besides(step: Callable, once: dict | None) -> Callable:
@@ -678,6 +679,14 @@ class Issuer[Accumulator](abc.ABC):
         """The columns its accumulator layout tiles a value in, which a tile's columns fill whole: mma.sync's
         warps along its columns (`specialized`), none finer elsewhere."""
         return 1
+
+    @property
+    def sliced_columns(self) -> int:
+        """The columns a slice of its accumulator comes in whole: its register fragments'
+        (`ACCUMULATOR_COLUMNS`) and its layout's atoms' (`atom_columns`): a staged chunk's
+        (`gemm.tiling.Tiles.staging_refusal`) and a merged partial's span (`across.merge_spans`), which a
+        layout casts to no tile otherwise (an 80-column span of mma.sync's 32-column atoms, row 14073)."""
+        return math.lcm(ACCUMULATOR_COLUMNS, self.atom_columns)
 
     @property
     def walked_rows(self) -> int:
@@ -844,6 +853,14 @@ class Issuer[Accumulator](abc.ABC):
         """The depth consumed by one instruction: the step's where its issuer does not split products."""
         return depth
 
+    def fed_columns(self, rows: int, columns: int) -> int:
+        """The columns of a right operand's fragments live at once in a product of `rows` rows where each load
+        takes one instruction's depth of `columns` and no later product reads it
+        (`resources.operand_fragments`): every one, unless each fragment feeds one instruction, whose loads
+        then feed them a few at a time."""
+        del rows
+        return columns
+
     def rhs_fragment_depth(self, depth: int, *, transposed: bool = False, swizzle: int | None = None) -> int:
         """The right operand's loaded depth at its storage orientation and swizzle (bytes). The model's
         `operand_live_depth` reads which slices of that granule stay live."""
@@ -927,10 +944,13 @@ class Issuer[Accumulator](abc.ABC):
         bounds them (`resources.held_area`: a TPU core's VMEM); None where registers do."""
         return None
 
-    def value_scratch(self, blocks: dict, outputs: tuple) -> tuple:
+    def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = (), held: tuple = ()) -> tuple:
         """The `(shape, dtype)` stand-ins of the values it keeps in scratch memory beside a program's
-        allocations (`gemm.mosaic_gpu.Allocations.scope`): none where they live in registers."""
-        del blocks, outputs
+        allocations (`gemm.allocations.Allocations.scope`): its operand `blocks` held once more, its
+        `outputs`' accumulators carried as values, `summed` the outputs a launch sums its products into in
+        place, `held` the accumulators a persistent launch holds in scratch memory itself (`Family.persist`'s
+        `accumulators`): none where they live in registers."""
+        del blocks, outputs, summed, held
         return ()
     issues_in_consumers: bool = True
     """Whether a walk's step runs in the consumer that issues its products, so it can prepare their operands
@@ -1242,17 +1262,16 @@ class Issuer[Accumulator](abc.ABC):
         return vector
 
     @abc.abstractmethod
-    def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T], *,
-                        pending: int = 0) -> tuple[T, jax.Array]:
+    def product_with[T](self, lhs, rhs, shape: tuple[int, int], between: Callable[[], T]
+                        ) -> tuple[T, jax.Array]:
         """`lhs @ rhs` into a fresh fp32 accumulator of `shape`, running `between()` while the product runs
-        and returning `(between(), product)` out of the accumulator's scope (`WgmmaIssuer`). `pending` is
-        the count of this warpgroup's later product groups left in flight when the accumulator is read
-        (issued by `between()` before the read); synchronous issuers take `pending=0` only and raise
-        `ValueError` otherwise."""
+        and returning `(between(), product)` out of the accumulator's scope (`WgmmaIssuer`): the product read
+        once at most the groups `between()` committed in its own trace are in flight (`committed_here`), so
+        those run on past it; a synchronous issuer's done as it is issued."""
 
-    def product(self, lhs, rhs, shape: tuple[int, int], *, pending: int = 0) -> jax.Array:
+    def product(self, lhs, rhs, shape: tuple[int, int]) -> jax.Array:
         """`lhs @ rhs` into a fresh fp32 accumulator of `shape` (`product_with` with no overlapped work)."""
-        return self.product_with(lhs, rhs, shape, lambda: None, pending=pending)[1]
+        return self.product_with(lhs, rhs, shape, lambda: None)[1]
 
     @abc.abstractmethod
     def registers_product(self, lhs: jax.Array, rhs) -> jax.Array:
@@ -1275,19 +1294,28 @@ class Issuer[Accumulator](abc.ABC):
     def summed_apart(self, running: jax.Array, lhs, rhs, scale: Callable | None = None
                      ) -> jax.Array:
         """`running` plus `lhs @ rhs` summed apart (exact sums, `templates.product.promoted`): the step's own
-        fp32 sum of its products, times `scale(start, columns)` where given (its columns' multiplier from
-        `start`: a blockwise-scaled FP8 product's, `mosaic_gpu.gmm`'s `step_scales`), added into `running`
-        by an IEEE add."""
+        fp32 sum of its products, scaled by `scale(start, columns, partial)` where given (its columns' scaling
+        of the partial from `start`, which takes the partial so it can order its scales to keep the
+        intermediate normal: a blockwise-scaled FP8 product's, `mosaic_gpu.gmm`'s `step_scales`, row 13257),
+        added into `running` by an IEEE add."""
         rows, columns = running.shape
         fresh = self.product(lhs, rhs, (rows, columns))
-        return running + (fresh if scale is None else fresh * scale(0, columns))
+        return running + (fresh if scale is None else scale(0, columns, fresh))
 
     @abc.abstractmethod
-    def products(self, acc: Accumulator, lhs, rhs, *, accumulate: bool = True
-                 ) -> Accumulator:
+    def products(self, acc: Accumulator, lhs, rhs, *, accumulate: bool = True,
+                 support: Support | None = None) -> Accumulator:
         """`acc` with `lhs @ rhs` issued into it in place, both operands in shared memory (a GEMM's step);
         unless `accumulate`, the accumulator started from zero (a walk's own fresh product, `read` once
-        done)."""
+        done); of `support`'s terms alone where given, which only an issuer whose instructions each take a
+        tile of their own (`term_tile`) issues, its others refusing it (`whole_products`)."""
+
+    @property
+    def term_tile(self) -> tuple[int, int] | None:
+        """The tile of a product's outputs each of its instructions takes, rows by columns, every thread's
+        share of it issued together, so an instruction skipped is skipped for every thread alike (`products`'
+        `support`); None where its instructions take the whole product at once (a warpgroup's, a CTA's)."""
+        return None
 
     def issued_unless(self, idle: jax.Array, acc, issue: Callable):
         """`issue()`'s accumulator, its products issued only where `idle` (traced, one value across the
@@ -1296,8 +1324,10 @@ class Issuer[Accumulator](abc.ABC):
         its products take, a stage's (`products`), a prologue's registers' (`register_products`) or an
         exact sum's (`summed_apart`, row 7139). A value accumulator's (mma.sync's, a running sum's, an
         interpreted walk's) by a branch on `idle`; an issuer whose accumulator is a place its instructions
-        write states its own (`WgmmaIssuer`). The walk's ring waits and releases are its own, outside it."""
-        return self.issued_when(~idle, acc, issue)
+        write states its own (`WgmmaIssuer`). The walk's ring waits and releases are its own, outside it.
+        The predicate is marked (`share_issues`), so a count of the launch's work takes what it guards at the
+        steps whose share issues, which the launch states (`cost.Stated.issued`)."""
+        return self.issued_when(share_issues(idle), acc, issue)
 
     bound_registers: int = 0
     """The registers a consumer thread holds beside its tile where its products take a row bound (`bounded`):
@@ -1386,12 +1416,14 @@ class Issuer[Accumulator](abc.ABC):
             return value
         return value[:, first:first + (value.shape[1] - first if columns is None else columns)]
 
-    def issued(self, acc: Accumulator, left: tuple, right: tuple, interpret: bool) -> Accumulator:
+    def issued(self, acc: Accumulator, left: tuple, right: tuple, interpret: bool, *,
+               support: Support | None = None) -> Accumulator:
         """`acc` with the products of `left`'s and `right`'s parts (`product.formed`, each a part's
         shared-memory tile) issued into it in place, the pairs `product.terms` gives, smallest first
-        (`products`)."""
+        (`products`), of `support`'s terms alone where given (a part of a zero is zero)."""
         for i, j in product.terms(len(left), len(right)):
-            acc = self.products(acc, left[i], right[j])
+            acc = self.products(acc, left[i], right[j]) if support is None else self.products(
+                acc, left[i], right[j], support=support)
         return acc
 
     def apart(self, shape: tuple[int, int], left: tuple, right: tuple, interpret: bool) -> jax.Array:
@@ -1482,6 +1514,10 @@ class Issuer[Accumulator](abc.ABC):
         """The scalar at `ref[0]` (a block's index a launch reads from global memory): a GPU thread's load, a
         TPU core's copy into its scalar memory."""
         return ref[0]
+
+    def entry_of(self, row, index) -> jax.Array:
+        """One entry of a 1-D integer table. A GPU loads the scalar; a TPU stages its containing word."""
+        return row[index]
 
     def keys_read(self, tile) -> tuple[jax.Array, int]:
         """A values tile `tile` `[keys, columns]` in shared memory read for its keys' largest magnitudes, and
@@ -1616,7 +1652,7 @@ class Transport[Allocated, Opened](abc.ABC):
     gathers_rows: bool = False
     """Whether the warpgroup loading its rings gathers a step's rows from a table (a gathered stream's `Rows`
     of one row: `gathered.Ring`, its threads' cp.async copies; a ring family's producer, or a consumer that
-    feeds its rings; mma.sync's one warpgroup beside its pipeline, `mosaic_sm80._gathered_walk`)."""
+    feeds its rings; mma.sync's one warpgroup beside its pipeline, `mosaic_sm80._Gathered`)."""
 
     selects_sources: bool = False
     """Whether a step's view may choose its source at run time among several arrays' views (`rings.Among`, a
@@ -1690,7 +1726,13 @@ class Transport[Allocated, Opened](abc.ABC):
 
     copies_tiled_rows: bool = False
     """Whether its copies' rows start at whole tiles of its layout (a TPU core's DMAs: 8 sublanes of 32-bit
-    words), so a GEMM tiles from such rows and stores whole tiles of them (`gemm.mosaic_gpu.row_unit`)."""
+    words), so a GEMM tiles from such rows and stores whole tiles of them (`gemm.row_tiles.row_unit`)."""
+
+    def tiled_rows(self, dtype) -> int:
+        """The rows of `dtype` a tile of its layout holds, where its copies start at whole tiles of it
+        (`copies_tiled_rows`: 8 sublanes of 32-bit words, 16 rows of bf16): the one statement its stores
+        (`mosaic_tpu.VmemRings.persist`) and a GEMM's row tiles (`gemm.row_tiles.row_unit`) read."""
+        return 8 * 4 // jnp.dtype(dtype).itemsize
 
     feeds_itself: bool = False
     """Whether its consumers issue their own rings' loads, no producer beside them (`ConsumerFed`): every
@@ -1882,8 +1924,7 @@ class Transport[Allocated, Opened](abc.ABC):
             fed = self.fed(streams, views, 0, walk.steps, wg)
             stepped = walk.stepped(functools.partial(self.taken_once, held, walk.once, wg))
             carry, sums = self.walk(fed, stepped, walk.carry, walk.sums, interpret)
-            for ring in held.values():
-                ring.release(ring.turn(0))
+            released_once(held, 0)
             if walk.read is not None:
                 walk.read(carry, sums)
 
@@ -1894,7 +1935,7 @@ class Transport[Allocated, Opened](abc.ABC):
 
         self.scheduled(1, consumer, producer, floor=floor)
 
-    def walked_once(self, allocated: Allocated, views: dict, once: Allocated | None, once_views: dict
+    def walked_once(self, allocated: Allocated, views: dict, once: Allocated | None, once_views: Mapping
                     ) -> tuple[Opened, dict, dict]:
         """A walk's streams opened with their `views` beside its once streams' (`once` with `once_views`):
         the opened streams, the views its walk loads, and the once streams it holds apart (their rings, by
@@ -1909,7 +1950,7 @@ class Transport[Allocated, Opened](abc.ABC):
             raise ValueError("a walk's once streams take their allocations (`Transport.run`'s `once`)")
         return self.held_once(allocated, views, once, once_views)
 
-    def held_once(self, allocated: Allocated, views: dict, once: Allocated, once_views: dict
+    def held_once(self, allocated: Allocated, views: dict, once: Allocated, once_views: Mapping
                   ) -> tuple[Opened, dict, dict]:
         """`walked_once`'s streams where the walk has once streams: by default folded into its walked ones
         (`folded`), each step's block the one block, its view's at step zero (`loaded_once`'s)."""
@@ -1922,11 +1963,12 @@ class Transport[Allocated, Opened](abc.ABC):
         """`allocated` beside a walk's `once` streams, walked as they are (`walked_once`)."""
         raise NotImplementedError(f"{self.name} walks no once streams")
 
-    def taken_once(self, held: dict, views: dict, wg) -> dict:
-        """Consumer `wg`'s slots of the once streams its walk holds apart (`walked_once`'s), acquired before
-        its first step: loaded by the producer (`run`'s)."""
+    def taken_once(self, held: dict, views: Mapping, wg, epoch=0) -> dict:
+        """Consumer `wg`'s slots of the once streams its walk holds apart (`walked_once`'s) at turn `epoch`
+        (a plain walk's one, 0; a persistent tile's, the active tiles before it: `RingFamily._tile_once`),
+        acquired before its first step: loaded by the producer (`run`'s, `rings.loads`)."""
         del views, wg
-        return {name: ring.acquire(ring.turn(0)) for name, ring in held.items()}
+        return {name: ring.acquire(ring.turn(epoch)) for name, ring in held.items()}
 
     @abc.abstractmethod
     def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None) -> None:
@@ -1945,30 +1987,39 @@ class Transport[Allocated, Opened](abc.ABC):
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
-                pingpong: bool = False, chunks: tuple[int, int] | None = None) -> None:
+                pingpong: bool = False, chunks: tuple[int, int] | None = None,
+                once: Allocated | None = None, whole: bool = False, exchanged: bool = False) -> None:
         """A persistent kernel's tiles, the grid `tiles` spread over the launch's programs along `axis`, its
         streams (`streams`, as `scoped` hands them) running on across them: `schedule(index)` gives a tile's
-        `(active, steps, views, tile)`, whether it streams anything, its step count, each stream's view
-        (`viewed`: a ref and the block indices of the tile's step `j`, counted from 0) and what its consumers
-        are given. Each tile of each consumer role is issued, then finished, once for each value of `active`:
-        `issue(index, tile, walk, active=...)` walks the tile's steps by `walk(step, start, shapes, *,
-        initial=None)`, as `walk` does, a step's index the tile's own (where not active it takes none, its
-        accumulators as they start), and returns the accumulators the walk returns; `finish(index, tile, accs,
-        store, active=...)` stores them by `store(output, value, ref, place)`, a consumer's `value` of output
-        `output` (`outputs`' `(shape, dtype)`) to `ref` at `place`, `store_rows`' `(row_start, first, stored,
-        column, most)` and, where the stored rows come in whole multiples, `least`. A family whose products a
-        role of their own issues runs `issue` in that role and `finish` in its consumers'; a register family
-        runs both in each consumer. The family owns the loads, the step counter across tiles, the streams'
-        drain, the outputs' staging and the stores' completion. A cluster's programs run the same tiles: where
-        a stream is multicast (`streams`), `schedule` gives each of them the same `active`, `steps` and view
-        of it. `walk`'s `in_flight` and `unrolled` are its consumers' walks'. `accumulators` are the shapes of
-        the fp32 accumulators a tile's walk issues into, which a family holding them outside its consumers'
-        registers allocates (tcgen05's tensor memory, read out by `Issuer.chunks`); a register family's walk
-        carries its own. Its producer lowers to `producer` registers a thread (`roles`' floor,
-        `resources.producer_floor` where None), the floor its launch plans with; a family without a producer
-        role takes none. With `pingpong`, on a family that takes it (`takes_pingpong`), its two consumers take
-        alternate tiles whole, their products in turn (`persistent.consumed`'s `turns`), each consumer's tile
-        its own share (`gemm.tiling.Tiles.pingpong`)."""
+        `persistent.Scheduled`, whether it streams anything, its step count, each stream's view (`viewed`: a
+        ref and the block indices of the tile's step `j`, counted from 0), what its consumers are given and
+        the views of its once streams (`Walk.once`'s, held one deep in `once`'s allocations, each tile's
+        loaded once at its turn: a family whose walk loads its own blocks folds them as `run` does,
+        `walked_once`). Each tile of each consumer role is issued, then finished, once for each value of
+        `active`: `issue(index, tile, walk, active=...)` walks the tile by `walk(step, start, shapes, *,
+        initial=None)` (a `persistent.PersistentWalk`), as `walk` does, `step` its one step function or its
+        segments `(step, lo, hi)` counted from the tile's first step, a step's index the tile's own (where not
+        active it takes none, its accumulators as they start), and returns the accumulators the walk returns
+        (a `Walk`'s whole plan, its prologue, once streams and read among it: `Walk.persisted`);
+        `finish(index, tile, accs, store, active=...)` stores them by `store(output, value, ref, place)`, a
+        consumer's `value` of output `output` (`outputs`' `(shape, dtype)`) to `ref` at `place`, `store_rows`'
+        `(row_start, first, stored, column, most)` and, where the stored rows come in whole multiples,
+        `least`. A family whose products a role of their own issues runs `issue` in that role and `finish` in
+        its consumers'; a register family runs both in each consumer. The family owns the loads, the step
+        counter across tiles, the streams' drain, the outputs' staging and the stores' completion. A cluster's
+        programs run the same tiles: where a stream is multicast (`streams`), `schedule` gives each of them
+        the same `active`, `steps` and view of it. `walk`'s `in_flight` and `unrolled` are its consumers'
+        walks'. `accumulators` are the shapes of the fp32 accumulators a tile's walk issues into, which a
+        family holding them outside its consumers' registers allocates (tcgen05's tensor memory, read out by
+        `Issuer.chunks`); a register family's walk carries its own. Its producer lowers to `producer`
+        registers a thread (`roles`' floor, `resources.producer_floor` where None), the floor its launch plans
+        with; a family without a producer role takes none. With `pingpong`, on a family that takes it
+        (`takes_pingpong`), its two consumers take alternate tiles whole, their products in turn
+        (`persistent.consumed`'s `turns`), each consumer's tile its own share
+        (`gemm.tiling.Tiles.pingpong`). `whole` states, as the launch's tiling decides it, that every store
+        `finish` makes is a whole tile from its window's first row (`first` 0, `stored` its rows): none shifts
+        its window back from the output's end, so a family that would read such a window back before a store
+        stages each output once (`output_staging`'s `whole`)."""
 
     @abc.abstractmethod
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
@@ -2001,6 +2052,16 @@ class Transport[Allocated, Opened](abc.ABC):
         each copy's launch axes as its tile holds them (`templates.axes.held`), say which of the
         accumulator's axes a vector follows, where a family stages its loads through registers in the
         accumulator's layouts (`mosaic_sm80.Mma`); a vector whose axes go unstated follows its columns."""
+
+    def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None
+                ) -> Callable[[], None]:
+        """`loaded`'s copies issued here and awaited where the caller calls what this returns: a tile's side
+        operands issued before its walk and awaited in its epilogue, their latency under its products
+        (M-NG-48d: a GH200's gated down dX spent 65% of its samples awaiting side loads issued after its
+        walk). A family whose copies hold no completion apart from their issue (loads through registers)
+        loads them here, its await nothing."""
+        self.loaded(copies, issued=issued, axes=axes)
+        return _nothing
 
     def load_barriers(self, count: int) -> pallas_core.ScratchShape:
         """The scoped allocation of `count` whole loads' completions (`loaded`'s barriers), which a program's
@@ -2054,21 +2115,25 @@ class Transport[Allocated, Opened](abc.ABC):
         tiles' and its reads' (`schedule`)."""
         return [self.schedule(consumers), self.schedule(consumers)]
 
-    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None) -> list:
+    def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
+                       whole: bool = False) -> list:
         """The shared memory `persist` stages each of `outputs` (`(shape, dtype)`, a tile's) in, which a
         template's allocations count as its own (`resources.Scope`): the whole tile, where a family stages
-        it whole, which takes no `chunks` (chunk columns and buffers, `stores.output_staging`'s `staging`)."""
-        del consumers
+        it whole, which takes no `chunks` (chunk columns and buffers, `stores.output_staging`'s `staging`).
+        `whole`, `persist`'s: every store of the launch a whole tile from its window's first row, which its
+        tiling decides; a family staging no window it reads back stages the same either way."""
+        del consumers, whole
         return [plgpu.SMEM(shape, dtype) for shape, dtype in refuse_staging(self, chunks, outputs)]
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False) -> tuple[tuple, int]:
+                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
         """What `persist` scopes in shared memory besides its outputs' staging, which a template's
         allocations count (`resources.Scope`): its barriers (with `rewrites`, each rewritten ring's slots'
         publish barriers, by its slot count: `persist`'s `prepared`; with `pingpong`, its consumers' turns,
         `meeting`'s), and its address words (`resources.Scope.addresses`); none else where its accumulators
-        live in registers."""
-        del rewrites
+        live in registers, nor where its partials move as its threads' loads and stores (`exchanged`:
+        `RingFamily`'s bulk exchange scopes its barriers)."""
+        del rewrites, exchanged
         self.pingponged(pingpong)
         return ((self.meeting(consumers),) if pingpong else ()), 0
 
@@ -2133,6 +2198,13 @@ class Transport[Allocated, Opened](abc.ABC):
         return None if interpret else pl.get_global(plgpu.SemaphoreType.REGULAR(shape))
 
 
+def whole_products(issuer: Issuer, support: Support | None) -> None:
+    """Refuses a product of a `support` (`Issuer.products`') on `issuer`, whose instructions take
+    its products whole (`Issuer.term_tile` None)."""
+    if support is not None:
+        raise NotImplementedError(f"{type(issuer).__name__} issues its products whole, none of a support")
+
+
 class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allocated, Opened]):
     """An instruction family's bundle (design §6, one mainloop per overlap structure): an issuer and its
     accumulator home (`Issuer`) composed with an execution policy (`Transport`), so a mainloop holds no
@@ -2173,9 +2245,13 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     keys-first placement's, `placed.KEYS`); every other family's hold queries and walk the keys
     (`held_walked`)."""
 
+    turns = 1
+    """The accumulator turns its tiles take: one, its consumers store a tile once its products are done;
+    two, a tile's epilogue reads one turn while the next tile's products fill the other (`Tcgen05Rings`)."""
+
     @property
     def register_step(self) -> int:
-        """The allocator's registers per thread in one step (`generation.Multiprocessor.register_step`,
+        """The allocator's registers per thread in one step (`multiprocessor.Multiprocessor.register_step`,
         setmaxnreg's eight-register granularity). A compile gate tests admits at their actual cap, refusals
         one such step below it."""
         return resources.facts().register_step
@@ -2185,25 +2261,25 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """The columns a tile's width steps by for operands of `dtype`: the swizzle a block's rows are
         staged in, or the row its stores lay over a role's threads."""
 
+    def staged_column_unit(self, dtype) -> int:
+        """The columns a tile's width may step by for operands of `dtype` where its derivation offers it a
+        narrower width than its step (`column_unit`): the narrowest block its streams stage whole; its step
+        unless the family stages narrower."""
+        return self.column_unit(dtype)
+
     @abc.abstractmethod
     def depths(self, dtype) -> tuple[int, ...]:
         """The depths a step may take for operands of `dtype`, widest first: the swizzles its products
         read a block's rows at."""
 
-    def _store_staged(self, value: jax.Array, buffer, *, bracketed: bool = True) -> None:
-        del bracketed  # Mosaic GPU brackets an optimized store itself
+    def _store_staged(self, value: jax.Array, buffer) -> None:
+        # Mosaic GPU brackets an optimized store with the warpgroup's barriers itself.
         buffer[...] = value.astype(buffer.dtype)
-
-    @property
-    def brackets_staged(self) -> bool:
-        """Whether its staged stores take the warpgroup's barriers from its own code rather than Mosaic GPU's
-        automatic ones (`_store_staged`'s unoptimized stores, mma.sync's): a batch of them then takes one
-        pair for all (`staged_all`)."""
-        return False
 
     def formed(self, value: jax.Array, count: int, interpret: bool) -> tuple[jax.Array, ...]:
         """fp32 `value`'s `count` bf16 parts (`product.formed`), natively each saturating one in the family's
-        register layout a pair an instruction (`inline_forms.satfinite_bf16`), the same bits."""
+        register layout a pair an instruction (`inline_forms.satfinite_bf16`), the same bits; a family of no
+        register layout (a TPU core's, `mosaic_tpu.MxuIssuer`) forms them portably."""
         if interpret:
             return product.formed(value, count)
         narrowed = functools.partial(inline_forms.satfinite_bf16, layout=self.layout)
@@ -2220,31 +2296,13 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
             self.published()
         return buffer
 
-    def staged_all(self, pairs: Sequence[tuple[jax.Array, Ref]]) -> list[Ref]:
-        """Each value of `pairs` in its buffer, for products to read, written as one batch and published once:
-        no value read and no product issued between its stores (its values computed before it). An issuer
-        that brackets its stores itself (`brackets_staged`, mma.sync's) takes one barrier before the batch's
-        first store (every warp's reads of the buffers done) and one after its last (every warp's stores
-        seen), where `staged` takes a pair a store (a Kimi intra step's 20 a trip, FS-INTRA-BAR1). Buffers
-        that may alias (two views of one ref) are refused."""
-        buffers = [buffer for _, buffer in pairs]
-        _disjoint(buffers)
-        bracketed = self.brackets_staged
-        if bracketed:
-            synced(interpret=False)
-        for value, buffer in pairs:
-            self._store_staged(value, buffer, bracketed=False)
-        self.published()
-        if bracketed:
-            synced(interpret=False)
-        return buffers
-
     @contextlib.contextmanager
     def staged_together(self) -> Iterator[None]:
         """Within the block, each tile `staged` is stored unpublished, and all of them published once as it
         ends (`published`): one fence for a step's every staged buffer where each took its own (a B200's
         Kimi Linear intra walk staged 18 a step, their fences 5.7k of a warp's 85.1k cycles). No product
-        issues within it (`issuing`)."""
+        issues within it (`issuing`). Each store keeps its own barriers, the fork dropping one that repeats
+        the one before it (`core._drop_repeated_barriers`): stores in a row meet once between each two."""
         token = _STAGING.set(True)
         try:
             yield
@@ -2290,7 +2348,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         return resources.register_programs(self, consumers, registers, producer, joined)
 
     def fixed_up(self, summed, partials, ready, program, first, gathered, store,
-                 combine=operator.add, firsts=None, slot=None) -> None:
+                 combine=operator.add, firsts=None, slot=None, exchange=None) -> None:
         """A consumer's share of a tile that programs `first` to `gathered` (exclusive) each walk a part of
         (a balanced tail's, `tail.Tail`; a split walk's), `summed` from this program's steps: left in
         `partials` (each program's, this consumer's; the tile's first program's in `firsts` where given, a
@@ -2307,15 +2365,16 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         `partials` is then a ref a leaf, in its structure. Interpreted (`ready` None), the tile's first
         program combines, which the interpreter walks after every other (`tail.ordered`). `partials` and
         `firsts` are a workspace, a slot written only where programs share a tile (none where one program
-        walks it, nor the combining program's own interpreted): refs the launch takes in place (a
+        walks it): refs the launch takes in place (a
         `lax.empty` ref, `gemm.mosaic_gpu._workspace`), never declared outputs, which would be left
         partly unwritten (NSNAN-2). `slot`, where given, is the tile's own slot of `firsts` (a balanced
         tail's, `tail.Tail.segment`: a slot a tail tile, not a program), which its first program writes and
-        its combiner reads; the first program's index elsewhere."""
+        its combiner reads; the first program's index elsewhere. `exchange`, a consumer's buffers its family
+        moves a partial through in bulk (`moved_partials`), the same handoff."""
         opening = partials if firsts is None else firsts
         opened = first if slot is None else slot
 
-        def left(refs, at=program) -> None:
+        def left_whole(refs, at) -> None:
             # Unoptimized: a partial's leaf may move less than a cache line (a 16-row decode's statistics,
             # 64 bytes), which an optimized global transfer refuses.
             jax.tree.map(lambda leaf, ref: plgpu.store(ref.at[at], leaf, optimized=False), summed, refs)
@@ -2343,7 +2402,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         # A partial past what a merge reads ahead (a GEMM tile's) is merged a slice of its widest leaf's
         # columns at a time, its other leaves (a softmax merge's row statistics) read whole each slice, so the
         # running value and one slice are live, not two whole tiles (`across.merge_spans`).
-        widest, spans = across.merge_spans(summed, held)
+        widest, spans = across.merge_spans(summed, held, self.sliced_columns)
 
         def combined(running) -> None:
             def merged(chunk, running):
@@ -2365,20 +2424,41 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
 
             store(lax.fori_loop(0, (gathered - first - 1 + ahead - 1) // ahead, merged, running))
 
+        if (moved := self.moved_partials(summed, partials, opening, opened, first, gathered, store, combine,
+                                         interpret=ready is None, exchange=exchange)) is not None:
+            # Its partials moved in bulk (`moved_partials`), the same handoff below.
+            left, merged = moved
+        else:
+            left, merged = left_whole, (lambda: combined(read(opening, opened)))
         if ready is None:
-            pl.when(program != first)(lambda: left(partials))
-            pl.when(program == first)(lambda: combined(summed))
+            # Interpreted, the tile's first program walked last (`tail.ordered`): its own partial left in its
+            # slot, then every partial merged.
+            pl.when(program != first)(lambda: left(partials, program))
+
+            @pl.when(program == first)
+            def _():
+                left(opening, opened)
+                merged()
             return
         pl.when(gathered - first == 1)(lambda: store(summed))
 
         @pl.when(gathered - first > 1)
         def _():
-            pl.when(program != first)(lambda: left(partials))
+            pl.when(program != first)(lambda: left(partials, program))
             pl.when(program == first)(lambda: left(opening, opened))
             last = across.arrived(ready.at[gathered - 1], gathered - first)
             # The first program's partial read back from its slot by any last arriver: selected against its
             # own value, both stayed live through the merge (267 registers at a 128 x 256 dW tile, EM-probe2).
-            pl.when(last == 1)(lambda: combined(read(opening, opened)))
+            pl.when(last == 1)(merged)
+
+    def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
+                       interpret: bool, exchange) -> tuple[Callable, Callable] | None:
+        """How `fixed_up` moves a tile's partials in bulk through `exchange` (`stores.PartialBuffers`): its
+        writer of a program's partial into a slot (`left(refs, at)`) and its last arriver's merge and store
+        (`merged()`); None where its threads' loads and stores move them (no exchange, or a family moving none
+        so, `RingFamily.bulk_exchange`'s)."""
+        del summed, partials, opening, opened, first, gathered, store, combine, interpret, exchange
+        return None
 
     def scoped(self, body, *allocations, streams, products: tuple | None = None, **after):
         """`Transport.scoped` (`after`), and with `products`, `(consumers, widths, lefts)`, the issuer's

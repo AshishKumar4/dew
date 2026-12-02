@@ -32,6 +32,7 @@ rotated int8, and by -0.03 for unrotated float8 and +1.03 for rotated float8
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import functools
 import logging
@@ -47,15 +48,17 @@ from flax import linen as nn, struct
 from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
+from dew import _cache
 from dew.batch import prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivatives import KernelGlue, contracted, with_gradients_formed_at
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.host_memory import fetched, fetched_at, on_host, placed_like, stored_at
 from dew.nn.kernels import decode_attention, generation
-from dew.nn.kernels.generation import INHERENT, Choice, backend
-from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.precision import at_least_fp32, declares_fp32_products, divided, float32_einsum
+from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
+from dew.nn.kernels.selection import Kernel, Op, Requirement, decided
+from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, declares_fp32_products, divided, float32_einsum
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import manual_map, sequence_shards
@@ -475,7 +478,7 @@ def rotated(values: jax.Array, rotation: jax.Array) -> jax.Array:
     """`values` `[..., head_dim]` times the rotation, computed in float32 (a float64 value's in float64), in
     `values`' dtype."""
     product = float32_einsum("...d,de->...e", values.astype(jnp.promote_types(values.dtype, jnp.float32)),
-                             rotation, precision=jax.lax.Precision.HIGHEST)
+                             rotation, precision=EXACT_FLOAT32)
     return product.astype(values.dtype)
 
 
@@ -580,9 +583,8 @@ def refuse_unassigned(layout: KVCache, rows: int, capacity: int) -> None:
     """Refuse a paged pool that cannot give each of `rows` rows its whole `capacity`.
 
     Writing through the default page tables, as generation does, needs a private
-    block of pages per row. checkify cannot carry a device check into a layer's
-    shard_map (jax-ml/jax#40907), so the shapes decide it here, before any
-    write.
+    block of pages per row; the shapes decide it here, before any write, where
+    no device check is spent on it.
     """
     if layout.page_size is None or layout.pages is None:
         return
@@ -632,13 +634,100 @@ class Banked(struct.PyTreeNode):
         return jax.lax.dynamic_index_in_dim(self.bank, self.layer, 0, keepdims=False)
 
 
-def cache_at_layer(cache: Mapping, layer: jax.Array | int) -> dict:
+def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None) -> dict:
     """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each key and value
     storage leaf (`POOLED`) the run's bank with the layer (`Banked`), which the layer's `KVStore` reads
-    and writes in place, every other leaf (a cursor, a recurrent state) the layer's slice."""
-    return jax.tree_util.tree_map_with_path(
-        lambda path, leaf: Banked(leaf, layer) if leaf_name(path) in POOLED
-        else jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False), cache)
+    and writes in place, every other leaf (a cursor, a recurrent state) the layer's slice. With `rows` (a
+    call's regrouping, `regrouping`), each leaf the layer holds by row first holds the rows `rows` names
+    of its own: a bank's layer slice gathered and written back where it lies, a layer's slice gathered, a
+    paged store's leaves as they are (regrouped by their pages before the call, `deferred_runs`)."""
+    paged = _paged_stores(cache)
+
+    def at(path, leaf):
+        pooled = leaf_name(path) in POOLED
+        held = None if pooled else jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False)
+        if rows is not None and path[:-1] not in paged:
+            if held is not None:
+                return jnp.take(held, rows, axis=0)
+            mine = jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False)
+            leaf = jax.lax.dynamic_update_index_in_dim(leaf, jnp.take(mine, rows, axis=0), layer, 0)
+        return Banked(leaf, layer) if held is None else held
+
+    return jax.tree_util.tree_map_with_path(at, cache)
+
+
+@dataclasses.dataclass
+class RegroupedCall:
+    """A decode call's regrouping, entered around it (`with RegroupedCall(rows) as regroup`): its scanned runs
+    read their banks' rows by `rows` (each row's parent, a beam's step: `dew.sampling.text.decode_ops`'
+    `regrouped`), each layer gathering its own slice as it steps (`cache_at_layer`), so no run's whole bank
+    is gathered or copied apart; `taken` records the runs (by their module paths) that did, once each time
+    one did (`regrouped_rows`). The caller gathers every other leaf (`gather_cache_rows`' `deferred`)."""
+
+    rows: jax.Array
+    taken: list[tuple[str, ...]] = dataclasses.field(default_factory=list)
+    _entered: list[contextvars.Token] = dataclasses.field(default_factory=list)
+
+    def __enter__(self) -> RegroupedCall:
+        self._entered.append(_REGROUP.set(self))
+        return self
+
+    def __exit__(self, *raised) -> None:
+        _REGROUP.reset(self._entered.pop())
+
+
+# Set inside the one trace whose scanned runs read it, never around a compile point or a kernel's cached
+# lowering (`dew.nn.kernels.options.trace_context`): a key holding its rows would keep the trace's tracer.
+_REGROUP: contextvars.ContextVar[RegroupedCall | None] = _cache.untraced(
+    contextvars.ContextVar("regroup", default=None))
+
+
+def regrouped_rows(path: Sequence[str]) -> jax.Array | None:
+    """The rows the scanned run at module `path` gathers its bank's rows by in this call (`RegroupedCall`),
+    recorded as taken; None outside one."""
+    regroup = _REGROUP.get()
+    if regroup is None:
+        return None
+    regroup.taken.append(tuple(path))
+    return regroup.rows
+
+
+def deferred_runs(cache) -> frozenset[tuple[str, ...]] | None:
+    """The scanned runs of `cache` (each by its keys, the run's module path) whose banks a regrouped call
+    gathers a layer at a time (`regrouping`): every run holding a leaf by row under a bank (`row_axis`)
+    outside a paged store. None where such a leaf lies in host memory (an offloaded bank,
+    `KVCache.offloaded`), which a layer's gather would bring over whole: there the cache is gathered
+    before the call (`gather_cache_rows`)."""
+    leaves = jax.tree_util.tree_leaves_with_path(cache)
+    paged = _paged_stores(cache)
+    runs = set()
+    for path, leaf in leaves:
+        if not row_axis(path) or path[:-1] in paged:
+            continue
+        if on_host(leaf):
+            return None
+        runs.add(_run_of(path))
+    return frozenset(runs)
+
+
+def _run_of(path: tuple[jax.tree_util.KeyEntry, ...]) -> tuple[str, ...]:
+    """The keys of `path` through its scanned run's (the bank's key, `row_axis`), its module path."""
+    from dew.nn.backbones.layer_names import group_layers
+
+    keys = []
+    for key in path:
+        keys.append(str(key.key) if isinstance(key, jax.tree_util.DictKey) else str(key))
+        if (isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str)
+                and len(group_layers(key.key) or ()) > 1):
+            return tuple(keys)
+    raise ValueError(f"{jax.tree_util.keystr(path)} lies under no scanned run's bank")
+
+
+def _paged_stores(cache) -> frozenset[tuple]:
+    """The paths of `cache`'s paged stores (a `TABLE`'s parent), whose leaves a regrouping reads by their
+    pages rather than by row (`_regrouped_pages`)."""
+    return frozenset(path[:-1] for path, _ in jax.tree_util.tree_leaves_with_path(cache)
+                     if leaf_name(path) == TABLE)
 
 
 def cache_from_layer(cache: Mapping, written: Mapping, layer: jax.Array | int) -> dict:
@@ -1023,13 +1112,15 @@ class KVStore:
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
     def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
-        """Whether `attend_rows` reads this cache for `query`: its rows' keys of the query's 16-bit dtype,
+        """Whether the fast mixed work list reads this cache for `query`: its rows' keys of the query's dtype,
         or codes the template converts in its walk (`_converts`, ledger 3624), a paged pool's pages each
         whole tiles or tiles of whole pages (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is
         qualified on."""
-        from dew.nn.kernels.templates import attention_mosaic_program
+        from dew.nn.kernels.templates import attention as template, attention_mosaic_program
 
-        if backend() != "gpu" or query.dtype not in (jnp.bfloat16, jnp.float16):
+        if not template.on_gpu() or query.dtype not in (jnp.bfloat16, jnp.float16):
+            return False
+        if not decode_attention.fast_form():
             return False
         pool = self._get(self.payloads[0][0])
         if (pool.dtype != query.dtype if self.layout.quantized is None
@@ -1057,7 +1148,8 @@ class KVStore:
 
         initial = None if sinks is None else template.sinks(sinks, query.shape[0], query.shape[1],
                                                              self._value_width())
-        hooks = template.Hooks(None if softcap is None else template.Capped(softcap), initial=initial)
+        hooks = template.Hooks(score=Hook(None if softcap is None else template.Capped(softcap)),
+                               initial=initial)
         interpret = generation.placed_platform() != "gpu"
         pools = [self._get(name) for name, _ in self.payloads]
         # A quantized cache's codes read as they lie, dequantized in the walk by their scales (`scale_shape`):
@@ -1113,9 +1205,22 @@ class KVStore:
         """The paged kernel the selector gives a decode step's query over this pool (`PAGED`, over its one
         `case`), reported as the step's route, which `decode` runs; None where no paged kernel takes it and
         the layer reads the gathered rows itself."""
-        kernel = select(PAGED, self.case(query, softcap=softcap, arithmetic=arithmetic, named=named,
-                                         windowed=windowed, sinks=sinks)).kernel
-        return kernel if _is_paged_kernel(kernel) else None
+        return self.paged_of(published(self.paged_route(query, softcap=softcap, arithmetic=arithmetic,
+                                                        named=named, windowed=windowed, sinks=sinks)))
+
+    def paged_route(
+        self, query: jax.Array, *, softcap: float | None, arithmetic: bool, named: str,
+        windowed: bool = False, sinks: bool = False,
+    ) -> Route:
+        """`paged_kernel`'s route, reported nowhere (`selection.decided`): a step's decision read ahead of
+        it, which the step then runs and reports (`generation.published`)."""
+        return decided(PAGED, self.case(query, softcap=softcap, arithmetic=arithmetic, named=named,
+                                        windowed=windowed, sinks=sinks))
+
+    @staticmethod
+    def paged_of(route: Route) -> PagedKernel | None:
+        """The paged kernel `route` names (`paged_route`'s), None where the layer reads the gathered rows."""
+        return route.kernel if _is_paged_kernel(route.kernel) else None
 
     def _value_width(self) -> int:
         """The width the pool stores each value at (the keys' where the values are the keys)."""
@@ -1260,6 +1365,7 @@ def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
     ungrouped, keys and values of one width, a mesh's query-head split within the pool's key heads,
     and arithmetic other than the reference path's."""
     return (
+        decode_attention.FAST_FORM,
         _OWNED,
         Requirement('pages', lambda case: case.page_size is not None, "the cache keeps no pages",
                     row=INHERENT),
@@ -1285,8 +1391,7 @@ def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
 
 
 TRITON_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
-    Requirement('capability', lambda case: generation.triton_runs(),
-                "the paged decode kernel needs a GPU of sm80 or later", row=INHERENT),
+    decode_attention.CUDA,
     *_paged_layout('GPU'),
     decode_attention.PAGED_GEOMETRY,
 )
@@ -1302,8 +1407,6 @@ def _template_tiles(case: PagedCase) -> bool:
     pages an A100's copies join, which no tile of its holds at width 128, dd-q5p4)."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
-    if backend() != "gpu":
-        return False
     rows, keys, page = case.rows, case.keys, case.page_size
     query = jax.ShapeDtypeStruct((rows, case.queries, case.heads, case.head_dim), case.dtype)
     stored = case.dtype if case.quantized is None else jnp.dtype(case.quantized)
@@ -1324,7 +1427,7 @@ def _template_tiles(case: PagedCase) -> bool:
         spans = template.spans(case.queries, keys, rows, lengths=jnp.full((rows,), keys, jnp.int32))
         initial = None if sinks is None else template.sinks(sinks, rows, case.queries, case.value_dim)
         capped = None if case.softcap is None else template.Capped(case.softcap)
-        hooks = template.Hooks(capped, initial=initial)
+        hooks = template.Hooks(score=Hook(capped), initial=initial)
         derived.append(attention_decode.planned(query, key, value, spans, hooks, table=table,
                                                 scales=scales)[0])
         return query
@@ -1342,17 +1445,16 @@ def _converts(stored: KVDtype) -> bool:
 
 
 TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
+    decode_attention.FAST_FORM,
     _OWNED,
     Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
+    decode_attention.CUDA,
     Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16)
                 and (case.pool == case.dtype if case.quantized is None
                      else _converts(case.quantized)),
                 lambda case: f"the template's decode reads a 16-bit query over pages of its dtype or of "
                              f"codes it dequantizes, not {case.dtype} over {case.pool}", row='ledger 3624'),
-    Requirement('tiles', _template_tiles,
-                lambda case: f"the attention template's decode derives no launch over pages of "
-                             f"{case.page_size} keys on this GPU", row='ledger 3648'),
     Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,
                 "a mesh splits the query heads past the pool's key heads, whose pages the kernel reads "
                 "per shard", row=INHERENT),
@@ -1409,7 +1511,10 @@ def _paged_preferred(case: PagedCase) -> str:
 
 PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
     Kernel('triton', TRITON_PAGED_SUPPORTS),
-    Kernel('template', TEMPLATE_PAGED_SUPPORTS),
+    decode_attention.IndexedKernel[PagedCase]('template', TEMPLATE_PAGED_SUPPORTS, tiles=Requirement(
+        'tiles', _template_tiles,
+        lambda case: f"the attention template's decode derives no launch over pages of {case.page_size} keys "
+                     "on this GPU", row='ledger 3648')),
     Kernel('tpu', TPU_PAGED_SUPPORTS),
     Kernel('gathered', (), generic=True),
 ), _paged_preferred)
@@ -1417,7 +1522,9 @@ PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
 decode where its requirements hold (`TEMPLATE_PAGED_SUPPORTS`, `_paged_preferred`'s receipt), else Dew's
 Pallas kernel where its requirements hold (`TRITON_PAGED_SUPPORTS`), on a TPU through jax's paged kernel
 (`TPU_PAGED_SUPPORTS`), else the gathered rows through the layer's attention
-(`CausalSelfAttention._decode_attention`)."""
+(`CausalSelfAttention._decode_attention`). The direct paged kernels implement only the fast form. An
+accurate step gathers the visible rows' full key and value capacities (dequantized for a coded pool)
+and applies its lengths, window and sinks in the layer, rather than reading only the live pages."""
 
 
 def _head_shards(query: jax.Array) -> int:
@@ -1508,7 +1615,7 @@ def _template_forward(query, key, value, table, lengths, starts=None, sinks=None
     rows = query.shape[0]
     keys = key.shape[1] if table is None else table.shape[1] * key.shape[2]
     spans = template.spans(1, keys, rows, lengths=jnp.maximum(lengths, 1), starts=starts)
-    hooks = template.Hooks(None if softcap is None else template.Capped(softcap),
+    hooks = template.Hooks(score=Hook(None if softcap is None else template.Capped(softcap)),
                            initial=None if sinks is None else template.sinks(sinks, rows, 1, value.shape[-1]))
     # Interpreted where the arrays lie off a GPU (Mosaic GPU compiles on one alone), whatever GPU the step
     # is chosen for (`generation.assumed`).
@@ -1683,8 +1790,10 @@ def _banked_page_copies(bank: jax.Array, own: jax.Array, parents: jax.Array) -> 
     return jax.lax.fori_loop(0, layers, layer_copies, bank)
 
 
-def gather_cache_rows(cache, rows):
-    """A decode cache reindexed on its batch axis, one gather per leaf.
+def gather_cache_rows(cache, rows, *, deferred: frozenset[tuple[str, ...]] = frozenset()):
+    """A decode cache reindexed on its batch axis, one gather per leaf; the leaves by row of the scanned
+    runs `deferred` names (`deferred_runs`) left as they are, which the call after it gathers a layer at a
+    time (`RegroupedCall`).
 
     Every leaf a decode step writes carries its batch on axis zero, or on axis
     one under a scanned run's bank, which a decode over a banked store keeps,
@@ -1705,8 +1814,13 @@ def gather_cache_rows(cache, rows):
         name = leaf_name(path)
         if path[:-1] in stores and name is not None:
             stores[path[:-1]][name] = index, leaf
-        regrouped.append(None if path[:-1] in stores else on_device(
-            lambda held: jnp.take(held, rows, axis=0), leaf, banked=bool(row_axis(path))))
+        if path[:-1] in stores:
+            regrouped.append(None)
+        elif row_axis(path) and _run_of(path) in deferred:
+            regrouped.append(leaf)
+        else:
+            regrouped.append(on_device(lambda held: jnp.take(held, rows, axis=0), leaf,
+                                       banked=bool(row_axis(path))))
     for path, named in stores.items():
         written = _regrouped_pages({name: leaf for name, (_, leaf) in named.items()}, rows,
                                    bool(row_axis((*path, jax.tree_util.DictKey(TABLE)))))
@@ -1823,6 +1937,107 @@ def mixed_counts(index: jax.Array, admitted: Admitted, positions: jax.Array) -> 
     prompt = positions[0, rows:].reshape(pieces, -1)
     return (index + (positions[0, :rows] >= 0)).at[admitted.slots].set(
         admitted.cursors + jnp.sum(prompt >= 0, axis=1, dtype=jnp.int32), mode="drop")
+
+
+@dataclasses.dataclass(frozen=True)
+class AdmittedRows:
+    """A serving step's mixed call (`dew.nn.inputs.Admitted`) as a layer that holds each row's own state
+    reads it (a recurrence's memory, a convolution's history, `held`): the call's `[1, rows + A * W]` tokens
+    apart (`apart`) into the decoding rows', one token a row continuing that row's state, and the `A`
+    admitted pieces', `W` tokens a row continuing its slot's state where it continues the slot (its cursor
+    past 0) and the state a fresh row opens with where it starts it (`entered`), each run as the separate
+    decode and prefill calls run them; their outputs joined in the call's order (`joined`), and the state
+    each leaves written to its row (`written`): a decoding row's where its token is real, an idle row's left
+    as it was, an admitted piece's to its slot, a padding piece's (its slot past the rows) nowhere. The one
+    policy every such layer's mixed call reads, as attention reads the call's rows by `mixed_positions`."""
+
+    admitted: Admitted
+    rows: int
+    width: int
+
+    @classmethod
+    def of(cls, admitted: Admitted, rows: int, length: int) -> AdmittedRows:
+        """The mixed call of `length` tokens over a cache of `rows` rows: `rows` decoding tokens, then the
+        admitted pieces' tokens, as many a piece."""
+        pieces = admitted.slots.shape[0]
+        width, extra = divmod(length - rows, pieces)
+        if length < rows or extra:
+            raise ValueError(f"a mixed call of {length} tokens over {rows} rows holds its {pieces} pieces' "
+                             "tokens, as many a piece, after a token a row")
+        return cls(admitted, rows, width)
+
+    @property
+    def pieces(self) -> int:
+        """The admitted pieces, a row each."""
+        return self.admitted.slots.shape[0]
+
+    def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """`x` `[1, rows + A * W, ...]`, a token's each, as the decoding rows' `[rows, 1, ...]` and the
+        pieces' `[A, W, ...]`."""
+        tail = x.shape[2:]
+        return x[0, :self.rows, None], x[0, self.rows:].reshape(self.pieces, self.width, *tail)
+
+    def joined(self, decoded: jax.Array, prompted: jax.Array) -> jax.Array:
+        """The decoding rows' `[rows, 1, ...]` and the pieces' `[A, W, ...]` as the call's `[1, rows + A *
+        W, ...]` (`apart`'s inverse)."""
+        tail = decoded.shape[2:]
+        return jnp.concatenate([decoded.reshape(self.rows, *tail),
+                                prompted.reshape(self.pieces * self.width, *tail)])[None]
+
+    def entered(self, held: jax.Array, opened: Opened | jax.Array) -> jax.Array:
+        """Each piece's state as it enters `[A, ...]`: its slot's, of the rows' `held` `[rows, ...]`, where
+        it continues its slot, else what a fresh row opens with (a slot's former occupant's state is no new
+        request's): `opened`, the leaf as its holder states it for a row, or each piece's own `[A, ...]`
+        where a fresh row opens with its request's (its rounding key, `Admitted.keys`)."""
+        continues = (self.admitted.cursors > 0) & (self.admitted.slots < self.rows)
+        taken = held[jnp.minimum(self.admitted.slots, self.rows - 1)]
+        if isinstance(opened, Opened):
+            if callable(opened.fill):
+                raise ValueError("a row's own state opens at a value, and this leaf opens by a function")
+            fresh = jnp.full(taken.shape, opened.fill, opened.dtype)
+        else:
+            fresh = jnp.asarray(opened, held.dtype)
+        return jnp.where(continues.reshape(-1, *(1,) * (held.ndim - 1)), taken.astype(fresh.dtype), fresh)
+
+    def written(self, held: jax.Array, decoded: jax.Array, prompted: jax.Array, fed: jax.Array) -> jax.Array:
+        """The rows' state `held` `[rows, ...]` after the call: a decoding row's `decoded` `[rows, ...]` where
+        its token is real (`fed` `[rows]`), else its own, then each admitted piece's `prompted` `[A, ...]` at
+        its slot, a padding piece's dropped; in `held`'s dtype."""
+        kept = jnp.where(fed.reshape(-1, *(1,) * (held.ndim - 1)), decoded.astype(held.dtype), held)
+        return kept.at[self.admitted.slots].set(prompted.astype(held.dtype), mode="drop")
+
+    def held(self, run: Callable, operands, valid: jax.Array | None, held, opened, *,
+             pieces: Callable | None = None):
+        """`run(operands, valid, held) -> (outputs, held')` over the decoding rows and over the pieces apart
+        (`apart`), the pieces by `pieces` where given (a side whose separate call rounds otherwise, a
+        prefill's conv): `operands` a tree of the call's `[1, rows + A * W, ...]` leaves, `valid` its tokens'
+        reality `[1, rows + A * W]` (every token real where None), `held` a tree of the rows' state leaves
+        `[rows, ...]` and `opened` the holder's statement of each, a tree of `Opened` leaves alike (a fresh
+        row's, `entered`). Returns the outputs joined in the call's order (`joined`) and each state leaf
+        written (`written`)."""
+        decoding = jax.tree.map(lambda x: self.apart(x)[0], operands)
+        prompted = jax.tree.map(lambda x: self.apart(x)[1], operands)
+        length = self.rows + self.pieces * self.width
+        live, prompt = self.apart(jnp.ones((1, length), bool) if valid is None else jnp.asarray(valid, bool))
+        out, kept_rows = run(decoding, live, held)
+        entering = jax.tree.map(self.entered, held, opened)
+        piece_out, kept_pieces = (run if pieces is None else pieces)(prompted, prompt, entering)
+        written = jax.tree.map(lambda leaf, decoded, piece: self.written(leaf, decoded, piece, live[:, 0]),
+                               held, kept_rows, kept_pieces)
+        return jax.tree.map(self.joined, out, piece_out), written
+
+
+def admitted_rows(module: nn.Module, metadata, length: int, leaf: str) -> AdmittedRows | None:
+    """A serving step's mixed call of `length` tokens as `module` reads it (`AdmittedRows`), the rows its
+    cache leaf `leaf` holds, which the server opened; None for any other call (`metadata` sets no
+    `admitted`)."""
+    admitted = None if metadata is None else metadata.admitted
+    if admitted is None:
+        return None
+    if not module.has_variable("cache", leaf):
+        raise ValueError(f"{module.name}'s mixed call continues the rows its server opened, and its cache "
+                         f"holds no {leaf!r}")
+    return AdmittedRows.of(admitted, module.get_variable("cache", leaf).shape[0], length)
 
 
 class DecodeCursor(nn.Module):

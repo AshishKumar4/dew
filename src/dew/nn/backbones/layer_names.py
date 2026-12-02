@@ -6,15 +6,23 @@ them."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import jax
+import jax.numpy as jnp
 import numpy as np
+from flax import traverse_util
 
 from dew._coordination import read_home
 from dew.batch import Variables, merge, thaw
 from dew.nn.protocols import BankedStacks, StagedStacks
+from dew.nn.sharding import leading_row
+
+if TYPE_CHECKING:
+    from .decoder_stack import RowStack
 
 LAYERS = "layers_"
 """The prefix of every stack module's name: a layer's `layers_3`, a scanned run's `layers_3_7`."""
@@ -66,10 +74,15 @@ __all__ = ["LAYERS", "any_layer", "group_layers", "group_name", "layer_index"]
 
 
 def array_rows(path, leaf, shape: tuple[int, ...]) -> list:
-    """A stacked leaf's rows, `StackView.layer_form`'s cut for arrays: its leading `shape` flattened by
-    the leaf's own reshape, so a host array stays on the host and a device array where it is."""
+    """A stacked leaf's rows, `StackView.layer_form`'s cut for arrays: each index of its leading `shape`,
+    taken where it lies (`sharding.leading_row`), so a host array stays on the host, a device array where it
+    is (placed past its stage where an Explicit axis splits it, train 1422's review), and a packed leaf an
+    export decodes as it reads it (`quantization.PackedDecode`) decodes each row as it is read (train
+    1399's review: a reshape it has none of)."""
     del path
-    return list(leaf.reshape((-1, *leaf.shape[len(shape):])))
+    # The leaf's own leading dimensions, so one whose rows are not the declared `shape` fails the cut's
+    # count rather than lose a row.
+    return [leading_row(leaf, index) for index in np.ndindex(*leaf.shape[:len(shape)])]
 
 
 def stage_count(tree) -> int:
@@ -105,6 +118,16 @@ class StoredRow:
     def ndim(self) -> int:
         return len(self.shape)
 
+    @property
+    def sharding(self) -> jax.sharding.Sharding:
+        """Where the row lies once read (`leading_row`), its device bank's sharding past the axes it
+        indexes."""
+        sharding = self.bank.sharding
+        if not isinstance(sharding, jax.sharding.NamedSharding):
+            return sharding
+        return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(
+            *tuple(sharding.spec)[len(self.index):]), memory_kind=sharding.memory_kind)
+
     def __getitem__(self, index: int) -> StoredRow:
         return StoredRow(self.bank, (*self.index, index))
 
@@ -115,16 +138,16 @@ class StoredRow:
         # Each member sliced where the bank lies before it is read home, so a row's members read it home
         # once between them, a member's share each.
         return [Deferred((*self.shape[:-1], width), self.dtype,
-                         functools.partial(lambda start, width: read_home(
-                             self.bank[self.index][..., start:start + width]), int(start), int(width)))
+                         functools.partial(lambda start, width: read_home(leading_row(
+                             self.bank, self.index)[..., start:start + width]), int(start), int(width)))
                 for start, width in zip(starts, widths, strict=True)]
 
     def __jax_array__(self) -> jax.Array:
-        return jax.numpy.asarray(self.bank[self.index])
+        return jax.numpy.asarray(leading_row(self.bank, self.index))
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
         del copy
-        held = read_home(self.bank[self.index])
+        held = read_home(leading_row(self.bank, self.index))
         return held if dtype is None else held.astype(dtype)
 
 
@@ -153,6 +176,18 @@ def deferred(leaf) -> bool:
     return isinstance(leaf, (StoredRow, Deferred))
 
 
+def materialized(tree):
+    """`tree` with each row read as it is read (`StoredRow`) read where its bank lies, a host bank's on the
+    host and a device bank's on its devices: what a store holds of the rows no run stacked again (a layer a
+    quantization split from its run, `dew.inference.tasks.TextGeneration.quantized`), as a program takes
+    arrays alone."""
+    def read(leaf):
+        if not isinstance(leaf, StoredRow):
+            return leaf
+        return np.asarray(leaf) if isinstance(leaf.bank, np.ndarray) else jnp.asarray(leaf)
+    return jax.tree.map(read, tree)
+
+
 def stored_rows(path, leaf, shape: tuple[int, ...]) -> list[StoredRow]:
     """A banked leaf's rows, `StackView.layer_form`'s cut for a reader by layer name (`stored_layers`):
     each a `StoredRow`, read only as it is read."""
@@ -161,7 +196,8 @@ def stored_rows(path, leaf, shape: tuple[int, ...]) -> list[StoredRow]:
             for row in range(int(np.prod(shape)))]
 
 
-def stored_layers(model, variables: Variables, *, banks: bool = False) -> Variables:
+def stored_layers(model, variables: Variables, *, banks: bool = False, lazily: bool = False,
+                  planned_from: Variables | None = None) -> Variables:
     """`variables` with every run a stage-local store stacks by stage on its stored layers (`layers_N`),
     each whole, as a reader by layer name reads them: an export, an adapter's merge or save; with `banks`,
     an export's read, also every run a banked store holds as one array under the run's name
@@ -173,16 +209,21 @@ def stored_layers(model, variables: Variables, *, banks: bool = False) -> Variab
     as it is (`off_stages`). A store on one stage holds its runs stacked so too where its decoder scans
     them (`StagedStacks.stage_sites` at one stage). A site of a nested model is read below its root
     (`DecoderBank.root`: a distillation's teacher, whose frozen trees a host-owned state banks), each of
-    the collections there at the site's namespace."""
+    the collections there at the site's namespace. With `lazily`, a stage-local run's rows too are read as
+    they are read (`StoredRow`), so a reader holds one row at a time, not a copy of each run
+    (`dew.inference.tasks.TextGeneration.quantized`). The runs are planned from `planned_from` where given
+    (the store without what an adapter holds of a layer apart, `dew.lora`, whose layers the model's own
+    view would read as runs of their own) and cut out of `variables`."""
+    planning = variables if planned_from is None else planned_from
     stages = stage_count(variables)
     if isinstance(model, StagedStacks) and stacked_by_stage(variables):
-        sites, cut = model.stage_sites(variables, stages), array_rows
+        sites, cut = model.stage_sites(planning, stages), stored_rows if lazily else array_rows
 
         def held(node) -> bool:
             return isinstance(node, Mapping) and 'stages' in node
     elif banks and stages == 1 and isinstance(model, BankedStacks):
         # The model plans its runs from the store whole, a trainer's split of its frozen leaves joined.
-        sites, cut = model.bank_sites(thaw(variables)), stored_rows
+        sites, cut = model.bank_sites(thaw(planning)), stored_rows
 
         def held(node) -> bool:
             return isinstance(node, Mapping) and any(len(group_layers(name) or ()) > 1 for name in node)
@@ -191,12 +232,152 @@ def stored_layers(model, variables: Variables, *, banks: bool = False) -> Variab
     stored = dict(variables)
     for site in sites:
         def layered(node, view=site.view):
-            return _with_apart(node, view.layer_form(node, cut)) if held(node) else node
+            return on_layers(view, node, cut) if held(node) else node
 
         def collections(tree, namespace=site.namespace, layered=layered):
             return {name: _at(collection, namespace, layered) for name, collection in tree.items()}
         stored = _at(stored, site.root, collections)
     return stored
+
+
+def stacked_rows(rows: Sequence, shape: tuple[int, ...]):
+    """A run's rows, in `StackView.stage_form`'s order, as one leaf whose leading `shape` they fill, where
+    they lie: host arrays on the host, a device array's rows on their devices."""
+    if all(isinstance(row, (np.ndarray, np.generic)) for row in rows):
+        return np.stack(rows).reshape((*shape, *np.shape(rows[0])))
+    return jnp.stack(rows).reshape((*shape, *jnp.shape(rows[0])))
+
+
+def scanned_store(model, variables: Variables, *, stack: RowStack = stacked_rows) -> Variables:
+    """`variables`, a store held a layer at a time, with every run `model`'s scan on one stage reads stacked
+    by stage as that scan reads it in place (`staged_runs` over `StagedStacks.stage_sites` at one stage, its
+    decoders' runs as the stack in context scans them, a periodic run's by position of its period):
+    `stored_layers`' inverse on one stage, what a decode reads with no copy of its weights stacked each
+    call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). A store that holds its runs
+    stacked already, or that `model` declares no run of (a stack run unrolled, a pipeline's), is returned as
+    it is; so is each stack whose store holds a run's bank under the run's name, whole or beside its
+    layers' own rows (a frozen base banked once, its thawed leaves on their layers,
+    `decoder_stack.banked_collections`), which its scan reads as it is held, a run's rows stacked into its
+    bank as it reads them. Each run's rows stack by `stack` (`StackView.stage_form`): where they lie by
+    default, through the host where the caller gives them up (`dew.nn.projections.packed_owned`)."""
+    if not isinstance(model, StagedStacks) or stacked_by_stage(variables):
+        return variables
+    sites = tuple(site for site in model.stage_sites(variables, 1) if not _banked(site, variables))
+    return staged_runs(sites, variables, stack=stack) if sites else variables
+
+
+def _banked(site, variables: Variables) -> bool:
+    """Whether a collection of `variables` holds a run of `site`'s stack under the run's name below its
+    namespace (`layers_3_7`, `dew.inference.banks`), outside `stages`."""
+    return any(isinstance(node := _below(tree, site.namespace), Mapping)
+               and any(len(group_layers(name) or ()) > 1 for name in node)
+               for tree in _below(variables, site.root).values())
+
+
+def staged_runs(sites: Sequence, variables: Variables, *, stack: RowStack = stacked_rows) -> Variables:
+    """`variables` with the runs `sites` (`DecoderBank`s of one stage) declare stacked by stage
+    (`StackView.stage_form`) in each collection that holds a run whole below a site's namespace: its
+    parameters, a quantization's scales and packed weights alike; a collection that holds part of a run
+    (layers frozen by index) stays on its layers. Each run's rows stack by `stack`, where they lie
+    (`stacked_rows`) by default, a record (a packed NVFP4 weight) field by field; rows stacked where they lie
+    are left as they are, the caller's."""
+    stored = dict(variables)
+    for site in sites:
+        def staged(tree, view=site.view, namespace=site.namespace):
+            return {name: _at(collection, namespace, functools.partial(_staged, view, name, stack))
+                    for name, collection in tree.items()}
+        stored = _at(stored, site.root, staged)
+    return stored
+
+
+def restaged(sites: Sequence, variables: Variables, served: Variables) -> Variables:
+    """`variables`, a store held a layer at a time (`stored_layers`'), laid out as `served` holds them
+    (`Server.reload`): in each collection `served` holds a run of `sites` stacked by stage in, below the
+    site's root and namespace, each run stacked so (`StackView.stage_form`, over the stages `served` stacks
+    it over), but the leaves `served` keeps on a run's layers apart from it, which stay there (a frozen base
+    beside a one-stage state's trained leaves); `stored_layers`' inverse over `served`'s form. A store
+    `served` holds otherwise is returned as it is, which the caller's check against `served` refuses."""
+    stored = dict(variables)
+    for site in sites:
+        held = _below(served, site.root)
+
+        def collections_at(tree, view=site.view, namespace=site.namespace, held=held):
+            return {name: _at(collection, namespace, functools.partial(
+                _restaged, view, name, _below(held.get(name, {}), namespace)))
+                    for name, collection in tree.items()}
+        stored = _at(stored, site.root, collections_at)
+    return stored
+
+
+def _restaged(view, collection: str, served, node):
+    """`node`, `collection`'s subtree where a stack is stored a layer at a time, laid out as `served`, its
+    subtree where the served store holds it, does (`restaged`)."""
+    if not isinstance(node, Mapping) or not isinstance(served, Mapping) or 'stages' not in served:
+        return node
+    kept, staged = {}, {}
+    for name, value in node.items():
+        if view.staged_keys(name) is None or not isinstance(value, Mapping):
+            kept[name] = value
+            continue
+        apart = {keys for keys, _ in mapped_leaves(served.get(name, {}))}
+        leaves = mapped_leaves(value)
+        if beside := {keys: leaf for keys, leaf in leaves if keys in apart}:
+            kept[name] = traverse_util.unflatten_dict(beside)
+        if stacked := {keys: leaf for keys, leaf in leaves if keys not in apart}:
+            staged[name] = traverse_util.unflatten_dict(stacked)
+    return {**kept, **view.stage_form(collection, staged, stacked_rows)}
+
+
+def _staged(view, collection: str, stack: RowStack, node):
+    """`node`, `collection`'s subtree where a stack is stored, with `view`'s runs stacked by stage by `stack`
+    (`staged_runs`), where it holds every run's layers it holds any of."""
+    if not isinstance(node, Mapping) or not view.holds(node) or view.splits(node):
+        return node
+    return view.stage_form(collection, node, stack)
+
+
+def held_at(model, variables: Variables) -> Callable[[tuple[str, ...]], tuple[str, ...]] | None:
+    """Where `variables`, a store `scanned_store` stacked on one stage, holds a stored layer's module path
+    in `params`: `layers_5/attn` as `stages/layers_4_7/layers_1/attn` (a periodic run's position) or
+    `stages/layers_4_7/attn`, a decoder's below its namespace, a layer no run stacks where it is; the map a
+    reader of its layers' paths (a projection group, `dew.nn.projections`) takes back to the store. None for
+    a store held a layer at a time or over a pipeline's stages, and for one that holds some of a run's
+    layers in another collection on their stored layers, where no one path holds a layer."""
+    if not isinstance(model, StagedStacks) or not stacked_by_stage(variables.get('params', {})) or (
+            stage_count(variables) != 1):
+        return None
+    sites = [site for site in model.stage_sites(variables, 1) if not site.root]
+    for site in sites:
+        for tree in variables.values():
+            node = _below(tree, site.namespace)
+            if isinstance(node, Mapping) and site.view.holds(node) and 'stages' not in node:
+                return None
+
+    def held(path: tuple[str, ...]) -> tuple[str, ...]:
+        for site in sites:
+            depth = len(site.namespace)
+            if path[:depth] == site.namespace and len(path) > depth:
+                keys = site.view.staged_keys(path[depth])
+                if keys is not None:
+                    return (*path[:depth], 'stages', *keys, *path[depth + 1:])
+        return path
+    return held
+
+
+def _below(tree, namespace: tuple[str, ...]):
+    """`tree`'s node at `namespace`, an empty one where it holds none."""
+    for name in namespace:
+        tree = tree.get(name, {}) if isinstance(tree, Mapping) else {}
+    return tree
+
+
+def mapped_leaves(tree: Mapping) -> list[tuple[tuple[str, ...], object]]:
+    """Each value `tree` holds that is no mapping, beside the keys down to it: a leaf, or a record held
+    whole (a packed NVFP4 weight, `dew.nn.kernels.formats`), whose fields are no keys of the tree; what a
+    bank stacks a leaf at a time and refuses to hold beside its layer's own (`dew.inference.banks.banked`,
+    `decoder_stack.banked_collections`)."""
+    return [(tuple(entry.key for entry in path), leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(
+        tree, is_leaf=lambda node: not isinstance(node, Mapping))]
 
 
 def stacked_by_stage(tree: Mapping) -> bool:
@@ -206,11 +387,63 @@ def stacked_by_stage(tree: Mapping) -> bool:
                                    for child in tree.values())
 
 
-def _with_apart(node: Mapping, layers: dict) -> dict:
-    """`layers`, `node` with its runs cut onto their layers (`StackView.layer_form`), each cut layer joined
-    by what `node` held of it apart from its run (a DEX layer's own parameters beside a bank)."""
+def on_layers(view, node: Mapping, cut) -> dict:
+    """`node`, a collection's subtree where a stack is stored, with `view`'s runs cut onto their layers by
+    `cut` (`StackView.layer_form`), each cut layer joined by what `node` holds of it apart from its run: a
+    DEX layer's own parameters beside a bank, a frozen base beside a one-stage state's adapter factors
+    (`dew.training.stages`). What a reader by layer name reads (`stored_layers`), and a call that runs the
+    stack unrolled (`decoder_stack.on_stored_layers`)."""
+    layers = view.layer_form(node, cut)
     return {name: merge(node[name], tree) if name in node and tree is not node[name] else tree
             for name, tree in layers.items()}
+
+
+@dataclasses.dataclass(frozen=True)
+class RunCut:
+    """A run a store stacks by stage read back onto its stored layers apart from the store's other runs
+    (`cut_runs`): below `root`, in each collection at `namespace`, the run at `keys` below `stages`, each of
+    its `layers` at its rows' index there (`StackView.run_at`)."""
+    root: tuple[str, ...]
+    namespace: tuple[str, ...]
+    keys: tuple[str, ...]
+    layers: tuple[tuple[str, tuple[int, ...]], ...]
+
+
+def cut_runs(variables: Variables, cuts: Sequence[RunCut]) -> Variables:
+    """`variables` with each of `cuts` read onto its layers: each layer's leaves the run's rows at its
+    index, slices a program holds while it runs, joined by what the store holds of the layer apart (an
+    adapter's factors); the run gone from `stages`, and `stages` with it where it holds no other run. The
+    rest of the store is as it was."""
+    stored = dict(variables)
+    for cut in cuts:
+        def cut_node(node, cut=cut):
+            if not isinstance(node, Mapping) or 'stages' not in node:
+                return node
+            run = node['stages']
+            for key in cut.keys:
+                run = run[key]
+            rows = {layer: jax.tree.map(lambda leaf, index=index: leaf[index], run)
+                    for layer, index in cut.layers}
+            rest = _without(node['stages'], cut.keys)
+            held = {name: tree for name, tree in node.items() if name != 'stages'}
+            if rest:
+                held['stages'] = rest
+            return {**held, **{layer: merge(held[layer], tree) if layer in held else tree
+                               for layer, tree in rows.items()}}
+
+        def collections(tree, namespace=cut.namespace, cut_node=cut_node):
+            return {name: _at(collection, namespace, cut_node) for name, collection in tree.items()}
+        stored = _at(stored, cut.root, collections)
+    return stored
+
+
+def _without(tree: Mapping, keys: tuple[str, ...]) -> dict:
+    """`tree` without its node at `keys`, each node that held nothing else gone with it."""
+    head, *rest = keys
+    if not rest:
+        return {name: node for name, node in tree.items() if name != head}
+    inner = _without(tree[head], tuple(rest))
+    return {name: node for name, node in tree.items() if name != head} | ({head: inner} if inner else {})
 
 
 def _at(tree, namespace: tuple[str, ...], convert):

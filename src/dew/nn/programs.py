@@ -12,19 +12,31 @@ import contextlib
 import enum
 import functools
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from types import ModuleType
 from typing import NamedTuple, TypeGuard
 
 import jax
 import jax.extend.core as jcore
+import jax.extend.core.primitives as jax_primitives
 import jax.numpy as jnp
 import numpy as np
-from jax._src import config as jax_config, core as jax_core, dtypes, effects as jax_effects, mesh as mesh_lib
+from jax._src import (
+    config as jax_config,
+    core as jax_core,
+    dtypes,
+    effects as jax_effects,
+    mesh as mesh_lib,
+    xla_metadata as jax_xla_metadata,
+)
 from jax._src.interpreters import partial_eval
+from jax._src.lax import lax as jax_lax_internal
 from jax._src.literals import TypedNdArray
 from jax._src.pallas.mpmd import mpmd_map_p
-from jax.core import ShapedArray
+from jax.core import ShapedArray, Tracer
 from jax.experimental.pallas import pallas_call_p
 from jax.extend.backend import backends
+
+from dew._devices import _lowering_target
 
 
 def holes[Tree, Leaf](tree: Tree, selected: Callable[[Leaf], bool] | Sequence[bool],
@@ -66,13 +78,13 @@ jax/_src/pallas/mpmd.py)."""
 
 
 
-def lowering_platform(device) -> str:
-    """The platform JAX lowers a program on `device` for, its lowering rules' name: a GPU's `cuda` or
-    `rocm`, as its client's platform version states (`PjRtClient::platform_version`, a compile-only
-    target's its device kind, CUDA's); any other device's own platform."""
-    if device.platform != "gpu":
-        return device.platform
-    return "rocm" if "rocm" in str(device.client.platform_version).lower() else "cuda"
+def lowering_platform(device) -> str | None:
+    """The platform JAX lowers a program on `device` for, its lowering rules' name: a GPU's `rocm`,
+    `oneapi` or `cuda` as its client's platform version names it (`PjRtClient::platform_version`), else
+    its architecture (a numeric CUDA capability or ROCm gfx), including on an abstract device without a
+    client, else None; any other device's own platform."""
+    return _lowering_target(device)[0]
+
 
 def opaque(equation: jcore.JaxprEqn) -> bool:
     """Whether XLA sees nothing of `equation`'s body: a native Pallas kernel's (`NATIVE_KERNELS`), one
@@ -437,6 +449,51 @@ def live(equations: Sequence[jcore.JaxprEqn], outvars: Sequence) -> list[jcore.J
     return kept[::-1]
 
 
+def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None
+              ) -> tuple[jcore.Jaxpr, tuple[tuple[int, ...], ...], tuple]:
+    """`jaxpr` with each call `opened` opens run in its caller, its calls' too, each value of a body its own
+    (`inlined`: one helper called twice two producers, not one), each equation's frames (the opened calls it
+    was within, by number, outermost first) and each frame's tag. `opened(equation)` gives the body an
+    equation runs as, its constants, the operands it reads and its frame's tag, None for a leaf; where None,
+    every call (`called`), as XLA runs it and a kernel's body reads it (`fused_gemm._inlined`), whose work a
+    reader counts across what the calls held apart (a product added outside the call that made it, one
+    multiply-add). `templates.layers.flattened` opens its own."""
+    opening = _called_opening if opened is None else opened
+    equations: list[jcore.JaxprEqn] = []
+    within: list[tuple[int, ...]] = []
+    tags: list = []
+    # Each opened call's results by what made them, one map for every level: inlined, every value is its own.
+    renamed: dict[jcore.Var, jcore.Var | jcore.Literal] = {}
+
+    def value(atom):
+        while isinstance(atom, jcore.Var) and atom in renamed:
+            atom = renamed[atom]
+        return atom
+
+    def walk(body: Sequence[jcore.JaxprEqn], frames: tuple[int, ...]) -> None:
+        for equation in body:
+            equation = equation.replace(invars=[value(atom) for atom in equation.invars])
+            if (opens := opening(equation)) is None:
+                equations.append(equation)
+                within.append(frames)
+                continue
+            inner, consts, operands, tag = opens
+            tags.append(tag)
+            made, returned = inlined(inner, operands, consts)
+            walk(made, (*frames, len(tags) - 1))
+            renamed.update(zip(equation.outvars, returned, strict=True))
+
+    walk(jaxpr.eqns, ())
+    flat = jaxpr.replace(eqns=equations, outvars=[value(atom) for atom in jaxpr.outvars])
+    return flat, tuple(within), tuple(tags)
+
+
+def _called_opening(equation: jcore.JaxprEqn) -> tuple | None:
+    """`flattened`'s default opening: every call (`called`), its program's constants its own, no tag."""
+    inner = called(equation)
+    return None if inner is None else (inner, tuple(inner.consts), list(equation.invars), None)
+
+
 def inlined(body: jcore.Jaxpr, operands: Sequence[jcore.Var | jcore.Literal],
             consts: Sequence = ()) -> tuple[list[jcore.JaxprEqn], list[jcore.Var | jcore.Literal]]:
     """`body`'s equations, each value its own fresh variable, read over `operands` and its constants over
@@ -459,16 +516,123 @@ def inlined(body: jcore.Jaxpr, operands: Sequence[jcore.Var | jcore.Literal],
     return equations, [read(value) for value in body.outvars]
 
 
+_LAX = jax.lax
+_EXTENDED = jax_primitives
+_XLA_METADATA = jax_xla_metadata
+_LAX_INTERNAL = jax_lax_internal
+
+_KINDS: dict[str, tuple[tuple[ModuleType, tuple[str, ...]], ...]] = {
+    # A call JAX lowers to its program in the caller (`called`): a `jit`'s, an evaluated jaxpr's, a
+    # checkpoint's, a custom derivative's primal and a custom batching rule's.
+    "call": ((_EXTENDED, ("jit_p", "call_p", "remat_p", "custom_jvp_call_p", "custom_vjp_call_p",
+                          "custom_vmap_p")),),
+    # A call that does nothing but its program (`purely_called`): a `jit`'s and an evaluated jaxpr's.
+    "pure call": ((_EXTENDED, ("jit_p", "call_p")),),
+    "entrywise": (
+        (_LAX, ("abs_p", "acos_p", "acosh_p", "add_p", "and_p", "asin_p", "asinh_p", "atan2_p", "atan_p",
+                "atanh_p", "bessel_i0e_p", "bessel_i1e_p", "cbrt_p", "ceil_p", "clamp_p", "clz_p",
+                "complex_p",
+                "conj_p", "convert_element_type_p", "copy_p", "cos_p", "cosh_p", "digamma_p", "div_p", "eq_p",
+                "eq_to_p", "erf_inv_p", "erf_p", "erfc_p", "exp2_p", "exp_p", "expm1_p", "floor_p",
+                "ge_p",
+                "gt_p", "igamma_grad_a_p", "igamma_p", "igammac_p", "imag_p", "integer_pow_p", "is_finite_p",
+                "le_p", "le_to_p", "lgamma_p", "log1p_p", "log2_p", "log_p", "logistic_p", "lt_p", "lt_to_p",
+                "max_p", "min_p", "mul_p", "mulhi_p", "ne_p", "neg_p", "nextafter_p", "not_p",
+                "one_minus_square_p", "or_p", "polygamma_p", "population_count_p", "pow_p", "real_p",
+                "reduce_precision_p", "regularized_incomplete_beta_p", "rem_p", "round_p", "rsqrt_p",
+                "select_n_p", "shift_left_p", "shift_right_arithmetic_p", "shift_right_logical_p", "sign_p",
+                "sin_p", "sinh_p", "sqrt_p", "square_p", "stop_gradient_p", "sub_p", "tan_p", "tanh_p",
+                "xor_p", "zeta_p")),
+        # The sum a derivative adds its terms with, and the counter-based hash a key's bits are drawn by.
+        (_EXTENDED, ("add_jaxvals_p", "threefry2x32_p"))),
+    # Mapped over positions but not entrywise over a value's: a key's operations (a key's data extends its
+    # shape), a bitcast between widths, a polynomial over its coefficients, a staged value.
+    "positionwise": (
+        (_LAX, ("bitcast_convert_type_p", "polynomial_p", "stage_p")),
+        (_EXTENDED, ("random_bits_p", "random_clone_p", "random_fold_in_p", "random_gamma_p", "random_seed_p",
+                     "random_split_p", "random_unwrap_p", "random_wrap_p")),
+        # The identity `jax.experimental.xla_metadata.set_xla_metadata` tags a value with, which JAX
+        # defines in its private module alone and batches as a vectorized operation (train 1368's review).
+        (_XLA_METADATA, ("xla_metadata_value_p",))),
+    "rearranges": ((_LAX, ("broadcast_in_dim_p", "concatenate_p", "copy_p", "dynamic_slice_p",
+                           "dynamic_update_slice_p", "gather_p", "optimization_barrier_p", "pad_p",
+                           "reshape_p", "rev_p", "select_n_p", "slice_p", "sort_p", "split_p", "squeeze_p",
+                           "stack_p", "transpose_p", "unstack_p")),),
+    "reduction": ((_LAX, ("argmax_p", "argmin_p", "reduce_and_p", "reduce_max_p", "reduce_min_p",
+                          "reduce_or_p", "reduce_prod_p", "reduce_sum_p", "reduce_xor_p")),),
+    "cumulative": ((_LAX, ("cumlogsumexp_p", "cummax_p", "cummin_p", "cumprod_p", "cumsum_p")),),
+    "scatter": ((_LAX, ("scatter_add_p", "scatter_max_p", "scatter_min_p", "scatter_mul_p", "scatter_p",
+                        "scatter_sub_p")),),
+    # A value made from no operand: a counting sequence, a device's place along a mesh axis, an ordering
+    # token, the index of the platform a program is lowered for (`platform_dependent`'s choice), and an
+    # unwritten buffer, which JAX defines in its private module alone.
+    "generated": ((_LAX, ("axis_index_p", "create_token_p", "iota_p")), (_EXTENDED, ("platform_index_p",)),
+                  (_LAX_INTERNAL, ("empty_p",))),
+}
+"""Each kind of operation the analyses of a program read, by the JAX primitives of it, named where JAX's
+public modules export them (`jax.lax`, `jax.extend.core.primitives`), or where JAX defines one it exports
+nowhere (`set_xla_metadata`'s tag, `jax._src.xla_metadata`), each module imported statically: the one
+statement of what each of JAX's operations is, which no attribute of JAX's own `Primitive` states. A name a
+release does not define is none of its primitives (`_kind`). A primitive of Dew's own is added where it is
+defined (`register_entrywise`, `register_positionwise`, `register_call`); one of another library's or a
+user's is no kind, whatever its name."""
+
+_OWN: dict[str, set[jcore.Primitive]] = {"call": set(), "entrywise": set(), "positionwise": set()}
+"""Dew's own primitives of a kind (`register_entrywise`, `register_positionwise`, `register_call`), stated
+where each is defined."""
+
+
+@functools.cache
+def _kind(kind: str) -> frozenset[jcore.Primitive]:
+    """JAX's primitives of `kind` (`_KINDS`) this release exports, read off each module's own namespace."""
+    return frozenset(primitive for module, names in _KINDS[kind] for name in names
+                     if isinstance(primitive := vars(module).get(name), jcore.Primitive))
+
+
+def _is(kind: str, primitive: jcore.Primitive) -> bool:
+    return primitive in _kind(kind) or primitive in _OWN.get(kind, ())
+
+
+def register_entrywise(primitive: jcore.Primitive) -> jcore.Primitive:
+    """State `primitive`, one of Dew's own, entrywise (`entrywise`) where it is defined; returns it."""
+    _OWN["entrywise"].add(primitive)
+    return primitive
+
+
+def register_positionwise(primitive: jcore.Primitive) -> jcore.Primitive:
+    """State `primitive`, one of Dew's own, positionwise (`positionwise`: JAX batches it by leaving the
+    mapped axis where it found it, `batching.defvectorized`) where it is defined; returns it."""
+    _OWN["positionwise"].add(primitive)
+    return primitive
+
+
+def register_call(primitive: jcore.Primitive) -> jcore.Primitive:
+    """State `primitive`, one of Dew's own, a call JAX lowers to its program in the caller (`called`), and
+    none that does nothing but its program (`purely_called`), where it is defined; returns it."""
+    _OWN["call"].add(primitive)
+    return primitive
+
+
+def is_inlined_call(primitive: jcore.Primitive) -> bool:
+    """Whether `primitive` is a call JAX lowers to its program in the caller (`called`)."""
+    return _is("call", primitive)
+
+
+def is_transparent_call(primitive: jcore.Primitive) -> bool:
+    """Whether `primitive` is a call that does nothing but its program (`purely_called`)."""
+    return _is("pure call", primitive)
+
+
 def called(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     """The program `equation` runs on its operands one for one, returning its results, else None: every
     reader of a call through its program reads it here (`dew.training.transaction.gradients_read`, the
-    kernel split's `_inlined`, the float64 terms, the algebra's normal forms). A call
-    is a primitive JAX lowers to its program in the caller, which JAX states where it defines one
-    (`Primitive.inlined_call`): a `jit`'s, which XLA's `CallInliner` inlines (`_pjit_lowering`,
-    jax/_src/pjit.py; `GpuCompiler::RunPreSPMDPartitionerPasses`, xla/service/gpu/gpu_compiler.cc), an
-    evaluated jaxpr's, a checkpoint's (`_remat_lowering`, jax/_src/ad_checkpoint.py), a custom derivative's
-    primal (`_custom_jvp_vjp_call_lowering`, jax/_src/custom_derivatives.py), a custom batching rule's
-    (`custom_vmap_p`'s lowering, jax/_src/custom_batching.py) and a marked span
+    kernel split's `_inlined`, the float64 terms, the algebra's normal forms). A call is a primitive JAX
+    lowers to its program in the caller (`is_inlined_call`): a `jit`'s, which XLA's `CallInliner` inlines
+    (`_pjit_lowering`, jax/_src/pjit.py; `GpuCompiler::RunPreSPMDPartitionerPasses`,
+    xla/service/gpu/gpu_compiler.cc), an evaluated jaxpr's, a checkpoint's (`_remat_lowering`,
+    jax/_src/ad_checkpoint.py), a custom derivative's primal (`_custom_jvp_vjp_call_lowering`,
+    jax/_src/custom_derivatives.py), a custom batching rule's (`custom_vmap_p`'s lowering,
+    jax/_src/custom_batching.py) and a marked span
     (`dew.nn.derivatives.marked_call_p`). XLA sees no call: a result that is the program's own parameter is
     its operand's buffer, and one that is a cheap value of another is recomputed where it is read, as it
     would be without the call. Its constants are its own (`consts`); a custom rule's leading constants
@@ -482,9 +646,9 @@ def called(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
 
 
 def _program(primitive: jcore.Primitive, params: Mapping) -> jcore.Jaxpr | None:
-    """The one program a call's primitive (`Primitive.inlined_call`) holds in `params`, None for any other
+    """The one program a call's primitive (`is_inlined_call`) holds in `params`, None for any other
     primitive."""
-    if not primitive.inlined_call:
+    if not is_inlined_call(primitive):
         return None
     found = list(jcore.jaxprs_in_params(params))
     return found[0] if len(found) == 1 else None
@@ -493,12 +657,12 @@ def _program(primitive: jcore.Primitive, params: Mapping) -> jcore.Jaxpr | None:
 def purely_called(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     """The program `equation` runs (`called`) where its call does nothing else, else None: what a reader that
     runs a call in its caller reads (staging's `flattened`, a template layout's `_call`, torchax's evaluator).
-    JAX states which calls are pure where it defines them (`Primitive.transparent_call`: a `jit`'s and an
-    evaluated jaxpr's; an optax helper's `jit` over a whole tree, `jnp.einsum`'s). A checkpoint's, a custom
+    The pure calls are a `jit`'s and an evaluated jaxpr's (`is_transparent_call`; an optax helper's `jit`
+    over a whole tree, `jnp.einsum`'s). A checkpoint's, a custom
     derivative's and a custom batching rule's call do more than their program, a rule of their own, and a
     marked span is a boundary the algebra pass reads (`dew.nn.derivatives.marked`: a protected span's inside
     no rule touches), so each keeps its rule only as a call."""
-    return called(equation) if equation.primitive.transparent_call else None
+    return called(equation) if is_transparent_call(equation.primitive) else None
 
 
 UNROUNDED: dict[jcore.Primitive, Callable] = {}
@@ -523,6 +687,31 @@ def _of(equation: jcore.JaxprEqn, primitive: jcore.Primitive) -> Mapping:
     if equation.primitive is not primitive:
         raise TypeError(f"{equation.primitive.name} is not {primitive.name}, whose programs were asked of it")
     return equation.params
+
+
+def high_expansion(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+    """The program a high-level operation (`jax.experimental.hijax.HiPrim`, bound as JAX's
+    `call_hi_primitive`) runs as it lowers, its expansion (`HiPrim.expand`, JAX's `to_lojax`) traced as JAX's
+    own lowering expands it (`partial_eval.lower_jaxpr`): in the context its equation was staged in
+    (`equation.ctx`: its mesh, its metadata), a literal operand its value and every other its type; None for
+    any other equation. Its own derivatives and transpose are the operation's rules, not its expansion's: a
+    reader of the work it does reads this (`flops.traced_flops`)."""
+    from jax._src import hijax
+
+    if equation.primitive is not hijax.call_hi_primitive_p:
+        return None
+    literals = {index: operand.val for index, operand in enumerate(equation.invars)
+                if isinstance(operand, jcore.Literal)}
+
+    def expansion(*traced):
+        given = iter(traced)
+        operands = [literals[index] if index in literals else next(given)
+                    for index in range(len(equation.invars))]
+        return equation.primitive.to_lojax(*operands, **equation.params)
+
+    avals = [operand.aval for index, operand in enumerate(equation.invars) if index not in literals]
+    with equation.ctx.manager:
+        return jax.make_jaxpr(expansion)(*avals).jaxpr
 
 
 def scan_body(equation: jcore.JaxprEqn) -> jcore.Jaxpr:
@@ -550,61 +739,54 @@ def control_flow(primitive: jcore.Primitive) -> bool:
 
 def entrywise(primitive: jcore.Primitive) -> bool:
     """Whether `primitive`'s every output entry reads its operands' entries at its own index (each operand of
-    the output's shape, or a scalar) and nothing else: what JAX states where it defines an operation
-    (`Primitive.elementwise`: its unary and n-ary operations, a cast, a selection, a clamp, the sum its
-    derivatives add with). The one vocabulary the analyses of a program's entries read (`templates.layout`,
+    the output's shape, or a scalar) and nothing else (`_KINDS`: JAX's unary and n-ary operations, a cast,
+    a selection, a clamp, the sum its derivatives add with; Dew's own `register_entrywise`). The one
+    vocabulary the analyses of a program's entries read (`templates.layout`,
     `dew.interop.sequence_causality`, the algebra's fusion). A primitive of another library's or a user's
     states nothing and is none, whatever its name."""
-    return primitive.elementwise
+    return _is("entrywise", primitive)
 
 
 def positionwise(primitive: jcore.Primitive) -> bool:
     """Whether `primitive` maps over its operands' positions, each output position reading its operands' at
     that position and nothing else, whatever it does within one: an entrywise operation (`entrywise`), and
-    one JAX batches by leaving the mapped axis where it found it, which it states where it registers that
-    rule (`Primitive.positionwise`), so an added axis anywhere changes nothing of it. The operations on PRNG
+    one JAX batches by leaving the mapped axis where it found it (`_KINDS`), so an added axis anywhere changes
+    nothing of it. The operations on PRNG
     keys are such (a key's data extends its shape, and `random_bits` takes the shape it fills past the
     keys'), which are entrywise over a key array's positions and not over a value's."""
-    return primitive.elementwise or primitive.positionwise
-
-
-def prng_operation(equation: jcore.JaxprEqn) -> bool:
-    """Whether `equation` is a primitive operation on PRNG keys (`jax.dtypes.prng_key`), not a call,
-    kernel or control flow: wrapping or unwrapping key data, seeding, splitting, folding in or drawing
-    bits, none of which does a product."""
-    if opaque(equation) or bodies(equation):
-        return False
-    return any(isinstance(var.aval, ShapedArray)
-               and jnp.issubdtype(var.aval.dtype, jax.dtypes.prng_key)
-               for var in (*equation.invars, *equation.outvars))
+    return entrywise(primitive) or _is("positionwise", primitive)
 
 
 def rearranges(primitive: jcore.Primitive) -> bool:
     """Whether `primitive` only moves entries, each output entry one operand's entry or a fill, with no
     arithmetic and no rounding (a reshape, a squeeze, a broadcast, a transpose, a reversal, a slice, a
-    gather, a concatenation, a padding, a split): JAX states it where it defines each
-    (`Primitive.rearranges`)."""
-    return primitive.rearranges
+    gather, a concatenation, a padding, a split; `_KINDS`)."""
+    return _is("rearranges", primitive)
 
 
 def reduction(primitive: jcore.Primitive) -> bool:
     """Whether `primitive` reduces the axes its `axes` parameter names (a sum, a product, an extremum or its
-    place, a bitwise fold): JAX states it where it registers a reducer (`Primitive.reduces`)."""
-    return primitive.reduces
+    place, a bitwise fold; `_KINDS`)."""
+    return _is("reduction", primitive)
 
 
 def scatter(primitive: jcore.Primitive) -> bool:
     """Whether `primitive` writes updates into its first operand at indices, replacing or combining (a
-    scatter, and its add, subtract, multiply, minimum and maximum): JAX states it where it registers the
-    scatters' batching (`Primitive.scatters`)."""
-    return primitive.scatters
+    scatter, and its add, subtract, multiply, minimum and maximum; `_KINDS`)."""
+    return _is("scatter", primitive)
+
+
+def generated(primitive: jcore.Primitive) -> bool:
+    """Whether `primitive` makes its value from no operand and nothing outside the program (an `iota`, a
+    device's `axis_index`, an ordering token, an unwritten buffer, a lowering's platform index; `_KINDS`): a
+    host callback reading no operand is none."""
+    return _is("generated", primitive)
 
 
 def cumulative(primitive: jcore.Primitive) -> bool:
     """Whether `primitive` scans along the axis its `axis` parameter names (a cumulative sum, product,
-    extremum or log-sum-exp): JAX states it where it defines the cumulative reductions
-    (`Primitive.cumulative`)."""
-    return primitive.cumulative
+    extremum or log-sum-exp; `_KINDS`)."""
+    return _is("cumulative", primitive)
 
 
 def host_evaluated(primitive, operands: Sequence, params: Mapping) -> list | None:
@@ -843,3 +1025,44 @@ def on_host() -> Iterator[None]:
         host = jax.local_devices(backend="cpu" if "cpu" in backends() else None)[0]
         with jax.ensure_compile_time_eval(), jax.default_device(host):
             yield
+
+
+def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> list:
+    """`jaxpr`, traced at the `logical` shape, evaluated on `args` of the `tile` shape as
+    `jax.core.eval_jaxpr` evaluates it: each equation bound by its primitive (`get_bind_params`), a shape
+    parameter that is the logical shape the tile's, and a program a parameter holds (a jit's, a custom
+    derivative's primal) retraced at the tile's shapes, the equation kept. Its values alone: a caller states
+    the derivative (`dew.nn.kernels.norm_swiglu`'s `_Logical`, a row kernel's epilogue on a tile of a row's
+    columns; `attention_mosaic_program.BlockPlan.sliced`, an output hook's program on a block of its tile's
+    columns)."""
+    values = dict(zip(jaxpr.constvars, consts, strict=True)) | dict(zip(jaxpr.invars, args, strict=True))
+
+    def read(atom):
+        return atom.val if isinstance(atom, jcore.Literal) else values[atom]
+
+    def shaped(value):
+        return tuple(tile) if isinstance(value, tuple) and tuple(value) == logical else value
+
+    def retraced(program: jcore.Jaxpr):
+        avals = [jax.ShapeDtypeStruct(tile if aval.shape == logical else aval.shape, aval.dtype)
+                 for aval in program.in_avals if isinstance(aval, ShapedArray)]
+        return jax.make_jaxpr(
+            lambda *operands: on_tile(program, program.consts, logical, tile, *operands))(*avals)
+
+    for equation in jaxpr.eqns:
+        given = [read(atom) for atom in equation.invars]
+        if equation.primitive is jax.lax.cond_p and not isinstance(given[0], Tracer):
+            # A conditional whose index is known (a predicate the activation closes over, a constant in its
+            # graph) is the branch it names, run on the tile: Pallas's Triton lowering takes a traced index
+            # alone (its rule reads the index's MLIR type; a constant has none).
+            branch = equation.params["branches"][int(np.asarray(given[0]))]
+            values.update(zip(equation.outvars, on_tile(branch.jaxpr, branch.consts, logical, tile,
+                                                        *given[1:]), strict=True))
+            continue
+        # Each program it runs within it, a call's or each branch's (`programs.with_bodies`), retraced.
+        params = with_bodies({key: shaped(value) for key, value in equation.params.items()}, retraced)
+        with equation.ctx.manager:
+            made = equation.primitive.bind(*given, **equation.primitive.get_bind_params(params))
+        outputs = made if equation.primitive.multiple_results else [made]
+        values.update(zip(equation.outvars, outputs, strict=True))
+    return [read(atom) for atom in jaxpr.outvars]

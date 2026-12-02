@@ -119,6 +119,26 @@ def written_attention(query, key, value):
 
 @pytest.mark.skipif(jax.default_backend() != "cpu", reason="WITHOUT_YNN is XLA:CPU's")
 @pytest.mark.usefixtures("switched")
+def test_a_library_arm_compiled_only_with_ynnpacks_fusions_switches_its_site_before_it_is_checked():
+    """A library arm (`truths_ahead.library_arm`, marked for a CPU) whose program XLA:CPU compiles only with
+    YNNPACK's fusions (jax.nn's XLA attention's backward over a single key) switches its site's arms onto
+    them before any draw (`_ynn_decided`, reported in `SWITCHED`), as the bare arm does, and its check reads
+    the executable it then runs, the fused one, which makes no call of the mark's and is refused for that
+    (`NotTheLibrary`; train 1472's review: the check hid the arm's pairing and lowered the variant XLA
+    refuses)."""
+    from check1_judge import SWITCHED
+    from truths_ahead import NotTheLibrary, library_arm
+
+    marked = library_arm(pulled_by_itself(xla_attention), "__a_library_call", platform="cpu")
+    with pytest.raises(NotTheLibrary):
+        assert_as_exact(marked, pulled_by_itself(written_attention), one_key_draw,
+                        "a library arm over one key", seeds=16)
+    assert [entry["label"] for entry in SWITCHED] == ["a library arm over one key"]
+    SWITCHED.clear()
+
+
+@pytest.mark.skipif(jax.default_backend() != "cpu", reason="WITHOUT_YNN is XLA:CPU's")
+@pytest.mark.usefixtures("switched")
 def test_a_check_whose_program_xla_cpu_compiles_only_with_ynnpacks_fusions_runs_both_arms_with_them(
         tmp_path, monkeypatch):
     """XLA:CPU refuses jax.nn's XLA attention's backward over a single key without YNNPACK's fusions, at
@@ -319,6 +339,47 @@ def test_a_row_both_arms_hold_exactly_is_not_carried_and_the_site_judges_as_befo
     for rows, mine, theirs in (seed[0] for seed in draws.zero_rows):
         assert not np.any((mine == 0) & (theirs == 0)) and not np.isin(np.arange(4), rows).any()
     assert_as_exact(jnp.matmul, jnp.matmul, zeroed_draw, "rows held exactly", seeds=8)
+
+
+def test_check_1_reads_a_discrete_leaf_in_its_own_representation():
+    """A discrete leaf's errors are taken before the gate's float64 (row 13543): an int64 count of 2^53 the
+    truth and the reference hold, which Dew's arm holds as 2^53 + 1 (float64 rounds both to 2^53), fails
+    Dew's arm, where its own exact value passes; and the exact difference reaches the evidence, two leaves
+    one apart holding a squared error of one."""
+    from dew.parity import _error_rows
+
+    big = np.int64(2**53)
+    [(log_mse, *_)] = _error_rows([np.asarray([big + 1])], [np.asarray([big])], xp=np)
+    assert log_mse == 0.0
+    # The extremes apart by the whole range, never wrapped to a one-count error; signed against unsigned
+    # refused.
+    least, most = np.iinfo(np.int64).min, np.iinfo(np.int64).max
+    [(log_mse, *_)] = _error_rows([np.asarray([most])], [np.asarray([least])], xp=np)
+    assert np.isclose(log_mse, 2 * np.log(2.0**64))
+    with pytest.raises(ValueError):
+        _error_rows([np.asarray([1], np.uint64)], [np.asarray([1], np.int64)], xp=np)
+    # A boolean leaf against signed or unsigned 0/1 counts compares exactly.
+    for counts in (np.asarray([0, 1], np.int64), np.asarray([0, 1], np.uint8)):
+        [(log_mse, *_)] = _error_rows([np.asarray([False, True])], [counts], xp=np)
+        assert log_mse == -np.inf, counts.dtype
+    # Each example's evidence reads the same residual as the pooled (train 1349's review F6): one count apart
+    # past 2^53 is one, not the float64 zero.
+    from dew.parity import LOG_ZERO, example_mse, example_worst
+
+    held, true = np.asarray([[big + 1, big]]), np.asarray([[big, big]])
+    np.testing.assert_array_equal(example_mse(held, true), [0.5])
+    assert example_worst(held, true)[0] > LOG_ZERO
+
+    def counted(value):
+        return as_given(lambda seed: {"count": np.asarray([value], np.int64)})
+
+    def draw(seed):
+        return (np.float32(seed),)
+
+    assert_as_exact(counted(big), counted(big), draw, "an exact count", seeds=8, truth_fn=counted(big))
+    with pytest.raises(GateFailure):
+        assert_as_exact(counted(big + 1), counted(big), draw, "a count one off", seeds=8,
+                        truth_fn=counted(big))
 
 
 def test_check_1_refuses_a_draw_its_seed_does_not_fix_and_an_arm_of_more_than_its_inputs():
@@ -2008,7 +2069,8 @@ def test_a_tpu_twin_as_written_runs_on_its_host_only_where_the_tpu_lowers_no_tra
     """A TPU call's twin as written runs on the TPU, its own arithmetic (rows 12813-12841: on its host, IEEE
     fp32 against a TPU's default-precision products, it failed 29 float32 cells), and on the host only where
     the TPU's compile raises XLA's UNIMPLEMENTED status for an HLO transpose (`TPU_TRANSPOSE`, rows
-    12356-12361, 12118-12123, 12127); any other refusal is raised (`Written.ran_on`)."""
+    12356-12361, 12118-12123, 12127); any other refusal is raised (`Written.ran_on`). A NumPy operand or
+    option keys its call by its type, as a JAX array does (train 1285's v5e: a NumPy leaf was unhashable)."""
     from generation_support import on_a_v5e
 
     rows = jnp.ones((3,), jnp.float32)
@@ -2023,3 +2085,8 @@ def test_a_tpu_twin_as_written_runs_on_its_host_only_where_the_tpu_lowers_no_tra
         with pytest.raises(jax.errors.JaxRuntimeError) as raised:
             _OnATpu(other).ran_on(rows)
         assert raised.value is other
+        # A NumPy operand and a NumPy scalar option, keyed by their types as JAX's arrays are: one compile.
+        twin = _OnATpu(None)
+        assert twin(np.ones((3,), np.float32), scale=np.float32(2)) == "the TPU's"
+        assert twin(np.zeros((3,), np.float32), scale=np.float32(3)) == "the TPU's"
+        assert len(twin._compiled) == 1

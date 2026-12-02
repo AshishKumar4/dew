@@ -4,14 +4,16 @@ kernels' names, which a tile's producer registers are kept by. Light at import: 
 type (a selector's launch, `grouped_matmul`) reads no toolkit module until a tile is made."""
 
 import dataclasses
-import math
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 from jax import numpy as jnp
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import base, resources, stores
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates import mosaic
 
 GMM = "dew_gmm"
 """The name of a product's kernel (`gmm`), its producer's registers `Tiles.producers`' by it."""
@@ -38,7 +40,7 @@ class Tiles:
     a multiprocessor runs at once (`programs`, at most its family's, `mosaic.Family.programs`), each in its
     share of the multiprocessor's shared memory (`resources.program_shared`); and the slices a kernel
     gradient's contraction splits into (`splits`, `tgmm`: each group's rows in that many runs of whole steps,
-    each run's fp32 partial summed after), where its output tiles underfill a wave (`pricing.split_count`);
+    each run's fp32 partial summed after), where its output tiles underfill a wave (`pricing.best_splits`);
     and whether a dense product runs swapped (`swapped`, CUTLASS's and cuBLAS's swap of A and B): its matrix
     the MMA's rows and the call's rows its columns, `block_m` then the matrix's and `block_n` the call's
     rows, where those are fewer than a role's (`grouped_matmul.MosaicGmm.derived`); and whether its two
@@ -141,35 +143,33 @@ class Tiles:
             raise ValueError(f"{self}: {refusal}")
         return self.staging
 
-    def staging_refusal(self, dtypes, family) -> str | None:
+    def staging_refusal(self, dtypes, family, *, first: int | None = 0, extent: int | None = None
+                        ) -> str | None:
         """Why the output staging this tile states (`staging`) holds no chunk of the call's outputs of
         `dtypes` (or `stores.Output`s, a packed one's chunk its own, `stores.staging_refusal`'s `packed`) on
         `family` (its issuer as the tile specializes it), None where it does or states none: a
-        chunk slices its accumulator at whole fragments (`ACCUMULATOR_COLUMNS`) and whole atoms of the issuer
-        (`mosaic.Issuer.atom_columns`: two row warps of mma.sync tile 16 columns), and divides the tile and
+        chunk slices its accumulator in whole slices of the issuer's (`mosaic.Issuer.sliced_columns`: two row
+        warps of mma.sync tile 16 columns), and divides the tile and
         the issuer's pieces in whole TMA rows of each dtype (`stores.staging_refusal`, the one owner of
-        those)."""
-        if self.staging is None:
+        those), stored from `first` (None: a group's row, known only as it runs), into an output of `extent`
+        rows where known (a stated chunk of one column of a transposed output, `stores.into_next_column`,
+        row 14312)."""
+        if self.staging is None and first is not None:
             return None
-        unit = math.lcm(ACCUMULATOR_COLUMNS, family.atom_columns)
-        if self.staging[0] % unit:
+        unit = family.sliced_columns
+        if self.staging is not None and self.staging[0] % unit:
             return f"a stated chunk of {self.staging[0]} columns slices the accumulator's {unit}-column atoms"
         columns, piece = self.issued(family)
         forms = [each for each in dtypes if isinstance(each, (stores.Output, tuple))]
         if not forms:
-            return stores.staging_refusal(columns, dtypes, self.staging, piece=piece)
+            return stores.staging_refusal(columns, dtypes, self.staging, piece=piece, first=first)
         # Each output on its own, a packed one's chunk its own (`stores.Output.of` of a `(shape, dtype)`).
         outputs = [stores.Output.of(each) if isinstance(each, (stores.Output, tuple))
                    else stores.Output.of(((0, columns), each)) for each in dtypes]
         return next((refusal for output in outputs if (refusal := stores.staging_refusal(
             columns, (output.dtype,), self.staging, piece=piece,
-            packed=(output,) if output.divisor > 1 or output.transposed else ())) is not None), None)
-
-
-ACCUMULATOR_COLUMNS = 8
-"""The columns an MMA accumulator's register fragment holds together (mma.sync's n8, a warpgroup MMA's
-8-column tiles): a staged chunk slices the accumulator at whole fragments, so an fp32 chunk of 4 columns,
-whole TMA stores, is still none (`Tiles.staging_refusal`)."""
+            packed=(output,) if output.divisor > 1 or output.transposed else (), first=first,
+            extent=extent)) is not None), None)
 
 
 CONSUMERS = 2
@@ -184,7 +184,6 @@ class TilesTemplate(base.Template[Tiles]):
     TPU budget gating, and eligibility with explicit `target` threading."""
 
     name: ClassVar[str] = "mosaic"
-    GENERATES: ClassVar[bool] = True
     ROWS: ClassVar[tuple[str, ...]] = ("x",)
 
     def _operand_dtype(self, ba):
@@ -195,6 +194,29 @@ class TilesTemplate(base.Template[Tiles]):
 
     def candidate(self, ba, config: Tiles, target) -> bool:
         raise NotImplementedError
+
+    def _plain_family(self, ba, config: Tiles, target, blocks) -> "mosaic.Family | None":
+        """The family a one-pass tile of a plain GEMM-family launch (`MosaicSyrk`, `MosaicLinearCE`) runs on,
+        where it admits `config`: not refused on `target` (`report.refused`), its named bundle among the
+        target's for the operand dtype, within its family's cluster and pair rule (`mosaic_gpu.pair_takes`),
+        unsplit, no ping-pong or swap, a pair's product never interpreted, and its stream blocks
+        (`blocks(family)`) granular (`pricing.granular_tile`); None elsewhere."""
+        from dew.nn.kernels.templates import bundles, report
+
+        from . import mosaic_gpu, pricing
+
+        dtype = self._operand_dtype(ba)
+        if report.refused(self, ba, config, target):
+            return None
+        groups = bundles.groups(target.generation, dtype, stated=True, tpu=generation.tpu(target))
+        family = next((each for group in groups for each in group if each.name == config.family), None)
+        if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
+                or config.splits != 1 or config.pingpong or config.swapped
+                or (family.pairs_product and ba.arguments["interpret"])):
+            return None
+        granular = pricing.granular_tile(family, config, dtype, target=target,
+                                         stream_blocks=lambda: blocks(family))
+        return family if granular else None
 
     def launch_of(self, ba, config: Tiles, target=None) -> resources.Launch:
         raise NotImplementedError

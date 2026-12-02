@@ -27,7 +27,19 @@ def mixed_admission(decoder: CausalTransformer) -> str | None:
     if decoder.engram is not None:
         return ("an n-gram reads the tokens before each in its row, which the mixed call's row of every "
                 "slot's tokens holds apart")
-    return _layer(decoder, lambda mixer, context: mixer.mixed_refusal(context))
+    return _convolved(decoder, "a short convolution's history is its row's, which the mixed call's row "
+                               "of every slot's tokens holds apart") or _layer(
+        decoder, lambda mixer, context: mixer.mixed_refusal(context))
+
+
+def _convolved(decoder: CausalTransformer, why: str) -> str | None:
+    """"layer i: `why`" for the first layer whose kind convolves its mixer's or its feed-forward's output
+    (`LayerKind.mixer_conv`, `LayerKind.feedforward_conv`), or None."""
+    for index, kind in enumerate(decoder.per_layer_types):
+        held = decoder.kind_of(kind)
+        if held.mixer_conv is not None or held.feedforward_conv is not None:
+            return f"layer {index}: {why}"
+    return None
 
 
 def generation(decoder: CausalTransformer) -> str | None:
@@ -52,9 +64,9 @@ def split_prefill(decoder: CausalTransformer) -> str | None:
         return (f'LongRoPE crossing position {position} rebuilds a request\'s cache from its whole '
                 'prompt; serve it with whole-prompt dense admission')
     loop = decoder.loop
-    first, end = (0, decoder.num_layers) if loop is None or loop.layers is None else loop.layers
+    blocks = ((0, decoder.num_layers),) if loop is None else loop.schedule(decoder.num_layers)
     rewritten = any((decoder.kind_of(kind).mixer or decoder.layer_mixer).keeps_cache
-                    for kind in decoder.per_layer_types[first:end])
+                    for first, end in blocks for kind in decoder.per_layer_types[first:end])
     if loop is not None and loop.shared_cache and loop.steps > 1 and rewritten:
         return ("a loop's shared cache holds only the last pass's keys of the tokens before a "
                 "call, where the whole prompt's prefill reads each pass's own; keep a cache a "
@@ -91,7 +103,8 @@ def forked(decoder: CausalTransformer, train: bool = False, *, joint: bool = Fal
         return "dropout draws each row's masks apart, which a shared prefix draws once"
     if decoder.mixture is not None and (refusal := decoder.mixture.fork_refusal()) is not None:
         return refusal
-    return _layer(decoder, lambda mixer, _: mixer.fork_refusal())
+    return _convolved(decoder, "a short convolution reads each document's own inputs, none of a fork's "
+                               "parent's") or _layer(decoder, lambda mixer, _: mixer.fork_refusal())
 
 
 def prefix_sharing(decoder: CausalTransformer, train: bool = False) -> str | None:

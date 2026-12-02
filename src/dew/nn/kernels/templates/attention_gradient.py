@@ -16,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.algebra import rewritten
-from dew.nn.kernels.templates.attention import Kind, differentiable, floating_params
+from dew.nn.kernels.templates.attention import TILED, Kind, differentiable, floating_params
 from dew.nn.kernels.templates.attention_algebra import (
     PLAIN,
     WEIGHT_SHIFT,
@@ -113,7 +113,7 @@ def pulled(cotangents, slopes, seen, kinds: tuple[Kind, ...],
     pieces = []
     for slope, kind in zip(slopes[1:], kinds, strict=True):
         entries = where_seen(seen, cotangents * slope, 0.0)
-        pieces.append(entries if kind == Kind.TILE else sums[kind](entries) if kind in sums else None)
+        pieces.append(entries if kind in TILED else sums[kind](entries) if kind in sums else None)
     return logits, tuple(pieces)
 
 
@@ -239,8 +239,8 @@ def off_anchor_delta(state: OffAnchor, anchor_value: jax.Array, dout: jax.Array,
 def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, total: jax.Array,
                 state_total: jax.Array, anchor_value: jax.Array, dout: jax.Array,
                 key_index: jax.Array, shift: jax.Array, *,
-                rows: Callable[[jax.Array, jax.Array], jax.Array], dropped: float = 1.0, power: float = 1.0
-                ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                rows: Callable[[jax.Array, jax.Array], jax.Array], dropped: float = 1.0, power: float = 1.0,
+                together: bool = False) -> tuple[jax.Array, jax.Array, jax.Array]:
     """`off_anchor_delta` from a training forward's split sums (`training_step`), the backward's first
     pass taken by the forward: `B` with the initial state's share inside it, the other keys' weights'
     sum, the anchor's own weight, the denominator `total` and the initial state's own `state_total`, all
@@ -257,7 +257,11 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
     chosen alike at any scale; a normalized row's sums (an output's) took it already. Taken
     with each weight over the total, sums near fp32's largest times 4/3 overflowed where D is finite (row
     8652). Each row's product with dO is `rows`' (`off_anchor_delta`'s), of the sums as dO reads them
-    (`read`)."""
+    (`read`). With `together` (XLA's glue around a launch, whose `rows` takes any rows first), the three
+    numerators that read `B` are one product over a stack of them, each row's its own over its last axis as
+    apart, so XLA's one reduction reads `B` once: three products each reading it, XLA priced recomputing `B`
+    over its total in each at no gain and left it apart, 537 MB written and read again a d256 GH200 step
+    (~295 us, M-NA-67, row 5272); a kernel's body takes them apart."""
     multiplier = np.float32(dropped)
     over = jnp.where(normalized_rows(shift), 1.0, inverse(power2(total, -shift)))
     # The state's weight in one division: past 2^126 a total's inverse is subnormal, which flushes to 0,
@@ -280,12 +284,18 @@ def split_delta(others: jax.Array, own: jax.Array, others_total: jax.Array, tota
             lhs = jnp.where(small, anchor_value * scale, anchor_value)
             rhs = jnp.where(small, cotangent, cotangent * scale)
             anchor = rows(read(lhs, rhs), rhs)
-        others_dot = rows(read(others, cotangent), cotangent)
-        about_zero_combined = rows(read(split_output(others, own_held, anchor_value), cotangent), cotangent)
+        terms = (others, split_output(others, own_held, anchor_value),
+                 others - expand(others_held, anchor_value) * anchor_value)
+        if together:
+            numerators = jnp.stack(terms, axis=-2)
+            stacked = jnp.broadcast_to(cotangent[..., None, :], numerators.shape)
+            others_dot, about_zero_combined, off_anchor_combined = jnp.moveaxis(
+                rows(read(numerators, stacked), stacked), -1, 0)
+        else:
+            others_dot, about_zero_combined, off_anchor_combined = (
+                rows(read(term, cotangent), cotangent) for term in terms)
         about_zero = jnp.where(finite(about_zero_combined), about_zero_combined,
                                others_dot + (own * over) * anchor)
-        off_anchor_combined = rows(
-            read(others - expand(others_held, anchor_value) * anchor_value, cotangent), cotangent)
         off_anchor = jnp.where(finite(off_anchor_combined), off_anchor_combined,
                                others_dot - (others_total * over) * anchor)
         return anchor, off_anchor - state_weight * anchor, about_zero
@@ -463,6 +473,12 @@ def dq_issued(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, s
             (before * over, weights_parts(coefficients * expand(over, coefficients), dtype, rows)))
 
 
+def dq_denominator(prior: jax.Array, state_total: jax.Array, key_mass: jax.Array):
+    """The step's denominator and ratio to the forward's, also the fast dQ-only finish."""
+    total = jnp.where(prior != prior, prior, state_total + key_mass)
+    return total, jnp.where(total > 0, prior / jnp.where(total > 0, total, 1.0), 0.0)
+
+
 def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax.Array,
               shares: tuple[jax.Array, jax.Array], peak: jax.Array, anchor: jax.Array, delta: jax.Array, *,
               accurate: bool):
@@ -476,9 +492,10 @@ def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax
     takes must be the one whose cotangents do, not the first pass's; the fast form leaves dQ at the first
     pass's (`dq_issued`). Returns dQ, the refined `D - c` rounded and what its rounding lost (`two_sum`: a
     refinement below the rounded D's ulp, which an initial state's maximum's gradient reads, row 6302), the
-    denominator, the keys' share of the weights, and the hook gradients."""
-    total = state_total + sums.mass
-    ratio = jnp.where(total > 0, prior / jnp.where(total > 0, total, 1.0), 0.0)
+    denominator, the keys' share of the weights, and the hook gradients; a row the forward read NaN for its
+    lack of mass (its `prior` NaN, `algebra.nan_massless`) keeps its NaN denominator, which the dK/dV launch's
+    weights take."""
+    total, ratio = dq_denominator(prior, state_total, sums.mass)
     over = inverse(total)
     mass, residual = sums.mass * over, sums.residual * ratio
     refined = refinement(residual, mass, peak0, shares, peak, total, anchor, delta)

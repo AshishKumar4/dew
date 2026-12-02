@@ -13,6 +13,7 @@ per-share state and refuse changed topology before a reader opens.
 
 from __future__ import annotations
 
+import abc
 import base64
 import bisect
 import contextlib
@@ -29,7 +30,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, runtime_checkable
 
 import grain.python as pygrain
 import jax
@@ -327,10 +328,10 @@ def grain_kill_seconds() -> float:
 
 WORKER_BUFFER = 1
 """The batches each worker process reads ahead where none is asked for (`Loading`, `Pipeline.workers`):
-Grain's own (`per_worker_buffer_size`). Two read no faster on a CPU and hold a second batch in each worker
-(row 2508: two workers over a record step of a few milliseconds, eight draws each, two against one at
-1.03 times the samples a second, 0.66 to 1.35, with the consumer waiting on none; 0.98 times with it
-taking 5 ms a batch; 1.00 times at 20 ms)."""
+Grain's own (`per_worker_buffer_size`). Row 2508 resolved no benefit from two on the workload it timed, two
+workers over a record step of a few milliseconds, eight draws each: two against one at 1.03 times the
+samples a second, 0.66 to 1.35, with the consumer waiting on none; 0.98 times with it taking 5 ms a batch;
+1.00 times at 20 ms. Automatic loading may hold more for bursty batches (`Loading.resolved`)."""
 
 
 WORKER_PROCESS_BYTES = 219 * 2**20
@@ -375,22 +376,20 @@ class Host:
         return worker_start_seconds() if self.worker_start is None else self.worker_start
 
     @classmethod
-    def current(cls, cgroup: Path | None = None, root: Path = cgroups.ROOT) -> Host:
-        """This process's host, read through `cgroup`, its own cgroup (v2) directory, which
-        /proc/self/cgroup names under `root` by default, and every ancestor of it up to `root`:
-        a container's limit on a parent binds an unlimited child, so each level's CPU quota and
-        the memory its limit leaves bound the host's. Under a memory limit the page cache the
-        kernel reclaims first (`inactive_file`) is room, as the kubelet counts a container's
-        working set: a run that has read its corpus once holds it in cache, charged to its
-        cgroup, and counting that as taken left room for no worker beside it."""
+    def current(cls, root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP) -> Host:
+        """This process's host, read through the cgroups `membership` (/proc/self/cgroup) names it in under
+        `root`, its own and every ancestor of it: a container's limit on a parent binds an unlimited child,
+        so each level's CPU quota and the memory its limit leaves (`cgroups.memory_limits`, v2's and v1's)
+        bound the host's. Under a memory limit the page cache the kernel reclaims first (`inactive_file`) is
+        room, as the kubelet counts a container's working set: a run that has read its corpus once holds it
+        in cache, charged to its cgroup, and counting that as taken left room for no worker beside it. A
+        level whose charge cannot be read (`cgroups.memory_held`) is bounded by its limit alone."""
         import psutil
 
-        group = cgroups.own(root) if cgroup is None else cgroup
+        group = cgroups.own(root, membership)
         cpus, memory = cgroups.usable_cpus(group, root), psutil.virtual_memory().available
-        for level in cgroups.levels(group, root):
-            limit, held = cgroups.memory(level), cgroups.memory_held(level)
-            if limit is not None and held is not None:
-                memory = min(memory, max(0, limit - held))
+        for level, limit in cgroups.memory_limits(root, membership):
+            memory = min(memory, max(0, limit - (cgroups.memory_held(level) or 0)))
         return cls(cpus, memory)
 
 
@@ -475,20 +474,21 @@ class Loading:
     host: Host | None = None
     """The host automatic workers are sized for (`resolved`): this process's (`Host.current`) where None,
     or another's, its CPUs, memory and a worker's start as it states them."""
-    sized: Sized | None = dataclasses.field(default=None, compare=False)
-    """What automatic loading measured as it sized these settings (`resolved`), which `Loader.explain`
-    names; None where nothing sized them."""
     warn_over: float = 0.01
     """The share of a corpus's attempted records it may reject before the read warns, once (data.md, the
     counts): a streamed read's counter (`dew.data.mixing.Accepted`) and a memory read's preparation
     (`dew.data.mixing.warn_rejections`) alike. A filter that drops more than one record in a hundred is
     worth a look; a read that expects to drop more states its own."""
+    sized: Sized | None = dataclasses.field(default=None, compare=False, kw_only=True)
+    """What automatic loading measured as it sized these settings (`resolved`), which `Loader.explain`
+    names; None where nothing sized them. Keyword-only and last: no setting a caller passes in order."""
 
     def resolved(self, records: pygrain.IterDataset, *, reads: int, batches: int | None = None) -> Loading:
         """These settings with automatic workers and read buffer sized for `host` (this process's
-        by default) from its CPUs and its memory together. The sizing is static: it reads the batches'
-        bytes, the CPUs and the memory once, as a read opens, and measures no throughput, so it never
-        changes the count as the read runs. Grain 0.2.18, which Dew pins, has no autotuning that
+        by default) from its CPUs and its memory together. At startup it times a bounded sample of
+        batches (their mean and slowest, the first left out where it can be) beside the batches' bytes
+        and the host's CPU and memory budgets, and sizes the workers and the read-ahead from them; the
+        settings do not change as the read runs. Grain 0.2.18, which Dew pins, has no autotuning that
         measures: its `autotune` and `AutotuneParameter` raise NotImplementedError. Its static pick
         (`pick_performance_config`) sizes workers from memory alone, `ram_budget_mb` over one batch's
         bytes, capped at `multiprocessing.cpu_count()`, the machine's CPUs, where a container or a
@@ -531,8 +531,13 @@ class Loading:
         start), so the read is sized for the step it can least wait on."""
         if self.workers != "auto":
             return self
+        host = Host.current() if self.host is None else self.host
+        cpus = self._worker_cpus(host)
         reading, sampled, seconds = iter(records), [], []
-        for _ in range(SAMPLED_BATCHES):
+        # One batch where no measure would size a worker (a run of no stated length, no CPU a worker may
+        # take): its bytes size the read-ahead alone, the rest's times sizing nothing (row 13540: nine
+        # decoded at startup and made again).
+        for _ in range(1 if batches is None or not cpus else SAMPLED_BATCHES):
             began = time.perf_counter()
             batch = next(reading, None)
             if batch is None:
@@ -544,13 +549,9 @@ class Loading:
         # Their mean, which a step making several batches at once is paid in, as the run pays it.
         python = statistics.fmean(seconds[1:] or seconds)
         slowest = max(seconds[1:] or seconds)
-        host = Host.current() if self.host is None else self.host
         batch = max(1, sum(batch_bytes(value) for value in sampled) // len(sampled))
         read = max(1, batch // reads)
         budget = host.memory // 2 if self.ram_budget_mb is None else self.ram_budget_mb * 2**20
-        cpus = host.cpus if host.cpus > 1 else 0
-        if self.max_workers is not None:
-            cpus = min(cpus, self.max_workers)
         read_buffer = min(self.read_buffer, budget // read)
         ahead = WORKER_BUFFER if self.worker_buffer is None else self.worker_buffer
         held = WORKER_PROCESS_BYTES + ahead * batch + read_buffer * read
@@ -574,6 +575,12 @@ class Loading:
                       budget=budget, batches=batches)
         return dataclasses.replace(self, workers=workers, read_buffer=read_buffer, worker_buffer=ahead,
                                    sized=sized)
+
+    def _worker_cpus(self, host: Host) -> int:
+        """The CPUs workers may take of `host`: none of one CPU, where a worker adds a process and no
+        parallelism, at most `max_workers`."""
+        cpus = host.cpus if host.cpus > 1 else 0
+        return cpus if self.max_workers is None else min(cpus, self.max_workers)
 
     def unsized(self) -> Loading:
         """This loading for a read automatic loading sizes nothing for, a pass that is no run's training
@@ -916,12 +923,13 @@ class Loader:
     """How its training read reads, as its compile chose and sized it (`explain`); None for data handed as it
     is read."""
 
-    def explain(self) -> str:
+    def explain(self, partition: DataPartition | None = None) -> str:
         """The training read as its compile lowered and sized it, a line a fact: its batch, its read and who
-        chose it, the workers and buffers it reads in and what automatic loading measured to size them, a
-        faster read its sources could take, and its plan's order, steps, derived facts and caches. It
-        renders what the compile recorded and reads nothing."""
-        return explained(self)
+        chose it, the workers and buffers it reads in, each corpus's as a reader of `partition`'s share builds
+        them (one share's where None, said so), and what automatic loading measured to size them, a faster
+        read its sources could take, and its plan's order, steps, derived facts and caches. It renders what
+        the compile recorded and reads nothing."""
+        return explained(self, partition)
 
     @property
     def each_token_batch(self) -> tuple[int | None, ...]:
@@ -1019,6 +1027,31 @@ class Checkpointable(Protocol):
     def get_state(self) -> Position: ...
 
     def set_state(self, state: Position) -> None: ...
+
+
+class Cursored(abc.ABC):
+    """A Dew stream whose place after a batch is typed (`cursor`), taken by a prefetch after every batch and
+    encoded where a checkpoint stores it (`dew._position.stored`; encoded every batch, 0.4 of a read's 1 ms):
+    its `get_state` that encoding, unless a subclass's own writes another (`typed`)."""
+
+    @abc.abstractmethod
+    def cursor(self) -> _position.Cursor:
+        """Where the stream stands after its last batch, typed."""
+
+    def get_state(self) -> bytes:
+        return _position.encoded(self.cursor())
+
+
+def typed(stream: Checkpointable | GlobalReader | None) -> TypeGuard[Cursored]:
+    """Whether `stream`'s position is its cursor's encoding (`Cursored`), so its cursor stands for it."""
+    return isinstance(stream, Cursored) and type(stream).get_state is Cursored.get_state
+
+
+def _place(stream: Checkpointable | GlobalReader) -> _position.Global:
+    """The global place `stream` stands at: its cursor where it stands for it (`typed`), else its state's."""
+    if typed(stream) and isinstance(place := stream.cursor(), _position.Global):
+        return place
+    return _position.read(_global_position(stream.get_state()))
 
 
 def restore_parent(parent: pygrain.DatasetIterator, state: Mapping[str, object], key: str,
@@ -1399,7 +1432,7 @@ def stacked(rows: Sequence[Batch], stack: Callable[[Sequence[Batch]], Batch]) ->
         ) from failed
 
 
-class GlobalStream:
+class GlobalStream(Cursored):
     """Reads a training stream whose saved position is one global record count.
 
     The stream is an endless shuffled order over the whole corpus, and each
@@ -1449,6 +1482,7 @@ class GlobalStream:
         self._reads: pygrain.DatasetIterator[Batch] | None = None
         self._loading = loading
         self._plan = plan
+        self._plan_record = plan.record()  # Made once, every place's (`cursor`), which none changes.
         self._resume: DataResume = resume
         self.manifest_changes: tuple[str, ...] = ()
         self.stop_seconds = loading.stop_seconds
@@ -1467,14 +1501,9 @@ class GlobalStream:
             self._published(self._reads.get_state())
         return batch
 
-    def get_state(self) -> bytes:
-        return _position.encode(
-            _position.Global(
-                records=self._records,
-                order=self._order,
-                plan=self._plan.record(),
-            )
-        )
+    def cursor(self) -> _position.Global:
+        return _position.Global(records=self._records, order=self._order, plan=self._plan_record)
+
 
     @property
     def records(self) -> int:
@@ -1598,7 +1627,7 @@ def phase_at(ends: Sequence[int | None], at: int) -> int:
     return next((index for index, end in enumerate(ends) if end is None or at < end), len(ends))
 
 
-class PhasedStream:
+class PhasedStream(Cursored):
     """Reads one global order per phase, switching at step boundaries.
 
     Each phase opens a `GlobalReader`, such as a compiled global order, and
@@ -1726,7 +1755,8 @@ class PhasedStream:
             )
         return {**batch, PHASE: Phase(phase)}
 
-    def get_state(self) -> bytes:
+
+    def cursor(self) -> _position.Global:
         # The phase of the last record read: at a boundary nothing of the next
         # phase is read yet, so the finished one is still current and a
         # resume may change what follows it or extend it. A phase the token
@@ -1736,21 +1766,16 @@ class PhasedStream:
             phase = phase_at(self._ends, self._records)
         else:
             phase = phase_at(self._ends, self._records - 1) if self._records else 0
-        plans = [
-            _position.read(_global_position(self._stream(index).get_state())).plan
-            for index in range(phase + 1)
-        ]
+        plans = [_place(self._stream(index)).plan for index in range(phase + 1)]
         completed = tuple((self._stream(index).order, self._start(index + 1)) for index in range(phase))
-        return _position.encode(
-            _position.Global(
-                records=self._records,
-                order=self._stream(phase).order,
-                completed=completed,
-                plan={"phases": plans} if any(plan is not None for plan in plans) else None,
-                tokens=() if self._tokens is None else tuple(int(end) for end in self._tokens[:phase]
-                                                             if end is not None),
-                origin=self._shift(phase),
-            )
+        return _position.Global(
+            records=self._records,
+            order=self._stream(phase).order,
+            completed=completed,
+            plan={"phases": plans} if any(plan is not None for plan in plans) else None,
+            tokens=() if self._tokens is None else tuple(int(end) for end in self._tokens[:phase]
+                                                         if end is not None),
+            origin=self._shift(phase),
         )
 
     def set_state(self, state: bytes) -> None:
@@ -2243,7 +2268,7 @@ def _joined(kept: Batch, new: Batch) -> Batch:
     return jax.tree.map(join, kept, new, is_leaf=lambda column: isinstance(column, list))
 
 
-class RampedStream(Forwarding):
+class RampedStream(Forwarding, Cursored):
     """Grows a training stream's step over the run's first records.
 
     It wraps a stream whose position is a global record count (a
@@ -2357,17 +2382,16 @@ class RampedStream(Forwarding):
             raise TypeError(f"an elastic read's position is bytes, not {type(state).__name__}")
         return state
 
-    def get_state(self) -> bytes:
+    get_state = Cursored.get_state  # Its cursor's, not `Forwarding`'s source's.
+
+    def cursor(self) -> _position.Cursor:
         if self._elastic:
             if self._mark is None or not self._held or not rows_of(self._held):
                 # Every record read is handed over: the read resumes where it stands.
-                return _position.encode_ramped(_position.Ramped(self._elastic_state(), self._skip,
-                                                                self._records))
-            return _position.encode_ramped(_position.Ramped(self._mark, self._records - self._marked,
-                                                            self._records))
-        place = _position.read(_global_position(self._source.get_state()))
+                return _position.Ramped(self._elastic_state(), self._skip, self._records)
+            return _position.Ramped(self._mark, self._records - self._marked, self._records)
         # The source's own count lags the ramp's where a restart opened it at its start (`origin`).
-        return _position.encode(dataclasses.replace(place, records=self._records, origin=self._origin))
+        return dataclasses.replace(_place(self._source), records=self._records, origin=self._origin)
 
     def set_state(self, state: bytes) -> None:
         self._held, self._mark = None, None

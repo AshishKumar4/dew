@@ -650,9 +650,16 @@ class SafetensorsReload:
 
         Every process of a pool calls it.
         """
+        from dew.interop.releases import pooled_destination
+
         published = _published(self.source, variables, jnp.dtype(self.dtype))
-        with reading_home("weight export", writes=jax.process_index() == 0):
-            agreed("weight export", lambda: published.save(self.directory))
+        publishes = jax.process_index() == 0
+        # The pool's other processes read every tensor as the publisher does and write their small files to a
+        # directory discarded, so none touches the live one the engine reads, every step of it agreed
+        # (`pooled_destination`, as a saved run's export is).
+        with (reading_home("weight export", writes=publishes),
+              pooled_destination(self.directory, publishes=publishes) as destination):
+            agreed("weight export", lambda: published.save(destination))
 
     def __call__(self, variables: Variables, version: int) -> None:
         self.write(variables)

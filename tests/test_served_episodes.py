@@ -19,6 +19,7 @@ from dew.inference.serving import PagedKV
 from dew.inference.tasks import TextGeneration
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import ModelInputs, pad_token_rows
+from dew.nn.kernels import generation
 from dew.nn.kv_cache import KVCache
 from dew.objectives.rl import EpisodeCollector
 from dew.objectives.rl.episodes import EpisodeStatus, Observation
@@ -64,15 +65,17 @@ def conversations(identity):
     yield Conversation()
 
 
-def collector(model, variables, sampling, **changes) -> EpisodeCollector:
-    return EpisodeCollector(TextGeneration(model, variables), conversations, lambda episode: 1.0, PROMPT,
+def collector(model, variables, sampling, *, n: int = 1, **changes) -> EpisodeCollector:
+    """A collector of `conversations` over `model`'s policy drawing `n` continuations a prompt."""
+    return EpisodeCollector(TextGeneration(model, variables, n=n), conversations, lambda episode: 1.0, PROMPT,
                             RESPONSE, TURNS, sampling=sampling, **changes)
 
 
-def collected(collector: EpisodeCollector, variables, key: int = 23) -> dict[str, np.ndarray]:
-    """One cohort of `GROUPS` episodes of one task: every turn's context (right-padded with -1), action
-    (padded with -1) and both likelihoods, by episode and turn."""
-    snapshot = Snapshot(variables, 0, 0, jax.random.key(key))
+def collected(collector: EpisodeCollector, variables, key: int = 23, updates: int = 0
+              ) -> dict[str, np.ndarray]:
+    """One cohort of `GROUPS` episodes of one task, its snapshot after `updates` updates: every turn's
+    context (right-padded with -1), action (padded with -1) and both likelihoods, by episode and turn."""
+    snapshot = Snapshot(variables, updates, updates, jax.random.key(key))
     episodes = collector.episodes(snapshot, [Task("31")], GROUPS)
     shape = (len(episodes) * TURNS, RESPONSE)
     held = {"tokens": np.full(shape, -1, np.int32), "raw": np.zeros(shape, np.float64),
@@ -125,8 +128,14 @@ def scored(model, sampling: Sampling):
     return score
 
 
-@pytest.mark.parametrize("kind", sorted(MODELS))
-@pytest.mark.parametrize("sampling", [GREEDY, SAMPLED], ids=["greedy", "sampled"])
+# The slow greedy hybrid's draws run as armada's map tasks: it took 137 s whole in train 1246's CI and 135 s
+# cold in main 2f6b65a64's durations record (row 12407).
+@pytest.mark.parametrize(("kind", "sampling"), [
+    pytest.param("attention", GREEDY, id="greedy-attention"),
+    pytest.param("hybrid", GREEDY, id="greedy-hybrid",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=16)),
+    pytest.param("attention", SAMPLED, id="sampled-attention"),
+    pytest.param("hybrid", SAMPLED, id="sampled-hybrid")])
 def test_a_served_cohort_draws_what_its_policy_draws_whole(kind, sampling):
     """A cohort of conversations served over a paged cache, each turn's context continuing its row's last
     (the server reading that history's pages, and an attention-and-delta-net hybrid its recurrent state,
@@ -134,7 +143,8 @@ def test_a_served_cohort_draws_what_its_policy_draws_whole(kind, sampling):
     action token for token on every draw check 1 takes, greedy and sampled alike (the key stream folded
     by the global row, however a prompt was split), and the likelihoods it draws them with on par with
     the whole policy's, by check 1 against the actions teacher-forced in the float64 twin, over drawn
-    weights."""
+    weights. The contexts and actions are check 1's leaves too, their truth the whole policy's: a served
+    draw that differs by one token is infinitely further from it than the whole one, which is it."""
     model = MODELS[kind]()
     initialized = jax.jit(model.init)
 
@@ -145,15 +155,18 @@ def test_a_served_cohort_draws_what_its_policy_draws_whole(kind, sampling):
     whole = collector(model, draw(0)[0], sampling)
     names = ("raw", "behavior") if sampling.temperature else ("raw",)
     truth_score = scored(float64_twin(model), sampling)
-    # Each arm's contexts and actions by the bytes of the weights it drew them over: the draws check 1 takes.
-    discrete: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {"served": {}, "whole": {}}
+    # The whole arm's contexts and actions by the bytes of the weights it drew them over, which its truth
+    # teacher-forces.
+    drawn_whole: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
-    def likelihoods(arm, name):
+    def likelihoods(arm, kept=None):
         @as_given
         def run(variables):
             drawn = collected(arm, variables)
-            discrete[name][digest(variables)] = (drawn["contexts"], drawn["tokens"])
-            return {held: drawn[held] for held in names}
+            if kept is not None:
+                kept[digest(variables)] = (drawn["contexts"], drawn["tokens"])
+            return {**{held: drawn[held] for held in names}, "contexts": drawn["contexts"],
+                    "tokens": drawn["tokens"]}
         return run
 
     @as_given
@@ -162,22 +175,17 @@ def test_a_served_cohort_draws_what_its_policy_draws_whole(kind, sampling):
         # the gate widened (float32's exactly), or drawn as its arm draws them, in float32 outside the
         # truth's x64 (row 12407: under x64 the collection compiled and ran each draw a second time).
         narrow = jax.tree.map(lambda leaf: np.asarray(leaf, np.float32), variables)
-        drawn = discrete["whole"].get(digest(narrow))
+        drawn = drawn_whole.get(digest(narrow))
         if drawn is None:
             with jax.enable_x64(new_val=False):
                 collection = collected(whole, narrow)
             drawn = (collection["contexts"], collection["tokens"])
         with jax.enable_x64(new_val=True):
             wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
-            return truth_score(wide, *drawn)
+            return {**truth_score(wide, *drawn), "contexts": drawn[0], "tokens": drawn[1]}
 
-    assert_as_exact(likelihoods(served, "served"), likelihoods(whole, "whole"), draw,
-                    f"served {kind} episodes", seeds=SEEDS, truth_fn=truth)
-    # Every draw the served arm took, the whole one took too.
-    assert discrete["served"].keys() <= discrete["whole"].keys() and len(discrete["served"]) >= SEEDS
-    for key, (contexts, tokens) in discrete["served"].items():
-        np.testing.assert_array_equal(contexts, discrete["whole"][key][0])
-        np.testing.assert_array_equal(tokens, discrete["whole"][key][1])
+    assert_as_exact(likelihoods(served), likelihoods(whole, drawn_whole), draw, f"served {kind} episodes",
+                    seeds=SEEDS, truth_fn=truth)
 
 
 PAGE = 2
@@ -233,15 +241,24 @@ def test_an_episode_schedulers_cohort_draws_what_its_policy_draws_whole(kind, se
             np.testing.assert_array_equal(scheduled[name], whole[name], err_msg=f"seed {seed}: {name}")
 
 
-@pytest.mark.parametrize(("max_seq_len", "n", "paged"), [(64, 1, True), (48, 1, False), (64, 2, False)],
-                         ids=["no pages declared", "too short for a page", "two samples a prompt"])
+# A turn's row at the measured crossover (`serving.SHARED_PAGES_FROM`, 2048) in whole pages of 64, its
+# prompt allowed to fill it; one of PROMPT tokens, below it.
+CROSSING = 2048 - RESPONSE
+
+
+@pytest.mark.parametrize(("max_seq_len", "prompt", "n", "paged"),
+                         [(2048 + 64, CROSSING, 1, True), (64, PROMPT, 1, False), (48, PROMPT, 1, False),
+                          (2048 + 64, CROSSING, 2, False)],
+                         ids=["no pages declared", "below the crossover", "too short for a page",
+                              "two samples a prompt"])
 def test_an_episode_schedulers_cohort_over_a_model_declaring_no_pages_is_served_where_pages_share(
-        max_seq_len, n, paged):
+        max_seq_len, prompt, n, paged):
     """An episode scheduler over a policy whose model declares no pages serves its cohort over pages of 64
     where a server over them shares its turns' histories (`served_layout`'s 'shared'): a model whose
-    max_seq_len holds a turn's row in whole pages; one too short to (a row of 36 slots past 48's whole
-    pages of 64) and a policy drawing two samples a prompt draw it whole. Either way its cohort is what the
-    policy collects prefilling every turn whole (row 7947)."""
+    max_seq_len holds a turn's row of at least the measured crossover's slots (`SHARED_PAGES_FROM`, row
+    7420) in whole pages; a row below it (pages lost there: M-IG-11), one too short for whole pages (a row
+    of 36 slots past 48's whole pages of 64) and a policy drawing two samples a prompt draw it whole.
+    Either way its cohort is what the policy collects prefilling every turn whole (row 7947)."""
     from dew.objectives.rl import GRPOObjective
     from dew.objectives.rl.scheduler import RolloutScheduler
 
@@ -250,14 +267,14 @@ def test_an_episode_schedulers_cohort_over_a_model_declaring_no_pages_is_served_
     policy = TextGeneration(model, variables, n=n)
     collector_ = RolloutScheduler.episodes(
         policy, conversations, lambda episode: 1.0, objective=GRPOObjective(model, seq_len=PROMPT + RESPONSE),
-        max_prompt_tokens=PROMPT, max_new_tokens=RESPONSE, max_turns=TURNS, sampling=SAMPLED
+        max_prompt_tokens=prompt, max_new_tokens=RESPONSE, max_turns=TURNS, sampling=SAMPLED
     ).acquisition.collector
     assert isinstance(collector_, EpisodeCollector)
     cache = collector_.cache
     assert (cache.layout.page_size if cache is not None and cache.layout is not None else None) == (
         64 if paged else None)
     if n == 1:
-        whole = EpisodeCollector(policy, conversations, lambda episode: 1.0, PROMPT, RESPONSE, TURNS,
+        whole = EpisodeCollector(policy, conversations, lambda episode: 1.0, prompt, RESPONSE, TURNS,
                                  sampling=SAMPLED)
         scheduled, drawn = collected(collector_, variables), collected(whole, variables)
         for name in ("contexts", "tokens"):
@@ -331,3 +348,111 @@ def test_a_served_cohort_after_an_update_draws_what_the_updated_policy_draws():
     theirs = collected(collector(model, stepped, SAMPLED), stepped)
     np.testing.assert_array_equal(ours["contexts"], theirs["contexts"])
     np.testing.assert_array_equal(ours["tokens"], theirs["tokens"])
+
+
+def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_path):
+    """A collector's served cohorts (`EpisodeCollector.cache`) share one server: made for the first, each
+    later cohort's snapshot reloaded into it (`Server.reload`), and its cache, states and copy of the weights
+    released when a cohort's collection returns (`Server.release`), which admits nothing until reloaded: a
+    later cohort draws what a fresh collector's own server draws over the same snapshot, every action and
+    likelihood (row 14230: a server made a cohort was most of a served cohort's host time), each later
+    cohort at a run's progress an update past the one before (row 14638: the progress a cohort draws at is
+    a reload's to hand the server). A cohort whose keys another PRNG draws, traced under other kernel choices
+    (its stack run a layer at a time) or compiled with other XLA options is served by a server made for it,
+    as a fresh collector's is, each changed alone from the server held before it (train 1531's review: a
+    server made under other trace states or options was reused)."""
+    from contextlib import ExitStack
+
+    from dew.nn.kernels.options import compiled_with
+
+    model = attention_model()
+    first, second = (nn.unbox(jax.jit(model.init)(jax.random.key(seed), jnp.ones((1, 2), jnp.int32)))
+                     for seed in (0, 1))
+    served = collector(model, first, GREEDY, cache=PagedKV(page_size=2))
+    collected(served, first)
+    server = served.served.server
+    assert server is not None and server.released
+    with pytest.raises(ValueError):
+        server.submit([1, 2], 1, key=0)
+    # Each cohort's context changes one state more than the one before it.
+    changes = {"the same trace states": (),
+               "another PRNG": (lambda: jax.default_prng_impl("rbg"),),
+               "a stack a layer at a time": (lambda: generation.chosen(layer_scan="plain"),),
+               "other XLA options": (lambda: compiled_with({"xla_dump_to": str(tmp_path)}),)}
+    entered: tuple = ()
+    for updates, (label, change) in enumerate(changes.items(), start=1):
+        entered += change
+        held = served.served.server
+        with ExitStack() as stack:
+            for context in entered:
+                stack.enter_context(context())
+            again = collected(served, second, updates=updates)
+            fresh = collected(collector(model, second, GREEDY, cache=PagedKV(page_size=2)), second,
+                              updates=updates)
+        assert served.served.server.released
+        assert (served.served.server is held) == (label == "the same trace states"), label
+        for name, expected in fresh.items():
+            np.testing.assert_array_equal(again[name], expected, err_msg=f"{label} {name}")
+
+
+@pytest.mark.parametrize("bound", ["another model", "other numerics", "other kernel pins",
+                                   "the same arrays split for training", "the run's end"])
+def test_a_cohort_whose_policy_binds_its_snapshot_otherwise_is_served_as_it_is_bound(bound):
+    """A policy whose `bind` hands a cohort's snapshot to another model over a tree of the same shapes (its
+    logits scaled otherwise), to the same model under other numerics or kernel pins (`InItsForm`), or at the
+    run's end in place of the run's progress the collection hands it, is served as it is bound, by a server
+    made for it, as a fresh collector's policy bound so draws, every action and likelihood: the server a
+    cohort before was made for the policy before, which a reload of the weights alone keeps, and a reload
+    refuses another kind of progress (train 1536's review, F2; train 1539's, F1: a bind changing only
+    numerics or pins reused it; row 14638: one changing the progress's kind was reloaded, and refused); and
+    a snapshot handed as the same arrays split for training, which a server serves where they lie, by a
+    server of its own, not the one that stacked a tree of them (Sol's second review of row 14338's head)."""
+    from dew.batch import freeze
+    from dew.nn.precision import Numerics
+    from dew.nn.progress import END
+
+    model = attention_model()
+    changed = {"another model": {"model": replace(model, logits_scaling=2.0)},
+               "other numerics": {"precision": Numerics(forms="accurate")},
+               "other kernel pins": {"kernels": (("layer_scan", "plain"),)},
+               "the same arrays split for training": {},
+               "the run's end": {"progress": END}}[bound]
+    split = bound == "the same arrays split for training"
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    rebinding = {"on": False}
+
+    class Rebinding(TextGeneration):
+        def bind(self, variables, progress=None):
+            if rebinding["on"] and split:
+                variables = freeze(variables, lambda path: not any(key.startswith("layers_") for key in path))
+            held = super().bind(variables, progress)
+            return replace(held, **changed) if rebinding["on"] else held
+
+    served = EpisodeCollector(Rebinding(model, variables), conversations, lambda episode: 1.0, PROMPT,
+                              RESPONSE, TURNS, sampling=GREEDY, cache=PagedKV(page_size=2))
+    collected(served, variables)
+    held = served.served.server
+    rebinding["on"] = True
+    again = collected(served, variables)
+    assert served.served.server is not held
+    # A fresh collector's policy bound as the served one is now.
+    bound_so = EpisodeCollector(Rebinding(model, variables), conversations, lambda episode: 1.0, PROMPT,
+                                RESPONSE, TURNS, sampling=GREEDY, cache=PagedKV(page_size=2))
+    fresh = collected(bound_so, variables)
+    for name, expected in fresh.items():
+        np.testing.assert_array_equal(again[name], expected, err_msg=name)
+
+
+@pytest.mark.distributed
+def test_a_cohort_one_process_refuses_is_refused_on_every_process_before_any_serves(tmp_path):
+    """A served cohort over two processes whose first process's policy draws two continuations a prompt,
+    which a served cohort refuses, and the other's one: both raise at the cohort's one agreed round, the
+    first its refusal and the other its peer's, where the first refused alone and the other waited at the
+    agreement for it (train 1531's review)."""
+    from pathlib import Path
+
+    from process_support import run_pool
+
+    worker = Path(__file__).with_name("serving_worker.py")
+    reports = run_pool("pooled_cohort_refusal", tmp_path / "pool", 2, script=worker, devices=1, timeout=180)
+    assert [report["raised"] for report in reports] == ["TypeError", "PeerFailure"]

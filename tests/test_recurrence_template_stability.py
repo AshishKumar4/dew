@@ -33,7 +33,6 @@ import numpy as np
 import pytest
 from fla_sites import FAINT_CROSS, FLOOR_GATES, LEAVES, the_template_is_as_exact_as_fla
 from generation_support import COMPILES_ON_CPU
-from map_judge import sharded
 from reference_error import FEWEST_SEEDS, assert_as_exact, widened, with_gradients
 from test_recurrence_chunk import against_the_portable_math, chunk_on, oracle, token_by_token
 from test_recurrence_mosaic import NARROW, REFUSED, refuses_its_gradient, taken, template_call
@@ -42,6 +41,7 @@ from test_recurrence_stability import (
     REGIMES,
     SEEDS,
     SITES,
+    bf16,
     bounded,
     cotangents,
     restarting,
@@ -80,27 +80,22 @@ INTERPRETED = ('aligned keys', 'decays near zero')
 inverse's fp16 doubling (aligned keys, the write gate near one) and its pairs' clip (`algebra.between`'s
 and `algebra.decay`'s, zero from a wholes' difference of -127) over chunks spanning tens of e-folds."""
 
-
-def bf16(operands: Chunk, hooks) -> Chunk:
-    """`operands` as a 16-bit call under `hooks` takes them: its queries, keys and values in bf16, its write
-    gate in bf16 with the delta rule (as fla's layer holds it) and fp32 without (Mamba-2's step, which the
-    template takes unrounded), its log decay and memory fp32."""
-    names = ('query', 'key', 'value', 'beta') if hooks.delta else ('query', 'key', 'value')
-    return dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
-                                            for name in names})
-
-
 FINITE_SEEDS = 2
 """The first draws a site holds finite wherever the float64 truth is (`assert_finite`), before its check 1."""
 
 
+@functools.cache
+def _jitted(fn):
+    return jax.jit(fn)
+
+
 def assert_finite(fn, truth, operands, regime: str) -> None:
-    """`fn`'s leaves finite wherever the float64 truth's are, on `operands`, each jitted: one compile every
-    draw shares where its caller passes the same function (a fresh closure a draw compiled again, a seed's
-    interpreted template gradient about half of Kimi's floor cell's 143 s, train 1211's CI, row 12151)."""
-    mine = jax.tree.leaves(jax.jit(fn)(*operands))
+    """`fn`'s leaves finite wherever the float64 truth's are, on `operands`, each jitted once by function
+    (`_jitted`, so draws passing the same function share one compile instead of recompiling every draw, row
+    12151)."""
+    mine = jax.tree.leaves((fn if hasattr(fn, 'lower') else _jitted(fn))(*operands))
     with jax.enable_x64(new_val=True):
-        exact = jax.tree.leaves(jax.jit(truth)(*widened(operands)))
+        exact = jax.tree.leaves((truth if hasattr(truth, 'lower') else _jitted(truth))(*widened(operands)))
     for ours, theirs in zip(mine, exact, strict=True):
         finite = np.isfinite(np.asarray(theirs))
         assert np.all(np.isfinite(np.asarray(ours, np.float64))[finite]), (
@@ -193,9 +188,9 @@ def _arms(name: str, regime: str, product: str, forms: str) -> tuple:
 
 def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, product, forms):
     """Each form's 16-bit forward through the template, or its forward and gradient, under `forms`
-    (`forms_of`), finite wherever the float64 recurrence's are on the regime's first draws, and on par with
-    its reference arm's from float64 over the site's declared seeds (check 1); a form or gradient it refuses
-    is checked refused and skipped."""
+    (`forms_of`), finite and on par with its reference arm's from float64 over every declared seed (check 1,
+    which refuses any non-finite leaf on every draw using the prepared executables); a form or gradient it
+    refuses is checked refused and skipped."""
     hooks = SITES[name]
     if product == 'forward':
         seeds = SEEDS[name, regime]
@@ -227,20 +222,11 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
         # 12254).
         label = f'the template, {name} under {regime}, its {product}'
         label = label if forms is None else f'{label} ({forms} forms)'
-        # The finite draws and the distance against the portable math run the case's programs outside its
-        # sites: a GPU tier's prepare, whose device runs none, reaches its sites past them, its run checking
-        # them.
+        # Check 1 (`assert_as_exact` and `the_template_is_as_exact_as_fla`) refuses any non-finite leaf on
+        # every draw using the prepared executables; a duplicate `assert_finite` pre-pass outside check 1
+        # compiled unprepared on held GPUs (480 s on A100, 562 s on H100). The distance against the portable
+        # math runs outside its sites, skipped during a GPU tier's prepare.
         preparing = tier_wire.preparing()
-
-        def finite(start: int, stop: int) -> None:
-            for seed in range(start, stop):
-                assert_finite(dew, truth, draws(seed), regime)
-
-        # Its first draws held finite once a site: by the map task that draws them, the judge pooling its
-        # word (`sharded`), where every map task and the judge held them again, each a compile and two runs
-        # of every case's arms, Kimi delta attention's about 8 s a run interpreted (row 5906).
-        if not preparing:
-            sharded(f'{label}, finite', finite, FINITE_SEEDS, upto=FINITE_SEEDS)
         if fla_recorded(hooks):
             the_template_is_as_exact_as_fla(mosaic, f"stability/{name}/{regime}/{product}",
                                             ('out', 'final') if product == 'forward' else LEAVES, label)
@@ -345,7 +331,7 @@ interpreted, and their gradients everywhere, which the GPU tier runs whole (test
 SHARDED_ORDINARY = (('vector delta', 'resets on chunk edges'), ('vector delta', 'the decay bound'),
                     ('rated', 'resets on chunk edges'), ('gated', 'resets on chunk edges'),
                     ('scalar delta', 'resets on chunk edges'), ('gated', 'saturated gates'),
-                    ('gated', 'spread gates'))
+                    ('gated', 'spread gates'), ('vector delta', 'saturated gates'))
 """The ordinary regimes' cases past a task whole, each a check-1 site of its own recorded seeds over map
 tasks: Kimi delta attention's 32 seeds of 23 interpreted chunks (its 18 documents laid apart) at 10 s a draw
 (16 before its unit queries' recording, M-JS-233), and its 64 seeds under the decay bound at 2.2 s (179 and
@@ -354,8 +340,9 @@ edges, each of its forms (121 s whole under the accurate ones, train 861's CI); 
 there (130 to 143 s whole, tests/test_durations.json at dc7ebf822, row 10861); the gated delta net with a
 decay a head, its 32 draws there (125 s whole, train 1196's CI, row 11974); the gated delta net's 128
 under saturated gates and under spread gates, the accurate forms' (186 and 141 s whole, main's
-tests/test_durations.json at fc1a40b63, row 12442). Their marks are literal parameters (`pytest.param`), as
-the plan reads a site's from the source."""
+tests/test_durations.json at fc1a40b63, row 12442); and Kimi delta attention's 32 recorded seeds under
+saturated gates (its fla recording's, `the_template_is_as_exact_as_fla`; 131 s whole, train 1286's CI, row
+12969). Their marks are literal parameters (`pytest.param`), as the plan reads a site's from the source."""
 
 
 @pytest.mark.parametrize(('name', 'regime', 'forms'), [
@@ -376,7 +363,9 @@ the plan reads a site's from the source."""
     pytest.param('gated', 'saturated gates', 'accurate', id='gated-saturated_gates-accurate',
                  marks=pytest.mark.check1_shards(seeds=128, per_task=32)),
     pytest.param('gated', 'spread gates', 'accurate', id='gated-spread_gates-accurate',
-                 marks=pytest.mark.check1_shards(seeds=128, per_task=32))])
+                 marks=pytest.mark.check1_shards(seeds=128, per_task=32)),
+    pytest.param('vector delta', 'saturated gates', None, id='vector_delta-saturated_gates',
+                 marks=pytest.mark.check1_shards(seeds=32, per_task=8))])
 def test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted(name, regime, forms):
     """`test_each_form_the_template_takes_stays_finite_and_on_par_interpreted` under the regimes of a draw's
     own tokens (`ORDINARY`): the CPU twin of each form's forward cell of the GPU tier's, each case a test of

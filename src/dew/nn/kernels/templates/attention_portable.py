@@ -16,12 +16,14 @@ from dew.nn.kernels.templates import (
     attention_gradient as gradient,
     attention_program,
     axes,
+    band,
 )
 from dew.nn.kernels.templates.attention import (
     ACCURATE,
     DKV_GRADS,
     DQ_GRADS,
     NATURAL,
+    TILED,
     BlockMap,
     Dropout,
     Gradients,
@@ -30,43 +32,63 @@ from dew.nn.kernels.templates.attention import (
     Kind,
     PaddedCall,
     Split,
+    band_origins_of,
     block_map,
     by_power,
     gradients,
     interpreted_dot,
     interpreted_rows,
     key_tiles,
+    kinds_of,
     padded_call,
     prescaled,
     prologues_taken,
     ranges_walk,
     shared_place,
     sums_units,
+    walked_initial,
     within,
 )
 from dew.nn.precision import power2
 
 
-def _tile_param(value: jax.Array, kind: Kind, row, head, rows: jax.Array, keys: jax.Array):
+def _tile_param(value: jax.Array, kind: Kind, row, head, rows: jax.Array, keys: jax.Array,
+                origins: jax.Array | None = None):
     """A score hook parameter's values for a tile of query rows `rows` and keys `keys` (index arrays) of
-    batch row `row` and query head `head`, as `kind` lays them out (`Kind.axes`): a head's scalar, else the
-    tile's `[block_q, block_k]` entries, a singleton along an axis it does not vary on."""
+    batch row `row` and query head `head`, as `kind` lays them out (its `Kind`): a head's scalar, else the
+    tile's `[block_q, block_k]` entries, a singleton along an axis it does not vary on; a band's at each
+    key's column from its query's origin (`origins`, its QUERY side after it), zeros past its band."""
     if kind is Kind.OUTPUT:
         raise ValueError("an output hook's parameter has no score tile")
+    # A band's origins' row the program's own (its values' and its origins' rows each shared apart).
+    origin_row = None if origins is None else shared_place(origins.shape, row, 0)[0]
     if kind is not Kind.HEAD:
         row, head = shared_place(value.shape, row, head)
+    if kind is Kind.BAND:
+        assert origins is not None and origin_row is not None, "a band is read by its origins, after it"
+        return band.band_read(value[row, head, rows], origins[origin_row, 0, rows], keys)
     places = {"batch": row, "heads": head, "queries": rows[:, None], "keys": keys[None, :]}
-    return value[axes.named(kind.axes, places)]
+    return value[axes.named(kind, places)]
+
+
+def _tile_params(params: tuple, kinds: tuple[Kind, ...], row, head, rows: jax.Array,
+                 keys: jax.Array) -> tuple:
+    """Each score hook parameter's values for a tile (`_tile_param`), a band's read by its origins, the
+    side after it (`band_origins_of`)."""
+    pairs = band_origins_of(kinds)
+    return tuple(_tile_param(param, kind, row, head, rows, keys,
+                             params[pairs[index]] if index in pairs else None)
+                 for index, (param, kind) in enumerate(zip(params, kinds, strict=True)))
 
 
 def _output_param(value: jax.Array, kind: Kind, row, head, rows: jax.Array):
     """An output hook parameter's values for query rows `rows` of batch row `row` and query head `head`, as
-    `kind` lays them out (`Kind.axes`): a head's scalar, else the output tile's `[block_q, Dv]` entries, a
+    `kind` lays them out (its `Kind`): a head's scalar, else the output tile's `[block_q, Dv]` entries, a
     query's a singleton along the width."""
-    if "keys" in kind.axes:
+    if "keys" in kind:
         raise ValueError("an output hook's parameter has no key axis")
-    queries = rows if "width" in kind.axes else rows[:, None]
-    return value[axes.placed(kind.axes, {"batch": row, "heads": head, "queries": queries})]
+    queries = rows if "width" in kind else rows[:, None]
+    return value[axes.placed(kind, {"batch": row, "heads": head, "queries": queries})]
 
 
 def _identity(step: jax.Array) -> jax.Array:
@@ -115,8 +137,7 @@ def forward(spec: algebra.Forward, query: jax.Array, key: jax.Array, value: jax.
             coords = algebra.Coords(q_pos, columns[None, :],
                                     None if spans is None else algebra.intervals(*spans),
                                     None if row_ids is None else (row_ids[0], row_ids[1][columns]), draw)
-            params = tuple(_tile_param(param, kind, row, head, rows, columns)
-                           for param, kind in zip(score_params, score_kinds, strict=True))
+            params = _tile_params(score_params, score_kinds, row, head, rows, columns)
             k_tile = jax.lax.dynamic_slice_in_dim(key[row, :, kv_head], j * block_k, block_k)
             v_tile = jax.lax.dynamic_slice_in_dim(value[row, :, kv_head], j * block_k, block_k)
             return algebra.Keys(coords, algebra.modify(form, interpreted_dot(q, k_tile.T), coords, params),
@@ -224,14 +245,14 @@ def xla_mainloop(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Arr
     # (`algebra.Forward.headroom`, `algebra.SCALED_WALK`), and the fold guards its logits' reach
     # (`algebra.walked`).
     headroom = hooks.rounds is None and algebra.headroom(value.dtype)
-    spec = algebra.Forward(spans.form, spans.keys, call.query_ids is not None, scale, hooks.score_mod,
+    spec = algebra.Forward(spans.form, spans.keys, call.query_ids is not None, scale, hooks.score.fn,
                            natural, headroom, hooks.initial is not None,
                            compensated=algebra.compensates(value.dtype), prescale=power, rounds=hooks.rounds,
                            dropped=1.0 if hooks.drop is None else hooks.drop.bound,
                            units=sums_units(hooks.drop, headroom=headroom,
                                                     initial=hooks.initial is not None),
                            largest=algebra.largest_of(value.dtype, hooks),
-                           narrowed=algebra.narrowed_of(query.dtype))
+                           narrowed=algebra.narrowed_of(query.dtype), excluded=spans.excluded)
     # A quantized call's weights round at each row's maximum, which its training walk finds first
     # (`attention_program.walk`), its residuals let go where the call keeps none.
     if not residuals and hooks.rounds is None:
@@ -265,16 +286,15 @@ def padded_walk(spec: algebra.Forward, call: PaddedCall, hooks: Hooks, *, block_
     and, with `residuals`, the maxima, denominators, anchor keys and split sums at the padded shapes (else
     None)."""
     initial = None
-    if hooks.initial is not None:
-        state = hooks.initial
+    if (state := walked_initial(hooks.initial)) is not None:
         widened = ((0, 0),) * 3 + ((0, call.value.shape[-1] - state.acc.shape[-1]),)
         initial = (call.rows(state.m, algebra.LEAST), call.rows(state.total),
                    jnp.pad(call.rows(state.acc), widened))
     return forward(
         spec, call.query, call.key, call.value, call.start, call.end, call.query_ids, call.key_ids,
-        call.score_params, tuple(param.kind for param in hooks.score_params), call.output_params,
-        tuple(param.kind for param in hooks.output_params), initial, block_q=block_q, block_k=block_k,
-        output_mod=hooks.output_mod, residuals=residuals, drop=hooks.drop)
+        call.score_params, kinds_of(hooks.score.sides), call.output_params,
+        kinds_of(hooks.output.sides), initial, block_q=block_q, block_k=block_k,
+        output_mod=hooks.output.fn, residuals=residuals, drop=hooks.drop)
 
 
 def _seen(spans: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None], row, rows: jax.Array,
@@ -327,8 +347,7 @@ def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_
             # with their hook's slopes where asked.
             j = tile_of(step)
             columns = j * block_k + jnp.arange(block_k)
-            params = tuple(_tile_param(param, kind, row, head, rows, columns)
-                           for param, kind in zip(score_params, score_kinds, strict=True))
+            params = _tile_params(score_params, score_kinds, row, head, rows, columns)
             k_tile = jax.lax.dynamic_slice_in_dim(key[row, :, kv_head], j * block_k, block_k)
             v_tile = jax.lax.dynamic_slice_in_dim(value[row, :, kv_head], j * block_k, block_k)
             seen = _seen(spans, row, rows, columns)
@@ -440,8 +459,7 @@ def _query_tile(i, *, block_q: int, row, head, columns: jax.Array, k_tile: jax.A
     q = jax.lax.dynamic_slice_in_dim(query[row, :, head], i * block_q, block_q)
     do = jax.lax.dynamic_slice_in_dim(dout[row, :, head], i * block_q, block_q)
     seen = _seen(spans, row, rows, columns)
-    params = tuple(_tile_param(param, kind, row, head, rows, columns)
-                   for param, kind in zip(score_params, score_kinds, strict=True))
+    params = _tile_params(score_params, score_kinds, row, head, rows, columns)
     logits, slopes = gradient.tile_logits(score_mod, interpreted_dot(by_power(q, prescale), k_tile.T), seen,
                                           rows[:, None], columns[None, :], params, scale=factor, slopes=True)
     peak, total, anchor, delta = statistics
@@ -491,11 +509,11 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
             tiled = tuple(jax.lax.dynamic_update_slice_in_dim(entries, piece, i * block_q, axis=0)
                           for entries, piece in zip(tiled, (piece for kind, piece in zip(score_kinds, pieces,
                                                                                        strict=True)
-                                                            if kind == Kind.TILE), strict=True))
+                                                            if kind in TILED), strict=True))
             return (tiled, *(grad + piece if kind == Kind.KEY else grad
                              for grad, kind, piece in zip(grads, score_kinds, pieces, strict=True)))
 
-        tiled = tuple(jnp.zeros((queries, block_k), jnp.float32) for kind in score_kinds if kind == Kind.TILE)
+        tiled = tuple(jnp.zeros((queries, block_k), jnp.float32) for kind in score_kinds if kind in TILED)
         hooks = (tiled, *(jnp.zeros((block_k,) if kind == Kind.KEY else (), jnp.float32)
                           for kind in score_kinds))
         dk, dv, (tiled, *grads) = attention_program.dkv_sums(
@@ -507,9 +525,44 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
         return dk, dv, tuple(next(keyed) if kind == Kind.KEY else next(columns_of)
                              for kind in score_kinds if kind in DKV_GRADS)
 
-    dk, dv, written = jax.lax.map(program, jnp.arange(blocks * batch * heads))
-    return _dkv_laid_out(dk, dv, written, [kind for kind in score_kinds if kind in DKV_GRADS],
+    graded = [index for index, kind in enumerate(score_kinds) if kind in DKV_GRADS]
+    pairs = band_origins_of(score_kinds)
+    banded = {index: score_params[pairs[index]] for index in graded if score_kinds[index] is Kind.BAND}
+
+    def step(bands, index):
+        # A band's gradient added into its compact `[B, H, Qp, Kb]` as each program writes its piece: its
+        # rows' columns of the program's keys (`_band_added`), no `[B, H, Qp, Kp]` held (head review).
+        dk, dv, written = program(index)
+        j, rest = index // (batch * heads), index % (batch * heads)
+        held, kept = iter(bands), []
+        added = []
+        for place, grad in zip(graded, written, strict=True):
+            if place in banded:
+                added.append(_band_added(next(held), grad, banded[place], rest // heads, rest % heads,
+                                         j * block_k))
+            else:
+                kept.append(grad)
+        return tuple(added), (dk, dv, tuple(kept))
+
+    start = tuple(jnp.zeros((batch, heads, queries, score_params[index].shape[-1]), jnp.float32)
+                  for index in banded)
+    bands, (dk, dv, written) = jax.lax.scan(step, start, jnp.arange(blocks * batch * heads))
+    return _dkv_laid_out(dk, dv, written, [kind for kind in score_kinds if kind in DKV_GRADS], bands,
                          batch=batch, heads=heads, queries=queries, keys=keys, block_k=block_k)
+
+
+def _band_added(band: jax.Array, piece: jax.Array, origins: jax.Array, row, head, k_first) -> jax.Array:
+    """`band` `[B, H, Qp, Kb]` with a dK/dV program's piece of its gradient added, `piece` `[Qp, bk]` for
+    the keys from `k_first` of row `row` and head `head`: each query's entries at its keys' columns from its
+    origin (`origins`, its QUERY side's), none past its band."""
+    origin_row, _ = shared_place(origins.shape, row, 0)
+    origin = origins[origin_row, 0].astype(jnp.int32)
+    column = k_first - origin[:, None] + jnp.arange(piece.shape[1], dtype=jnp.int32)[None, :]
+    width = band.shape[-1]
+    inside = (column >= 0) & (column < width)
+    rows = jnp.arange(piece.shape[0])[:, None]
+    # Each entry within the band written once, by the one program of its key: set, those past it dropped.
+    return band.at[row, head, rows, jnp.where(inside, column, width)].set(piece, mode="drop")
 
 
 def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans, *, score_mod,
@@ -563,10 +616,12 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     return laid_out(dq), laid_out(dk), laid_out(dv)
 
 
-def _dkv_laid_out(dk, dv, written, kinds, *, batch: int, heads: int, queries: int, keys: int, block_k: int):
+def _dkv_laid_out(dk, dv, written, kinds, bands, *, batch: int, heads: int, queries: int, keys: int,
+                  block_k: int):
     """`_dkv_launch`'s programs' results laid out: dK, dV and the key parameters' gradients (`kinds`, each of
-    `written`'s) from `[blocks * batch * heads, bk, ...]` to `[B, Kp, H, ...]`, the tile parameters' from
-    `[blocks * batch * heads, Qp, bk]` to `[B, H, Qp, Kp]`."""
+    `written`'s but a band's) from `[blocks * batch * heads, bk, ...]` to `[B, Kp, H, ...]`, the tile
+    parameters' from `[blocks * batch * heads, Qp, bk]` to `[B, H, Qp, Kp]`, a band's its own (`bands`, in
+    turn, `[B, H, Qp, Kb]` as `_band_added` wrote it)."""
     blocks = keys // block_k
 
     def keyed(x):
@@ -577,8 +632,11 @@ def _dkv_laid_out(dk, dv, written, kinds, *, batch: int, heads: int, queries: in
         return jnp.moveaxis(x.reshape(blocks, batch, heads, queries, block_k), 0, 3).reshape(
             batch, heads, queries, keys)
 
-    return keyed(dk), keyed(dv), tuple(keyed(grad[..., None])[..., 0].swapaxes(1, 2) if kind == Kind.KEY
-                                       else tiles(grad) for grad, kind in zip(written, kinds, strict=True))
+    held, banded = iter(written), iter(bands)
+    return keyed(dk), keyed(dv), tuple(
+        next(banded) if kind is Kind.BAND
+        else keyed(next(held)[..., None])[..., 0].swapaxes(1, 2) if kind == Kind.KEY else tiles(next(held))
+        for kind in kinds)
 
 
 def _launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
@@ -637,14 +695,16 @@ def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, 
     # Its gradients the query's and key's under their prologues (`attention_route._pulled` takes them back).
     query, key, hooks = prologues_taken(query, key, hooks)
     if residuals is None:
-        plain = Hooks() if hooks is None else Hooks(hooks.score_mod, hooks.score_params, hooks.initial,
-                                                    drop=hooks.drop)
+        plain = Hooks() if hooks is None else Hooks(score=hooks.score, initial=hooks.initial, drop=hooks.drop)
         _, maxima, totals, anchors, sums = xla_mainloop(config, query, key, value, spans, plain, scale=scale,
                                                         residuals=True, natural=natural)
         residuals = maxima, totals, anchors, sums
     initial = hooks is not None and hooks.initial is not None
     if hooks is not None and hooks.drop is not None and not split:
         raise ValueError("the first-pass D (split=False) takes no probability dropout; the split sums do")
+    # A call whose row of no mass reads NaN (`KeySpans.excluded`) takes D from the split sums, whose forward
+    # denominator carries it: a first pass recomputes it 0.
+    split = split or not spans.excluded
     launch = functools.partial(_launch, block_q=block_q, block_k=block_k, split=split, natural=natural,
                                accurate=accurate, initial=initial, drop=None if hooks is None else hooks.drop)
     return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=pad, scale=scale,

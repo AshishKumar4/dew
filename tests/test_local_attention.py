@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from attention_oracle import attention_terms, kept
+from attention_oracle import kept, traced_attention_terms
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask as splash
 from model_support import attending, model_draw, stepped_outputs
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
@@ -253,6 +253,24 @@ def test_a_chosen_reference_kernel_runs_a_window_band_on_the_reference_path(monk
         jax.jit(lambda q, k, v: local_attention(q, k, v, window=8)).trace(query, key, value)
     ran = {route.kernel for route in found if route.choice == "attention"}
     assert ran == {"reference"}, ran
+
+
+@pytest.mark.parametrize("implementation", ["flash_inference", "cudnn_inference"])
+def test_a_split_kernel_named_takes_a_long_window_whole(implementation):
+    """A bf16 window of 64 over 512 tokens (past two spans) named onto a split kernel, FlashAttention's or
+    cuDNN's forward beside the template's training, on an H100: its arms both take the window as it is, so
+    the call runs whole, not banded under a mask, which the template's training refuses (`KernelRefused`,
+    its mask), the split kernel its one route."""
+
+    query = jax.ShapeDtypeStruct((1, 512, 4, 64), jnp.bfloat16)
+
+    def loss(q, k, v):
+        return jnp.sum(local_attention(q, k, v, window=64, implementation=implementation).astype(jnp.float32))
+
+    with generation.assumed("sm90"), generation.routes() as routes:
+        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), query, query, query)
+    kernels = {route.kernel for route in routes if route.choice is generation.Choice.ATTENTION}
+    assert kernels == {implementation}, kernels
 
 
 def test_memory_grows_with_the_window_not_the_square_of_the_sequence():
@@ -569,6 +587,7 @@ def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_op
     keep = kept(length, length, causal=True, sliding_window=window, segment_ids=segments)
 
     def terms(query, key, value, cotangent):
-        return tuple(attention_terms(query, key, value, cotangent, keep)[:4])
+        # A program (`traced_attention_terms`), which a GPU tier's prepare compiles ahead.
+        return tuple(traced_attention_terms(query, key, value, cotangent, keep)[:4])
 
     assert_as_exact(band("auto"), band("xla"), draw, "packed windowed band", seeds=FEWEST_SEEDS, terms=terms)

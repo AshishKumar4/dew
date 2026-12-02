@@ -18,6 +18,7 @@ from dew.nn.attention_masks import alibi_bias, alibi_slopes, chunk_mask, key_spa
 from dew.nn.documents import CrossDocuments, cross_document_mask, document_mask
 from dew.nn.inputs import counted_places
 from dew.nn.kernels.templates import attention as template
+from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import FP32_SUMS
 from dew.nn.visibility import windowed
 
@@ -371,11 +372,11 @@ def hooks_of(hooks: dict, queries: int) -> template.Hooks:
             s = s + params[0].astype(s.dtype) * k_pos.astype(s.dtype)
         return s
 
-    params = (template.Param(slopes, template.Kind.HEAD),) if hooks.get("alibi") else ()
+    params = (Side(slopes, template.Kind.HEAD),) if hooks.get("alibi") else ()
     initial = (template.sinks(jnp.asarray(SINKS, jnp.float32), ROWS, queries, 32)
                if hooks.get("sinks") else None)
     used = cap is not None or hooks.get("alibi")
-    return template.Hooks(score_mod if used else None, params, initial)
+    return template.Hooks(score=Hook(score_mod if used else None, params), initial=initial)
 
 
 ARITHMETIC = ("full", "causal-window", "causal-documents-window", "cross-causal-lengths-starts")
@@ -485,10 +486,10 @@ def test_every_parameter_layout_and_the_output_hook_are_on_par(case, dtype):
     def output_mod(o, g):
         return o * jax.nn.sigmoid(g.astype(o.dtype))
 
-    hooks = template.Hooks(score_mod, (template.Param(temperature, template.Kind.QUERY),
-                                       template.Param(key_bias, template.Kind.KEY),
-                                       template.Param(dense_bias, template.Kind.TILE)),
-                           None, output_mod, (template.Param(gate, template.Kind.OUTPUT),))
+    hooks = template.Hooks(score=Hook(score_mod, (Side(temperature, template.Kind.QUERY),
+                                                  Side(key_bias, template.Kind.KEY),
+                                                  Side(dense_bias, template.Kind.TILE))),
+                           output=Hook(output_mod, (Side(gate, template.Kind.OUTPUT),)))
 
     def ours(query, key, value):
         return template.reference(query, key, value, spans, hooks)
@@ -843,16 +844,16 @@ def test_hooks_are_a_pytree_whose_values_a_compiled_call_takes():
 
     compiled = jax.jit(attend)
     alibi = hooks_of(HOOKS["softcap-sinks-alibi"], queries)
-    steeper = template.Hooks(alibi.score_mod, (template.Param(2 * alibi.score_params[0].value,
-                                                              template.Kind.HEAD),),
-                             dataclasses.replace(alibi.initial, m=alibi.initial.m + 1))
+    steeper = template.Hooks(score=Hook(alibi.score.fn,
+                                        (Side(2 * alibi.score.sides[0].value, template.Kind.HEAD),)),
+                             initial=dataclasses.replace(alibi.initial, m=alibi.initial.m + 1))
     outputs = compiled(alibi), compiled(steeper)
     assert len(traces) == 1
     assert not np.array_equal(np.asarray(outputs[0]), np.asarray(outputs[1]))
     grads = jax.grad(lambda hooks: jnp.sum(attend(hooks)))(alibi)
     assert jax.tree.structure(grads) == jax.tree.structure(alibi)
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(grads))
-    assert np.abs(np.asarray(grads.score_params[0].value)).sum() > 0
+    assert np.abs(np.asarray(grads.score.sides[0].value)).sum() > 0
 
 
 def test_a_call_of_no_keys_reads_its_initial_state_or_zero():
@@ -1090,6 +1091,32 @@ def _state_mean(query, key, value, spans, m, total):
     acc = jnp.zeros((*m.shape, value.shape[-1]), value.dtype)
     hooks = template.Hooks(initial=template.Initial(m, total, acc, valueless=True))
     return template.reference(query, key, value, spans, hooks, scale=1.0)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_a_signed_attention_mean_rounds_only_the_weights_numerator_pull(dtype):
+    """A signed numerator beside a carried sum (-3/4) and mass (1/2). All reference arithmetic is
+    dyadic. The cotangent has bits beyond BF16; round only its pull through the values."""
+    logits = jnp.asarray([0., -np.log(2.)], jnp.float32).reshape(1, 1, 1, 2)
+    values = jnp.asarray([1., -2.], dtype).reshape(1, 2, 1, 1)
+    anchor = jnp.zeros((1, 1, 1), jnp.float32)
+    mass = jnp.full_like(anchor, 0.5)
+    carried = jnp.full((1, 1, 1, 1), -0.75, jnp.float32)
+
+    def law(scores, total, acc):
+        return template._scaled_mean(scores, values, anchor, total, acc)
+
+    out, pull = jax.vjp(jax.jit(law), logits, mass, carried)
+    upstream = 513 / 512
+    scores, total, acc = pull(jnp.full_like(out, upstream))
+    # Numerator N = -3/4, denominator D = 2. The denominator contributes -u*N/D² to each weight.
+    # u*V/D gives [513/1024, -513/512]; rounded to BF16 these are exactly [1/2, -1].
+    value_pull = np.array([0.5, -1.0]) * (1.0 if dtype == jnp.bfloat16 else upstream)
+    mass_pull = upstream * 3 / 16
+    np.testing.assert_array_equal(out, -3 / 8)
+    np.testing.assert_array_equal(scores.ravel(), (value_pull + mass_pull) * [1.0, 0.5])
+    np.testing.assert_array_equal(total, mass_pull)
+    np.testing.assert_array_equal(acc, upstream / 2)
 
 
 def test_the_references_mean_past_the_format_differentiates_beside_any_state():

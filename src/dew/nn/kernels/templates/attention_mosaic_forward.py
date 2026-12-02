@@ -53,19 +53,22 @@ from dew.nn.kernels.templates.attention import (
     KeySpans,
     Kind,
     PaddedCall,
-    Param,
     Split,
     anchor_multipliers,
     by_power,
     head_width,
     kept,
+    kept_dtype,
+    kept_value,
+    kind_of,
+    kinds_of,
     output_hooked,
     output_split,
-    padded_call,
     prescale,
     prologued,
     shared_place,
     sums_units,
+    walked_initial,
 )
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BlockPlan,
@@ -99,8 +102,11 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     issued_pairs,
     launch_scope,
     modelled,
+    output_program,
     output_stage_swizzle,
+    padding_for,
     param_types,
+    params_read,
     powered_in_kernel,
     query_swizzle,
     reducing,
@@ -119,7 +125,9 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     value_columns,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters
+from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.cost import estimate
+from dew.nn.kernels.templates.hooks import NO_HOOK, Side
 from dew.nn.kernels.templates.rings import Ref
 from dew.nn.precision import power2
 
@@ -313,10 +321,12 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
     elif not interpret or family.gathers_interpreted:
         streams = family.streams(blocks, stages, consumers, swizzles=swizzles, gathered=keyed)
     else:
-        # A copy a row of each swizzled tile's columns (`rings.Ring.parts`), where no lane-level copy runs.
-        unit = {name: swizzling.swizzle_columns(stored, swizzles.get(name, swizzling.SWIZZLE_BYTES))
-                for name in keyed}
-        copies = {name: blocks[name][0][0] * max(1, blocks[name][0][1] // unit[name]) for name in keyed}
+        # Each row's copies as `rings.Ring.parts` makes them where no lane-level copy runs, at the swizzle the
+        # slot is staged at (`rings.piece_copies`: none stated, layout inference's, one copy a row), so its
+        # load barrier takes the arrivals they make: counted at a 128-byte swizzle the slot was not staged
+        # at, a 128-wide step's barrier awaited 128 arrivals of its 64 rows' 64 copies forever (row 13656).
+        copies = {name: blocks[name][0][0] * rings.piece_copies(*blocks[name], swizzles.get(name), 1)
+                  for name in keyed}
         streams = family.streams(blocks, stages, consumers, swizzles=swizzles, copies=copies)
     return scoped, streams, after
 
@@ -345,16 +355,17 @@ def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                 masked: bool = False, **walk):
     """Return `(spec, launch, finished, in_place)` for an inference forward walk (`_inference_walk`), the one
     owner of the `in_place` rewalk rule shared by `_fwd` and `_main_launch` (row 10677)."""
-    if masked and hooks.output_mod is not None:
+    if masked and hooks.output.fn is not None:
         raise ValueError("a masked walk rewalks in place, which an output hook formed past its launch does "
                          "not take")
     # A family that takes no masked rewalk in place (`Issuer.rewalks`: tcgen05's rows) rewalks in the guard's
     # branch, its plain launch's maxima the guard's (`algebra.walked_launches`).
     family = bundle_of(walk["tiles"], query.dtype)
     # A value of the keys' columns rewalks in the guard's branch: its launch reads no value array in place.
-    in_place = rewalks_in_place(family, query, value, masked=masked,
-                                has_output_mod=hooks.output_mod is not None,
-                                in_key=bool(walk.get("in_key")))
+    mode = walk["tiles"].mode
+    in_place = (mode[1] if mode is not None else rewalks_in_place(
+        family, query, value, masked=masked, has_output_mod=hooks.output.fn is not None,
+        in_key=bool(walk.get("in_key"))))
     spec, launch, finished = _inference_walk(query, key, value, spans, hooks, masked=masked, flagged=in_place,
                                              **walk)
     return spec, launch, finished, in_place
@@ -507,7 +518,7 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     paged, sources, parts = walk.paged, walk.sources, walk.parts
     walks = None if flags is None else flags
     blocks = _column_blocks(v, hooked, at.columns)
-    plan = forward_block_plan(v.shape[-1], at.columns, out_dtype, has_output_mod=hooks.output_mod is not None,
+    plan = forward_block_plan(v.shape[-1], at.columns, out_dtype, has_output_mod=hooks.output.fn is not None,
                               training=False)
     split = plan.split
     # A scaled launch's keys' magnitudes the call's (`_largest`) but a cache walk's, which its value slots
@@ -550,6 +561,12 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     # (its last axis a slice's queries, which the guard's own rows and padding are positions along).
     maxima = status[0]
     return (out, *finished), maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
+
+
+def inference_query_block(tiles: Tiles) -> int:
+    """The queries an inference launch at `tiles` pads its call to whole multiples of (`padded_call`'s
+    `query_block`): its consumers' tiles, each slice's rows of a split launch (`SplitOutput`)."""
+    return tiles.consumers * tiles.block_q
 
 
 class SplitOutput(NamedTuple):
@@ -612,7 +629,7 @@ def _column_blocks(value: jax.Array, hooked: _Hooked, columns: int | None, *, wh
 
 def _unhooked(hooks: Hooks) -> Hooks:
     """`hooks` without the output hook, which a launch of a block of the value columns leaves to XLA."""
-    return dataclasses.replace(hooks, output_mod=None, output_params=())
+    return dataclasses.replace(hooks, output=NO_HOOK)
 
 
 def _output_whole(out: jax.Array, hooks: Hooks, hooked: _Hooked, dtype, hooked_blocks: bool) -> jax.Array:
@@ -636,10 +653,11 @@ def _form_tiles(spec: algebra.Forward, call, form: algebra.Forward, tiles: Tiles
 
 def _output_hooked(out: jax.Array, hooks: Hooks, hooked: _Hooked) -> jax.Array:
     """The normalized output `out` `[B, H, Qp, Dv]` fp32 under the output hook in XLA, its parameters as the
-    launches read them (`hooked`, padded to the call's blocks; `template.output_hooked`)."""
-    params = tuple(Param(array, param.kind) for array, param in zip(hooked.output, hooks.output_params,
-                                                                     strict=True))
-    return output_hooked(out, hooks.output_mod, params)
+    launches compute it on them (`hooked`, padded to the call's blocks, `kept_value`;
+    `template.output_hooked`)."""
+    params = tuple(Side(kept_value(array), param.axes)
+                   for array, param in zip(hooked.output, hooks.output.sides, strict=True))
+    return output_hooked(out, hooks.output.fn, params)
 
 
 def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
@@ -711,7 +729,7 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         out = algebra.output_of(dropped, divisor, guarded=form.guarded or hooks.initial is not None,
                                 held=form.largest)
         stored = dataclasses.replace(form, narrowed=algebra.narrowed_of(q.dtype), registered=False)
-        out = algebra.settled_store(stored, out, dropped, divisor, hooked=hooks.output_mod is not None)
+        out = algebra.settled_store(stored, out, dropped, divisor, hooked=hooks.output.fn is not None)
         out = _output_hooked(out, hooks, hooked)
         return (jnp.swapaxes(out, 1, 2).astype(q.dtype), rows[0], rows[1], anchors, split), status[0], None
 
@@ -755,22 +773,21 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     # subtracted fold's (a decode step's, its full call's rows packed too, `attention_decode.packed`) scales
     # its own raw products, its query taken by nothing (row 8981).
     unit = family.column_unit(query.dtype)
-    if hooks.query_mod is not None and query.shape[3] % unit:
+    if hooks.query.fn is not None and query.shape[3] % unit:
         # A query prologue over a width its swizzled rows pad (a norm over the zeros past it is another
         # norm): XLA's program before the launch takes it.
-        query = prologued(query, hooks.query_mod, hooks.query_params)
-        hooks = dataclasses.replace(hooks, query_mod=None, query_params=())
+        query = prologued(query, hooks.query.fn, hooks.query.sides)
+        hooks = dataclasses.replace(hooks, query=NO_HOOK)
     # The padded query stays unscaled until `_rewalked` decides per launch (plain or natural rewalk, which
     # may switch families) whether its consumers take the power in their stage (`powered_in_kernel`) or
     # XLA multiplies before the launch (row 5274).
-    call = padded_call(query, key, value, spans, hooks,
-                       _block(tiles), table, by_position=True,
-                       query_block=tiles.consumers * tiles.block_q if inference else None,
-                       widths=head_width)
+    call = padding_for(family)(query, key, value, spans, hooks, _block(tiles), table, by_position=True,
+                               query_block=inference_query_block(tiles) if inference else None,
+                               widths=head_width)
     weights = query.dtype if scales is not None else value.dtype
     spec, taken = folded_form(spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
-                              width=query.shape[3], scale=scale, natural=natural, score_mod=hooks.score_mod,
-                              subtracted=subtracted,
+                              width=query.shape[3], scale=scale, natural=natural, score_mod=hooks.score.fn,
+                              subtracted=subtracted, excluded=spans.excluded,
                               # A quantized model's codes and values, each at most 127, sum far within fp32.
                               headroom=scaled and hooks.rounds is None and algebra.headroom(weights),
                               initial=hooks.initial is not None,
@@ -788,7 +805,7 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         # As long as the call's padded keys (a paged call's slots), which every walk's tiles lie within.
         keys = (call.key.shape[1] if call.table is None or call.page is None
                 else call.table.shape[1] * call.page)
-        keys = max(keys, -(-scales[0].shape[-1] // tiles.block_k) * tiles.block_k)
+        keys = max(keys, whole(scales[0].shape[-1], tiles.block_k))
         hooked = hooked._replace(scales=tuple(
             jnp.pad(array.astype(jnp.float32), ((0, 0), (0, 0), (0, keys - array.shape[-1])))
             for array in scales))
@@ -819,7 +836,7 @@ def _rewalked(spec: algebra.Forward, form: algebra.Forward, query: jax.Array, ta
     if taken != 1.0 and form.natural != spec.natural:
         form = dataclasses.replace(form, scale=form.scale / taken, prescale=taken)
     if form.prescale == 1.0 or powered_in_kernel(
-            family, query.dtype, has_query_mod=hooks.query_mod is not None, parts=parts):
+            family, query.dtype, has_query_mod=hooks.query.fn is not None, parts=parts):
         return query, form
     return by_power(query, form.prescale), form
 class _Read(NamedTuple):
@@ -1101,14 +1118,22 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
         first = first_at()
     coords = _coords(family, spans, row, first, k_first, shape, read=read,
                      draw=None if hooked.drop is None else hooked.drop.draw(row, head), held=held)
-    if training and score_places(hooks)[0]:
+    # A local dropout draw reduces these places to one word per query before hashing its keys. Without
+    # the tile layout, Hopper's solver exhausts its search through that reduction and the hash.
+    if (drawn and coords.drop_at is None) or (training and score_places(hooks)[0]):
         coords = coords._replace(q_pos=family.as_tile(coords.q_pos))
-    streamed = riding(family, tuple(param.kind for param in hooks.score_params), "keys")
-    laid = zip(hooked.score, hooks.score_params, params_held, strict=True)
-    params = tuple(_param(family, ref, param.kind, row, head, first, s, k_first, held=kept,
-                          slot=slots[score_stream(index)] if index in streamed else None, at=(share, 0))
-                   for index, (ref, param, kept) in enumerate(laid))
+    kinds = kinds_of(hooks.score.sides)
+    streamed = riding(family, kinds, "keys")
+    params = params_read(hooked.score, kinds, lambda index, ref, kind, origins: _param(
+        family, ref, kind, row, head, first, s, k_first, held=params_held[index],
+        slot=slots[score_stream(index)] if index in streamed else None, at=(share, 0), origins=origins))
     is_masked = jnp.logical_not(whole(index)) if masked is None else masked
+    if masked is None and spec.form in ("full", "causal") and not spec.ids:
+        # Masked rarely along a walk: a full call's tile of padded queries, a causal call's diagonal. The
+        # run-time choice counted at its common side, whole (`after_walk.rare`), where both its sides were
+        # counted every step and a d64 forward's 64 x 128 tile priced behind the 64 x 64 that ran 12% slower
+        # (row 14350, M-FS-121b).
+        is_masked = after_walk.rare(is_masked)
     logits, products = algebra.logits_of(spec, s, coords, params, masked=is_masked)
     return k_first, coords, logits, products
 
@@ -1183,10 +1208,10 @@ def _query_of(program: _Program, spec: algebra.Forward, q_view, q_smem, q_loaded
     family, block_q = program.family, program.tiles.block_q
     if program.parts == 1:
         family.loaded(((q_view, q_smem, q_loaded),))
-        if hooks.query_mod is not None:
-            _prologued(family, hooks.query_mod, hooks, hooked.query, place, first, q_smem, spec.prescale)
+        if hooks.query.fn is not None:
+            _prologued(family, hooks.query.fn, hooks, hooked.query, place, first, q_smem, spec.prescale)
         elif spec.prescale != 1.0 and powered_in_kernel(
-                family, q_smem.dtype, has_query_mod=hooks.query_mod is not None, parts=program.parts):
+                family, q_smem.dtype, has_query_mod=hooks.query.fn is not None, parts=program.parts):
             swizzle = query_swizzle(family)
             if swizzle is not None:
                 across.scale_smem(q_smem, spec.prescale, swizzle=swizzle, interpret=interpret)
@@ -1201,7 +1226,7 @@ def _query_of(program: _Program, spec: algebra.Forward, q_view, q_smem, q_loaded
 
 def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, place: tuple, first, q_smem,
                power: float) -> None:
-    """The query block in its stage under the query prologue (`Hooks.query_mod`), once a tile where the
+    """The query block in its stage under the query prologue (`Hooks.query`), once a tile where the
     consumer loads it: read in its family's tile layout (`Family.tile_of`), taken at its rows' indices
     `[rows, 1]` with its parameters, a head's scalar and a width's and a query's as the tile's entries,
     which the hook reads as it reads the reference's `[1, D]` and `[rows, 1]` (`attention.prologued`) where
@@ -1225,7 +1250,7 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
         return algebra.expand(family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
 
     positions = (first + jnp.arange(rows, dtype=jnp.int32))[:, None]
-    params = (param(ref, value.kind) for ref, value in zip(refs, hooks.query_params, strict=True))
+    params = (param(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True))
     taken = mod(tile, positions, *params).astype(q_smem.dtype)
     q_smem[...] = taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype)
     family.published()
@@ -1278,7 +1303,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
     # The queries' intervals and ids, and the score hook's parameters of the query tile, read once, before
     # the walk (`_query_bounds`, `held_params`).
     held = None if spans is None else program.bounds(first, spans, row)
-    kinds = tuple(param.kind for param in hooks.score_params)
+    kinds = kinds_of(hooks.score.sides)
     params_held = held_params(family, hooked.score, kinds, row, head, first, tiles.block_q)
 
     # The values' tiles as the products read them: a quantized call's in the query's dtype (`_Codes`), an
@@ -1521,7 +1546,8 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     exponentials `ex2.approx` where the launch approximates (`approximate`). A call of one block of the value
     columns (`Tiles.columns` None), one slice, no output hook. Its launch states its registers by
     `registered` (`_launch`'s)."""
-    if tiles.columns is not None or hooks.output_mod is not None:
+    walked_initial(hooks.initial)
+    if tiles.columns is not None or hooks.output.fn is not None:
         raise ValueError("the certify form walks one block of the value columns, no output hook")
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
@@ -1555,17 +1581,26 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
     `out_stage`, its finished rows through their stage (`rows`), each view formed where it is written
     (`stored()`, `_written_views`'); a training walk's (`trained`, its anchor's terms) its residual rows and
     anchor keys instead, no output. `place` its batch row, head and first query; with `keep`, each written
-    at those rows alone, every other row of its view as it was (`_kept_rows`)."""
+    at those rows alone, every other row of its view as it was (`_kept_rows`). An unmasked call's row of no
+    mass reads NaN (`algebra.nan_massless`)."""
     family = program.family
     row, head, first = place
     stored, row_smem = rows
+    if program.splits == 1:
+        # A whole walk's rows of no mass NaN where the call reads them so (`algebra.nan_massless`); a split
+        # walk's slices are finished by their merge.
+        state = algebra.nan_massless(spec, state)
     if not training or trained is None:
         # The output's view formed where it is stored, its block's indices read afresh (`_Block.afresh`), as
         # its rows' are: formed before the walk, its query block's base was held across it (a B200's scaled
         # fp32 walk at 64 x 64, two consumers, spilled 12 bytes).
         out_view = stored().out
-        out_params = tuple(_param(family, ref, param.kind, row, head, first, state.acc)
-                           for ref, param in zip(hooked.output, hooks.output_params, strict=True))
+
+        def out_params(like, column=None):
+            # The output hook's parameters at the output tile `like`, its block of columns from `column`.
+            return tuple(_param(family, ref, kind_of(param), row, head, first, like, column=column)
+                         for ref, param in zip(hooked.output, hooks.output.sides, strict=True))
+
         if isinstance(state.acc, mosaic.Kept):
             # Sums its issuer keeps past the walk (`Issuer.accumulated`'s `mosaic.Kept`: a plain walk's, its
             # hooks refused and its rows all its own, `MosaicForward._placed_refusal`): the walk's ratio, as
@@ -1583,10 +1618,15 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
 
             kept = state.acc.scaled(ratio)
             out_stage(lambda stage: family.stored((kept,), (out_view,), smem=stage))
-        elif (chunk := BlockPlan(split=False, out_dtype=out_view.dtype,
-                                 output_hook=hooks.output_mod is not None).epilogue_chunk(
+        elif program.block_plan is not None and (chunk := program.block_plan.epilogue_chunk(
                 family, state.acc.shape[-1], out_view.dtype, masked=keep is not None, kept=False)):
-            # so `state.acc` and `output` fit without spilling (rows 5272, 10864).
+            # The launch's one plan (`_launched`), its hook's program traced there alone.
+            sliced = program.block_plan.sliced()
+            # so `state.acc` and `output` fit without spilling (rows 5272, 10864); the output hook, its
+            # program at the whole tile replayed on each chunk with its parameters' block of the chunk's
+            # columns (`BlockPlan.sliced`: a d256 gated forward held whole in one launch, where its
+            # whole-width finish split it into two launches of 128 columns, each walking every key: 1.51x
+            # unhooked and XLA's gate, M-NA-47).
             width = state.acc.shape[-1]
             maximum, denominator = algebra.finished_rows(spec, state, initial=hooked.initial is not None)
             def write_chunks(smem):
@@ -1594,6 +1634,8 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
                     sl = pl.ds(col, chunk)
                     piece = state._replace(acc=state.acc[:, col:col + chunk])
                     out_chunk = algebra.finish(spec, piece, initial=hooked.initial is not None,
+                                               output_mod=None if hooks.output.fn is None else sliced,
+                                               output_params=out_params(piece.acc, col),
                                                held=program.parts > 1)[0]
                     if smem is None:
                         out_view[:, sl] = out_chunk.astype(out_view.dtype)
@@ -1604,11 +1646,15 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
 
             out_stage(lambda stage: write_chunks(None) if stage is None
                       else write_chunks(stage) if stage.shape[-1] == chunk
-                      else family.stored((mosaic.StagedWriter(write_chunks),), (out_view,), smem=stage))
+                      else family.stored((stores.StagedWriter(write_chunks),), (out_view,), smem=stage))
         else:
+            # The hook as the launch traced it once (`BlockPlan.whole`), not traced a second time here.
+            hook = hooks.output.fn
+            if hook is not None and program.block_plan is not None:
+                hook = program.block_plan.whole(hook)
             output, maximum, denominator = algebra.finish(spec, state, initial=hooked.initial is not None,
-                                                          output_mod=hooks.output_mod,
-                                                          output_params=out_params,
+                                                          output_mod=hook,
+                                                          output_params=out_params(state.acc),
                                                           held=program.parts > 1)
             out_stage(lambda stage: family.stored((_kept_rows(family, keep, output, out_view),), (out_view,),
                                                   smem=stage))
@@ -1824,7 +1870,7 @@ def _peak_consumer(program: _Program, spec: algebra.Forward, consumer, q_view, s
     pl.when(consumer > 0)(turn)
     held = None if spans is None else program.bounds(first, spans, place[0])
     row, head = place[:2]
-    kinds = tuple(param.kind for param in hooks.score_params)
+    kinds = kinds_of(hooks.score.sides)
     params_held = held_params(family, hooked.score, kinds, row, head, first, tiles.block_q)
 
     def step(index, slots, arg, accumulators):
@@ -1891,6 +1937,7 @@ def _paged_views(refs: dict, table, row, head, page: int, block_k: int) -> dict:
     return {name: (ref.at[head], tile) for name, ref in refs.items()}
 
 
+@tuning.one_call
 def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
             spec: algebra.Forward, hooks: Hooks, tiles: Tiles, family: mosaic.Family, training: bool,
             interpret: bool, columns: int | None = None, peaks: bool = False,
@@ -2041,7 +2088,8 @@ def _entry(program: _Program, layout: "_Layout", body: Callable, allocations: tu
 
 def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read: _Read, key, steps: int,
                 value_width: int, dtype, *, splits: int, peaks: bool, parts: int, training: bool,
-                value_columns: int | None = None, tmem_columns: int | None = None) -> _Program:
+                value_columns: int | None = None, tmem_columns: int | None = None,
+                block_plan: BlockPlan | None = None) -> _Program:
     """A launch's program (`_Program`) of `steps` key tiles: no more ring stages than them (a slot past them
     would load past the keys), and its keys read a step ahead where it issues its logits so
     (`logits_ahead`). Such a program's consumers take no turns on the tensor cores (FlashAttention 3's
@@ -2054,7 +2102,7 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
                          training=training, tmem_columns=tmem_columns)
     return _Program(family, tiles, steps, stages, spec.keys, spec.form == "causal", spec.queries, splits,
                     _per_span(spec, read.spans), parts=parts, products=declared(ahead, peaks=peaks),
-                    value_columns=value_columns, training=training)
+                    value_columns=value_columns, training=training, block_plan=block_plan)
 
 
 NATURAL_NAME = "_natural"
@@ -2177,19 +2225,28 @@ def _launched(query, key, value, read: _Read, *, hooks: Hooks, spec: algebra.For
         query, key, value, read, page=page, column_width=column_width, parts=parts)
     group, consumers = heads // kv_heads, tiles.consumers
     block_q, block_k = tiles.block_q, tiles.block_k
+    # The launch's output hook traced once at its walk's tile (`output_program`), which its approximate math
+    # and its one plan (`forward_block_plan`, read by its epilogue, `_Program.block_plan`) both read.
+    output = (hooks.output.fn, kinds_of(hooks.output.sides),
+              tuple(kept_dtype(side.value.dtype) for side in hooks.output.sides))
+    traced = output_program(*output, (block_q, value_width))
     spec = dataclasses.replace(spec, approximate=approximate(
-        hooks, (block_q, block_k), value_width, differentiated=False, query=(block_q, width, query.dtype)))
+        hooks, (block_q, block_k), value_width, differentiated=False, query=(block_q, width, query.dtype),
+        output=traced))
     pair = consumers * block_q
     steps = keys_count // block_k
+    plan = forward_block_plan(value_width, None, query.dtype if out_dtype is None else jnp.dtype(out_dtype),
+                              has_output_mod=hooks.output.fn is not None, training=training, output=output,
+                              rows=block_q, program=traced)
     program = _program_of(family, tiles, spec, read, key, steps, value_width, query.dtype, splits=splits,
                           peaks=peaks, parts=parts, training=training, value_columns=value_columns,
-                          tmem_columns=tmem_columns)
+                          tmem_columns=tmem_columns, block_plan=plan)
     # The output stores through the query's stage where the two are as wide (its rows are read before the
     # store); else it takes a stage of its own beside the query's and the rings (`_forward_allocations`).
     out_dtype = query.dtype if out_dtype is None else jnp.dtype(out_dtype)
     reuse = _stores_through_query(family, width, value_width, query.dtype, out_dtype)
     # A paged call's key tile of several pages loaded as its table reads it (`paged_reads`, `_paged_views`).
-    params = param_types(hooks.score_params)
+    params = param_types(hooks.score.sides)
     kinds = tuple(kind for kind, _ in params)
     scoped, rings, after = _forward_allocations(family, tiles, width, value_width, query.dtype, training,
                                          program.stages, peaks=peaks, out_dtype=out_dtype, page=page,
@@ -2228,11 +2285,15 @@ def _launched(query, key, value, read: _Read, *, hooks: Hooks, spec: algebra.For
                         joined=joined, segmented=segmented)
     entry = functools.partial(_entry, program, layout, body, (scoped, rings, after, products),
                               queries=queries, walk_rows=walk_rows)
-    cost, model = _launch_flops(spec, family, query, key, value, keys_count, value_width, tiles,
-                                peaks=peaks, training=training, counted=counted, shared_by=shared_by,
-                                in_key=value_columns is not None, splits=splits, table=read.table)
+    # Its walk's whole tiles a loop apart from its masked ones where its plain inference walk segments them
+    # (the consumer's `walked`: `_Program.segmented` of a causal call's `forward_whole_run`; a peak walk's,
+    # a decided one's and a certified one's walk theirs whole), stated so.
+    cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
+                                training=training, counted=counted, shared_by=shared_by, splits=splits,
+                                segmented=(segmented and not (training or peaks or decides or certified)
+                                           and not program.ahead and spec.form == "causal"), parts=parts)
     grid = (heads, batch, queries // pair * splits)
-    reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output_mod is not None,
+    reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
                        # A decided walk's second, scaled, reads its keys' magnitudes in the kernel too.
                        magnitudes=(spec.headroom or decides) and not peaks and read.hooked.magnitudes is None,
                        joined=joined)
@@ -2351,34 +2412,37 @@ def _program_views(program: _Program, refs, read: _Read, *, peaks: bool, kv_head
         views = _parted_views(family, views, named, row, lax.div(head, group), batch=batch, parts=parts,
                               kv_heads=kv_heads)
     if riding(family, kinds, "keys"):
-        tile = program.query_tile(queries // (tiles.consumers * tiles.block_q), fresh=fresh)
-        views = {**views, **score_views(family, read.hooked.score, kinds, "keys", row, head, tile)}
+        held = tiles.consumers * tiles.block_q
+        tile = program.query_tile(queries // held, fresh=fresh)
+        views = {**views, **score_views(family, read.hooked.score, kinds, "keys", row, head, tile,
+                                        band=(held, tiles.block_k))}
     return row, head, column, views
 
 
-def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, key, value, keys_count: int,
-                  value_width: int, tiles: Tiles, *, peaks: bool, training: bool, counted: bool,
-                  shared_by: int, in_key: bool, splits: int = 1, table=None) -> tuple:
+def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, keys_count: int, value_width: int,
+                  tiles: Tiles, *, peaks: bool, training: bool, counted: bool, shared_by: int,
+                  splits: int = 1, segmented: bool = False, parts: int = 1) -> tuple:
     """A launch's cost and the model's FLOPs it owns (`_launched`'s `cost` and `model_flops`): its walk's
-    statement, its work its emission's (`stated`), and the model's products it owns (`modelled`): the
-    forward's two, a peak walk's `Q K^T`, a training walk's `P V` beside its `Q K^T` recomputed, a block of
-    an inference call's columns its `P V` and its share of `Q K^T` (`shared_by`); a launch not `counted`
-    none: a rerun (a guarded launch, the fold's natural walk), whose loop of at most one trip the FLOP count
-    bounds by its trip, and a rare call's scaled op (`MosaicForward.scaled`), whose branch it takes where it
-    is the larger, either counting work every step that runs at most rarely. A launch whose values are its
-    keys' columns (`in_key`, `MosaicForward.in_key`) reads one stream, the key buffer counted once: a
-    statement, as the launch's arrays reach it under `tuning.lowered_once`'s jit as distinct tracers. A
-    paged launch also streams its gather `table` operand once (row 11737)."""
-    batch, queries, heads, width = query.shape
+    statement, its work and bytes its emission's (`stated`: each buffer its body touches once, a peak walk's
+    no values, a launch whose values are its keys' columns the key buffer once, a paged launch's gather table
+    and every launch's outputs), and the model's products it owns (`modelled`): the forward's two, a peak
+    walk's `Q K^T`, a training walk's `P V` beside its `Q K^T` recomputed, a block of an inference call's
+    columns its `P V` and its share of `Q K^T` (`shared_by`); a launch not `counted` none: a rerun (a guarded
+    launch, the fold's natural walk), whose loop of at most one trip the FLOP count bounds by its trip, and a
+    rare call's scaled op (`MosaicForward.scaled`), whose branch it takes where it is the larger, either
+    counting work every step that runs at most rarely; its walk's segments' shares of its steps where it
+    walks its whole tiles apart from its masked ones (`segmented`, `stated`). An fp32 call's walk and its
+    model's products are its logical batch's, its `parts` stacked along the batch its steps' products
+    (`MosaicForward.parts`): counted at the stacked batch, its every unit and its model's FLOPs were `parts`
+    times its own."""
+    packed, queries, heads, width = query.shape
+    batch = packed // parts
     owned_value = 0 if peaks else value_width
     owned_query = 0 if training and not peaks else width
-    streamed = (query, key) if in_key else (query, key, value)
-    if table is not None:
-        streamed = (*streamed, table)
-    cost = (stated(spec, batch, heads, *streamed,
+    cost = (stated(spec, batch, heads,
                    tile_walk=TileWalk((queries, keys_count), (tiles.block_q, tiles.block_k), tiles.consumers,
-                                      common=family.feeds_itself, splits=splits)) if counted
-            else estimate(0))
+                                      common=family.feeds_itself, splits=splits), segmented=segmented)
+            if counted else estimate(0))
     query_share = modelled(spec, batch, heads, spec.queries or queries, owned_query)
     value_share = modelled(spec, batch, heads, spec.queries or queries, owned_value)
     model = (0 if not counted else None if query_share is None or value_share is None

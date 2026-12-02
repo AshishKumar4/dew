@@ -25,19 +25,19 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import optax
-from flax import struct
+from flax import linen, struct
 from flax.training import dynamic_scale as dynamic_scale_lib
+from jax.typing import DTypeLike
 from typing_extensions import TypeVar
 
-from dew._coordination import read_by_holders
 from dew.averaging import ema_update
 from dew.batch import EXAMPLE_ROWS, FROZEN, Batch, Variables, dicts, leaves_by_path, merge, under_roots
 from dew.data.dataset import rows_of
 from dew.gauss_newton import solves_equations
 from dew.held_updates import holds_back, input_taken, refuse_untold, update_applied
 from dew.nn import in_backward
-from dew.nn.dense import NVFP4_HISTORY, rolled
-from dew.nn.finite import all_finite, leaf_finite, zeroed_unless
+from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, rolled, rolled_waiting
+from dew.nn.finite import all_finite, checked, zeroed_unless
 from dew.nn.inspection import (
     PROBES,
     Watched,
@@ -48,10 +48,11 @@ from dew.nn.inspection import (
     probes_of,
     unscaled,
 )
-from dew.nn.kernels.options import abstract_signature, owned_program, program, trace_context
+from dew.nn.kernels.options import abstract_signature, owned_program, trace_context
 from dew.nn.moe import fixed_routers
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import Numerics, at_least_fp32
 from dew.nn.programs import called, computed
+from dew.nn.protocols import UPDATE_SCOPE
 from dew.nn.sharding import constrained, rows_spec
 from dew.objectives.base import (
     EXAMPLE_STREAM,
@@ -66,8 +67,7 @@ from dew.objectives.base import (
 )
 from dew.objectives.routing import refuse_fixed_routers
 from dew.optim import clips_qk, pooled_update, post_step_order, stepped
-from dew.optim_schedules import injected_edited
-from dew.state import Accumulation, ReplicaState, TokenCount, TrainState, apart, occupancy, together
+from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, together
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
 from dew.training.model_flops import step_counts
@@ -376,9 +376,11 @@ def optimizer_update(optimizer: optax.GradientTransformation, gradient, opt_stat
         clipped = {"qk_stats": qk} if clips_qk(state) else {}
         return optimizer.update(gradient, state, params, **clipped)
 
-    if qk is not None and clips_qk(opt_state) and holds_back(opt_state):
-        return pooled_update(update, opt_state, params, qk)
-    return update(opt_state)
+    # Under its own scope, so a compile's live set tells its values (`UPDATE_SCOPE`).
+    with jax.named_scope(UPDATE_SCOPE):
+        if qk is not None and clips_qk(opt_state) and holds_back(opt_state):
+            return pooled_update(update, opt_state, params, qk)
+        return update(opt_state)
 
 
 def leaf_local(optimizer: optax.GradientTransformation, gradients, state, *, progressed: bool) -> bool:
@@ -707,68 +709,6 @@ def _descending(gradient: jax.Array, parameter: jax.Array) -> jax.Array:
     return (jnp.conj(gradient) if jnp.iscomplexobj(gradient) else gradient).astype(parameter.dtype)
 
 
-def checked(state: TrainState | ReplicaState) -> dict[str, Variables | optax.OptState | None]:
-    """The trees of `state` (a run's, or DiLoCo's replicas' inner copies) a finite step keeps finite and a
-    save refuses non-finite: the parameters, the optimizer state and the averages. The one statement of
-    them, which the step's acceptance (`finish_attempt`) and a save's refusal
-    (`refuse_non_finite`) read. The optimizer state is read without the
-    hyperparameters injected beside it at any depth (`_numerical`): control values a schedule or the user
-    sets, not written by a step's gradient, and legally infinite (a clip's bound of `math.inf`)."""
-    return {"variables": state.variables, "opt_state": _numerical(state.opt_state), "ema": state.ema}
-
-
-def _numerical(opt_state: optax.OptState) -> optax.OptState:
-    """`opt_state` without the hyperparameters injected beside it at any depth (`injected_edited`): the
-    state a step's gradients write."""
-    return injected_edited(opt_state, lambda _, node: node._replace(hyperparams={}))
-
-
-
-def _finite_each(leaves: list[jax.Array]) -> list[jax.Array]:
-    """Whether each of `leaves` is finite throughout, one program over them."""
-    return [leaf_finite(leaf) for leaf in leaves]
-
-
-def finite_flags(leaves: Sequence[jax.Array]) -> list[bool]:
-    """Whether each of `leaves`, arrays placed anywhere, is finite throughout (`leaf_finite`), read outside a
-    step: one program for each placement the leaves share (their devices and memory kind), as no one
-    program spans two meshes (a CPU-owned run's host companion and its accelerator), which hands back one
-    flag for them all and, only where it is false, each leaf's; a leaf in host memory (a layout's
-    pinned-host field) brought to its devices' memory one leaf at a time (`fetched`). A flag a leaf, read
-    each check, took 0.19 s a check of the 4B's 1,493 leaves on a GH200 (UB-6861-FIT2). A placement no device
-    of this process's holds (a pipeline stage's mesh another process's devices make, `StageLocal.saved`) is
-    read by the processes that hold it, and every process takes their verdicts in one round, so each answers
-    alike (row 10780: each rank read each stage's scalar, those outside a stage holding none of it)."""
-    groups: dict[tuple, list[int]] = {}
-    for index, leaf in enumerate(leaves):
-        sharding = leaf.sharding
-        groups.setdefault((frozenset(sharding.device_set), sharding.memory_kind), []).append(index)
-    # Each placement's flags as this process read them, None where it holds none of its devices (on any
-    # backend: a CPU-owned state's companion mesh is no default backend's).
-    read: list[list[bool] | None] = []
-    for (_, memory), members in groups.items():
-        if not leaves[members[0]].sharding.addressable_devices:
-            read.append(None)
-        elif memory not in (None, "device"):
-            read.append([_held_flag(program(leaf_finite)(fetched(leaves[index], leaves[index].sharding)))
-                         for index in members])
-        else:
-            held = [leaves[index] for index in members]
-            read.append([True] * len(members) if _held_flag(program(all_finite)(held)) else
-                        [_held_flag(finite) for finite in program(_finite_each)(held)])
-    flags: list[bool] = [True] * len(leaves)
-    for members, held in zip(groups.values(), read_by_holders(read, [devices for devices, _ in groups]),
-                             strict=True):
-        for index, finite in zip(members, held, strict=True):
-            flags[index] = bool(finite)
-    return flags
-
-
-def _held_flag(finite: jax.Array) -> bool:
-    """A verdict replicated over its placement's devices, read from one this process holds."""
-    return bool(jax.device_get(finite.addressable_data(0)))
-
-
 def largest_recorded(sown: Variables | None) -> Variables | None:
     """The `nvfp4_amax` collection a step's projections sowed (`Aux.amax`) with each projection's calls'
     records, a tuple, taken to their elementwise largest, its own shape (`[layers]` in a scanned stack):
@@ -814,6 +754,44 @@ def loss_scale(dynamic_scale: bool | dynamic_scale_lib.DynamicScale) -> dynamic_
     if isinstance(dynamic_scale, dynamic_scale_lib.DynamicScale):
         return dynamic_scale
     return dynamic_scale_lib.DynamicScale() if dynamic_scale else None
+
+
+def stated_compute[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> str | None:
+    """The one compute dtype every module `objective` trains states as its own (a Flax module's `dtype`
+    field): a model computes in the dtype it was built with, a field of its own no trainer sets. None where
+    one states none (Flax's None, its compute inferred from its inputs and parameters together, or a
+    module that takes no dtype, computing as it is written), or they state several: no reading of a
+    module's own fields establishes what its submodules compute in."""
+    stated = {jnp.dtype(dtype).name if (dtype := _own(entry.module, "dtype")) is not None else None
+              for entry in objective.program_key() if entry.trained}
+    return next(iter(stated)) if len(stated) == 1 else None
+
+
+def _own(module: linen.Module, name: str) -> DTypeLike | None:
+    """The dtype `module` states in its own field `name` (`dtype`, `param_dtype`); None where it states
+    none."""
+    return next((getattr(module, field.name) for field in dataclasses.fields(module) if field.name == name),
+                None)
+
+
+def numerics_read[LossT, EffectsT](objective: Objective[LossT, EffectsT],
+                                   numerics: Numerics) -> tuple[bool, str | None]:
+    """Whether a trainer under `numerics` scales its loss dynamically and the dtype it stores the parameters
+    it draws fresh in (`TrainerAdvanced.numerics`): the one resolution of both, a run config's among them
+    (`dew.config.RunConfig.trained_numerics`). Refused unless every module `objective` trains states the
+    numerics' compute dtype as its own (`stated_compute`): the trainer cannot set it, and the loss would be
+    scaled for a compute the model may not run."""
+    stated, compute = stated_compute(objective), jnp.dtype(numerics.dtypes.compute).name
+    if stated != compute:
+        raise ValueError(f"the run's numerics compute in {compute}, which every module it trains states as "
+                         f"its own dtype (dtype={compute}); "
+                         + ("they state none, or several" if stated is None else f"they compute in {stated}"))
+    # Each module's storage as its own field states it, unknown where it states none (a wrapper's, whose
+    # submodules draw as they are written): the numerics' dtype is applied to every fresh leaf then.
+    owned = [_own(entry.module, "param_dtype") for entry in objective.program_key() if entry.trained]
+    drawn = numerics.dtypes.params if None in owned else numerics.drawn_dtype(
+        [dtype for dtype in owned if dtype is not None])
+    return numerics.scales_loss(), drawn
 
 
 def _advance_scale(scale: dynamic_scale_lib.DynamicScale, finite: jax.Array):
@@ -1440,10 +1418,16 @@ class Transaction:
                                   for name, value in written.items()}}
             if amax is not None:
                 # Each history the window recorded a largest for rolls it in, newest, where the update
-                # applies (`done`): a gated step's rejection, or an update an optimizer holds back, keeps
-                # them as they were.
-                params = {**params, NVFP4_HISTORY: _chosen(done, rolled(params[NVFP4_HISTORY], amax),
-                                                           params[NVFP4_HISTORY])}
+                # applies (`done`): a gated step's rejection keeps them as they were. An optimizer that holds
+                # updates back keeps what its held calls recorded waiting (`NVFP4_PENDING`), and the call
+                # that applies one rolls the largest of them and its own.
+                if NVFP4_PENDING in params:
+                    histories, waiting = rolled_waiting(params[NVFP4_HISTORY], params[NVFP4_PENDING], amax,
+                                                        done, input_taken(current.opt_state, opt_state))
+                    params = {**params, NVFP4_HISTORY: histories, NVFP4_PENDING: waiting}
+                else:
+                    params = {**params, NVFP4_HISTORY: _chosen(done, rolled(params[NVFP4_HISTORY], amax),
+                                                               params[NVFP4_HISTORY])}
             averaged = current.ema
             if self.objective.ema is not None:
                 if averaged is None:
@@ -1452,6 +1436,9 @@ class Transaction:
                 at = self.progress(current) if self.objective.ema.progressed else current.updates
                 averaged = _chosen(self.objective.averages(current.updates) & done,
                                    ema_update(averaged, params, self.objective.ema.decay(at)), averaged)
+                if NVFP4_HISTORY in averaged:
+                    # A reference's histories are its start's, never averaged (`Trainer._fresh_state`).
+                    averaged = {**averaged, NVFP4_HISTORY: current.ema[NVFP4_HISTORY]}
             inspected = {} if self.inspection is None else summaries(
                 self.inspection, stored, native, update, params["params"])
             updates = current.updates + done.astype(current.updates.dtype)
@@ -1860,7 +1847,7 @@ class Transaction:
             return self.objective._loss({**read, **trainable}, batch, step_info)
 
         trainable = {"params": read["params"], **planned.read}
-        with unscaled(factor), fixed_routers(), in_backward.planned(probe):
+        with self.probes_unscaled(factor), fixed_routers(), in_backward.planned(probe):
             program = jax.make_jaxpr(loss)(trainable)
         handled = [_state_path(path) for path in probe.handled]
         if inner or sorted(handled) != sorted(planned.runs):
@@ -1944,10 +1931,19 @@ class Transaction:
         gradient, probed = realized.probed(cotangent)
         return gradient, probed, None, ()
 
+    def probes_unscaled(self, factor) -> contextlib.AbstractContextManager[None]:
+        """The block a step's probes read their cotangents unscaled by `factor` in (`inspection.unscaled`), as
+        a host step's do (`dew.training.execution`): only a step that watches cotangents reads it, so a step
+        that does not leaves the loss scale, a value of its own trace, out of the context every trace inside
+        it is held by (`options.trace_context`), and a fit's rungs take each kernel launch the first traced
+        (theme 1(b): a 4B plan's second rung traced 42 of its 74 launches again, keyed apart by the scale)."""
+        return (unscaled(factor) if self.watched is not None and self.watched.cotangents
+                else contextlib.nullcontext())
+
     def _realized(self, realize, read, batch, step_info, factor):
         """The attempt `realize`d unscaled by `factor`, refused where its loss weighs a router it trains by a
         fixed weight that no term of it reaches (`refuse_fixed_routers`)."""
-        with unscaled(factor), fixed_routers() as fixed:
+        with self.probes_unscaled(factor), fixed_routers() as fixed:
             realized = realize(read, batch, step_info)
         refuse_fixed_routers(fixed)
         return realized
@@ -2171,29 +2167,3 @@ def loss_arguments[LossT, EffectsT](objective: Objective[LossT, EffectsT], state
     return variables, abstract
 
 
-def first_non_finite(state: TrainState) -> str | None:
-    """The first leaf of `state`'s checked trees (`transaction.checked`: the parameters, every optimizer
-    leaf and the averages, and under DiLoCo each replica's inner copy of them) holding a value that is not
-    finite, by its path; None where none does. Read wherever the leaves are placed, one compiled check a
-    placement (`transaction.finite_flags`), the same on every process."""
-    trees = {**checked(state), **({} if state.inner is None else
-                                  {f"inner.{name}": tree for name, tree in checked(state.inner).items()})}
-    leaves = [(f"{name}{jax.tree_util.keystr(path)}", leaf) for name, tree in trees.items()
-              for path, leaf in jax.tree_util.tree_leaves_with_path(tree)
-              if isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.inexact)]
-    finite = finite_flags([leaf for _, leaf in leaves])
-    return next((path for (path, _), held in zip(leaves, finite, strict=True) if not held), None)
-
-
-def refuse_non_finite(state: TrainState, step: int, latest: Callable[[], int | None]) -> None:
-    """Refuse to save a `state` holding a value that is not finite (`first_non_finite`), on any tier: no
-    checkpoint is written and none rotated out, and the run stops, naming the step and the first such leaf,
-    so the checkpoint a resume finds is the last finite one (`latest`, read only to say so) (training.md,
-    checkpoints and resume). Read at the writers' own boundary (`Checkpoints.save`, `save_local`), so a
-    direct save is held to it as a trainer's is (row 9021)."""
-    first = first_non_finite(state)
-    if first is not None:
-        kept = latest()
-        said = "no checkpoint" if kept is None else f"the latest checkpoint, step {kept}"
-        raise RuntimeError(f"step {step}'s state holds a non-finite value at {first}, so no checkpoint of it "
-                           f"is written and {said} is the one a resume finds")

@@ -164,27 +164,70 @@ def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: 
     (row 2816). `decoded`, each binary's SASS findings too (`sass_findings_of`, the compile gate's), each
     cubin disassembled from a file of its own; `spills`, each spilling binary's roles its spill stands in
     (`Binary.spilled_in`, certification's: its ladder steps by them), its cubin disassembled alike."""
+    return _decode_entries(carried_entries(executable_thunks(executable)), decoded=decoded, spills=spills)
+
+
+def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]]:
+    """Every thunk `executable` calls, extracted once from its serialized form (`_thunk_protos`)."""
     runtime = executable.runtime_executable()
     if runtime is None:
         raise ValueError("a compiled program with no runtime executable carries no kernel binaries to read")
-    return carried(runtime.serialize(), decoded, spills)
+    return _thunk_protos(runtime.serialize())
 
 
-def carried(serialized: bytes, decoded: bool = False, spills: bool = False) -> list[Binary]:
-    """`binaries`' reading of an executable as XLA serializes it (a program's, or a kernel's compiled alone,
-    `report.compiled_alone`)."""
-    found: list[Binary] = []
-    for name, proto in _thunk_protos(serialized):
-        found.extend(thunk_kernels(proto, decoded=decoded, spills=spills))
+def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes]]:
+    """Every Mosaic GPU and Pallas-Triton kernel binary in `thunks` (`executable_thunks`) undecoded, paired
+    with its raw cubin ELF so a caller can decode the same extracted payloads without re-serializing or
+    re-parsing thunks (`decoded_entry`)."""
+    found: list[tuple[Binary, bytes]] = []
+    for name, proto in thunks:
+        kernels, calls = _kernel_entries(proto)
+        if len(kernels) != calls:
+            raise ValueError(
+                f"a thunk names {calls} Mosaic GPU calls but carries {len(kernels)} kernel binaries")
+        found.extend(kernels)
         # XLA's own kernels (its fusions, its Triton GEMMs) carry their cubins too: a template launch's
         # names its launch (`named`).
         kernel = custom_kernel(proto) if LAUNCH_SUFFIX.search(name) else None
         if kernel is not None:
             elf, shared = kernel
-            found.append(dataclasses.replace(binary_of(name, elf, decoded, spills, kind="triton"),
-                                             shared=shared))
+            found.append((dataclasses.replace(binary_of(name, elf, kind="triton"), shared=shared), elf))
     return found
 
+
+def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool,
+                 listing: str | None = None) -> dict:
+    """SASS-derived fields for a cubin (`decoded_entry`, `binary_of`), reusing `listing` where given."""
+    if listing is None:
+        listing = sass_listing(elf) if decoded or (spills and spilling) else None
+    decreased, raised = (None, None) if listing is None else reconfigured(listing)
+    return {
+        "sass": (None if listing is None else sass_findings_of(listing)) if decoded else (),
+        "spilled_in": (None if listing is None else spilled_roles(listing)) if spilling else (),
+        "decreased": decreased,
+        "raised": raised,
+        "uses_tmem": None if listing is None else uses_tmem(listing),
+    }
+
+
+def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: bool = False) -> Binary:
+    """`binary` decoded from its cubin `elf` (`_sass_fields`), preserving its metadata (`shared`, `caller`,
+    `notes`, `spilled`) without re-parsing ELF headers or thunk protos."""
+    return dataclasses.replace(binary, **_sass_fields(elf, spilling=binary.spills, decoded=decoded,
+                                                      spills=spills))
+
+
+def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spills: bool) -> list[Binary]:
+    """Finish `carried_entries` into `Binary` records, decoding cubins only when requested."""
+    if not decoded and not spills:
+        return [binary for binary, _ in entries]
+    return [decoded_entry(binary, elf, decoded=decoded, spills=spills) for binary, elf in entries]
+
+
+def carried(serialized: bytes, decoded: bool = False, spills: bool = False) -> list[Binary]:
+    """`binaries`' reading of an executable as XLA serializes it (a program's, or a kernel's compiled alone,
+    `report.compiled_alone`)."""
+    return _decode_entries(carried_entries(_thunk_protos(serialized)), decoded=decoded, spills=spills)
 
 def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, int]]:
     """Every custom kernel `executable` launches, by the name its thunk gives it, with its cubin and the
@@ -280,22 +323,20 @@ def proto_fields(message: bytes) -> dict[int, list]:
     return fields
 
 
-def _kernels(message: bytes, decoded: bool = False, spills: bool = False) -> tuple[list[Binary], int]:
-    """The kernels of each Mosaic GPU kernel's record within a thunk's serialized proto (a
-    `MosaicGpuKernelProto` read through the plugin's own schema, `jax.extend.mosaic_gpu.kernel_record`, whose
-    binary is an ELF), and how many Mosaic GPU custom calls it names (`MOSAIC_TARGET`, a custom call thunk's
-    target). A message holding neither the target's bytes nor an ELF's holds neither, and is not parsed: most
-    of a program's thunks and their messages (a 4B decoder's step read 223,561 messages, 1.8 of its compile
-    point's 3.5 seconds)."""
+def _kernel_entries(message: bytes) -> tuple[list[tuple[Binary, bytes]], int]:
+    """Undecoded `(Binary, elf)` pairs for each Mosaic GPU kernel record within a thunk's serialized proto
+    (`MosaicGpuKernelProto` via `jax.extend.mosaic_gpu.kernel_record`), and how many Mosaic GPU custom calls
+    it names (`MOSAIC_TARGET`). Skips messages holding neither target nor ELF."""
     if MOSAIC_TARGET not in message and ELF not in message:
         return [], 0
     record = mosaic_gpu_records.kernel_record(message)
     if record is not None and record.gpu_binary[:4] == ELF:
         notes = tuple(AssemblerNote(note.code, note.message) for note in record.assembler_notes)
         spilled = record.spilled_bytes if record.HasField("spilled_bytes") else None
-        kernel = binary_of(record.kernel_name, record.gpu_binary, decoded, spills, spilled=spilled)
-        return [dataclasses.replace(kernel, shared=record.smem_bytes,
-                                    caller=record.caller_metadata.decode() or None, notes=notes)], 0
+        kernel = binary_of(record.kernel_name, record.gpu_binary, spilled=spilled)
+        built = dataclasses.replace(kernel, shared=record.smem_bytes,
+                                    caller=record.caller_metadata.decode() or None, notes=notes)
+        return [(built, record.gpu_binary)], 0
     fields = proto_fields(message)
     found, calls = [], 0
     for values in fields.values():
@@ -303,19 +344,27 @@ def _kernels(message: bytes, decoded: bool = False, spills: bool = False) -> tup
             if value == MOSAIC_TARGET:
                 calls += 1
             elif isinstance(value, bytes):
-                kernels, named = _kernels(value, decoded, spills)
+                kernels, named = _kernel_entries(value)
                 found += kernels
                 calls += named
     return found, calls
 
 
+def _kernels(message: bytes, decoded: bool = False, spills: bool = False) -> tuple[list[Binary], int]:
+    """`_kernel_entries` decoded as requested (`thunk_kernels`)."""
+    entries, calls = _kernel_entries(message)
+    if not decoded and not spills:
+        return [binary for binary, _ in entries], calls
+    return [decoded_entry(binary, elf, decoded=decoded, spills=spills) for binary, elf in entries], calls
+
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,
-            kind: str = "mosaic_gpu", spilled: int | None = None) -> Binary:
+            kind: str = "mosaic_gpu", spilled: int | None = None, listing: str | None = None) -> Binary:
     """The `Binary` of the kernel `function` from its cubin `elf` and ptxas's `spilled` bytes: its `.nv.info`
     attributes' registers, frame and threads (`REGISTER_COUNT`, `FRAME_SIZE`, `MAX_THREADS`; a Mosaic module
     compiles one kernel function), `decoded` its SASS findings (`sass_findings_of`), and its register
     reconfiguration (`reconfigured`) and, where it spills, the roles its spill stands in (`spilled_roles`)
-    wherever its one listing is read (`sass_listing`: `decoded`, or `spills` where it spills)."""
+    wherever its one listing is read (`sass_listing`: `decoded`, or `spills` where it spills), or the
+    `listing` given, nvdisasm's of `elf` read before (a compile gate's kept evidence)."""
     (sections_at,) = struct.unpack_from("<Q", elf, 0x28)
     entry, count, names = struct.unpack_from("<HHH", elf, 0x3A)
     headers = [struct.unpack_from("<IIQQQQIIQQ", elf, sections_at + index * entry) for index in range(count)]
@@ -343,13 +392,8 @@ def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = F
     if REGISTER_COUNT not in stated:
         raise ValueError(f"the binary of {function} states no registers")
     frame = stated.get(FRAME_SIZE, 0)
-    spilling = spilled_bytes(frame, spilled)
-    listing = sass_listing(elf) if decoded or (spills and spilling) else None
-    decreased, raised = (None, None) if listing is None else reconfigured(listing)
-    sass = (None if listing is None else sass_findings_of(listing)) if decoded else ()
-    tensor_memory = None if listing is None else uses_tmem(listing)
+    fields = _sass_fields(elf, spilling=spilled_bytes(frame, spilled), decoded=decoded, spills=spills,
+                          listing=listing)
     kernel, launch, index = kernel_of(function)
-    return Binary(kernel, launch, stated[REGISTER_COUNT], frame, kind=kind, sass=sass,
-                  spilled_in=(None if listing is None else spilled_roles(listing)) if spilling else (),
-                  threads=stated.get(MAX_THREADS), decreased=decreased, raised=raised,
-                  uses_tmem=tensor_memory, index=index, spilled=spilled)
+    return Binary(kernel, launch, stated[REGISTER_COUNT], frame, kind=kind,
+                  threads=stated.get(MAX_THREADS), index=index, spilled=spilled, **fields)

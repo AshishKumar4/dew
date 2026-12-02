@@ -41,11 +41,10 @@ def _looped(module: nn.Module) -> bool:
 
 
 def _chooses_passes(module: nn.Module) -> bool:
-    """Whether `module` loops choosing its passes itself: one cache shared across them (`Loop.shared_cache`)
-    or each token handed on at an exit threshold (`Loop.exit_threshold`), which `run_loop` runs at no count
-    given per call."""
+    """Whether `module` loops by passes no count given per call runs (`Loop.counted_per_call`): one cache
+    shared across them, each token handed on at an exit threshold, Euler passes or several blocks."""
     loop = module.loop if _looped(module) and isinstance(module, Looped) else None
-    return loop is not None and (loop.shared_cache or loop.exit_threshold is not None)
+    return loop is not None and not loop.counted_per_call
 
 
 def _takes_counts(module: nn.Module, method: str | None) -> bool:
@@ -55,6 +54,17 @@ def _takes_counts(module: nn.Module, method: str | None) -> bool:
     states no count it reads."""
     forward = None if method is None else getattr(type(module), method, None)
     return forward is not None and "loop_passes" in inspect.signature(forward).parameters
+
+
+def trained_counts(saved: list[JSON], counts: list[JSON]) -> list[JSON]:
+    """A run's `counts` as a checkpoint's record of the phases it trained (`saved`, `training_record`'s)
+    compares them: each phase it trained, and a null for each it did not; none past its last."""
+    return [None if held is None else count for held, count in zip(saved, counts, strict=False)]
+
+
+def _phase(batch: Batch) -> int:
+    """The phase `batch` was read in: its host `PHASE`'s index, 0 where its data has none."""
+    return batch[PHASE].index if PHASE in batch else 0
 
 
 def _horizons[L, E](objective: Objective[L, E]) -> tuple[int | None, ...]:
@@ -101,6 +111,15 @@ class PhasePasses[L, E]:
     """The law a run draws its pass count from per microbatch, in place of a count a phase (`SampledPasses`):
     its step one program a count from 1 to its cap, its cap the count the objective holds, whatever phase
     its data reads (`count`), with no later phase's step of its own (`counts` none)."""
+    trained: frozenset[int] = frozenset()
+    """The phases the fit's state was trained in, by index, where the run fixes their counts: as its fit
+    starts (`began`), none for a fresh state, those the checkpoint it resumes recorded (`resumed`), every one
+    for a state it was handed, whose training no record states; then those and each its main loop's steps
+    took a batch of (`took`), never fewer, so a resume that moves its data back a phase forgets none it
+    trained, and a step crossing two of a token clock's phases at once trains none of the one it skips
+    (reviews of train 1490's P-F3, train 1504's F4); a cooldown's, an ahead compile's or an inspection's
+    batch none (`at`). Those whose counts a checkpoint records (`training_record`'s `trained`), as its
+    data's position holds the run to the phases it read alone (`dew.data.dataset.PhasedStream`)."""
 
     @classmethod
     def of(cls, objective: Objective[L, E], stated: Sequence[int] | None,
@@ -129,11 +148,11 @@ class PhasePasses[L, E]:
                                  "a phase's count")
             if unrunnable := [type(entry.module).__name__ for entry in objective.program_key()
                               if _chooses_passes(entry.module)]:
-                raise ValueError(f"{', '.join(unrunnable)} loops sharing one cache across its passes "
-                                 "(`Loop.shared_cache`) or handing each token on at an exit threshold "
-                                 "(`Loop.exit_threshold`), which the one program at its cap does not run "
-                                 "at a count given per call (`run_loop`; row 12300): sampled_passes refuses "
-                                 "it; phase_passes runs it at a phase's count")
+                raise ValueError(f"{', '.join(unrunnable)} loops by passes no count given per call runs "
+                                 "(`Loop.counted_per_call`: a shared cache, an exit threshold, Euler passes "
+                                 "or "
+                                 "several blocks; `run_loop`, row 12300): sampled_passes refuses it; "
+                                 "phase_passes runs it at a phase's count")
             # No phase's count beside it.
             return replace(capped, counts=(), current=sampled.cap, sampled=sampled)
         if stated is None:
@@ -160,19 +179,39 @@ class PhasePasses[L, E]:
             return self.sampled.cap
         if not self.counts:
             return None
-        phase = batch[PHASE].index if PHASE in batch else 0
+        phase = _phase(batch)
         if phase >= len(self.counts):
             raise ValueError(f"a batch of the run's phase {phase} meets phase_passes of {len(self.counts)} "
                              "phase(s): one count a phase")
         return self.counts[phase]
 
-    def training_record(self, objective: Objective[L, E]) -> dict[str, JSON]:
+    def training_record(self, objective: Objective[L, E], *, trained: Collection[int] | None = None
+                        ) -> dict[str, JSON]:
         """What a run's steps compute beside its model, as a checkpoint records it and a resume holds it to
         (`dew.training.startup.computation_differs`): `objective`'s settings (`Objective.training_record`),
-        and the law a pass count drawn per microbatch follows (`SampledPasses`), whose change would draw
-        another schedule of passes from the same key and positions (row 10783)."""
+        the law a pass count drawn per microbatch follows (`SampledPasses`), whose change would draw
+        another schedule of passes from the same key and positions (row 10783), and the passes each phase
+        runs where the run fixes them (`phase_passes`), whose change computes another step of the phase a
+        resume lands in (row 14126), those of the phases `trained` alone where it is given (a checkpoint's,
+        its fit's `trained`), each other up to the last of them null: a resume may append phases or change
+        those its run has not trained, as its data's position allows (train 1490's P-F3, train 1504's F4); a
+        checkpoint records the numerics its programs run under beside it (`numerics_record`, row 13537),
+        which a resume compares apart (`numerics_differs`)."""
+        return {**objective.training_record(), **self.passes_record(trained=trained)}
+
+    def passes_record(self, *, trained: Collection[int] | None = None) -> dict[str, JSON]:
+        """The passes part of its `training_record`, the law a count is drawn by and each phase's count,
+        which a run states as it is built, before its start is laid out (a configured run's admission,
+        `dew.training.startup.passes_differ`)."""
         sampled = {} if self.sampled is None else {"sampled_passes": asdict(self.sampled)}
-        return {**objective.training_record(), **sampled}
+        counts: list[JSON] = (list(self.counts) if trained is None else
+                              [count if index in trained else None
+                               for index, count in enumerate(self.counts[:max(trained, default=-1) + 1])])
+        # A run that fixes its phases' counts always records them, an empty list where its checkpoint trained
+        # no phase, which binds none (`training_differs`; review of P-F3), told from a record a checkpoint
+        # wrote before it recorded them (train 1519's P-F2: such a checkpoint is held to its run's counts).
+        fixed: dict[str, JSON] = {"phase_passes": counts} if self.counts and self.sampled is None else {}
+        return {**sampled, **fixed}
 
     def drawn_cap(self) -> int | None:
         """The cap of the pass count a run draws per microbatch, a batch's counted work's width
@@ -197,6 +236,25 @@ class PhasePasses[L, E]:
         (`current`)."""
         self.current = self.count(batch)
         return self.current
+
+    def took(self, batch: Batch) -> int | None:
+        """`at`, for a batch the fit's main loop steps its state on: the phase it was read in held as
+        trained (`trained`) besides."""
+        if self.counts and self.sampled is None:
+            self.trained = self.trained | {_phase(batch)}
+        return self.at(batch)
+
+    def began(self, *, handed: bool) -> None:
+        """Starts a fit's phases trained (`trained`): every phase for a state it was `handed`, none
+        otherwise, which a resume's checkpoint then adds to (`resumed`)."""
+        self.trained = frozenset(range(len(self.counts))) if handed else frozenset()
+
+    def resumed(self, record: JSON) -> None:
+        """Holds the phases the checkpoint a run resumes recorded passes of (its `training_record`; an older
+        checkpoint's full list, or a prefix, each of its phases) as trained (`trained`)."""
+        match record:
+            case {"phase_passes": list() as counts}:
+                self.trained |= {index for index, count in enumerate(counts) if count is not None}
 
     def key(self, signature: Hashable) -> Hashable:
         """The compiled step's key for a batch's `signature`: with the count it runs, one program a count."""
@@ -408,3 +466,22 @@ def _about_mode(mode: float, dispersion: float) -> float:
     total = sum(integrate.quad(integrand, start, end, epsabs=0, epsrel=1e-13, limit=200)[0]
                 for edges in halves for start, end in itertools.pairwise(edges))
     return log_width + math.log(total)
+
+
+def numerics_record() -> dict[str, JSON]:
+    """The numerics a run's programs run under where it is read (`generation.numerics`: a trainer's
+    `TrainerAdvanced.numerics`, a run config's precision, else JAX's own), as a checkpoint's training record
+    holds them (`PhasePasses.training_record`): its forms, recipe and outputs, which no tree or loss scale
+    shows (row 13537), and the precision its unpinned products multiply at as it is read, resolved
+    (`effective_precision`) and named canonically (`precision_names`: 'highest' and 'float32' one), none
+    where JAX's is unset, in place of the precision they declare, which names one only beside JAX's own
+    setting: "default" and "highest" under JAX's "highest" compute alike (row 13708)."""
+    from dew.nn.kernels import generation
+    from dew.nn.precision import Numerics, effective_precision, precision_names
+    from dew.registry import to_record
+
+    numerics = to_record(generation.numerics(), Numerics)
+    if isinstance(numerics, dict):
+        numerics.pop("matmul", None)
+    products: list[JSON] = [*sorted(precision_names(effective_precision(None)))]
+    return {"numerics": numerics, "products": products}

@@ -276,15 +276,14 @@ def select[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple
     for the target raises (`Unlowerable`)."""
     from . import generation
 
-    route = decided(op, case, named, preference=preference)
-    # A draw's dispatch is none of the run's (`generation.drawing`): reported nowhere.
-    return route if generation.draws() else generation.published(route)
+    # A draw's dispatch is none of the run's (`generation.drawing`): reported nowhere (`published`).
+    return generation.published(decided(op, case, named, preference=preference))
 
 
 def decided[C](op: Op[C], case: C, named: str | None = None, *, preference: tuple[str, ...] = ()) -> Route:
     """`select`'s route for `case`, reported nowhere (`generation.routed`): what a caller asking which kernel
     a call would run holds, publishing it where that dispatch runs (`generation.published`;
-    `gemm._one_launch`'s, the products of one launch), raising as `select` does."""
+    `gemm_route._one_launch`'s, the products of one launch), raising as `select` does."""
     from . import generation
 
     kernel, preferred, refusal, insisted = _decided(op, case, named, preference)

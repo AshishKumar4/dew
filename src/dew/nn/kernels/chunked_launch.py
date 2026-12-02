@@ -13,6 +13,7 @@ read them alike.
 """
 
 import dataclasses
+import functools
 from collections.abc import Mapping
 from typing import ClassVar, NamedTuple
 
@@ -22,9 +23,11 @@ import numpy as np
 from jax.experimental import pallas as pl
 
 from dew.batch import document_firsts
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.aligned import aligned_sum
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.tables import Column, column, packed, unpacked
+from dew.nn.precision import compensated_add
 from dew.nn.sharding import rows_like
 
 
@@ -200,9 +203,8 @@ def entry_terms(key, value, weight, *, values_first: bool = False) -> list[tuple
     """A forked document's entry write's terms (`entry_write`'s) as the write lays them: from `key`
     `[..., R, Dk]` and `value` `[..., R, Dv]` each `(weight, key_r [..., Dk, 1], value_r [..., 1, Dv])`, or
     with `values_first` from `value` `[..., Dv, R]` each `(weight, value_r [..., Dv, 1], key_r [..., 1,
-    Dk])` (the TPU forked scan's layout): the one layout the write's sum (`entry_write`) and its transpose
-    (`dew.nn.aligned.aligned_cotangents`, the TPU forked scan's backward) take (row 8666). Of rank zero,
-    none."""
+    Dk])` (the TPU forked scan's layout): the one layout the write's sum (`entry_write`) and its declared
+    pullback (`dew.nn.aligned.aligned_sum`) take (row 8666). Of rank zero, none."""
     rank = key.shape[-2]
     if values_first:
         return [(weight, value[..., :, r:r + 1], key[..., r:r + 1, :]) for r in range(rank)]
@@ -221,6 +223,28 @@ def entry_write(key, value, weight, *, values_first: bool = False) -> jax.Array:
         shape = jnp.broadcast_shapes(jnp.shape(weight), key.shape[:-2] + width)
         return jnp.zeros(shape, jnp.result_type(jnp.float32, weight, key, value))
     return aligned_sum(entry_terms(key, value, weight, values_first=values_first))
+
+
+def scatter_rows(base: jax.Array, at: jax.Array, values: jax.Array) -> jax.Array:
+    """Scatter `values` `[B, D]` (or broadcastable array) into each row of `base` `[B, M]` at `at` `[B, D]`,
+    dropping out-of-range indices, inside a per-row `shard_map` over any Auto row axes so XLA GSPMD never
+    all-gathers 2D scatter indices across row shards."""
+    def body(row_base, row_at, row_values):
+        return jax.vmap(lambda row, where, written: row.at[where].set(written, mode="drop"))(
+            row_base, row_at, row_values)
+
+    entries = jnp.broadcast_to(jnp.asarray(values, base.dtype), at.shape)
+    mesh = jax.sharding.get_abstract_mesh()
+    spec_rows = logical_spec(("activation_batch",), (base.shape[0],))
+    rows = spec_rows[0] if spec_rows else None
+    auto_rows = tuple(axis for axis in mesh_axes(rows)
+                      if axis in mesh.auto_axes and mesh.shape.get(axis, 1) > 1)
+    if auto_rows and at.shape[0] == base.shape[0]:
+        spec = jax.sharding.PartitionSpec(auto_rows, None)
+        return jax.shard_map(
+            body, in_specs=(spec, spec, spec), out_specs=spec, axis_names=set(auto_rows), check_vma=False,
+        )(base, at, entries)
+    return body(base, at, entries)
 
 
 def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64) -> Sequences:
@@ -468,21 +492,52 @@ class Forked:
         # JAX refused indices and updates split on an Explicit axis (row 9690).
         def laid(fill: int, at, values):
             base = rows_like(jnp.full((firsts.shape[0], length), fill, jnp.int32), firsts)
-            return jax.vmap(lambda row, where, value: row.at[where].set(value, mode="drop"))(base, at, values)
+            return scatter_rows(base, at, values)
 
         numbers = jnp.zeros_like(firsts) + jnp.arange(firsts.shape[1], dtype=jnp.int32)
         return (laid(-1, began, jnp.asarray(self.loads, jnp.int32)),
                 laid(0, jnp.where(held, lasts, length), jnp.asarray(self.stores, jnp.int32)),
                 laid(0, began, numbers))
 
+    # A forked row's segment plan, which both portable walks read (`recurrence_forked.forked_steps`,
+    # `dew.nn.mixers.mamba._forked_row`): a segment a document's tokens within one chunk, in token order.
+
+    @staticmethod
+    def segment_origins(loads: jax.Array, documents: int) -> jax.Array:
+        """A forked row's segments' first token places in token order, from its tokens' table slots laid a
+        chunk at a time (`loads` `[NC, C]`, `tokens`' first): each chunk's first token and each document's;
+        past the row's segments a sentinel past its tokens (`NC C`), to one place past their most (the
+        chunks and the documents), so each segment's end is the next origin."""
+        chunks, count = loads.shape
+        marks = ((loads >= 0) | (jnp.arange(count) == 0)).reshape(-1)
+        return jnp.nonzero(marks, size=chunks + documents + 1, fill_value=chunks * count)[0]
+
+    @staticmethod
+    def segment_span(first, after, chunks: int, count: int) -> tuple:
+        """The segment from token place `first` up to `after` (the next of `segment_origins`) of a row of
+        `chunks` chunks of `count` tokens: its chunk and its first and last token places within it; a
+        sentinel's (past the row's tokens) its last chunk's first token on."""
+        chunk, origin = jnp.minimum(first // count, chunks - 1), first % count
+        through = jnp.where(after // count == chunk, after % count - 1, count - 1)
+        return chunk, origin, through
+
+    @staticmethod
+    def most_segments(loads: jax.Array) -> jax.Array:
+        """The most segments any row (and head) of `loads` `[..., NC, C]` walks (`segment_origins`'): each
+        chunk's first token and each document's. A walk skips its steps past them, the bound taken
+        outside the rows' map so the skip is a branch, not a select."""
+        marks = (loads >= 0) | (jnp.arange(loads.shape[-1]) == 0)
+        return jnp.max(jnp.sum(marks, axis=(-2, -1)))
+
 
 @dataclasses.dataclass(frozen=True)
 class AlignedDocuments:
-    """A forked call's documents laid from chunks' edges (`Forked`, its walks — Mamba-1's portable scan and
-    the turned recurrence's adjoint): each document's tokens moved past the tokens before it to the next
-    multiple of the chunk, the slots between tokens zero (leaving the memory as it was), so a walk takes up
-    each document's memory at its first chunk's edge and leaves its final at its last chunk's. At most
-    `chunk - 1` slots a document, against a row of the call's length were each document laid out apart."""
+    """A forked call's documents laid from chunks' edges (`Forked`; the turned recurrence's adjoint's walk,
+    `templates.recurrence.turned`, where Mamba-1's portable scan walks its documents in place): each
+    document's tokens moved past the tokens before it to the next multiple of the chunk, the slots between
+    tokens zero (leaving the memory as it was), so a walk takes up each document's memory at its first
+    chunk's edge and leaves its final at its last chunk's. At most `chunk - 1` slots a document, against a
+    row of the call's length were each document laid out apart."""
 
     slots: jax.Array
     """Each token's slot on the aligned grid `[B, S]`."""
@@ -526,19 +581,19 @@ class AlignedDocuments:
         tok_doc = jnp.clip(found - 1, 0, documents - 1)
         tok_within = positions[None, :] - jnp.take_along_axis(firsts, tok_doc, axis=1)
         aligned = (jnp.take_along_axis(opened, tok_doc, axis=1) + tok_within).astype(jnp.int32)
-        lines = jnp.arange(rows)[:, None]
         first = jnp.where(held, chunk_starts, total)
         last_at = jnp.where(held, chunk_ends - 1, total)
-        loads = jnp.full((rows, total), -1, jnp.int32).at[lines, first].set(forked.loads, mode="drop")
-        stores = jnp.zeros((rows, total), jnp.int32).at[lines, last_at].set(forked.stores, mode="drop")
+        loads = scatter_rows(rows_like(jnp.full((rows, total), -1, jnp.int32), firsts), first, forked.loads)
+        stores = scatter_rows(rows_like(jnp.zeros((rows, total), jnp.int32), firsts), last_at, forked.stores)
         chunk_idx = jnp.arange(total, dtype=jnp.int32)
         chunk_doc = jax.vmap(lambda row: jnp.searchsorted(row, chunk_idx, side="right"))(chunk_ends)
         alive = chunk_doc < documents
         chunk_doc = jnp.minimum(chunk_doc, documents - 1)
-        last = jnp.zeros((rows, total), jnp.bool_).at[lines, last_at].set(True, mode="drop")
+        last = scatter_rows(rows_like(jnp.zeros((rows, total), jnp.bool_), firsts), last_at,
+                            jnp.ones_like(last_at, jnp.bool_))
         final = last & (chunk_doc == tok_doc[:, -1:])
-        within = jax.vmap(lambda row, at, vals: row.at[at].set(vals))(
-            jnp.zeros((rows, total * chunk), jnp.int32), aligned, tok_within)
+        within = scatter_rows(rows_like(jnp.zeros((rows, total * chunk), jnp.int32), firsts), aligned,
+                              tok_within)
         return cls(aligned, loads, stores, total * chunk, chunk_doc, alive, last, final, within)
 
     def laid(self, *operands):
@@ -638,3 +693,82 @@ class ForkedChunks:
         # error each document alone takes from float64 summed after (armada, 11-11).
         weighed = jnp.where((self.taken >= 0)[:, None], weight, 0)
         return entry_write(jnp.moveaxis(key, 1, 2), jnp.moveaxis(value, 1, 2), weighed[..., None, None])
+
+
+def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, scale: float | None,
+                   reverse: bool):
+    """fla's `chunk_local_cumsum_scalar_kernel` (fla/ops/utils/cumsum.py:33-73) for one chunk of one
+    head, of each column of a gate per key dimension (fla's vector kernel, :90-133) too: forward, fla's
+    inclusive cumulative sum over its tokens and its `scale`, in float64 and rounded once to fp32 (fla's
+    fp32 sum and its fp32 scaling put Kimi delta attention's final memory 1.9 times fla's recorded torch's
+    distance from float64, 1.8 with this, SE-dbg-kda-stage-1a95620b8); every kernel takes the difference
+    of two positions as a range's exponent. With a second output (`rest`), the float64 sum's remainder
+    below its fp32 rounding, so a range's exponent is the his' difference and the los' (`algebra.apart`):
+    a steep step's rounding otherwise loses the mild steps after it. `reverse`, the decay's gradient,
+    sums from the end compensated, each running sum a `(hi, lo)` pair (`compensated_add`) taken token
+    by token and stored rounded once."""
+    start, count = _chunk_of(chunk_ref, chunk, aligned)
+    if not reverse:
+        @pl.when(count > 0)
+        def _():
+            tokens = read_rows(_rows(s_ref, start, chunk), count)
+            with jax.enable_x64():
+                total = jnp.cumsum(tokens.astype(jnp.float64), axis=0)
+                total = total if scale is None else total * scale
+                rounded = total.astype(jnp.float32)
+                remainder = (total - rounded.astype(jnp.float64)).astype(jnp.float32)
+            write_rows(_rows(o_ref, start, chunk), count, rounded)
+            for lo_ref in rest:
+                write_rows(_rows(lo_ref, start, chunk), count, remainder)
+        return
+
+    def step(i, total):
+        row = start + count - 1 - i
+        token = _rows(s_ref, row, 1)[...].astype(jnp.float32)
+        if scale is not None:
+            token = token * scale
+        total = compensated_add(total, (token, jnp.zeros_like(token)))
+        _rows(o_ref, row, 1)[...] = total[0] + total[1]
+        return total
+
+    zero = jnp.zeros((1, *s_ref.shape[1:]), jnp.float32)
+    jax.lax.fori_loop(0, count, step, (zero, zero))
+
+
+@dataclasses.dataclass(frozen=True)
+class ChunkLocalCumsum(_Launch):
+    """`recurrence.cumulated`'s launch (tuning.KernelOp), fla's `chunk_local_cumsum`."""
+
+    revision: int = 2
+
+    NAME = "cumulated"
+    KEYS, VALUES = None, None
+    PICKS = _picks(Tiles(0, 0, 2, 1))
+
+    def _fwd(self, g: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
+             scale: float | None, reverse: bool, interpret: bool, config: Tiles,
+             compensated: bool = False, return_residuals: bool = False):
+        from jax.experimental.pallas import triton as plgpu
+
+        spans = Sequences(chunk_spans, sequence_spans)
+        warps, stages = config.warps, config.stages
+        batch, length, heads, *columns = (int(size) for size in g.shape)
+        aligned = _aligned(spans, batch, length, chunk)
+        # A decay per key dimension in 64-column blocks, fla's vector kernel's BS.
+        blocks = [min(64, width) for width in columns]
+        tiles = [width // block for width, block in zip(columns, blocks, strict=True)]
+        spec = pl.BlockSpec((batch * length, None, *blocks), lambda i_t, h, *i_k: (0, h, *i_k))
+        outputs = 1 + compensated
+        out = launches.pallas_call(
+            functools.partial(_cumsum_kernel, chunk=chunk, aligned=aligned, scale=scale, reverse=reverse),
+            grid=(spans.chunks.shape[0], heads, *tiles),
+            in_specs=[_CHUNK, spec], out_specs=[spec] * outputs,
+            out_shape=[jax.ShapeDtypeStruct((batch * length, heads, *columns), jnp.float32)] * outputs,
+            compiler_params=plgpu.CompilerParams(num_warps=warps, num_stages=stages),
+            interpret=interpret, name="recurrence_cumulated",
+        )(spans.chunks, *_flat(g))
+        out = tuple(part.reshape(g.shape) for part in out)
+        return (out if compensated else out[0]), None
+
+
+CHUNK_LOCAL_CUMSUM = ChunkLocalCumsum()

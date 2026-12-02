@@ -19,13 +19,16 @@ FIXTURES = Path(__file__).parent / 'fixtures' / 'hf'
 
 @attending("reference")
 def test_gpt2_same_weight_logits_and_cached_generation():
-    """The biased two-projection block matches fp32 eager transformers.
+    """The biased two-projection block matches fp32 eager transformers, and both the generation loop and
+    the public task continue a prompt as the reference does.
 
     Observed max error 2.38e-7 on CPU against the RTX 4080 reference at
     highest precision. The 1e-4 bound is the existing dense-family fp32 bound. Scattered
     LayerNorm scales, biases and learned positions make dropping any of
     these paths a numerical failure.
     """
+    from dew.inference.tasks import TextGeneration
+
     directory = FIXTURES / 'gpt2-tiny'
     loaded = Pretrained.load(directory, dtype='float32')
     model = loaded.model.clone(precision=jax.lax.Precision.HIGHEST)
@@ -34,22 +37,11 @@ def test_gpt2_same_weight_logits_and_cached_generation():
     actual = np.asarray(model.apply(loaded.variables, jnp.asarray(ids)))
     np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=0)
     np.testing.assert_array_equal(actual.argmax(-1), expected.argmax(-1))
+    continuation = np.load(directory / 'generated.npy')
     generated = generate(model, loaded.variables, ids[:1, :4], 6, key=0, sampling=Sampling(temperature=0))
-    np.testing.assert_array_equal(np.asarray(generated.tokens), np.load(directory / 'generated.npy'))
-
-
-@attending("reference")
-def test_gpt2_public_generation_matches_the_reference_continuation():
-    from dew.inference.tasks import TextGeneration
-    from dew.sampling.text import Sampling
-
-    loaded = Pretrained.load(FIXTURES / 'gpt2-tiny', dtype='float32')
-    ids = np.load(FIXTURES / 'gpt2-tiny' / 'input_ids.npy')[:1, :4]
+    np.testing.assert_array_equal(np.asarray(generated.tokens), continuation)
     task = TextGeneration(loaded.model, loaded.variables, sampling=Sampling(temperature=0))
-    generated = task(ids, max_new_tokens=6, key=0)
-    np.testing.assert_array_equal(
-        np.asarray(generated.tokens), np.load(FIXTURES / "gpt2-tiny" / "generated.npy")
-    )
+    np.testing.assert_array_equal(np.asarray(task(ids[:1, :4], max_new_tokens=6, key=0).tokens), continuation)
 
 
 @attending("reference")
@@ -74,12 +66,23 @@ def test_original_bare_gpt2_weights_and_causal_buffers_preserve_logits():
         translate_weights(tensors, config, 'gpt2')
 
 
+RELEASED = {'openai-community/gpt2': '607a30d783dfa663caf39e06633721c8d4cfcd7e',
+            'EleutherAI/pythia-70m': 'a39f36b100fe8a5377810d56c3f4789b9c53ac42',
+            'facebook/opt-125m': '27dcfa74d334bc871f3234de431e71c6eeba5dd6',
+            'facebook/opt-350m': '08ab08cc4b72ff5593870b5d527cf4230323703c'}
+"""The released classic GPTs at their pinned revisions: GPT-2 small, Pythia-70m's GPT-NeoX, OPT-125m and
+OPT-350m, a 1024-wide post-LN stream over a 512-wide embedding projected in and out of it, 24 layers and no
+final norm."""
+
+
 @pytest.mark.network
-def test_released_gpt2_small_logits_and_generation_at_highest_fp32_precision(tmp_path):
+@pytest.mark.parametrize('checkpoint', sorted(RELEASED))
+def test_a_released_classic_gpts_logits_and_cached_greedy_generation(checkpoint, tmp_path):
+    """A released classic GPT's logits at highest fp32 precision and a cached greedy continuation against
+    transformers' (`check_checkpoint`)."""
     from tools.classic_gpt_reference import check_checkpoint
 
-    check_checkpoint('openai-community/gpt2', tmp_path / 'parity.json',
-                     revision='607a30d783dfa663caf39e06633721c8d4cfcd7e')
+    check_checkpoint(checkpoint, tmp_path / 'parity.json', revision=RELEASED[checkpoint])
 
 
 @attending("reference")

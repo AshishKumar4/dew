@@ -5,6 +5,8 @@ program adding each tile's dQ (`_launch_backward`). Each launch's programs walk 
 forward's do (`attention_mosaic_program`), the algebra's steps between its products."""
 
 import dataclasses
+import functools
+from collections.abc import Callable
 
 import jax.numpy as jnp
 
@@ -21,7 +23,6 @@ from dew.nn.kernels.templates.attention import (
     Hooks,
     Kind,
     PaddedCall,
-    Param,
     anchor_multipliers,
     by_power,
     interpreted_rows,
@@ -33,16 +34,23 @@ from dew.nn.kernels.templates.attention_mosaic_dq import _dq_launch, dq_sums
 from dew.nn.kernels.templates.attention_mosaic_fused import _fused_launch
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
+    _block,
     _columns,
+    _padded,
     _Program,
     _spans_of,
     approximate,
     backward_family,
+    bundle_of,
     hook_reduces,
+    padding_for,
+    placed_draws,
+    refused,
     score_places,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
 from dew.nn.kernels.templates.attention_mosaic_scores import _Backward
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 
 def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maximum, key_index, anchor_value,
@@ -50,7 +58,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                      score_params, *, score_mod, score_kinds, score_dtypes, scale: float, prescale: float,
                      spec: algebra.Forward, accurate: bool, tiles: BackwardTiles, family: mosaic.Family,
                      interpret: bool, drop: Dropout | None = None, rounded: bool = True,
-                     registered: BackwardRegisters | None = None):
+                     registered: BackwardRegisters | None = None, certify: bool = False,
+                     query_only: bool = False):
     """`gradients`' launch on this mainloop: D from the forward's split sums, each query's anchor key as the
     first pass chose it. Two launches: the dQ program's sums, their finish (`gradient.dq_finish`) and the
     dK/dV program under its refined D, whose cotangents sum to 0 where the first pass's do not (a small weight
@@ -67,7 +76,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     The query arrives the call's own: its logits are those of the query taken by `prescale` (`by_power`) at
     `scale`, the scale left (`gradients`), which `spec` takes; dK and dV leave fp32 where the caller takes
     them unrounded (`rounded`, `MosaicBackward.rounded`). Each launch states its registers by `registered`
-    (`_Backward.registers`)."""
+    (`_Backward.registers`). Under `certify` (`MosaicBackward.certify`, off in production) it returns last the
+    D about each query's anchor that `split_delta` took, which the dQ program's sums are about."""
     spec = dataclasses.replace(spec, scale=scale, prescale=prescale)
     width, value_width = query.shape[-1], value.shape[-1]
     _, state_total = gradient.off_anchor_start(peak0, total0, maximum, value_width, shift)
@@ -79,47 +89,46 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
         # first pass of its own (row 2252, the centre launch's dropped products recomputed every key tile).
         values = kept(values, anchor_multipliers(drop, key_index)[..., None])
     # D's and the anchor's products with dO, summed as the launch's issuer sums dP
-    # (`gradient.off_anchor_delta`).
+    # (`gradient.off_anchor_delta`), the numerators that read the split sums in one product (`together`).
     # The forward's split sums hold its multiplier's reach (`algebra.Forward.units`).
     bound, reach = (1.0, 1.0) if drop is None else (drop.bound, drop.reach)
     anchor, delta, chosen = gradient.split_delta(others, own, others_total, forward_total, state_total,
                                                 values, cotangent, key_index, shift,
                                                 rows=interpreted_rows if interpret else gradient.summed_rows,
-                                                dropped=bound, power=reach)
+                                                dropped=bound, power=reach, together=True)
     # The family's swizzled tiles hold whole rows (`Family.column_unit`).
     query, key, value, dout = (_columns(array, family.column_unit(array.dtype))
                                for array in (query, key, value, dout))
     steps = key.shape[1] // tiles.block_k
     program = _Program(family, tiles, steps, min(tiles.stages, steps), spec.keys, spec.form == "causal",
                        spec.queries)
-    hooks = Hooks(score_mod, tuple(map(Param, score_params, score_kinds)))
+    hooks = Hooks(score=Hook(score_mod, tuple(map(Side, score_params, score_kinds))))
     # The accurate form's exponentials exact: the hardware's ex2.approx flushes a subnormal weight to zero,
     # whose product with a large score cotangent the reference keeps (row 2022, ET-SUBFIX2-h100).
     approx_math = not accurate and approximate(hooks, (tiles.block_q, tiles.block_k), value_width,
                                                differentiated=True)
     walk = _Backward(program, spec, accurate, tiles.consumers, interpret, tiles.fused, score_kinds,
                      approx_math, score_places(hooks), drop is not None, hook_reduces(hooks), rounded,
-                     registered)
+                     registered, query_only=query_only)
     padded = PaddedCall(query, key, value, start, end, query_ids, key_ids, (), (), query.shape[1], spec.keys)
-    spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, readers=True,
+    spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, readers=not query_only,
                       pair=tiles.consumers * tiles.block_q)
     # The queries taken by the call's power: the logits' operand of the two launches (`_dkv_step`).
     scaled = by_power(query, prescale)
-    # The dK/dV launch on its own layout (`BackwardTiles.dkv`).
-    dkv_tiles = tiles.dkv
-    dkv_walk = dataclasses.replace(walk, program=dataclasses.replace(
-        program, family=backward_family(bundles.named(dkv_tiles.family, query.dtype, generation.gpu_target()),
-                                        dkv_tiles),
-        tiles=dkv_tiles),
-        consumers=dkv_tiles.consumers)
-    # The dK/dV launch's readers by its own blocks where it has them (`BackwardTiles.dkv_blocks`).
-    dkv_spans = (spans if (dkv_tiles.block_q, dkv_tiles.block_k) == (tiles.block_q, tiles.block_k)
-                 else _spans_of(spec, padded, dkv_tiles.block_q, dkv_tiles.block_k, readers=True))
+    def key_gradient_walk():
+        # The full result alone reads the dK/dV program's backward spans and layout.
+        dkv = tiles.dkv
+        layout = backward_family(bundles.named(dkv.family, query.dtype, generation.gpu_target()), dkv)
+        key_walk = dataclasses.replace(walk, program=dataclasses.replace(program, family=layout, tiles=dkv),
+                                       consumers=dkv.consumers)
+        same = (dkv.block_q, dkv.block_k) == (tiles.block_q, tiles.block_k)
+        return (spans if same else _spans_of(spec, padded, dkv.block_q, dkv.block_k, readers=True)), key_walk
     if walk.fused:
         if tiles.shared_keys:
             dq, dk, dv = _coop_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
                                       spans, walk=walk)
         elif tiles.dkv_apart:
+            dkv_spans, dkv_walk = key_gradient_walk()
             # The fused launch keys first on its own layout (`BackwardTiles.dkv`): its consumers' shares of a
             # slot's queries each a warpgroup MMA's rows, dQ added a tile at a time.
             dq, dk, dv = _dkv_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
@@ -130,10 +139,13 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
         mass = gradient.split_mass(own, others_total, forward_total, shift)
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
         return (dq[..., :width], delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen,
-                dk[..., :width], dv[..., :value_width])
+                dk[..., :width], dv[..., :value_width], *((delta,) if certify else ()))
     # The dQ program reads its queries for their logits alone.
     dq_sum, keyed, rows = _dq_launch(scaled, key, value, dout, maximum, forward_total,
                                      anchor, delta, chosen, spans, score_params, drop, walk=walk)
+    if query_only and not accurate:
+        _, ratio = gradient.dq_denominator(forward_total, state_total, rows[0])
+        return (dq_sum[..., :width] * jnp.swapaxes(ratio, 1, 2)[..., None],)
     dq_swapped = jnp.swapaxes(dq_sum, 1, 2)
     # The fast form's keyed sums are never read (`dq_finish`): a placeholder there.
     keyed = jnp.zeros_like(dq_swapped) if keyed is None else jnp.swapaxes(keyed, 1, 2)
@@ -141,10 +153,29 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     dq, refined, lost, denominator, mass, dq_grads = gradient.dq_finish(
         sums, forward_total, state_total, peak0, (total0, initial_term), maximum, anchor, delta,
         accurate=accurate)
+    if query_only:
+        return (jnp.swapaxes(dq, 1, 2)[..., :width],)
+    dkv_spans, dkv_walk = key_gradient_walk()
     dk, dv, *key_tile = _dkv_launch(query, key, value, dout, maximum, denominator, anchor, refined, chosen,
                                     dkv_spans, score_params, drop, scaled, walk=dkv_walk)
     summed_kinds = [kind for kind in score_kinds if kind in DQ_GRADS]
     head_query = tuple(grad.sum(axis=-1)[None, :, :, None] if kind == Kind.HEAD else grad
                        for grad, kind in zip(dq_grads, summed_kinds, strict=True))
     return (jnp.swapaxes(dq, 1, 2)[..., :width], refined, anchor, maximum, denominator, mass, lost, chosen,
-            *head_query, dk[..., :width], dv[..., :value_width], *key_tile)
+            *head_query, dk[..., :width], dv[..., :value_width], *key_tile, *((delta,) if certify else ()))
+
+
+def launch_gradients[Result](finish: Callable[..., Result], query, key, value, dout, spans, hooks, residuals,
+                             *, interpret, config, spec, registered, accurate, rounded, query_only, certify
+                             ) -> Result:
+    """Run the configured walk and hand its padded outputs to their requested gradient form."""
+    family = bundle_of(config, query.dtype)
+    if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=True, family=family):
+        raise NotImplementedError(reason)
+    padded_queries, padded_keys = _padded(spans.start.shape[1], key.shape[1], config)
+    launch = functools.partial(_launch_backward, spec=spec, accurate=accurate, tiles=config, family=family,
+                               interpret=interpret,
+                               drop=placed_draws(hooks.drop, padded_queries, padded_keys),
+                               rounded=rounded, registered=registered, query_only=query_only, certify=certify)
+    return finish(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
+                  scale=spec.scale, prepare=padding_for(family))

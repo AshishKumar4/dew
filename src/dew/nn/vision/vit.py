@@ -30,6 +30,7 @@ from flax.typing import Dtype, Initializer, PrecisionLike
 
 from dew.batch import coordinates
 from dew.nn.activations import activation as named_activation
+from dew.nn.attention_residuals import AttentionResiduals, DepthAttention
 from dew.nn.backbones.decoder_block import DecoderBlock
 from dew.nn.blocks import table_rows, torch_bicubic_resize, torch_cubic_weights
 from dew.nn.conv import Conv
@@ -177,6 +178,10 @@ class ViTLayout:
     """Whether a row's merge blocks are averaged over its frames after the blocks, the row returning its
     first frame's places and zeros past them (MoonViT's temporal pooling, `tpool_patch_merger`)."""
     branch_scale: float | None = None
+    attention_residuals: AttentionResiduals | None = None
+    """A depth state the blocks read in place of the running residual (`dew.nn.attention_residuals`):
+    DeepCrossAttention's (`AttentionResiduals.deep_cross`, its paper's ViT-S/16), read once more before
+    the post norm; None the running residual."""
     rope_theta: float = 10000.0
     rotary_columns_first: bool = False
     rotary_interleaved: bool = False
@@ -264,6 +269,7 @@ def vit_block(layout: ViTLayout, index: int, *, dtype: Dtype | None,
     keys where the layout says, or a grid convolution in its place, and a pre-norm feed-forward, both
     residual."""
     band = layout.attention[index] == "band"
+    depth = layout.attention_residuals
     mixer = None
     if layout.attention[index] == "conv":
         mixer = functools.partial(GatedGridConv, emb_features=layout.hidden_size, kernel=layout.conv_kernel,
@@ -278,8 +284,45 @@ def vit_block(layout: ViTLayout, index: int, *, dtype: Dtype | None,
                       rope_theta=layout.rope_theta,
                       branch_scale=layout.branch_scale, attention_bias=layout.attention_bias,
                       qk_norm=layout.qk_norm, scale_after_cast=layout.scale_after_cast, mixer=mixer,
-                      packed=layout.packed, window=layout.band if band else None, dtype=dtype,
+                      # Each depth site's input its own: the sites project apart, as a packed one
+                      # reads its members' columns once a site (`joined.members_apart`).
+                      packed=layout.packed and (depth is None or not depth.query_fed),
+                      window=layout.band if band else None,
+                      residual_site=None if depth is None else depth.site(index),
+                      depth_sites=depth is not None and depth.query_fed, dtype=dtype,
                       precision=precision, name=f"blocks_{index}")
+
+
+def _segments(layout: ViTLayout, valid, frame, windows, *, images: bool) -> dict:
+    """Each attention kind's segment ids `[B, tokens]` (`ViTLayout.attention`), None where it attends
+    unmasked: an NCHW image is one frame with no padding, its full layers unmasked. A packed row's special
+    tokens (a class token, registers) join its first frame in its full layers: a row one image, as a tower
+    holding them packs it."""
+    segments = {
+        "full": None if images else jnp.where(valid, frame + 1, 0),
+        "band": jnp.where(valid, frame + 1, 0),
+        "conv": jnp.where(valid, frame + 1, 0),
+        "item": jnp.where(valid, 1, 0),
+        "window": None if windows is None else jnp.where(valid, windows + 1, 0),
+    }
+    tokens = layout.special_tokens
+    if tokens.count and not images:
+        if set(layout.attention) != {"full"} or set(layout.order) != {"patches"} or any(layout.sinks):
+            raise ValueError("a packed image's special tokens join its patches in full layers alone, in "
+                             "their own order and with no sinks")
+        full = segments["full"]
+        joined = jnp.ones((full.shape[0], tokens.count), full.dtype)
+        segments["full"] = jnp.concatenate([joined, full] if tokens.cls == "first" else [full, joined],
+                                           axis=1)
+    return segments
+
+
+def _depth_entered(layout: ViTLayout, hidden: jax.Array) -> jax.Array:
+    """The embedded patches `[B, S, D]` as the residual the blocks take: under `attention_residuals` the
+    first partial after empty blocks, `[B, S, blocks + 1, D]`, which each layer's token order gathers as it
+    gathers the hidden states; else as they are."""
+    depth = layout.attention_residuals
+    return hidden if depth is None else depth.entered(hidden, layout.depth)
 
 
 def _gather(x, index):
@@ -320,6 +363,16 @@ class VisionTransformer(nn.Module):
             self.post_norm = RMSNorm(epsilon=outer, with_scale=lay.post_norm_affine,
                                      scale_after_cast=lay.scale_after_cast, dtype=self.dtype,
                                      name="post_norm")
+        if lay.attention_residuals is not None:
+            self.output_res = self._output_read()
+
+    @nn.nowrap
+    def _output_read(self, **unbound) -> DepthAttention:
+        """The depth read after the last block (`ViTLayout.attention_residuals`), over the whole state."""
+        depth = self.layout.attention_residuals
+        assert depth is not None
+        return depth.output_read(self.layout.hidden_size, _stated(self.layout.norm_eps), self.layout.depth,
+                                 name="output_res", **unbound)
 
     @nn.nowrap
     def image_lengths(self, sample_shape: tuple[int, ...], rows: int) -> np.ndarray:
@@ -330,9 +383,14 @@ class VisionTransformer(nn.Module):
         lay = self.layout
         length, = matching_lengths(lengths)
         pixels = lay.in_channels * lay.temporal_patch_size * lay.patch_size ** 2
-        return projection_flops(lengths, pixels, lay.hidden_size) + sum(
-            vit_block(lay, index, dtype=self.dtype, precision=self.precision).model_flops(
-                (length + lay.special_tokens.count).astype(np.int64)) for index in range(lay.depth))
+        tokens = (length + lay.special_tokens.count).astype(np.int64)
+        count = projection_flops(lengths, pixels, lay.hidden_size) + sum(
+            vit_block(lay, index, dtype=self.dtype, precision=self.precision).model_flops(tokens)
+            for index in range(lay.depth))
+        if lay.attention_residuals is not None:
+            read = self._output_read(parent=None)
+            count += read.depth_flops(tokens, read.sources)
+        return count
 
     def __call__(self, pixel_values, grid_thw=None) -> jax.Array:
         return self._finished(self._sequence(pixel_values, grid_thw), pixel_values)
@@ -405,15 +463,8 @@ class VisionTransformer(nn.Module):
                   else jnp.argsort(jnp.where(valid, key, last), axis=1, stable=True)
                   for name, key in keys.items() if key is not None}
 
-        segments = {
-            # An NCHW image is one frame with no padding: its full layers attend unmasked.
-            "full": None if images else jnp.where(valid, frame + 1, 0),
-            "band": jnp.where(valid, frame + 1, 0),
-            "conv": jnp.where(valid, frame + 1, 0),
-            "item": jnp.where(valid, 1, 0),
-            "window": None if windows is None else jnp.where(valid, windows + 1, 0),
-        }
-        current = "patches"
+        segments = _segments(lay, valid, frame, windows, images=images)
+        current, hidden = "patches", _depth_entered(lay, hidden)
         for index in range(lay.depth):
             wanted = lay.order[index]
             if wanted != current:
@@ -435,9 +486,10 @@ class VisionTransformer(nn.Module):
                                          rotary_positions=_gather(rotary, order), position_bias=bias)
             hidden = vit_block(lay, index, dtype=self.dtype, precision=self.precision)(
                 hidden, attention_metadata=metadata)
+        # Back in the processor's order, the depth state read once more where the blocks carried one.
         leaving = orders[current]
-        if leaving is not None:
-            hidden = _gather(hidden, jnp.argsort(leaving, axis=1))
+        hidden = _gather(hidden, None if leaving is None else jnp.argsort(leaving, axis=1))
+        hidden = hidden if lay.attention_residuals is None else self.output_res(hidden)
         if lay.post_norm is not None and lay.post_norm_scope == "sequence":
             hidden = self.post_norm(hidden)
         if lay.pool_frames:

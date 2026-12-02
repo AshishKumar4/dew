@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -19,25 +20,36 @@ import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, NamedTuple, Protocol, TypedDict, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    BinaryIO,
+    Literal,
+    NamedTuple,
+    Protocol,
+    TypedDict,
+    overload,
+    runtime_checkable,
+)
 
-import aiohttp
 import fsspec
 from filelock import FileLock, Timeout
 from fsspec.implementations.cached import CachingFileSystem, WholeFileCacheFileSystem
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.spec import AbstractFileSystem
-from gcsfs import GCSFileSystem
-from huggingface_hub import HfFileSystem, parse_hf_uri, try_to_load_from_cache
-from huggingface_hub.file_download import REGEX_COMMIT_HASH
-from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
-from s3fs import S3FileSystem
+from typing_extensions import TypeIs
 
 from dew._builds import dew_cache_dir
 from dew._files import inside, write_atomically
 from dew._records import JSON, json_value, record, text
 from dew.data.retention import LocalRetention, evictable, read_pin
 from dew.data.shared import SharedMapping
+
+if TYPE_CHECKING:
+    from fsspec.implementations.http import HTTPFileSystem
+    from gcsfs import GCSFileSystem
+    from huggingface_hub import HfApi, HfFileSystem
+    from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
+    from s3fs import S3FileSystem
 
 
 class PreconditionFailed(FileExistsError):
@@ -47,6 +59,38 @@ class PreconditionFailed(FileExistsError):
 class SourceChanged(OSError):
     """An object Dew's mirror downloaded holding other bytes than those it was to hold: the size and
     digest a caller named (`source_snapshot`), or its store's version of it as the download began."""
+
+
+PROVIDERS = {
+    "s3": ("s3fs", "S3FileSystem"),
+    "gs": ("gcsfs", "GCSFileSystem"),
+    "http": ("fsspec.implementations.http", "HTTPFileSystem"),
+    "hf": ("huggingface_hub.hf_file_system", "HfFileSystem"),
+}
+"""Each store Dew reads natively (`is_filesystem`) and the module exporting its provider's class, as Dew
+imported it (gcsfs's the package's, its extended filesystem where gcsfs enables that, review of row 5556's
+head): the class itself, whatever protocols a filesystem states (a storage profile's are its own name and
+its base's, `_profile`) or fsspec's registry holds for them."""
+
+
+@overload
+def is_filesystem(fs: AbstractFileSystem, store: Literal["s3"]) -> TypeIs[S3FileSystem]: ...
+@overload
+def is_filesystem(fs: AbstractFileSystem, store: Literal["gs"]) -> TypeIs[GCSFileSystem]: ...
+@overload
+def is_filesystem(fs: AbstractFileSystem, store: Literal["http"]) -> TypeIs[HTTPFileSystem]: ...
+@overload
+def is_filesystem(fs: AbstractFileSystem, store: Literal["hf"]) -> TypeIs[HfFileSystem]: ...
+def is_filesystem(fs: AbstractFileSystem, store: str) -> bool:
+    """Whether `fs` is an instance of `store`'s provider class (`PROVIDERS`), read from its module where this
+    process imported it, which it did if `fs` is one: so asking imports no store's package, and a process
+    reading none of them imports none (gcsfs, s3fs and their transports, the Hub's client: a second or more
+    of a process's start before its first step, row 5556)."""
+    module, name = PROVIDERS[store]
+    # None where the module is not imported, or is importing and has not bound the class yet (CPython lists
+    # a module as it starts executing), which no filesystem is an instance of yet.
+    provider = getattr(sys.modules.get(module), name, None)
+    return isinstance(provider, type) and isinstance(fs, provider)
 
 
 READ_AFTER_WRITE = frozenset({"s3", "gs", "gcs", "file", "memory"})
@@ -215,7 +259,7 @@ class BoundedFileCache(WholeFileCacheFileSystem):
             namespace = kwargs.get("target_protocol")
             if isinstance(remote, AbstractFileSystem):
                 namespace = remote.protocol
-                if isinstance(remote, S3FileSystem):
+                if is_filesystem(remote, "s3"):
                     namespace = (namespace, remote.endpoint_url or remote.client_kwargs.get("endpoint_url"))
             digest = hashlib.sha256(json.dumps(namespace, sort_keys=True).encode()).hexdigest()[:16]
             kwargs["cache_storage"] = os.path.join(dew_cache_dir(), "transport", digest)
@@ -541,9 +585,12 @@ def content_version(fs: AbstractFileSystem, path: str, size: int) -> str:
 
 def pinned_by_url(fs: AbstractFileSystem, path: str) -> bool:
     """Whether the object at `path` is one version by its URL alone: a Hub repository's file at a full
-    commit, which no write moves."""
-    if not isinstance(fs, HfFileSystem):
+    commit, which no write moves, read directly or through a transport cache over the Hub (`backing`)."""
+    if not is_filesystem(backing(fs), "hf"):
         return False
+    from huggingface_hub import parse_hf_uri
+    from huggingface_hub.file_download import REGEX_COMMIT_HASH
+
     revision = parse_hf_uri(f"hf://{path}").revision
     return revision is not None and REGEX_COMMIT_HASH.fullmatch(revision) is not None
 
@@ -626,7 +673,9 @@ class Store:
         if scheme in ("gs", "gcs"):
             # A GCS request idle past `idle_seconds` fails, as every S3 request does, unless its options
             # bound it otherwise.
-            idle = aiohttp.ClientTimeout(sock_connect=self.idle_seconds, sock_read=self.idle_seconds)
+            from aiohttp import ClientTimeout
+
+            idle = ClientTimeout(sock_connect=self.idle_seconds, sock_read=self.idle_seconds)
             if len(layers) == 1:
                 options.setdefault("requests_timeout", idle)
             else:
@@ -641,6 +690,8 @@ class Store:
         Hub file the cache lacks, where `resolve` places it."""
         fs, path = self.resolve()
         if pinned_by_url(fs, path):
+            from huggingface_hub import parse_hf_uri, try_to_load_from_cache
+
             uri = parse_hf_uri(f"hf://{path}")
             if uri.revision is not None:
                 held = try_to_load_from_cache(uri.id, uri.path_in_repo, revision=uri.revision,
@@ -653,11 +704,20 @@ class Store:
     def pinned(self) -> Store:
         """This object at the commit its revision names now, where it is a Hub repository's file at a
         branch or a tag, which a later commit moves (a file at a commit is one version by its URL,
-        `pinned_by_url`); this object itself on any other store, and at a commit already."""
+        `pinned_by_url`), read directly or through a transport cache over the Hub, which it keeps in front;
+        this object itself on any other store, and at a commit already."""
         fs, path = self.resolve()
-        if not isinstance(fs, HfFileSystem) or pinned_by_url(fs, path):
+        hub = backing(fs)
+        if not is_filesystem(hub, "hf") or pinned_by_url(fs, path):
             return self
-        return replace(self, url="hf://" + _hub_commit(fs, path)[1])
+        # At the Hub, its transport chain kept in front (`blockcache::hf://...@main/...` is read at the commit
+        # through the same cache): a chain's last link is the store's own URL (row 13554), its scheme the
+        # Hub filesystem it names, a storage profile's with its credential among them (`privatehub://`,
+        # `_profile`; row 13709).
+        chain, _, last = self.url.rpartition("::")
+        # Its scheme as it is written, the Hub's own where its storage options name the filesystem.
+        scheme = last.split("://", 1)[0] if "://" in last else "hf"
+        return replace(self, url=f"{chain}::" * bool(chain) + f"{scheme}://" + _hub_commit(hub, path)[1])
 
     def cached(self) -> Store:
         if self.url.startswith("dewcache::"):
@@ -685,7 +745,7 @@ class Store:
         # A local path is where this host mounted the data, not how it is reached.
         settings: dict[str, object] = (
             {"protocol": fs.protocol} if local(fs) else {"url": self.url, "protocol": fs.protocol})
-        if isinstance(fs, S3FileSystem):
+        if is_filesystem(fs, "s3"):
             settings.update(
                 endpoint=fs.client_kwargs.get("endpoint_url") or fs.endpoint_url,
                 region=fs.client_kwargs.get("region_name"),
@@ -813,7 +873,7 @@ class Store:
             if str(fs.ukey(path)) != version:
                 raise OSError(f"{self.url} changed while it was read")
             return Versioned(payload, version)
-        if isinstance(fs, S3FileSystem):
+        if is_filesystem(fs, "s3"):
             from fsspec.asyn import sync
 
             loop = fs.loop
@@ -833,7 +893,7 @@ class Store:
             metadata = fs.info(path)
             version = str(metadata["generation"])
             return Versioned(fs.cat_file(path, generation=version, concurrency=1), version)
-        if not isinstance(fs, HfFileSystem):
+        if not is_filesystem(fs, "hf"):
             raise ValueError(f"conditional publication is unavailable for {self.url}")
         version, pinned = _hub_commit(fs, path)
         return Versioned(fs.cat_file(pinned), version)
@@ -866,7 +926,7 @@ class Store:
                 return fs.put_conditional(path, payload, version)
             except FileExistsError as error:
                 raise PreconditionFailed(self.url) from error
-        if isinstance(fs, S3FileSystem):
+        if is_filesystem(fs, "s3"):
             from botocore.exceptions import ClientError
 
             if fs.loop is None:
@@ -886,7 +946,7 @@ class Store:
                 raise
             fs.invalidate_cache()
             return outcome["ETag"]
-        if isinstance(fs, GCSFileSystem):
+        if is_filesystem(fs, "gs"):
             bucket, key, _ = fs.split_path(path)
             # The JSON API's upload root beside the API root the filesystem reads (`base`).
             location = fs.base.removesuffix("storage/v1/")
@@ -906,19 +966,15 @@ class Store:
                 raise PreconditionFailed(self.url) from error
             fs.invalidate_cache()
             return str(outcome["generation"])
-        from huggingface_hub import CommitOperationAdd, HfApi
+        from huggingface_hub import CommitOperationAdd
         from huggingface_hub.errors import HfHubHTTPError
 
-        if not isinstance(fs, HfFileSystem):
+        if not is_filesystem(fs, "hf"):
             raise ValueError(f"conditional publication is unavailable for {self.url}")
-        resolved = fs.resolve_path(path)
-        if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
-            raise ValueError(f"conditional HF publication needs a repository object URL: {self.url}")
-        api = HfApi(token=fs.token)
-        parent = (
-            version
-            or api.repo_info(resolved.repo_id, repo_type=resolved.repo_type, revision=resolved.revision).sha
-        )
+        resolved, api = hub_repository(
+            fs, path, f"conditional HF publication needs a repository object URL: {self.url}")
+        # The caller's parent where it names one (its compare-and-swap's), else the revision's head now.
+        parent = version or hub_head(api, resolved)
         if parent is None:
             raise ValueError(f"HF publication has no parent commit at {self.url}")
         pinned = f"{resolved.repo_type}s/{resolved.repo_id}@{parent}/{resolved.path_in_repo}"
@@ -940,15 +996,29 @@ class Store:
         return outcome.oid
 
 
-def _hub_commit(fs: HfFileSystem, path: str) -> tuple[str, str]:
-    """The commit the revision of `path`, a Hub repository's file, names now, and the file's path at it."""
+def hub_repository(fs: HfFileSystem, path: str, refused: str
+                   ) -> tuple[HfFileSystemResolvedRepositoryPath, HfApi]:
+    """`path`'s Hub repository as `fs` resolves it, and a client of `fs`'s own endpoint and token (`HfApi`),
+    the one place a store, a sink and a publication reach a repository by (row 14125's endpoint among
+    them); refused with `refused` where `path` names none (a bucket's)."""
+    from huggingface_hub import HfApi
+    from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
+
     resolved = fs.resolve_path(path)
     if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
-        raise ValueError(f"a Hub object at a commit needs a repository file's URL: hf://{path}")
-    from huggingface_hub import HfApi
+        raise ValueError(refused)
+    return resolved, HfApi(endpoint=fs.endpoint, token=fs.token)
 
-    version = (HfApi(token=fs.token)
-               .repo_info(resolved.repo_id, repo_type=resolved.repo_type, revision=resolved.revision).sha)
+
+def hub_head(api: HfApi, resolved: HfFileSystemResolvedRepositoryPath) -> str | None:
+    """The commit `resolved`'s revision names now, read afresh from the Hub (`HfApi.repo_info`)."""
+    return api.repo_info(resolved.repo_id, repo_type=resolved.repo_type, revision=resolved.revision).sha
+
+
+def _hub_commit(fs: HfFileSystem, path: str) -> tuple[str, str]:
+    """The commit the revision of `path`, a Hub repository's file, names now, and the file's path at it."""
+    resolved, api = hub_repository(fs, path, f"a Hub object at a commit needs a repository file's URL: hf://{path}")
+    version = hub_head(api, resolved)
     if version is None:
         raise ValueError(f"Hub source hf://{path} did not resolve to a commit")
     return version, f"{resolved.repo_type}s/{resolved.repo_id}@{version}/{resolved.path_in_repo}"

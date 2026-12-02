@@ -453,8 +453,8 @@ def _trainer(case, fields: Layout, *, one_device: bool = False, accumulation: in
                 if one_device:
                     _initial[(repr(case), accumulation)] = jax.tree.map(lambda leaf: leaf.copy(), state)
                 return state, shardings, position
-            # Held as this layout's step holds it: a stage-local run's layers stacked by stage (`staged`).
-            state = self.staged(jax.tree.map(lambda leaf: leaf.copy(), held))
+            # Held as this layout's step holds it: a stage-local run's layers stacked by stage (`_as_step`).
+            state = self._as_step(jax.tree.map(lambda leaf: leaf.copy(), held))
             return state, jax.tree.map(lambda leaf: leaf.sharding, state), None
 
     # Devices the peak table does not name (a CPU's) measure no link, so no projection would spread
@@ -804,7 +804,7 @@ def _random() -> tuple:
 @functools.cache
 def _unrounded() -> frozenset:
     """Equations that select or order values without rounding them, or run programs whose own equations the
-    audits read (`reached`, through the gate's `equations`), as every call does (`Primitive.inlined_call`)
+    audits read (`reached`, through the gate's `equations`), as every call does (`programs.is_inlined_call`)
     and every operation that only moves entries (`dew.nn.programs.rearranges`), both read beside these: a
     float32 boundary value they carry past the boundaries stays the witnessed value, and only an equation
     that rounds past them must be float64."""
@@ -827,10 +827,11 @@ def _rounds(eqn) -> bool:
     import numpy as np
     from jax.extend import core
 
+    from dew.nn import programs
     from dew.nn.conv import _barrier_p
 
     primitive = eqn.primitive
-    if (primitive in _unrounded() or primitive.rearranges or primitive.inlined_call
+    if (primitive in _unrounded() or programs.rearranges(primitive) or programs.is_inlined_call(primitive)
             or primitive is _barrier_p):
         return False
     if primitive is jax.lax.convert_element_type_p:

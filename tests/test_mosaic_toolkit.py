@@ -28,6 +28,7 @@ from dew.nn.kernels.templates import (
     mosaic,
     mosaic_sm80,
     outputs,
+    persistent,
     product,
     resources,
     rings,
@@ -321,15 +322,10 @@ def test_a_launch_with_a_joined_correction_warpgroup_counts_its_registers_in_its
                 family.scheduled(2, print, lambda: None, joined=given, bodies=bodies)
 
 
-def test_a_pairs_step_is_the_pairs_block_its_ctas_split_and_its_bundle_is_a_configs():
+def test_a_pairs_step_is_the_pairs_block_its_ctas_split():
     """A pair's step (`rings.Paired` indices) is the pair's block, the slot's twice along the axis its CTAs
-    split, at the indices in the pair's blocks (`viewed`'s `Split`), where a plain step is the slot's block;
-    and the pair's bundle (`mosaic_sm100.PAIR`, its products over a cluster of two, each CTA a half of
-    tcgen05's widest product's columns) is composed for a Blackwell launch stating its accumulators and
-    reached by a config's name, where a device without tcgen05 composes none. Its ref the host CPU's (a
-    tier's prepare computes on no device)."""
-    from dew.nn.kernels.templates import bundles, mosaic_sm100
-
+    split, at the indices in the pair's blocks (`viewed`'s `Split`), where a plain step is the slot's block.
+    Its ref the host CPU's (a tier's prepare computes on no device)."""
     with on_the_host():
         ref = jax.new_ref(jnp.arange(256 * 512, dtype=jnp.float32).reshape(256, 512))
         block = (64, 128)
@@ -338,14 +334,6 @@ def test_a_pairs_step_is_the_pairs_block_its_ctas_split_and_its_bundle_is_a_conf
         np.testing.assert_array_equal(np.asarray(split.ref[...]), np.asarray(ref[128:256, 256:384]))
         plain = rings.viewed((ref, lambda step: (1, step)), block, 2)
         np.testing.assert_array_equal(np.asarray(plain[...]), np.asarray(ref[64:128, 256:384]))
-
-    pair = mosaic_sm100.PAIR
-    assert (pair.cluster, pair.pairs_product, pair.widest_product) == (2, True, 128)
-    assert (mosaic_sm100.RINGS.cluster, mosaic_sm100.RINGS.pairs_product) == (1, False)
-    assert bundles.named("tcgen05.pair", jnp.bfloat16, None) is pair
-    assert pair in bundles.groups("sm100", jnp.bfloat16, stated=True)[0]
-    assert pair not in [family for group in bundles.groups("sm90", jnp.bfloat16, stated=True)
-                        for family in group]
 
 
 def test_a_launchs_register_model_runs_the_programs_its_shared_memory_holds():
@@ -475,7 +463,7 @@ def test_shared_bytes_counts_a_programs_allocations_by_lifetime():
     largest of them, every barrier 8 bytes, a named CTA barrier none (the block's hardware barrier,
     `plgpu.CtaBarrier`, a packed decode's consumers' meet); a tile scoped after its walks beside the program's
     on a family whose walks share a scope (warpgroup MMA), the larger of it and the walks on one that scopes
-    each walk apart (mma.sync's emit_pipeline)."""
+    each walk apart (mma.sync's cp.async walk, `mosaic_sm80._streamed`)."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     program = (plgpu.SMEM((100,), jnp.float32), plgpu.Barrier(num_barriers=3),
@@ -555,7 +543,7 @@ def _issued_sums(a, b, c, d, exponent, *, retired: bool):
                              ("plain", c_gmem[...], operands.Parts((d_smem,), jnp.bfloat16))])
             out_gmem[...] = issuer.summed(products, retired=retired)
 
-        pl.run_scoped(scoped, *(plgpu.SMEM(*tile) for _ in range(3)), collective_axes="wg")
+        swizzling.run_scoped(scoped, *(plgpu.SMEM(*tile) for _ in range(3)), collective_axes="wg")
 
     out = jax.ShapeDtypeStruct((ISSUED, ISSUED), jnp.float32)
     return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
@@ -593,8 +581,8 @@ def _carried_sums(a, b, c, d):
                         ("plain", c_gmem[...], operands.Parts((d_smem,), jnp.bfloat16)))
             out_gmem[...] = issuer.summed(products, retired=True, into=family.zeros((ISSUED, ISSUED)))
 
-        pl.run_scoped(scoped, *(plgpu.SMEM((ISSUED, ISSUED), jnp.bfloat16) for _ in range(3)),
-                      collective_axes="wg")
+        swizzling.run_scoped(scoped, *(plgpu.SMEM((ISSUED, ISSUED), jnp.bfloat16) for _ in range(3)),
+                             collective_axes="wg")
 
     out = jax.ShapeDtypeStruct((ISSUED, ISSUED), jnp.float32)
     return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
@@ -611,10 +599,11 @@ def test_products_issue_in_place_into_a_carried_accumulator():
     np.testing.assert_array_equal(np.asarray(_carried_sums(a, b, c, d)), f32[0] @ f32[1] + f32[2] @ f32[3])
 
 
-def _merged(partials, combine):
+def _merged(partials, combine, *, exchanged: bool = False):
     """Each of `partials`' leading slices a program's partial of one tile, merged across the programs by
-    `combine` (`Family.fixed_up`), interpreted: the tile's first program, walked last, combines them."""
-    from dew.nn.kernels.templates import mosaic_sm90
+    `combine` (`Family.fixed_up`), interpreted: the tile's first program, walked last, combines them; where
+    `exchanged`, moved in bulk through shared buffers by TMA (`stores.PartialBuffers`)."""
+    from dew.nn.kernels.templates import mosaic_sm90, stores, swizzling
 
     family = mosaic_sm90.FED  # one warpgroup, no producer
     slices, block = partials.shape[0], partials.shape[1:]
@@ -626,8 +615,18 @@ def _merged(partials, combine):
         def store(merged):
             out_gmem[...] = merged
 
-        family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
-                        0, slices, store, combine=combine)
+        def fixed_up(exchange=None):
+            family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
+                            0, slices, store, combine=combine, exchange=exchange)
+
+        if not exchanged:
+            fixed_up()
+            return
+        union = stores.exchanged_staging(plgpu.SMEM((1, 2, block[0], 64), jnp.bfloat16), 1, block[0])
+        def scoped(chunks, held):
+            fixed_up(stores.PartialBuffers(chunks[1].at[0], held, 0))
+
+        swizzling.run_scoped(scoped, union, stores.exchange_barriers(1), collective_axes="wg")
 
     out = (jax.ShapeDtypeStruct(block, jnp.float32), jax.ShapeDtypeStruct(partials.shape, jnp.float32))
     return family.kernel(body, out_type=out, grid=(slices,), grid_names=("programs",), consumers=1,
@@ -647,6 +646,23 @@ def test_a_tiles_partials_merge_in_the_programs_order_whatever_their_count(block
 
     partials = jax.random.randint(jax.random.key(4), (slices, *block), -4, 4).astype(jnp.float32)
     np.testing.assert_array_equal(np.asarray(_merged(partials, combine)),
+                                  functools.reduce(combine, np.asarray(partials)))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("slices", [2, 3, 5])
+@pytest.mark.parametrize("block", [(64, 32), (64, 256)])
+def test_a_tiles_partials_moved_in_bulk_merge_in_the_programs_order(block, slices):
+    """Interpreted: the programs' fp32 partials of one tile moved through shared buffers by TMA a 32-column
+    chunk at a time (`RingFamily.fixed_up`'s exchange, a balanced tail's: M-NG-87-88-90b's GH200 tails
+    stalled on their threads' 8-byte stores and loads) and merged by `3 * running + partial`, which neither
+    commutes nor associates: exactly its fold over the programs in order, as the registers' exchange
+    folds it, at one chunk a partial and at eight."""
+    def combine(running, partial):
+        return 3 * running + partial
+
+    partials = jax.random.randint(jax.random.key(5), (slices, *block), -4, 4).astype(jnp.float32)
+    np.testing.assert_array_equal(np.asarray(_merged(partials, combine, exchanged=True)),
                                   functools.reduce(combine, np.asarray(partials)))
 
 
@@ -733,7 +749,7 @@ def _vector_scaled(scale, x, axis: str, *, interpret: bool):
             acc = plgpu.load(x_gmem, layout=family.layout, optimized=False)
             out_gmem[...] = acc * (vector[:, None] if axis == "rows" else vector[None, :])
 
-        pl.run_scoped(scoped, plgpu.SMEM(scale.shape, scale.dtype), plgpu.Barrier(num_barriers=1))
+        swizzling.run_scoped(scoped, plgpu.SMEM(scale.shape, scale.dtype), plgpu.Barrier(num_barriers=1))
 
     out = jax.ShapeDtypeStruct(x.shape, jnp.float32)
     return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
@@ -795,7 +811,8 @@ def _padded(rows: int, family) -> int:
 
 
 def _persisted_products(x, w, *, family, interpret, rows: int | None = None, resident: int = 1,
-                        staging: tuple[int, int] | None = None, consumers: int = 1):
+                        staging: tuple[int, int] | None = None, consumers: int = 1,
+                        segments: Callable = lambda step, wg: step):
     """`x @ w` a tile at a time through `family`'s persistent walk (`Family.persist`): each tile the
     family's least rows covering `rows` (its own least where None; `_padded`), of which it stores `rows`,
     tile `t` the tiles' rows `t` on, each step `PERSISTED_DEPTH` of the contraction, the middle tile
@@ -803,7 +820,8 @@ def _persisted_products(x, w, *, family, interpret, rows: int | None = None, res
     chunk stored at its columns), on the family's roles, launched for `resident` programs a multiprocessor,
     its output staged in `staging`'s chunk columns and buffers (`stores.output_staging`'s by default).
     Two `consumers` each walk every tile, and the first alone stores it, as a balanced tail's last program
-    to arrive does."""
+    to arrive does. Consumer `wg` walks each tile's `segments(step, wg)` (`PersistentWalk`'s step or
+    segments; its one step by default)."""
     stored = family.rows if rows is None else rows
     rows, columns = _padded(stored, family), w.shape[1]
     family = family.specialized(rows, columns)
@@ -818,9 +836,9 @@ def _persisted_products(x, w, *, family, interpret, rows: int | None = None, res
                 return tile != 1, PERSISTED_STEPS, views, tile
 
             def issue(wg, tile, walk, *, active):
-                del wg, tile, active
+                del tile, active
 
-                return walk(_multiplying(family, 'x', 'w', interpret), None, (shape,))[1]
+                return walk(segments(_multiplying(family, 'x', 'w', interpret), wg), None, (shape,))[1]
 
             def finish(wg, tile, accs, store, *, active):
                 del active
@@ -870,6 +888,26 @@ def test_two_mma_sync_consumers_finish_each_tile_when_one_alone_stores_it():
     family = bundles.named("mma.sync", jnp.bfloat16, None)
     x, w = _persisted_operands(family.rows)
     got = _persisted_products(x, w, family=family, interpret=INTERPRETED, consumers=2)
+    np.testing.assert_array_equal(np.asarray(got), _persisted_expected(x, w, family.rows))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("cut", ["constant", "each consumer's"])
+def test_two_mma_sync_consumers_walk_a_persistent_tiles_segments_together(cut):
+    """Interpreted: two mma.sync consumers' persistent tiles each walked in two adjacent segments, the
+    tile's range agreed between them (`CpAsync.walk_own`'s): cut at a constant, every consumer's alike and
+    each a pipeline of its own; cut at the consumer's place (an empty first segment for the first, a step for
+    the second), one pipeline whose meets pair. Every tile exactly `x @ w` (Train 1530's review F1:
+    unagreed, the walk of several segments was refused; the review of K01-89: cuts apart had each consumer
+    meet in a pipeline of its own, unpaired)."""
+    family = bundles.named("mma.sync", jnp.bfloat16, None)
+    x, w = _persisted_operands(family.rows)
+
+    def segments(step, wg):
+        at = 1 if cut == "constant" else wg
+        return (step, 0, at), (step, at, PERSISTED_STEPS)
+
+    got = _persisted_products(x, w, family=family, interpret=INTERPRETED, consumers=2, segments=segments)
     np.testing.assert_array_equal(np.asarray(got), _persisted_expected(x, w, family.rows))
 
 
@@ -1035,12 +1073,12 @@ def _relayed_products(q, k, v, *, interpret, weighed=lambda scores, side: scores
                 for each in (q, k, v)]
         signals = [family.signals().scratch(), family.signals(by_products=False).scratch(),
                    family.signals().scratch()]
-        pl.run_scoped(scoped, *smem, plgpu.SMEM((rows, columns), jnp.float32),
-                      plgpu.Barrier(num_barriers=3 + len(sides)),
-                      family.tensor_memory((rows, k.shape[1])),
-                      family.tensor_memory((rows, k.shape[1]), jnp.bfloat16),
-                      family.tensor_memory((rows, columns)), *signals,
-                      *(plgpu.SMEM(each.shape, each.dtype) for each in sides), collective_axes="wg")
+        swizzling.run_scoped(scoped, *smem, plgpu.SMEM((rows, columns), jnp.float32),
+                             plgpu.Barrier(num_barriers=3 + len(sides)),
+                             family.tensor_memory((rows, k.shape[1])),
+                             family.tensor_memory((rows, k.shape[1]), jnp.bfloat16),
+                             family.tensor_memory((rows, columns)), *signals,
+                             *(plgpu.SMEM(each.shape, each.dtype) for each in sides), collective_axes="wg")
 
     out = jax.ShapeDtypeStruct((rows, columns), jnp.float32)
     return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
@@ -1136,7 +1174,8 @@ def test_a_launch_walks_the_widest_column_block_its_tensor_memory_holds_as_palla
 
     def scoping(columns):
         def body(x_gmem, o_gmem):
-            pl.run_scoped(lambda *tmem: None, *_backward_tensor_memory(64, columns), collective_axes="wg")
+            swizzling.run_scoped(lambda *tmem: None, *_backward_tensor_memory(64, columns),
+                                 collective_axes="wg")
         return mosaic_sm100.RINGS.kernel(body, out_type=jax.ShapeDtypeStruct((8,), jnp.float32), grid=(1,),
                                          grid_names=("programs",), consumers=1, interpret=False,
                                          name="scoping")
@@ -1159,7 +1198,7 @@ def test_a_four_bit_tile_takes_the_tensor_memory_columns_pallas_allocates_it():
     assert resources.tensor_memory_columns(held) == generation.gpu_target("sm100").tmem_columns
 
     def body(x_gmem, o_gmem):
-        pl.run_scoped(lambda *tmem: None, *held, collective_axes="wg")
+        swizzling.run_scoped(lambda *tmem: None, *held, collective_axes="wg")
 
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm100")
     launch = issuer.kernel(body, out_type=jax.ShapeDtypeStruct((8,), jnp.float32), grid=(1,),
@@ -1243,10 +1282,10 @@ def _chained(a, b, c, *, m_warps: int, interpret: bool):
                               widest=resources.copied_rows(RELAYED, jnp.float32))
 
         swizzle = resources.widest_swizzle(jnp.bfloat16, RELAYED)
-        pl.run_scoped(scoped, swizzling.plain((rows, RELAYED), jnp.bfloat16),
-                      *(swizzling.staged((RELAYED, RELAYED), jnp.bfloat16, swizzle) for _ in range(2)),
-                      swizzling.plain((rows, RELAYED), jnp.bfloat16),
-                      swizzling.plain((rows, RELAYED), jnp.float32))
+        swizzling.run_scoped(scoped, swizzling.plain((rows, RELAYED), jnp.bfloat16),
+                             *(swizzling.staged((RELAYED, RELAYED), jnp.bfloat16, swizzle) for _ in range(2)),
+                             swizzling.plain((rows, RELAYED), jnp.bfloat16),
+                             swizzling.plain((rows, RELAYED), jnp.float32))
 
     out = jax.ShapeDtypeStruct((rows, RELAYED), jnp.float32)
     return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
@@ -1307,12 +1346,79 @@ def _negated(a, b, *, path: str, interpret: bool):
                               copy=swizzling.coalesced, widest=resources.copied_rows(LANDED, jnp.float32))
 
         swizzle = resources.widest_swizzle(jnp.bfloat16, LANDED)
-        pl.run_scoped(scoped, *(swizzling.staged(shape, jnp.bfloat16, swizzle) for _ in range(2)),
-                      swizzling.plain(shape, jnp.float32), collective_axes="wg")
+        swizzling.run_scoped(scoped, *(swizzling.staged(shape, jnp.bfloat16, swizzle) for _ in range(2)),
+                             swizzling.plain(shape, jnp.float32), collective_axes="wg")
 
     out = jax.ShapeDtypeStruct((LANDED, LANDED), jnp.float32)
     return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
                          interpret=interpret, name="negated")(a, b)
+
+
+def _read_past(a, b, *, between: str):
+    """`a @ b` by warpgroup MMA (`mosaic_sm90.FED`, one warpgroup a program, two programs) read through
+    `product_with` while `between` issues products into two accumulators the program scoped before it:
+    "two" issues both in the product's own trace, "eight" four into each there, "branch" one under a branch
+    on the program's index, which one program takes and the other does not, "scope" one within a scope of
+    its own."""
+    from dew.nn.kernels.templates import mosaic_sm90
+
+    family = mosaic_sm90.FED
+    shape = (LANDED, LANDED)
+
+    def body(a_gmem, b_gmem, out_gmem):
+        def scoped(a_smem, b_smem, out_smem, first, second):
+            swizzling.copied(a_gmem, a_smem)
+            swizzling.copied(b_gmem, b_smem)
+            plgpu.commit_smem()
+            mosaic.synced(interpret=False)
+
+            def issued():
+                if between in ("two", "eight"):
+                    for _ in range(1 if between == "two" else 4):
+                        family.products(first, a_smem, b_smem)
+                        family.products(second, a_smem, b_smem)
+                elif between == "branch":
+                    @pl.when(jax.lax.axis_index("programs") == 0)
+                    def _():
+                        family.products(first, a_smem, b_smem)
+                else:
+                    swizzling.run_scoped(lambda third: family.products(third, a_smem, b_smem),
+                                         plgpu.WGMMAAccumulatorRef(shape, jnp.float32))
+
+            _, value = family.product_with(a_smem, b_smem, shape, issued)
+            plgpu.store(out_smem, value, optimized=False)
+            plgpu.commit_smem()
+            mosaic.synced(interpret=False)
+            # Each program its own rows of the output.
+            stores.store_rows(out_smem, out_gmem, jax.lax.axis_index("programs") * LANDED, 0,
+                              jnp.int32(LANDED), 0, LANDED, copy=swizzling.coalesced,
+                              widest=resources.copied_rows(LANDED, jnp.float32))
+
+        swizzle = resources.widest_swizzle(jnp.bfloat16, LANDED)
+        accumulators = (plgpu.WGMMAAccumulatorRef(shape, jnp.float32),) * 2
+        swizzling.run_scoped(scoped, *(swizzling.staged(shape, jnp.bfloat16, swizzle) for _ in range(2)),
+                             swizzling.plain(shape, jnp.float32), *accumulators, collective_axes="wg")
+
+    out = jax.ShapeDtypeStruct((2 * LANDED, LANDED), jnp.float32)
+    return family.kernel(body, out_type=out, grid=(2,), grid_names=("programs",), consumers=1,
+                         interpret=False, name="read_past")(a, b)
+
+
+@pytest.mark.parametrize(("between", "in_flight"), [("two", 2), ("eight", 7), ("branch", 0), ("scope", 0)])
+def test_a_products_read_leaves_in_flight_the_groups_every_run_commits_past_it(between, in_flight):
+    """Traced for an H100: a product read through `product_with` (`Issuer.product_with`) leaves in flight the
+    groups its overlapped work committed in its own trace, two issued there, at most the seven a wait's
+    immediate holds of eight, and none of one a branch commits, which a run may skip, nor of one a scope
+    of its own commits: its read's wait counts them
+    (`mosaic.committed_here`), where callers declared a count, which a branch that committed fewer read the
+    product unfinished by (row 10851)."""
+    a = b = np.zeros((LANDED, LANDED), jnp.bfloat16)
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(functools.partial(_read_past, between=between))(a, b)
+    # The product's read is the kernel's one accumulator read: its wait the groups it leaves in flight.
+    waits = [equation.params["wait_n"] for equation in equations(traced.jaxpr)
+             if equation.primitive.name == "wgmma_accumulator_deref"]
+    assert waits == [in_flight], waits
 
 
 def every_warpgroup_read_lands_its_products_on_an_h100(path: str):
@@ -1346,23 +1452,34 @@ def _chained_operands(rows: int):
             *(rng.integers(-1, 2, (RELAYED, RELAYED)).astype(jnp.bfloat16) for _ in range(2)))
 
 
-@pytest.mark.parametrize(("rows", "m_warps"), [(16, 1), (32, 2)])
+CHAINED = ((16, 1), (32, 2))
+"""The chained products' rows and the warps along them (`_chained`): one warp, and two splitting the rows."""
+
+
+@pytest.mark.parametrize(("rows", "m_warps"), CHAINED)
 def test_an_accumulator_feeds_the_next_product_on_any_warp_split(rows, m_warps):
     """Register values read as mma.sync's left operands, an accumulator's among them, on warps that split
-    its columns (one or two along its rows): lowered for an A100 on any host, and on a GPU exactly `(a @ b)
-    @ c` (each warp's columns relayed through the bound tile, where no register cast crosses warps)."""
-    a, b, c = _chained_operands(rows)
+    its columns (one or two along its rows): lowered for an A100 on a CPU (each warp's columns relayed
+    through the bound tile, where no register cast crosses warps); exact on a GPU
+    (`an_accumulator_feeds_the_next_product_on_a_gpu`, a cell of `test_gpu_gemm`'s toolkit flow)."""
     if here() != "cpu":
-        f32 = [np.asarray(x, np.float32) for x in (a, b, c)]
-        chained = ahead_arm(jax.jit(functools.partial(_chained, m_warps=m_warps, interpret=False)),
-                            f"chained products: {rows} rows, {m_warps} warps")(a, b, c)
-        np.testing.assert_array_equal(np.asarray(chained), (f32[0] @ f32[1]) @ f32[2])
-        return
+        pytest.skip(f"lowers for an A100 on a CPU, not on this {here()}")
+    a, b, c = _chained_operands(rows)
     shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c)]
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
     with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(functools.partial(_chained, m_warps=m_warps, interpret=False)).trace(*shapes).lower(
             lowering_platforms=("cuda",))
+
+
+def an_accumulator_feeds_the_next_product_on_a_gpu(rows, m_warps):
+    """`test_an_accumulator_feeds_the_next_product_on_any_warp_split`'s products on a GPU: exactly
+    `(a @ b) @ c`, its program compiled in a tier's prepare (`ahead_arm`)."""
+    a, b, c = _chained_operands(rows)
+    f32 = [np.asarray(x, np.float32) for x in (a, b, c)]
+    chained = ahead_arm(jax.jit(functools.partial(_chained, m_warps=m_warps, interpret=False)),
+                        f"chained products: {rows} rows, {m_warps} warps")(a, b, c)
+    np.testing.assert_array_equal(np.asarray(chained), (f32[0] @ f32[1]) @ f32[2])
 
 
 def _bounded(a, b, c, bounds, *, family, interpret):
@@ -1386,43 +1503,72 @@ def _bounded(a, b, c, bounds, *, family, interpret):
 
         staged = (swizzling.staged(shape, jnp.bfloat16, resources.widest_swizzle(jnp.bfloat16, RELAYED))
                   for shape in ((rows, RELAYED), (RELAYED, RELAYED)))
-        pl.run_scoped(scoped, *staged, *(swizzling.plain((rows, RELAYED), jnp.float32) for _ in range(count)))
+        swizzling.run_scoped(scoped, *staged,
+                             *(swizzling.plain((rows, RELAYED), jnp.float32) for _ in range(count)))
 
     out = jax.ShapeDtypeStruct((count, rows, RELAYED), jnp.float32)
     return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
                          interpret=interpret, name="bounded")(a, b, c, bounds)
 
 
-@pytest.mark.parametrize("m_warps", [1, 2, 4])
-def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_warps):
-    """mma.sync's products by a family bounded at a tile's rows (`Issuer.bounded`: a ragged group's last tile)
-    issue for the 16-row blocks before the bound alone, a nonzero accumulator, each row its own, kept in the
-    rest: two run-time bounds in one trace (-1 keeping every row, 65 issuing all), and a constant one a family
-    carries into one jitted helper at each bound (M-FS-56b; exact on a GPU, its program compiled in a tier's
-    prepare, `ahead_arm`; rows 7091, 12108, 12109)."""
+_BOUND_CASES = (((-1, 65), -1), ((0, 64), 65), ((1, 47), 16), ((16, 17), 47))
+"""Two run-time row bounds a call reads, and the constant one its family carries."""
+
+
+def _bound_operands(m_warps: int):
+    """mma.sync's bounded products' family, operands and each bound's expected outputs (`_BOUND_CASES`):
+    `c + a @ b` issued for the 16-row blocks before a bound, `c` kept in the rest."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=m_warps)
     rng = np.random.default_rng(9)
     a, b = (rng.integers(-2, 3, shape).astype(jnp.bfloat16) for shape in ((64, RELAYED), (RELAYED, RELAYED)))
     c = np.broadcast_to(np.arange(1, 65, dtype=np.float32)[:, None] * 0.5, (64, RELAYED)).copy()
     full = c + np.asarray(a, np.float32) @ np.asarray(b, np.float32)
-    starts, on_gpu = np.arange(64)[:, None] // 16 * 16, here() != "cpu"
+    starts = np.arange(64)[:, None] // 16 * 16
+    expected = [np.stack([np.where(starts < bound, full, c) for bound in (*bounds, constant)])
+                for bounds, constant in _BOUND_CASES]
+    return family, (a, b, c), expected
+
+
+BOUND_WARPS = (1, 2, 4)
+"""The warps along a bounded family's rows (`_bound_operands`)."""
+
+
+@pytest.mark.parametrize("m_warps", BOUND_WARPS)
+def test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it(m_warps):
+    """mma.sync's products by a family bounded at a tile's rows (`Issuer.bounded`: a ragged group's last tile)
+    issue for the 16-row blocks before the bound alone, a nonzero accumulator, each row its own, kept in the
+    rest: two run-time bounds in one trace (-1 keeping every row, 65 issuing all), and a constant one a family
+    carries into one jitted helper at each bound (M-FS-56b; rows 7091, 12108, 12109), interpreted and lowered
+    for an A100 on a CPU; exact on a GPU (`mma_sync_products_within_a_row_bound_on_a_gpu`, a cell of
+    `test_gpu_gemm`'s toolkit flow)."""
+    if here() != "cpu":
+        pytest.skip(f"interpreted and lowered on a CPU, not on this {here()}")
+    family, (a, b, c), expected = _bound_operands(m_warps)
     run = jax.jit(_bounded, static_argnames=("family", "interpret"))
-    for bounds, constant in (((-1, 65), -1), ((0, 64), 65), ((1, 47), 16), ((16, 17), 47)):
-        operands, bounded = (a, b, c, np.asarray(bounds, np.int32)), family.bounded(constant)
-        if on_gpu:
-            got = ahead_arm(jax.jit(functools.partial(_bounded, family=bounded, interpret=False)),
-                            f"bounded products: {m_warps} warps at {constant}")(*operands)
-        else:
-            with generation.assumed("sm80"):
-                got = run(*operands, family=bounded, interpret=INTERPRETED)
-        expected = [np.where(starts < bound, full, c) for bound in (*bounds, constant)]
-        np.testing.assert_array_equal(np.asarray(got), np.stack(expected))
-    if on_gpu:
-        return
+    for (bounds, constant), held in zip(_BOUND_CASES, expected, strict=True):
+        with generation.assumed("sm80"):
+            found = run(a, b, c, np.asarray(bounds, np.int32), family=family.bounded(constant),
+                        interpret=INTERPRETED)
+        np.testing.assert_array_equal(np.asarray(found), held)
     shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (a, b, c, np.zeros(2, np.int32))]
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
     with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
         run.trace(*shapes, family=family, interpret=False).lower(lowering_platforms=("cuda",))
+
+
+def mma_sync_products_within_a_row_bound_on_a_gpu(m_warps):
+    """`test_mma_sync_products_within_a_row_bound_keep_the_accumulator_past_it`'s products on a GPU: exact,
+    each bound's program compiled in a tier's prepare (`ahead_arm`). Every bound's arm called before any is
+    judged, so a GPU tier's prepare, whose arms give zeros, reaches each (row 10697: it stopped at the first
+    one's check)."""
+    family, (a, b, c), expected = _bound_operands(m_warps)
+    got = []
+    for bounds, constant in _BOUND_CASES:
+        native = jax.jit(functools.partial(_bounded, family=family.bounded(constant), interpret=False))
+        got.append(ahead_arm(native, f"bounded products: {m_warps} warps at {constant}")(
+            a, b, c, np.asarray(bounds, np.int32)))
+    for found, held in zip(got, expected, strict=True):
+        np.testing.assert_array_equal(np.asarray(found), held)
 
 
 CODES = (64, 64)
@@ -1465,49 +1611,56 @@ def _codes(dtype):
     return codes, np.ldexp(np.ones((CODES[0],), np.float32), rng.integers(-3, 4, (CODES[0],)))
 
 
+QUANTIZED = (jnp.int8, jnp.float8_e4m3fn)
+"""A quantized stage's code dtypes, each converted in registers on every GPU (`mosaic.converts`: FP8 by
+hardware from sm_89, by `bits.decoded` before)."""
+
+
+def _quantized(dtype, scaled: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`_codes` of `dtype` and the bf16 tile they convert into, `codes * scale` (each row's scale where
+    `scaled`)."""
+    codes, scale = _codes(dtype)
+    return codes, scale, np.asarray(codes, np.float32) * (np.asarray(scale)[:, None] if scaled else 1)
+
+
 @pytest.mark.parametrize("scaled", [True, False], ids=["scaled", "unscaled"])
-@pytest.mark.parametrize("dtype", [jnp.int8, jnp.float8_e4m3fn])
+@pytest.mark.parametrize("dtype", QUANTIZED)
 @pytest.mark.parametrize("generation_name", gate_generations())
 def test_a_quantized_stage_converts_into_the_tile_its_products_read(generation_name, dtype, scaled):
     """Int8 and e4m3 codes in shared memory converted into a bf16 tile, each row scaled in fp32: exactly
-    `codes * scale` interpreted (on a CPU) or on a GPU of the generation, and lowered for one on any host;
-    FP8 codes refused where the device converts none (an A100). A host neither a CPU nor a GPU of the
-    generation (a TPU, another GPU) runs none of it (row 9003). On a GPU its program is compiled in a tier's
-    prepare (`here`, `ahead_arm`)."""
-    if here() not in ("cpu", generation_name):
-        pytest.skip(f"converts interpreted on a CPU or natively on a {generation_name} GPU, not on this "
-                    f"{here()}")
-    codes, scale = _codes(dtype)
-    expected = np.asarray(codes, np.float32) * (np.asarray(scale)[:, None] if scaled else 1)
+    `codes * scale` interpreted on a CPU, and lowered and compiled for a GPU of the generation there. Its
+    native arm is a GPU's alone (`a_quantized_stage_converts_natively`, a cell of `test_gpu_gemm`'s toolkit
+    flow); a host no CPU runs none of it (row 9003)."""
+    if here() != "cpu":
+        pytest.skip(f"converts interpreted on a CPU, not on this {here()}")
+    codes, scale, expected = _quantized(dtype, scaled)
     with generation.assumed(generation_name):
-        converts = mosaic.converts(dtype)
-    if not converts:
-        # An A100 converts no FP8 in registers: the conversion is refused, never assembled.
-        with pytest.raises(ValueError), generation.assumed(generation_name):
-            _converted(codes, scale, generation_name=generation_name, interpret=INTERPRETED)
-        return
-    if here() == "cpu":
-        with generation.assumed(generation_name):
-            converted = _converted(codes, scale, generation_name=generation_name, interpret=INTERPRETED,
-                                   scaled=scaled)
-        np.testing.assert_array_equal(np.asarray(converted, np.float32), expected)
-        # Compiled for the device on any host, its PTX through ptxas (a process of the device's capability,
-        # `compile_mosaic_kernels`): an integer conversion's fold into sm_90's packed int8-to-bf16 assembly
-        # fails there, not in the lowering.
-        from fla_gdn_support import KernelCase
-        from kernel_compile import compile_mosaic_kernels, mosaic_failures
+        converted = _converted(codes, scale, generation_name=generation_name, interpret=INTERPRETED,
+                               scaled=scaled)
+    np.testing.assert_array_equal(np.asarray(converted, np.float32), expected)
+    # Compiled for the device on any host, its PTX through ptxas (a process of the device's capability,
+    # `compile_mosaic_kernels`): an integer conversion's fold into sm_90's packed int8-to-bf16 assembly
+    # fails there, not in the lowering.
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-        shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (codes, scale)]
-        compiled = functools.partial(_converted, generation_name=generation_name, interpret=False,
-                                     scaled=scaled)
-        found = compile_mosaic_kernels([KernelCase("converted", lambda: (compiled, shapes))], generation_name)
-        assert not mosaic_failures(found), mosaic_failures(found)
-    else:
-        native = jax.jit(functools.partial(_converted, generation_name=generation_name, interpret=False,
-                                           scaled=scaled))
-        converted = ahead_arm(native, f"a {jnp.dtype(dtype).name} stage: scaled {scaled}")(codes, scale)
-        np.testing.assert_array_equal(np.asarray(converted, np.float32), expected)
+    shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (codes, scale)]
+    compiled = functools.partial(_converted, generation_name=generation_name, interpret=False, scaled=scaled)
+    found = compile_mosaic_kernels([KernelCase("converted", lambda: (compiled, shapes))], generation_name)
+    assert not mosaic_failures(found), mosaic_failures(found)
 
+
+def a_quantized_stage_converts_natively(generation_name, dtype, scaled):
+    """`test_a_quantized_stage_converts_into_the_tile_its_products_read`'s codes converted natively on a GPU
+    of the generation: exactly `codes * scale`, its program compiled in a tier's prepare (`ahead_arm`);
+    another GPU runs none of it, whose older generations' arms would share their labels with its own."""
+    if here() != generation_name:
+        pytest.skip(f"converts natively on a {generation_name} GPU, not on this {here()}")
+    codes, scale, expected = _quantized(dtype, scaled)
+    native = jax.jit(functools.partial(_converted, generation_name=generation_name, interpret=False,
+                                       scaled=scaled))
+    converted = ahead_arm(native, f"a {jnp.dtype(dtype).name} stage: scaled {scaled}")(codes, scale)
+    np.testing.assert_array_equal(np.asarray(converted, np.float32), expected)
 
 CHUNK_DEPTH = 64
 
@@ -1675,82 +1828,6 @@ def test_groups_summed_together_on_tcgen05_issue_every_product_before_one_commit
     assert order[first + 3:first + 5] == ["tcgen05_commit_arrive", "barrier_wait"], order
 
 
-def _staged_three(x, *, interpret: bool, batched: bool, aliased: bool = False):
-    """`x` (16 x 64), twice and thrice it, staged in bf16 by an mma.sync issuer whose warps split a tile's
-    columns (its stores bracketed by its own barriers), in one batch (`Family.staged_all`) or a store apiece
-    (`Family.staged`), and each read back; `aliased`, its first buffer given twice."""
-    family = bundles.named("mma.sync", jnp.bfloat16, None).specialized(16, 64)
-
-    def body(x_gmem, *outs):
-        def scoped(*buffers):
-            value = x_gmem[...] if interpret else family.zeros((16, 64))
-            targets = (buffers[0], buffers[0], buffers[2]) if aliased else buffers
-            pairs = [(value * times, buffer) for times, buffer in zip((1, 2, 3), targets, strict=True)]
-            if batched:
-                family.staged_all(pairs)
-            else:
-                for each, buffer in pairs:
-                    family.staged(each, buffer)
-            if interpret:
-                for out, buffer in zip(outs, buffers, strict=True):
-                    out[...] = family.tile_of(buffer).astype(jnp.float32)
-
-        pl.run_scoped(scoped, *(plgpu.SMEM((16, 64), jnp.bfloat16) for _ in range(3)))
-
-    out = jax.ShapeDtypeStruct((16, 64), jnp.float32)
-    return family.kernel(body, out_type=(out,) * 3, grid=(1,), grid_names=("programs",), consumers=1,
-                         interpret=interpret, name="staged")(x)
-
-
-@INTERPRETS
-def test_a_staged_batch_holds_each_value_in_its_buffer():
-    """Interpreted: three values staged in one batch (`Family.staged_all`) read back exactly from their own
-    buffers."""
-    x = jax.random.randint(jax.random.key(7), (16, 64), -4, 4).astype(jnp.float32)
-    got = _staged_three(x, interpret=INTERPRETED, batched=True)
-    for times, value in zip((1, 2, 3), got, strict=True):
-        np.testing.assert_array_equal(np.asarray(value), times * np.asarray(x))
-
-
-def _barriers(call) -> int:
-    """The barriers (`gpu.barrier`, `nvvm.barrier`) in the typed module `call` lowers to for an A100."""
-    import jax.experimental.mosaic.gpu as mgpu
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.lowered import kernel_calls
-
-    lowered = lowered_for(call, (jax.ShapeDtypeStruct((16, 64), jnp.float32),), "sm80")
-    (kernel,) = [each for each in kernel_calls(lowered) if each.kind == "mosaic_gpu"]
-    module = mgpu.deserialized(kernel.ir)
-    pending, found = [module.operation], 0
-    with module.context:
-        while pending:
-            for region in pending.pop().regions:
-                for block in region.blocks:
-                    for inner in block.operations:
-                        found += inner.operation.name in ("gpu.barrier", "nvvm.barrier")
-                        pending.append(inner.operation)
-    return found
-
-
-@COMPILES_ON_CPU
-def test_an_mma_sync_staged_batch_takes_one_barrier_pair_where_its_stores_took_one_each():
-    """Lowered for an A100: three tiles staged by an mma.sync issuer whose warps split a tile's columns take
-    one pair of warpgroup barriers in one batch (`Family.staged_all`), four fewer than a store apiece's pair
-    each (`staged`; a Kimi intra step's 20 a trip, FS-INTRA-BAR1)."""
-    apiece, batch = (_barriers(functools.partial(_staged_three, interpret=False, batched=batched))
-                     for batched in (False, True))
-    assert batch >= 2 and apiece - batch == 4, (apiece, batch)
-
-
-def test_a_staged_batch_refuses_a_buffer_twice():
-    """A batch given one shared-memory buffer twice is refused as it traces, before any store: its stores go
-    unbracketed against each other."""
-    with generation.assumed("sm80"), pytest.raises(ValueError):
-        jax.make_jaxpr(functools.partial(_staged_three, interpret=False, batched=True, aliased=True))(
-            jax.ShapeDtypeStruct((16, 64), jnp.float32))
-
-
 def _staged_together(x, w, *, interpret, shared: bool):
     """`x_0 @ w_0` and `2 x_0 @ w_0` on tcgen05's chunks, summed together by one prepared-operand issuer
     (`operands.Issuer.summed_together`): each group's left operand a register value its product name stages
@@ -1903,6 +1980,9 @@ def test_a_product_issued_within_a_staged_block_is_refused():
 
 @pytest.mark.gpu(reason="compiles a launch under each lowering semantics and runs it on this GPU")
 @pytest.mark.generations("sm90", "sm100")
+@pytest.mark.skipif(not here().startswith("sm") or not generation.architecture(here()).tma,
+                    reason="copies its tiles out by TMA, which a GPU before Hopper has none of (row 10697: "
+                           "an A100's compile of it aborted its file's process)")
 @pytest.mark.parametrize("semantics", [plgpu.LoweringSemantics.Lane, plgpu.LoweringSemantics.Warpgroup],
                          ids=["lane", "warpgroup"])
 def test_a_launch_runs_a_flags_branch_and_its_negations_branch_each_alone(semantics):
@@ -1937,33 +2017,36 @@ def test_a_launch_runs_a_flags_branch_and_its_negations_branch_each_alone(semant
 
 
 def test_an_mma_sync_walks_shared_memory_is_what_its_pipeline_scopes_for_its_copies():
-    """mma.sync's walk sizes its shared memory as `emit_pipeline` scopes it for the cp.async copies every
-    device the family runs on makes (`CpAsync.lifetimes`, read from JAX's own builder, row 6135): a slot of
+    """mma.sync's walk sizes its shared memory as its walk scopes it for the cp.async copies every device the
+    family runs on makes (`CpAsync.lifetimes`, the walk's own plan `mosaic_sm80._ring`, row 6135): a slot of
     each block a stage and no barrier, whatever GPU is assumed (an sm120, whose copies would be TMA's and
     take a barrier a stage, runs no mma.sync on cp.async: `bundles.legal`); a walk of fewer steps than stages
     as many slots as steps, also planned inside a jit's trace over a mesh of its own; two consumers running
-    it together, the two barriers they meet at, as the builder scopes them for its thread axis. That the plan
+    it together, the named block barrier they meet at (`plgpu.CtaBarrier`), no shared-memory one. That the
+    plan
     is the kernel's own allocation the compile gate checks of every launch (`kernel_compile.mosaic_failures`:
     its planned shared bytes against those the compiled kernel asks for)."""
     family = bundles.named("mma.sync", jnp.bfloat16, None)
     streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 1)
 
-    def walked(steps: int | None = None) -> tuple[list, list]:
+    def walked(steps: int | None = None) -> tuple[list, list, int]:
         (), (walk,) = family.lifetimes(streams, steps)
         barriers = [int(np.prod(leaf.num_barriers)) for leaf in walk if isinstance(leaf, plgpu.Barrier)]
-        return [leaf.shape for leaf in walk if not isinstance(leaf, plgpu.Barrier)], barriers
+        named = sum(isinstance(leaf, plgpu.CtaBarrier) for leaf in walk)
+        slots = [leaf.shape for leaf in walk if not isinstance(leaf, plgpu.Barrier | plgpu.CtaBarrier)]
+        return slots, barriers, named
 
     for target in ("sm80", "sm120"):
         with generation.assumed(target):
-            assert walked() == ([(3, 64, 32), (3, 32, 64)], []), target
+            assert walked() == ([(3, 64, 32), (3, 32, 64)], [], 0), target
     streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 2)
-    assert walked() == ([(3, 64, 32), (3, 32, 64)], [2])
+    assert walked() == ([(3, 64, 32), (3, 32, 64)], [], 1)
     streams = family.streams({"lhs": ((64, 32), jnp.bfloat16), "rhs": ((32, 64), jnp.bfloat16)}, 3, 1)
     planned = []
     mesh = Mesh(np.array(jax.devices("cpu")[:1]), ("data",))
     with jax.set_mesh(mesh):
         jax.make_jaxpr(lambda: planned.append(walked(2)))()
-    assert planned == [([(2, 64, 32), (2, 32, 64)], [])]
+    assert planned == [([(2, 64, 32), (2, 32, 64)], [], 0)]
 
 
 @pytest.mark.gpu(reason="a warp's lanes hold values of their own only on the device")
@@ -2014,6 +2097,16 @@ ONCE_BUNDLES = [pytest.param("wgmma", marks=INTERPRETS), pytest.param("fed", mar
 TPU core's fold, its kernels interpreted on any host."""
 
 
+def _adding_loaded(step):
+    """`step` adding its walk's prologue value (`loaded`, `Walk.prologue`'s) to the walk's carry beside its
+    products."""
+    def added(index, slots, carry, accumulators, *, loaded):
+        carry, accumulators = step(index, slots, carry, accumulators)
+        return carry + loaded.astype(jnp.float32), accumulators
+
+    return added
+
+
 def _walked_once(x, w, *, family, interpret, all_once=False, prologue=False):
     """`x[:, :PERSISTED_DEPTH] @` the sum of `w`'s `PERSISTED_STEPS` step blocks through one plain walk
     (`Transport.run`) on `family`'s roles: `x`'s block a once stream (`Walk.once`), its view's at step zero
@@ -2050,9 +2143,7 @@ def _walked_once(x, w, *, family, interpret, all_once=False, prologue=False):
                 once, views = {**once, **views}, {}
             step = _multiplying(family, 'x', 'w', interpret)
             if prologue:
-                def step(index, slots, carry, accumulators, *, loaded, multiplied=step):
-                    carry, accumulators = multiplied(index, slots, carry, accumulators)
-                    return carry + loaded.astype(jnp.float32), accumulators
+                step = _adding_loaded(step)
 
             walk = mosaic.Walk(views, step, steps=PERSISTED_STEPS, sums=(shape,), read=read, once=once,
                                carry=jnp.zeros((columns,), jnp.float32) if prologue else (),
@@ -2142,6 +2233,90 @@ def test_a_walk_whose_every_operand_is_a_once_stream_reads_them_at_each_step(bun
     np.testing.assert_array_equal(got, PERSISTED_STEPS * first)
 
 
+def _branch_first_walk(x, w, *, family, interpret):
+    """`x @ w + w[0]` through a plain walk of `PERSISTED_STEPS` steps whose step first reads `w`'s slot inside
+    a branch (a cond's, at its first step): the branch reads its block's first row into the walk's carry,
+    which the read adds to every row of the sums, and the step then multiplies by the slot past the branch.
+    The read a branch makes acquires the slot within that branch, which the step's own read then takes."""
+    rows, columns = family.rows, w.shape[1]
+    family = family.specialized(rows, columns)
+    shape = (rows, columns)
+
+    def body(x_gmem, w_gmem, o_gmem):
+        def scope(*, streams):
+            def read(carry, sums):
+                for first, (value,) in family.chunks(sums):
+                    added = carry[None, first:first + value.shape[1]]
+                    o_gmem[:, pl.ds(first, value.shape[1])] = value + added
+
+            multiplied = _multiplying(family, 'x', 'w', interpret)
+
+            def step(index, slots, carry, accumulators):
+                first_row = jax.lax.cond(index == 0, lambda: slots['w'][0].astype(jnp.float32),
+                                         lambda: jnp.zeros((columns,), jnp.float32))
+                carry, accumulators = multiplied(index, slots, carry, accumulators)
+                return carry + first_row, accumulators
+
+            views = {'x': (x_gmem, lambda j: (0, j)), 'w': (w_gmem, lambda j: (j, 0))}
+            walk = mosaic.Walk(views, step, steps=PERSISTED_STEPS, sums=(shape,), read=read,
+                               carry=jnp.zeros((columns,), jnp.float32))
+            family.run(streams["walked"], walk, interpret)
+
+        family.scoped(scope, streams={"walked": family.streams({'x': ((rows, PERSISTED_DEPTH), x.dtype),
+                                                               'w': ((PERSISTED_DEPTH, columns), w.dtype)},
+                                                              2, 1)})
+
+    out = jax.ShapeDtypeStruct(shape, jnp.float32)
+    return family.kernel(body, out_type=out, grid=(1,), grid_names=("programs",), consumers=1,
+                         interpret=interpret, name="branch_first")(x, w)
+
+
+@pytest.mark.parametrize("bundle", ONCE_BUNDLES[:2])
+def test_a_slot_a_branch_reads_first_is_the_steps_own_past_the_branch(bundle):
+    """A walk's step whose first read of a slot is inside a branch (a cond's) and whose next is its own, past
+    the branch: the branch's acquire, its wait and its slot's index the branch's own, holds for none of the
+    step's reads after it, which acquire the slot again (a wait again for the same turn returns at once).
+    Interpreted on the host's CPU, the branch's row and the walk's product reach the output, `x @ w + w[0]`
+    exactly; traced for an H100, the branch waits on the slot's load before it reads the slot, and the step
+    waits on that barrier again past the branch. A slot held from the branch's read carried
+    its index past the branch, a value of a trace that had ended: an sm120 attention training step's fused
+    backward raised as it lowered (row 13106); a branch that formed its slot with no wait of its own read
+    it before its load (row 13113)."""
+    family, target, interpret = _once_bundle(bundle)
+    x, w = _persisted_operands(family.rows)
+    x = x[:family.rows]
+    with generation.assumed(target), on_the_host():
+        got = np.asarray(_branch_first_walk(x, w, family=family, interpret=interpret))
+    want = np.asarray(x, np.float32) @ np.asarray(w, np.float32) + np.asarray(w, np.float32)[0]
+    np.testing.assert_array_equal(got, want)
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(lambda x, w: _branch_first_walk(x, w, family=family, interpret=False))(x, w)
+    (branch,) = [equation for equation in equations(traced.jaxpr) if equation.primitive.name == "cond"
+                 and any(inner.primitive.name == "get" for each in equation.params["branches"]
+                         for inner in each.jaxpr.eqns)]
+    (reading,) = [each.jaxpr for each in branch.params["branches"]
+                  if any(inner.primitive.name == "get" for inner in each.jaxpr.eqns)]
+    order = [inner.primitive.name for inner in reading.eqns
+             if inner.primitive.name in ("barrier_wait", "get")]
+    assert order[:2] == ["barrier_wait", "get"], order
+    # The barrier the branch waits on, as the step's trace holds it: the cond's operand the branch reads.
+    (waited,) = [inner.invars[0] for inner in reading.eqns if inner.primitive.name == "barrier_wait"][:1]
+    barrier = branch.invars[1 + reading.invars.index(waited)]
+    (around,) = [jaxpr for jaxpr in _jaxprs(traced.jaxpr) if branch in jaxpr.eqns]
+    past = around.eqns[around.eqns.index(branch) + 1:]
+    assert any(equation.primitive.name == "barrier_wait" and equation.invars[0] is barrier
+               for equation in past)
+
+
+def _jaxprs(jaxpr):
+    """`jaxpr` and every program within it, at any depth."""
+    yield jaxpr
+    from jax.extend import core as jcore
+
+    for inner in jcore.subjaxprs(jaxpr):
+        yield from _jaxprs(inner)
+
+
 def _once_bundle(bundle: str):
     """`bundle`'s family, the target it is assumed on, and how its kernel is interpreted: a GPU family's by
     Mosaic GPU's interpreter, a TPU core's by Pallas's."""
@@ -2193,7 +2368,7 @@ def _staged_launch(waits: tuple[int, ...], stored: tuple[int, ...] = (STAGED[0],
                 staging(smem, value, out_gmem, (tile * rows, 0, jnp.int32(count), 0, rows, rows), waits=waits)
             plgpu.wait_smem_to_gmem(0)
 
-        pl.run_scoped(scoped, plgpu.SMEM((2, rows, width), jnp.float32))
+        swizzling.run_scoped(scoped, plgpu.SMEM((2, rows, width), jnp.float32))
 
     out = jax.ShapeDtypeStruct((len(stored) * rows, chunks * width), jnp.float32)
     return plgpu.kernel(body, out_type=out, **launch)
@@ -2291,3 +2466,20 @@ def test_a_staged_outputs_launch_states_its_cost():
     [estimate] = [equation.params["cost_estimate"] for equation in equations(traced.jaxpr)
                   if "cost_estimate" in equation.params]
     assert (estimate.bytes_accessed, estimate.flops, estimate.transcendentals) == (stored, 0, 0)
+
+
+
+def test_a_tiles_segments_refuse_one_ending_before_it_starts():
+    """A tile walk's segments take its steps in order, each once (`persistent.segmented`): adjacent ones whose
+    middle ends before it starts (`[0, 2), [2, 1), [1, 2)`, steps 1 and 2 taken twice) are refused, as one of
+    known bounds ending before its start among segments a trace bounds is (Train 1536's review, F2); ones in
+    order stand."""
+    def step(*_):
+        return None
+
+    with pytest.raises(ValueError):
+        persistent.segmented(((step, 0, 2), (step, 2, 1), (step, 1, 2)), 2)
+    with pytest.raises(ValueError):
+        jax.make_jaxpr(lambda steps: persistent.segmented(((step, 0, 3), (step, 3, 1), (step, 1, steps)),
+                                                          steps))(jnp.int32(4))
+    assert persistent.segmented(((step, 0, 1), (step, 1, 2)), 2) == ((step, 0, 1), (step, 1, 2))

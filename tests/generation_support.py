@@ -10,9 +10,11 @@ lowering a generation's Mosaic GPU kernels runs on a CPU or on a GPU that copies
 """
 
 import contextlib
+import dataclasses
 import importlib.util
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -170,56 +172,75 @@ CUBLAS = {"xla_gpu_enable_triton_gemm": False}
 """XLA's options that make its GEMMs cuBLAS's at any lane flag: its Triton GEMMs off."""
 
 
-def cublas_compiled(fn, inputs, call: str):
+def cublas_compiled(fn, call: str):
     """`fn`, a program whose dots are a library's GEMMs, compiled as cuBLAS runs each (`CUBLAS`): a library
-    arm held to cuBLAS's on the same inputs (docs/design/testing.md). On a GPU its compiled program on
-    `inputs` is checked, by its instructions as XLA's own schema reads them
-    (`dew.telemetry.instrumentation.hlo_instructions`), to call cuBLAS's `call` and to run no dot of XLA's
-    own, fused or not, so no lane flag or fusion choice gives it another GEMM: `__cublas$lt$matmul`, as XLA
-    calls a GEMM through cuBLASLt on a Hopper (a deviceless sm90 compile's), cuBLASLt's FP8
-    `__cublas$lt$matmul$f8`. On a CPU its dots are XLA's own."""
+    arm held to cuBLAS's on the same inputs (docs/design/testing.md). On a GPU the executable that runs it is
+    checked (`truths_ahead.library_arm`) to call cuBLAS's `call` and to run no dot of XLA's own, fused or
+    not, so no lane flag or fusion choice gives it another GEMM: `__cublas$lt$matmul`, as XLA calls a GEMM
+    through cuBLASLt on a Hopper (a deviceless sm90 compile's), cuBLASLt's FP8 `__cublas$lt$matmul$f8`.
+    The gate checks it where it runs (`assert_as_exact`): the prepared executable as its run loads it
+    (`truths_ahead.CompiledTruths._site`), else its run's own compile (`arm_store._library_checked`), never
+    a compile beside it (row 14096). On a CPU its dots are XLA's own."""
     from reference_error import without_ynn
+    from truths_ahead import library_arm
 
-    from dew.telemetry.instrumentation import hlo_instructions
+    return library_arm(without_ynn(fn, compiler_options=CUBLAS), call)
 
-    compiled = without_ynn(fn, compiler_options=CUBLAS)
-    if jax.default_backend() == "gpu":
-        instructions = hlo_instructions(compiled.lower(*inputs).compile()).values()
-        targets = {each.target for each in instructions} - {""}
-        assert call in targets, f"the library arm calls {sorted(targets)}, no {call}"
-        assert not any(each.op == "dot" or "dot" in each.fused for each in instructions), \
-            "the library arm runs a dot of XLA's own"
-    return compiled
 
+ONE_MULTIPROCESSOR = dataclasses.replace(generation.gpu_target("sm90"), multiprocessors=1)
+"""An H100's facts on one multiprocessor (`generation.assumed`, interpreted): a persistent launch's programs
+as many as one multiprocessor holds, fewer than a call's tiles, each walking several in turn
+(`templates.recurrence.mainloop._persisted`)."""
 
 PRODUCTION = ("qwen3.5-27b-gdn", "kimi-linear-kda")
 """The geometries whose 16-bit calls the recurrence resource gate requires to derive tiles on every family,
 Dew's production cells (tests/test_recurrence_mosaic.py's `production_refusals`)."""
 
-FAST_BACKWARD_REFUSED = {("qwen3.5-27b-gdn", "sm120"): 10153}
-"""The production geometries' 16-bit training whose fast backward does not hold at its derived tiles on a
-target (`template.backward_holds`), its gradient the port's or the portable math's there, each by the open
-row tracking it. The gate fails a refusal not declared here and a declared one that holds again, so a
-declaration retires with its row (`production_refusals`)."""
+class Refusal(NamedTuple):
+    """A declared refusal of a production geometry's 16-bit training (`FAST_BACKWARD_REFUSED`): the open row
+    tracking it, and the launches whose spill it covers (`spills`: a derivation refused when every config's
+    compile spilled one of them, `report.refused_at`), or none for its fast backward refused by its model
+    (`template.backward_holds`)."""
+
+    row: int
+    spills: frozenset[str] = frozenset()
 
 
-def production_refusals(target, group: tuple, refused: list[str]) -> list[str]:
+FAST_BACKWARD_REFUSED: dict[tuple[str, str, bool], Refusal] = {}
+"""The production geometries' 16-bit training refused on a target, over packed documents or one row
+(`bool`), its gradient the port's or the portable math's there, each as declared (`Refusal`). The gate fails
+a refusal not declared here, one past its declaration (a backward's model where it declares spills, a spill
+of a launch it does not name), and a declared one that holds again, so a declaration retires with its row
+(`production_refusals`). Qwen3.5-27B's packed training on an sm120, whose keys' backward spilled 8 bytes at
+255 registers, retired with its key block narrowed (`template.Mosaic._narrowed`, row 13064)."""
+
+
+def production_refusals(target, group: tuple, refused: list[str], spilled: set[str]) -> list[str]:
     """The recurrence resource gate's failures of `group` (`GATE_GROUPS`') on `target` over the calls it
-    refused (`refused`): a production geometry's 16-bit call that derived no tiles, or whose fast backward
-    was refused where `FAST_BACKWARD_REFUSED` declares none; and, where it declares one, a training group at
-    its derived tiles whose fast backward holds."""
-    name, dtype, training, _, variant = group
+    refused (`refused`) and the kernels its step-down refused for spilling (`spilled`): a production
+    geometry's 16-bit call that derived no tiles, or whose fast backward was refused, past what
+    `FAST_BACKWARD_REFUSED` declares of it; and, where it declares a refusal, a training group at its derived
+    tiles that refused nothing."""
+    name, dtype, training, packed, variant = group
     if name not in PRODUCTION or dtype != jnp.bfloat16:
         return []
-    backward = [case for case in refused if "fast backward" in case]
-    failed = [f"{case}: no tiles derived" for case in refused if case not in backward]
-    declared = FAST_BACKWARD_REFUSED.get((name, str(target)))
-    if declared is None:
-        failed += [f"{case}: its fast backward does not hold, no open row declaring it" for case in backward]
-    elif training and not isinstance(variant, int) and not backward:
-        failed.append(f"{name} on {target}: its fast backward holds; strike it from FAST_BACKWARD_REFUSED "
-                      f"(row {declared})")
-    return failed
+    declared = FAST_BACKWARD_REFUSED.get((name, str(target), bool(packed))) if training else None
+    if declared is not None and not isinstance(variant, int) and not refused:
+        return [f"{name}{' packed' if packed else ''} on {target}: its training holds; strike it from "
+                f"FAST_BACKWARD_REFUSED (row {declared.row})"]
+
+    def covered(case: str) -> bool:
+        if declared is None:
+            return False
+        if "fast backward" in case:
+            return not declared.spills
+        # A launch's kernel its name, or its name and a variant's suffix (`name__...`).
+        return bool(spilled) and all(any(kernel == launch or kernel.startswith(launch + "__")
+                                         for launch in declared.spills) for kernel in spilled)
+
+    return [f"{case}: its fast backward does not hold, no open row declaring it" if "fast backward" in case
+            else f"{case}: no tiles derived (spilled: {sorted(spilled)})"
+            for case in refused if not covered(case)]
 
 
 def on_the_host():

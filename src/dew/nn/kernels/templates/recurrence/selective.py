@@ -5,11 +5,12 @@ depends on the channel and the state together, so a chunk's pairs cost `C` times
 
 The forward's program holds a row's block of `block` channels, one a thread of its consumer warpgroup, each
 thread its channel's `N` states in registers, and walks the row's chunks in turn on its family's streams
-(`Family.walk`: TMA rings on sm90, `emit_pipeline` on sm80), a chunk's tokens one by one. Its output is
-staged a token at a time and stored a chunk at a time; with `entered`, each chunk's entering state too,
-which the backward starts its blocks from. The backward's program takes a row's channel, a warpgroup's
-threads over a block of its tokens, each state scanned across them (`templates.scan`), as mamba_ssm's
-backward does."""
+(`Family.walk`: TMA rings on sm90, `emit_pipeline` on sm80), a chunk's tokens one by one, B and C staged in
+fp32 (`STAGED`), its decays the hardware's `ex2.approx` as mamba_ssm's are, a forked call's libdevice's expf
+(`Scan.approx_math`, row 14282). Its output is staged a token at a time and stored a chunk at a time; with
+`entered`, each chunk's entering state too, which the backward starts its blocks from. The backward's program
+takes a row's channel, a warpgroup's threads over a block of its tokens, each state scanned across them
+(`templates.scan`), as mamba_ssm's backward does."""
 
 import dataclasses
 import functools
@@ -30,6 +31,7 @@ from dew.nn import derivatives
 from dew.nn.kernels import generation, launches, recurrence_algebra as algebra, tuning
 from dew.nn.kernels.chunked_launch import Forked, zero_padded
 from dew.nn.kernels.templates import base, mosaic, report, resources, scan as block_scan, swizzling
+from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.recurrence import mainloop
 
 RESET_WIDTH = 32
@@ -74,6 +76,20 @@ class Scan:
         return self.count > 0
 
     @property
+    def approx_math(self) -> bool:
+        """Whether its launches compile with approx_math (`mosaic.compiler_params`), each decay's `exp`
+        (`algebra.selective_decay`) the hardware's `ex2.approx` of `x log2(e)` whole, as mamba_ssm's `exp2f`
+        under `--use_fast_math` is, the upstream an unforked call ports and is held to, run live (testing.md:
+        a port held to its upstream, never asked for a precision its upstream lacks). A forked call has no
+        upstream form and is held to the portable scan, whose decay is XLA's expf: its launches compile
+        without, so Mosaic GPU lowers each decay to libdevice's expf (`ex2.approx` of a reduced argument, its
+        integer part an exact power of two), where the whole argument's put its fp32 gradients 2.5 to 2.8
+        times the portable scan's distance from float64 on a GH200 and an A100, libdevice's at most 1.04
+        times (M-JS-332). Taken at every call, libdevice's decays cost a step's time for precision mamba_ssm
+        does not have (kernel-templates.md's Mamba1 precision, row 14282)."""
+        return not self.forked
+
+    @property
     def chunks(self) -> int:
         return self.length // self.chunk
 
@@ -105,6 +121,14 @@ PARAMETER_ROWS = 8
 """The rows a program's parameter tile takes past its rates: the skip's, padded to the 8-row tiles a stream's
 rows come in."""
 
+STAGED = jnp.dtype(jnp.float32)
+"""The dtype the forward stages `B` and `C` in, whatever the call's, XLA widening them once before the
+launch: every thread reads each token's states of both, which in bf16 each of a program's 128 threads widened
+alike, 3.2 of an A100's 10.4 instructions a token and state (scratch jsf9-expsass's SASS: SHF.L 274 and PRMT
+135 a trip of 8 tokens), where fp32 doubles their bytes, a hundredth of `x`'s and `dt`'s: Mamba-2.8B's forward
+0.936x and its training step 0.993x on an A100 (127 -> 135 registers, 91136 -> 99328 shared bytes), 0.875x and
+0.977x on a GH200 (M-JS-335, row 14282)."""
+
 
 def forward_scope(family: mosaic.Family, chunk: int, states: int, dtypes: tuple,
                   packed: bool) -> resources.Scope:
@@ -117,12 +141,12 @@ def forward_scope(family: mosaic.Family, chunk: int, states: int, dtypes: tuple,
 def forward_allocations(family: mosaic.Family, chunk: int, block: int, states: int, dtypes: tuple,
                         packed: bool) -> tuple[dict, tuple]:
     """`forward`'s shared memory at `chunk` tokens and `block` channels a program: its streams (a ring of two
-    chunks of `x`, `dt`, `B`, `C` and, `packed`, the resets, in `dtypes`' x, dt, B and C dtypes; the
-    parameters and the entering state once) and its output chunk and state row, which `Selective` sizes its
-    chunk by (`resources.shared_bytes`)."""
-    x_dtype, dt_dtype, b_dtype, c_dtype = dtypes
+    chunks of `x` and `dt` in `dtypes`' x and dt dtypes, `B` and `C` in fp32 (`STAGED`) and, `packed`, the
+    resets; the parameters and the entering state once) and its output chunk and state row, which `Selective`
+    sizes its chunk by (`resources.shared_bytes`)."""
+    x_dtype, dt_dtype = dtypes
     blocks = {"x": ((chunk, block), x_dtype), "dt": ((chunk, block), dt_dtype),
-              "b": ((chunk, states), b_dtype), "c": ((chunk, states), c_dtype)}
+              "b": ((chunk, states), STAGED), "c": ((chunk, states), STAGED)}
     if packed:
         blocks["resets"] = ((chunk, RESET_WIDTH), jnp.int8)
     once = {"parameters": ((states + PARAMETER_ROWS, block), jnp.float32),
@@ -196,6 +220,14 @@ class Documents:
                              self.scan.interpret, smem=smem)
 
 
+def token_stage(h: list, rates: list, b_of: Callable[[int], jax.Array], step, value, kept) -> list:
+    """Each state's update by a token of the selective scan (`algebra.selective_token`) after its decay
+    (`algebra.selective_decay`): `h` and `rates` a list a state, `b_of(n)` state `n`'s B at the token (a
+    scalar), `kept` the token's document mask or None."""
+    decays = [algebra.selective_decay(step, rate, kept) for rate in rates]
+    return algebra.selective_token(h, decays, step * value, [b_of(n) for n in range(len(h))])
+
+
 @tuning.lowered_once(("scan",))
 def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = ()):
     """The scan's outputs from padded operands: `x`, `dt` `[R, T, D]`, `b`, `c` `[R, T, N]`, `parameters`
@@ -209,8 +241,9 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
     fp32 and the slot each token takes up and stores (`Forked.tokens`' loads and stores `[R, T]`), the walk
     from a zero state."""
     family, chunk, block, states = scan.family, scan.chunk, scan.block, scan.states
-    streams, allocations = forward_allocations(family, chunk, block, states, (x.dtype, dt.dtype, b.dtype,
-                                                                              c.dtype), scan.packed)
+    # B and C staged as every thread reads them (`STAGED`), each thread a token's every state of both.
+    b, c = b.astype(STAGED), c.astype(STAGED)
+    streams, allocations = forward_allocations(family, chunk, block, states, (x.dtype, dt.dtype), scan.packed)
     out_type = [jax.ShapeDtypeStruct(x.shape, x.dtype),
                 jax.ShapeDtypeStruct((scan.rows, states, scan.channels), jnp.float32)]
     if scan.entered:
@@ -273,10 +306,8 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
                         step_ = dts[t, :].astype(jnp.float32)
                         value = xs[t, :].astype(jnp.float32)
                         kept = None if resets is None else 1.0 - resets[t, 0].astype(jnp.float32)
-                        h = algebra.selective_token(
-                            h, [algebra.selective_decay(step_, rates[n], kept) for n in range(states)],
-                            step_ * value, [bs[t, n].astype(jnp.float32) for n in range(states)])
-                        c = [cs[t, n].astype(jnp.float32) for n in range(states)]
+                        h = token_stage(h, rates, lambda n: bs[t, n], step_, value, kept)
+                        c = [cs[t, n] for n in range(states)]
                         read = algebra.selective_read(h, c, skip, value)
                         out_smem[t, :] = read.astype(out_smem.dtype)
                         if documents is not None:
@@ -305,7 +336,7 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
     entry.__name__ = "selective_scan"
     launched = family.kernel(entry, out_type=tuple(out_type), grid=(scan.rows, scan.blocks),
                              grid_names=("rows", "blocks"), consumers=1, interpret=scan.interpret,
-                             name="selective_scan")
+                             approx_math=scan.approx_math, name="selective_scan")
     outs = launched(x, dt, b, c, parameters, state, resets, *table)
     if not scan.entered:
         outs = (*outs[:2], None, *outs[2:])
@@ -419,7 +450,7 @@ def block_positions(length: int, positions: int) -> int:
     """The tokens a backward block of a scan `length` tokens long takes: its threads' `positions` each where
     the length is long enough, else the fewest whole tokens a thread covering it."""
     threads = block_scan.THREADS
-    return min(threads * positions, -(-length // threads) * threads)
+    return min(threads * positions, whole(length, threads))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -728,10 +759,11 @@ def _backward_launched(entry, x, dt, b, c, parameters, entered, resets, dy, dfin
     launched = mosaic.kernel(entry, out_type=out_type, grid=(rows, programs),
                              grid_names=("rows", "channels"),
                              warpgroups=1, interpret=interpret, family=scan.family.name,
-                             # The forward's exp2 (`Family.kernel`'s `approx_math`, ex2.approx.ftz): exact
+                             # The forward's decays (`Scan.approx_math`): ex2.approx.ftz's, without exact
                              # math's range checks and selects (FSETP, FSEL: 4.4 of an A100's 94 instructions
-                             # a token and state, mamba_ssm's none; M-JS-241) decayed apart from the forward.
-                             compiled=mosaic.compiler_params(approx_math=True, resident=scan.resident),
+                             # a token and state, mamba_ssm's none; M-JS-241), but at a forked call.
+                             compiled=mosaic.compiler_params(approx_math=scan.approx_math,
+                                                             resident=scan.resident),
                              name="selective_scan_backward", scratch=scratch)
 
     def accumulated(refs):
@@ -784,7 +816,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
                          f"{block_scan.THREADS * positions}: its blocks start at no kept state")
     rows, length, channels = x.shape
     states = A.shape[-1]
-    padded = -(-length // chunk) * chunk
+    padded = whole(length, chunk)
     table, count, held = (), 0, 0
     if forked is not None:
         # The given states `[B, S', D, N]` as the walk reads a slot, `[N, D]`, rows leading; each token's
@@ -816,8 +848,8 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
 
 
 def _parameters(A, D, channels: int):
-    """`forward`'s parameter tile: the rates `A` transposed (`algebra.selective_decay` takes them to base 2
-    after the step multiplies them), then the skip, padded to the stream's rows."""
+    """`forward`'s parameter tile: the rates `A` transposed (`algebra.selective_decay` takes each times the
+    step to its exponential), then the skip, padded to the stream's rows."""
     padding = jnp.zeros((PARAMETER_ROWS - 1, channels), jnp.float32)
     return jnp.concatenate([A.T, D[None], padding])
 
@@ -842,7 +874,7 @@ def _scan_backward(scan: Scan, residuals, grads):
     # A forked call's table as the backward reads it: given, stored (one slot of zeros where none is held),
     # then its documents' firsts, slots and stored slots, and each block's documents (`DocumentsBack`).
     positions = block_positions(scan.length, scan.positions)
-    padded = -(-scan.length // positions) * positions
+    padded = whole(scan.length, positions)
     tabled = ()
     if table:
         given, _, _, firsts, loads, stores = table
@@ -900,15 +932,15 @@ class Selective(base.Template[Tiles]):
 
     name: ClassVar[str] = "mosaic_gpu"
     config_cls: ClassVar[type[Tiles]] = Tiles
-    GENERATES: ClassVar[bool] = True
     # Its call carries its derivative, the backward's launch its config's tokens a thread and residency set:
     # a gradient's call is tuned and certified as reverse mode runs it (`tuning.KernelOp.moded`, row 12340).
     CARRIES_DERIVATIVE: ClassVar[bool] = True
-    # 2: the backward's exp2, its token-only products and its scans' fused joins (row 1300) change its speed
-    # at every config, so a pick measured before them stops matching (`tuning.KernelOp.revision`): a field,
-    # as the op's identity reads its fields (`tuning._identity`); a class attribute alone, the instance kept
-    # KernelOp's 1 (row 12421).
-    revision: int = 2
+    # 3: a forked call's decays libdevice's expf (`Scan.approx_math`) and the forward's B and C staged in fp32
+    # (`STAGED`, row 14282), as 2 the backward's exp2, its token-only products and its scans' fused joins (row
+    # 1300), change its speed, so a pick measured before them stops matching (`tuning.KernelOp.revision`): a
+    # field, as the op's identity reads its fields (`tuning._identity`); a class attribute alone, the instance
+    # kept KernelOp's 1 (row 12421).
+    revision: int = 3
 
     def _fwd(self, x, dt, A, B, C, D, state=None, starts=None, *, forked: Forked | None = None,
              interpret: bool = False, config: Tiles, return_residuals: bool = False):
@@ -936,7 +968,7 @@ class Selective(base.Template[Tiles]):
         facts, forked = self._facts(ba, target), ba.arguments.get("forked") is not None
         plans = backward_plans(facts, forked=forked)
         chunk, length = CHUNK, ba.arguments["x"].shape[1]
-        padded = -(-length // CHUNK) * CHUNK
+        padded = whole(length, CHUNK)
         while (2 * chunk <= block_scan.THREADS and padded % (2 * chunk) == 0 and self.staged_bytes(
                 ba, Tiles(2 * chunk, *plans[0]), facts) <= generation.shared_budget(facts)):
             chunk *= 2
@@ -1002,11 +1034,11 @@ class Selective(base.Template[Tiles]):
         from dew.nn.kernels.templates import bundles
 
         arguments = ba.arguments
-        x, dt, b, c = (arguments[name] for name in ("x", "dt", "B", "C"))
+        x, dt, b = (arguments[name] for name in ("x", "dt", "B"))
         family = bundles.of(self._facts(ba, target).generation, x.dtype)
         assert family is not None, f"no bundle of the template claims {target.generation} (`eligible`)"
         forward = resources.shared_bytes(family, forward_scope(family, config.chunk, b.shape[-1],
-                                                               (x.dtype, dt.dtype, b.dtype, c.dtype),
+                                                               (x.dtype, dt.dtype),
                                                                arguments.get("starts") is not None))
         scratch = backward_scratch(b.shape[-1], block_positions(x.shape[1], config.positions),
                                    forked=arguments.get("forked") is not None)

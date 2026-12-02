@@ -20,9 +20,9 @@ import jax.numpy as jnp
 from dew._cache import unintercepted
 from dew._facts import traced_fact
 from dew.nn.derivatives import KernelGlue, contracted, declared_derivative, with_gradients_formed
-from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import attention_route
-from dew.nn.kernels.templates.attention import Hooks, KeySpans, Kind, Param, dense, score_modded
+from dew.nn.kernels.templates.attention import Hooks, KeySpans, Kind, dense, score_modded
+from dew.nn.kernels.templates.hooks import FieldHook, Hook, Side
 from dew.nn.precision import float32_einsum, products_quantized
 
 
@@ -94,10 +94,10 @@ def codes(x: jax.Array, axis: int) -> tuple[jax.Array, jax.Array]:
 
 
 @dataclasses.dataclass(frozen=True)
-class Scaled(tuning.FieldHook):
+class Scaled(FieldHook):
     """A quantized model's logits as a score hook: the products of the query's and keys' codes times each
     query's and key's scale (a `Kind.QUERY` and a `Kind.KEY` parameter), then `score_mod` and its own
-    parameters (a softcap's, a bias's) on them: equal for equal inner hooks (`tuning.FieldHook`)."""
+    parameters (a softcap's, a bias's) on them: equal for equal inner hooks (`FieldHook`)."""
 
     score_mod: Callable | None = None
 
@@ -128,8 +128,8 @@ def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpa
     """The forward: the codes on the template's anchored walk (`attention_route.rounded`), the weights
     rounded at each row's maximum, the output taken by the values' columns' scales."""
     query_codes, key_codes, value_codes, query_scale, key_scale, columns = _operands(query, key, value)
-    coded = Hooks(Scaled(hooks.score_mod),
-                  (Param(query_scale, Kind.QUERY), Param(key_scale, Kind.KEY), *hooks.score_params),
+    sides = (Side(query_scale, Kind.QUERY), Side(key_scale, Kind.KEY), *hooks.score.sides)
+    coded = Hooks(score=Hook(Scaled(hooks.score.fn), sides),
                   rounds=BOUND)
     out = attention_route.rounded(query_codes, key_codes, value_codes, spans, coded)
     return (out.astype(jnp.float32) * columns).astype(query.dtype)

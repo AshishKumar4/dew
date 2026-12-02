@@ -11,6 +11,7 @@ pipeline's own parity with one device is the pipeline's (ledger 3369), whatever 
 import dataclasses
 import functools
 from collections.abc import Callable
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -23,13 +24,13 @@ from model_support import TINY_DECODER, stacked
 from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, widened
 from token_support import token_rows
 
-from dew.batch import FROZEN, merge
-from dew.checkpoints import Checkpoints
+from dew.batch import FROZEN, freeze, merge
+from dew.checkpoints import Checkpoints, Ranking, _Laid
 from dew.data.dataset import Loader
 from dew.decision.layout import SegmentLayout
 from dew.distributed.batches import shard_batch
 from dew.lora import Adapter, LoRA
-from dew.nn.backbones.decoder_stack import stacked_rows
+from dew.nn.backbones.layer_names import stacked_rows
 from dew.objectives.lm import LMObjective
 from dew.optim import (
     Adam,
@@ -37,12 +38,14 @@ from dew.optim import (
     Muon,
     Optax,
     OptimConfig,
+    OptimizerSpec,
     ParamGroup,
     parameter_name,
     scale_by_m3,
     weight_decay_mask,
 )
 from dew.registry import models, optimizers
+from dew.state import MODEL_STATE
 from dew.training import Inspection, Layout, MeshSpec, Observe, Trainer, TrainerAdvanced
 from dew.training.diloco import DiLoCo
 from dew.training.inspection import inspected
@@ -233,12 +236,14 @@ def on_host(tree):
 
 
 def stepped(model, optimizer, mesh: MeshSpec, devices: int, initial, *, variables=None, exact: bool = False,
-            stage_local: bool = True, ema: float | None = 0.9):
+            stage_local: bool = True, ema: float | None = 0.9, per_step: bool = False):
     """`STEPS` steps of `model` from the seed's state (`initial`) on the batch a draw gives, over
     `mesh`, its pipelined runs stage-local or whole on every stage (`stage_local`), its step compiled
     once for every draw, returning the variables, optimizer state and EMA as a checkpoint holds them,
     every layer its own (`StageLocal.saved`). `exact` runs in float64 from the state widened, under the
-    caller's float64."""
+    caller's float64. With `per_step`, each step's loss (`losses`) and the optimizer state each step leaves
+    (`moments`: an Adam step's first moment holds its gradient), so a run is held step by step, not by its
+    end alone."""
     built = []
 
     @as_given
@@ -250,14 +255,20 @@ def stepped(model, optimizer, mesh: MeshSpec, devices: int, initial, *, variable
             built[0].validate(steps=STEPS)
         steps = built[0]
         start = initial(int(seed))
-        state = steps.staged(wide(start) if exact else jax.tree.map(jnp.copy, start))
+        state = steps._as_step(wide(start) if exact else jax.tree.map(jnp.copy, start))
         batch = shard_batch(steps.device_mesh, {"text": tokens})
         if len(built) == 1:
             built.append(steps.compile(state, batch))
+        losses, moments = [], []
         for _ in range(STEPS):
-            state, *_ = built[1](state, batch)
+            state, loss, *_ = built[1](state, batch)
+            if per_step:
+                # Read off the step before the next donates it.
+                losses.append(jax.device_get(loss))
+                moments.append(jax.device_get(steps.stored(state).opt_state))
         saved = steps.stored(state)
-        return jax.device_get({name: getattr(saved, name) for name in ("variables", "opt_state", "ema")})
+        held = jax.device_get({name: getattr(saved, name) for name in ("variables", "opt_state", "ema")})
+        return {**held, "losses": losses, "moments": moments} if per_step else held
     return run
 
 
@@ -283,11 +294,20 @@ def assert_trains_as_replicated(model, optimizer, label: str, variables=None, *,
     given = None if variables is None else variables(0)
     assert saving(functools.partial(trainer, model, optimizer, mesh, devices, variables=given)) > 0, \
         "the decoder's run splits over its stages"
+    assert_trains_as_unstaged(model, optimizer, label, variables, mesh=mesh, devices=devices)
+
+
+def assert_trains_as_unstaged(model, optimizer, label: str, variables=None, *, mesh: MeshSpec | None = None,
+                              devices: int = 1):
+    """`STEPS` steps over `mesh` with each run stage-local and with none (`Layout.stage_local`) leave the
+    variables, optimizer state and EMA a checkpoint of each holds on par, against one device's float64
+    (check 1), each seed's state its own (`initials`, `variables(seed)` where given)."""
+    given, mesh = None if variables is None else variables(0), MeshSpec() if mesh is None else mesh
     initial = initials(model, optimizer, variables)
-    local, replicated = (stepped(model, optimizer, mesh, devices, initial, variables=given, stage_local=held)
-                         for held in (True, False))
+    local, whole = (stepped(model, optimizer, mesh, devices, initial, variables=given, stage_local=held)
+                    for held in (True, False))
     truth = stepped(model, optimizer, MeshSpec(), 1, initial, variables=given, exact=True)
-    assert_as_exact(local, replicated, draw, label, seeds=SEEDS, truth_fn=truth)
+    assert_as_exact(local, whole, draw, label, seeds=SEEDS, truth_fn=truth)
 
 
 @pytest.mark.mesh(devices=8)
@@ -304,12 +324,27 @@ def test_a_stage_local_decoder_trains_as_the_replicated_pipeline_through_each_op
     assert_trains_as_replicated(decoder(**fields), optimizer, f"stage-local {name}")
 
 
-def lora(seed: int = 0):
-    """A decoder adapted on its query and value projections, its base and factors drawn by `seed`, the
-    factors apart from zero so its forward and every factor's gradient read them."""
-    model = decoder()
+@pytest.mark.mesh(devices=8)
+def test_a_stage_local_pipeline_after_a_replicated_prefix_of_other_layers_trains_as_the_replicated_one():
+    """A decoder whose two first layers (gated delta nets) the stages replicate before the four attention
+    layers two stages hold stacked trains as the same pipeline with every layer whole does: each layer's
+    shapes read from where its store holds it (`CausalTransformer.layer_shapes`), a prefix layer's never
+    from a stage's run named as the prefix's own run is, within its stage (train 1531's review)."""
+    from test_serving import DELTA_NET
+
+    model = decoder(num_layers=6, layer_types=("linear_attention",) * 2 + ("full_attention",) * 4,
+                    kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": DELTA_NET}}})
+    assert_trains_as_replicated(model, ADAM_FAST, "stage-local after a replicated prefix")
+
+
+def lora(seed: int = 0, model=None, fp8_base=None):
+    """A decoder (`model`, this module's by default) adapted on its query and value projections, its base
+    and factors drawn by `seed`, the factors apart from zero so its forward and every factor's gradient read
+    them; its base packed in FP8 where `fp8_base` makes its record from the base's variables."""
+    model = decoder() if model is None else model
     variables = model.init(jax.random.key(seed), jnp.zeros((1, SEQ), jnp.int32))
-    adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(model, variables, key=seed + 1)
+    packed = {} if fp8_base is None else {"fp8_base": fp8_base(variables)}
+    adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(model, variables, key=seed + 1, **packed)
     rng = np.random.default_rng(seed + 1)
 
     def drawn(leaf):
@@ -366,7 +401,7 @@ def test_the_state_a_stage_local_fit_returns_is_the_one_it_holds_and_reads_off_t
     ids = jnp.asarray(token_rows(VOCAB, 2, SEQ, seed=3457)["text"])
     # Both in the step's form, the stored state staged again (`Trainer.staged`): one program, bit for bit.
     np.testing.assert_array_equal(np.asarray(model.apply(dict(trained.variables), ids)),
-                                  np.asarray(model.apply(dict(run.staged(stored).variables), ids)))
+                                  np.asarray(model.apply(dict(run._as_step(stored).variables), ids)))
     generated = [run.objective.pipeline(held)([[1, 2]], 4, key=0).host() for held in (trained, stored)]
     np.testing.assert_array_equal(np.asarray(generated[0].tokens), np.asarray(generated[1].tokens))
     assert int(trainer(model, optimizer, STAGED, 8).fit(stream(), steps=STEPS + 1, log_every=1,
@@ -452,6 +487,19 @@ def test_a_stage_local_checkpoint_resumes_on_two_stages_and_on_one(tmp_path):
         np.testing.assert_array_equal(mine, theirs)
 
     written = jax.device_get(whole.stored(trained))
+    # A ranked weights-only save of the staged run writes its model alone, staged into its stages' rows as
+    # its resumable saves are, and reads back as they wrote it.
+    best = 100
+    stepped = dataclasses.replace(trained, step=jnp.asarray(best, trained.step.dtype))
+    whole.checkpoints.save(best, stepped, None, weights_only=True,
+                           ranking=Ranking("train/loss", 0.0, weights_only=True),
+                           _laid=_Laid(held_apart=whole._staging.apart, staging=whole._staging))
+    whole.checkpoints.wait()
+    assert set(whole.checkpoints.stored(best)) == set(MODEL_STATE)
+    model_only, _ = whole.checkpoints.restore(None, best)
+    for mine, theirs in zip(jax.tree.leaves(model_only["variables"]), jax.tree.leaves(written.variables),
+                            strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
     alone = trainer(model, optimizer, MeshSpec(fsdp=2), 2, checkpoints=Checkpoints(str(tmp_path / "whole")))
     alone.validate(steps=3)
     # Placed as its step holds it, a one-stage scan's runs stacked, read on their stored layers.
@@ -576,12 +624,22 @@ def spread_sums() -> optax.GradientTransformation:
     return optax.GradientTransformation(lambda params: optax.EmptyState(), update)
 
 
+def split_sgd() -> OptimConfig:
+    """A layer-wise spec's config split into groups by the layers' own paths, which label a stack's layers
+    apart."""
+    return OptimConfig(optimizer=LayerwiseSgd(), lr=1e-3,
+                       param_groups=(ParamGroup("first", ("layers_0/*",)), ParamGroup("rest", ("*",))))
+
+
 STAGE_LOCAL = {"adam": lambda: optax.adam(1e-3), "sgd-momentum": lambda: optax.sgd(1e-3, momentum=0.9),
                "adamw-scheduled": lambda: optax.adamw(optax.cosine_decay_schedule(1e-3, 8), weight_decay=0.1),
                "progress-scaled": lambda: optax.chain(scaled_by_progress(), optax.sgd(1e-3)),
                "clipped-adamw": lambda: optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(1e-3)),
                "mapped-by-row": mapped_by_row,
-               "mapped-two-rows-a-step": functools.partial(mapped_by_row, batch_size=2)}
+               "mapped-two-rows-a-step": functools.partial(mapped_by_row, batch_size=2),
+               # A config's Muon built before the trainer is handed it, read as its config is (Main's
+               # ruling on row 14192: kept whole, its scan stacking its runs within each step).
+               "muon-built": lambda: OptimConfig(optimizer=Muon(), lr=1e-3).build(8)}
 """Transformations whose update reads each stored layer of a stacked leaf by the same expression of that
 layer's entries as over the stored layers (`whole_reading`): each run stays stage-local."""
 WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(1e-3),
@@ -593,11 +651,56 @@ WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(
          "doubled-gains": doubled_gains, "spread-sums": spread_sums,
          # A loop over a stack that carries across its rows, acts beside its results, or takes no step.
          "carried-across-rows": carried_across_rows, "mapped-beside-a-callback": mapped_beside_a_callback,
-         "called-beside": called_beside, "called-on-a-layer": called_on_a_layer}
+         "called-beside": called_beside, "called-on-a-layer": called_on_a_layer,
+         # The same build wrapped by a transformation of optax's own, which states none of it.
+         "muon-built-wrapped": lambda: optax.chain(OptimConfig(optimizer=Muon(), lr=1e-3).build(8),
+                                                   optax.scale(1.0)),
+         # A layer-wise spec's build split into groups by the layers' own paths, which label a stack's
+         # layers apart: its update one rule a group, plain SGD's, which holds no state (train 1504's F1:
+         # trusted, it crashed at its first commit).
+         "sgd-split-groups-built": lambda: split_sgd().build(8),
+         # The same config handed unbuilt, which the trainer builds (train 1519's P-F5: trusted).
+         "sgd-split-groups-config": split_sgd,
+         # A user's own spec returning optax.lamb, which states no layer-wise rule (train 1504's F2: trusted,
+         # one trust ratio across a stack's layers), and one subclassing AdamW to return it (its review:
+         # trusted by the rule AdamW states).
+         "own-lamb-built": lambda: OptimConfig(optimizer=OwnLamb(), lr=1e-3).build(8),
+         "adamw-lamb-built": lambda: OptimConfig(optimizer=AdamWLamb(), lr=1e-3).build(8)}
 """Transformations whose update reads a leaf whole, or whose build reads its tree's shapes: each keeps every
 layer whole on every stage."""
 
 
+@dataclasses.dataclass(frozen=True)
+class OwnLamb(OptimizerSpec):
+    """A user's own spec: optax's LAMB, its trust ratio each leaf's."""
+
+    def factory(self):
+        return optax.lamb
+
+
+@dataclasses.dataclass(frozen=True)
+class AdamWLamb(AdamW):
+    """A user's AdamW building optax's LAMB in its place, its trust ratio each leaf's."""
+
+    def factory(self):
+        return optax.lamb
+
+    def options(self):
+        return {}
+
+
+@dataclasses.dataclass(frozen=True)
+class LayerwiseSgd(OptimizerSpec):
+    """A spec stating its rule layer-wise (`OptimizerSpec.STACKED`): optax's SGD with no momentum, an
+    entry at a time."""
+
+    STACKED: ClassVar[bool] = True
+
+    def factory(self):
+        return optax.sgd
+
+
+@pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("name", [*STAGE_LOCAL, "uneven", *WHOLE])
 def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trains(name):
@@ -634,6 +737,25 @@ def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trai
     else:
         assert saved == 0
         assert run.plan["layers_whole_for"]
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=8)
+def test_a_layer_wise_build_its_objective_wraps_is_read_as_any_transformation():
+    """A Muon a layer-wise config built, which the run's objective wraps in a transformation of its own
+    (`Objective.optimizer`), is read as any transformation is (`whole_reading`), not trusted as the build
+    the run was handed: over two stages it keeps every layer whole and the plan names why (review of row
+    14192's fix)."""
+    class Wrapping(LMObjective):
+        def optimizer(self, tx):
+            return optax.chain(super().optimizer(tx), optax.scale(1.0))
+
+    run = Trainer(Wrapping(decoder(), SEQ, ema_decay=None), OptimConfig(optimizer=Muon(), lr=1e-3).build(8),
+                  key=jax.random.key(0), mesh=STAGED,
+                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), tracker=None)
+    run.device_mesh = STAGED.build(jax.devices()[:8])
+    assert int(run.fit(stream(), steps=1, log_every=1).step) == 1
+    assert run.plan["layers_whole_for"]
 
 
 FOUR_STAGED = MeshSpec(fsdp=2, stage=4)
@@ -825,7 +947,7 @@ def test_a_one_stage_scan_holds_layers_adapted_otherwise_as_runs_of_their_own():
     with stacked(scanned=False):
         looped = trainer(plain.model, LORA_OPTIMIZER, MeshSpec(fsdp=2), 8, variables=plain.variables)
         looped.validate(steps=1)
-        received = looped.staged(moved)
+        received = looped._as_step(moved)
     assert "stages" not in received.variables["params"]
     for name, leaves in on_host(run.stored(moved).variables["params"]).items():
         np.testing.assert_array_equal(np.asarray(jax.tree.leaves(leaves)[0]),
@@ -850,7 +972,7 @@ def test_a_periodic_one_stage_state_goes_back_onto_its_layers_for_a_run_that_doe
     with stacked(scanned=False):
         looped = trainer(decoder(**kinds), optimizer, MeshSpec(fsdp=2), 8)
         looped.validate(steps=1)
-        received = looped.staged(moved)
+        received = looped._as_step(moved)
     for mine, theirs in zip(jax.tree.leaves(on_host((received.variables, received.opt_state))),
                             jax.tree.leaves(on_host(((stored := scanned.stored(moved)).variables,
                                                      stored.opt_state))), strict=True):
@@ -934,6 +1056,19 @@ def test_a_one_stage_scan_reads_a_frozen_base_where_it_lies():
     assert rows_temporaries < stacked_temporaries, (rows_temporaries, stacked_temporaries)
 
 
+def one_stage_temp(model, variables, *, scan: bool, mesh: MeshSpec | None = None, devices: int = 1) -> int:
+    """The temporaries of a stage-local run's step over `variables` on one stage of `devices` devices (`mesh`,
+    one device's by default), its layers scanned or not."""
+    mesh = MeshSpec() if mesh is None else mesh
+    with stacked(scan):
+        run = trainer(model, LORA_OPTIMIZER, mesh, devices, variables=variables)
+        run.validate(steps=1)
+        state, _, _ = run.place()
+        batch = shard_batch(mesh.build(jax.devices()[:devices]), token_rows(VOCAB, BATCH, SEQ + 1))
+        run.compile(state, batch)
+        return run.executable.memory_analysis().temp_size_in_bytes
+
+
 @pytest.mark.mesh(devices=8)
 def test_a_frozen_base_read_where_it_lies_holds_no_more_than_the_layers_unscanned():
     """A LoRA run whose decoder computes in bf16 over float32 parameters and names no rung, its layers
@@ -941,19 +1076,121 @@ def test_a_frozen_base_read_where_it_lies_holds_no_more_than_the_layers_unscanne
     more temporaries for its step than the same run over the layers unscanned: the backward reads each
     layer's rows again from the iteration's index, so no value made of them alone (a row cast to bf16)
     stacks among the scan's residuals (row 4751)."""
-    held = {}
-    for scan in (True, False):
-        with stacked(scan):
-            model = decoder(dtype="bfloat16")
-            base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
-            adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(model, base, key=1)
-            run = trainer(adapter.model, LORA_OPTIMIZER, MeshSpec(fsdp=2), 8, variables=adapter.variables)
-            run.validate(steps=1)
-            state, _, _ = run.place()
-            batch = shard_batch(MeshSpec(fsdp=2).build(jax.devices()), token_rows(VOCAB, BATCH, SEQ + 1))
-            run.compile(state, batch)
-            held[scan] = run.executable.memory_analysis().temp_size_in_bytes
+    model = decoder(dtype="bfloat16")
+    base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+    adapter = LoRA(rank=2, modules=("q_proj", "v_proj")).apply(model, base, key=1)
+    held = {scan: one_stage_temp(adapter.model, adapter.variables, scan=scan, mesh=MeshSpec(fsdp=2),
+                                 devices=8)
+            for scan in (True, False)}
     assert held[True] <= held[False], held
+
+
+@pytest.mark.mesh(devices=1)
+def test_a_frozen_base_under_a_saving_rung_holds_no_more_than_naming_none():
+    """A LoRA run over a frozen base read where it lies, its eight layers scanned on one stage, holds no more
+    temporaries for its step under the saving rung `minimal` than naming none: its blocks' own remat drops
+    the CSE barriers a scanned body's separate loops make needless (`decoder_block.scanned_remat`), where it
+    held one more of every value it saved (row 4751: 12.97 MB against 12.58 MB here)."""
+    held = {}
+    for remat in (None, "minimal"):
+        model = decoder(dtype="bfloat16", num_layers=8, emb_features=256, mlp_features=1024, num_heads=4,
+                        num_kv_heads=4, remat=remat)
+        base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+        adapter = LoRA(rank=4, modules=("q_proj", "v_proj")).apply(model, base, key=1)
+        held[remat] = one_stage_temp(adapter.model, adapter.variables, scan=True)
+    assert held["minimal"] <= held[None], held
+
+
+@pytest.mark.mesh(devices=1)
+def test_a_head_only_run_reads_its_frozen_layers_where_they_lie():
+    """A head-only run whose decoder layers are all frozen (`dew.batch.freeze`), its layers scanned on one
+    stage under a stage-local state, reads its frozen layers a row an iteration where they lie
+    (`decoder_stack.LAYER_ROWS`, `DecoderBank.frozen`) and holds no more temporaries for its step than the
+    same run over the layers unscanned: without trainable layer leaves `StageLocal` writes no `stages` entry
+    into `params`, where the scan fell back to stacking every frozen layer each step (row 4751)."""
+    model = decoder(dtype="bfloat16")
+    base = model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32))
+    head = freeze(base, lambda path: not any(k.startswith("layers_") for k in path))
+    held = {scan: one_stage_temp(model, head, scan=scan) for scan in (True, False)}
+    assert held[True] <= held[False], held
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=1)
+def test_a_stage_local_runs_layers_write_back_what_they_calibrate():
+    """A stage-local state on one stage, its layers scanned, under a call that updates its `quantization`
+    collection (a calibration scale each layer's query projection writes from its input) gives each layer
+    its own write back, as the same call over the layers unstaged does: a collection the call updates stays
+    on the scan's own path, never among the rows read where they lie, which are bound immutable (train
+    1443's review: Flax refused the write)."""
+    from flax import traverse_util
+
+    from dew.nn.sharding import held_by_stage
+
+    model = decoder()
+    ids = jnp.asarray(np.random.default_rng(1443).integers(0, VOCAB, (2, SEQ)), jnp.int32)
+    params = nn.unbox(model.init(jax.random.key(0), ids))["params"]
+    sites = {path[:path.index("q_proj") + 1] for path in traverse_util.flatten_dict(params)
+             if "q_proj" in path}
+    calibration = traverse_util.unflatten_dict({(*site, "calibration"): jnp.zeros((), jnp.float32)
+                                                for site in sites})
+
+    def calibrating(next_fun, args, kwargs, context):
+        if context.method_name == "__call__" and context.module.name == "q_proj":
+            context.module.put_variable("quantization", "calibration", jnp.max(jnp.abs(args[0])))
+        return next_fun(*args, **kwargs)
+
+    (site,) = model.stage_sites({"params": params}, 1)
+    staged = site.view.stage_form("params", params, stacked_rows)
+    with nn.intercept_methods(calibrating):
+        with held_by_stage((site,)):
+            _, written = model.apply({"params": staged, "quantization": calibration}, ids,
+                                     mutable=["quantization"])
+        _, unstaged = model.apply({"params": params, "quantization": calibration}, ids,
+                                  mutable=["quantization"])
+    assert jax.tree.structure(written) == jax.tree.structure(unstaged)
+    assert all(float(leaf) > 0 for leaf in jax.tree.leaves(written)), written
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=1)
+def test_a_head_only_runs_frozen_layers_run_under_a_capture_of_every_method():
+    """A head-only stage-local decoder whose every layer is frozen, under a caller's capture of every method
+    (`capture_intermediates=lambda module, method: True`, a method returning no array among them), runs its
+    layers as the plain stack does and captures them, as a decoder whose layers are not frozen does: its
+    frozen layers are read where they lie only where no such capture is open (theme 74's review: the scan
+    stacked a layer's string kind as its intermediates)."""
+    from dew.nn.sharding import held_by_stage
+
+    model = decoder()
+    ids = jnp.asarray(np.random.default_rng(4751).integers(0, VOCAB, (2, SEQ)), jnp.int32)
+    base = model.init(jax.random.key(0), ids)
+    head = freeze(base, lambda path: not any(key.startswith("layers_") for key in path))
+    (site,) = model.stage_sites({"params": head["params"], FROZEN: head[FROZEN]}, 1)
+    assert site.frozen
+    joined = {"params": merge(head["params"], head[FROZEN])}
+    with held_by_stage((site,)):
+        _, captured = model.apply(joined, ids, capture_intermediates=lambda module, method: True,
+                                  mutable=["intermediates"])
+    layers = sorted(captured["intermediates"])
+    assert any(name.startswith("layers_") for name in layers), layers
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=1)
+def test_a_head_only_run_over_frozen_layers_read_where_they_lie_trains_as_one_holding_no_stage_state():
+    """A head-only run on one stage, its frozen layers read a row an iteration where they lie
+    (`DecoderBank.frozen`), trains its head two steps on par with the same run holding no stage-local state,
+    against one device's float64 (check 1): each iteration reads its own layer's rows, each layer drawn
+    apart (theme 74's review: the memory bound alone holds a wrong row read)."""
+    model = decoder()
+
+    def head(seed: int):
+        base = nn.unbox(model.init(jax.random.key(seed), jnp.zeros((1, SEQ), jnp.int32)))
+        return freeze(base, lambda path: not any(key.startswith("layers_") for key in path))
+
+    assert_trains_as_unstaged(model, LORA_OPTIMIZER, "a head-only run's frozen layers read where they lie",
+                              head)
 
 
 @pytest.mark.mesh(devices=8)
@@ -991,13 +1228,17 @@ def test_a_stage_local_state_handed_to_another_run_starts_it_on_its_stored_layer
     model, optimizer = decoder(), optax.adam(1e-2)
     trained = trainer(model, optimizer, STAGED, 8).fit(stream(), steps=1, log_every=1)
     stored = on_host(trainer(model, optimizer, STAGED, 8).stored(trained).variables)
-    four = trainer(model, optimizer, MeshSpec(fsdp=2, stage=4), 8)
-    restarted = four.fit(stream(), steps=2, log_every=1, state=trained)
-    assert int(restarted.step) == 2
+    # Read before the four-stage fit takes the state over (`Trainer.fit`'s `state`).
     flat = Trainer(LMObjective(model, SEQ, variables=trained.variables), optimizer, key=jax.random.key(0),
                    mesh=MeshSpec(fsdp=2), advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)),
                    tracker=None)
     started = on_host(flat.initial_state().variables)
+    four = trainer(model, optimizer, MeshSpec(fsdp=2, stage=4), 8)
+    restarted = four.fit(stream(), steps=2, log_every=1, state=trained)
+    assert int(restarted.step) == 2
+    # The four-stage run took the two-stage state over, its banks cut to four stages freed (row 12463's
+    # review: the banks it cut stayed alive beside their stacks).
+    assert all(leaf.is_deleted() for leaf in jax.tree.leaves(trained.variables["params"]))
     assert jax.tree.structure(started) == jax.tree.structure(stored)
     for mine, theirs in zip(jax.tree.leaves(started), jax.tree.leaves(stored), strict=True):
         np.testing.assert_array_equal(mine, theirs)
@@ -1097,3 +1338,132 @@ def test_a_one_stage_scanned_fit_keeps_shared_frozen_arrays_alive(devices):
     for held, after in zip(jax.tree.leaves(adapter.variables[FROZEN]),
                            jax.tree.leaves(again.variables[FROZEN]), strict=True):
         np.testing.assert_array_equal(np.asarray(held), np.asarray(after))
+
+
+def test_a_fit_handed_a_scanned_runs_state_holds_it_once():
+    """A scanned run's second fit, handed the state its first returned on its stored layers, stacks it by
+    stage giving it the handed moving arrays (`Staging.supplied`, consumed): through its steps the devices
+    hold the state once, the handed arrays consumed, as a plain layout's first step consumes them (row
+    12463: a 4B run's second fit held the handed layers beside their stacks, 69 of a GH200's 90 GiB, and
+    fit no rung); the objective's frozen tree is never given."""
+    import gc
+
+    from dew.data import Memory
+    from dew.data.pipeline import Pipeline
+
+    model = models.build("causal_transformer", **{**TINY_DECODER, "vocab_size": VOCAB, "num_layers": 4,
+                                                  "max_seq_len": SEQ})
+    variables = dict(LMObjective(model, SEQ).init(jax.random.key(0)))
+    variables[FROZEN] = {"spare": jnp.ones((256,), jnp.float32)}
+    objective = LMObjective(model, SEQ, variables=variables)
+    trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), split=1)
+    rows = Pipeline(Memory(token_rows(VOCAB, 64, SEQ + 1))).repeat().batch(BATCH)
+    state = trainer.fit(rows, steps=1, log_every=100)
+    held = sum(leaf.nbytes for leaf in jax.tree.leaves(state))
+    frozen = jax.tree.leaves(objective.variables[FROZEN])
+
+    def on_devices() -> int:
+        gc.collect()
+        return sum(array.nbytes for array in jax.live_arrays() if not array.is_deleted())
+
+    # Read against what the process holds beside the handed state (other cases' arrays in one worker).
+    beside = on_devices() - held
+    seen = []
+
+    def live(_) -> int:
+        seen.append((on_devices() - beside) / held)
+        return 0
+
+    trainer.fit(rows, state=state, steps=3, log_every=100, observe=Observe(1, live))
+    assert seen and max(seen) < 1.5, seen
+    assert all(leaf.is_deleted() for leaf in jax.tree.leaves(state.variables["params"]))
+    assert not any(leaf.is_deleted() for leaf in frozen)
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_staged_run_handed_a_state_on_another_placement_frees_what_it_was_handed():
+    """A two-stage run handed a state on one device, which its placement reshards over its stages and fsdp
+    shards by slicing (JAX gives nothing over there), takes it over all the same: every handed moving array
+    is freed once the run has placed and stacked it (`Staging.supplied`), and the run trains from it (row
+    12463's review)."""
+    model, optimizer = decoder(), optax.adam(1e-2)
+    trained = trainer(model, optimizer, STAGED, 8).fit(stream(), steps=1, log_every=1)
+    handed = jax.device_put(trained, jax.devices()[0])
+    restarted = trainer(model, optimizer, STAGED, 8).fit(stream(), steps=2, log_every=1, state=handed)
+    assert int(restarted.step) == 2
+    assert all(leaf.is_deleted() for leaf in jax.tree.leaves(handed.variables["params"]))
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_staged_runs_state_handed_to_a_run_keeping_every_layer_whole_frees_its_banks():
+    """A two-stage run's state, its banks stacked by stage, handed to a run over the same stages that keeps
+    every layer whole on every stage (`Layout(stage_local=False)`, no runs to stack), is taken over all the
+    same: its banks cut onto that run's layers (`received`) and its original banks freed once placed
+    (`Staging.supplied`), and the run trains from it (row 13238)."""
+    model, optimizer = decoder(), optax.adam(1e-2)
+    trained = trainer(model, optimizer, STAGED, 8).fit(stream(), steps=1, log_every=1)
+    whole = trainer(model, optimizer, STAGED, 8, stage_local=False)
+    restarted = whole.fit(stream(), steps=2, log_every=1, state=trained)
+    assert int(restarted.step) == 2
+    assert all(leaf.is_deleted() for leaf in jax.tree.leaves(trained.variables["params"]))
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_scanned_saves_rows_leave_the_devices_while_its_write_is_pending(tmp_path, monkeypatch):
+    """A one-stage scanned run's state after a step, saved as its fit saves it (its runs cut into their
+    stored layers' rows on the devices, `StageLocal.saved`), its write held from landing: while it is held,
+    none of the arrays the save made remains on the devices once the save has returned; the next step,
+    taken while the write is pending and donating the saved state, updates as a run that saved nothing
+    does; and, the write landed, the step reads back as the state was (row 12132: Orbax 0.12.7's write held
+    every array it was handed until it landed, the rows a device copy of the stacked weights and moments
+    beside them, 14.3 GB of a 4B run's GPU at the step after a save)."""
+    import asyncio
+    import threading
+
+    from orbax.checkpoint._src.serialization import jax_array_handlers as handlers
+
+    run = trainer(decoder(), ADAM, MeshSpec(), 1, checkpoints=Checkpoints(str(tmp_path / "run")))
+    run.validate(steps=3)
+    placed, _, _ = run.place()
+    batch = shard_batch(run.device_mesh, token_rows(VOCAB, BATCH, SEQ + 1))
+    step = run.compile(placed, batch)
+    state, *_ = step(placed, batch)
+    expected, *_ = step(jax.tree.map(jnp.copy, state), batch)
+    written = jax.device_get(run.stored(state))
+    reached, landing = threading.Event(), threading.Event()
+    write = handlers._async_serialize_replica_slices
+
+    async def held(*arguments, **keywords):
+        reached.set()
+        await asyncio.to_thread(landing.wait)
+        return await write(*arguments, **keywords)
+
+    def on_devices() -> dict[int, jax.Array]:
+        return {id(array): array for array in jax.live_arrays()
+                if array.sharding.memory_kind != "pinned_host"}
+
+    monkeypatch.setattr(handlers, "_async_serialize_replica_slices", held)
+    before = set(on_devices())
+    try:
+        laid = _Laid(held_apart=run._staging.apart, staging=run._staging)
+        run.checkpoints.save(1, state, None, _laid=laid)
+        assert reached.wait(timeout=120) and not landing.is_set()
+        made = sum(array.nbytes for key, array in on_devices().items() if key not in before)
+        state, *_ = step(state, batch)
+    finally:
+        landing.set()
+    run.checkpoints.wait()
+    assert made == 0, made
+    def hosted(leaf) -> np.ndarray:
+        # A typed key by its words.
+        return np.asarray(jax.random.key_data(leaf) if jnp.issubdtype(leaf.dtype, jax.dtypes.prng_key)
+                          else leaf)
+
+    for mine, theirs in zip(jax.tree.leaves(state), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(hosted(mine), hosted(theirs))
+    read, _ = run.checkpoints.restore(None, 1)
+    for name in ("variables", "opt_state"):
+        leaves = zip(jax.tree.leaves(read[name]), jax.tree.leaves(getattr(written, name)), strict=True)
+        for mine, theirs in leaves:
+            np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+

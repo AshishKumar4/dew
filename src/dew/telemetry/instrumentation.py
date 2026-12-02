@@ -21,14 +21,15 @@ import re
 import sys
 import threading
 import weakref
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
-from typing import NamedTuple, Protocol
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import numpy as np
 
 from dew.nn.kernels.generation import gpu_target
+from dew.telemetry import hlo
 from dew.telemetry.trace import collective
 
 _cache_counts = {'/jax/compilation_cache/cache_hits': 0, '/jax/compilation_cache/cache_misses': 0}
@@ -91,6 +92,13 @@ def _arrays(shape) -> tuple[tuple[str, tuple[int, ...], int], ...]:
     width = 1 if element == 'pred' else int(next(iter(_BITS.findall(element)), 0))
     bits = shape.layout.element_size_in_bits or -(-width // 8) * 8
     return ((element, dims, -(-bits * math.prod(dims) // 8)),)
+
+
+def _first_dims(shape) -> tuple[int, ...]:
+    """The dimensions of the first array a result holds (`_arrays`' first), none sized."""
+    while shape.tuple_shapes:
+        shape = shape.tuple_shapes[0]
+    return tuple(shape.dimensions)
 
 
 def _groups(proto) -> tuple[tuple[int, ...], ...]:
@@ -188,18 +196,24 @@ class _Fused:
 
 @dataclass(frozen=True)
 class _Call:
-    """What one custom-call target computes (`custom_call_kind`), with the facts its reader needs: a fused
-    attention's operands, a cuDNN convolution's direction (`forward`, `input`, `filter`: which gradient,
-    if any, it computes)."""
+    """What one custom-call target computes (`custom_call_kind`; None for a call nothing here sizes), with
+    the facts its readers need: a fused attention's operands, a cuDNN convolution's direction (`forward`,
+    `input`, `filter`: which gradient, if any, it computes), and whether its output is a tuple of its
+    result first and its scratch last (`scratched`: a cuBLAS call's, `call_scratch`)."""
 
-    kind: str
+    kind: str | None
     attention: Attention | None = None
     direction: str = "forward"
+    scratched: bool = False
 
 
 _XLA_CALLS: dict[str, _Call] = {
-    **{target: _Call("gemm") for target in (
+    **{target: _Call("gemm", scratched=True) for target in (
         "__cublas$gemm", "__cublas$lt$matmul", "__cublas$lt$matmul$f8", "__cublas$lt$matmul$mx")},
+    # cuBLAS calls nothing here sizes, each its result and its scratch (the triangular solve's temp bytes,
+    # `triangular_solve_rewriter.cc`).
+    **{target: _Call(None, scratched=True) for target in (
+        "__cublas$lt$groupedMatmul", "__cublas$triangularSolve")},
     **{target: _Call("convolution", direction=direction) for target, direction in (
         ("__cudnn$convForward", "forward"), ("__cudnn$convBiasActivationForward", "forward"),
         ("__cudnn$convForwardGraph", "forward"), ("__cudnn$convBackwardInput", "input"),
@@ -225,9 +239,9 @@ read from its source at d867969800d4 (the revision jaxlib 0.12.0.1 builds): xla/
 cuBLAS, cuDNN and CUB targets, xla/service/memory_annotations.h's placements,
 xla/service/spmd/shardy/constants.h's sharding marks and Shardy's round trip, xla/service/topk_rewriter.cc's
 "TopK". JAX's own targets JAX states (`jax.extend.custom_call_targets`), which `_calls` reads. A target
-this table and its owners' (`_calls`) do not hold, a cuBLAS triangular solve or grouped matmul and cuDNN's
-block-scaled dot among them, is one nothing here sizes. A fused attention's backward reads its query first;
-an F8 attention's form is its own target."""
+whose kind is None, a cuBLAS triangular solve or grouped matmul, or that this table and its owners'
+(`_calls`) do not hold, cuDNN's block-scaled dot among them, is one nothing here sizes. A fused attention's
+backward reads its query first; an F8 attention's form is its own target."""
 
 
 @functools.cache
@@ -281,7 +295,7 @@ class _Convolution:
 @dataclass(frozen=True)
 class _Instruction:
     """The parts of one HLO instruction the counts read, as XLA's schema states them
-    (`jax.extend.xla.Instruction`)."""
+    (`dew.telemetry.hlo.Instruction`)."""
 
     op: str
     dims: tuple[int, ...]
@@ -338,18 +352,16 @@ class _Computation:
     constants: dict[str, int] = field(default_factory=dict)
 
 
-def _module(source: str | Iterable[str] | jax.stages.Compiled):
+def hlo_module(source: str | Iterable[str] | jax.stages.Compiled):
     """The HLO module `source` holds: a compiled executable's optimized one (its first, as JAX's own
     `Compiled.as_text` prints it), or one written as text (an XLA dump, whole or as its lines; a module a
-    test writes), read by XLA's own parser (`jax.extend.xla.module_from_text`). None for an executable
+    test writes), read by XLA's own parser (`dew.telemetry.hlo.module_from_text`). None for an executable
     that holds no module."""
-    from jax.extend import xla
-
     if isinstance(source, jax.stages.Compiled):
         executable = source.runtime_executable()
         modules = [] if executable is None else executable.hlo_modules()
         return modules[0] if modules else None
-    return xla.module_from_text(source if isinstance(source, str) else '\n'.join(source))
+    return hlo.module_from_text(source if isinstance(source, str) else '\n'.join(source))
 
 
 def _integer(literal, element: str) -> int | None:
@@ -364,33 +376,40 @@ def _integer(literal, element: str) -> int | None:
     return int(values[0]) if len(values) == 1 else None
 
 
-def _read(source: str | Iterable[str] | jax.stages.Compiled) -> tuple[dict[str, _Computation], str | None]:
-    """The module's computations, and the name of its entry computation (`_module`), each instruction
-    read through XLA's own schema (`jax.extend.xla.instructions`), keeping the facts the counts read: of
+def _read(source: str | Iterable[str] | jax.stages.Compiled, *, described: bool = True
+          ) -> tuple[dict[str, _Computation], str | None]:
+    """The module's computations, and the name of its entry computation (`hlo_module`), each instruction
+    read through XLA's own schema (`dew.telemetry.hlo.instructions`), keeping the facts the counts read: of
     its metadata, which is most of a module, only its traced name. No computations for an executable that
-    holds no module."""
-    from jax.extend import xla
-
-    module = _module(source)
+    holds no module. A count alone (`described` False, `hlo_flops`) reads none of what describes an
+    instruction beside its work: no traced name, no result's buffers, groups or types, and a backend
+    config and frontend attributes only where it reads them (a custom call's, a loop's), which a module of
+    many fusions reads again for each of its instructions (row 13739: 286,407 instructions, 10 s a
+    count)."""
+    module = hlo_module(source)
     computations: dict[str, _Computation] = {}
     entry = None
     if module is None:
         return computations, entry
-    for read in xla.instructions(module):
+    for read in hlo.instructions(module):
         proto = read.proto
         computation = computations.setdefault(read.computation, _Computation())
         if read.entry:
             entry = read.computation
-        arrays = _arrays(proto.shape)
-        dims = arrays[0][1] if arrays else ()
+        moved = described and collective(read.opcode)
+        sized = moved or (described and read.opcode == 'custom-call')
+        # A count reads the first result array's dimensions and its element type alone (`_first_dims`); only
+        # a description sizes the result's every array (`_arrays`: a collective's, a custom call's).
+        arrays = _arrays(proto.shape) if sized else ()
+        dims = arrays[0][1] if arrays else _first_dims(proto.shape)
         element = _element(proto.shape)
         computation.shapes[read.name] = dims
         computation.elements[read.name] = element
         metadata = proto.metadata
         traced = ((sys.intern(f"{metadata.op_name} {metadata.source_file}:{metadata.source_line}"
-                              if metadata.source_file else metadata.op_name),) if metadata.op_name else ())
-        moved = collective(read.opcode)
-        sized = moved or read.opcode == 'custom-call'
+                              if metadata.source_file else metadata.op_name),)
+                  if described and metadata.op_name else ())
+        configured = described or read.opcode in ('custom-call', 'while')
         convolution = None
         if proto.HasField('convolution_dimension_numbers'):
             numbers = proto.convolution_dimension_numbers
@@ -401,7 +420,8 @@ def _read(source: str | Iterable[str] | jax.stages.Compiled) -> tuple[dict[str, 
                                        proto.feature_group_count or 1)
         computation.instructions[read.name] = _Instruction(
             read.opcode, dims, read.operands, read.called, read.custom_call_target or '',
-            proto.backend_config.decode('latin-1'), dict(proto.frontend_attributes.map),
+            proto.backend_config.decode('latin-1') if configured else '',
+            dict(proto.frontend_attributes.map) if configured else {},
             tuple(proto.dot_dimension_numbers.lhs_contracting_dimensions), convolution,
             proto.comparison_direction, proto.tuple_index, proto.parameter_number,
             ('.remat' in read.name or '.remat' in read.computation
@@ -557,6 +577,22 @@ def _fused_attention_flops(instruction: _Instruction, shapes: dict[str, tuple[in
     return model, model + (pairs * width if attention.backward else 0.0)
 
 
+def call_scratch(target: str) -> bool:
+    """Whether a custom call of `target` outputs a tuple of its result first and its scratch last (every
+    cuBLAS call of the pinned XLA: the gemm rewriter's workspace, the triangular solve's temp bytes), the
+    call carrying the frontend attributes of the instruction it replaced (`_Call.scratched`). Read off
+    XLA's own targets (`_XLA_CALLS`), which no optional wheel's discovery is needed for."""
+    call = _XLA_CALLS.get(target)
+    return call is not None and call.scratched
+
+
+def xla_gemm(target: str) -> bool:
+    """Whether `target` is one of XLA's cuBLAS GEMMs, whose backend config states its dot's dimension
+    numbers (`gemm_backend_config.dot_dimension_numbers`), read off XLA's own targets (`_XLA_CALLS`)."""
+    call = _XLA_CALLS.get(target)
+    return call is not None and call.kind == "gemm"
+
+
 def custom_call_kind(target: str) -> str | None:
     """What a custom call computes, by its target (`_calls`, each name read from the owner that states
     it): cuBLAS's GEMMs ('gemm'), cuDNN's convolutions ('convolution'), the fused attentions of cuDNN and
@@ -635,7 +671,7 @@ def reported_instruction(expression: str) -> Reported | None:
 
 
 def hlo_instructions(source: str | Iterable[str] | jax.stages.Compiled) -> dict[str, HloInstruction]:
-    """Every instruction of the module `source` holds (`_module`: a compiled executable's, or an XLA dump's
+    """Every instruction of the module `source` holds (`hlo_module`: a compiled executable's, or an XLA dump's
     after-optimizations HLO, whole or as its lines) by name, read as the FLOP count reads it
     (`hlo_flops`). Each computation's body is gathered once, so the fusions that call one share its
     sets."""
@@ -692,9 +728,18 @@ def hlo_instructions(source: str | Iterable[str] | jax.stages.Compiled) -> dict[
     return found
 
 
-def _hardware(flops: tuple[float, float] | None) -> float | None:
+class _Work(NamedTuple):
+    """One instruction's multiply-add work (`_instruction_flops`): the model's, the hardware's, and whether
+    the hardware's is the most its data takes, not its count (a kernel declaring `BOUNDED`: a grouped GEMM's,
+    whose groups' sizes are data)."""
+    model: float
+    hardware: float
+    bounded: bool = False
+
+
+def _hardware(flops: _Work | None) -> float | None:
     """The hardware's share of an instruction's work (`_instruction_flops`), None where it is unsized."""
-    return None if flops is None else flops[1]
+    return None if flops is None else flops.hardware
 
 
 def _summed(parts: Iterable[float | None]) -> float | None:
@@ -703,8 +748,7 @@ def _summed(parts: Iterable[float | None]) -> float | None:
     return None if any(part is None for part in parts) else sum(part for part in parts if part is not None)
 
 
-def _instruction_flops(instruction: _Instruction,
-                       shapes: dict[str, tuple[int, ...]]) -> tuple[float, float] | None:
+def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]]) -> _Work | None:
     """The multiply-add work of one instruction, the model's and the hardware's (a kernel's recomputed
     products the hardware's alone), zero for anything that runs no matmul, and None for one whose work the
     count cannot size (`sizes`): a custom call nothing here knows (`custom_call_kind`), a Pallas kernel that
@@ -719,29 +763,40 @@ def _instruction_flops(instruction: _Instruction,
     """
     if instruction.op != 'custom-call':
         flops = _matmul_flops(instruction, shapes)
-        return None if flops is None else (flops, flops)
+        return None if flops is None else _Work(flops, flops)
     call = _calls().get(instruction.target)
     if call is None:
         return None
     if call.kind in PALLAS:
         # A Pallas kernel's work is the hardware's it states, the model's share where it declares one
-        # (`MODEL_FLOPS`).
+        # (`MODEL_FLOPS`), at most its data's where it declares its statement the most (`BOUNDED`).
         hardware = _stated_flops(instruction.config)
         if hardware is None:
             return None
         declared = instruction.frontend.get(MODEL_FLOPS)
-        return (hardware if declared is None else float(declared)), hardware
+        return _Work(hardware if declared is None else float(declared), hardware,
+                     instruction.frontend.get(BOUNDED) == "1")
     if call.kind == 'no_matmul':
-        return 0.0, 0.0
+        return _Work(0.0, 0.0)
     if call.kind == 'attention' and call.attention is not None:
-        return _fused_attention_flops(instruction, shapes, call.attention)
+        found = _fused_attention_flops(instruction, shapes, call.attention)
+        return None if found is None else _Work(*found)
     flops = _library_flops(call, instruction, shapes)
-    return None if flops is None else (flops, flops)
+    return None if flops is None else _Work(flops, flops)
 
+
+LAUNCH = "dew_launch"
+"""The frontend attribute an FFI kernel's call carries its launch's digest by (`report.launch_digest`):
+dew_cutlass's, whose target names no launch (`lowered.KernelCall.launched`)."""
 
 MODEL_FLOPS = "dew_model_flops"
 """The frontend attribute a kernel's launch declares the model's share of the work it states by (`declared`):
 the rest its own recomputation (attention's scores, `attention_mosaic_program.stated`)."""
+
+BOUNDED = "dew_bounded"
+"""The frontend attribute ("1") a kernel's launch declares where the work it states is the most its data
+takes, not its count (a grouped GEMM's, whose groups' sizes are data, `mosaic.model_declared`): its hardware
+FLOPs counted as a bound's (`StepFlops.bounded`, row 14274)."""
 
 def _matmul_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]]) -> float | None:
     """A `dot`'s or a `convolution`'s multiply-add work, None where the module states too little to size
@@ -1024,10 +1079,11 @@ class StepFlops:
     kernel's `CostEstimate`; Mosaic's keep theirs), an attention over
     sequences its shapes do not state (`packed_attention`), or a call nothing
     here knows, so where any runs both are lower bounds. `bounded` is the
-    hardware FLOPs counted at a loop's stated bound rather than its count (a
-    counted bound beside a predicate, `_counted_trips`: a walk over the
-    segments its data holds, at most its bound's), so where any is, both are
-    upper bounds (`bound`)."""
+    hardware FLOPs counted at a stated bound rather than their count: a loop's
+    (a counted bound beside a predicate, `_counted_trips`: a walk over the
+    segments its data holds, at most its bound's), or a kernel's that declares
+    its statement the most its data takes (`BOUNDED`: a grouped GEMM's), so
+    where any is, both are upper bounds (`bound`)."""
 
     model: float
     hardware: float
@@ -1096,9 +1152,10 @@ class CompiledMemory(NamedTuple):
     allocation its temporaries are packed into, that packing's room included. None where the backend states
     none (a TPU's, an older plugin's), never zero."""
     stopped: bool = False
-    """Whether its compile stopped after buffer assignment, past the memory limit it compiled under
-    (`stopped_at_memory_limit`, `dew.training.memory.LIMIT_EXIT`): an executable that states its memory and
-    runs nowhere, loaded or compiled ahead alike."""
+    """Whether its compile stopped past the memory limit it compiled under (`stopped_at_memory_limit`,
+    `dew.training.memory.LIMIT_EXIT`): after buffer assignment, its memory stated whole, or before optimizing
+    where its arguments alone are over the limit, its arguments alone stated; an executable that runs
+    nowhere, loaded or compiled ahead alike."""
 
     @property
     def summed(self) -> int:
@@ -1156,14 +1213,176 @@ def compiled_flops(compiled: jax.stages.Compiled) -> float | None:
     return None if flops is None else flops.hardware
 
 
+BACKWARD = "transpose(jvp("
+"""What a backward's op names hold (`weight_gathers`): JAX traces a gradient under its forward's transpose, a
+remat's recompute of the forward among it."""
+
+
+_CARRIES = frozenset({"bitcast", "bitcast-convert", "convert", "copy", "reshape", "transpose", "slice",
+                      "dynamic-slice", "optimization-barrier"})
+"""The ops a weight reaches a gather through, read by their first operand (`weight_gathers`): a view, a
+copy, a cast, a slice of it, a dynamic slice's array (its indices beside it)."""
+
+
+type Origins = Callable[[int, int | None], bool | None]
+"""Whether a computation's parameter, by its number and its tuple element (None for the whole parameter),
+holds a model's variables (`weight_gathers`): True, False, or None where its origin is unknown."""
+
+
+@runtime_checkable
+class _KeptArguments(Protocol):
+    """An executable that states which of its arguments JAX kept, the unused pruned (JAX's
+    `MeshExecutable`, which no public API reads)."""
+
+    _kept_var_idx: AbstractSet[int]
+
+
+def entry_weights(compiled: jax.stages.Compiled, leaves: Sequence[bool | None]) -> Origins:
+    """The origins of `compiled`'s entry parameters (`Origins`), from whether each leaf of the arguments it
+    was traced over, in their order (its `in_tree`), is a model's variable (`leaves`): an argument JAX pruned
+    as unused holds no parameter, the kept ones numbered in their order (its executable's kept indices), a
+    tupled entry's elements in that order. Every parameter's origin unknown (None) where the executable
+    states no kept indices or `leaves` is not one per argument."""
+    executable = compiled._executable
+    if not isinstance(executable, _KeptArguments) or len(leaves) != compiled.in_tree.num_leaves:
+        return lambda number, element: None
+    order = sorted(executable._kept_var_idx)
+
+    def origin(number: int, element: int | None) -> bool | None:
+        # An entry parameter that is a tuple holds every kept argument (JAX's tupled arguments), by element.
+        position = number if element is None else element
+        return leaves[order[position]] if 0 <= position < len(order) else None
+
+    return origin
+
+
+def _reads_arguments(computations: Mapping[str, _Computation], computation: _Computation, name: str,
+                     bound: Origins, element: int | None = None) -> bool | None:
+    """Whether `name` in `computation` (its parameters' origins `bound`: the module's own at its entry
+    computation, its caller's operands' in a callee) reads a model's variables alone, `element` of it where
+    it is a tuple: through the ops that carry a weight (`_CARRIES`), a tuple's element, a concatenation of
+    weights, or a fusion's root through its parameters (`weight_gathers`); False where it reads anything
+    else, None where it reads variables and arguments of unknown origin alone."""
+    instruction = computation.instructions.get(name)
+    if instruction is None:
+        return False
+    op, operands = instruction.op, instruction.operands
+    if op == "parameter":
+        return bound(instruction.parameter, element)
+    if op == "tuple" and element is not None:
+        return _reads_arguments(computations, computation, operands[element], bound)
+    if op == "get-tuple-element":
+        return _reads_arguments(computations, computation, operands[0], bound, instruction.tuple_index)
+    if op in _CARRIES and operands:
+        return _reads_arguments(computations, computation, operands[0], bound,
+                                element if op == "optimization-barrier" else None)
+    if op == "concatenate":
+        read = [_reads_arguments(computations, computation, each, bound) for each in operands]
+        return False if False in read else None if None in read else True
+    if op == "fusion" and element is None and instruction.called:
+        body = computations[instruction.called[0]]
+        return body.root is not None and _reads_arguments(
+            computations, body, body.root, _bound(computations, computation, operands, bound))
+    return False
+
+
+def _bound(computations: Mapping[str, _Computation], computation: _Computation, operands: tuple[str, ...],
+           bound: Origins) -> Origins:
+    """A callee's parameters' origins, each its operand's in its caller `computation` (`_reads_arguments`)."""
+    return lambda number, element: number < len(operands) and _reads_arguments(
+        computations, computation, operands[number], bound, element)
+
+
+def _users(computation: _Computation) -> dict[str, list[_Instruction]]:
+    """Each value of `computation`'s instructions that read it, by its name."""
+    held: dict[str, list[_Instruction]] = {}
+    for instruction in computation.instructions.values():
+        for operand in instruction.operands:
+            held.setdefault(operand, []).append(instruction)
+    return held
+
+
+def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
+                   ) -> dict[str, float] | None:
+    """The bytes one call of an optimized module (`hlo_module`) all-gathers of a model's variables among its
+    arguments (a step's weights, gathered whole from their shards, as fully sharded data parallelism gathers
+    them), in its forward and in its backward (`BACKWARD` in the op names: a gradient's, and a remat's
+    recompute of the forward): `{"forward": bytes, "backward": bytes, "unknown": bytes}`, read in its entry
+    computation, which one call runs once, and the computations it runs there (a fusion's, a generic async
+    op's). Which entry parameters hold variables is `weights`' to say (`entry_weights`: the step's own
+    arguments, never read off a dtype or a name). A gather's operand is a variable's where it reads
+    variables alone, through the ops that carry a weight (`_CARRIES`, a tuple's element, a concatenation of
+    weights, a fusion's root through its parameters); a gather of anything else (an activation, a loop's
+    carry, a batch's input, the optimizer's state) counts in none. Each operand's bytes are its gathered
+    result's, in the phase its own op names say: a gather of one operand by its own names, a combined
+    gather's each by the names of the tuple element that reads its result; `unknown` where none says (XLA's
+    combiner joins gathers of both phases under one name) or the operand's origin is unknown, which a
+    reader takes as unread, never as none. None for a module of no entry computation."""
+    computations, entry = _read(source)
+    if entry is None:
+        return None
+    found = {"forward": 0.0, "backward": 0.0, "unknown": 0.0}
+
+    def phase(names: tuple[str, ...]) -> str:
+        return "backward" if any(BACKWARD in each for each in names) else "forward"
+
+    def counted(computation: _Computation, operands: tuple[str, ...], bound: Origins, gathered: _Instruction,
+                elements: list[_Instruction], named: tuple[str, ...]) -> None:
+        """Each weight operand of a gather (its `operands`, read in `computation` under `bound`) counted at
+        the bytes of the instruction holding its gathered arrays (`gathered`), in its phase: one operand's
+        by the gather's `named`, a combined gather's each by its tuple element's (`elements`); one of
+        unknown origin in neither."""
+        for index, (operand, size) in enumerate(zip(operands, gathered.buffers, strict=False)):
+            weighed = _reads_arguments(computations, computation, operand, bound)
+            if weighed is False:
+                continue
+            if weighed is None:
+                found["unknown"] += size
+            elif len(operands) == 1:
+                found[phase(named)] += size
+            else:
+                said = [user.traced for user in elements if user.tuple_index == index and user.traced]
+                found[phase(said[0]) if said else "unknown"] += size
+
+    def walk(computation: _Computation, bound: Origins) -> None:
+        read = _users(computation)
+        # An asynchronous op's result is its `-done`'s, whose tuple elements read it.
+        done = {instruction.operands[0]: name for name, instruction in computation.instructions.items()
+                if instruction.op in ("all-gather-done", "async-done") and instruction.operands}
+
+        def elements(name: str) -> list[_Instruction]:
+            return [user for user in read.get(done.get(name, name), ()) if user.op == "get-tuple-element"]
+
+        for name, instruction in computation.instructions.items():
+            if instruction.op in ("all-gather", "all-gather-start"):
+                landed = computation.instructions[done.get(name, name)]
+                counted(computation, instruction.operands, bound, landed, elements(name), instruction.traced)
+            elif instruction.op == "async-start" and instruction.called:
+                # A generic async op over a computation holding the gather (XLA's async wrapping of a
+                # collective): the gather's operands are the start's, its result the wrapped root's.
+                body = computations[instruction.called[0]]
+                wrapped = body.instructions.get(body.root) if body.root is not None else None
+                if wrapped is not None and wrapped.op == "all-gather":
+                    inner = _bound(computations, computation, instruction.operands, bound)
+                    counted(body, wrapped.operands, inner, wrapped, elements(name),
+                            instruction.traced or wrapped.traced)
+            elif instruction.op == "fusion" and instruction.called:
+                # A fusion that gathers (XLA's collective fusion): its gathers' operands its own.
+                walk(computations[instruction.called[0]],
+                     _bound(computations, computation, instruction.operands, bound))
+
+    walk(computations[entry], weights)
+    return found
+
+
 def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
-    """Matmul and convolution FLOPs of one call of an optimized HLO module (`_module`: a compiled
+    """Matmul and convolution FLOPs of one call of an optimized HLO module (`hlo_module`: a compiled
     executable's, or one written as text), read and weighted once: the forward a remat recomputes counted
     once in `model` and each time it runs in `hardware`, each Pallas kernel at the cost
     it states, the model's share of it where it declares one (`MODEL_FLOPS`),
     beside the custom calls it runs whose work neither counts
     (`StepFlops.unsized`, `sizes`)."""
-    computations, entry = _read(source)
+    computations, entry = _read(source, described=False)
     if entry is None:
         return None
     found = _inclusive(entry, computations, {})
@@ -1182,9 +1401,10 @@ def _inclusive(name: str, computations: dict[str, _Computation], memo: dict[str,
     computation = computations[name]
     counted = [(_instruction_flops(instruction, computation.shapes), instruction.recomputed)
                for instruction in computation.instructions.values()]
-    sized = [(*flops, recomputed) for flops, recomputed in counted if flops is not None]
-    total = StepFlops(sum(flops for flops, _, recomputed in sized if not recomputed),
-                      sum(flops for _, flops, _ in sized), float(len(counted) - len(sized)))
+    sized = [(flops, recomputed) for flops, recomputed in counted if flops is not None]
+    total = StepFlops(sum(flops.model for flops, recomputed in sized if not recomputed),
+                      sum(flops.hardware for flops, _ in sized), float(len(counted) - len(sized)),
+                      sum(flops.hardware for flops, _ in sized if flops.bounded))
     for instruction in computation.instructions.values():
         branches = _branches(instruction)
         stated = _bounded_calls(instruction, computation, computations)

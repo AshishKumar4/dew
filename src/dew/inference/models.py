@@ -25,27 +25,25 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Self
 
 import jax
-import jax.numpy as jnp
-import numpy as np
 from flax import linen as nn
 
 from dew._records import integer, record as named_fields, text
-from dew.batch import PARAMETER_ROOTS, Variables, under_roots
-from dew.inference.tasks import SavedRun, SavedRunTask, saved_model, saved_settings
+from dew.batch import PARAMETER_ROOTS, Variables
+from dew.inference.tasks import SavedRun, SavedRunTask, read_dtypes, saved_model, saved_settings
 from dew.interop.safetensors_io import MAX_SHARD_SIZE, read_specs, read_weights, unflatten
 from dew.nn.precision import Numerics
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
     from jax.sharding import Mesh
-    from jax.tree_util import KeyPath
     from jax.typing import DTypeLike
 
-    from dew.distributed.host import Leaf
+    from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
     from dew.interop.layouts import Unwritable
     from dew.interop.pretrained import Pretrained
     from dew.interop.releases import ReleasePlan
+    from dew.interop.weights import Storage
     from dew.objectives.base import Objective, SavedTask
 
 
@@ -180,51 +178,54 @@ class ReleasedRun(SavedRun):
                              "run itself to choose its average")
         return self.average
 
+    def stored(self, *, ema: bool | None) -> Variables:
+        """The release's variables as stored, each its shape and dtype, read off its files' headers
+        (`SavedRun.stored`)."""
+        return replace(self, shapes=True).variables(ema=ema)
+
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
-                  layout: Layout | None = None, param_dtype: DTypeLike | None = None,
+                  layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
                   on_host: bool = False) -> Variables:
         """The release's variables, placed on `mesh` under `layout`, or the host arrays it reads with
-        `on_host`, the collections `parameter_roots` names stored in `param_dtype` where given and the
-        others as written, as a run's load stores them (`Checkpoints.materialized`), or, where it holds
+        `on_host`, the collections `parameter_roots` names stored in the storage `param_dtype` names where
+        given (`dew.interop.weights.Storage`) and the others as written, as a run's load stores them
+        (`Checkpoints.materialized`), or, where it holds
         their `shapes` alone, each a `jax.ShapeDtypeStruct` placed nowhere. It holds the one average its
         export chose: an `ema` asked is refused."""
-        from dew.inference.loading import place
-        from dew.registry import resolve_dtype
-
         if ema is not None:
             raise ValueError("a release holds the weights its export chose (`dew export --ema`); load the "
                              "run itself to choose its average")
         from dew.checkpoints import host_or_placed
-        from dew.interop.pretrained import on_default_device
 
         host_or_placed(on_host, mesh, layout)
         variables = (unflatten(read_specs(self.directory)) if self.shapes
                      else unflatten(read_weights(self.directory)))
-        stored = None if param_dtype is None else jnp.dtype(resolve_dtype(param_dtype))
+        from dew.distributed.host import host_cast
 
-        def stored_dtype(path: KeyPath, dtype: np.dtype) -> np.dtype:
-            return (stored if stored is not None and jnp.issubdtype(dtype, jnp.floating)
-                    and under_roots(path, parameter_roots) else dtype)
-
+        stored_dtype = read_dtypes(param_dtype, parameter_roots)
         if self.shapes:
             return jax.tree_util.tree_map_with_path(
                 lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, stored_dtype(path, leaf.dtype)),
                 variables)
-
-        def cast(path: KeyPath, leaf: Leaf) -> Leaf:
-            if not isinstance(leaf, (np.ndarray, np.generic)):
-                return leaf
-            dtype = stored_dtype(path, leaf.dtype)
-            return leaf if dtype == leaf.dtype else leaf.astype(dtype)
-
         if on_host:
-            return jax.tree_util.tree_map_with_path(cast, variables)
-        # The memory-mapped release read and cast a leaf at a time as it is placed, never whole: on the
-        # mesh asked, else on JAX's default device, uncommitted, as a family's load places it (ledger 4798).
+            return jax.tree_util.tree_map_with_path(host_cast(stored_dtype), variables)
+        # The files' memory-mapped reads, each read and cast a leaf at a time as it is placed, never whole.
+        return self.placement(mesh=mesh, layout=layout).place(variables, dtypes=stored_dtype, in_place=True)
+
+    def placement(self, *, mesh: MeshSpec | Mesh | None = None, layout: Layout | None = None
+                  ) -> HostPlacement:
+        """Where `variables` places the release's weights (`dew.distributed.host.HostPlacement`): on the
+        mesh asked under `layout`, else on JAX's default device, uncommitted, as a family's load places
+        them (ledger 4798)."""
+        from dew.distributed.host import HostPlacement
+        from dew.distributed.placement import MeshSpec as DefaultMesh, device_mesh
+
         if mesh is None and layout is None:
-            return on_default_device(variables, cast=cast)
-        return place(variables, mesh, layout, cast=cast)
+            return HostPlacement()
+        return HostPlacement(device_mesh(DefaultMesh() if mesh is None else mesh), layout)
+
+
 
 
 class ReleasesModel:

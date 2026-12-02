@@ -4,6 +4,7 @@ summary's composition over the earlier shards (`recurrence_chunk.entering_memory
 real tokens before it (`linear.sequence_conv`), and Mamba-1, Mamba-2 and lightning, checked against the same
 layer on one device (row 1437)."""
 
+import functools
 
 import flax.linen as nn
 import jax
@@ -57,6 +58,51 @@ def test_a_delta_rule_split_over_the_sequence_runs_its_rows_as_whole_ones(name, 
     variables = jax.tree.map(lambda leaf: np.asarray(leaf), module.init(jax.random.key(7), hidden))
     assert_split_as_whole(module, variables, row, SEEDS[row], f"{name} split over the sequence, {row}",
                           width=WIDTH)
+
+
+TANGENT_SEEDS = {"gated delta net": 8, "kimi delta attention": 32}
+"""Each mixer's declared draws of its parameters' tangent over packed rows (`seeds_for`'s, sized at
+fb0bafcde0)."""
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("name", sorted(MIXERS))
+def test_a_delta_rule_split_over_the_sequence_moves_along_its_parameters_as_a_whole_row(name):
+    """Forward mode along every parameter, the norm's weight among them, which each shard's rule reads in its
+    epilogue (`linear.sequence_delta_rule`): under a sequence axis of 4 the mixer's output and its tangent
+    along a drawn direction (`jax.jvp`) are check 1's against the unsplit layer's over packed rows
+    (`assert_split_as_whole`); the weight's cross-shard sum is the map's own, not the conv bias's custom
+    rule, which takes no tangent."""
+    module = MIXERS[name]
+    hidden = jnp.zeros((1, 32, WIDTH), jnp.float32)
+    variables = jax.tree.map(lambda leaf: np.asarray(leaf), module.init(jax.random.key(7), hidden))
+    assert_split_as_whole(module, variables, "packed", TANGENT_SEEDS[name],
+                          f"{name} split over the sequence, its parameters' tangent", width=WIDTH,
+                          forward=True)
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("name", sorted(MIXERS))
+def test_a_split_idle_rows_rate_gradient_is_zero_whatever_its_rate(name):
+    """A delta-rule mixer split four ways over the sequence, over rows every token of which is padded, its
+    rate `A_log` 100: its loss's gradient by `A_log` exactly zero, a padded token's gates formed from zeros as
+    the unsplit layer forms them (`recurrence.gated`'s `valid`) and each shard's rule reading which tokens
+    are present (`Chunk.valid`). The split gated delta net formed them from the rate and masked them after,
+    where `exp(100)`'s overflow met the padding's zero cotangent as NaN (train 1484's K-F4)."""
+    from dew.batch import coordinates
+    from dew.nn.inputs import AttentionMetadata
+
+    module = MIXERS[name]
+    x = jnp.asarray(np.random.default_rng(1484).standard_normal((SPLIT_BATCH, 32, WIDTH)), jnp.float32)
+    variables = module.init(jax.random.key(7), jnp.zeros((1, 32, WIDTH), jnp.float32))
+    params = dict(variables['params'], A_log=jnp.full_like(variables['params']['A_log'], 100.0))
+    mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
+
+    call = MixerCall(AttentionMetadata(coordinates=coordinates(valid=jnp.zeros((SPLIT_BATCH, 32), bool))))
+    summed = jax.grad(lambda params: jnp.sum(module.apply({**variables, 'params': params}, x, call)))
+    with jax.set_mesh(mesh):
+        found = jax.jit(summed)(params)
+    np.testing.assert_array_equal(np.asarray(found['A_log']), np.zeros_like(np.asarray(found['A_log'])))
 
 
 WIDE_HEADS = {
@@ -401,39 +447,48 @@ TRANSFER_SEEDS = 16
 """The draws a slice's transfer is held on par over (its test below)."""
 
 
+@pytest.mark.parametrize("length", [16, 150, 170], ids=["one chunk", "ten chunks", "eleven chunks"])
 @pytest.mark.parametrize("per_key", [False, True], ids=["a decay a head", "a decay a key dimension"])
-def test_a_slices_transfer_is_on_par_with_the_rule_from_the_identity(per_key):
-    """A sequence shard's transfer (`recurrence_chunk.transferred`: the derived forms' walk chaining each
-    chunk's transition in fp32, row 1437) on par from float64 with the delta rule's fp32 final memory over
-    zero values from the identity, which `entering_memory` took before (check 1), both in 16-token chunks
-    (not the rule's 64; the summary took the layer's chunk, as the transfer now does) over 150 tokens, off
-    their grid: a row whose document starts inside the slice (the
-    transfer zero across it) and a row whose one document spans it, its transfer ten chunks' transitions
-    chained, 0.2 to 0.7% of the identity's norm under these gates (float64, four draws); a reset on every
-    row made every transfer zero, whatever its chunks (#3757's review). A slice of no tokens transfers the
-    identity."""
+def test_a_slices_transfer_is_on_par_with_the_rule_from_the_identity(per_key, length):
+    """A sequence shard's transfer (`recurrence_chunk.transferred`: the derived forms' chunk carry walked
+    from the identity in fp32, rows 1437 and 12350) and its VJP along the keys, decays and write gates, on
+    par from float64 with the delta rule's fp32 final memory over zero values from the identity and its VJP,
+    which `entering_memory` took before (check 1), both in 16-token chunks (not the rule's 64; the summary
+    took the layer's chunk, as the transfer now does): one chunk, ten and eleven, off their grid but the
+    first; a row whose document starts halfway (the transfer zero across it) and a row whose one document
+    spans the slice, its transfer 0.2 to 0.7% of the identity's norm under these gates at ten chunks
+    (float64, four draws); a reset on every row made every transfer zero, whatever its chunks (#3757's
+    review). A slice of no tokens transfers the identity."""
     from dew.nn.kernels import generation
     from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule, recurrent_delta_rule, transferred
 
-    rows, length, heads, width, chunk = 2, 150, 2, 16, 16
+    rows, heads, width, chunk = 2, 2, 16, 16
     starts = np.zeros((rows, length), bool)
-    starts[0, 70] = True
+    starts[0, length // 2] = True
 
     def draw(seed):
-        generator = np.random.default_rng([1437, seed])
+        generator = np.random.default_rng([1437, seed, length])
         query, key = (generator.standard_normal((rows, length, heads, width)) for _ in range(2))
         key = key / np.linalg.norm(key, axis=-1, keepdims=True)
         decay = (rows, length, heads) + ((width,) if per_key else ())
         # Faint decays and write gates (softplus(n - 4), sigmoid(n - 2)): the spanning row's transfer kept.
         g = -np.log1p(np.exp(generator.standard_normal(decay) - 4.0))
         beta = 1 / (1 + np.exp(2.0 - generator.standard_normal((rows, length, heads))))
-        return tuple(np.asarray(x, np.float32) for x in (query, key, g, beta))
+        cotangent = generator.standard_normal((rows, heads, width, width))
+        return tuple(np.asarray(x, np.float32) for x in (query, key, g, beta, cotangent))
 
     def unread(key):
         return jnp.zeros((rows, length, heads, width), key.dtype)
 
     def identity(key):
         return jnp.broadcast_to(jnp.eye(width, dtype=key.dtype), (rows, heads, width, width))
+
+    def pulled(transfer):
+        """`transfer(query, key, g, beta)` and its VJP along the keys, decays and write gates."""
+        def run(query, key, g, beta, cotangent):
+            found, vjp = jax.vjp(functools.partial(transfer, query), key, g, beta)
+            return found, vjp(cotangent)
+        return run
 
     def chained(query, key, g, beta):
         return transferred(query, key, unread(key), g, beta, starts, chunk_size=chunk)
@@ -443,20 +498,47 @@ def test_a_slices_transfer_is_on_par_with_the_rule_from_the_identity(per_key):
             return chunk_gated_delta_rule(query, key, unread(key), g, beta, identity(key), starts=starts,
                                           chunk_size=chunk)[1]
 
-    @as_given
-    def truth(query, key, g, beta):
-        with jax.enable_x64(new_val=True):
-            query, key, g, beta = widened((query, key, g, beta))
-            # The token recurrence's decay a key dimension: a head's, each key's alike.
-            g = g if per_key else jnp.broadcast_to(g[..., None], (*g.shape, width))
-            return recurrent_delta_rule(query, key, unread(key), g, beta, identity(key), starts=starts)[1]
+    def recurred(query, key, g, beta):
+        # The token recurrence's decay a key dimension: a head's, each key's alike.
+        decays = g if per_key else jnp.broadcast_to(g[..., None], (*g.shape, width))
+        return recurrent_delta_rule(query, key, unread(key), decays, beta, identity(key), starts=starts)[1]
 
-    assert_as_exact(jax.jit(chained), jax.jit(ruled), draw, f"a slice's transfer, per_key {per_key}",
-                    seeds=TRANSFER_SEEDS, truth_fn=truth)
-    empty = tuple(x[:, :0] for x in draw(0))
+    @as_given
+    def truth(*drawn):
+        with jax.enable_x64(new_val=True):
+            return pulled(recurred)(*widened(drawn))
+
+    assert_as_exact(jax.jit(pulled(chained)), jax.jit(pulled(ruled)), draw,
+                    f"a slice's transfer, per_key {per_key}, {length} tokens", seeds=TRANSFER_SEEDS,
+                    truth_fn=truth)
+    empty = tuple(x[:, :0] for x in draw(0)[:4])
     found = transferred(*empty[:2], jnp.zeros((rows, 0, heads, width)), *empty[2:], chunk_size=chunk)
     assert np.array_equal(np.asarray(found), np.asarray(identity(jnp.zeros((), jnp.float32))))
 
+
+@pytest.mark.parametrize("per_key", [False, True], ids=["per-head", "per-key"])
+def test_a_slices_transfer_matches_closed_form_value_and_vjp(per_key):
+    """Independent closed-form witness for `recurrence_chunk.transferred` and its VJP: one no-reset
+    width-2 token with `k = [0.5, 0]`, `beta = 0.5`, `g = 0` has `F = diag(0.875, 1.0)` and trace
+    cotangents `dk = [-0.5, 0]`, `dg = [0.875, 1.0]` (`1.875` per-head), `dbeta = -0.25`, catching faults
+    shared with `_walk_once`."""
+    from dew.nn.kernels.recurrence_chunk import transferred
+
+    q = jnp.zeros((1, 1, 1, 2), jnp.float32)
+    v = jnp.zeros((1, 1, 1, 2), jnp.float32)
+    k = jnp.asarray([[[[0.5, 0.0]]]], jnp.float32)
+    g = jnp.zeros((1, 1, 1, 2) if per_key else (1, 1, 1), jnp.float32)
+    beta = jnp.full((1, 1, 1), 0.5, jnp.float32)
+
+    found, pull = jax.vjp(lambda key_, g_, beta_: transferred(q, key_, v, g_, beta_, chunk_size=1),
+                          k, g, beta)
+    dk, dg, dbeta = pull(jnp.eye(2, dtype=jnp.float32).reshape(1, 1, 2, 2))
+    np.testing.assert_array_equal(np.asarray(found).reshape(2, 2),
+                                  np.asarray([[0.875, 0.0], [0.0, 1.0]], np.float32))
+    np.testing.assert_array_equal(np.asarray(dk).reshape(-1), np.asarray([-0.5, 0.0], np.float32))
+    want_g = np.asarray([0.875, 1.0], np.float32) if per_key else np.asarray([1.875], np.float32)
+    np.testing.assert_array_equal(np.asarray(dg).reshape(-1), want_g)
+    np.testing.assert_array_equal(np.asarray(dbeta).reshape(-1), np.asarray([-0.25], np.float32))
 
 def test_a_slices_transfer_stays_finite_where_its_chain_in_order_does():
     """`recurrence_chunk.transferred` over four one-token chunks of a key dimension of one, keys 0, 0, 2^34,

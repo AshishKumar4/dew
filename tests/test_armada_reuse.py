@@ -76,6 +76,75 @@ def test_a_plan_counts_why_each_row_it_did_not_keep_was_not_kept(ci, tmp_path, m
     assert looked_up() == (2, {"a red run since its green one": 1})
 
 
+def test_a_plan_names_what_changed_for_each_row_it_did_not_keep_by_their_seconds(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """The plan names, for each row it did not keep, every part of its key that changed since its last run
+    (its run's own input, or what every row shares), and ranks them by the seconds of the rows each reran,
+    beside the parts that alone changed, so the inputs that rerun the suite are named from data (Main,
+    2026-11-30: 1.2M of 2.3M seconds run in nine trains had no change found for them; 2026-12-01: the first
+    part alone blamed what sorts first)."""
+    verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    rows = [(f"tests/test_{name}.py", "") for name in ("a", "b", "c")]
+
+    def looked_up() -> tuple[dict[str, float], dict[str, float]]:
+        changed: dict[str, float] = {}
+        alone: dict[str, float] = {}
+        ci.reusable("3.12", rows, ci.shared("3.12"), {}, changed,
+                    {row_: 10.0 * (index + 1) for index, row_ in enumerate(rows)}, alone)
+        return changed, alone
+
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
+    assert looked_up() == ({"tests/test_c.py::<file>": 30.0}, {"tests/test_c.py::<file>": 30.0})
+    # Every row's shared input; then two inputs of one row, each named for it and neither alone.
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "constraints.txt").write_text("numpy<3\n")
+    assert looked_up() == ({"shared: constraints.txt": 60.0}, {"shared: constraints.txt": 60.0})
+    # A shared input and a row's own file at once: both named for that row, neither its sole change.
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "constraints.txt").write_text("numpy<4\n")
+    (tmp_path / "tests/test_b.py").write_text((tmp_path / "tests/test_b.py").read_text() + "\nCHANGED = 3\n")
+    assert looked_up() == ({"shared: constraints.txt": 60.0, "tests/test_b.py::<file>": 20.0},
+                           {"shared: constraints.txt": 40.0})
+    helper, test_a = tmp_path / "tests/helper.py", tmp_path / "tests/test_a.py"
+    helper.write_text("VALUE = 1\n")
+    test_a.write_text("import helper\n" + test_a.read_text())
+    armada_task(ci, monkeypatch, verdict)
+    helper.write_text("VALUE = 2\n")
+    test_a.write_text(test_a.read_text() + "\nCHANGED = 2\n")
+    changed, alone = looked_up()
+    [helper_part] = [part for part in changed if part.startswith("tests/helper.py")]
+    assert changed["tests/test_a.py::<file>"] == changed[helper_part] == 10.0
+    assert "tests/test_a.py::<file>" not in alone and helper_part not in alone
+
+
+def test_a_plan_states_a_rows_probe_only_miss_with_both_answers(
+        ci, tmp_path, monkeypatch, cache_worker, capsys):
+    """A row whose lookup missed on a fetched fixture's probe alone (a fixture its run only stat'ed) is
+    stated by the plan whole: the probe's part and normalized path, what it answers now and what its record
+    kept answered then (a record keeps each fixture probe's answer beside its digest,
+    `run_keys.probe_answers`), and both digests, so such a miss is attributed from data rather than from its
+    digest (Main, 2026-12-01)."""
+    verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    probed = tmp_path / "tests/fixtures/fetched/probed.bin"
+    probed.parent.mkdir(parents=True, exist_ok=True)
+    probed.write_bytes(b"1234")
+    test_a = tmp_path / "tests/test_a.py"
+    test_a.write_text("import os\n" + test_a.read_text().replace(
+        "def test_a():\n", "def test_a():\n    assert os.path.exists('tests/fixtures/fetched/probed.bin')\n"))
+    rows = [(f"tests/test_{name}.py", "") for name in ("a", "b", "c")]
+    armada_task(ci, monkeypatch, verdict)
+    probed.write_bytes(b"123456")
+    capsys.readouterr()
+    changed: dict[str, float] = {}
+    ci.reusable("3.12", rows, ci.shared("3.12"), {}, changed, dict.fromkeys(rows, 10.0), {})
+    part = "probe:tests/fixtures/fetched/probed.bin"
+    assert changed == {part: 10.0}
+    [said] = [line for line in capsys.readouterr().err.splitlines() if "a probe alone changed" in line]
+    assert ("3.12:tests/test_a.py" in said and f"{part} (path tests/fixtures/fetched/probed.bin)" in said
+            and "answers 'file 6 0' here and answered 'file 4 0' at its record" in said)
+
+
 def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_every_file(
         ci, tmp_path, monkeypatch, cache_worker):
     """The plan reads the test cache with its read token: the files whose rows ran green on exactly these
@@ -285,6 +354,73 @@ def test_a_row_run_green_on_these_inputs_is_reused_though_another_commits_run_of
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in "abc"] == [1, 1, 2]
 
 
+def test_a_row_that_listed_the_linker_cache_is_reused_until_the_cache_changes(ci, tmp_path, monkeypatch,
+                                                                              cache_worker):
+    """A test that listed the environment's linker cache by its system lister (`/sbin/ldconfig -p`, as Dew's
+    nvJitLink inventory and ctypes do) keeps its row's key by the lister and the cache it reads (followed.py's
+    `LINKER_CACHE`): reused while both stand, run again once the cache changes; the lister run with other
+    arguments keeps no key (2026-11-30, row 12947: 649 of the 1,893 rows main's CI ran were never reused for
+    the listing alone)."""
+    cache = tmp_path / "ld.so.cache"
+    cache.write_bytes(b"one cache")
+    monkeypatch.setattr(ci.digests, "LINKER_CACHE", cache)
+    written(tmp_path, {f"test_{name}.py": "import subprocess\nfrom pathlib import Path\n"
+                       f"def test_{name}():\n"
+                       f"    subprocess.run(['/sbin/ldconfig', {flag!r}], check=True, capture_output=True)\n"
+                       f"    Path({str(tmp_path / f'runs-{name}')!r}).open('a').write('x')\n"
+                       for name, flag in (("listed", "-p"), ("asked", "--version"))})
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+
+    def ran() -> dict[str, int]:
+        rows = armada_task(ci, monkeypatch, out)
+        assert all(row["exitCode"] == 0 for row in rows), rows
+        return {name: len((tmp_path / f"runs-{name}").read_text()) for name in ("listed", "asked")}
+
+    assert ran() == {"listed": 1, "asked": 1}
+    assert ran() == {"listed": 1, "asked": 2}
+    cache.write_bytes(b"another cache")
+    assert ran() == {"listed": 2, "asked": 3}
+    assert ran()["listed"] == 2
+
+
+def test_a_linker_cache_listing_is_keyed_by_what_its_lister_resolves_to_now(ci, tmp_path, monkeypatch):
+    """A listing of the linker cache is its input only where its lister is named as a system one, `-p` alone
+    (followed.py's `linker_cache`), and its digest (`digests.contents`) is the file that name resolves to now,
+    that file's bytes and the cache's: a lister retargeted, its old target left as it was, keys afresh, as a
+    lister changed in place or a changed cache does (review of row 12947)."""
+    started = ci.digests.followed.linker_cache
+    assert started("subprocess.Popen", ("/sbin/ldconfig", ["/sbin/ldconfig", "-p"], None, None)) == \
+        f"{ci.digests.followed.LINKER_CACHE}/sbin/ldconfig"
+    for program, argv, cwd in (("ldconfig", ["ldconfig", "-p"], None),
+                               ("./ldconfig", ["./ldconfig", "-p"], "/"),
+                               ("/opt/ldconfig", ["/opt/ldconfig", "-p"], None),
+                               ("/sbin/ldconfig", ["/sbin/ldconfig", "-v"], None),
+                               ("/sbin/ldconfig", ["/sbin/ldconfig", "-p", "-v"], None)):
+        assert started("subprocess.Popen", (program, argv, cwd, None)) is None, argv
+    assert started("_posixsubprocess.fork_exec", ([b"/sbin/ldconfig"], ["/sbin/ldconfig", "-p"])) is None
+    cache, first, second, lister = (tmp_path / name for name in ("ld.so.cache", "one", "two", "ldconfig"))
+    cache.write_bytes(b"one cache")
+    first.write_bytes(b"one lister")
+    second.write_bytes(b"one lister")
+    lister.symlink_to(first)
+    monkeypatch.setattr(ci.digests, "LINKER_CACHE", cache)
+
+    def digest() -> bytes:
+        return ci.digests.contents(f"{ci.digests.followed.LINKER_CACHE}{lister}")
+
+    seen = [digest()]
+    lister.unlink()
+    lister.symlink_to(second)
+    seen.append(digest())
+    second.write_bytes(b"another lister")
+    seen.append(digest())
+    cache.write_bytes(b"another cache")
+    seen.append(digest())
+    assert len(set(seen)) == 4 and digest() == seen[-1], seen
+    lister.unlink()
+    assert digest() == ci.digests.MISSING
+
+
 def test_a_plan_keeps_each_green_group_of_a_heavy_file_and_a_task_runs_a_group_whose_green_run_is_gone(
         ci, tmp_path, monkeypatch, cache_worker):
     """A file heavier than the target runs as groups, each a row the plan looks up as it does a whole file's:
@@ -372,7 +508,7 @@ def test_a_kept_tasks_entry_stays_within_what_a_process_starts_with_however_high
     149,515-byte argument started none). Here at a bound of 4,096 bytes, which 40 files' rows pass: each file
     runs in a pytest of its own, and 300 files to pass the real bound took this test past its group's 120 s
     (row 12406)."""
-    monkeypatch.setattr(ci, "KEPT_BYTES", 4096)
+    monkeypatch.setattr(ci.run_keys, "KEPT_BYTES", 4096)
     verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     # Files of long names (beside a fetched fixture's manifest name, within a file system's 255 bytes), enough
     # that their kept rows' tokens and names pass the bound together.
@@ -388,8 +524,9 @@ def test_a_kept_tasks_entry_stays_within_what_a_process_starts_with_however_high
     assert sorted(row for entry in entries for row in entry["rows"]) == every
     assert all(ci.session.KEPT_AT in token for entry in entries for token in entry["tests"].split())
     assert len(entries) > 1
-    assert max(len(f"ARMADA_ITEM={json.dumps(entry)}".encode()) for entry in entries) <= 2 * ci.KEPT_BYTES
-    assert max(len(f"--tests={entry['tests']}".encode()) for entry in entries) <= ci.KEPT_BYTES
+    assert max(len(f"ARMADA_ITEM={json.dumps(entry)}".encode())
+               for entry in entries) <= 2 * ci.run_keys.KEPT_BYTES
+    assert max(len(f"--tests={entry['tests']}".encode()) for entry in entries) <= ci.run_keys.KEPT_BYTES
     rows = armada_task(ci, monkeypatch, verdict, target=100_000.0)
     assert sorted((row["name"], row["exitCode"]) for row in rows) == [(name, 0) for name in every]
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in "abc"] == [1, 1, 1]
@@ -427,6 +564,65 @@ def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest
     assert any("tests/test_c.py/1-of-3" in path for path in seen)
     assert kept_task(0.5, 600) == [(f"3.12:tests/test_c.py#{index}/3", 0, None) for index in (1, 2, 3)]
     assert all((tmp_path / f"runs-{name}").exists() for name in names)
+
+
+def test_a_row_only_an_execution_limit_changed_for_is_a_kept_lookup_and_stale_where_it_misses(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A row whose last green run's inputs differ from the plan's only in an execution limit, which the
+    planner reads of its own host (`run_keys.limit_candidates`), is looked up in a kept task rather than given
+    a task of its own: the task recomputes its whole key on its own limits and reuses it where that run is
+    found, and where it is not says it stale, never running it there (`run_keys.LIMIT_ONLY`), so it runs
+    again as a row of its own; a file genuinely changed and failing still runs and is red, and every row has
+    one verdict (Main, 2026-12-01: limit-only lookups batched, a CPU cost, keys unchanged)."""
+    cgroup = tmp_path.parent / f"{tmp_path.name}-cgroup"
+    cgroup.mkdir()
+    memory = cgroup / "memory.max"
+    memory.write_text("17179869184\n")
+    monkeypatch.setenv("DEW_CGROUP_ROOT", str(cgroup))
+    verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
+    for name in "ab":
+        written(tmp_path, {f"test_{name}.py": (
+            "import os\nfrom pathlib import Path\n"
+            f"def test_{name}():\n"
+            f"    with Path('runs-{name}').open('a') as runs: runs.write('x')\n"
+            "    assert Path(os.environ['DEW_CGROUP_ROOT'], 'memory.max').read_text()\n")})
+    armada_task(ci, monkeypatch, verdict)
+    # test_c genuinely changed and failing; a and b changed in nothing but the planner's memory limit.
+    (tmp_path / "tests/test_c.py").write_text("def test_c():\n    assert False\n")
+    command = json.loads((ROOT / ".armada.json").read_text())["task"]["command"]
+
+    def planned_then_run(worker: str) -> tuple[list[dict], list[dict]]:
+        memory.write_text("8589934592\n")
+        monkeypatch.setenv("DEW_TEST_CACHE", "on")
+        entries = [entry for entry in ci.plan(300.0, {}) if entry["python"] == "3.12"]
+        monkeypatch.delenv("DEW_TEST_CACHE")
+        memory.write_text(worker)
+        rows = []
+        for entry in entries:
+            values = {**entry, "out": verdict}
+            filled = [re.sub(r"\{(\w+)\}", lambda field, values=values: str(values[field[1]]), word)
+                      for word in command]
+            monkeypatch.setattr(sys, "argv", ["ci.py", *filled[2:]])
+            ci.main()
+            rows += json.loads(verdict.read_text())["rows"]
+        return entries, rows
+
+    # The candidates share one kept task, its tokens naming no key; c runs in its own.
+    entries, rows = planned_then_run("17179869184\n")
+    kept = sorted(held for entry in entries
+                  for held, (_, key) in ci.kept_of(entry["tests"].split())[1].items()
+                  if key == ci.run_keys.LIMIT_ONLY)
+    assert kept == [("tests/test_a.py", ""), ("tests/test_b.py", "")]
+    assert sorted((row["name"], row["exitCode"], "cached" in row) for row in rows) == [
+        ("3.12:tests/test_a.py", 0, True), ("3.12:tests/test_b.py", 0, True),
+        ("3.12:tests/test_c.py", 1, False)]
+    assert [len((tmp_path / f"runs-{name}").read_text()) for name in "ab"] == [1, 1]
+    # A worker of yet other limits finds neither candidate: each is stale, not run there; c is red again.
+    _, rows = planned_then_run("4294967296\n")
+    assert sorted((row["name"], row["exitCode"], row.get("kind") == ci.STALE) for row in rows) == [
+        ("3.12:tests/test_a.py", 1, True), ("3.12:tests/test_b.py", 1, True),
+        ("3.12:tests/test_c.py", 1, False)]
+    assert [len((tmp_path / f"runs-{name}").read_text()) for name in "ab"] == [1, 1]
 
 
 def test_a_kept_task_reuses_its_rows_after_another_commit_changes_the_recorded_dependencies(

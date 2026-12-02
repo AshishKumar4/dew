@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
+from map_judge import marked_seeds
 from model_support import attending
 from reference_error import assert_as_exact, equations, widened, with_gradients
 
@@ -312,8 +313,12 @@ def test_a_gate_multiplier_keeps_gate_and_up_joined():
                            seeds=JOINED_SEEDS["gate multiplier"])
 
 
-@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8", "nvfp4"])
-def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_float64(recipe):
+@pytest.mark.parametrize("recipe", [
+    "blockwise_fp8", "mxfp8",
+    # NVFP4's emulated quantization of every arm's products and gradients took its cell past one group's
+    # 120 s (123 s in train 1341): its draws run in armada's map tasks.
+    pytest.param("nvfp4", id="nvfp4", marks=pytest.mark.check1_shards(seeds=8, per_task=8))])
+def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_float64(recipe, request):
     """Under each preset's low-precision recipe, a gated delta net of Qwen3.5-0.8B's 16 value heads, its b
     and a gates 16 wide each and 32 joined, whose row joins them: as exact as the layer with them apart,
     output and every gradient, from float64 (check 1), every arm quantized as the gates are apart. A join
@@ -344,7 +349,9 @@ def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_flo
         assert dots(under(layer.apply), params, x) == apart - (recipe == "blockwise_fp8")
     assert_joined_as_exact("delta_gates", under(with_gradients(layer.apply)), draw,
                            with_gradients(layer.clone(dtype=jnp.float64).apply),
-                           f"the delta net's gates joined under {recipe}", seeds=JOINED_SEEDS["recipe gates"])
+                           f"the delta net's gates joined under {recipe}",
+                           seeds=marked_seeds(request) if request.node.get_closest_marker("check1_shards")
+                           else JOINED_SEEDS["recipe gates"])
 
 
 def _attention(bias: bool, dtype=jnp.bfloat16) -> CausalSelfAttention:
@@ -374,7 +381,7 @@ def test_an_attention_layers_query_key_and_value_side_by_side_are_as_exact_as_ap
         draw = drawing(params, (2, 64, 256), jnp.bfloat16)
         assert_joined_as_exact("qkv", with_gradients(layer.apply), draw, with_gradients(wide.apply),
                                "query, key and value side by side", seeds=JOINED_SEEDS["qkv", bias])
-    assert any(bound.arguments.get("beside") for _, bound in launches.taken), launches.taken
+    assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
 
 
 def test_an_attention_layers_training_step_takes_its_input_gradient_chained():
@@ -409,7 +416,7 @@ def _training_step(layer):
 
 def _chained_step(layer, params, x, *contexts) -> list:
     """The launches a training step of `layer` over `x` (abstract: traced, run nowhere) binds under
-    `contexts` that take their input gradient's products as one chained call (`gemm._one_launch`)."""
+    `contexts` that take their input gradient's products as one chained call (`gemm_route._one_launch`)."""
     from dew.nn.kernels import tuning
 
     with contextlib.ExitStack() as stack:
@@ -417,7 +424,7 @@ def _chained_step(layer, params, x, *contexts) -> list:
             stack.enter_context(context)
         launches = stack.enter_context(tuning.seen())
         jax.eval_shape(_training_step(layer), params, x)
-    return [bound for _, bound in launches.taken if bound.arguments.get("chained")]
+    return [observed.arguments for observed in launches if observed.arguments.arguments.get("chained")]
 
 
 def _llama_8b() -> CausalSelfAttention:
@@ -468,14 +475,17 @@ def test_projections_side_by_side_on_a_mesh_splitting_their_rows_take_each_devic
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels import tuning
-    from dew.nn.sharding import placing
+    from dew.nn.sharding import boxed, boxed_axes, placing
 
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:2]), (axis,)), "sm90")
     layer = _attention(bias=False)
     x = jax.ShapeDtypeStruct((4, 64, 256), jnp.bfloat16)
-    params = nn.unbox(jax.eval_shape(layer.init, jax.random.key(0), x))
+    drawn = jax.eval_shape(layer.init, jax.random.key(0), x)
+    params = nn.unbox(drawn)
+    # The layout and the axes the layer's parameters declare, as a trainer traces its step under both
+    # (`dew.nn.sharding.tracing`): a weight read by axes it declares is gathered where the layout places it.
     contexts = (jax.sharding.use_abstract_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
-                placing(Layout(min_shard=1)), generation.assumed("sm90"),
+                boxed(boxed_axes(drawn)), placing(Layout(min_shard=1)), generation.assumed("sm90"),
                 generation.chosen(grouped_matmul="mosaic", attention="xla"))
     with contextlib.ExitStack() as stack:
         for context in contexts:
@@ -484,7 +494,7 @@ def test_projections_side_by_side_on_a_mesh_splitting_their_rows_take_each_devic
         routes = stack.enter_context(generation.routes())
         graph = jax.make_jaxpr(_training_step(layer))(params, x)
     assert [route.kernel for route in routes if route.choice == "qkv"][:1] == ["joined"]
-    chained = [bound for _, bound in launches.taken if bound.arguments.get("chained")]
+    chained = [observed.arguments for observed in launches if observed.arguments.arguments.get("chained")]
     assert chained and {bound.arguments["tokens"].shape[0] for bound in chained} == {2 * 64}, chained
     gathered = any(equation.primitive.name == "all_gather" for equation in equations(graph))
     assert gathered == (axis == "fsdp"), axis
@@ -706,3 +716,68 @@ def test_a_tree_missing_a_projections_bias_is_refused_as_its_own_call_refuses_it
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", attention="xla"),
           pytest.raises(ScopeParamNotFoundError)):
         jax.eval_shape(layer.apply, params, x)
+
+
+class _EmptyJoin(nn.Module):
+    """Two bfloat16 projections with fp32-stored biases (`Dense._rounds_once`'s), joined per call on output
+    axis `axis` (`joined_dense`)."""
+
+    axis: int
+
+    @nn.compact
+    def __call__(self, x):
+        projections = tuple(Dense(4, dtype=jnp.bfloat16, param_dtype=jnp.float32, name=name)
+                            for name in ("first", "second"))
+        return joined_dense(x, projections, axis=self.axis)
+
+
+def _empty_pullback(apply, variables, x):
+    """`apply`'s value at `x` and its pullback of ones, jitted, under the 'fp8' recipe at the mlp role."""
+    from dew.nn.precision import FP8, projection_role
+
+    @jax.jit
+    def evaluate(params, rows):
+        value, pull = jax.vjp(apply, params, rows)
+        return value, pull(jnp.ones_like(value))
+
+    with projection_role("mlp"), generation.run_precision(FP8):
+        return evaluate(variables, x)
+
+
+@pytest.mark.parametrize("axis", [-2, -1])
+def test_an_empty_join_is_its_projections_plain_dots_and_biases(axis):
+    """Projections joined on rows of no inputs, under an active recipe, bfloat16 with fp32-stored biases: each
+    output its projection's own bias rounded once, stacked on `axis`; the rows' and kernels' cotangents
+    zero and each bias's the cotangents summed, the join's shared boundary taking no recipe or GEMM of zero
+    work (row 13328)."""
+    layer = _EmptyJoin(axis)
+    x = jnp.zeros((2, 3, 0), jnp.bfloat16)
+    biases = {"first": jnp.asarray([0.25, -2.0, 4.0, 1.5]), "second": jnp.asarray([-0.5, 3.0, 0.125, 2.0])}
+    variables = {"params": {name: {"kernel": jnp.zeros((0, 4), jnp.float32), "bias": bias}
+                            for name, bias in biases.items()}}
+    value, (gradients, d_rows) = _empty_pullback(layer.apply, variables, x)
+    stacked = jnp.stack([biases["first"], biases["second"]], axis=0 if axis == -2 else 1)
+    np.testing.assert_array_equal(np.asarray(value, np.float32),
+                                  np.broadcast_to(np.asarray(stacked.astype(jnp.bfloat16), np.float32),
+                                                  value.shape))
+    assert d_rows.shape == x.shape
+    for name in biases:
+        np.testing.assert_array_equal(gradients["params"][name]["kernel"], np.zeros((0, 4), np.float32))
+        np.testing.assert_array_equal(gradients["params"][name]["bias"], np.full((4,), 6.0, np.float32))
+
+
+def test_an_empty_narrow_dense_with_an_fp32_bias_under_a_recipe_is_its_plain_dot_and_bias():
+    """A bfloat16 Dense whose bias is stored at fp32 (its product and bias rounded once, `dense._summed`, the
+    recipe's boundary), its kernel `[0, 128]`, under an active recipe: its output its bias rounded once to
+    bfloat16, its kernel's cotangent empty and its bias's the cotangents summed, the recipe declining the
+    empty product (`projections.recipe_general`, row 13328)."""
+    layer = Dense(128, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+    x = jnp.zeros((4, 0), jnp.bfloat16)
+    bias = jnp.linspace(-3.0, 3.0, 128, dtype=jnp.float32)
+    variables = {"params": {"kernel": jnp.zeros((0, 128), jnp.float32), "bias": bias}}
+    value, (gradients, d_rows) = _empty_pullback(layer.apply, variables, x)
+    rounded = np.asarray(bias.astype(jnp.bfloat16), np.float32)
+    np.testing.assert_array_equal(np.asarray(value, np.float32), np.broadcast_to(rounded, (4, 128)))
+    assert d_rows.shape == x.shape
+    np.testing.assert_array_equal(gradients["params"]["kernel"], np.zeros((0, 128), np.float32))
+    np.testing.assert_array_equal(gradients["params"]["bias"], np.full((128,), 4.0, np.float32))

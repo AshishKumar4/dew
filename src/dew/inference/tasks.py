@@ -22,14 +22,24 @@ import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Concatenate, Literal, Protocol, Self, TypedDict, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Concatenate,
+    Literal,
+    Protocol,
+    Self,
+    TypedDict,
+    runtime_checkable,
+)
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from etils import epath
 from flax import linen as nn
-from flax.core import freeze
+from flax.core import FrozenDict, freeze
 from jax.sharding import NamedSharding, PartitionSpec as P
 from jax.typing import ArrayLike, DTypeLike
 
@@ -58,17 +68,28 @@ from dew.batch import (
     thaw,
     token_positions,
     token_validity,
+    under_roots,
 )
 from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoiser
 from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmask, refuse_causal
 from dew.interop.sources import SourceReference
-from dew.interop.weights import decoding_storage
+from dew.interop.weights import Storage, decoding_storage
+from dew.nn.backbones.layer_names import scanned_store
+from dew.nn.host_memory import on_host
 from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
 from dew.nn.kernels import generation
 from dew.nn.precision import Numerics
 from dew.nn.progress import END, Progress
-from dew.nn.projections import packed_owned
-from dew.nn.protocols import Bounded, CacheCapacity, StatesVocabulary, TokenModel, refuse_prefix
+from dew.nn.projections import packed_like, packed_owned, staged_owned, training_split
+from dew.nn.protocols import (
+    Bounded,
+    CacheCapacity,
+    Layered,
+    StatesVocabulary,
+    TokenModel,
+    logits_width,
+    refuse_prefix,
+)
 from dew.sampling import decoding, vocabulary
 from dew.sampling.decoding import Stopping, id_row
 from dew.sampling.solvers import Solver
@@ -85,12 +106,14 @@ from dew.telemetry.profile import region
 
 if TYPE_CHECKING:
     from jax.sharding import Mesh
+    from jax.tree_util import KeyPath
 
     from dew.checkpoints import Checkpoints
 
     # A run processor's tokenizer is read through its methods alone, so image generation, which builds none,
     # reads no tokenizer library (tests/test_imports.py's optional backends).
     from dew.data.text import HFTokenizer, Tokenizer
+    from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
     from dew.objectives.base import Objective
     from dew.quantization import Quantization
@@ -362,13 +385,14 @@ class SavedRun:
     @property
     def kernels(self) -> tuple[tuple[str, str], ...]:
         """The kernel choices the run's step pinned, by choice: a saved model's attention kernel, its field
-        until row 11938, which its declaration holds as its run's (`earlier_shapes`); none for a record that
-        names none."""
+        until row 11938, which its declaration holds as its run's (`earlier_shapes`); a choice retired since
+        left out; none for a record that names none."""
         recorded = self.record.get("kernels")
         if recorded is None:
             return ()
-        return tuple(sorted((choice, named(kernel, f"kernels.{choice}"))
-                            for choice, kernel in named_fields(recorded, "kernels").items()))
+        # A choice retired since the step was saved, read without (`_records.retired_kernels`).
+        pins = _records.retired_kernels(named_fields(recorded, "kernels"))
+        return tuple(sorted((choice, named(kernel, f"kernels.{choice}")) for choice, kernel in pins.items()))
 
     def formed[TaskT](self, task: TaskT) -> TaskT:
         """`task`, built from this run (`from_saved`), under the numerics its step trained in and the kernels
@@ -469,15 +493,48 @@ class SavedRun:
         stored one."""
         from dew.checkpoints import Checkpoints
 
+        if self.objective.ema_is_reference or ema is not None:
+            return self._averaged(ema, None)
+        with Checkpoints(self.directory) as checkpoints:
+            return self._averaged(ema, checkpoints.stored(self.step))
+
+    def _averaged(self, ema: bool | None, stored: Mapping[str, object] | None) -> bool:
+        """`averaged`, from the step's stored fields where it reads them."""
         if self.objective.ema_is_reference:
             return False
-        if ema is not None:
-            return ema
+        return ema if ema is not None else stored is not None and stored.get("ema") is not None
+
+    def stored(self, *, ema: bool | None) -> Variables:
+        """The model's variables at this step as `variables` reads them, each the shape and dtype it is
+        stored in (`jax.ShapeDtypeStruct`), read off the step's metadata, no value read: the storage a load
+        compares its own with (`_NativeTextTask._restored`)."""
+        from dew.batch import merge, without
+        from dew.checkpoints import Checkpoints
+
         with Checkpoints(self.directory) as checkpoints:
-            return checkpoints.stored(self.step).get("ema") is not None
+            stored = checkpoints.stored(self.step)
+        variables = without(stored["variables"], self.unread)
+        averages = (without(stored["ema"], self.unread) if self._averaged(ema, stored) and stored.get("ema")
+                    else None)
+        return self.objective.model_tree(variables if averages is None else merge(variables, averages))
+
+    def placement(self, *, mesh: MeshSpec | Mesh | None = None, layout: Layout | None = None
+                  ) -> HostPlacement:
+        """Where `variables` places this step's variables onto `layout` over `mesh`, read off the step once
+        and resolved at the step's own paths and collections, the parts its record names unread left out
+        (`dew.checkpoints.Checkpoints.placement`), then projected with the model's part `variables` gives
+        (`Objective.model_tree`): each leaf where a read of the step places it, which the model's tree, a
+        part of the run's, could not resolve by its own paths (row 15075: a PPO policy's leaves, read by
+        `params/...`, missed the axes its run boxed at `params/policy/...`). A load that holds its weights
+        on the host places a copy of them by it, the step there or gone."""
+        from dew.checkpoints import Checkpoints
+
+        with Checkpoints(self.directory) as checkpoints:
+            resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
+        return resolved.projected(self.objective.model_tree)
 
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
-                  layout: Layout | None = None, param_dtype: DTypeLike | None = None,
+                  layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
                   on_host: bool = False) -> Variables:
         """The model's variables at this step, as every run loader reads them: an objective whose
@@ -488,16 +545,20 @@ class SavedRun:
         `Checkpoints.variables`'."""
         from dew.checkpoints import Checkpoints
 
-        unread = self.record.get(UNREAD, [])
-        if not isinstance(unread, list):
-            raise ValueError(f"{UNREAD} must be a list of paths")
         objective = self.objective
         with Checkpoints(self.directory) as checkpoints:
             variables = checkpoints.variables(
                 step=self.step, ema=False if objective.ema_is_reference else ema, mesh=mesh, layout=layout,
-                param_dtype=param_dtype, parameter_roots=parameter_roots,
-                unread=tuple(strings(path, UNREAD) for path in unread), on_host=on_host)
+                param_dtype=param_dtype, parameter_roots=parameter_roots, unread=self.unread, on_host=on_host)
         return objective.model_tree(variables)
+
+    @property
+    def unread(self) -> tuple[tuple[str, ...], ...]:
+        """The paths of the variables the run's record names unread (`UNREAD`), which no read places."""
+        unread = self.record.get(UNREAD, [])
+        if not isinstance(unread, list):
+            raise ValueError(f"{UNREAD} must be a list of paths")
+        return tuple(strings(path, UNREAD) for path in unread)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1299,15 +1360,35 @@ def _saved_processor(settings: TaskSettings, config: ModelConfig, run: str) -> P
     return RunProcessor(tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=run))
 
 
-def resident(model: nn.Module, variables: Variables) -> Variables:
+def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> Variables:
     """`variables` as decoding reads them (`decoding_storage`), each leaf held in host memory, as
-    `Pretrained.load(on_host=True)` returns them, cast on the host and then placed on the device
-    once: replicated on the mesh the tree's arrays sit on, or committed to this process's default
-    device as it is now (`jax.default_device`), so a later call made elsewhere runs where the
-    weights are rather than moving them. A jax.Array stays where it is, a pinned-host bank's among
-    them. A task's generations and a server's steps read their weights so, where a host leaf
-    would be copied to the device again at each call."""
-    return held(decoding_storage(model, variables))
+    `Pretrained.load(on_host=True)` returns them, cast on the host and then placed on the device once:
+    replicated on the mesh the tree's arrays sit on, or committed to this process's default device as it
+    is now (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than
+    moving them. A task's generations and a server's steps read their weights so, where a host leaf would
+    be copied to the device again at each call. A store held a layer at a time has each run of layers its
+    stack scans stacked where its rows lie, as its scan reads it, stacked by stage
+    (`layer_names.scanned_store`), its projections packed in those banks alone (`projections.packed_owned`):
+    each step reads its runs where they lie, where a scanned run's layers were stacked into its bank at each
+    call (row 14219: 47 concatenates a step at `LM_HYBRID`'s first eight layers). A host store's runs stack
+    on the host, and the devices hold the one copy placed. A borrowed store already on the devices (a jitted
+    init's) keeps every array its caller holds: its runs' banks are the returned store's own, beside the rows
+    they stack, a copy that each scanned step otherwise made and dropped again (row 14305, M-IG-32: 3.26
+    times the step, its concatenates of every run 5.8 ms of each Qwen3-30B-A3B-layer step), no more memory
+    than one such step held, now held as long as the returned store (a task's `placed`); its other leaves
+    are read where they lie. A server reloaded with a caller's layers stacks banks of its own
+    (`Server.reload`), beside a task's that a caller keeps. A store that holds its
+    runs stacked already (a load's, `projections.staged_owned`; a trainer's), a tree split for training
+    (`projections.training_split`) and a store any of whose leaves its layout keeps in host memory
+    (`dew.inference.banks`, a layer fetched as it is read) are read where they lie, never copied, and so is
+    a `split` tree: one its caller handed split for training, which a task holds whole (`_Held`); a call
+    that runs the stack unrolled reads a stacked store's runs cut onto their layers
+    (`decoder_stack.off_stages`)."""
+    stored = decoding_storage(model, variables)
+    if split or training_split(stored) or on_host(stored):
+        return held(stored)
+    scanned = scanned_store(model, stored)
+    return held(stored if scanned is stored else packed_owned(model, scanned, banks=True))
 
 
 def held(variables: Variables) -> Variables:
@@ -1323,7 +1404,126 @@ def held(variables: Variables) -> Variables:
                          if isinstance(leaf, (np.ndarray, np.generic)) else leaf, in_place=False)
 
 
-class _NativeTextTask(SavedRunTask, InItsForm):
+class _Held:
+    """How a text task holds its weights (`_HeldWeights`), shared by every copy of the task over the same
+    model and tree (`replace`: `SavedRun.formed`, an episode cohort's policy under its sampling), a task
+    handed another model or other weights (`bind`, `quantized`) holding them anew: the model and the tree,
+    by identity; whether its caller handed the tree split for training (a trainer's snapshot, its frozen
+    layers the trainer's own arrays), which the task reads whole and places where it lies (train 1536's
+    review, F3); and the device copy its generations and a server's steps read (`placed`), a load's placed
+    as it restores (`_NativeTextTask._restored`), any other placed at the first of them (`resident`), once
+    for every copy, which each copy otherwise placed again (a run of a per-layer device store stacked into
+    banks of its own)."""
+
+    def __init__(self, model: nn.Module, variables: Variables, *, split: bool = False,
+                 placed: Variables | None = None, restored: _Restored | None = None) -> None:
+        self.model, self.variables, self.split, self._placed = model, variables, split, placed
+        self.restored = restored
+        """How a load placed the device copy apart from the tree it holds on the host, its run's saved
+        weights wider than it decodes from (`_NativeTextTask._restored`); None where the device copy is the
+        tree held, as it decodes from it (`resident`)."""
+
+    def over(self, model: nn.Module) -> _Held:
+        """The weights held over `model`: their placement and split shared where `model` is this one but
+        for its cache layout (`Layered.with_kv_cache`: a harness's offloaded cache), which reads the same
+        device copy. A load's host-held weights (`restored`) are held over any other model with the device
+        copy they were placed at where `model` decodes from the same storage (a model of other logits'
+        scaling), else placed again for it at the storage it decodes from, on the load's mesh and layout;
+        any other tree is held anew."""
+        if isinstance(model, Layered) and isinstance(self.model, Layered) and (
+                model.with_kv_cache(self.model.kv_cache) == self.model):
+            return _Held(model, self.variables, split=self.split, placed=self._placed, restored=self.restored)
+        if self.restored is not None:
+            served = Storage.decoded(model, self.restored.saved.param_dtype)
+            same = served == self.restored.served
+            return _Held(model, self.variables, split=self.split, placed=self._placed if same else None,
+                         restored=dataclasses.replace(self.restored, served=served))
+        return _Held(model, self.variables, split=self.split)
+
+    @property
+    def placed(self) -> Variables:
+        """The tree held as its model decodes from it, on the devices, whole and frozen as the tree held is
+        (`_whole`), so a program over either traces one structure: a load's placed from the host weights it
+        holds, where it placed them (`restored`), any other from the tree held (`resident`)."""
+        if self._placed is None:
+            self._placed = (self.restored.placed(self.variables) if self.restored is not None
+                            else _whole(resident(self.model, self.variables, split=self.split)))
+        return self._placed
+
+    @property
+    def mesh(self) -> Mesh | None:
+        """The mesh the device copy lies on (`placed`), read without placing it: a load's, where it places
+        it (`restored`), else the tree's own, a host tree's none (placed on the default device)."""
+        if self._placed is None and self.restored is not None:
+            return self.restored.placement.mesh
+        return mesh_of(self.variables if self._placed is None else self._placed)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Restored:
+    """How a load placed a task's device copy apart from the wider weights it holds on the host
+    (`_NativeTextTask._restored`): the storage it read them onto the host in (`saved`), the one its device
+    copy holds them in (`served`), where it placed it (`placement`, resolved off its run as it loaded at the
+    run's own paths and collections and projected with the host weights' tree, `SavedRun.placement`), and
+    how the task owns a copy (`owned`: its projections packed, its runs stacked); a copy placed again, at
+    another storage (`_Held.over`), reads nothing but the host weights and these, each leaf where the load's
+    own was placed."""
+
+    saved: Storage
+    served: Storage
+    placement: HostPlacement
+    owned: Callable[[Variables], Variables]
+
+    def placed(self, host: Variables) -> Variables:
+        """The task's device copy of the `host` weights it holds, at the storage it serves (`served`), placed
+        and owned as its load placed and owned its own."""
+        return self.owned(self.placement.place(thaw(host), dtypes=read_dtypes(self.served)))
+
+
+_UNHELD: Any = object()
+"""What a task holds before its construction holds its own model and weights (`_HeldWeights`): neither."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class _HeldWeights:
+    """The one piece of state a text task carries beside its fields: how it holds its weights (`_Held`),
+    which `replace` hands to the copy it makes."""
+
+    _held: _Held = dataclasses.field(default_factory=lambda: _Held(_UNHELD, _UNHELD), compare=False,
+                                     repr=False)
+
+
+def _whole(variables: Variables) -> Variables:
+    """`variables` as a task holds them, whole and frozen: a tree split for training, an adapter's or
+    `dew.batch.freeze`'s, joined (`thaw`); a frozen whole tree is itself."""
+    whole = thaw(variables)
+    return whole if isinstance(whole, FrozenDict) else freeze(dict(whole))
+
+
+def read_dtypes(param_dtype: DTypeLike | Storage | None,
+                  parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS
+                  ) -> Callable[[KeyPath, np.dtype], np.dtype]:
+    """The dtype a read holds the leaf at a path, stored in a dtype, in: a floating parameter under
+    `parameter_roots` in the storage `param_dtype` names (`dew.interop.weights.Storage`), every other as
+    written."""
+    storage = Storage.asked(param_dtype)
+
+    def stored_dtype(path: KeyPath, dtype: np.dtype) -> np.dtype:
+        return (storage.leaf(path, np.dtype(dtype)) if storage is not None
+                and jnp.issubdtype(dtype, jnp.floating) and under_roots(path, parameter_roots) else dtype)
+    return stored_dtype
+
+
+def _narrowed(stored: Variables, served: Storage, saved: Storage) -> bool:
+    """Whether `served` holds any parameter of `stored` (a run's, as stored: `SavedRun.stored`) narrower
+    than `saved` does: a bf16 run that stores fp32."""
+    return any(served.leaf(path, dtype) != saved.leaf(path, dtype)
+               for path, leaf in jax.tree_util.tree_flatten_with_path(stored)[0]
+               if jnp.issubdtype(leaf.dtype, jnp.floating) and under_roots(path, PARAMETER_ROOTS)
+               for dtype in [np.dtype(leaf.dtype)])
+
+
+class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
     """The lifecycle Dew's three text tasks share, over their own `model`,
     `variables` and `processor`: frozen weights, rebinding, loading a run
     (`SavedRunTask`), and the row decoder their generations carry. Each task
@@ -1334,16 +1534,44 @@ class _NativeTextTask(SavedRunTask, InItsForm):
     processor: Processor | None
 
     def __post_init__(self) -> None:
-        # A tree split for training, an adapter's or `dew.batch.freeze`'s,
-        # is read whole; a frozen dataclass's field is written through `object.__setattr__`.
-        object.__setattr__(self, "variables", freeze(dict(thaw(self.variables))))
+        # A model or weights handed anew (a construction, `bind`, `quantized`) are held anew, the weights
+        # whole (`_whole`); a copy over the same model and tree (`replace`) holds them as its source does
+        # (`_Held`). A frozen dataclass's field is written through `object.__setattr__`.
+        if self._held.variables is self.variables and self._held.model is not self.model:
+            object.__setattr__(self, "_held", self._held.over(self.model))
+        elif self._held.variables is not self.variables:
+            held = _Held(self.model, _whole(self.variables), split=training_split(self.variables))
+            object.__setattr__(self, "variables", held.variables)
+            object.__setattr__(self, "_held", held)
 
-    @functools.cached_property
+    @property
     def placed(self) -> Variables:
-        """The weights this task's generations read, placed on the device at the first of them
-        (`resident`): `variables` stay as given, so host weights quantize on the host
-        (`quantized`)."""
-        return resident(self.model, self.variables)
+        """The weights this task's generations, a server's steps and its scoring read, the one copy of them
+        on the devices: `variables` as it decodes from them (`resident`), placed at the first of them, once
+        for every copy of the task over them (`_Held`). A loaded task's are its `variables` themselves, but
+        where its run saved them wider than it decodes (`_restored`); host weights stay on the host in
+        `variables`, where an export, an adapter and a quantization read them."""
+        return self._held.placed
+
+    @property
+    def mesh(self) -> Mesh | None:
+        """The mesh this task's generations and a server built from it run on, its device copy's (`placed`),
+        read without placing it."""
+        return self._held.mesh
+
+    @property
+    def served(self) -> Variables:
+        """The tree a server reloaded with this task's weights takes (`Server.reload`): a load's device copy
+        where its run's saved weights are held apart on the host (`placed`), else `variables`, which a server
+        places as it reloads them."""
+        return self._held.placed if self._held.restored else self.variables
+
+    @property
+    def borrowed(self) -> bool:
+        """Whether this task's weights are a tree its caller handed split for training, which it serves
+        where it lies (`resident`): a server of its own serves it, not one that stacked a tree of the same
+        arrays."""
+        return self._held.split
 
     def bind(self, variables: Variables) -> Self:
         """Return the same task over other weights, such as a policy snapshot."""
@@ -1354,21 +1582,53 @@ class _NativeTextTask(SavedRunTask, InItsForm):
         __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[object]]]
 
     @classmethod
-    def _loaded[SettingsT: (TextSettings, MaskedSettings, BlockSettings)](
+    def _loaded[SettingsT: (TextSettings, MaskedSettings, BlockSettings), TaskT: _NativeTextTask](
             cls, run: SavedRun, settings: type[SettingsT], checked: Callable[[nn.Module, SettingsT], None],
-            *, ema: bool | None, mesh: MeshSpec | Mesh | None, layout: Layout | None,
-            dtype: DTypeLike | None, param_dtype: DTypeLike | None
-            ) -> tuple[nn.Module, Variables, SettingsT, Processor | None]:
-        """A run's model at `dtype`, as `checked` accepts it before any weight loads, its weights
-        as its objective restores them, its task settings, and its host processor. The task owns
-        the weights it restored: their projections pack here, once, as a source's do at its load
-        (`dew.pipeline`), so every route reads the same packed weights."""
+            built: Callable[[nn.Module, Variables, SettingsT, Processor | None], TaskT], *, ema: bool | None,
+            mesh: MeshSpec | Mesh | None, layout: Layout | None, dtype: DTypeLike | None,
+            param_dtype: DTypeLike | None) -> TaskT:
+        """The task a run's settings describe (`built`, the class's `from_settings`), its model at `dtype`
+        as `checked` accepts it before any weight loads, over the run's weights as its objective restores
+        them, read as the task serves them (`_restored`), and reading text through the run's host
+        processor."""
         config = saved_model(run.record, dtype)
         held = saved_settings(run.record, settings)
         model = config.build()
         checked(model, held)
-        variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype)
-        return model, packed_owned(model, variables), held, _saved_processor(held, config, run.directory)
+        task = built(model, {}, held, _saved_processor(held, config, run.directory))
+        return task._restored(run, model, ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype)
+
+    def _restored(self, run: SavedRun, stored: nn.Module, *, ema: bool | None, mesh: MeshSpec | Mesh | None,
+                  layout: Layout | None, param_dtype: DTypeLike | None) -> Self:
+        """This task over `run`'s weights: each leaf restored straight onto its placement under `mesh` and
+        `layout`, at the storage this task's model decodes from (`Storage.decoded`), the one copy the devices
+        hold, which its generations read (`placed`; row 14338: a bf16 run that stores fp32 held fp32 banks
+        and a bf16 copy beside them). The task owns it: its projections pack, once, and its runs stack as its
+        decode's scan reads them, by the layout of the model the run stored (`stored`), as a source's do at
+        its load (`dew.pipeline`; `projections.packed_owned`, `projections.staged_owned`), so every route
+        reads the same weights and no step stacks a run again. Where that storage is narrower than the one
+        the load saves them in (`param_dtype`, else as the run stored them; read off the run's metadata,
+        `SavedRun.stored`), the saved weights are read onto the host first and held there as the task's
+        `variables`, which an export, an adapter and a quantization read; else `variables` is the device
+        copy itself."""
+        saved = Storage.asked(param_dtype) or Storage()
+        served = Storage.decoded(self.model, saved.param_dtype)
+        def owned(variables: Variables) -> Variables:
+            # A run's tree split for training is read whole, as the task holds it.
+            return _whole(staged_owned(stored, packed_owned(stored, thaw(variables))))
+
+        # Read once: onto the host at the saved storage, the device copy placed from it where the load
+        # places it, read off the run with it, where the served storage narrows a parameter; else straight
+        # onto the devices.
+        if not _narrowed(run.stored(ema=ema), served, saved):
+            placed = owned(run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=served))
+            return replace(self, variables=placed, _held=_Held(self.model, placed, placed=placed))
+        host = _whole(run.variables(ema=ema, param_dtype=saved, on_host=True))
+        # Placed by the run's own paths and collections, its frozen leaves where its frozen collection keeps
+        # them (`Layout.frozen_whole`), merged with them as the host weights held whole are (`_whole`).
+        restored = _Restored(saved, served, run.placement(mesh=mesh, layout=layout).projected(thaw), owned)
+        return replace(self, variables=host, _held=_Held(self.model, host, placed=restored.placed(host),
+                                                          restored=restored))
 
     def _decoded[GenerationT: (Generation, CanvasGeneration)](self, generated: GenerationT) -> GenerationT:
         """`generated` carrying the processor's row decoder, or none without a processor."""
@@ -1414,10 +1674,11 @@ class TextGeneration(_NativeTextTask):
 
     model: nn.Module
     variables: Variables
-    """The weights generations read. A task loaded from a source (`dew.pipeline`) or a saved run
-    (`from_run`) holds them in the serving layout, its projections packed
-    (`dew.nn.projections`); one over a live objective's arrays holds those as they are. An
-    objective built over them, and an export of them, read the model's own tree
+    """The task's weights, which its generations read placed (`placed`). A task loaded from a source
+    (`dew.pipeline`) or a saved run (`from_run`) holds them in the serving layout, its projections
+    packed (`dew.nn.projections`), a run's at the storage it decodes from (`placed` is them), or, where
+    the run saved them wider, as saved, on the host; one over a live objective's arrays holds those as
+    they are. An objective built over them, and an export of them, read the model's own tree
     (`projections.unpacked`)."""
     processor: Processor | None = None
     sampling: Sampling = dataclasses.field(default_factory=Sampling)
@@ -1450,7 +1711,7 @@ class TextGeneration(_NativeTextTask):
         if not strings:
             return ()
         return (decoding.stop_strings(self._listing(), strings,
-                                      self.model.vocab_size if isinstance(self.model, StatesVocabulary)
+                                      logits_width(self.model) if isinstance(self.model, StatesVocabulary)
                                       else None),)
 
     @functools.cached_property
@@ -1490,14 +1751,37 @@ class TextGeneration(_NativeTextTask):
         arrays are quantized one kernel at a time on the default device and
         then return to host storage. If one kernel will not fit on that
         device, load the weights onto the task's mesh before quantizing them.
+        Weights holding their runs stacked as the decode's scan reads them (a
+        load's) quantize a row at a time and stack again, a run no rule
+        quantizes sharing this task's arrays, so the devices hold this task's
+        weights and the quantized ones alone. A loaded run that saved its
+        weights wider than the task decodes from (a bf16 run's fp32 storage)
+        quantizes from the saved ones its task holds on the host, each kernel
+        placed where the one it replaces lies while it quantizes, so the
+        devices hold one saved kernel at a time.
         """
-        from dew.quantization import quantize_for_serving
+        from dew.nn.backbones.layer_names import stored_layers
+        from dew.quantization import quantize_saved_for_serving
 
         if example is None:
             example = ((0,) * (prediction_depths(self.model) + 1),)
         inputs = prepared_inputs(None, example, images=None)
-        model, variables = quantize_for_serving(self.model, self.variables, spec,
-                                                inputs.tokens, **inputs.kwargs())
+        # A store whose runs are stacked (`projections.staged_owned`) quantizes on its stored layers, each
+        # row read where a rule quantizes it alone (`StoredRow`); its rows then stack again, the quantized
+        # ones (the quantization's own) through the host, a run's rows left as stored its bank, and a leaf
+        # this task holds never given up.
+        # A load holding its run's saved weights on the host apart from its device copy (`_restored`)
+        # quantizes that copy's kernels from the saved ones, packed as that copy packs them
+        # (`projections.packed_like`).
+        restored = self._held.restored
+        served = self.placed if restored else self.variables
+        layered = stored_layers(self.model, served, lazily=True)
+        saved = (packed_like(self.model, stored_layers(self.model, self.variables), layered) if restored
+                 else None)
+        model, variables = quantize_saved_for_serving(self.model, layered, saved, spec, inputs.tokens,
+                                                      **inputs.kwargs())
+        if layered is not served:
+            variables = staged_owned(model, variables, borrowed=served)
         return replace(self, model=model, variables=variables)
 
     @classmethod
@@ -1521,10 +1805,8 @@ class TextGeneration(_NativeTextTask):
         `param_dtype` the parameter storage dtype; None keeps what the
         checkpoint stored.
         """
-        model, variables, settings, processor = cls._loaded(
-            run, TextSettings, lambda model, settings: None, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
-            param_dtype=param_dtype)
-        return cls.from_settings(model, variables, settings, processor)
+        return cls._loaded(run, TextSettings, lambda model, settings: None, cls.from_settings, ema=ema,
+                           mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype)
 
     @classmethod
     def from_settings(cls, model: nn.Module, variables: Variables, settings: TextSettings,
@@ -1547,7 +1829,7 @@ class TextGeneration(_NativeTextTask):
                  sampling: Sampling | None = None, images: Media | None = None) -> Generation:
         with region("inference.text"):
             inputs, budget, random_key = _task_inputs(self.processor, request, images=images,
-                                          collective=mesh_of(self.variables) is not None,
+                                          collective=self.mesh is not None,
                                           max_new_tokens=max_new_tokens, default_tokens=self.max_new_tokens,
                                           max_length=self.max_length, key=key)
             shaped, trips, capacity = _bucketed(inputs, budget, cache_ceiling(self.model))
@@ -1607,10 +1889,9 @@ class BlockGeneration(_NativeTextTask):
         the averaged weights, `mesh` and `layout` place them, and the two
         dtypes override computation and storage.
         """
-        model, variables, settings, processor = cls._loaded(
-            run, BlockSettings, lambda model, settings: refuse_non_denoiser(model), ema=ema, mesh=mesh,
-            layout=layout, dtype=dtype, param_dtype=param_dtype)
-        return cls.from_settings(model, variables, settings, processor)
+        return cls._loaded(run, BlockSettings, lambda model, settings: refuse_non_denoiser(model),
+                           cls.from_settings, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
+                           param_dtype=param_dtype)
 
     @classmethod
     def from_settings(cls, model: nn.Module, variables: Variables, settings: BlockSettings,
@@ -1696,10 +1977,8 @@ class MaskedGeneration(_NativeTextTask):
             if settings.process.mask_id != mask_id:
                 raise ValueError("model and process mask token disagree")
 
-        model, variables, settings, processor = cls._loaded(
-            run, MaskedSettings, checked, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
-            param_dtype=param_dtype)
-        return cls.from_settings(model, variables, settings, processor)
+        return cls._loaded(run, MaskedSettings, checked, cls.from_settings, ema=ema, mesh=mesh, layout=layout,
+                           dtype=dtype, param_dtype=param_dtype)
 
     @classmethod
     def from_settings(cls, model: nn.Module, variables: Variables, settings: MaskedSettings,

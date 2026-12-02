@@ -1,12 +1,16 @@
 """The grouped GEMM template's kernels: Pallas Mosaic GPU (`mosaic_gpu`) and TPU (`mosaic_tpu`), with the
 padding they and the Pallas-Triton dense kernels (`triton_dense`) lay their operands out in."""
 
+import math
 from collections.abc import Sequence
 
 import jax
 from jax import numpy as jnp
+from jax.core import Tracer
 
-from dew.nn.sharding import explicit_spec
+from dew.nn.kernels.templates import copies
+from dew.nn.kernels.templates.axes import whole
+from dew.nn.sharding import automatic_axes, explicit_spec
 
 
 def rows_extended(array: jax.Array, axis: int, extent: int) -> jax.Array:
@@ -19,7 +23,7 @@ def rows_extended(array: jax.Array, axis: int, extent: int) -> jax.Array:
 def rows_padded(array: jax.Array, axis: int, multiple: int) -> jax.Array:
     """`array` with zeros after its own along `axis` up to a multiple of `multiple`: the row blocks a
     kernel's loads or its group metadata tile by."""
-    return rows_extended(array, axis, -(-array.shape[axis] // multiple) * multiple)
+    return rows_extended(array, axis, whole(array.shape[axis], multiple))
 
 
 def sides_padded(sides: Sequence[jax.Array], axes_of: Sequence[tuple[str, ...]], multiple: int, *,
@@ -34,9 +38,23 @@ def sides_padded(sides: Sequence[jax.Array], axes_of: Sequence[tuple[str, ...]],
 def sides_extended(sides: Sequence[jax.Array], axes_of: Sequence[tuple[str, ...]],
                    extent: int) -> tuple[jax.Array, ...]:
     """Each side operand (`sides_padded`'s) extended with zeros along the dimension that follows the rows to
-    `extent`, as the rows are; one that follows no rows as it is."""
-    return tuple(rows_extended(side, axes.index('rows'), extent) if 'rows' in axes else side
-                 for side, axes in zip(sides, axes_of, strict=True))
+    `extent`, as the rows are, or past it to the fewest rows whose strides a TMA copy of it takes
+    (`strided_rows`); one that follows no rows as it is."""
+    return tuple(rows_extended(side, axes.index('rows'), strided_rows(side, axes.index('rows'), extent))
+                 if 'rows' in axes else side for side, axes in zip(sides, axes_of, strict=True))
+
+
+def strided_rows(side: jax.Array, axis: int, extent: int) -> int:
+    """The fewest rows, `extent` at least, `side` takes along `axis` (its rows) for a TMA copy of it to
+    read it: every stride before its rows' a whole `copies.ROW_BYTES` (the toolkit's copy legality), each a
+    multiple of the rows' count times the bits of a row's dimensions past them. Train 1499's review K-F1: a
+    uint8 side of 128 columns by a decode's 8 rows, its rows its minor axis, held at those rows, had an
+    8-byte stride, which the copy refused, where the schedule's extent of 64 rows had padded it whole."""
+    if axis == 0:
+        return extent
+    unit = 8 * copies.ROW_BYTES
+    row_bits = math.prod(side.shape[axis + 1:]) * jax.dtypes.itemsize_bits(side.dtype)
+    return whole(extent, unit // math.gcd(unit, row_bits))
 
 
 def rows_permuted(x: jax.Array, permutation: jax.Array, axis: int = 0) -> jax.Array:
@@ -47,6 +65,15 @@ def rows_permuted(x: jax.Array, permutation: jax.Array, axis: int = 0) -> jax.Ar
     if placed is None:
         return jnp.take(x, permutation, axis=axis)
     return x.at[(slice(None),) * axis + (permutation,)].get(out_sharding=placed)
+
+
+def rows_gathered_wide(x: jax.Array, rows: jax.Array) -> jax.Array:
+    """`x`'s rows at `rows` (`x[rows]`), gathered through its wide form (exactly: at least fp32), so the
+    transpose sums the cotangents of every place a row is read at wide and rounds once: a token's routes
+    (`gemm`'s portable gather, the expert exchange's, row 12396)."""
+    from dew.nn.precision import at_least_fp32
+
+    return x.astype(at_least_fp32(x.dtype))[rows].astype(x.dtype)
 
 
 def scattered(outs, scatter: jax.Array | None):
@@ -64,3 +91,69 @@ def scattered(outs, scatter: jax.Array | None):
         return rows_permuted(out, jnp.argsort(scatter))
 
     return jax.tree.map(written, outs)
+
+
+def launched_whole(*operands) -> bool:
+    """Whether a kernel launched on `operands` (arrays or pytrees of them) reads each whole on every device
+    that runs it, as a launch with no partitioning rule does: no mesh axis the context leaves automatic
+    splits them (`sharding.automatic_axes`), and no operand is split across devices by its own type (an
+    Explicit axis of more than one device, `sharding.explicit_spec`; a traced one's Auto axes of more than
+    one device, which its type leaves out of its spec) or, a concrete array, by its sharding.
+    A launch on operands placed so would have XLA gather each whole to every device: a resident window's
+    planes, split by their columns across processes (`quantization._resident_window`), lost their
+    residency on its Mosaic route, or were refused where no process holds them whole (row 13724); XLA's
+    own product partitions them."""
+    if automatic_axes():
+        return False
+    for operand in jax.tree.leaves(operands):
+        placed = explicit_spec(operand)
+        if placed is not None and not placed.is_fully_replicated:
+            return False
+        if isinstance(operand, Tracer):
+            # A jitted argument placed over Auto axes outside the mesh's context: its type keeps the mesh and
+            # leaves the Auto axes out of its spec, so any of more than one device may split it.
+            mesh = jax.typeof(operand).sharding.mesh
+            if any(mesh.shape[name] > 1 for name in mesh.auto_axes):
+                return False
+        elif isinstance(operand, jax.Array) and not operand.sharding.is_fully_replicated:
+            return False
+    return True
+
+
+def as_groups(matrix: jax.Array) -> jax.Array:
+    """`matrix` as a launch reads its matrices, `[groups, depth, width]` (each transposed where its call
+    transposes them): a dense product's one matrix its one group, a bank of groups and a stack of dense
+    layers' matrices as they are, and a stack of layers' banks (`gemm`'s `layer`) every layer's groups along
+    one axis. Formed inside a launch's derivative, never before it: what the derivative keeps of a weight
+    is the weight as its caller holds it, which a scan over a model's layers forwards from its stacked
+    weights, where it stacked a grouped copy of each layer's weight every step (row 14192: 6.6 GiB of a
+    cold Qwen3.5-4B start's peak on a GH200)."""
+    if matrix.ndim == 2:
+        return matrix[None]
+    return matrix if matrix.ndim == 3 else matrix.reshape(grouped_shape(matrix.shape))
+
+
+def grouped_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """The shape `as_groups` gives a matrix of `shape`: a dense matrix's one group, a bank's as it is, a
+    stack of banks' every layer's groups by their count (not inferred: a stack of no depth or width holds no
+    entries)."""
+    if len(shape) == 2:
+        return (1, *shape)
+    if len(shape) == 3:
+        return tuple(shape)
+    layers, groups, *rest = shape
+    return (layers * groups, *rest)
+
+
+def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
+    """`as_groups(array)`'s type, by `grouped_shape`, for a bank's matrices' leaves (two axes or more; a
+    leaf of fewer, a scale, as it is): no program traced to read it (`jax.tree.map` of it over a bank)."""
+    shape = tuple(int(extent) for extent in array.shape)
+    return jax.ShapeDtypeStruct(grouped_shape(shape) if len(shape) >= 2 else shape, array.dtype)
+
+
+def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
+    """A kernel gradient of `as_groups(matrix)` in `matrix`'s own shape."""
+    if matrix.ndim == 2:
+        return jnp.squeeze(gradient, 0)
+    return gradient if matrix.ndim == 3 else gradient.reshape(matrix.shape)

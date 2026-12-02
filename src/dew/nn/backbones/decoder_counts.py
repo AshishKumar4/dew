@@ -45,7 +45,7 @@ def _message_flops(decoder: CausalTransformer, lengths, *, trained: bool) -> flo
     loop = decoder.loop
     if loop is None or loop.messages is None:
         return 0.0
-    first, end = loop.layers or (0, decoder.num_layers)
+    first, end = loop.span(decoder.num_layers)
     banked = len(loop.messages.blocks(first, end))
     blocks = decoder.counted_blocks()
     return (loop.steps - 1) * sum(blocks[index].message_flops(lengths, banked, trained=trained)
@@ -62,8 +62,9 @@ def _root_flops(decoder: CausalTransformer, lengths, depth_counter) -> float:
     if hc is not None and decoder.streams_end_stack and hc.head in ('weighted', 'gated'):
         count += stream_head(hc, decoder.emb_features, decoder.norm_eps, parent=None).model_flops(lengths)
     if decoder.attention_residuals is not None:
-        sources = decoder.attention_residuals.blocks(decoder.num_layers) + 1
-        count += depth_counter(DepthAttention(decoder.emb_features, parent=None), lengths, sources)
+        read = decoder.attention_residuals.output_read(decoder.emb_features, decoder.norm_eps,
+                                                       decoder.num_layers, parent=None)
+        count += depth_counter(read, lengths, read.sources)
     # The gated norms outside the layers (`NormSpec.gate_rank`): the embedding's once, at the lookup's
     # width where it norms the lookup, and the final one's each time a call runs it (`final_norm_runs`).
     lookup = decoder.embedding_features if decoder.embedding_norm_reads == 'lookup' else None
@@ -77,7 +78,8 @@ def _root_flops(decoder: CausalTransformer, lengths, depth_counter) -> float:
 def final_norm_runs(decoder: CausalTransformer) -> int:
     """How many times a call runs the decoder's final norm (`norm`): after its last layer where it ends in
     one, and in a loop (`dew.nn.backbones.looping`) before each later pass where every pass exits through
-    it (`Loop.exiting`, `normed_output`) or its step reads the normed state, and, under `reinject`, on
+    it (`Loop.exiting`, `normed_output`) or its step reads the normed state, after the last where an exit
+    gate weighs it, and, under `reinject`, on
     each pass's input and after the passes. Under nGPT none, its norm being the unit sphere's, which
     learns nothing."""
     if decoder.ngpt is not None:
@@ -86,12 +88,17 @@ def final_norm_runs(decoder: CausalTransformer) -> int:
     loop = decoder.loop
     if loop is not None:
         later = loop.steps - 1
-        coda = loop.layers is not None and loop.layers[1] < decoder.num_layers
+        schedule = loop.schedule(decoder.num_layers)
+        coda = (loop.layers is not None or loop.blocks is not None) and schedule[-1][1] < decoder.num_layers
         # The exit's norm of a pass's output serves its step norm too, where no coda runs between them.
         exited = loop.exiting and decoder.normed_output
-        runs += later * (int(exited) + int(loop.step_norm and (coda or not exited)))
+        # Each block's later passes take their step norm (`Loop.schedule`), every exit only one block's.
+        runs += later * (int(exited) + len(schedule) * int(loop.step_norm and (coda or not exited)))
+        # The last pass's exit gate reads its own normed exit (`looping._final_gate`), beside the norm the
+        # head reads.
+        runs += int(loop.exit_gate and decoder.normed_output)
         if loop.reinject:
-            runs += 1 + later + 1
+            runs += len(schedule) * (1 + later + 1)
     return runs
 
 
@@ -123,13 +130,17 @@ def layer_passes(decoder: CausalTransformer, index: int) -> int:
     its block where every pass exits (`Loop.exiting`), else once."""
     if decoder.loop is None:
         return 1
-    start, end = (0, decoder.num_layers) if decoder.loop.layers is None else decoder.loop.layers
-    return decoder.loop.steps if start <= index < end or (decoder.loop.exiting and index >= end) else 1
+    schedule = decoder.loop.schedule(decoder.num_layers)
+    repeated = any(start <= index < end for start, end in schedule)
+    return decoder.loop.steps if repeated or (decoder.loop.exiting and index >= schedule[-1][1]) else 1
 
 
 def logits_flops(decoder: CausalTransformer, lengths) -> float:
     """The vocabulary matrix and optional prediction transform, `project_out`'s included. A tied head
-    reads the embedding table, `vocab_size` rows of the embedding's width."""
+    reads the embedding table, `vocab_size` rows of the embedding's width; a decoder keeping no
+    vocabulary head (`vocab_head`) scores none."""
+    if not decoder.vocab_head:
+        return 0.0
     projections = decoder.projections()
     tied = (decoder.embedding_features or decoder.emb_features, decoder.vocab_size)
     count = projection_flops(lengths, *projections.get('lm_head', tied))

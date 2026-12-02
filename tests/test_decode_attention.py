@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_arithmetic import float64_held
+from arm_arithmetic import ahead_on_the_host, float64_held
 from attention_oracle import attention_on_par, exact_attention, float64_weights
 from contract_support import normal_drawn
 from generation_support import COMPILES_ON_CPU, here, interprets
@@ -23,8 +23,9 @@ from sharded import assert_runs_per_shard
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
-from dew.nn.kernels import decode_attention
+from dew.nn.kernels import decode_attention, decode_launch
 from dew.nn.kernels.generation import chosen
+from dew.nn.kernels.templates import assembled
 from dew.nn.precision import FP32_SUMS
 
 pytestmark = pytest.mark.kernel
@@ -161,7 +162,7 @@ def test_the_decode_kernel_reads_each_row_to_its_length_at_every_config(dtype, w
 
     for config in map(decode_attention.Split, CHECKED_SPLITS):
         def attend(query, key, value, config=config):
-            pin = tuning.pinned({decode_attention.DecodeAttention: config})
+            pin = tuning.pinned({decode_launch.DecodeAttention: config})
             with on_the_gpu(), pin, jax.default_matmul_precision("default"):
                 return decode_attention.attend(query, key, value, lengths, *windowing, interpret=not ON_GPU)
 
@@ -270,7 +271,7 @@ def _sinks_and_softcap_hold_check_1(dtype, hooks, natural, splits):
     config = decode_attention.Split(splits)
 
     def pinned(query, key, value):
-        pin = tuning.pinned({decode_attention.DecodeAttention: config})
+        pin = tuning.pinned({decode_launch.DecodeAttention: config})
         with pin, jax.default_matmul_precision("default"):
             return attend(query, key, value, lengths)
 
@@ -296,7 +297,8 @@ def a_decode_call_naming_cudnn_differentiates_under_deterministic_ops():
     lane's deterministic ops: its gradients, cuDNN's own backward's, are on par (check 1) with the reference
     path's. XLA's cuDNN attention backward failed under those ops before Dew's JAX build 0.12.0.1.post74 (a
     cached compile lost its deterministic configuration, openxla/xla#46500)."""
-    lengths = jnp.asarray([512, 300], jnp.int32)
+    # A host constant, so its GPU tier part's prepare computes nothing before its site (row 8074).
+    lengths = np.asarray([512, 300], np.int32)
 
     def gradients(implementation):
         def attend(query, key, value):
@@ -320,7 +322,10 @@ def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(so
     an operand of its derivative: on a GPU its gradient and tangent with respect to them are on par with the
     reference path's (check 1, `assert_as_exact`), over draws of the step's queries, keys, values and sinks
     at its lengths, whatever kernel runs them."""
-    query, key, value, lengths = grouped_case(jnp.float32)
+    # Made on the host: a GPU tier prepare's compile-only GPU computes nothing.
+    with ahead_on_the_host(wherever=True):
+        query, key, value, lengths = grouped_case(jnp.float32)
+        sinks = jnp.asarray(SINKS, jnp.float32)
 
     def derivatives(implementation, precision):
         def attend(query, key, value, sinks):
@@ -335,8 +340,6 @@ def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(so
                                   (jnp.ones_like(sinks),))[1]
             return grad, tangent
         return both
-
-    sinks = jnp.asarray(SINKS, jnp.float32)
 
     def draw(seed):
         streams = jax.random.split(jax.random.key(seed), 4)
@@ -674,11 +677,36 @@ DECODE_DERIVATIVE_SEEDS = 8
 """The decode kernel's derivatives' declared check-1 seeds, sized by `seeds_for` paired on a GPU."""
 
 
+def a_decode_steps_value_tangent_is_finite_past_its_raw_products():
+    """A decode step through the decode kernel (`chosen(decode="decode")`) over a cache of one block
+    (`decode_attention.BLOCK` keys) of which its length reads two, a query and those two keys of 2^64 in
+    their first entry, width 64: the kernel's logits, its query prescaled before its products
+    (`decode_attention`'s `prescaled`), are 2^125 and finite, so the step's tangent along its values alone is
+    the mean of the two keys' value tangents, its derivative's reference forming the logits as the kernel
+    does (`attention.range_safe`), where raw products took them to +inf and the tangent to NaN (train 1473's
+    review of 0d5ebab6a3)."""
+    width, keys = 64, decode_attention.BLOCK
+    query = jnp.zeros((1, 1, 1, width), jnp.float32).at[..., 0].set(2.0 ** 64)
+    key = jnp.zeros((1, keys, 1, width), jnp.float32).at[:, :2, :, 0].set(2.0 ** 64)
+    along = jnp.zeros((1, keys, 1, width), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(3.0)
+    lengths = jnp.asarray([2], jnp.int32)
+
+    def step(value):
+        with chosen(decode="decode"):
+            return scaled_dot_product_attention(query, key, value, key_value_seq_lengths=lengths)
+
+    out, tangent = jax.jvp(step, (jnp.zeros((1, keys, 1, width), jnp.float32),), (along,))
+    assert np.isfinite(np.asarray(out)).all()
+    np.testing.assert_array_equal(np.asarray(tangent), np.full((1, 1, 1, width), 2.0, np.float32))
+
+
 def attention_the_decode_kernel_takes_differentiates_as_the_folded_attention():
     """A decode step's attention, its value the kernel's, differentiates as the folded attention it
     stands in for, in both modes: the value, query, key and value gradients, and the tangent, on par
     with the folded attention's over drawn inputs (check 1, the truth float64 attention's)."""
-    lengths = jnp.asarray([1, 20, 64], jnp.int32)
+    # Made on the host: a GPU tier prepare's compile-only GPU computes nothing.
+    with ahead_on_the_host(wherever=True):
+        lengths = jnp.asarray([1, 20, 64], jnp.int32)
     attended, folded = decode_step(lengths)
 
     draw = normal_drawn(1, (3, 4, 2, 64), (3, 64, 2, 64), (3, 64, 2, 64), (3, 4, 2, 64), (3, 64, 2, 64),
@@ -745,7 +773,7 @@ def test_a_decode_step_launches_the_decode_kernel_on_each_shard_of_its_mesh(axes
 
     calls = [call for call in custom_calls(lowered) if custom_call_kind(call.target) == "triton"]
     launches = [call for call, kernel in zip(calls, triton_calls(lowered), strict=True)
-                if kernel.name == "decode_attention"]
+                if assembled.kernel_of(kernel.name)[0] == "decode_attention"]
     assert launches
     for call in launches:
         spans, query = call.operands[:2]
@@ -818,7 +846,7 @@ def test_the_paged_decode_kernel_reads_each_row_through_its_table_at_every_confi
     config = decode_attention.Split(splits)
 
     def attend(query, key_pages, value_pages):
-        with on_the_gpu(), tuning.pinned({decode_attention.PagedDecodeAttention: config}):
+        with on_the_gpu(), tuning.pinned({decode_launch.PagedDecodeAttention: config}):
             return decode_attention.attend_paged(query, key_pages, value_pages, table, lengths,
                                                  *((starts,) if windowed else ()), natural=natural,
                                                  interpret=not ON_GPU)
@@ -905,7 +933,7 @@ def test_the_decode_kernels_compile_on_tritons_compiler_within_each_gpus_block(t
 
     built = {"dense": lambda: dense(jnp.dtype(variant)), "natural": lambda: natural(variant == "sinks"),
              "paged": lambda: paged(variant)}[kernel]
-    op = decode_attention.PagedDecodeAttention if kernel == "paged" else decode_attention.DecodeAttention
+    op = decode_launch.PagedDecodeAttention if kernel == "paged" else decode_launch.DecodeAttention
     cases = [KernelCase(f"{kernel}/{variant}/{splits}", lambda: pinned(built, op, splits))]
     found = compile_kernels(cases, target)
     assert len(found) == len(cases)
@@ -975,11 +1003,13 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(with
     gradients on par with jax.nn's xla attention over the cache's mask over drawn inputs (check 1, the
     truth float64 attention over the mask), padding rows zero."""
 
-    # Formed on the host: a GPU tier part's prepare runs this cell where its device computes nothing.
+    # Formed on the host: a GPU tier part's prepare runs this cell where its device computes nothing (an
+    # eager comparison past this block ran on the prepare's compile-only GPU and deferred the cell).
     with jax.default_device(jax.devices("cpu")[0]):
         positions, filled, mask = cache_call(window)
         documents = cache_documents(positions, filled)
         real = jnp.asarray(positions >= 0)[:, :, None, None]
+    keep = np.asarray(mask) & (np.asarray(positions) >= 0)[:, None, :, None]
 
     def draw(seed):
         rng = np.random.default_rng([8, seed])
@@ -996,12 +1026,11 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(with
         attended = jax.nn.dot_product_attention(query, key, value, mask=mask, implementation="xla")
         return jnp.where(real, attended, 0)
 
-    attention_on_par(flash, plain, draw, f"flash over a cache call's documents, window {window}",
-                     keep=np.asarray(mask) & np.asarray(positions >= 0)[:, None, :, None])
+    attention_on_par(flash, plain, draw, f"flash over a cache call's documents, window {window}", keep=keep)
 
 
 def test_decode_residency_derives_from_target_shared_memory_and_threads():
-    """`decode_attention._resident` and `_heuristic` derive residency from `GpuTarget.shared_limit` and
+    """`decode_launch._resident` and `_heuristic` derive residency from `GpuTarget.shared_limit` and
     `GpuTarget.multiprocessor` rather than a fixed constant (row 1954): an H100 holds more resident programs
     than an A100, which holds more than a 99 KB sm86 GPU."""
     from dew.nn.kernels import generation
@@ -1010,7 +1039,7 @@ def test_decode_residency_derives_from_target_shared_memory_and_threads():
     h100 = generation.gpu_target("sm90")
     a100 = generation.gpu_target("sm80")
     a10 = generation.gpu_target("sm86")
-    assert decode_attention._resident(step_bytes, h100) > decode_attention._resident(step_bytes, a100)
-    assert decode_attention._resident(step_bytes, a100) > decode_attention._resident(step_bytes, a10)
-    assert decode_attention._heuristic(32, 64, step_bytes, h100).splits >= decode_attention._heuristic(
+    assert decode_launch._resident(step_bytes, h100) > decode_launch._resident(step_bytes, a100)
+    assert decode_launch._resident(step_bytes, a100) > decode_launch._resident(step_bytes, a10)
+    assert decode_launch._heuristic(32, 64, step_bytes, h100).splits >= decode_launch._heuristic(
         32, 64, step_bytes, a10).splits

@@ -36,6 +36,7 @@ Every other update or readout is refused, named.
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import functools
 import math
@@ -46,13 +47,19 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
+from jax._src.lax import lax as lax_internal
+from jax.custom_batching import custom_vmap
+from jax.custom_derivatives import SymbolicZero
 from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA
-from dew.algebra import carry, cost, derive, linear_scan, program, terms
-from dew.algebra.forms import Derived, Refused, aval, environment, evaluate
+from dew.algebra import carry, cost, derive, linear_scan, program, ratios, scaled, terms, windows
+from dew.algebra.forms import Derived, Refused, aval, environment, evaluate, scalar_case_batch
+from dew.nn import float_bits, sharding
 from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.kernels.generation import symbolic_tangent
+from dew.nn.kernels.templates.axes import laid
 from dew.nn.nested import nested
 from dew.nn.precision import (
     accurate_exp,
@@ -201,10 +208,6 @@ def derive_scan(declaration: Scan, *, saturation: program.Saturation,
             _traced(declaration, declaration.update, names, chunk),
             _traced(declaration, declaration.readout, names, chunk), saturation), derive.FORMS_HELD)
 
-    def parts(chunk: Mapping, window=None):
-        affine = affine_of(chunk)
-        return affine, _segment_parts(declaration, names, affine, chunk, window)
-
     # A walk's decay and state carried in its chunks' accumulation (`parts`' float32 at least; a float64
     # state's, float64), the state rounded to its declared dtype once, at the finish: a 16-bit state carried
     # as declared left each chunk wider than it entered.
@@ -222,7 +225,8 @@ def derive_scan(declaration: Scan, *, saturation: program.Saturation,
     splits: collections.OrderedDict = collections.OrderedDict()  # the least recently prepared first
 
     def prepare(chunk, issue=None, transition: bool = False, window=None):
-        affine, (exponent, *values) = parts(chunk, window)
+        affine = affine_of(chunk)
+        (exponent, *values), held_scale = _segment_parts(declaration, names, affine, chunk, window)
         read = declaration if window is None else _unreset(declaration)
         decays = _started(_decays(exponent, affine.base2), None if read.reset is None else chunk[read.reset])
         natural = _walked(exponent, affine.base2)
@@ -232,18 +236,20 @@ def derive_scan(declaration: Scan, *, saturation: program.Saturation,
                                       affine.values_read, apart, affine.across is not None, affine.before,
                                       affine.erase is not None)
         corrected = affine.correction is not None
-        form = _form(extents, corrected, saturation)
-        # The form's largest values that read no state, prepared with the chunk's decays and tokens: the
-        # operands of its function, whose state the carry reads (`carry.split`).
-        held = _prepared(form, tokens, decays, issue or _issued)
-        given = (*_flat_decays(decays), *(tokens[name] for name in TOKENS), *held.values())
-        # A split is priced and traced where it is derived (`derive.context`): one derived under another
-        # target, precision, numerics or mesh is none of this one's.
-        key = (derive.context(), affine.base2, corrected, affine.values_read, apart, extents.across,
-               extents.before, extents.erased, *((value.shape, str(value.dtype)) for value in given))
-        split = _cache.holding(splits, key, lambda: _split(
-            declaration, names, chunk, affine, form, tuple(held), given, jax.ShapeDtypeStruct(shape, carried),
-            extents.tokens, saturation), splits_held)
+        if held_scale is not None:
+            split = _unlanded_split(extents, corrected=corrected, base2=affine.base2, scale=held_scale)
+            given, entering = (tokens, decays, entering, _token_factors(exponent, affine.base2)), None
+        else:
+            form = _form(extents, corrected, saturation)
+            # The largest values that read no state: operands of the function the carry reads.
+            held = _prepared(form, tokens, decays, issue or _issued)
+            given = (*_flat_decays(decays), *(tokens[name] for name in TOKENS), *held.values())
+            # A split is priced and traced in its own target, precision, numerics and mesh.
+            key = (derive.context(), affine.base2, corrected, affine.values_read, apart, extents.across,
+                   extents.before, extents.erased, *((value.shape, str(value.dtype)) for value in given))
+            split = _cache.holding(splits, key, lambda: _split(
+                declaration, names, chunk, affine, form, tuple(held), given,
+                jax.ShapeDtypeStruct(shape, carried), extents.tokens, saturation), splits_held)
         across = _walked(tokens["E"], affine.base2) if extents.across else None
         prepared = Prepared((natural, split.prepare(*given, issue=issue or _issued)), split, corrected,
                             entering=entering, values_read=affine.values_read, across=across)
@@ -297,7 +303,8 @@ def _segment_parts(declaration: Scan, names: Sequence[str], affine, chunk: Mappi
     reading the state entering it (`Scan.reads`) at the origin reads the memory the window enters with."""
     if window is None:
         return _token_parts(declaration, names, affine, chunk)
-    return _windowed(_token_parts(_unreset(declaration), names, affine, chunk), window)
+    parts, unlanded = _token_parts(_unreset(declaration), names, affine, chunk)
+    return _windowed(parts, window), unlanded
 
 
 def _unreset(declaration: Scan) -> Scan:
@@ -390,11 +397,15 @@ def _walked_tokens(declaration: Scan, chunk: Mapping) -> tuple[dict, dict]:
     return along, {name: chunk[name] for name in declaration.operands if name not in along}
 
 
-def _token_parts(declaration: Scan, names: Sequence[str], affine, chunk: Mapping) -> tuple:
-    """A chunk's tokens' exponents and the affine map's parts at each (`_at_token`), every token at once."""
+def _token_parts(
+    declaration: Scan, names: Sequence[str], affine, chunk: Mapping,
+) -> tuple[tuple, np.floating | None]:
+    """A chunk's parts and its held subnormal reader scale, if any."""
     along, every = _walked_tokens(declaration, chunk)
-    return _with_reader_scale(
-        affine, jax.vmap(lambda token: _at_token(declaration, names, affine, {**token, **every}))(along))
+    parts = jax.vmap(lambda token: _at_token(declaration, names, affine, {**token, **every}))(along)
+    reader = parts[1 + TOKENS.index("Q")]
+    held = subnormal_reader_scale(affine.reader_scale, jnp.result_type(affine.reader_scale, reader))
+    return (parts if held is not None else _with_reader_scale(affine, parts)), held
 
 
 def _with_reader_scale(affine, parts: tuple) -> tuple:
@@ -455,7 +466,11 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
                    else jnp.where(step[declaration.reset], 0.0, h))
         _, cut = vanished(z, affine.base2)
         h = jnp.where(cut[:, None], 0.0, h)
-        decay = jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],))
+        scale = affine.reader_scale
+        split_read = subnormal_reader_scale(scale, jnp.result_type(scale, q)) is not None
+        decay = (_token_factors(z, affine.base2) if split_read
+                 else jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
+        factors = jax.tree.map(lambda factor: factor[:, None], decay)
         if affine.across is not None:
             # A decay along the values too (two-sided GLA's, `D h E`), at most 1 each.
             h = h * _exp(affine.base2, across)[None, :]
@@ -463,7 +478,7 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
             # A token apart from its group's writes reads the state its group entered, decayed by every token
             # since it: the group's first takes the state as it enters (`h`, its vanishing decay's zero).
             apart = jnp.where(index % group == 0, h, jnp.where(cut[:, None], 0.0, apart))
-            apart = apart * decay[:, None]
+            apart = _scaled(apart, factors)
             entering = _read(apart, q, affine.values_read, affine.reader_scale) + r
         if affine.before:
             # The correction reads the state the token enters, before its decay (RWKV7's erase); its adjoint
@@ -476,21 +491,21 @@ def _replayed(declaration: Scan, names: Sequence[str], affine, chunk: Mapping, h
             correction = jnp.sum(c[:, None] * entered, axis=0)
             erased = (erase if affine.erase is not None else b)[:, None] * (strength * correction)[None, :]
             update = b[:, None] * u[None, :] - erased
-            along, scale = affine.values_read, affine.reader_scale
-            if along:
-                h = h * decay[:, None] + update
+            along = affine.values_read
+            if along or split_read:
+                h = _scaled(h, factors) + update
                 output = _read(h, q, along, scale) + r
             else:
-                output = _read(h, q * decay, along, scale) + _read(update, q, along, scale) + r
-                h = h * decay[:, None] + update
+                output = _read(h, _scaled(q, decay), along, scale) + _read(update, q, along, scale) + r
+                h = _scaled(h, factors) + update
         elif not affine.per_key:
             correction = jnp.sum(c[:, None] * h, axis=0)
-            transitioned = (h - b[:, None] * (strength * correction)[None, :]) * decay[:, None]
+            transitioned = _scaled(h - b[:, None] * (strength * correction)[None, :], factors)
             h = transitioned + b[:, None] * u[None, :]
             output = (_read(transitioned, q, affine.values_read, affine.reader_scale)
                       + _read((b, u), q, affine.values_read, affine.reader_scale) + r)
         else:
-            decayed = h * decay[:, None]
+            decayed = _scaled(h, factors)
             correction = jnp.sum(c[:, None] * decayed, axis=0)
             h = decayed + b[:, None] * (u - strength * correction)[None, :]
             output = _read(h, q, affine.values_read, affine.reader_scale) + r
@@ -604,17 +619,20 @@ def _read_entering(declaration: Scan, chunk: Mapping, tokens: dict) -> tuple[dic
     return {**tokens, "Q": following, "R": jnp.zeros_like(tokens["R"])}, (readers[0], tokens["R"])
 
 
-def _entered(outputs, entering: tuple, values_read: bool, h):
+def _entered(outputs, entering: tuple, values_read: bool, h, *, scale: float | np.floating = 1.0):
     """A chunk's outputs whose tokens read the state entering them (`_read_entering`, its `entering`): the
     forms' outputs each the next token's, the first token's read of the state `h` entering the chunk before
     them, and every token's part free of the state added."""
     reader, free = entering
-    first = _read(h, reader, values_read, 1.0)
+    first = _read(h, reader, values_read, scale)
     return jnp.concatenate([first[None].astype(outputs.dtype), outputs[:-1]]) + free
 
 
-def _read(h, reader, values_read: bool, scale: float | np.floating):
+def _read(h, reader, values_read: bool, scale: float | np.floating, *, row_sum: bool = False):
     """A scaled read along the state's keys or values, its rank-one part contracted before it is formed."""
+    # The coupled token's ordinary read is a sum of elementwise products, not a dot.
+    if row_sum and subnormal_reader_scale(scale, jnp.result_type(scale, reader)) is None:
+        return jnp.sum((scale * reader)[:, None] * h, axis=0)
     dtype = np.asarray(scale).dtype if isinstance(scale, np.floating) else None
     if isinstance(h, tuple):
         left, right = h
@@ -646,10 +664,10 @@ def _merged(a, b, carried, issue: Callable) -> Walk:
     its own, each touched by it alone)."""
     if not (isinstance(a, Walk) and isinstance(b, Walk)):
         raise Refused("a merge of walks init did not start from their operands' shapes")
-    entered = a.h if b.across is None else _scaled_exp(a.h, b.across[None, :])
+    entered = a.h if b.across is None else scaled_exp(a.h, b.across[None, :])
     if b.transfer is None:
-        h = _scaled_exp(entered, b.decay[:, None]) + b.h
-        transfer = None if a.transfer is None else _scaled_exp(a.transfer, b.decay[:, None])
+        h = scaled_exp(entered, b.decay[:, None]) + b.h
+        transfer = None if a.transfer is None else scaled_exp(a.transfer, b.decay[:, None])
     else:
         h = issue("transfer_apply", b.transfer, entered) + b.h
         transfer = (issue("transfer_decay", accurate_exp(a.decay), b.transfer) if a.transfer is None
@@ -692,10 +710,11 @@ def _form(extents: linear_scan.Extents, corrected: bool,
     """The chunk's form at its extents, derived by the identities of affine scans within `saturation`'s limits
     and extracted by the
     work-span model under XLA's schedule (`linear_scan.derive`) on the target the trace compiles for, which
-    prices the forms (`cost.target`, `cost.product_work`): a derivation under one target is no other's. Its
+    prices the forms (`cost.pricing_key`, `cost.product_work`): different prices require a new derivation. Its
     products are priced at the precision they run at (`_portable`'s, IEEE float32 whatever the configured
     one), so the configured precision is no fact of the form."""
-    return _derived_form(extents, corrected, cost.target(), ALGEBRA.value.checked, saturation)
+    return _derived_form(extents, corrected, cost.pricing_key(cost.target()), ALGEBRA.value.checked,
+                         saturation)
 
 
 @functools.cache
@@ -741,12 +760,30 @@ def _looped_split(form: linear_scan.Form, held: tuple, values_read: bool, base2:
     from the state entering the chunk. Its chunk function unrolled was a chain of every token's step, which
     the split's e-graph saturated and extracted whole: a 256-token chunk's 6,917 equations, 20 minutes, and
     egglog's extraction past Python's stack (row 7201)."""
+    return _direct_split(lambda prepared, h: _chunk(form, held, values_read, base2, h, *prepared))
+
+
+def _unlanded_split(extents: linear_scan.Extents, *, corrected: bool, base2: bool,
+                    scale: float | np.floating) -> carry.Split:
+    """Keep a subnormal reader scale in each read, not in the prepared query vector."""
+    def run(prepared, prepared_state):
+        tokens, decays, entering, steps = prepared
+        across = _exp(base2, tokens["E"]) if extents.across else None
+        out, h = _looped(tokens, decays, prepared_state, tokens["U"], corrected=corrected,
+                         values_read=extents.values_read, apart=extents.apart, across=across,
+                         before=extents.before, erased=extents.erased, reader_scale=scale, token_decays=steps)
+        if entering is not None:
+            out = _entered(out, entering, extents.values_read, prepared_state, scale=scale)
+        return out, h
+
+    return _direct_split(run)
+
+
+def _direct_split(ran: Callable) -> carry.Split:
+    """A token loop reads its operands and entering state without a derived carry split."""
     def prepare(*given, issue=None):
         del issue
         return given
-
-    def ran(prepared: tuple, h):
-        return _chunk(form, held, values_read, base2, h, *prepared)
 
     def carried(prepared: tuple, h, issue=None) -> tuple:
         del issue
@@ -859,7 +896,6 @@ def _evaluated(node, tokens: Mapping, decays: _Decays, h, known: dict, issue: Ca
     `base2`; `linear_scan.Chunk.across_prefix`), and its token loop's each token's own. Its token loop's
     corrections read the state a token enters where `before` (`linear_scan.Parts.before`)."""
     issue = issue or _issued
-    from egglog import get_callable_args
 
     Chunk = linear_scan.Chunk
     named = terms.key(node)
@@ -870,55 +906,55 @@ def _evaluated(node, tokens: Mapping, decays: _Decays, h, known: dict, issue: Ca
         return _evaluated(child, tokens, decays, h, known, issue, values_read=values_read, apart=apart,
                           base2=base2, across=across, before=before, erased=erased)
 
-    if (args := get_callable_args(node, Chunk.token)) is not None:
+    if (args := terms.args_of(node, Chunk.token)) is not None:
         value = tokens[terms.text(args[0])]
-    elif get_callable_args(node, Chunk.entering) is not None:
+    elif terms.args_of(node, Chunk.entering) is not None:
         value = h
-    elif (args := get_callable_args(node, Chunk.decay)) is not None:
+    elif (args := terms.args_of(node, Chunk.decay)) is not None:
         value = getattr(decays, terms.text(args[0]))
-    elif get_callable_args(node, Chunk.across_prefix) is not None:
+    elif terms.args_of(node, Chunk.across_prefix) is not None:
         value = _decays(tokens["E"], base2)
-    elif (args := get_callable_args(node, Chunk.across)) is not None:
+    elif (args := terms.args_of(node, Chunk.across)) is not None:
         value = getattr(of(args[1]), terms.text(args[0]))
-    elif (args := get_callable_args(node, Chunk.loop)) is not None:
+    elif (args := terms.args_of(node, Chunk.loop)) is not None:
         value = _looped(tokens, decays, h, of(args[0]), corrected=True, values_read=values_read, apart=apart,
                         before=before, erased=erased)
-    elif (args := get_callable_args(node, Chunk.plain)) is not None:
+    elif (args := terms.args_of(node, Chunk.plain)) is not None:
         value = _looped(tokens, decays, h, of(args[0]), corrected=False, values_read=values_read,
                         apart=apart, across=_exp(base2, tokens["E"]) if across else None)
-    elif (args := get_callable_args(node, Chunk.pair)) is not None:
+    elif (args := terms.args_of(node, Chunk.pair)) is not None:
         value = (of(args[0]), of(args[1]))
-    elif (args := get_callable_args(node, Chunk.outputs)) is not None:
+    elif (args := terms.args_of(node, Chunk.outputs)) is not None:
         value = of(args[0])[0]
-    elif (args := get_callable_args(node, Chunk.state)) is not None:
+    elif (args := terms.args_of(node, Chunk.state)) is not None:
         value = of(args[0])[1]
-    elif (args := get_callable_args(node, Chunk.gram)) is not None:
+    elif (args := terms.args_of(node, Chunk.gram)) is not None:
         # Through decays a token back (`between_before`), a pair factors at the reference's next row.
-        through = get_callable_args(args[3], Chunk.decay)
+        through = terms.args_of(args[3], Chunk.decay)
         value = _paired(of(args[0]), of(args[1]), of(args[3]), issue, _pairing_role(args[0]),
                         apart=terms.integer(args[2]),
                         back=through is not None and terms.text(through[0]) == "between_before")
-    elif (args := get_callable_args(node, Chunk.spread)) is not None:
+    elif (args := terms.args_of(node, Chunk.spread)) is not None:
         value = spread(of(args[0]), of(args[1]), of(args[2]), of(args[3]), issue=issue)
-    elif (args := get_callable_args(node, Chunk.weighed)) is not None:
+    elif (args := terms.args_of(node, Chunk.weighed)) is not None:
         # Each pair's score times the earlier token's values decayed to the reader along them, summed.
         value = _each_decayed(of(args[0]), of(args[1]), of(args[2]))
-    elif (args := get_callable_args(node, Chunk.applied)) is not None:
+    elif (args := terms.args_of(node, Chunk.applied)) is not None:
         value = issue("apply", of(args[1]), of(args[0]).T)
     elif (value := _elementwise(node, of)) is not None:
         pass
-    elif (args := get_callable_args(node, Chunk.matmul)) is not None:
+    elif (args := terms.args_of(node, Chunk.matmul)) is not None:
         # The chunk's scores (a pairing of its tokens through their decays, not the solve's) applied to its
         # tokens' values is its local readout, `readout_local` (`carry.EMIT_ROLES`), as the hand form's.
-        pairing = get_callable_args(args[0], Chunk.gram)
+        pairing = terms.args_of(args[0], Chunk.gram)
         local = pairing is not None and _pairing_role(pairing[0]) == "scores"
         value = issue("readout_local" if local else "apply", of(args[0]), of(args[1]))
-    elif (args := get_callable_args(node, Chunk.written)) is not None:
+    elif (args := terms.args_of(node, Chunk.written)) is not None:
         value = issue("carry", _scaled(of(args[0]), of(args[2])).T, of(args[1]))
-    elif (args := get_callable_args(node, Chunk.doubled)) is not None:
+    elif (args := terms.args_of(node, Chunk.doubled)) is not None:
         # Differentiated by its own rule where Dew's products make it (`_lowered`); a mainloop's are forward.
         value = _lowered(of(args[0])) if issue is _issued else _doubled(of(args[0]), issue)
-    elif (args := get_callable_args(node, Chunk.substituted)) is not None:
+    elif (args := terms.args_of(node, Chunk.substituted)) is not None:
         value = _substituted(of(args[0]), of(args[1]))
     else:
         raise Refused(f"a chunk form's node of no evaluation: {node}")
@@ -929,39 +965,39 @@ def _evaluated(node, tokens: Mapping, decays: _Decays, h, known: dict, issue: Ca
 def _elementwise(node, of: Callable):
     """`node`'s value where it is elementwise in its operands (`of`'s values) or a decay's scaling of them;
     None for any other."""
-    from egglog import get_callable_args
 
     Chunk = linear_scan.Chunk
-    if (args := get_callable_args(node, Chunk.rows)) is not None:
+    if (args := terms.args_of(node, Chunk.rows)) is not None:
         return of(args[1])[:, None] * of(args[0])
-    if (args := get_callable_args(node, Chunk.times)) is not None:
+    if (args := terms.args_of(node, Chunk.times)) is not None:
         # The decay (or the values' decay, `across`) on the right, the value it scales on the left.
-        first_decays = get_callable_args(args[0], Chunk.decay) is not None
+        first_decays = terms.args_of(args[0], Chunk.decay) is not None
         value, decay = (of(args[1]), of(args[0])) if first_decays else (of(args[0]), of(args[1]))
         # A decay across a document's start (`_crossed`) takes its factor out by select before the product,
         # so a memory past the largest read before its reset is no 0 times inf, nor its gradient (row 8560);
         # a live span's that underflows multiplies as the recurrence does, a split decay's factors in turn.
-        if first_decays or get_callable_args(args[1], Chunk.decay) is not None:
+        if first_decays or terms.args_of(args[1], Chunk.decay) is not None:
             value = jnp.where(_crossed(decay.first if isinstance(decay, _Split) else decay), 0.0, value)
         return _scaled(value, decay)
-    if (args := get_callable_args(node, Chunk.plus)) is not None:
+    if (args := terms.args_of(node, Chunk.plus)) is not None:
         return of(args[0]) + of(args[1])
-    if (args := get_callable_args(node, Chunk.minus)) is not None:
+    if (args := terms.args_of(node, Chunk.minus)) is not None:
         return of(args[0]) - of(args[1])
-    if (args := get_callable_args(node, Chunk.decayed)) is not None:
+    if (args := terms.args_of(node, Chunk.decayed)) is not None:
         # A state carried across a document's start taken out by select before its decay, as `times` takes
         # a read's: a memory past the largest before the reset is no 0 times inf.
         whole = of(args[1])
         crossed = _crossed(whole.first if isinstance(whole, _Split) else whole)
         state = jnp.where(crossed[:, None], 0.0, of(args[0]))
         return _scaled(state, jax.tree.map(lambda x: x[:, None], whole))
-    if (args := get_callable_args(node, Chunk.columns)) is not None:
+    if (args := terms.args_of(node, Chunk.columns)) is not None:
         return _scaled(of(args[0]), jax.tree.map(lambda x: x[None, :], of(args[1])))
     return None
 
 
 def _looped(tokens: Mapping, decays: _Decays, h, values, *, corrected: bool, values_read: bool = False,
-            apart: int = 0, across=None, before: bool = False, erased: bool = False):
+            apart: int = 0, across=None, before: bool = False, erased: bool = False,
+            reader_scale: float | np.floating | None = None, token_decays: _Split | None = None):
     """The token loop over the chunk, a scan of one token's step (its decay `exp(z_t)` the pair of it and the
     token before, `between[t, t - 1]`, the first's `entering[0]`): its outputs, a row a token, and the state
     it leaves, each token's read apart from its group's writes where `apart` (`Scan.group`), its corrections
@@ -971,12 +1007,16 @@ def _looped(tokens: Mapping, decays: _Decays, h, values, *, corrected: bool, val
     B, s, C, Q, R = (tokens[name] for name in ("B", "s", "C", "Q", "R"))
     A = tokens["A"] if erased else B
     count = B.shape[0]
-    between = decays.between[jnp.arange(1, count), jnp.arange(count - 1)]
-    stepped = jnp.concatenate([_scaled(1.0, jax.tree.map(lambda x: x[:1], decays.entering)), between])
-    # A decay along the values too (`across`, each token's own gates `[C, V]`).
-    valued = jnp.ones((count, values.shape[-1]), stepped.dtype) if across is None else across
-    # The state carried in the type its update's parts widen it to (`_carry_type`, the replay's).
-    h = h.astype(_carry_type(h, stepped, B, values, s, C, valued, A))
+    if token_decays is None:
+        between = decays.between[jnp.arange(1, count), jnp.arange(count - 1)]
+        first = _scaled(1.0, jax.tree.map(lambda x: x[:1], decays.entering))
+        stepped = jnp.concatenate([first, between])
+    else:
+        stepped = token_decays
+    leading = stepped.first if isinstance(stepped, _Split) else stepped
+    # A decay along the values too (each token's gates [C, V]).
+    valued = jnp.ones((count, values.shape[-1]), leading.dtype) if across is None else across
+    h = h.astype(_carry_type(h, leading, B, values, s, C, valued, A))
     # The decays a token back, cut where a document starts alone (`_decays_value`): what a correction reading
     # the state a token enters reads it through.
     back = jnp.concatenate([_scaled(1.0, jax.tree.map(lambda x: x[:1], decays.entering_before)),
@@ -991,16 +1031,20 @@ def _looped(tokens: Mapping, decays: _Decays, h, values, *, corrected: bool, val
                    if corrected and before else None)
         # A cut key's state selected out before its decay, so a memory past the largest before a document's
         # start is no 0 times inf.
-        h = jnp.where(_crossed(decay)[:, None], 0.0, h)
-        # Apart from its group's writes: the state its group entered, decayed by every token since it.
-        held = decay[:, None] * (jnp.where(index % apart == 0, h, held) if apart else h)
-        h = decay[:, None] * h * along[None, :]
+        leading = decay.first if isinstance(decay, _Split) else decay
+        h = jnp.where(_crossed(leading)[:, None], 0.0, h)
+        factors = jax.tree.map(lambda part: part[:, None], decay)
+        held = _scaled(jnp.where(index % apart == 0, h, held) if apart else h, factors)
+        h = _scaled(h, factors) * along[None, :]
         if corrected:
             h = h - strength * a[:, None] * (_portable(c[None, :], h) if entered is None else entered)
         h = h + b[:, None] * value[None, :]
         read_from = held if apart else h
-        read = (_portable(read_from, q[:, None])[:, 0] if values_read
-                else _portable(q[None, :], read_from)[0])
+        if reader_scale is not None:
+            read = _read(read_from, q, values_read, reader_scale)
+        else:
+            read = (_portable(read_from, q[:, None])[:, 0] if values_read
+                    else _portable(q[None, :], read_from)[0])
         return (h, held, index + 1), read + r
 
     (h, _, _), outputs = lax.scan(step, (h, h, 0), (stepped, B, s, C, Q, R, values, valued, A, back))
@@ -1071,6 +1115,27 @@ def token_terms(parts, token: tuple, states: int = 1) -> tuple[tuple[int, ...], 
     return shape, along
 
 
+def subnormal_reader_scale(scale: float | np.floating, dtype) -> np.floating | None:
+    """The typed scale to hold apart if multiplying it into the reader could flush it."""
+    if jnp.issubdtype(dtype, jnp.floating) and 0 < abs(float(scale)) < float(jnp.finfo(dtype).tiny):
+        return dtype.type(scale)
+    return None
+
+
+def _subnormal_contract(axes: Sequence[str], output: str, operands: tuple, scale, dtype):
+    """Contract operands and a subnormal scale as unlanded factors, not as an underflowed input."""
+    reduced = tuple(dict.fromkeys(tag for used in axes for tag in used if tag not in output))
+    layout = (*output, *reduced)
+    factors = [laid(operand.astype(dtype), used, layout)
+               for used, operand in zip(axes, operands, strict=True)]
+    factors.append(jnp.asarray(np.asarray(scale, dtype)))
+    over = tuple(range(len(output), len(layout)))
+    terms = ((1.0, tuple(("v", i) for i in range(len(factors)))),)
+    form = ratios.Ratio(terms, (), 0, reduced=False, units=windows.Units(), over=over, ieee_products=True)
+    value = ratios.ratio(factors, form)
+    return jnp.squeeze(value, axis=over) if over else value
+
+
 @functools.cache
 def _scaled_contract(subscripts: str, scale: float | np.floating, scale_dtype: np.dtype | None):
     """A multilinear contraction whose transposes apply its scalar before their products. Equal-valued
@@ -1085,6 +1150,9 @@ def _scaled_contract(subscripts: str, scale: float | np.floating, scale_dtype: n
 
     def value(*operands):
         factor = scale if scale_dtype is None else jnp.asarray(scale, dtype=scale_dtype)
+        first = jnp.result_type(factor, operands[0])
+        if subnormal_reader_scale(scale, first) is not None:
+            return _subnormal_contract(axes, output, operands, scale, jnp.result_type(factor, *operands))
         return _portable_einsum(subscripts, factor * operands[0], *operands[1:])
 
     def tangent(primals, tangents):
@@ -1124,9 +1192,8 @@ def _scaled_contract(subscripts: str, scale: float | np.floating, scale_dtype: n
 def _pairing_role(left) -> str:
     """A pairing's products' role (`linear_scan.Chunk.gram`), by its rows: a correction's (the token `C`) a
     system's `gram`, a reader's the chunk's `scores`."""
-    from egglog import get_callable_args
 
-    token = get_callable_args(left, linear_scan.Chunk.token)
+    token = terms.args_of(left, linear_scan.Chunk.token)
     return "gram" if token is not None and terms.text(token[0]) == "C" else "scores"
 
 
@@ -1162,40 +1229,170 @@ def _paired(left, right, between, issue: Callable | None = None, role: str = "sc
     return jnp.where(active, _factored(left, right, between, joined, issue, role, back=back), 0.0)
 
 
+def _pair_sum(factors: tuple[jax.Array, ...]) -> jax.Array:
+    """Contract the leading key axis, keeping the crossed mask as a held last factor."""
+    term = (*(("v", i) for i in range(len(factors) - 1)), ("m", len(factors) - 1))
+    form = ratios.Ratio(((1.0, term),), (), 0, reduced=True, units=windows.Units(), ieee_products=True)
+    return ratios.ratio(list(factors), form)
+
+
+def _tiny_factor(operand, decay, product):
+    def nonzero(value):
+        _, _, exponent, fraction = float_bits.raw_fields(value)
+        return (exponent != 0) | (fraction != 0)
+
+    return (jnp.abs(product) < jnp.finfo(product.dtype).tiny) & nonzero(operand) & nonzero(decay)
+
+
+def _pair_factors(left, right, decay, after):
+    """Contract channels first; a crossed key contributes neither a value nor a tangent."""
+    left, right = (jnp.moveaxis(part, -1, 0) for part in (left, right))
+    first, second = jnp.moveaxis(decay, -1, 0), None if after is None else jnp.moveaxis(after, -1, 0)
+    if second is None:
+        active, factors = ~_crossed(first), (first,)
+    else:
+        factors = (first[..., :, None], second[..., None, :])
+        active = ~(_crossed(factors[0]) | _crossed(factors[1]))
+    # Keep the broadcast axes on the numeric inputs: the ratio's transpose reduces them before landing.
+    return left[..., :, None], right[..., None, :], *factors, active.astype(left.dtype)
+
+
+def _laid_factors(left, right, decay, after):
+    """One group's factors (`_pair_factors`) laid as every group's of a call of several (`_exact_pairs`):
+    its first decay whole `[K, ..., i, j]` and its second `[K, ..., 1, j]`, one where the group's pairs
+    decay by one factor alone (exactly: the sum holds every factor's product until it lands). A value's
+    layout alone: a derivative takes each group's own factors (`_portable_pair_jvp`), whose broadcast axes
+    the ratio's transpose reduces before landing."""
+    left, right, *factors, active = _pair_factors(left, right, decay, after)
+    second = factors[1] if after is not None else jnp.ones_like(right)
+    return left, right, jnp.broadcast_to(factors[0], active.shape), second, active
+
+
+def _exact_pairs(groups: tuple[tuple, ...]) -> tuple[jax.Array, ...]:
+    """Each group's pairs by the portable contraction that holds every factor until the sum lands
+    (`_pair_sum`), several groups' blocks joined along their blocks' axis in one sum: its lowering is most
+    of a portable walk's program (row 14108: 13k to 15k StableHLO ops each, 56k of a GLM-5 tiny walk's 65k
+    in four of them, two a `_factored`)."""
+    if len(groups) == 1:
+        return (_exact_group(*groups[0]),)
+    laid = [_laid_factors(*group) for group in groups]
+    summed = _pair_sum(tuple(jnp.concatenate(parts, axis=-3) for parts in zip(*laid, strict=True)))
+    edges = np.cumsum([factors[-1].shape[-3] for factors in laid])[:-1]
+    return tuple(jnp.split(summed, edges, axis=-3))
+
+
+def _ordinary_pairs(left, right, decay, after) -> tuple[jax.Array, jax.Array]:
+    """One group's pairs by a dot of its decayed factors, and whether a decayed factor flushed
+    (`_tiny_factor`), which the exact sum then decides (`_pair_dispatch`)."""
+    if after is None:
+        decayed = right[..., None, :, :] * decay
+        tiny = jnp.any(_tiny_factor(right[..., None, :, :], decay, decayed))
+        return _portable_einsum("...ik,...ijk->...ij", left, decayed), tiny
+    leading, trailing = left * decay, right * after
+    tiny = jnp.any(_tiny_factor(left, decay, leading)) | jnp.any(_tiny_factor(right, after, trailing))
+    return _portable_einsum("...ik,...jk->...ij", leading, trailing), tiny
+
+
+def _portable_pair_jvp(primals, tangents):
+    """Each group's tangent its own exact sum's at its own factors (`_pair_factors`), whose transpose sums the
+    earlier blocks' row decay's cotangents over the key positions before they land, a group none of whose
+    operands moves a symbolic zero (`generation.symbolic_tangent`): laid with the others' (`_laid_factors`),
+    that row-side decay landed a cotangent a key in fp32 first (two cancelling 2^130 landed as two
+    infinities), and a held group's zero tangent met an infinite factor as NaN (head review of row 14108)."""
+    value = _portable_pairs(*primals)
+    return value, tuple(symbolic_tangent(_exact_group, group, directions, pairs)
+                        for group, directions, pairs in zip(primals, tangents, value, strict=True))
+
+
+def _exact_group(left, right, decay, after):
+    """One group's exact sum at its own factors (`_pair_factors`)."""
+    return _pair_sum(_pair_factors(left, right, decay, after))
+
+
+@custom_vmap
+def _pair_dispatch(*groups):
+    ordinary, flushed = zip(*(_ordinary_pairs(*group) for group in groups), strict=True)
+    # A dot can overflow one channel before another cancels it. Keep the ordinary finite path, but let the
+    # existing scaled sum decide any group's nonfinite result or flushed pre-product, every group's at once.
+    repair = functools.reduce(jnp.logical_or, (tiny | jnp.any(~jnp.isfinite(pairs))
+                                               for pairs, tiny in zip(ordinary, flushed, strict=True)))
+    return lax.cond(repair, lambda: _exact_pairs(groups), lambda: tuple(ordinary))
+
+
+_pair_dispatch.def_vmap(functools.partial(scalar_case_batch, _pair_dispatch))
+
+
+_portable_pairs = contracted("test_a_decayed_pair_holds_its_derivatives")(
+    declared_tangent(Protected(), _pair_dispatch, _portable_pair_jvp, symbolic_zeros=True))
+"""Pairs `sum_k left_ik right_jk decay_ijk` (or `left_ik decay_ik right_jk after_jk` where `after` is
+given) of each of its groups `(left, right, decay, after)`, a tuple of each group's: a dot of the decayed
+factors, or where any group's flushes a decayed factor or ends nonfinite, every group's exact sum in one
+(`_exact_pairs`); each group's tangent its own exact sum's (`_portable_pair_jvp`)."""
+
+
 def _factored(left, right, between, joined, issue: Callable, role: str, *, back: bool = False):
     """A per-key decay's pairs `sum_k left_ik right_jk between_ijk` over sub-chunks of `SUB` rows
     (`recurrence_algebra.SUB`, fla's BC): a pair of an earlier sub-chunk's key `j` and a later one's row `i`
     is the product of the row decayed to the reference `p` before its sub-chunk and the key decayed from it,
-    `(left_i between_ip) (right_j between_pj)`, each factor at most 1 (every exponent at most zero, each span
-    across a vanished token zero, `_decays_value`), a matrix product `issue` makes; a sub-chunk's own pairs
-    elementwise over its keys (at most SUB^2 K a sub-chunk, not C^2 K), by the pairing's own decays
-    (`joined`: `between` less a strict pairing's diagonal). Decays a token `back` (`between_before`, row `i`
-    `between`'s row `i - 1`) factor as `between_back_ip between_back_(p+1)j`, the key's factor read at the
-    reference's next row, its own sub-chunk's first: `between_back_pj` is a token short of `p`, which the
-    pair's whole decay spans (`exp(G_{i-1} - G_p) exp(G_p - G_j)`)."""
+    with a dot unless a factor underflows; then the portable contraction holds all factors until the sum lands
+    (row 12888). A sub-chunk's own pairs are elementwise over its keys (at most SUB^2 K a sub-chunk, not C^2
+    K), by the pairing's own decays (joined less a strict pairing's diagonal). Decays a token back
+    (between_before, row i `between`'s row `i - 1`) factor as `between_back_ip between_back_(p+1)j`, the key's
+    factor read at the reference's next row, its own sub-chunk's first: `between_back_pj` is a token short of
+    `p`, which the pair's whole decay spans (`exp(G_{i-1} - G_p) exp(G_p - G_j)`). The sub-chunks' blocks are
+    taken by static slices (the chunk padded to whole sub-chunks with crossed keys, which pair nothing) and
+    the portable pairs taken in one batched call, the diagonal blocks' and every earlier sub-chunk's, one
+    repair decision and one exact sum: a call a block traced the pairs' arithmetic again for each of a chunk's
+    `S (S + 1) / 2`, 84% of a GLM-5 tiny forward's 85k StableHLO ops (two walks of 36k ops, 71k of them these
+    calls); a call a kind, each exact sum's 13k to 15k ops (row 14108)."""
     from dew.nn.kernels import recurrence_algebra
 
     count = left.shape[0]
     sub = recurrence_algebra.SUB
-    starts = range(0, count, sub)
-    rows = []
-    for first in starts:
-        own = slice(first, min(first + sub, count))
-        blocks = []
-        for start in starts:
-            keys = slice(start, min(start + sub, count))
-            if start > first:
-                blocks.append(jnp.zeros((own.stop - own.start, keys.stop - keys.start),
-                                        at_least_fp32(jnp.result_type(left, right, joined))))
-            elif start == first:
-                blocks.append(_portable_einsum("ik,ijk->ij", left[own],
-                                               right[None, keys] * joined[own, keys]))
-            else:
-                reference = first - 1
-                blocks.append(issue(role, left[own] * between[own, reference],
-                                    (right[keys] * between[reference + back, keys]).T))
-        rows.append(jnp.concatenate(blocks, axis=1))
-    return jnp.concatenate(rows, axis=0)
+    work = at_least_fp32(jnp.result_type(left, right, joined))
+    blocks = -(-count // sub)
+    if pad := blocks * sub - count:
+        left, right = (jnp.pad(x, ((0, pad), (0, 0))) for x in (left, right))
+        between, joined = (jnp.pad(x, ((0, pad), (0, pad), (0, 0)), constant_values=-0.0)
+                           for x in (between, joined))
+    earlier = [(first, start) for first in range(blocks) for start in range(first)]
+
+    def block(x, rows, columns=None):
+        """Sub-chunk `rows`' block of `x` (and `columns`' where given), a static slice: no gather, which a
+        checked `shard_map`'s replay (`forms.leaf`) bound with invariant indices beside varying operands,
+        refused."""
+        cut = x[rows * sub:(rows + 1) * sub]
+        return cut if columns is None else cut[:, columns * sub:(columns + 1) * sub]
+
+    # The diagonal blocks' rows and keys are contiguous: reshaped (a reshape's transpose).
+    own_left, own_right = (x.reshape(blocks, sub, x.shape[-1]) for x in (left, right))
+    decay = jnp.stack([block(joined, first, first) for first in range(blocks)])
+    groups: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]] = [
+        (own_left, own_right, decay, None)]
+    if earlier:
+        rows = jnp.stack([own_left[first] for first, _ in earlier])
+        keys = jnp.stack([own_right[start] for _, start in earlier])
+        # The reference a token before the row's sub-chunk: the row's decay to it, the key's from it (its
+        # next row a token back, `back`).
+        before = jnp.stack([block(between, first)[:, first * sub - 1] for first, _ in earlier])
+        after = jnp.stack([block(between[first * sub - 1 + back], start) for first, start in earlier])
+        groups.append((rows, keys, before, after))
+    if issue is _issued:
+        # The own blocks and the earlier ones in one call: one repair decision and one exact sum (row 14108).
+        diagonal, *off = _portable_pairs(*(tuple(None if x is None else x.astype(work) for x in group)
+                                           for group in groups))
+        off = off[0] if earlier else []
+    else:
+        diagonal = _portable_einsum("...ik,...ijk->...ij", own_left, own_right[:, None] * decay)
+        off = [issue(role, rows[place] * before[place], (keys[place] * after[place]).T)
+               for rows, keys, before, after in groups[1:] if after is not None
+               for place in range(len(earlier))]
+    placed = {pair: place for place, pair in enumerate(earlier)}
+    zeros = jnp.zeros((sub, sub), work)
+    rows = [jnp.concatenate([off[placed[first, start]] if start < first else
+                             diagonal[first] if start == first else zeros for start in range(blocks)], axis=1)
+            for first in range(blocks)]
+    return jnp.concatenate(rows, axis=0)[:count, :count]
 
 
 def spread(readers, values, keys, between, *, weights=None, issue: Callable | None = None):
@@ -1542,6 +1739,20 @@ def _exponents(exponent, floor: float) -> tuple:
     return first, second, exponent - first - second
 
 
+def _token_factors(exponent, base2: bool) -> _Split:
+    live, cut = vanished(exponent, base2)
+    if not base2:
+        return _factors(base2, live, ~cut)
+    # A native exp2 at the least normal can round below it before multiplying the state.
+    # Put back an exact integral power after exponentiating just the fractional remainder.
+    def formed(part):
+        power = jnp.floor(part)
+        return _exp(base2, part - power) * float_bits.exact_power2(power.astype(jnp.int32), part.dtype)
+
+    first, second, rest = map(formed, _exponents(live, jnp.finfo(exponent.dtype).minexp))
+    return _Split(jnp.where(cut, -0.0, first), second, rest)
+
+
 def _factors(base2: bool, exponent, kept) -> _Split:
     """`exp(exponent)` (`exp2` where `base2`) as its factors (`_Split`, `_exponents`) where `kept`, else a
     crossed decay's negative zero (`_crossed`) and ones; each exponent masked before its exponential."""
@@ -1550,12 +1761,308 @@ def _factors(base2: bool, exponent, kept) -> _Split:
     return _Split(jnp.where(kept, first, -0.0), *(jnp.where(kept, factor, 1.0) for factor in rest))
 
 
-def _scaled_exp(value, exponent):
-    """`value` times `exp(exponent)` (natural units, at most 0: a walk's decay), its factors in turn
-    (`_Split`'s, `_exponents`)."""
-    for part in _exponents(exponent, _normal_floor(exponent.dtype, base2=False)):
-        value = value * accurate_exp(part)
+def scaled_exp(value, exponent):
+    """`value` times `exp(exponent)`, `exponent` in natural units and at most 0 (a decay's: a walk's, a
+    span's): the factor applied as three in turn (`_Split`'s, `_exponents`), the first two held at fp32's
+    least normal exponent and the last the rest, each to fp32's rounding (`precision.accurate_exp`), so the
+    product falls monotonically to the value's decayed one and keeps it where that is normal (row 9660: a
+    decay of `e^-120` takes 2^100 to `e^-51`, which one exponential's underflow zeroed); an exponent of -inf
+    zeroes a finite value and keeps a NaN or an infinite one NaN. Its derivatives are declared
+    (`_scaled_exp_tangent`): the value's tangent and cotangent decayed alike, and the exponent's the
+    direction or the cotangent times the decayed value, as the plain formula's."""
+    return _scaled_exp(value, exponent)
+
+
+def _scaled_exp_value(value, exponent):
+    """`scaled_exp`'s value: the factors applied in turn, the exponent split in its own dtype, or in the
+    product's where that is wider (an operand of another dtype, the product's as its arithmetic makes it),
+    widened to it first: a wider value's decay split in a 16-bit exponent's dtype rounded to zero a factor its
+    product keeps (the 2026-11-27 audit's K01)."""
+    exponent = exponent if isinstance(exponent, jax.Array) else jnp.asarray(exponent)
+    held = value if isinstance(value, jax.Array) else jnp.asarray(value)
+    split = exponent.dtype
+    if held.dtype != split:
+        # The product's own type with its first factor as the split makes it (`_by_first`: a TPU's
+        # exponential strong, a weak pair of one dtype keeping it, which `jnp.result_type` reads as the
+        # current default's, a factor its floor promotes), its real lane: the exponent stays real.
+        product = jnp.finfo(jax.eval_shape(_by_first, held, exponent).dtype).dtype
+        if product.itemsize > split.itemsize:
+            # Weak where the exponent is: its factors' type in the product is the parent's.
+            exponent = lax_internal._convert_element_type(exponent, product,
+                                                          weak_type=jax.typeof(exponent).weak_type)
+            split = product
+    for part in _exponents(exponent, _normal_floor(split, base2=False)):
+        value = _by_exp(value, part)
     return value
+
+
+def _by_first(value, exponent):
+    """`value` by the first of `exponent`'s factors split at its own dtype's floor (`_exponents`), as
+    `scaled_exp` applies it: the type its product has (one callable, so its type trace is reused)."""
+    return _by_exp(value, _exponents(exponent, _normal_floor(exponent.dtype, base2=False))[0])
+
+
+def _by_exp(value, exponent):
+    """`value` by `exponent`'s exponential as `scaled_exp`'s factors multiply it: the type their product has
+    (`_scaled_exp_value`'s)."""
+    return value * accurate_exp(exponent)
+
+
+def _scaled_exp_tangent(primals, tangents):
+    """`scaled_exp`'s value and tangent, a linear map of the moving tangents with its transpose declared
+    (`generation.linear_map`): the value's tangent and cotangent decayed by the same factors (the declared
+    function again), and the exponent's the direction or the cotangent times the decayed value
+    (`_times_decayed`), as the plain formula's `value * exp(exponent)` (Main's ruling on row 13750, 11-28:
+    row 5426's envelope, `tests/contract_support.assert_contract`, finite wherever the plain formula is). A
+    value the decay keeps normal holds the product in range (2^127 by 2^127 under `e^-90` or `e^-150`); one
+    it underflows reads zero (1 under `e^-120` by 2^120). The range-exact product of the three, each term
+    decayed as a scaled value's, took a GH200's log-linear bf16 training step 8.6 to 15.3 ms against this
+    form's 4.4 (M-JS-307, 310, 312c, 314b). A symbolic zero tangent moves nothing (an overflowed value's zero
+    tangent times it NaN)."""
+    value, exponent = primals
+    # The declared function again, so a derivative of this one meets this rule, no factor's product.
+    out = _scaled_exp(value, exponent)
+
+    def moved(held, index, direction):
+        value, exponent = held
+        return _scaled_exp(direction, exponent) if index == 0 else _times_decayed(exponent, value, direction)
+
+    def pulled(held, index, cotangent):
+        value, exponent = held
+        return (_summed_to(_scaled_exp(cotangent, exponent), value) if index == 0
+                else _summed_to(_times_decayed(exponent, value, cotangent), exponent))
+
+    return out, _linear_tangent(primals, tangents, out, moved, pulled)
+
+
+def _times_decayed_value(exponent, value, *factors):
+    """`value` decayed by `exp(exponent)` (`scaled_exp`), then times each of `factors` in turn: the decay
+    applied before any factor meets the value, and the product zero where a factor is (an overflowed
+    decayed value times a zero cotangent or direction, `inf * 0`, was NaN: a reset's zero cotangent met
+    an overflowed read's decay, train 1455's review)."""
+    product = functools.reduce(jnp.multiply, factors, _scaled_exp(value, exponent))
+    # A factor storing a zero (`float_bits.stored_zero`, a complex direction's both parts: train 1466's
+    # review).
+    vanishing = functools.reduce(jnp.logical_or, map(float_bits.stored_zero, factors), jnp.zeros((), bool))
+    return jnp.where(vanishing, jnp.zeros_like(product), product)
+
+
+def _times_decayed_tangent(primals, tangents):
+    """`_times_decayed`'s value and tangent: its derivatives, `scaled_exp`'s second ones, which no training
+    step takes, the range-exact product's (`_decayed_terms` of its one term: every order a sum of products
+    decayed and landed once as a scaled value's), so no grouping of two directions and a factor, nor a sum of
+    terms, leaves the range where the whole is in it (a cotangent and a direction of 2^100 met before
+    `e^-60`, `2^200`; a value of 2^100 and a direction of 2^100 before a cotangent of `2^-100`, in either
+    order of differentiation; head reviews)."""
+    exponent, value, *factors = primals
+    out = _times_decayed(exponent, value, *factors)
+    return out, _decayed_terms_linear((tuple(range(1 + len(factors))),), primals, tangents, out)
+
+
+def _linear_tangent(primals, tangents, out, moved, pulled, joined=None):
+    """The tangent of a declared rule whose tangent is a sum of linear maps, one each moving tangent:
+    `moved(primals, index, direction)` the map of tangent `index`, `pulled(primals, index, cotangent)` its
+    transpose (`generation.linear_map`), a symbolic zero tangent none (`out`'s symbolic zero where every
+    tangent is one); `joined(primals, live, directions)`, where given, the maps' sum at once."""
+    from dew.nn.kernels import generation
+
+    live = tuple(index for index, part in enumerate(tangents) if not isinstance(part, SymbolicZero))
+    if not live:
+        return SymbolicZero(jax.typeof(out).to_tangent_aval())
+
+    def applied(held, directions):
+        if joined is not None:
+            return joined(held, live, directions).astype(out.dtype)
+        parts = [moved(held, index, direction) for index, direction in zip(live, directions, strict=True)]
+        return functools.reduce(jnp.add, parts).astype(out.dtype)
+
+    # The map's working dtype, the rule's operands' promoted with fp32: each moving tangent enters the map in
+    # it and its cotangent leaves in it, narrowed once outside, so a batch's or a mesh's sum of a broadcast
+    # operand's cotangent (the map's transpose under `vmap`, a manual axis's) is taken in it: fp32 values
+    # 256 and -255.5 under a shared bf16 exponent summed in bf16 read 0, not 0.5, and float64 values 2^130
+    # and -2^130 + 2^126 summed in fp32 read inf less inf, not 2^126 (train 1398's and a head review).
+    work = jnp.promote_types(jnp.result_type(*primals), jnp.float32)
+    x64 = jax.config.x64_enabled
+
+    def transposed(held, cotangent):
+        # A wide partial sum may have been staged with x64 enabled locally around the forward.
+        with jax.enable_x64() if x64 and not jax.config.x64_enabled else contextlib.nullcontext():
+            return tuple(pulled(held, index, cotangent.astype(work)).astype(work) for index in live)
+
+    moving = tuple(tangents[index].astype(work) for index in live)
+    return generation.linear_map(applied, transposed, primals, moving)
+
+
+def _decayed_terms(terms, exponent, *operands):
+    """A sum of products times exp(exponent), widened before any Explicit partial sum is taken."""
+    dtype = jnp.result_type(exponent, *operands)
+    work = jnp.promote_types(dtype, jnp.float32)
+    # A partial sum can overflow in its storage dtype before the scale rescues it. Take it outside the
+    # nonlinear rule, so JAX also transposes this reshard back to the original operand's cotangent type.
+    inputs = (exponent, *operands)
+    wide = work == jnp.float32 and any(_wide_partial(x) for x in inputs)
+    if wide:
+        with jax.enable_x64():
+            arrays = map(_widened_sum, inputs)
+            found = float_bits.narrowed_float32(_decayed_products(terms, *arrays))
+            return found.astype(dtype)
+    arrays = (sharding.resolved_sum(jnp.asarray(x).astype(work)) for x in inputs)
+    return _decayed_products(terms, *arrays).astype(dtype)
+
+
+def _widened_sum(value):
+    """Keep the partial sum and cast in one linear map, with no partial tag on its result."""
+    if not sharding.holds_sum(value):
+        return float_bits.widened_exactly(value, jnp.float64)
+
+    from dew.nn.kernels import generation
+
+    source = jax.typeof(value)
+
+    def applied(_, moving):
+        with jax.enable_x64():
+            return sharding.resolved_sum(float_bits.widened_exactly(moving, jnp.float64))
+
+    def transposed(_, cotangent):
+        # Take the transpose of the collective with an ordinary FP32 value: the native transpose
+        # restores the dual tag. No shard_map transpose gets a float64 tile outside its x64 context.
+        returned = float_bits.narrowed_float32(cotangent).astype(source.dtype)
+        return jax.linear_transpose(sharding.resolved_sum, source)(returned)[0]
+
+    return generation.linear_map(applied, transposed, (), value, summed_first=True)
+
+
+def _wide_partial(value) -> bool:
+    """A float32 sum can exceed float32 before a following scale lowers it; float64 holds the collective."""
+    aval = jax.typeof(value)
+    if aval.dtype != jnp.float32:
+        return False
+    placed = sharding.explicit_placement(aval)
+    return placed is not None and bool(placed.spec.unreduced)
+
+
+def _decayed_terms_value(terms, exponent, *operands):
+    """The sum over `terms` (each a tuple of indices into `operands`) of its operands' product, times
+    `exp(exponent)` (`exponent` at most 0, every array broadcast together), with one rounding into the
+    format, a scaled value's (`dew.algebra.scaled`): each operand exact as a significand and a power of two,
+    the decay a power of two and the exponential of its remainder (`scaled.base2`), each term's product with
+    the decay formed apart, the terms summed as scaled values (`scaled.add`), landed once. No partial
+    product or sum leaves the format's range where the whole is in it: 2^127 by 2^127 under `e^-90`, 2^120
+    by 1 under `e^-120`, 2^100 by 2^-120 under `e^-25`, a term past the range beside one it cancels. An
+    exponent past the cutoff, -inf or fp32's most negative among them, decays a finite sum to zero (a
+    non-finite one to NaN, no product of the operands formed: 2^127 by 2^127 at -inf is zero). A term one of
+    whose operands is zero is zero, whatever the others (`_times_decayed_value`'s rule at every order)."""
+    used = sorted({index for term in terms for index in term})
+    # The decomposition and the sum stay wide: in fp16 the decay's base-two split doubled -10 and its
+    # two-product splitter (4097) overflowed (train 1398's review of 9b6609de0).
+    work = exponent.dtype
+    exponent, *operands = sharding.placed_alike([exponent, *operands], broadcast=True)
+    form = scaled.format_of(work)
+    # The least power of two the decay holds: beneath it every sum of `terms` in the format (each product
+    # below `2^(n (largest + 1))`, `n` its factors, the sum below the count of them) decays below the
+    # format's least subnormal (`2^-reach`).
+    cutoff = (max(map(len, terms)) * (form.largest + 1) + (len(terms) - 1).bit_length()) + form.reach + 1
+    # A decay past the cutoff (-inf among them) decays every finite sum to zero, detected in natural units
+    # before the base-two conversion, whose head overflowed at fp32's most negative exponent (its remainder
+    # then -inf less -inf, NaN).
+    gone = exponent < -(cutoff + 2) * math.log(2.0)
+    high, low = scaled.base2(jnp.where(gone, 0.0, exponent))
+    whole = jnp.round(high)
+    # The remainder's exponential in [2^-1/2, 2^1/2], its power of two apart.
+    remainder = accurate_exp(((high - whole) + low) * np.asarray(math.log(2.0), work))
+    decay = scaled.normalized(remainder, jnp.clip(whole, -cutoff, 0).astype(jnp.int32), cutoff + 1)
+    parts = {index: scaled.scaled(operands[index]) for index in used}
+    # Each term zero where one of its factors stores a zero (its scaled significand's, read from its bits: a
+    # subnormal a flushing comparison reads as zero is no zero), whatever the others (an overflowed value
+    # times a zero cotangent, `inf * 0`, at any order of `_times_decayed`'s derivatives; train 1455's review).
+    zeros = [functools.reduce(jnp.logical_or, [parts[index].significand == 0 for index in term])
+             for term in terms]
+
+    def product(term, zero) -> scaled.Scaled:
+        formed = functools.reduce(scaled.mul, [parts[index] for index in term], decay)
+        return scaled.Scaled(jnp.where(zero, 0.0, formed.significand), jnp.where(zero, 0, formed.exponent),
+                             formed.reach)
+
+    found = scaled.landed(functools.reduce(scaled.add, map(product, terms, zeros)))
+    # A spent decay's sum NaN where a term no zero annihilates holds a non-finite operand.
+    unbounded = functools.reduce(jnp.logical_or, [
+        functools.reduce(jnp.logical_or, [~jnp.isfinite(operands[index]) for index in term]) & ~zero
+        for term, zero in zip(terms, zeros, strict=True)])
+    return jnp.where(gone, jnp.where(unbounded, np.asarray(np.nan, work), 0), found)
+
+
+def _replaced(terms, operand: int, by: int) -> tuple:
+    """`terms`' derivative by operand `operand`, written with operand `by` (its direction or cotangent):
+    each term holding it once for each place it does, that place `by`."""
+    return tuple((*term[:place], by, *term[place + 1:])
+                 for term in terms for place, index in enumerate(term) if index == operand)
+
+
+def _decayed_terms_tangent(terms, primals, tangents):
+    """`_decayed_products`'s wide value and tangent (`_decayed_terms_linear`)."""
+    out = _decayed_products(terms, *primals)
+    return out, _decayed_terms_linear(terms, primals, tangents, out)
+
+
+def _decayed_terms_linear(terms, primals, tangents, out):
+    """The tangent of a sum of `terms`' products decayed by `exp(exponent)` at `primals`, its value `out`
+    (the caller's, staged once), linear maps of the moving tangents (`_linear_tangent`), each the form again
+    over the operands and the direction or cotangent, so every order meets `_decayed_terms`' rule again and
+    no order forms a partial product or sum: an operand's tangent each term's in its place, and the
+    exponent's beside each term's operands; the tangent's terms joined in one such sum, as the plain
+    product's chain sums them before its last factors, where summed after them one term past fp32's
+    largest overflowed (`2^0.5` times a decayed product of `-3.2e38` where float64's tangent is
+    `-1.6e38`), and over `out`'s shape and placement (`_broadcast_to`): the derived terms alone lost a
+    dimension a term without a moving operand gave (a scalar `c`'s tangent in `(a b + c) e^0` over `a` and
+    `b` of two; a head review)."""
+
+    def derivative(index, by):
+        return tuple((*term, by) for term in terms) if index == 0 else _replaced(terms, index - 1, by)
+
+    # An operand no term holds moves nothing: its derivative's terms none, a zero.
+    def joined(held, live, directions):
+        exponent, *operands = held
+        extra = [*operands, *directions]
+        derived = tuple(term for place, index in enumerate(live)
+                        for term in derivative(index, len(operands) + place))
+        if not derived:
+            return jnp.zeros_like(out)
+        return _broadcast_to(_decayed_terms(derived, exponent, *extra), out)
+
+    def pulled(held, index, cotangent):
+        exponent, *operands = held
+        like = exponent if index == 0 else operands[index - 1]
+        derived = derivative(index, len(operands))
+        if not derived:
+            return jnp.zeros_like(like, dtype=jnp.promote_types(like.dtype, jnp.float32))
+        return _summed_to(_decayed_terms(derived, exponent, *operands, cotangent), like)
+
+    return _linear_tangent(primals, tangents, out, None, pulled, joined)
+
+
+def _broadcast_to(tangent, like):
+    """`tangent` over `like`'s shape, varying over the manual mesh axes `like` varies over
+    (`sharding.varying_like`), and placed as `like` is where an Explicit axis places it: a tangent formed
+    from fewer operands than its primal, `_summed_to`'s dual."""
+    return sharding.placed_like(sharding.varying_like(jnp.broadcast_to(tangent, like.shape), like), like)
+
+
+def _summed_to(cotangent, like):
+    """`cotangent` as `like`'s cotangent, every sum taken wide (`sharding.summed_like`)."""
+    return sharding.summed_like(cotangent, like)
+
+
+_decayed_products = contracted("test_a_decayed_sum_of_products_holds_every_order")(
+    declared_tangent(Protected(), _decayed_terms_value, _decayed_terms_tangent, nondiff_argnums=(0,),
+                     symbolic_zeros=True))
+
+
+_times_decayed = contracted("test_a_decayed_value_times_factors_holds_every_order")(
+    declared_tangent(Protected(), _times_decayed_value, _times_decayed_tangent, symbolic_zeros=True))
+
+
+_scaled_exp = contracted("test_scaled_exp_holds_every_order")(
+    declared_tangent(Protected(), _scaled_exp_value, _scaled_exp_tangent, symbolic_zeros=True))
 
 
 def _decays(exponents, base2: bool) -> _Decays:
@@ -1598,7 +2105,7 @@ def _walked(exponents, base2: bool) -> jax.Array:
 
 def _vanished_walk(dtype) -> float:
     """A walk's vanished decay in natural units: twice its dtype's vanished exponent (`vanishing`), so its
-    factors applied in turn (`_scaled_exp`) are zero, where a walk's decay of `e^-120` (three gates of -40)
+    factors applied in turn (`scaled_exp`) are zero, where a walk's decay of `e^-120` (three gates of -40)
     takes a state of 2^100 to a normal `e^-51`, which a floor at the vanished exponent itself (-105) zeroed
     (row 9660); its last factor at it normal (`e^-36` in fp32), so every decay above it is kept."""
     return 2.0 * vanishing(dtype, base2=False)

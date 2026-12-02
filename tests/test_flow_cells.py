@@ -87,6 +87,54 @@ def test_a_flow_reports_its_counts_once_however_its_cells_nest():
     gpu_flow.REPORTED.clear()
 
 
+def test_a_prepares_flow_counts_the_cells_it_defers_to_its_run(monkeypatch):
+    """In a GPU tier part's prepare a cell with nothing to compile ahead (`Cell.at_run`) is deferred to its
+    run, and the flow's counts say so (`deferred`), so a prepare that ran none of its cells' sites reads as
+    deferred, never as a flow with no cells (2026-12-01: three test_gpu_attention flows read {0, 0, 0})."""
+    import tier_wire
+
+    monkeypatch.setattr(tier_wire, "preparing", lambda: True)
+    monkeypatch.setattr(tier_wire, "past_cap", lambda: False)
+    gpu_flow.REPORTED.clear()
+    run_cells([Cell("ahead", lambda: None), Cell("at its run", lambda: None, at_run="no check-1 site")])
+    keys = ("passed", "failed", "skipped", "deferred")
+    counted = [{key: run[key] for key in keys} for run in gpu_flow.REPORTED]
+    assert counted == [{"passed": 1, "failed": 0, "skipped": 0, "deferred": 1}]
+    gpu_flow.REPORTED.clear()
+
+
+def test_a_cell_compiling_at_its_run_names_its_arms_compiled_at_run_not_unprepared(tmp_path, monkeypatch):
+    """In a GPU tier part's run, a cell its prepare passed by (`Cell.at_run`: a derivative contract's, which
+    runs its programs at every order) reaches arms its prepare never compiled: each is named compiled at run
+    on its GPU as its prepare declared (`truths_ahead.AT_RUN`), and none unprepared;
+    the same arm in a cell its prepare should have reached is named unprepared (row 14626: the fused router's
+    contract cells, at_run, named the router matrix unprepared at main 1ff3268c8)."""
+    import json
+
+    import numpy as np
+    import tier_wire
+    from reference_error import ahead_arm
+    from truths_ahead import AT_RUN, UNPREPARED, compiled_truths
+
+    monkeypatch.setattr(tier_wire, "preparing", lambda: False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_flow_cells.py::test_flow (call)")
+
+    def doubled(x):
+        return x * 2
+
+    def reached(label: str):
+        np.testing.assert_array_equal(ahead_arm(doubled, label)(np.ones(3, np.float32)), np.full(3, 2.0))
+
+    records = {}
+    for at_run, store in (("no check-1 site", tmp_path / "at-run"), (None, tmp_path / "ahead")):
+        with compiled_truths(store, prepare=False, stamp="run"):
+            run_cells([Cell("a cell", lambda: reached("an arm"), at_run=at_run)])
+        records[at_run] = {name: json.loads((store / name).read_text())["reasons"]
+                           for name in (AT_RUN, UNPREPARED) if (store / name).is_file()}
+    assert [(name, len(reasons)) for name, reasons in records["no check-1 site"].items()] == [(AT_RUN, 1)]
+    assert [(name, len(reasons)) for name, reasons in records[None].items()] == [(UNPREPARED, 1)]
+
+
 def test_a_cell_failing_by_pytests_own_failures_ends_no_flow_and_is_counted():
     """A cell's `pytest.fail`, and a `pytest.raises` that saw nothing, are its failures (they derive from
     BaseException): each is kept and raised with the rest, the cells after it still run, and the flow's
@@ -157,6 +205,31 @@ def test_a_mosaic_cell_runs_only_where_the_device_lowers_its_generations_copies(
     assert skipped == ["mosaic sm80"]
 
 
+def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lower(tmp_path, monkeypatch):
+    """The actual retained 32×32 sm80 cell, not a surrogate: its GPU-only fault stays in the covering,
+    its A100 prepare can enter the check, and Hopper never asks to compile that instruction-family pin."""
+    import dataclasses
+
+    import test_gpu_attention
+    import tier_wire
+
+    from dew.nn.kernels import generation
+
+    cells = gpu_flow.covering(test_gpu_attention.mosaic_cells())
+    [fused] = [cell for cell in cells if getattr(cell.run, "func", None) is
+               test_gpu_attention._mma_sync_fused_32x32_backward_is_on_par_on_an_a100]
+    reached = []
+    cell = dataclasses.replace(fused, run=lambda: reached.append(generation.device_generation()))
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "a100", gpu="sm80")))
+    with generation.assumed("sm80"):
+        run_cells([cell])
+    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "hopper", gpu="sm90")))
+    with generation.assumed("sm90"), pytest.raises(pytest.skip.Exception):
+        run_cells([cell])
+    assert reached == ["sm80"]
+
+
 def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fault():
     """A class's covering (`gpu_flow.covering`) keeps each cell named for a GPU-only fault, and of the rest
     the fewest whose native axes hold every value and every pair of values the class's cells hold, each
@@ -179,6 +252,101 @@ def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fau
     mine = [cell for cell in cells if cell.generation is None]
     held = set().union(*(gpu_flow.held(cell.native) for cell in mine if cell.label in kept))
     assert held >= set().union(*(gpu_flow.held(cell.native) for cell in mine))
+
+
+def test_the_recurrence_decode_cells_covering_keeps_both_its_idle_row_checks():
+    """The recurrence's decode cells (tests/test_gpu_recurrence.py `decode_cells`): an idle row's exact bits,
+    run-only, and the drawing rows' check 1 beside it, prepared, each kept by the GPU's covering
+    (`gpu_flow.covering`), neither dropped as the other's tie (row 13548, review of 936188b63)."""
+    import test_gpu_recurrence
+
+    kept = {cell.label for cell in gpu_flow.covering(test_gpu_recurrence.decode_cells())}
+    assert {"the decode kernel leaves an idle row alone",
+            "the decode kernel's drawing rows step beside idle ones as with none"} <= kept
+
+
+def test_port_training_draws_jit_init_without_leaking_buffers_and_split_families():
+    """`test_gpu_recurrence._port_draw` traces under `_first_draws` without `ConcreteDraws`, retains zero
+    cyclic-ref JAX buffers across seeds when Python GC is disabled (eager `layer.init` leaked ~291 MiB/seed
+    into GC, OOMing A100's 6.98 GiB lane on KDA, row 14212), and `FAMILIES` splits GDN, KDA, fla-port, and
+    decode while preserving `gpu_flow.covering`'s exact cell set."""
+    import gc
+    import warnings
+
+    import jax
+    import test_gpu_recurrence
+    from arm_store import ConcreteDraws, _first_draws
+
+    for make in (test_gpu_recurrence.gated_delta_net, test_gpu_recurrence.kimi_delta_attention):
+        draw = test_gpu_recurrence._port_draw(make())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ConcreteDraws)
+            firsts = _first_draws(draw, [0, 1], make.__name__)
+        assert not [w for w in caught if issubclass(w.category, ConcreteDraws)], caught
+        assert len(firsts) == 1
+        del firsts
+        gc.collect()
+        baseline = len(jax.live_arrays())
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for seed in (0, 1):
+                drawn = draw(seed)
+                jax.block_until_ready(drawn)
+                del drawn
+            retained = len(jax.live_arrays()) - baseline
+        finally:
+            if was_enabled:
+                gc.enable()
+            gc.collect()
+        assert retained == 0, f"{make.__name__} retained {retained} JAX arrays without GC"
+
+    split_names = ("port training: gdn", "port training: kda", "port against fla", "decode")
+    assert all(name in test_gpu_recurrence.FAMILIES for name in split_names)
+    split_kept = set().union(*(
+        {cell.label for cell in gpu_flow.covering(test_gpu_recurrence.FAMILIES[name]())}
+        for name in split_names
+    ))
+    combined_kept = {cell.label for cell in gpu_flow.covering([*test_gpu_recurrence.port_training_cells(),
+                                                               *test_gpu_recurrence.decode_cells()])}
+    assert split_kept == combined_kept
+
+
+def test_the_model_widths_recurrence_cells_programs_fit_a_part_of_an_a100(tmp_path, monkeypatch):
+    """The gated delta net's GPU cell at Qwen3.5-27B's widths (tests/recurrence_matrix.py's
+    `a_gated_delta_nets_training_step_at_a_models_widths_is_on_par`) prepared as an A100 part prepares it
+    (`truths_ahead.prepared` on a compile-only sm80 node, its unit's needs filed, `tier_wire.unit_needs`): its
+    float64 truth's program and its terms' program each within a lane of a 40 GB A100's tier (7.1 GiB) by
+    their filed admissions, which named them (row 13580: at two rows over 1,024 tokens its terms' program
+    asked 40.37 GiB and its truth's 38.9, past the whole device, and left test_gpu_recurrence
+    unschedulable)."""
+    import json
+
+    import model_flows
+    import recurrence_matrix
+    import tier_wire
+    from truths_ahead import prepared
+
+    monkeypatch.setenv(model_flows.TOPOLOGY, str(node_topology(tmp_path / "topology.bin")))
+    monkeypatch.setenv(tier_wire.UNIT, "a part")
+    monkeypatch.setenv(tier_wire.TRUTHS, str(tmp_path))
+    # A prepare's flag set for the prepare alone: left set, the suite reads this test's failed assertions
+    # below as a prepare's and reports them skipped (tests/conftest.py's report hook; train 1355's review).
+    with monkeypatch.context() as preparing:
+        preparing.setenv(tier_wire.PREPARE, "1")
+        # No cap inherited (a time, a working set): one the environment set defers the site before its
+        # admissions are filed, which this witness does not measure (a review of 60968bbfb).
+        preparing.delenv(tier_wire.PREPARE_BY, raising=False)
+        preparing.delenv(tier_wire.PREPARE_HOLDS, raising=False)
+        with prepared(tmp_path / "sites", stamp="a", target=model_flows.node_target()):
+            recurrence_matrix.a_gated_delta_nets_training_step_at_a_models_widths_is_on_par("sm80")
+    assert not tier_wire.preparing()
+    filed = json.loads(tier_wire.needs_file(tmp_path, "a part").read_text())["programs"]
+    asked = {program.get("label"): program["resident"] + program["beside"] + program["temporaries"]
+             for program in filed}
+    kinds = {kind for label in asked for kind in ("truth", "terms") if kind in str(label)}
+    assert kinds == {"truth", "terms"}, asked
+    assert max(asked.values()) <= 6 * 2 ** 30, asked
 
 
 def test_a_matrix_case_pinned_to_the_nodes_generation_runs_in_its_prepare(tmp_path, monkeypatch):
@@ -230,6 +398,24 @@ def test_a_cell_that_computes_in_a_parts_prepare_is_deferred_to_its_run(tmp_path
     with pytest.raises(CellsFailed) as raised:
         run_cells(flow)
     assert raised.value.labels == ["computes"]
+
+
+def test_two_cells_preparing_one_site_label_fail_the_prepare(tmp_path, monkeypatch):
+    """In a GPU tier part's prepare, a second site of a label another cell's prepare began
+    (`truths_ahead.SiteCollision`) fails its flow there, never deferred to the run, which would read the
+    first site's programs as its own (row 13030: two attention-stability cells of one label, the second's
+    run a MissingTruth); the first cell's prepare passes."""
+    import store_wire
+    import tier_wire
+    from truths_ahead import compiled_truths
+
+    def site():
+        store_wire.COMPILED.get().compile_site("one label", {}, {})
+
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+    with compiled_truths(tmp_path, prepare=True, stamp="a"), pytest.raises(CellsFailed) as raised:
+        run_cells([Cell("first", site), Cell("second", site)])
+    assert raised.value.labels == ["second"]
 
 
 def test_a_cell_past_its_prepares_cap_is_deferred_to_its_run_and_not_run(tmp_path, monkeypatch):
@@ -525,6 +711,48 @@ def test_a_parts_prepare_compiles_a_site_calling_the_host_at_its_run(tmp_path, m
     with prepared(tmp_path / "store", stamp="a", target=node_target()) as store:
         store.compile_site("a site calling the host", {"doubled": (doubled, [shape])}, {})
         assert store.at_run("a site calling the host") is not None
+
+
+@pytest.mark.parametrize(("gpu", "kernel", "causal"),
+                         [("sm90", "cudnn", False), ("sm100", "flash_inference", True)],
+                         ids=["cudnn-traced", "flash-lowered"])
+def test_a_parts_prepare_writes_an_arm_it_cannot_lower_at_run_and_compiles_its_sites_others_ahead(
+        tmp_path, monkeypatch, gpu, kernel, causal):
+    """In a GPU tier part's prepare, a site whose Dew arm calls a kernel the prepare's compile refuses
+    (`selection.Unlowerable`) writes that arm alone to compile at its run and compiles the site's XLA
+    reference ahead: on an H100 node cuDNN's attention, refused as it traces (a cuDNN plan holds to its GPU's
+    model; the refusal aborted the site's every arm, an A100 tier naming its cuDNN cells' arms unprepared,
+    MAINGPU-2b1b88c39), and on a B200 node, a GPU FlashAttention's wheel holds no code for,
+    'flash_inference' undifferentiated, its forward staged and refused as it lowers
+    (`attention.unlowered_launch`; the refusal at lowering aborted the site, head review)."""
+    import jax
+    import jax.numpy as jnp
+    import model_flows
+    import tier_wire
+    from arm_store import _unlowered_arm, armed
+    from contract_support import normal_drawn
+    from generation_support import node_target
+    from reference_error import assert_as_exact
+    from truths_ahead import CompiledTruths, arm_role, prepared
+
+    from dew.nn.attention import scaled_dot_product_attention
+
+    def attend(implementation):
+        return jax.jit(lambda q, k, v: scaled_dot_product_attention(q, k, v, causal=causal,
+                                                                    implementation=implementation))
+
+    draw = normal_drawn(0xC0D, *((1, 128, 2, 64),) * 3, dtype=jnp.bfloat16)
+    dew, xla = attend(kernel), attend("xla")
+    label = f"{kernel} beside XLA"
+    monkeypatch.setenv(model_flows.TOPOLOGY, str(node_topology(tmp_path / "topology.bin", gpu=gpu)))
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+    with prepared(tmp_path / "store", stamp="a", target=node_target()):
+        assert_as_exact(dew, xla, draw, label, seeds=8)
+    store = CompiledTruths(tmp_path / "store", prepare=False, stamp="a")
+    arms = armed(label)
+    assert store.at_run(_unlowered_arm(arms, arm_role("dew", dew, label))) is not None
+    assert store.at_run(_unlowered_arm(arms, arm_role("reference", xla, label))) is None
+    assert store.holds(arms) and store.at_run(arms) is None
 
 
 def test_a_parts_prepare_passes_by_its_cells_placed_on_the_hosts_cpu(tmp_path, monkeypatch):

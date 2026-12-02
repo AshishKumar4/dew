@@ -24,7 +24,7 @@ import ml_dtypes
 import numpy as np
 
 from dew._coordination import read_home, writes_weights
-from dew._files import replacing, write_atomically
+from dew._files import published_counterpart, replacing, write_atomically
 from dew._records import JSON
 from dew.batch import unboxed
 from dew.interop.unread import Stored, Unread
@@ -411,12 +411,44 @@ def write_index(directory: Path, weight_map: Mapping[str, str], total_size: int 
                      json.dumps({"metadata": metadata, "weight_map": dict(weight_map)}, indent=2))
 
 
+def weight_stem(name: str) -> str | None:
+    """The stem of `WEIGHT_STEMS` a directory's entry `name` is a weights file of, as an export writes
+    them (`save_sharded`): a single file, a shard under any token, or their index; None for any other."""
+    for stem in WEIGHT_STEMS:
+        if _replaced(stem).fullmatch(name) or name == f"{stem}.safetensors.index.json":
+            return stem
+    return None
+
+
+def weight_payload(name: str) -> str | None:
+    """The stem of `WEIGHT_STEMS` a directory's entry `name` holds weights of (`_replaced`: its single file
+    or a shard under any token, not its index); None for any other."""
+    return next((stem for stem in WEIGHT_STEMS if _replaced(stem).fullmatch(name)), None)
+
+
+def weight_shard(name: str) -> bool:
+    """Whether a directory's entry `name` is a shard of a stem's weights (`_shards`), under any token, not its
+    single file or its index."""
+    return any(_shards(stem).fullmatch(name) for stem in WEIGHT_STEMS)
+
+
+def first_shard(name: str) -> str | None:
+    """The stem a directory's entry `name` is a shard of, named as a first save names it, under no token
+    (`save_sharded`, as its library names it); None for any other entry."""
+    return next((stem for stem in WEIGHT_STEMS if _shards(stem, tokened=False).fullmatch(name)), None)
+
+
+def _shards(stem: str, *, tokened: bool = True) -> re.Pattern[str]:
+    """A weights stem's shards, named as `save_sharded` (`<stem>-<token>-00001-of-00002`, a replacement's)
+    and transformers' and diffusers' `save_pretrained` (`<stem>-00001-of-00002`) name them; the latter
+    alone where not `tokened`."""
+    token = r"(?:[0-9a-f]{8}-)?" if tokened else ""
+    return re.compile(rf"{re.escape(stem)}-{token}\d{{5}}-of-\d{{5}}\.safetensors")
+
+
 def _replaced(stem: str) -> re.Pattern[str]:
-    """The weight files an export under `stem` replaces: the single file, and shards named as
-    `save_sharded` (`<stem>-<token>-00001-of-00002`) and transformers' and diffusers'
-    `save_pretrained` (`<stem>-00001-of-00002`) name them."""
-    escaped = re.escape(stem)
-    return re.compile(rf"{escaped}\.safetensors|{escaped}-(?:[0-9a-f]{{8}}-)?\d{{5}}-of-\d{{5}}\.safetensors")
+    """The weight files an export under `stem` replaces: the single file, and its shards (`_shards`)."""
+    return re.compile(rf"{re.escape(stem)}\.safetensors|{_shards(stem).pattern}")
 
 
 def save_sharded(
@@ -473,9 +505,17 @@ def save_sharded(
         filename_pattern=stem + "{suffix}.safetensors", max_shard_size=max_shard_size)
     old_index = folder / f"{stem}.safetensors.index.json"
     # An interrupted export may leave both an index and a single file.
-    replaced = {name for name in _listing(folder) if _replaced(stem).fullmatch(name)}
+    listed = _listing(folder)
+    replaced = {name for name in listed if _replaced(stem).fullmatch(name)}
+    # Written into a staging that replaces a tree whole (`dew._files.swapped`), its shards are named apart
+    # from the weights the tree it replaces held there too: a reader holding the earlier index finds its
+    # files gone rather than this export's under their names (train 1411's return).
+    earlier = published_counterpart(folder)
+    # Named apart wherever the folder, or the tree its staging replaces, holds weights of the stem, an index
+    # alone among them: the rule a commit refuses a first save's names by (`releases.refused_entries`).
     token = secrets.token_hex(4)
-    replacing = split.is_sharded and bool(replaced)
+    replacing = split.is_sharded and any(weight_stem(name) == stem for name in (
+        *listed, *(_listing(earlier) if earlier else ())))
     names = {filename: (filename.replace(f"{stem}-", f"{stem}-{token}-", 1) if replacing else filename)
              for filename in split.filename_to_tensors}
     for filename, members in split.filename_to_tensors.items():

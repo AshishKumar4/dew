@@ -10,6 +10,7 @@ sandwich; the model files arrange blocks.
 """
 
 import dataclasses
+import functools
 import inspect
 import math
 from collections.abc import Sequence
@@ -25,10 +26,11 @@ from jax.typing import DTypeLike
 from dew._records import JSON
 from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
-from dew.nn.residuals import Residual
+from dew.nn.residuals import GATHERED_WEIGHTS, Residual, keeps_gathered
 
 from .activations import gelu_exact_torch, gelu_tanh
 from .attention_blocks import NormalAttention, QKNorm
+from .attention_residuals import DepthAttention, ResidualSite, closed, sources, zero_read_eps
 from .blocks import FourierEmbedding, TimeProjection, modulation
 from .conv import Conv
 from .flops import MissingFlopsCount, counted_flops, projection_flops, real_lengths
@@ -432,8 +434,20 @@ class RematLadder(nn.Module):
         return self if restored is None else self.clone(remat=restored)
 
 
+def _kept_with_gathered(policy):
+    """`policy` (None: nothing saved), and each layer's gathered weights beside it where the step traced
+    keeps them (`dew.nn.residuals.keeping_gathered`), read as the remat partitions its block."""
+    gathered = jax.checkpoint_policies.save_only_these_names(GATHERED_WEIGHTS)
+
+    def kept(prim, *args, **params) -> bool:
+        return ((keeps_gathered() and gathered(prim, *args, **params))
+                or (policy is not None and policy(prim, *args, **params)))
+    return kept
+
+
 def remat_block(block_cls, enabled: RematChoice, policy: str | None = 'dots'):
-    """Optionally rematerialize a block class under `saved_through_remat`.
+    """Optionally rematerialize a block class under `saved_through_remat`, each layer's gathered weights
+    saved beside it where the step keeps them (`_kept_with_gathered`).
 
     Blocks with complex intermediates (the S5 mixer) pass policy=None, since a
     saved residual goes through jax.lax.reduce_precision, which accepts only
@@ -448,7 +462,7 @@ def remat_block(block_cls, enabled: RematChoice, policy: str | None = 'dots'):
     return nn.remat(
         block_cls,
         static_argnums=tuple(i for i, name in enumerate(names) if name == 'train'),
-        policy=(saved_through_remat if policy == 'dots' else None),
+        policy=_kept_with_gathered(saved_through_remat if policy == 'dots' else None),
     )
 
 
@@ -577,6 +591,16 @@ class ModulatedBlock(nn.Module):
     GELU: tanh-approximate as Meta's DiT uses it, or exact (erf) as the
     ViTs behind I-JEPA and V-JEPA use it. `qkv_bias` is the attention's q,
     k and v projections' bias (its output projection keeps one).
+
+    With `residual_site` the block reads and writes a depth state `[B, S,
+    blocks + 1, D]` (`dew.nn.attention_residuals`) in place of the running
+    residual, its adaLN modulation as it is: the attention's input is the
+    site's depth read, normed and modulated, and under DeepCrossAttention's
+    wiring (`ResidualSite.query_fed`) its keys and values read the state through
+    sites and norms of their own, the feed-forward reading the query's read plus
+    the gated attention output; the block appends its gated attention and
+    feed-forward outputs as one entry. DCA on a DiT is Dew's extension of the
+    paper's decoder and ViT, the same carrier read the same way.
     """
     features: int
     num_heads: int
@@ -597,6 +621,7 @@ class ModulatedBlock(nn.Module):
     bidirectional_ssm: bool = True
     use_2d_fusion: bool = False
     scan_order: str = 'raster'  # needed to un-permute for the 2D fusion conv
+    residual_site: ResidualSite | None = None
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -616,6 +641,13 @@ class ModulatedBlock(nn.Module):
         if self.modulated:
             rows = (real_lengths(lengths) > 0).astype(np.int64)
             count += projection_flops(rows, self.features, 6 * self.features)
+        if (site := self.residual_site) is not None:
+            read = DepthAttention(self.features, rectified=site.rectified, parent=None)
+            reads = 3 if site.query_fed and self.mixer == 'attention' else 1
+            if not site.reads_alone():
+                count += reads * read.depth_flops(lengths, site.attention_sources)
+            if not site.query_fed:
+                count += read.depth_flops(lengths, site.feedforward_sources)
         return count
 
     def setup(self):
@@ -634,6 +666,8 @@ class ModulatedBlock(nn.Module):
         self.norm2 = LayerNorm(
             epsilon=self.norm_epsilon, use_scale=affine, use_bias=affine,
             dtype=self.dtype, name="norm2")
+        if (site := self.residual_site) is not None:
+            self._depth_reads(site, affine)
 
         if self.mixer == 'attention':
             self.attention = NormalAttention(
@@ -669,6 +703,59 @@ class ModulatedBlock(nn.Module):
                             dtype=self.dtype, precision=self.precision)
         self.dropout = Dropout(rate=self.dropout_rate)
 
+    def _depth_reads(self, site: ResidualSite, affine: bool):
+        """The block's depth reads at `site`: its attention's, under DCA's wiring its keys' and values'
+        each with a norm of its own as `norm1` is, else its feed-forward's."""
+        read = functools.partial(DepthAttention, emb_features=self.features,
+                                 # adaLN-Zero's draw gates each block's output to zero: a later read meets it.
+                                 norm_eps=zero_read_eps(self.norm_epsilon, reads_zeros=True),
+                                 normalize_values=site.normalize_values, scaled=site.scaled,
+                                 gained=site.gained, rectified=site.rectified)
+        self.attention_res = read(name='attention_res', sources=site.attention_sources)
+        if site.query_fed and self.mixer == 'attention':
+            self.attention_res_k = read(name='attention_res_k', sources=site.attention_sources)
+            self.attention_res_v = read(name='attention_res_v', sources=site.attention_sources)
+            self.norm1_k, self.norm1_v = (
+                LayerNorm(epsilon=self.norm_epsilon, use_scale=affine, use_bias=affine, dtype=self.dtype,
+                          name=name) for name in ('norm1_k', 'norm1_v'))
+        if not site.query_fed:
+            self.mlp_res = read(name='mlp_res', sources=site.feedforward_sources)
+
+    def _depth_inputs(self, blocks, partial):
+        """The mixer's query, keys' and values' inputs read from the depth state (`residual_site`): each
+        site's read of the finished blocks and the partial; the keys' and values' none but under DCA's
+        wiring, each its own read there. A softmax over the partial alone is the partial, its parameters
+        declared all the same."""
+        site = self.residual_site
+        assert site is not None
+        held = sources(blocks, site.finished, partial)
+
+        def read(reader):
+            if not site.reads_alone():
+                return reader(held)
+            if self.is_initializing():
+                reader(partial[:, :, None])
+            return partial
+
+        query = read(self.attention_res)
+        if not (site.query_fed and self.mixer == 'attention'):
+            return query, None, None
+        return query, read(self.attention_res_k), read(self.attention_res_v)
+
+    def _depth_written(self, blocks, partial, branch, query):
+        """The depth state after the mixer's gated output `branch`, and the feed-forward's input: an opening
+        closes the partial it received (`closed`) and the branch starts the new one, else adds into it; the
+        feed-forward reads the query plus the partial under DCA's wiring, else a read of its own."""
+        site = self.residual_site
+        assert site is not None
+        if site.opens:
+            blocks, partial = closed(blocks, partial, site), branch
+        else:
+            partial = partial + branch
+        finished = site.finished + (site.opens and not site.windowed)
+        read = query + partial if site.query_fed else self.mlp_res(sources(blocks, finished, partial))
+        return blocks, partial, read
+
     def _apply_2d_fusion(self, ssm_output):
         """Un-permute scan-ordered SSM output to a 2D grid, fuse, re-permute back."""
         B, S, F = ssm_output.shape
@@ -700,26 +787,43 @@ class ModulatedBlock(nn.Module):
             # plain pre-norm residual block without branching on the mode
             scale_mlp = shift_mlp = scale_attn = shift_attn = 0.0
             gate_mlp = gate_attn = 1.0
-
+        attended = functools.partial(self._branch, modulation=(scale_attn, shift_attn, gate_attn),
+                                     freqs_cis=freqs_cis, train=train)
+        fed = functools.partial(self._fed, modulation=(scale_mlp, shift_mlp), train=train)
+        if self.residual_site is not None:
+            # A depth state's reads stand in for the stream, its write for the residual's additions.
+            blocks, partial = x[:, :, :-1], x[:, :, -1]
+            query, keys, values = self._depth_inputs(blocks, partial)
+            blocks, partial, read = self._depth_written(blocks, partial, attended(query, keys, values), query)
+            return jnp.concatenate([blocks, (partial + gate_mlp * fed(read))[:, :, None]], axis=2)
         # The token stream sits where the batch does before and after each
         # sublayer, as the decoder's does.
         skip = constrain(x, RESIDUAL)
-        x_modulated = self.norm1(skip) * (1 + scale_attn) + shift_attn
+        skip = constrain(skip + attended(skip, None, None), RESIDUAL)
+        return constrain(skip + gate_mlp * fed(skip), RESIDUAL)
+
+    def _branch(self, query, keys, values, *, modulation, freqs_cis, train: bool):
+        """The mixer's gated output over `query` (and under DCA's wiring `keys` and `values` apart), each
+        normed and modulated by the attention's shift and scale."""
+        scale, shift, gate = modulation
+
+        def modulated(norm, tokens):
+            return norm(tokens) * (1 + scale) + shift
+
         if self.mixer == 'attention':
-            mixer_output = self.attention(x_modulated, freqs_cis=freqs_cis)
+            mixer_output = self.attention(
+                modulated(self.norm1, query), context=None if keys is None else modulated(self.norm1_k, keys),
+                values=None if values is None else modulated(self.norm1_v, values), freqs_cis=freqs_cis)
         else:
-            mixer_output = self.ssm(x_modulated)
+            mixer_output = self.ssm(modulated(self.norm1, query))
             if self.use_2d_fusion:
                 mixer_output = self._apply_2d_fusion(mixer_output)
-        mixer_output = self.dropout(mixer_output, deterministic=not train)
+        return gate * self.dropout(mixer_output, deterministic=not train)
 
-        skip = constrain(skip + gate_attn * mixer_output, RESIDUAL)
-
-        x_mlp_modulated = self.norm2(skip) * (1 + scale_mlp) + shift_mlp
-        mlp_output = self.mlp(x_mlp_modulated)
-        mlp_output = self.dropout(mlp_output, deterministic=not train)
-
-        return constrain(skip + gate_mlp * mlp_output, RESIDUAL)
+    def _fed(self, read, *, modulation, train: bool):
+        """The feed-forward's output over `read`, normed and modulated by its own shift and scale."""
+        scale, shift = modulation
+        return self.dropout(self.mlp(self.norm2(read) * (1 + scale) + shift), deterministic=not train)
 
 
 def factorized_walk(tokens: jax.Array, frames: int, head_dim: int, layers) -> jax.Array:

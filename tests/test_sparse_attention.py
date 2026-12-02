@@ -131,6 +131,32 @@ def test_the_template_reads_the_selection_as_the_masked_expanded_reference():
                         'templated selection', seeds=SEEDS['templated selection'])
 
 
+
+def test_an_accurate_sparse_decode_reads_only_its_selected_keys():
+    """A padding slot and a high-valued unselected latent must not enter the accurate softmax."""
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.precision import Numerics
+
+    dtype = jnp.bfloat16
+    query = jnp.zeros((1, 2, 2, 32), dtype)
+    latent = jnp.zeros((1, 3, 32), dtype).at[0, :, 0].set(jnp.asarray([1, 2, 64], dtype))
+    projection = jnp.zeros((32, 2, 1), dtype).at[0].set(1)
+    selected = jnp.asarray([[[1, -1], [0, 1]]], jnp.int32)
+
+    def attend():
+        return sparse_latent_attention(query, query, latent, jnp.zeros_like(latent),
+                                       jnp.zeros((32, 2, 32), dtype), projection, selected, scale=0.125)
+
+    with generation.assumed("sm80"), generation.run_precision(Numerics(forms="accurate")):
+        with generation.routes() as routes:
+            out = attend()
+        assert [r.kernel for r in routes if r.choice == "sparse_attention"] == ["xla"]
+        np.testing.assert_array_equal(np.asarray(out[0, :, :, 0]), [[2, 2], [1.5, 1.5]])
+        with generation.chosen(sparse_attention="template"), pytest.raises(KernelRefused) as refused:
+            attend()
+        assert refused.value.first.code == "form"
+
+
 def test_mixed_dtype_sparse_selection_refuses_template_and_keeps_fp32_range():
     """On a GPU, mixed fp32 queries/rope beside fp16 latents must not select `'template'` (which would narrow
     `2**16` to fp16 inf); it falls back to `'xla'` and stays finite."""
@@ -340,6 +366,21 @@ def test_memory_follows_the_selection_not_the_sequence():
     logits = HEADS * length * length * 4
     assert dense >= logits
     assert selected < logits
+
+
+def test_a_selection_ranks_every_allowed_key_above_every_forbidden_one():
+    """`top_k_selection` takes an allowed key at fp32's least or -inf ahead of every forbidden key, the stable
+    top-k's lower index notwithstanding (row 13536): over scores [least, least, least, 5] with the first two
+    forbidden, its top two are the last key and the third, not the last and an empty slot; and among the
+    allowed by their scores, fp32's least ahead of -inf."""
+    least = np.finfo(np.float32).min
+    for low in (least, -np.inf):
+        scores = jnp.asarray([[[least, least, low, 5.0]]], jnp.float32)
+        keep = jnp.asarray([[[False, False, True, True]]])
+        np.testing.assert_array_equal(np.asarray(top_k_selection(scores, keep, 2))[0, 0], [3, 2])
+    # Among the allowed, their scores' order: fp32's least above -inf, whatever their indices.
+    both = jnp.asarray([[[-np.inf, least]]], jnp.float32)
+    np.testing.assert_array_equal(np.asarray(top_k_selection(both, jnp.ones((1, 1, 2), bool), 1))[0, 0], [1])
 
 
 def test_a_querys_empty_selection_slots_leave_the_next_querys_keys_alone():

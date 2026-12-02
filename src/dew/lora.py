@@ -41,7 +41,7 @@ import json
 import math
 import numbers
 import re
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path as FilePath
@@ -72,7 +72,16 @@ from dew.batch import (
 )
 from dew.interop.safetensors_io import read_file, write_file
 from dew.interop.streaming import WeightLayout
-from dew.nn.backbones.layer_names import Deferred, deferred, group_layers, stored_layers
+from dew.nn.backbones.layer_names import (
+    Deferred,
+    RunCut,
+    cut_runs,
+    deferred,
+    group_layers,
+    stacked_by_stage,
+    stage_count,
+    stored_layers,
+)
 from dew.nn.dense import _contractions, _linear_site, _plain_dense
 from dew.nn.dropout import Dropout
 from dew.nn.flops import (
@@ -83,7 +92,9 @@ from dew.nn.flops import (
     projection_flops,
 )
 from dew.nn.kernels import low_rank, selection
-from dew.nn.precision import accumulated, at_least_fp32, biased, float32_dot_general
+from dew.nn.kernels.options import owned_program
+from dew.nn.precision import EXACT_FLOAT32, accumulated, at_least_fp32, biased, float32_dot_general
+from dew.nn.projections import model_tree, split_held_groups, targeted_groups, unpacked
 from dew.nn.protocols import (
     Adapted,
     Counted,
@@ -101,6 +112,8 @@ from dew.nn.protocols import (
     CountedSpatial,
     CountedTraining,
     CountedVideo,
+    ProjectionGroup,
+    StagedStacks,
 )
 from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, stored_paths
 from dew.quantization import (
@@ -242,14 +255,18 @@ class LoRA:
         from dew.nn.inputs import request_key
 
         _refuse_unadaptable(model)
-        # A draw boxes the parameters its modules declare the axes of; the adapter reads their values.
-        variables = unboxed(variables)
+        # A draw boxes the parameters its modules declare the axes of. The adapter holds the store as the
+        # caller does and binds each layer's own projection off its shapes (`layer_shapes`); an FP8 base
+        # packs its sites' codes from each layer's own kernels (`_fp8_packed`).
+        # A group packed over members trained apart splits, so the adapter's split keeps each as it was.
+        variables = unpacked(model, unboxed(variables), mixed=True)
         if fp8_base is not None:
+            variables = model_tree(model, variables)
             model = fp8_base.joined(model)
         scaling = 2.0 * self.rank if self.alpha is None else float(self.alpha)
         if self.source is not None:
             return self._imported(self.source, model, variables, layouts, scaling, base)
-        source, variables = variables, thaw(variables)
+        source, variables = variables, layer_shapes(model, variables)
         bound = _named(bound_layouts(model, variables, layouts or {}), self.modules)
         targets: dict[Path, Target] = {}
         leaves: dict = {}
@@ -275,7 +292,8 @@ class LoRA:
 
         adapter = LoRA.load(model, variables, _adapter_files(pinned_source(source), self.weight_name),
                             layouts=layouts, base=base)
-        wanted = set(_named(bound_layouts(model, thaw(variables), layouts or {}), self.modules))
+        wanted = set(_named(bound_layouts(model, layer_shapes(model, variables), layouts or {}),
+                            self.modules))
         stated = {"targets": sorted(wanted), "rank": self.rank, "alpha": scaling, "rslora": self.rslora,
                   "dropout": self.dropout}
         targets = adapter.targets.values()
@@ -313,10 +331,11 @@ class LoRA:
         measurement holds the GPU; a run records its result, so a rerun
         reproduces the choice without measuring.
         """
-        bound = _named(bound_layouts(model, thaw(variables), layouts or {}),
+        layered = thaw(model_tree(model, variables))
+        bound = _named(bound_layouts(model, layered, layouts or {}),
                        self.modules if modules is None else tuple(modules))
         sites = tuple("/".join(layout.paths[0][1:-1]) for layout in bound.values())
-        return measured_fp8_sites(thaw(variables), sites, tokens)
+        return measured_fp8_sites(layered, sites, tokens)
 
     @staticmethod
     def load(model: nn.Module, variables: Variables, path: str | FilePath, *,
@@ -332,20 +351,25 @@ class LoRA:
         `apply`'s does.
         """
         _refuse_unadaptable(model)
-        bound = bound_layouts(model, thaw(variables), layouts or {})
+        # Held as the caller holds it, but a group packed over members trained apart, which splits so the
+        # adapter's split keeps each as it was; each layer's projection bound off its shapes (`layer_shapes`).
+        variables = unpacked(model, variables, mixed=True)
+        shapes = layer_shapes(model, variables)
+        bound = bound_layouts(model, shapes, layouts or {})
         path = FilePath(path)
         if (path / PEFT_WEIGHTS).is_file():
             where = str(path / PEFT_CONFIG)
             config = _Config.read(json.loads(FilePath(where).read_text()), where)
             tensors, _ = read_file(path / PEFT_WEIGHTS)
-            return _place(model, bound, variables, _entries(_components(bound), tensors, {"": config},
-                                                            PEFT_PREFIX), base)
+            return _place(model, bound, variables, shapes,
+                          _entries(_components(bound), tensors, {"": config}, PEFT_PREFIX), base)
         file = path if path.is_file() else path / DIFFUSERS_WEIGHTS
         if not file.is_file():
             raise FileNotFoundError(f"{path} holds neither {PEFT_WEIGHTS} nor {DIFFUSERS_WEIGHTS}")
         tensors, metadata = read_file(file)
         configs = _diffusers_configs(tensors, metadata.get(DIFFUSERS_METADATA), str(file))
-        return _place(model, bound, variables, _entries(_components(bound), tensors, configs, ""), base)
+        return _place(model, bound, variables, shapes, _entries(_components(bound), tensors, configs, ""),
+                      base)
 
 
 def _adapter_selection(listed: Collection[str], weight_name: str | None) -> tuple[str, tuple[str, ...]]:
@@ -515,7 +539,9 @@ class Adapter:
         if _record(adapted._dew_lora_bound) != adapter:
             raise ValueError(f"the record's adapter is not the one {adapted.__name__} was adapted with")
         targets, layouts = adapter.bound()
-        whole = thaw(variables)
+        # The checkpoint's layers as its model's own tree holds them, read off its shapes (`layer_shapes`):
+        # each target's kernel and factors at its layer's path, wherever the store keeps them.
+        whole = layer_shapes(unadapted(model), variables, banks=True)
         for name, layout in layouts.items():
             module = layout.paths[0][:-1]
             rank = targets[module].rank
@@ -544,7 +570,10 @@ class Adapter:
         the codes go, since a model under the record would multiply them in the merged
         kernel's place. The result is one `params` collection.
         """
-        variables = decoded_frozen_fp8(thaw(stored_layers(self.model, variables)))
+        # The base model's own tree (`model_tree`), its every group split and every run on its layers, as an
+        # export writes it: a merge writes the whole base anew.
+        variables = decoded_frozen_fp8(thaw(model_tree(unadapted(self.model), variables,
+                                                       planned_from=_bare(variables))))
         merged: dict = {}
         for path, target in self.targets.items():
             node = _node(variables, path)
@@ -562,8 +591,13 @@ class Adapter:
         A pipeline source, whose weights are named under several components, gets the
         Diffusers file with each component's PEFT config in its header.
         """
-        # Its factors by their layers' names, a banked store's rows read home as they are written.
-        variables = thaw(stored_layers(self.model, variables, banks=True))
+        # Its factors by their layers' names, a banked store's rows and a stage-stacked one's read home as
+        # they are written (the base's never), each factor sized by its layer's projection's shape
+        # (`layer_shapes`).
+        base = unadapted(self.model)
+        shapes = layer_shapes(base, variables, banks=True)
+        variables = thaw(stored_layers(base, variables, banks=True, lazily=True,
+                                       planned_from=_bare(variables)))
         components = _components(self.layouts)
         names = {layout.paths[0][:-1]: name for name, layout in self.layouts.items()
                  if layout.paths[0][-1] == "kernel"}
@@ -574,7 +608,7 @@ class Adapter:
             if name is None:
                 raise ValueError(f"{'/'.join(module)} is not a projection this adapter bound")
             component, relative = _component(components, name)
-            factors = _factors(name, self.layouts[name], variables, target.rank)
+            factors = _factors(name, self.layouts[name], shapes, target.rank)
             for factor in (factors.a, factors.b):
                 tensors[factor.name] = factor.export(variables)
             named.setdefault(component, {})[relative] = target
@@ -658,7 +692,8 @@ class AdapterSet:
             if held.keys() != kept.keys() or not all(_same(held[path], kept[path]) for path in kept):
                 raise ValueError(f"adapter {name!r} is bound over other weights than {names[0]!r}'s, and an "
                                  f"adapter set runs every adapter over one base's")
-        weights = unboxed(thaw(first.variables))
+        # Each target's kernel's shape, the base read as its adapters hold it, the one store they share.
+        weights = layer_shapes(base, unboxed(thaw(first.variables)))
         factors = {name: leaves_by_path(adapter.variables["params"]) for name, adapter in adapters.items()}
         paths = sorted({path for adapter in adapters.values() for path in adapter.targets})
         stacked, scales, targets = {}, {}, {}
@@ -752,7 +787,7 @@ def _updated(kernel: jax.Array, a: jax.Array, b: jax.Array, scale: float) -> jax
     """`kernel` plus `scale` times the factors' product, summed in at least fp32 at full precision
     and stored in the kernel's dtype, as PEFT's `merge_and_unload` does."""
     dtype = at_least_fp32(kernel.dtype)
-    delta = accumulated(functools.partial(jnp.tensordot, axes=1, precision=jax.lax.Precision.HIGHEST),
+    delta = accumulated(functools.partial(jnp.tensordot, axes=1, precision=EXACT_FLOAT32),
                         a.astype(dtype), b.astype(dtype))
     return (kernel.astype(dtype) + scale * delta).astype(kernel.dtype)
 
@@ -1127,6 +1162,116 @@ def _fp8_packed(model: nn.Module, variables: Variables) -> dict:
     return {**variables, FROZEN: frozen, QUANTIZATION: overlay(variables.get(QUANTIZATION, {}), packed)}
 
 
+_PLANNING: contextvars.ContextVar[frozenset[_View]] = contextvars.ContextVar("lora_planning",
+                                                                          default=frozenset())
+"""The views whose plan the calling context is making (`_View.plan`): each thread and task its own, so a
+view's discovery of its adapted stack's runs, which calls the adapted model again, reads the store as it is
+there and nowhere else."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Plan:
+    """How an adapted call reads its store (`_View`): the runs it cuts onto their layers (`cuts`) and the
+    packed groups it splits (`splits`), each at its place in the store."""
+    cuts: tuple[RunCut, ...]
+    splits: tuple[ProjectionGroup, ...]
+
+
+class _View:
+    """How an adapter's model reads the store it holds as its caller holds it (a loaded task's: its groups
+    packed, its runs stacked by stage where its decoder scans) in each call: each run the adapted stack
+    runs apart from the store's (a layer adapted otherwise than the rest of its run, `scanned_like`) cut
+    onto its layers (`layer_names.cut_runs`), and each packed group a target names a member of split into
+    its members where the store holds it (`projections.targeted_groups`), both as slices of the store the
+    call holds while it runs and keeps none of after, every other run and group read as the model reads its
+    own store. The plan is read off the store's shapes once a layout (`_Plan`), and the slices taken by one
+    program (`owned_program`), inlined into a traced call's, of its own outside one, or where they lie
+    where the host holds leaves of the store."""
+
+    def __init__(self, model: nn.Module, branch: _Branch, targeted: frozenset[Path]) -> None:
+        self.model, self.branch, self.targeted = model, branch, targeted
+        # Complete plans alone, each immutable, appended once made: a call that finds none makes its own.
+        self.plans: dict[Hashable, list[tuple[nn.Module, _Plan]]] = {}
+        self.program = owned_program(self._read, static_argnames=("plan",))
+
+    def __call__(self, adapted: nn.Module, variables: Variables) -> Variables:
+        if self in _PLANNING.get():
+            # The adapted stack read off the store's own layout while this call makes its plan (`_cuts`),
+            # this call's context's alone: a call another thread makes reads its own plan.
+            return variables
+        plan = self.plan(adapted, variables)
+        if not (plan.cuts or plan.splits):
+            return variables
+        leaves = jax.tree.leaves(variables)
+        if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in leaves):
+            return jax.eval_shape(functools.partial(self._read, plan=plan), variables)
+        if not all(isinstance(leaf, jax.Array) for leaf in leaves):
+            # A store some of whose leaves the host holds (`dew.inference.banks`) is read where they lie.
+            return self._read(variables, plan)
+        return self.program(variables, plan=plan)
+
+    def _read(self, variables: Variables, plan: _Plan) -> Variables:
+        return split_held_groups(cut_runs(variables, plan.cuts), plan.splits)
+
+    def plan(self, adapted: nn.Module, variables: Variables) -> _Plan:
+        """The plan of `adapted`'s call over a store of `variables`' layout, read once a layout and model."""
+        shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), variables)
+        layout = (jax.tree.structure(shapes),
+                  tuple((leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(shapes)))
+        held = self.plans.setdefault(layout, [])
+        known = next((plan for model, plan in tuple(held) if model == adapted), None)
+        if known is None:
+            token = _PLANNING.set(_PLANNING.get() | {self})
+            try:
+                cuts = self._cuts(adapted, shapes)
+            finally:
+                _PLANNING.reset(token)
+            cut = jax.eval_shape(functools.partial(cut_runs, cuts=cuts), shapes)
+            known = _Plan(cuts, targeted_groups(self.model, shapes, self.targeted, held_in=cut,
+                                                planned_from=_bare(shapes)))
+            held.append((adapted, known))
+        return known
+
+    def _cuts(self, adapted: nn.Module, shapes: Variables) -> tuple[RunCut, ...]:
+        """The runs a store stacked by stage holds that `adapted`'s stack runs otherwise than the base's
+        (a run of the base's whose layers it does not stack as one, `StackView.staged_layers`), each read
+        onto its layers at their rows (`StackView.run_at`)."""
+        if not (isinstance(self.model, StagedStacks) and stacked_by_stage(shapes)):
+            return ()
+        stages = stage_count(dict(shapes).get("params", {}))
+        bases = self.model.stage_sites(_bare(shapes), stages)
+        # The adapted model's runs, its own `apply` running it under its interceptor (`_view_of`).
+        runs = {(site.root, site.namespace): site.view for site in adapted.stage_sites(shapes, stages)}
+        cuts = []
+        for site in bases:
+            node = shapes
+            for key in (*site.root, "params", *site.namespace):
+                node = node.get(key, {})
+            ours = runs.get((site.root, site.namespace))
+            for keys in _stage_keys(site.view, node.get("stages", {})):
+                staged = site.view.staged_layers(keys)
+                theirs = None if ours is None else ours.staged_layers(keys)
+                if staged is None or (theirs is not None and list(theirs[0]) == list(staged[0])):
+                    continue
+                rows = [(layer, site.view.run_at(node, layer)) for layer in staged[0]]
+                cuts.append(RunCut(site.root, site.namespace, keys,
+                                   tuple((layer, at[1]) for layer, at in rows if at is not None)))
+        return tuple(cuts)
+
+
+def _stage_keys(view, staged: Mapping) -> list[tuple[str, ...]]:
+    """The keys below `stages` of each run `view` reads from `staged`: a run's name, or a periodic run's
+    name and position (`StackView.staged_layers`)."""
+    keys = []
+    for name, node in staged.items():
+        if view.staged_layers((name,)) is not None:
+            keys.append((name,))
+        else:
+            keys += [(name, position) for position in node
+                     if view.staged_layers((name, position)) is not None]
+    return keys
+
+
 def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
     """Return `model` computing the adapter branch `bound` describes in every target module.
 
@@ -1143,6 +1288,7 @@ def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
         raise ValueError("The model is already adapted")
     branch = _Branch(bound)
     factors = {(*path, factor) for path in bound.targets for factor in FACTORS}
+    view = _View(model, branch, frozenset(bound.targets))
     adapted_base = _counted_adapter(model, branch)
 
     class Wrapped(adapted_base):
@@ -1155,10 +1301,17 @@ def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
         def _dew_wrapper() -> AdapterRecord:
             return _record(bound)
 
+        @staticmethod
+        def _dew_layer_tree(variables: Variables) -> Variables:
+            # The base's own tree, a layer at a time with every group apart (`Adapted._dew_layer_tree`).
+            return model_tree(model, thaw(variables), planned_from=_bare(variables))
+
         def apply(self, variables, *args, adapters: jax.Array | None = None, **kwargs):
-            # An adapter set's call names each row's adapter (`AdapterSet`), which its projections read.
+            # An adapter set's call names each row's adapter (`AdapterSet`), which its projections read; the
+            # store as the call reads it (`_View`), planned before the branch intercepts the model.
+            read = view(self, thaw(variables))
             with INTERCEPTED(new_value=True), nn.intercept_methods(branch), _selected_rows(adapters):
-                return super().apply(thaw(variables), *args, **kwargs)
+                return super().apply(read, *args, **kwargs)
 
         def init_with_output(self, *args, **kwargs):
             with INTERCEPTED(new_value=True), nn.intercept_methods(branch):
@@ -1260,7 +1413,10 @@ def _kernel_shape(variables: Variables, path: Path) -> tuple[int, ...]:
         raise ValueError(f"{'/'.join(map(str, path))}'s kernel is packed (a checkpoint's NVFP4 codes "
                          "served as they are, `packed_weights`), which an adapter does not wrap: load the "
                          "source without packed_weights to adapt it")
-    return tuple(np.shape(held["kernel"] if codes is None else codes[FROZEN_FP8[0]].T))
+    if codes is None:
+        return tuple(np.shape(held["kernel"]))
+    # A frozen FP8 site's codes are [out, in], its kernel's transpose.
+    return tuple(reversed(np.shape(codes[FROZEN_FP8[0]])))
 
 
 def _node(tree: Mapping, path: Path) -> Mapping:
@@ -1378,18 +1534,50 @@ def bound_layouts(model: nn.Module, variables: Variables,
     return derived
 
 
-def _kernels(node: Mapping, path: Path) -> Iterator[tuple[Path, np.ndarray | jax.Array]]:
-    """Yield every `kernel` leaf under `node`, with the module path that holds it."""
+def _bare(variables: Variables) -> Variables:
+    """`variables` without an adapter's factors (`FACTORS`), each node that held nothing else gone with
+    them: the store a model's own view of its runs reads (`layer_names.stored_layers`' `planned_from`),
+    where a layer whose factors the store holds apart from its run would read as a run of its own."""
+    def kept(node):
+        if not isinstance(node, Mapping):
+            return node
+        held = {name: kept(child) for name, child in node.items() if name not in FACTORS}
+        return {name: child for name, child in held.items() if not (isinstance(child, Mapping) and not child)}
+    return kept(thaw(variables))
+
+
+def layer_shapes(model: nn.Module, variables: Variables, *, banks: bool = False) -> Variables:
+    """The shapes of `variables` as the model's own tree holds them (`model_tree`), each layer's weights
+    under its own name and each packed group's members apart, read without building it: what an adapter
+    binds its projections by and sizes its factors from over a store held otherwise (a loaded task's, each
+    run stacked by stage and its groups packed), whose arrays it reads only as a call reads them (`_View`);
+    with `banks`, a banked store's runs too (`stored_layers`: a host-owned state's frozen weights), each
+    row read as its shape."""
+    held = thaw(variables)
+    # Each run read lazily (`StoredRow`), its rows' shapes alone kept, planned without what an adapter holds
+    # of a layer apart (`_bare`).
+    layered = stored_layers(model, held, banks=banks, lazily=True, planned_from=_bare(held))
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), layered)
+    return jax.eval_shape(functools.partial(unpacked, model), shapes)
+
+
+type _Kernel = np.ndarray | jax.Array | jax.ShapeDtypeStruct
+"""A kernel an adapter binds by: its value, or its shape alone (`layer_shapes`)."""
+
+
+def _kernels(node: Mapping, path: Path) -> Iterator[tuple[Path, _Kernel]]:
+    """Yield every `kernel` leaf under `node`, its value or its shape (`layer_shapes`), with the module path
+    that holds it."""
     for name, child in node.items():
         if not isinstance(child, Mapping):
             continue
         kernel = child.get("kernel")
-        if isinstance(kernel, (np.ndarray, jax.Array)):
+        if isinstance(kernel, (np.ndarray, jax.Array, jax.ShapeDtypeStruct)):
             yield (*path, name), kernel
         yield from _kernels(child, (*path, name))
 
 
-def _kernel_layout(module: Path, kernel: np.ndarray | jax.Array) -> WeightLayout:
+def _kernel_layout(module: Path, kernel: _Kernel) -> WeightLayout:
     """Return one `[in, out]` kernel as the `[out, in]` weight a PEFT file names."""
     inner, out = kernel.shape
     return WeightLayout(f"{'.'.join(module)}.weight", (("params", *module, "kernel"),),
@@ -1563,11 +1751,12 @@ def _entries(components: frozenset[str], tensors: Mapping[str, np.ndarray],
     return entries
 
 
-def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Variables,
+def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Variables, shapes: Variables,
            entries: Sequence[_Entry], base: AdapterBase | None = None) -> Adapter:
-    """Build the adapter the entries describe, its factors restored into the model's tree, which
-    keeps training what it trained where it came split (`freeze`)."""
-    source, variables = variables, thaw(variables)
+    """Build the adapter the entries describe over `variables`, each factor restored beside its layer's
+    projection, whose shape `shapes` holds (`layer_shapes`), into the store as it is held, which keeps
+    training what it trained where it came split (`freeze`)."""
+    source, variables = variables, shapes
     components = _components(layouts)
     settings = {(entry.config.rslora, entry.config.dropout) for entry in entries}
     if len(settings) != 1:

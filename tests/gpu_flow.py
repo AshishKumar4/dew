@@ -125,7 +125,9 @@ deferred, which makes more calls in its run than in its prepare, never moves ano
 REPORTED: list[dict] = []
 """The counts of each outermost flow run since the last test's report took them (`run_cells`), which
 tests/conftest.py reports as the test's JUnit property `cells`: a flow none of whose cells ran is
-unqualified on the GPU it was run for, never green (ledger 2643)."""
+unqualified on the GPU it was run for, never green (ledger 2643); and, in a GPU tier part's prepare, the cells
+it deferred to the run, which a prepare's report read as none run at all without them (2026-12-01: three
+test_gpu_attention flows read {0, 0, 0} in their prepare, every cell deferred on its own error)."""
 
 _depth = 0
 """How many flows enclose the one running: a sweep's inner flow (`run_cells` within a cell) counts within
@@ -162,13 +164,16 @@ def _deferred(label: str, error: BaseException, frames: list[tuple[str, int]],
     and then raised, checked what its prepare gives in their place (`CompiledTruths.judged_its_zeros`, a
     test's rule too) and passes its prepare unrecorded, its run judging it (row 8555: every such cell was
     named unprepared, falsely)."""
-    if tried_before is None:
+    import truths_ahead
+
+    # Two sites of one label: the second's run would read the first's programs (row 13030), a defect of the
+    # cells, which no run computes past.
+    if tried_before is None or isinstance(error, truths_ahead.SiteCollision):
         return False
     import os
 
     import store_wire
     import tier_wire
-    import truths_ahead
 
     store = store_wire.COMPILED.get()
     if not store.judged_its_zeros(error, tried_before):
@@ -202,6 +207,7 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
     # Read when the flow runs: generation_support reads, in a prepare, model_flows' node target, whose
     # module imports this one, so importing it here made a flow module imported first refuse to import in
     # every GPU tier part's prepare (a circular import: its sites went unprepared).
+    import store_wire
     import tier_wire
     from generation_support import lowers_as, runnable
 
@@ -230,6 +236,8 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
             print(f"cell: {cell.label}", flush=True)
             tried_before = _tried()
             running = RUNNING.set(cell.label)
+            # A cell that compiles at its run declares the arms it reaches so (`arm_store.stored_call`).
+            at_run = store_wire.AT_RUN_CELL.set(cell.at_run)
             try:
                 cell.run()
             except pytest.skip.Exception as skip:
@@ -248,12 +256,13 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
                 passed += 1
             finally:
                 RUNNING.reset(running)
+                store_wire.AT_RUN_CELL.reset(at_run)
     finally:
         # Counted however the flow ends, so a flow stopped early still reports what it ran.
         _depth -= 1
         if not _depth:
             REPORTED.append({"passed": passed, "failed": len(failed), "skipped": len(skipped),
-                             "device": _device()})
+                             "deferred": deferred, "device": _device()})
     print(f"cells: {passed} passed, {len(failed)} failed, {len(skipped)} skipped on this device", flush=True)
     if failed:
         raise CellsFailed(failed)
@@ -263,12 +272,14 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
     return skipped
 
 
-def in_parts(count: int):
-    """A flow's test split into `count` parts by its cells (`part`, its parameter, `[part0]` and on): one
-    long flow is a GPU tier's floor, which cuts a file by test id, and each part still runs its cells in one
-    process. A part runs every `count`-th cell from its own (`parted`), so a check's grid spreads over the
-    parts."""
-    return pytest.mark.parametrize("part", [pytest.param(index, id=f"part{index}") for index in range(count)])
+def in_parts(parts: int | Iterable[str]):
+    """A flow's test split into parts by its cells (`part`, its parameter): one long flow is a GPU tier's
+    floor, which cuts a file by test id, and each part still runs its cells in one process. `parts` a count
+    splits it by turn (`[part0]` and on, `parted`: every `count`-th cell from its own, so a check's grid
+    spreads over the parts); names split it into those groups, each its cells (a family's, by name)."""
+    if isinstance(parts, int):
+        return pytest.mark.parametrize("part", [pytest.param(at, id=f"part{at}") for at in range(parts)])
+    return pytest.mark.parametrize("part", list(parts))
 
 
 def parted(cells: Iterable[Cell], part: int, count: int) -> list[Cell]:
@@ -413,9 +424,10 @@ def isolated(tmp_path_factory) -> Callable[..., Callable[[], None]]:
 
 
 def repeats_bit_for_bit(step: Callable, *inputs, runs: int = 2, names: Iterable[str] | None = None) -> None:
-    """`step(*inputs)` run `runs` times, the second compiled afresh (`jax.clear_caches`): every leaf of every
-    run's output the first run's bits, so a schedule the compiler picks repeats as well as one it is handed
-    (kernel-templates.md's reproducibility); each leaf named by `names` where given, else by its path."""
+    """`step(*inputs)` run `runs` times, the second retraced and reloaded (`jax.clear_caches`, JAX's caches in
+    memory; a persistent compilation cache may hand it the first's executable): every leaf of every run's
+    output the first run's bits (kernel-templates.md's reproducibility); each leaf named by `names` where
+    given, else by its path."""
     import jax
     import numpy as np
 

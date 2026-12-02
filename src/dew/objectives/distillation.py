@@ -5,10 +5,14 @@ teacher scores the same batch. The loss mixes the student's own loss with
 the KL between the two temperature-softened token distributions and, over
 named layer pairs, with a distance between their hidden states:
 
-    (1 - alpha) * student + alpha * T^2 * KL(teacher_T || student_T) + beta * feature
+    (1 - alpha) * prediction + alpha * T^2 * KL(teacher_T || student_T) + beta * feature + own
 
-Every term is summed over the positions the student counts, with the
-student's weights, and divided by the student's mass. The feature term
+`prediction` is the student's own token loss. Each of those terms is summed over
+the positions the student counts, with the student's weights, and divided by the
+student's mass. `own` is the student's terms of their own mass, which train its
+architecture rather than its predictions (a router's balance, an indexer's KL per
+query: `RoutedStatistics`), each at its own weight and over its own count, whatever
+alpha (row 13705). The feature term
 averages the pairs' per-position cosine distance or mean squared error.
 alpha, T and beta are each a constant or an `optax` schedule of the step the
 trainer passes the objective. MaxText's linear and cosine anneals are
@@ -45,7 +49,7 @@ from dew.artifacts import Artifacts
 from dew.batch import Batch, Variables, without
 from dew.nn import categorical
 from dew.nn.precision import accumulated, at_least_fp32
-from dew.nn.protocols import OutputTable, StatesVocabulary
+from dew.nn.protocols import OutputTable, StatesVocabulary, logits_width
 from dew.objectives.base import (
     OMITTED,
     TEACHER,
@@ -139,7 +143,8 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
 
         `alpha` weights the KL against the student's own loss (MaxText's
         `distill_alpha`). `temperature` softens both distributions before the
-        KL and scales the KL by its square (`distill_temperature`).
+        KL and scales the KL by its square (`distill_temperature`), as the
+        module's formula states.
 
         `features` names `(teacher layer, student layer)` pairs whose output
         states the feature term compares. `beta` weights that term
@@ -174,14 +179,14 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             raise ValueError("selected distillation scores the sampled tokens at temperature 1")
         if tokenizers is not None:
             _refuse_other_tokenizers(*tokenizers)
-        # The selected term holds no logits whose widths the step compares, so the models' declared
-        # vocabularies are (`StatesVocabulary`).
-        models = (student.model, teacher.model)
-        if divergence == "selected" and all(isinstance(model, StatesVocabulary) for model in models) and (
-                models[0].vocab_size != models[1].vocab_size):
+        # The selected term holds no logits whose widths the step compares, so the widths the models declare
+        # are (`logits_width`: the ids each head scores, fewer than its table's rows where it states so).
+        learner, source = student.model, teacher.model
+        if divergence == "selected" and isinstance(learner, StatesVocabulary) and isinstance(
+                source, StatesVocabulary) and logits_width(learner) != logits_width(source):
             raise ValueError(f"the selected term reads one id's likelihood on both sides, so the teacher and "
-                             f"the student share a vocabulary; the student scores {models[0].vocab_size} ids "
-                             f"and the teacher {models[1].vocab_size}")
+                             f"the student share a vocabulary; the student scores {logits_width(learner)} "
+                             f"ids and the teacher {logits_width(source)}")
         for name, value, ok in (("alpha", alpha, lambda v: 0 <= v <= 1),
                                 ("temperature", temperature, lambda v: v > 0),
                                 ("beta", beta, lambda v: v >= 0)):
@@ -508,6 +513,10 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
 
     def evaluate(self, params: Variables, batch: Batch, step: Step) -> Artifacts | None:
         return self.student.evaluate(self.student_variables(params), batch, self._student_step(step))
+
+    def preview_refusal(self) -> str | None:
+        """The student's, whose preview this one is."""
+        return self.student.preview_refusal()
 
     def preview(self, params: Variables, batch: Batch, step: Step, *,
                 scored: Artifacts | None = None) -> Artifacts | None:

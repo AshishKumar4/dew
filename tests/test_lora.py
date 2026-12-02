@@ -52,6 +52,7 @@ from dew.data.dataset import Loader
 from dew.interop.pretrained import Pretrained
 from dew.interop.safetensors_io import read_file, write_file
 from dew.lora import Adapter, AdapterBase, LoRA, Target
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.sharding import ADAPTER_RANK, boxed, boxed_axes, declared_axes, drawn_axes, parameter_path
 from dew.objectives.base import Step
@@ -589,6 +590,182 @@ def test_muon_steps_an_adapted_head_whose_factors_it_splits_between_its_optimize
 
 
 @attending("reference")
+def test_an_adapter_over_a_loaded_tasks_store_binds_each_layers_kernel(decoder, reference, tmp_path):
+    """A LoRA applied to a loaded task's weights (`dew.pipeline`), whose store stacks each run its decode
+    scans by stage and packs its projection groups (`projections.staged_owned`, `packed_owned`), binds each
+    layer's own projection, a packed group's member among them, as it binds the source's own tree (train
+    1536's review, F1: the call found no two-axis kernel and refused): with each layer's factors drawn, the
+    adapter computes the logits the source's own adapter computes over the same factors, its save writes
+    them, and a load of that save over the task's weights computes them again."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.inference.tasks import TextGeneration
+
+    task = loaded_llama()
+    assert isinstance(task, TextGeneration)
+    spec = LoRA(rank=2, modules=("up_proj", "down_proj"))
+    adapter, own = (spec.apply(model, variables, key=0) for model, variables in (
+        (task.model, task.variables), (decoder.model, decoder.variables)))
+    assert set(adapter.targets) == set(own.targets) == {("params", f"layers_{layer}", "mlp", projection)
+                                                        for layer in (0, 1) for projection in spec.modules}
+    # Every factor drawn, a layer's apart from the others', the same over both bases.
+    rng = np.random.default_rng(14329)
+    drawn = {path: jnp.asarray(rng.standard_normal(np.shape(leaf)), jnp.asarray(leaf).dtype)
+             for path, leaf in flatten_dict(dict(own.variables["params"])).items()
+             if path[-1] in lora.FACTORS}
+
+    def factored(held):
+        return {**held.variables, "params": unflatten_dict({**flatten_dict(dict(held.variables["params"])),
+                                                            **drawn})}
+
+    tokens = jnp.asarray(reference["input_ids"])
+    logits = np.asarray(compiled_apply(adapter.model, factored(adapter), tokens))
+    np.testing.assert_array_equal(logits, np.asarray(compiled_apply(own.model, factored(own), tokens)))
+    adapter.save(factored(adapter), tmp_path)
+    loaded = LoRA.load(task.model, task.variables, tmp_path)
+    np.testing.assert_array_equal(np.asarray(compiled_apply(loaded.model, loaded.variables, tokens)), logits)
+
+
+def host_buffers(tree) -> dict[int, int]:
+    """Every host array of `tree` by the address of its memory, with its bytes."""
+    return {leaf.__array_interface__["data"][0]: leaf.nbytes for leaf in jax.tree.leaves(tree)
+            if isinstance(leaf, np.ndarray)}
+
+
+def outputs_and_factor_grads(model, variables):
+    """`model`'s output over `variables` and its squared output's mean's gradients in what `variables`
+    train (an adapter's factors), one jitted program of the input."""
+    def loss(params, x):
+        out = model.apply({**variables, "params": params}, x)
+        return jnp.mean(out ** 2), out
+
+    @jax.jit
+    def outputs(x):
+        (_, out), grads = jax.value_and_grad(loss, has_aux=True)(variables["params"], x)
+        return {"out": out, "factors": grads}
+    return outputs
+
+
+def loaded_llama():
+    """The tiny Llama's task as `dew.pipeline` loads it (`TextGeneration`)."""
+    import dew
+    from dew.inference import TextGeneration
+
+    task = dew.pipeline(str(LLAMA), dtype="float32")
+    assert isinstance(task, TextGeneration)
+    return task
+
+
+def retained_buffers() -> dict[tuple, int]:
+    """Every device buffer the process's arrays hold now, by its device and address, with its bytes: an
+    array's each shard, so two arrays over one buffer count it once and a copy counts apart."""
+    import gc
+
+    gc.collect()
+    return {(shard.device, shard.data.unsafe_buffer_pointer()): shard.data.nbytes
+            for array in jax.live_arrays() for shard in array.addressable_shards}
+
+
+ADAPTER_STORE_SEEDS = 8
+"""The seeds of the adapters over a loaded task's store against their layerwise twins (check 1)."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
+def test_adapters_over_a_loaded_tasks_store_hold_its_base_once(stack_scan, tmp_path):
+    """Two adapters over a loaded task's weights (`dew.pipeline`), whose store packs each projection group
+    and, where its decoder scans, stacks each run by stage (`projections.packed_owned`, `staged_owned`), and
+    their set (`AdapterSet.of`), and the set loaded from their saved factors (`AdapterSet.load`): together
+    they hold no device buffer of the base but the task's own, the
+    bytes they add their factors' alone, and no host buffer the task holds none of (row 14348: each layer's
+    weights were copied out of the store, each packed group split on the host, a second copy of the base
+    an adapter); and each computes, at drawn factors, the logits and factor
+    gradients its twin over the store read a layer at a time with every group apart (`model_tree`) computes,
+    as the set does row by row, on par from the twin's float64 run (check 1), the store's groups, each of
+    which a target names a member of, split within each call and its runs read as its decoder reads them."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.lora import AdapterSet
+    from dew.nn.projections import model_tree
+
+    task = loaded_llama()
+    # Each adapter but the last names a member of each packed group, so each reads every group split, as
+    # its twin does; the last adapts one layer's alone, so a scanned run of the store runs it apart.
+    specs = {"attention": LoRA(rank=2, modules=("q_proj", "gate_proj")),
+             "mlp": LoRA(rank=3, modules=("v_proj", "up_proj", "down_proj")),
+             "one layer": LoRA(rank=2, modules=("layers_1.mlp.up_proj",))}
+    # The arrays live before are held through the count, so no buffer of theirs is freed and reused.
+    baseline = jax.live_arrays()
+    before = retained_buffers()
+    adapters = {name: spec.apply(task.model, task.variables, key=0) for name, spec in specs.items()}
+    held = AdapterSet.of(adapters)
+    for name, adapter in adapters.items():
+        adapter.save(adapter.variables, tmp_path / name)
+    loaded = AdapterSet.load(task.model, task.variables, {name: tmp_path / name for name in adapters})
+    added = {buffer: size for buffer, size in retained_buffers().items() if buffer not in before}
+    del baseline
+    trees = (*(adapter.variables for adapter in adapters.values()), held.variables, loaded.variables)
+    factors = [leaf for tree in trees
+               for path, leaf in flatten_dict(dict(tree["params"])).items() if path[-1] in lora.FACTORS]
+    factor_buffers = {(shard.device, shard.data.unsafe_buffer_pointer()): shard.data.nbytes
+                      for leaf in factors if isinstance(leaf, jax.Array) for shard in leaf.addressable_shards}
+    assert added == factor_buffers
+    # Nor any host buffer: a group split on the host was a copy of the base the devices never saw.
+    assert all(host_buffers(tree).keys() <= host_buffers(task.variables).keys() for tree in trees)
+
+    layered = jax.device_get(model_tree(task.model, task.variables))
+    twins = {name: spec.apply(task.model, layered, key=0) for name, spec in specs.items()}
+    rng = np.random.default_rng(14348)
+    drawn = {name: {path: rng.standard_normal(np.shape(leaf)).astype(np.float32)
+                    for path, leaf in flatten_dict(dict(twin.variables["params"])).items()
+                    if path[-1] in lora.FACTORS} for name, twin in twins.items()}
+
+    def factored(adapter, name):
+        params = flatten_dict(dict(adapter.variables["params"]))
+        return {**adapter.variables, "params": unflatten_dict({**params, **drawn[name]})}
+
+    def run(adapter, variables):
+        return outputs_and_factor_grads(adapter.model, variables)
+
+    def draw(seed):
+        return (np.random.default_rng([0x14348, seed]).integers(0, task.model.vocab_size, (4, 8)),)
+
+    for name, adapter in adapters.items():
+        twin = twins[name]
+        wide = _rebound(twin, task.model.clone(dtype=jnp.float64))
+
+        @as_given
+        def truth(ids, wide=wide, twin=twin, name=name):
+            with jax.enable_x64(new_val=True):
+                return jax.device_get(run(wide, widened(factored(twin, name)))(jnp.asarray(ids)))
+
+        assert_as_exact(run(adapter, factored(adapter, name)), run(twin, factored(twin, name)), draw,
+                        f"an adapter over a loaded task's store ({name})", seeds=ADAPTER_STORE_SEEDS,
+                        truth_fn=truth)
+
+    # The set over the store and over its layerwise twin, at the drawn factors, a row each adapter's and
+    # one the base's alone.
+    drawn_adapters, drawn_twins = ({name: dataclasses.replace(adapter, variables=factored(adapter, name))
+                                    for name, adapter in group.items()} for group in (adapters, twins))
+    held, twin_set = AdapterSet.of(drawn_adapters), AdapterSet.of(drawn_twins)
+    wide_set = AdapterSet.of({name: _rebound(twin, task.model.clone(dtype=jnp.float64))
+                              for name, twin in drawn_twins.items()})
+    rows = jnp.asarray([0, 1, 2, -1])
+
+    def served(held):
+        return jax.jit(lambda ids: held.model.apply(held.variables, ids, adapters=rows))
+
+    @as_given
+    def set_truth(ids):
+        with jax.enable_x64(new_val=True):
+            return jax.device_get(wide_set.model.apply(widened(wide_set.variables), jnp.asarray(ids),
+                                                       adapters=rows))
+
+    assert_as_exact(served(held), served(twin_set), draw, "an adapter set over a loaded task's store",
+                    seeds=ADAPTER_STORE_SEEDS, truth_fn=set_truth)
+
+
+@attending("reference")
 def test_a_fresh_adapter_is_the_identity_and_matches_by_suffix(decoder, reference):
     """PEFT's target_modules: a suffix names every projection under it; B
     starts at zero so the adapted forward is the base forward; A is drawn
@@ -694,6 +871,198 @@ def test_an_adapter_served_quantized_adds_its_float_update_to_its_quantized_base
         update = lora._low_rank(nn.Dense(6), x, factors["lora_A"], factors["lora_B"],
                                 adapter.scale(adapter.targets[("params", "proj")]), (1,), rowwise=False)
     np.testing.assert_array_equal(served.apply(served_tree, x), base.apply(base_tree, x) + update)
+
+
+@attending("reference")
+@pytest.mark.parametrize("stack_scan", ["scanned"], indirect=True)
+def test_two_cold_calls_of_one_adapter_each_read_the_store_as_adapted(stack_scan, monkeypatch):
+    """Two calls of one adapter over a loaded task's scanned and packed store, the adapter on one layer's
+    up projection alone (so its call cuts the store's run onto its layers and splits that layer's packed
+    gate and up kernel), made on two threads at once while neither holds a plan: the first is held inside
+    its plan's discovery of the adapted stack's runs, which calls the adapted model again, until the second
+    has run its own call whole, so the second runs while the first is planning. Each computes, its factors
+    drawn nonzero, the logits a call made alone does, bit for bit, where the second read the store as the
+    first's discovery does, uncut (review of #5071: the planning flag was the view's, not the call's)."""
+    import threading
+
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    task = loaded_llama()
+    fresh = LoRA(rank=2, modules=("layers_1.mlp.up_proj",)).apply(task.model, task.variables, key=0)
+    rng = np.random.default_rng(5071)
+    params = flatten_dict(dict(fresh.variables["params"]))
+    drawn = {path: rng.standard_normal(np.shape(leaf)).astype(np.float32)
+             for path, leaf in params.items() if path[-1] in lora.FACTORS}
+    variables = {**fresh.variables, "params": unflatten_dict({**params, **drawn})}
+    ids = jnp.asarray(np.random.default_rng(1).integers(0, task.model.vocab_size, (2, 8)))
+    model = fresh.model
+    entered, finished = threading.Event(), threading.Event()
+    held = []
+    # The adapted class's own method: its base's, the loaded decoder's.
+    original = CausalTransformer.stage_sites
+
+    def stage_sites(self, store, stages):
+        # The first discovery waits, inside its plan, for the second call to finish.
+        if not held:
+            held.append(threading.get_ident())
+            entered.set()
+            assert finished.wait(300), "the second call never finished"
+        return original(self, store, stages)
+
+    monkeypatch.setattr(type(model), "stage_sites", stage_sites)
+    outputs: dict[str, np.ndarray | BaseException] = {}
+
+    def call(name: str, after: threading.Event | None, done: threading.Event | None) -> None:
+        try:
+            if after is not None:
+                assert after.wait(300), "the first call never began planning"
+            outputs[name] = np.asarray(model.apply(variables, ids))
+        except BaseException as error:  # the other thread's wait reads it
+            outputs[name] = error
+        finally:
+            if done is not None:
+                done.set()
+
+    first = threading.Thread(target=call, args=("first", None, None))
+    second = threading.Thread(target=call, args=("second", entered, finished))
+    first.start(), second.start()
+    first.join(), second.join()
+    monkeypatch.undo()
+    alone = np.asarray(LoRA(rank=2, modules=("layers_1.mlp.up_proj",)).apply(
+        task.model, task.variables, key=0).model.apply(variables, ids))
+    for name in ("first", "second"):
+        assert not isinstance(outputs[name], BaseException), outputs[name]
+        np.testing.assert_array_equal(outputs[name], alone, err_msg=name)
+
+
+TWO_GROUPS = (("ab_proj", ("a_proj", "b_proj")), ("cd_proj", ("c_proj", "d_proj")))
+"""Two packed groups a module holds side by side, at one path."""
+
+
+class TwoGroups(nn.Module):
+    """A module serving two packed groups at one path (`Serving`), each read packed where its tree holds it
+    so and member by member otherwise."""
+
+    @nn.compact
+    def __call__(self, x):
+        out = 0.0
+        for packed, members in TWO_GROUPS:
+            if self.has_variable("params", packed):
+                both = nn.Dense(8, name=packed)(x)
+                first, second = both[..., :4], both[..., 4:]
+            else:
+                first, second = (nn.Dense(4, name=member)(x) for member in members)
+            out = out + jnp.tanh(first) * second
+        return out
+
+    def inference_projection_groups(self, variables):
+        from dew.nn.protocols import ProjectionGroup
+
+        params = variables.get("params", {})
+        return tuple(ProjectionGroup((), packed, members, (4, 4)) for packed, members in TWO_GROUPS
+                     if packed in params or all(member in params for member in members))
+
+    def cache_rebuild_position(self):
+        return None
+
+    def mixed_admission_refusal(self):
+        return None
+
+    def split_prefill_refusal(self):
+        return None
+
+    def block_chunks(self):
+        return ()
+
+
+TWO_GROUPS_SEEDS = 8
+"""The seeds of an adapter over two packed groups at one path against its twin over their members."""
+
+
+@attending("reference")
+def test_an_adapter_over_two_packed_groups_at_one_path_adapts_a_member_of_each():
+    """An adapter on a member of each of two packed groups a module holds at one path (`TwoGroups`), its
+    factors drawn nonzero, over the module's tree with both groups packed: its call splits both, and its
+    output and factor gradients are, on par from float64 (check 1), its twin's over the tree held member
+    by member, where the second group at the path was left packed and its member's adapter read nothing
+    (review of #5071: the groups were keyed by their path alone)."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+    from reference_error import as_given, assert_as_exact, widened
+
+    from dew.nn.projections import pack_projections
+
+    model = TwoGroups()
+    apart = jax.device_get(model.init(jax.random.key(0), jnp.zeros((1, 6))))
+    packed = pack_projections(apart, model.inference_projection_groups(apart))
+    assert set(packed["params"]) == {"ab_proj", "cd_proj"}
+    spec = LoRA(rank=2, modules=("a_proj", "c_proj"))
+    adapter, twin = spec.apply(model, packed, key=0), spec.apply(model, apart, key=0)
+    rng = np.random.default_rng(14348)
+    factors = {path: leaf for path, leaf in flatten_dict(dict(twin.variables["params"])).items()
+               if path[-1] in lora.FACTORS}
+    drawn = {path: rng.standard_normal(np.shape(leaf)).astype(np.float32) for path, leaf in factors.items()}
+    assert {path[0] for path in drawn} == {"a_proj", "c_proj"}
+
+    def factored(held):
+        params = flatten_dict(dict(held.variables["params"]))
+        return {**held.variables, "params": unflatten_dict({**params, **drawn})}
+
+    def run(held, variables):
+        return outputs_and_factor_grads(held.model, variables)
+
+    def draw(seed):
+        return (np.random.default_rng([0x5071, seed]).standard_normal((3, 6)).astype(np.float32),)
+
+    @as_given
+    def truth(x):
+        with jax.enable_x64(new_val=True):
+            return jax.device_get(run(twin, widened(factored(twin)))(jnp.asarray(x, jnp.float64)))
+
+    assert_as_exact(run(adapter, factored(adapter)), run(twin, factored(twin)), draw,
+                    "an adapter over two packed groups at one path", seeds=TWO_GROUPS_SEEDS, truth_fn=truth)
+
+
+def test_an_adapter_over_a_packed_split_keeps_each_members_training():
+    """An adapter attached over a tree split for training (`freeze`) whose up projections train and whose
+    gate projections are frozen, their groups packed into one kernel each (`projections.packed_owned`,
+    the members' training flagged beside it): the adapter's split trains each layer's up kernel and keeps
+    its gate kernel frozen, as the tree did, where the packed kernel was bound whole and trained, gate
+    columns and all (review of row 14348)."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.batch import FROZEN, freeze
+    from dew.nn.projections import model_tree, packed_owned
+
+    task = loaded_llama()
+    split = freeze(jax.device_get(model_tree(task.model, task.variables)), lambda path: "up_proj" in path)
+    adapter = LoRA(rank=2, modules=("q_proj",)).apply(task.model, packed_owned(task.model, split), key=0)
+    trained = {"/".join(path) for path in flatten_dict(dict(adapter.variables["params"]))}
+    frozen = {"/".join(path) for path in flatten_dict(dict(adapter.variables[FROZEN]))}
+    layers = range(task.model.num_layers)
+    assert all(f"layers_{layer}/mlp/up_proj/kernel" in trained for layer in layers), sorted(trained)
+    assert all(f"layers_{layer}/mlp/gate_proj/kernel" in frozen for layer in layers), sorted(frozen)
+
+
+@attending("reference")
+def test_an_adapter_over_a_loaded_tasks_store_quantizes_the_projection_its_rule_names():
+    """An adapter over a loaded task's store, which packs q, k and v into one kernel, quantized for serving
+    by a rule naming its query projection alone (`Quantization.patterns`): Qwix's annotation reads the store a
+    layer at a time with every group apart (`dew.lora.adapted_layers`), so the query's base kernel is
+    quantized and the keys' and values' are held in float, where the annotation saw the packed kernel or a
+    run's bank, which no rule named, and quantized nothing (review of row 14348)."""
+    from dew.quantization import Quantization, quantize_for_serving
+
+    task = loaded_llama()
+    adapter = LoRA(rank=2, modules=("q_proj",)).apply(task.model, task.variables, key=0)
+    ids = jnp.zeros((1, 8), jnp.int32)
+    _, served = quantize_for_serving(adapter.model, adapter.variables,
+                                     Quantization(weight_only=True, patterns=(".*q_proj",)), ids)
+    leaves = jax.tree_util.tree_leaves_with_path(served["params"])
+    held = {jax.tree_util.keystr(path): leaf for path, leaf in leaves}
+    quantized = {path for path, leaf in held.items() if jnp.issubdtype(leaf.dtype, jnp.integer)}
+    assert quantized and all("q_proj" in path for path in quantized), sorted(held)
+    keys = [path for path in held if "k_proj" in path and "kernel" in path]
+    assert keys and all(jnp.issubdtype(held[path].dtype, jnp.floating) for path in keys), keys
 
 
 @attending("reference")
@@ -1115,8 +1484,8 @@ def _registry_decoder():
     no published checkpoint, so no weight layouts to resolve names through."""
     from dew.registry import ModelConfig
 
-    config = ModelConfig("causal_transformer", {**REGISTRY_FIELDS,
-                                              "dtype": "float32"})
+    config = ModelConfig(functools.partial(CausalTransformer, **{**REGISTRY_FIELDS,
+                                              "dtype": "float32"}))
     model = config.build()
     return config, model, nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
 
@@ -1762,16 +2131,18 @@ def test_an_imported_adapter_binds_to_its_bundle_as_a_fresh_one_does(decoder, tm
 
 
 TRAIN_IMPORTED = """
+import functools
 import sys
 from dew.config.lm import LMRunConfig
 from dew.data import Loading, presets
 from dew.data.sources.tokens import TokenFiles
+from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.registry import ModelConfig
 
 tokens, root, name = sys.argv[1:4]
 chain = TokenFiles(tokens).pipe(presets.lm, None, seq_len=8, batch=8, pack=None).loading(Loading(workers=0))
-model = ModelConfig("causal_transformer",
-                    {"emb_features": 16, "num_layers": 1, "num_heads": 2, "dtype": "float32"})
+model = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1,
+                                      num_heads=2, dtype="float32"))
 LMRunConfig.cli([*sys.argv[4:], "--trainer.name", name, "--trainer.checkpoint-dir", root,
                  "--trainer.steps", "1",
                  "--trainer.compilation-cache-dir", "None", "--trainer.multi-host", "False",

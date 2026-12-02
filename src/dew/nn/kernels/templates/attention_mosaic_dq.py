@@ -20,7 +20,7 @@ from dew.nn.kernels.templates import (
     stores,
     swizzling,
 )
-from dew.nn.kernels.templates.attention import Dropout, Param
+from dew.nn.kernels.templates.attention import Dropout
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
     TileWalk,
@@ -54,6 +54,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _score_params,
     _scores,
 )
+from dew.nn.kernels.templates.hooks import Side
 
 DQ_ROWS = ("residual", "mass", "keyed_mass", "keyed_shift")
 DQ_KERNEL = "attention_dq"
@@ -64,10 +65,13 @@ rows array), after them each summed dQ parameter's gradient (`DqSums.grads`) and
 (`DqSums.weighed`): `dq_rows` lays a pass's sums out so, `dq_sums` reads them back."""
 
 
-def dq_rows(named: dict, grads: tuple, weighed: tuple) -> tuple:
+def dq_rows(named: dict, grads: tuple, weighed: tuple, summed: tuple, *, mass_only: bool) -> tuple:
     """A dQ pass's rows in the order its launch writes them (`DQ_ROWS`): its `named` rows, then its summed
     parameters' gradients and pullbacks."""
-    return (*(named[name] for name in DQ_ROWS), *grads, *weighed)
+    if mass_only:
+        return (named["mass"],)
+    return (*(named[name] for name in DQ_ROWS), *(part for part, on in zip(grads, summed, strict=True) if on),
+            *(part for part, on in zip(weighed, summed, strict=True) if on))
 
 
 def dq_sums(dq: jax.Array, keyed: jax.Array, rows, count: int) -> gradient.DqSums:
@@ -288,7 +292,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
     pair = consumers * block_q
     summed = walk.summed
-    rows_count = len(DQ_ROWS) + 2 * sum(summed)
+    mass_only = walk.query_only and not walk.accurate
+    rows_count = 1 if mass_only else len(DQ_ROWS) + 2 * sum(summed)
     leaves, treedef = jax.tree.flatten((spans, score_params, drop))
 
     def body(*refs, streams, after=None):
@@ -348,10 +353,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
             staged_after(after, out_smem, index,
                          lambda stage: family.stored(*zip(*written, strict=True), smem=stage))
             # Each row in a row's layout whatever its own (a call without a hook's keyed mass is a constant).
-            summed_grads = tuple(part for part, on in zip(grads, summed, strict=True) if on)
-            summed_weighed = tuple(part for part, on in zip(weighed, summed, strict=True) if on)
             parts = dq_rows({"residual": residual, "mass": mass, "keyed_mass": keyed_mass,
-                             "keyed_shift": keyed_shift}, summed_grads, summed_weighed)
+                             "keyed_shift": keyed_shift}, grads, weighed, summed, mass_only=mass_only)
             family.stored(tuple(family.as_row(part) for part in parts),
                           tuple(rows_ref.at[place, row, head, pl.ds(first, block_q)]
                                 for place in range(rows_count)),
@@ -364,7 +367,7 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
 
     scoped, rings, after = _dq_allocations(family, program.tiles, width, value_width, query.dtype,
                                            program.stages,
-                                           params=param_types(map(Param, score_params, kinds)))
+                                           params=param_types(map(Side, score_params, kinds)))
     products = placed_scratch(family, block_k, query.dtype, (), (share[1],))
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after),
@@ -374,16 +377,15 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     sums = outputs.output(jnp.float32, *head_slice(family, rows, heads_of, positions, jnp.float32),
                           column_share(query, share[1]))
     stats_shape = outputs.output(jnp.float32, rows_count, rows, heads_of, positions)
+    out_type = (sums, sums, stats_shape) if walk.accurate else (sums, stats_shape)
+    grid = (heads, batch, queries // pair)
     launch = family.kernel(
-        entry, out_type=(sums, sums, stats_shape) if walk.accurate else (sums, stats_shape),
-        grid=(heads, batch, queries // pair), grid_names=("heads", "batch", "q_tiles"), consumers=consumers,
-        interpret=walk.interpret, approx_math=walk.approx_math,
-        name=name,
-        reducing_warpgroups=reducing(family, consumers, walk.reduces),
-        registers=walk.registers(dq=True),
+        entry, out_type=out_type, grid=grid, grid_names=("heads", "batch", "q_tiles"), consumers=consumers,
+        interpret=walk.interpret, approx_math=walk.approx_math, name=name,
+        reducing_warpgroups=reducing(family, consumers, walk.reduces), registers=walk.registers(dq=True),
         # Its walk's statement, its work its emission's (`stated`); its share of dQ's product the model's it
         # owns (`modelled`).
-        cost=stated(walk.spec, batch, heads, query, key, value, dout,
+        cost=stated(walk.spec, batch, heads,
                     tile_walk=TileWalk((queries, key.shape[1]), (block_q, block_k), consumers,
                                        common=family.feeds_itself)),
         model_flops=modelled(walk.spec, batch, heads, walk.spec.queries or queries, share[1]))

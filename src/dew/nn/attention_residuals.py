@@ -21,6 +21,30 @@ the final partial before the final norm (`_apply_output_attn_res`,
 zero and the partial last, so each layer's slice is static through a scan or
 pipeline. A site's `scale` `[D]` is `*_res_norm.weight` and `kernel` `[D, 1]`
 `*_res_proj.weight`; a zero kernel averages.
+
+DeepCrossAttention (arXiv 2502.06785v2) carries the same state, every layer
+its own block (`AttentionResiduals.deep_cross`), and reads it rectified:
+GRN-v3 as its Fig. 3 draws it, the bias inside the rectifier, as its App. H
+reads the learned negative biases that filter layers out,
+
+    scores  = k @ w                                        # [B, S, n + 1]
+    weights = relu(scores[..., None] + b)                  # [B, S, n + 1, D], b [n + 1, D]
+    h       = sum over sources of weights * v
+
+(its section 3.1 writes the bias outside, `b + relu(w^T G)`, which a zero `w`
+never leaves under ordinary autodiff, so that form is not built). Its query,
+key and value each read the state through their own site and norm, and the
+feed-forward reads the query's read plus the attention output, normed (Fig. 4's
+`Add & Norm`). k-DCA keeps the first block, the sum of the blocks older than its
+window and the window's latest blocks apart (`AttentionResiduals.window`): a
+fixed `[B, S, window + 2, D]`, entered with the embeddings in its first slot,
+whose every site reads and rolls alike, so the stack scans and pipelines
+whole. A zero `w` with a unit `b` reads the plain residual sum: a decoder
+gains it with its function unchanged in real arithmetic (the
+paper's Table 4), on par in floating point rather than bit for bit, each block's
+entry rounded once where the plain stream rounds each of its two additions; the
+unit `b` and the norms' copied scales are the retrofit's choices, which the paper
+states only as that identity (`Pretrained.with_model`).
 """
 
 from __future__ import annotations
@@ -35,26 +59,93 @@ from .dense import watched_or_owned
 from .derivatives import portable_formed
 from .flops import projection_flops
 from .norms import unweighted_rmsnorm
-from .precision import at_least_fp32, float32_einsum
+from .precision import at_least_fp32, computed_einsum
 
 
 @dataclasses.dataclass(frozen=True)
 class AttentionResiduals:
     """The block size the depth softmax groups layers by, `attn_res_block_size`, and whether each depth
     mixture sums its sources as its keys read them, each at unit RMS (`normalize_values`, Inkling 2
-    Mini's `attn_res_normalize_values`; Kimi K3's mix them as they are)."""
+    Mini's `attn_res_normalize_values`; Kimi K3's mix them as they are), and whether its scores are each
+    query's dot product over the root of the width (`scaled`, Inkling 2's; Kimi K3's are the products)."""
 
     block_size: int
     normalize_values: bool = False
+    scaled: bool = False
+    gained: bool = True
+    """Whether each query is a learned gain times its own vector (`DepthAttention.scale`, Kimi K3's
+    norm weight) or its vector alone (Inkling 2's)."""
+    rectified: bool = False
+    """Whether a site weighs each source, feature by feature, by the rectified sum of its score and a
+    bias of its own (`DepthAttention.bias`, `[sources, D]`; DCA's GRN-v3), rather than by a softmax over
+    the sources (Kimi K3's)."""
+    window: int | None = None
+    """The latest blocks a site reads apart, the partial the newest, every block older than them but the
+    first summed into one slot (k-DCA's first and last k); None keeps every block apart."""
+    query_fed: bool = False
+    """Whether the feed-forward reads the query site's depth read plus the attention output (DCA's Fig. 4),
+    each mixer input site reading the state through a site and norm of its own (`depth_sites`), rather
+    than a depth mixture of its own."""
+
+    def __post_init__(self):
+        if self.window is not None and self.window < 1:
+            raise ValueError(f"a window keeps the latest blocks apart, the partial among them, so it "
+                             f"keeps at least one, got {self.window}")
+        if self.query_fed and self.block_size != 1:
+            # A block's partial holds the attention output alone only where every layer opens a block.
+            raise ValueError("a feed-forward reading the query's read plus the attention output reads that "
+                             "output as the partial a layer opens with: query_fed takes blocks of one layer")
+        if self.window is not None and not self.rectified:
+            # Every site reads the whole state, its unfilled slots zero: a rectified read weighs a zero
+            # source at nothing, where a softmax would give it a share of the mixture.
+            raise ValueError("a window's unfilled slots are zero, which only a rectified read weighs at "
+                             "nothing: a window takes rectified reads (rectified=True)")
+
+    @classmethod
+    def deep_cross(cls, window: int | None = None) -> AttentionResiduals:
+        """DeepCrossAttention's residual (arXiv 2502.06785v2): every layer its own block, each site read
+        rectified (GRN-v3), the query, key and value each through a site of its own and the feed-forward
+        through the query's read plus the attention output; `window` its k (k-DCA), None every layer."""
+        return cls(block_size=1, gained=False, rectified=True, window=window, query_fed=True)
+
+    def entered(self, x: jax.Array, num_layers: int) -> jax.Array:
+        """The embeddings `[B, S, D]` as the state the first block takes, `[B, S, blocks + 1, D]`: the first
+        partial after empty blocks, or under a window the first slot's own with an empty partial, so every
+        layer's close, the first's among them, rolls the window alike (`window_rolled`)."""
+        if self.window is None:
+            return jnp.pad(x[:, :, None], ((0, 0), (0, 0), (self.blocks(num_layers), 0), (0, 0)))
+        return jnp.pad(x[:, :, None], ((0, 0), (0, 0), (0, self.blocks(num_layers)), (0, 0)))
+
+    def skipped(self, state: jax.Array, layers: range) -> jax.Array:
+        """`state` `[B, S, blocks + 1, D]` as `layers` leave it where they add nothing to it: each opening
+        closes the partial it receives and starts an empty one, so a token routed past them (TREAD's) keeps
+        each later entry in its own layer's slot, every skipped layer's entry empty."""
+        blocks, partial = state[:, :, :-1], state[:, :, -1]
+        for index in layers:
+            if (site := self.site(index)).opens:
+                blocks, partial = closed(blocks, partial, site), jnp.zeros_like(partial)
+        return jnp.concatenate([blocks, partial[:, :, None]], axis=2)
+
+    def output_read(self, emb_features: int, norm_eps: float, num_layers: int, **module) -> DepthAttention:
+        """The read of the whole state after the last of `num_layers` layers, before the final norm."""
+        zero_read_eps(norm_eps, reads_zeros=self.window is not None)
+        return DepthAttention(emb_features=emb_features, norm_eps=norm_eps,
+                              normalize_values=self.normalize_values, scaled=self.scaled, gained=self.gained,
+                              rectified=self.rectified, sources=self.blocks(num_layers) + 1, **module)
 
     def blocks(self, num_layers: int) -> int:
-        """The finished blocks after `num_layers` layers: every layer opening one counts."""
-        return -(-num_layers // self.block_size)
+        """The finished blocks the state holds after `num_layers` layers: every layer opening one counts,
+        or under a `window` the first block, the older blocks' sum and the window's finished blocks."""
+        return -(-num_layers // self.block_size) if self.window is None else self.window + 1
 
     def site(self, index: int) -> ResidualSite:
-        """Layer `index`'s place in the blocks."""
-        return ResidualSite(finished=-(-index // self.block_size), opens=index % self.block_size == 0,
-                            normalize_values=self.normalize_values)
+        """Layer `index`'s place in the blocks: under a `window` every layer reads the whole state, its
+        unfilled slots zero, and every opening rolls the window (`window_rolled`), so every layer's site is
+        the same and a stack of them scans or pipelines whole."""
+        return ResidualSite(finished=-(-index // self.block_size) if self.window is None else self.window + 1,
+                            opens=index % self.block_size == 0, normalize_values=self.normalize_values,
+                            scaled=self.scaled, gained=self.gained, rectified=self.rectified,
+                            windowed=self.window is not None, query_fed=self.query_fed)
 
 
 NORMALIZED_UNWRITTEN = ("the source's format mixes its attention residuals' values as they are, and this "
@@ -62,20 +153,48 @@ NORMALIZED_UNWRITTEN = ("the source's format mixes its attention residuals' valu
                         "or release keeps it")
 """Why a decoder normalizing its residuals' values is written in no family's layout (`Pretrained.export`)."""
 
+CROSSED_UNWRITTEN = ("no family's format holds DeepCrossAttention's residual (its rectified reads, its "
+                     "window or its feed-forward's read of the query); a run's checkpoint or release "
+                     "keeps it")
+"""Why a decoder reading its depth as DeepCrossAttention does is written in no family's layout
+(`Pretrained.export`), its source's own among them."""
+
 
 @dataclasses.dataclass(frozen=True)
 class ResidualSite:
     """One layer's static place in the depth mixture.
 
     `finished` counts the blocks done before the layer runs, which its
-    attention input mixes with the partial sum; `opens` makes the layer
-    close the partial it received into block `finished` and restart it;
-    `normalize_values` is its mixtures' (`AttentionResiduals.normalize_values`).
+    attention input mixes with the partial sum (under a window, the whole
+    state's slots); `opens` makes the layer close the partial it received into
+    block `finished` and restart it, or under a window into the window
+    (`window_rolled`); the rest are its mixtures' (`AttentionResiduals`).
     """
 
     finished: int
     opens: bool
     normalize_values: bool = False
+    scaled: bool = False
+    gained: bool = True
+    rectified: bool = False
+    windowed: bool = False
+    query_fed: bool = False
+
+    @property
+    def attention_sources(self) -> int:
+        """The sources the attention's sites read: the finished blocks and the partial."""
+        return self.finished + 1
+
+    @property
+    def feedforward_sources(self) -> int:
+        """The sources a feed-forward's own depth read mixes: the blocks finished once the attention's
+        opening closed its partial, and the new partial."""
+        return self.finished + (self.opens and not self.windowed) + 1
+
+    def reads_alone(self) -> bool:
+        """Whether the attention takes the partial as it is, no block finished: a softmax over one source
+        is that source, where a rectified site still weighs it (GRN-v3 over the embeddings alone)."""
+        return not self.finished and not self.rectified
 
 
 def sources(state, finished: int, partial):
@@ -83,11 +202,39 @@ def sources(state, finished: int, partial):
     return jnp.concatenate([state[:, :, :finished], partial[:, :, None, :]], axis=2)
 
 
+def zero_read_eps(eps: float, *, reads_zeros: bool) -> float:
+    """`eps` for a read of a depth state, refused where the read can meet a zero source (`reads_zeros`: a
+    window's unfilled slots, or a block whose output is zero, a DiT's adaLN-Zero at its draw) and `eps` is
+    not positive: a read takes each source at unit RMS, and a zero epsilon makes a zero source NaN."""
+    if reads_zeros and eps <= 0:
+        raise ValueError(f"a depth read takes each source at unit RMS and can meet a zero one here (a "
+                         f"window's unfilled slots, a zero block output): its epsilon is positive, got {eps}")
+    return eps
+
+
+def closed(blocks: jax.Array, partial: jax.Array, site: ResidualSite) -> jax.Array:
+    """`blocks` with the `partial` a layer opening at `site` closes: into block `site.finished`, or under a
+    window into the window (`window_rolled`)."""
+    return window_rolled(blocks, partial) if site.windowed else blocks.at[:, :, site.finished].set(partial)
+
+
+def window_rolled(blocks: jax.Array, partial: jax.Array) -> jax.Array:
+    """A window's state `[B, S, window + 1, D]` (the first block, the older blocks' sum, the window's
+    finished blocks oldest first) with `partial` closed into the window, its oldest block added into the
+    sum; a window of one sums the partial at once. A slot not yet filled is zero, and the first layer's
+    partial is empty (`AttentionResiduals.entered`), so every roll is the same program whatever the
+    layer."""
+    first, older, held = blocks[:, :, :1], blocks[:, :, 1:2], blocks[:, :, 2:]
+    if not held.shape[2]:
+        return jnp.concatenate([first, older + partial[:, :, None]], axis=2)
+    return jnp.concatenate([first, older + held[:, :, :1], held[:, :, 1:], partial[:, :, None]], axis=2)
+
+
 class DepthAttention(nn.Module):
     """Mix `[B, S, n, D]` sources into `[B, S, D]` by one learned pseudo-query.
 
-    Both contractions run at full fp32 precision: they are `n + 1` wide, so
-    the cost is the elementwise work, and the reference computes them in fp32.
+    Both contractions run in the sources' compute dtype under the run's
+    precision (`depth_read`), their softmax and the keys' statistics in fp32.
     With `normalize_values` the mixture sums the sources as their keys read
     them, each at unit RMS, rather than as they are (Inkling 2 Mini's
     `attn_res_normalize_values`). Its parameters are declared in `setup`, so
@@ -97,15 +244,32 @@ class DepthAttention(nn.Module):
     emb_features: int
     norm_eps: float = 1e-5
     normalize_values: bool = False
+    scaled: bool = False
+    gained: bool = True
+    rectified: bool = False
+    sources: int = 1
+    """The sources a rectified site reads, a row of its `bias` each."""
 
     def setup(self):
-        self.scale = self.param('scale', nn.initializers.ones, (self.emb_features,), jnp.float32)
+        # An ungained query (`gained=False`) is its kernel alone, its gain none rather than a held one.
+        self.scale = (self.param('scale', nn.initializers.ones, (self.emb_features,), jnp.float32)
+                      if self.gained else jnp.ones((self.emb_features,), jnp.float32))
         self.kernel = self.param('kernel', nn.initializers.zeros, (self.emb_features, 1), jnp.float32)
+        if self.rectified:
+            # A unit bias with the zero kernel weighs every source one: the plain residual sum.
+            self.bias = self.param('bias', nn.initializers.ones, (self.sources, self.emb_features),
+                                   jnp.float32)
 
     @nn.nowrap
     def depth_flops(self, lengths, num_sources: int) -> float:
-        """The pseudo-query score and weighted-value contraction for each source."""
-        return 2 * self.depth_parameter_flops(lengths, num_sources)
+        """The pseudo-query score for each source and the weighted values' contraction (`value_flops`)."""
+        return self.depth_parameter_flops(lengths, num_sources) + self.value_flops(lengths, num_sources)
+
+    @nn.nowrap
+    def value_flops(self, lengths, num_sources: int) -> float:
+        """A softmax's weighted values, a contraction over the sources; a rectified site's weighted sum is
+        elementwise, no product."""
+        return 0.0 if self.rectified else projection_flops(lengths, self.emb_features, num_sources)
 
     @nn.nowrap
     def depth_parameter_flops(self, lengths, num_sources: int) -> float:
@@ -118,30 +282,69 @@ class DepthAttention(nn.Module):
         # those reductions over every token off to the step's end, holding the fp32 keys and values live
         # across layers and an exit-gated loop's unrolled passes (row 11713). A call a quantization may own
         # or a caller watches runs as it is (`watched_or_owned`).
+        read = depth_rectified if self.rectified else depth_attended
+        parameters = (self.scale, self.kernel, *((self.bias,) if self.rectified else ()))
         if watched_or_owned(self):
-            return depth_attended(values, self.scale, self.kernel, norm_eps=self.norm_eps,
-                                  normalize_values=self.normalize_values)
+            return read(values, *parameters, norm_eps=self.norm_eps, normalize_values=self.normalize_values,
+                        scaled=self.scaled)
 
         def attended(values, parameters):
-            return depth_attended(values, *parameters, norm_eps=self.norm_eps,
-                                  normalize_values=self.normalize_values)
-        return portable_formed(attended)(values, (self.scale, self.kernel))
+            return read(values, *parameters, norm_eps=self.norm_eps, normalize_values=self.normalize_values,
+                        scaled=self.scaled)
+        return portable_formed(attended)(values, parameters)
 
 
 def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,
-                   normalize_values: bool) -> jax.Array:
+                   normalize_values: bool, scaled: bool = False) -> jax.Array:
     """`DepthAttention`'s mixture of `values` `[B, S, n, D]` by its query's `scale` `[D]` and `kernel`
-    `[D, 1]`, in `values`' dtype."""
+    `[D, 1]`, in `values`' dtype (`depth_read`'s of one query)."""
+    query = scale.astype(at_least_fp32(values.dtype)) * kernel[:, 0].astype(at_least_fp32(values.dtype))
+    return depth_read(values, query[:, None], norm_eps=norm_eps, normalize_values=normalize_values,
+                      scaled=scaled)[:, :, 0]
+
+
+def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias: jax.Array, *,
+                    norm_eps: float, normalize_values: bool, scaled: bool = False) -> jax.Array:
+    """A rectified site's read of `values` `[B, S, n, D]` (DCA's GRN-v3, Fig. 3): each source's keys at
+    unit RMS scored against the query `scale * kernel` `[D]` (the contraction `computed_einsum`'s, in the
+    sources' compute dtype under the run's precision, over the root of the width where `scaled`), each
+    source weighed feature by feature by the rectified sum of its score and its row of `bias` `[n, D]`, in
+    at least fp32, and the weighted sources (their keys where `normalize_values`) summed, in `values`'
+    dtype. A zero kernel with a unit bias sums the sources as they are."""
     wide = at_least_fp32(values.dtype)
-    work = values.astype(wide)
-    keys = unweighted_rmsnorm(work, norm_eps, implementation='xla')
     query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    return depth_mixed(keys, query, keys if normalize_values else work).astype(values.dtype)
+    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla')
+    scores = computed_einsum('bsnd,dq->bsnq', keys, query[:, None], dtype=values.dtype)[..., 0].astype(wide)
+    if scaled:
+        scores = scores * jnp.asarray(keys.shape[-1] ** -0.5, wide)
+    weights = jax.nn.relu(scores[..., None] + bias.astype(wide))
+    summed = (keys if normalize_values else values).astype(wide)
+    return jnp.sum(summed * weights, axis=2).astype(values.dtype)
 
 
-def depth_mixed(keys: jax.Array, query: jax.Array, values: jax.Array) -> jax.Array:
-    """`values` `[B, S, n, D]` summed over their `n` sources by the softmax of `keys` (alike) against
-    `query` `[D]`, both contractions at full precision."""
-    highest = jax.lax.Precision.HIGHEST
-    weights = jax.nn.softmax(float32_einsum('bsnd,d->bsn', keys, query, precision=highest), axis=-1)
-    return float32_einsum('bsn,bsnd->bsd', weights, values, precision=highest)
+def depth_read(values: jax.Array, queries: jax.Array, *, norm_eps: float,
+               normalize_values: bool, scaled: bool = False) -> jax.Array:
+    """`values` `[B, S, n, D]` mixed over their `n` sources by each of `queries` `[D, q]` (each a
+    `DepthAttention`'s pseudo-query, `scale * kernel`), `[B, S, q, D]` in `values`' dtype: the sources read
+    and normalized once for every query (keys at unit RMS, their statistics in fp32), each query's softmax
+    over the sources in fp32, and both contractions in `values`' compute dtype under the run's precision
+    (`dew.nn.precision.computed_einsum`: a bf16 run's Tensor Cores, `ACCURATE`'s exact float32; row 12918).
+    With `normalize_values` the mixture sums the sources as their keys read them; with `scaled` each score
+    is over the root of the width."""
+    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla')
+    mixed = depth_mixed(keys, queries, keys if normalize_values else values, scaled=scaled)
+    return mixed.astype(values.dtype)
+
+
+def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scaled: bool = False) -> jax.Array:
+    """`values` `[B, S, n, D]` summed over their `n` sources by the softmax over the sources of `keys`
+    (alike) against each of `queries` `[D, q]`, `[B, S, q, D]` in at least fp32: the scores and the sum
+    `computed_einsum`'s, in the sources' compute dtype under the run's precision, each score over the root
+    of the width `D` in at least fp32 where `scaled`, before its softmax."""
+    compute = values.dtype
+    scores = computed_einsum('bsnd,dq->bsnq', keys, queries, dtype=compute)
+    if scaled:
+        wide = at_least_fp32(scores.dtype)
+        scores = scores.astype(wide) * jnp.asarray(keys.shape[-1] ** -0.5, wide)
+    weights = jax.nn.softmax(scores, axis=2)
+    return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)

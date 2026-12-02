@@ -457,3 +457,19 @@ def test_each_residual_a_recurrent_mixer_names_is_one_a_policy_keeps(kind):
     assert names
     held = {name: kept((name,)) for name in names}
     assert all(bytes_ > nothing for bytes_ in held.values()), (nothing, held)
+
+
+def test_a_retired_rung_resumes_as_itself_and_a_record_past_it_still_climbs():
+    """A decoder at the start restores a record of 'save_dot_except_mlp', a rung an earlier ladder climbed
+    to, as that rung itself; one standing at it (as a shape's earlier record left it) restores a record of
+    'full' past it, the retired rung placed where the rung that took its place stands; and one at 'full'
+    restores neither (`decoder_recompute.restored`)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.decoder_recompute import restored
+
+    decoder = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
+                                mlp_features=32, max_seq_len=SEQ_LEN)
+    retired, full = REMAT_POLICIES["save_dot_except_mlp"], REMAT_POLICIES["full"]
+    assert restored(decoder, "save_dot_except_mlp").remat == retired
+    assert restored(decoder.clone(remat=retired), "full").remat == full
+    assert restored(decoder.clone(remat=full), "save_dot_except_mlp").remat == full

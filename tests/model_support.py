@@ -84,6 +84,12 @@ def stacked(scanned: bool):
     return generation.chosen(layer_scan="scanned" if scanned else "plain")
 
 
+def ids_beside(variables, vocab_size: int, shape: tuple[int, ...] = (2, 8)):
+    """A check-1 draw of a decoder's arms: seed `seed`'s `variables` and token ids of `shape` below
+    `vocab_size`, drawn by the seed."""
+    return lambda seed: (variables, jax.random.randint(jax.random.key(seed), shape, 0, vocab_size))
+
+
 def recorded_site(path: Path, site: str, inputs_of, truth_fn):
     """A summarized recording's `site` at `path` (`tools/recorded_references.record_case`): its draw,
     recorded reference and truth over its declared seeds, Dew's float64 run `truth_fn` its truth, held to
@@ -92,6 +98,12 @@ def recorded_site(path: Path, site: str, inputs_of, truth_fn):
 
     seeds = declared_seeds(path)[site]
     return (*indexed_recording(recording(path), site, seeds, inputs_of=inputs_of, truth_fn=truth_fn), seeds)
+
+
+def method_run(model, method):
+    """`model`'s `method` as a jitted `(variables, ids)` forward: the form a test unrolls a model's
+    computation by hand in, held against the model's own forward."""
+    return jax.jit(lambda variables, ids: model.apply(variables, ids, method=method))
 
 
 def model_draw(model, shape: tuple[int, ...], vocab: int):
@@ -103,6 +115,22 @@ def model_draw(model, shape: tuple[int, ...], vocab: int):
         ids = jax.random.randint(jax.random.fold_in(jax.random.key(1), seed), shape, 0, vocab)
         return init(jax.random.fold_in(jax.random.key(0), seed), ids), ids
     return draw
+
+
+def variables_vjp(apply):
+    """`apply(variables, ids)` and its variables' gradients under a cotangent, compiled: a gradient site's arm
+    over a draw of variables, ids and a cotangent (`with_logit_cotangent`), the ids' own none."""
+    def run(variables, ids, cotangent):
+        out, pull = jax.vjp(lambda held: apply(held, ids), variables)
+        return out, pull(cotangent)[0]
+
+    return jax.jit(run)
+
+
+def draft_taps(model: nn.Module, variables, ids):
+    """A block drafter's context over `ids`: the taps its target's forward records (`draft_context`)."""
+    _, state = model.apply(variables, ids, mutable=["prediction_inputs"])
+    return model.apply(variables, state["prediction_inputs"], method="draft_context")
 
 
 def with_logit_cotangent(draw, vocab: int, salt: int):
@@ -145,17 +173,25 @@ def decode_steps(model, compiled=jax.jit):
     return compiled(made, static_argnums=1), compiled(step)
 
 
+def decode_with(steps, params, prompt, rest, *, prefilled: bool = False):
+    """Prefill `prompt`, then feed `rest` one token at a time through `steps` (`(made, step)` from
+    `decode_steps`): [B, 1 + len(rest), V], or with `prefilled` every prefill position's logits too,
+    [B, len(prompt) + len(rest), V]. Reads no `@functools.cache` global, so a check-1 arm calling it has a
+    statement (`truths_ahead.arm_role`)."""
+    made, step = steps
+    logits, cache = step(params, made(params, prompt.shape[0]), prompt)
+    outputs = [logits if prefilled else logits[:, -1:]]
+    for position in range(rest.shape[1]):
+        logits, cache = step(params, cache, rest[:, position:position + 1])
+        outputs.append(logits[:, -1:])
+    return jnp.concatenate(outputs, axis=1)
+
+
 def decode_logits(model, params, prompt, rest, steps=None, *, prefilled: bool = False):
     """Prefill `prompt`, then feed `rest` one token at a time: [B, 1 + len(rest), V], or with `prefilled`
     every prefill position's logits too, [B, len(prompt) + len(rest), V]; by `steps`, the model's compiled
     cache and step where its caller holds them (`decode_steps`)."""
-    made, step = steps or decode_steps(model)
-    logits, cache = step(params, made(params, prompt.shape[0]), prompt)
-    steps = [logits if prefilled else logits[:, -1:]]
-    for position in range(rest.shape[1]):
-        logits, cache = step(params, cache, rest[:, position:position + 1])
-        steps.append(logits[:, -1:])
-    return jnp.concatenate(steps, axis=1)
+    return decode_with(steps or decode_steps(model), params, prompt, rest, prefilled=prefilled)
 
 
 def two_documents(rng: np.random.Generator, rows: int, length: int):
@@ -252,6 +288,13 @@ def as_stepped(forward: Callable[[jax.Array], jax.Array], sequence: jax.Array, p
     """`forward`'s outputs over `sequence` `[B, S, ...]` at the shapes a cached decode computes them
     (`stepped_outputs`)."""
     return stepped_outputs(lambda length: forward(sequence[:, :length]), sequence.shape[1], prefill)
+
+
+def prefixes_forward(model: nn.Module, prefill: int):
+    """`model`'s whole forward over each prefix of its tokens past `prefill`, at the shapes a cached decode
+    computes them (`as_stepped`), a function of the variables and the tokens: a cached decode's reference."""
+    forward = jax.jit(model.apply)
+    return lambda variables, ids: as_stepped(lambda held: forward(variables, held), ids, prefill)
 
 
 def float64_twin(model: nn.Module) -> nn.Module:
@@ -447,17 +490,21 @@ def steps_from(model, variables, cache, ids):
     return jnp.moveaxis(steps, 0, 1), cache
 
 
-@jax.jit
-def moved(tree, key: jax.Array, scale: float):
+def moved_apart(tree, key: jax.Array, scale: float):
     """`tree` with each floating leaf moved by `scale` times its own normal draw from `key`, its dtype
     kept, so no zero-initialized layer answers every input alike or takes no gradient; other leaves as
-    they are. One program draws and moves every leaf, compiled once a tree's structure and shapes."""
+    they are. Each leaf drawn and moved on its own, eagerly: a model's tree of thousands of leaves, which as
+    one program compiled for a minute (Gemma 3n's, row 14080)."""
     leaves, structure = jax.tree.flatten(tree)
     keys = jax.random.split(key, len(leaves))
     return jax.tree.unflatten(structure, [
         (leaf + scale * jax.random.normal(each, leaf.shape)).astype(leaf.dtype)
         if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf
         for leaf, each in zip(leaves, keys, strict=True)])
+
+
+moved = jax.jit(moved_apart)
+"""`moved_apart` as one program drawing and moving every leaf, compiled once a tree's structure and shapes."""
 
 
 def encoded_form(quantization, tensors, names):
@@ -542,3 +589,27 @@ def allocating(monkeypatch, limit: int, pool: int, in_use: int = 0) -> None:
         return {"bytes_limit": limit, "bytes_in_use": held, "pool_bytes": grown,
                 "largest_free_block_bytes": grown - held}
     monkeypatch.setattr(jax.Device, "memory_stats", read)
+
+
+def saved_past_arguments(fn: Callable, *arguments) -> list:
+    """The values `fn`'s derivative over `arguments` saves past the arguments themselves, as
+    `jax.ad_checkpoint.print_saved_residuals` lists them, read off the traced program, never off a
+    diagnostic's wording: each residual leaf `jax.vjp` holds, once each by its own identity, but an input
+    of the trace, which a precision rounding (`reduce_precision`, `precision.rounded_to`) is traced back
+    through as JAX's listing traces it (an argument saved as it is held, rounded or not). A value saved
+    beside its own rounding is two values saved."""
+    def residuals(*arguments):
+        return jax.tree.leaves(jax.vjp(fn, *arguments)[1])
+
+    program = jax.make_jaxpr(residuals)(*arguments).jaxpr
+    rounded = {id(eqn.outvars[0]): eqn.invars[0] for eqn in program.eqns
+               if eqn.primitive is jax.lax.reduce_precision_p}
+
+    def source(value):
+        while id(value) in rounded:
+            value = rounded[id(value)]
+        return value
+
+    inputs = {id(value) for value in program.invars}
+    saved = {id(value): value.aval for value in program.outvars if id(source(value)) not in inputs}
+    return list(saved.values())

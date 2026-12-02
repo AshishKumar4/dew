@@ -771,14 +771,16 @@ def test_a_products_launch_decided_outside_a_draw_reports_no_route_within_one():
     apply's routes, and an objective drawn after another's apply over the same decoder took a launch's route
     (Train 1209's red main: test_kernel_spills#10/10, its draw cells in one process)."""
     from dew.nn.kernels import projections
-    from dew.nn.kernels.generation import drawing, routes
+    from dew.nn.kernels.generation import chosen, drawing, routes
 
-    # On this host no launch takes it, so the forward's route is reported, as XLA runs it.
+    # XLA's dot chosen, so no launch takes it on any host and the forward's route is reported, as XLA runs
+    # it (a host whose scoreboard launches a product reports its route at the launch, not here).
     rows, matrix = (jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((64, 128), (128, 256)))
-    with routes() as applied:
-        projections.launches(rows, matrix, jnp.bfloat16, None, whole=True)
-    with drawing(), routes() as drawn:
-        projections.launches(rows, matrix, jnp.bfloat16, None, whole=True)
+    with chosen(grouped_matmul="xla"):
+        with routes() as applied:
+            projections.launches(rows, matrix, jnp.bfloat16, None, whole=True)
+        with drawing(), routes() as drawn:
+            projections.launches(rows, matrix, jnp.bfloat16, None, whole=True)
     assert applied, "the product selects no kernel, so its draw's selecting none says nothing"
     assert not drawn, drawn
 
@@ -1133,6 +1135,38 @@ def test_a_launch_taken_in_two_recordings_of_one_aside_block_records_its_miss_in
     misses, _, retries = _aside(devices, twice, lowered)
     assert misses and all(miss.stepped for miss in misses) and retries, (misses, retries)
     assert [tuple(recorded.missed) for recorded in queued] == [misses, misses], queued
+
+
+class UncountedMeanwhile(Uncounted):
+    """`Uncounted` as a launch of its own identity, certified first by another caller while a block holds
+    it queued aside."""
+
+
+@COMPILE_ONLY
+@lowers("sm90")
+def test_a_spill_another_caller_certified_first_is_refused_in_the_queueing_scope_too():
+    """A launch queued aside in one scope (`report.lowered_aside`) and certified meanwhile in turn by another
+    caller in a scope of its own, which publishes its spill first: the queueing block's drain applies that
+    verdict to its own scope, so its lowering is retried past the tile (the review of 5556c: the drain
+    skipped a launch certified meanwhile, its scope unrefused, and the spilling lowering was returned)."""
+    import contextvars
+
+    devices, lowered = _paired_step(UncountedMeanwhile())
+
+    def certified_elsewhere() -> None:
+        # Another caller: no block certifying aside, no settle, its own scope.
+        report._ASIDE.set(None)
+        report._SETTLING.set(None)
+        with report.refusals():
+            lowered()
+
+    def first():
+        value = lowered()
+        contextvars.copy_context().run(certified_elsewhere)
+        return value
+
+    misses, refused, retries = _aside(devices, first, lowered)
+    assert retries and refused, (misses, refused, retries)
 
 
 class SpillingOnly(Uncounted):

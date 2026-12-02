@@ -134,11 +134,11 @@ from dew.inference.tasks import (
     cache_sized,
     generation_budget,
     prepared_inputs,
-    resident,
     shape_bucket,
 )
 from dew.lora import adapter_names
 from dew.mesh import batch_axes
+from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import (
     CONTEXT,
@@ -156,7 +156,7 @@ from dew.nn.kv_cache import GROUPS, POOLED, ROUNDING_KEYS, KVCache, is_paged, le
 from dew.nn.precision import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import pack_projections, packed_layout
-from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving
+from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving, StagedStacks
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.nn.visibility import with_served_blocks
@@ -407,6 +407,13 @@ class DenseRows:
         """A dense cache shares nothing across rows to invalidate."""
 
 
+def _abstract(tree):
+    """`tree` with each array its shape, dtype and placement alone (`jax.ShapeDtypeStruct`), its buffers freed
+    where nothing else holds them (`Server.release`)."""
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(jnp.shape(leaf), jnp.result_type(leaf),
+                                                          sharding=getattr(leaf, "sharding", None)), tree)
+
+
 def _nbytes(leaf) -> int:
     """A cache leaf's bytes, an array's or its shape's."""
     return int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize
@@ -620,9 +627,9 @@ PAGE_SIZE = 64
 layout names a page size (`Server.from_task`'s 'shared'). A served GRPO batch of 8 prompts x 8 samples at
 Qwen3-0.6B's config on a GH200 (M-IG-11, 64 new tokens, medians of 5 rounds, each arm alone): pages of 64
 took 0.453 s at 512-token prompts and 0.615 s at 2048 against a dense cache's 0.439 and 1.154, and pages of
-16 0.509 and 0.703. Over prompts no two of which share, pages cost what they cannot save: on an A100 at that
-config, 256- and 512-token prompts at 32 to 128 slots, pages of 64 drew 13 to 21% fewer output tokens a
-second than whole rows (M-IG-12), so a server pages only where its caller says its prompts repeat."""
+16 0.509 and 0.703. Over prompts no two of which share, pages of 64 drew 13 to 21% fewer output tokens a
+second than whole rows on an A100 at that config, 256- and 512-token prompts at 32 to 128 slots (M-IG-12);
+a server pages by itself from `SHARED_PAGES_FROM`, or where its caller or the model's layout says so."""
 
 
 @dataclass(frozen=True)
@@ -671,9 +678,12 @@ class PagedKV:
     """The prefix pages a host tier holds beside the device's, split over the groups
     (`dew.inference.pages`)."""
     shared: bool = False
-    """Pages only where they pay: where a server over them keeps a prefix cache, its caller's requests
-    repeating prompts (a group's samples of one, a session's turns), and the model's max_seq_len holds a
-    row in whole pages (`_holds`); the model's own layout elsewhere (rows 5374, 5375, `PAGE_SIZE`)."""
+    """Pages only where they pay (`_pages_pay`): where a server over them keeps a prefix cache, its caller's
+    requests repeating prompts (a group's samples of one, a session's turns), the model's max_seq_len holds a
+    row in whole pages (`_holds`), and, where the server chooses pages over whole rows, its rows are at least
+    the measured crossover's capacity (`SHARED_PAGES_FROM`): a stated `prefix_cache` or `host_pages`, or
+    pages a layout declares, hold at any capacity (`_measured`, row 13278); the model's own layout elsewhere
+    (rows 5374, 5375, 7420, `PAGE_SIZE`)."""
 
     def __post_init__(self) -> None:
         if self.layout is not None and (self.page_size is not None or self.pages is not None):
@@ -710,20 +720,21 @@ def named_cache(page_size: PageSize) -> ServedCache:
 def served_layout(task: TextGeneration, capacity: int, cache: ServedCache | None = None) -> KVCache | None:
     """The cache layout `Server.from_task` lays `task`'s rows of `capacity` slots in for its `cache`
     (`_laid`), None for a model of no layout, whose rows are whole; and for pages where they pay
-    (`PagedKV.shared`), that layout only where a server over it keeps a prefix cache (`_reuses_prefixes`)
-    and the model's max_seq_len holds a row of `capacity` in its whole pages (`_holds`), None where not:
+    (`PagedKV.shared`), that layout only where they pay (`_pages_pay`), None where not:
     what a caller serving the task only where its server shares prompts' pages reads, as an episode cohort
     does (`dew.objectives.rl.RolloutScheduler.episodes`)."""
     *_, strategy = task.controls().components()
     layout = _laid(task.model, cache, capacity, strategy, None)
-    shares = (layout is not None and _reuses_prefixes(task.model, layout, strategy, None)
-              and _holds(task.model, capacity, layout.page_size))
+    own = task.model.kv_cache if isinstance(task.model, Layered) else None
+    base = cache.layout if isinstance(cache, PagedKV) and cache.layout is not None else own
+    shares = layout is not None and _pages_pay(task.model, layout, capacity, strategy, None,
+                                               measured=_measured(cache, base))
     return None if isinstance(cache, PagedKV) and cache.shared and not shares else layout
 
 
 def _served_mesh(task: TextGeneration) -> Mesh | None:
-    """The mesh `task`'s weights lie on, which a server serves on."""
-    return mesh_of(task.variables)
+    """The mesh `task`'s served weights lie on (`TextGeneration.mesh`), which a server serves on."""
+    return task.mesh
 
 class Server:
     """Serves text requests with continuous batching over one resident KV cache.
@@ -744,9 +755,9 @@ class Server:
     refused at `submit`, with the error `TextGeneration` raises for a request
     over the model's context. Over a mesh, the slots and the admission split
     evenly over the groups of rows, and so do the pages of a paged pool. The
-    server holds the weights at their decoding storage
-    (`dew.interop.weights.decoding_storage`), to which `reload` casts the
-    weights it is handed.
+    server holds the weights its task's generations read (`TextGeneration.placed`,
+    at their decoding storage, `dew.interop.weights.decoding_storage`), to which
+    `reload` casts the weights it is handed.
     """
 
     def __init__(self, model: nn.Module, variables: Variables, processor: Processor | None, *,
@@ -764,7 +775,6 @@ class Server:
             prefix=isinstance(rows, PagedRows) and any(part.prefix_cache for part in rows.pages))
         if type(decode_steps) is not int or decode_steps < 1:
             raise ValueError("decode_steps must be a positive number of iterations per device call")
-        variables = resident(model, variables)
         self.mesh = mesh_of(variables)
         self.groups = row_groups(self.mesh)
         if slots % self.groups or admission % self.groups:
@@ -825,9 +835,7 @@ class Server:
 
         self._prefill_apart(prefill_mesh)
         with self._context():
-            groups, source_shapes = packed_layout(model, variables)
-            self._weight_groups.extend(groups)
-            self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
+            self._hold_layout(model, variables)
             # The free slots' types beside their cache: an admission's prefill's (`_admitted_types`).
             shapes = jax.eval_shape(functools.partial(
                 opened, model, pad_id=self.pad_id, slots=slots, capacity=capacity, plan=rows.placement.plan,
@@ -865,10 +873,69 @@ class Server:
                 # The compile that chose the layout is the decoding step: compiling it again at the
                 # formats would repeat the server's largest compile (`resident_formats`).
                 self._step = chosen
-            self._resident, self._carried = split_donated(
-                opened_in(formats)(model, self.variables, self.pad_id, slots, capacity, rows.placement.plan,
-                                   self.prng, types))
-            self._keep_states(formats)
+            self._formats, self._types = formats, types
+            self._open()
+            self._move_programs(formats)
+
+    def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
+        """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
+        projection groups held packed (`packed_layout`), the runs they hold stacked as their scan reads them
+        (`resident`) with the collections holding them so, and each leaf's shape and dtype as its source
+        reads it, on its stored layer (`stored_layers`): a reload's leaves are checked and cast a layer at a
+        time, before their runs stack."""
+        groups, source_shapes = packed_layout(model, variables)
+        self._weight_groups.extend(groups)
+        staged = tuple(name for name, tree in variables.items() if stacked_by_stage(tree))
+        sites = (model.stage_sites(source_shapes, stage_count(source_shapes))
+                 if staged and isinstance(model, StagedStacks) else ())
+        self._scanned = (sites, staged, source_shapes)
+        self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
+        layered = jax.eval_shape(functools.partial(stored_layers, model), source_shapes) if staged else (
+            source_shapes)
+        self._layered_shapes = jax.tree_util.tree_flatten_with_path(layered)[0]
+
+    def _open(self) -> None:
+        """Open the cache in the formats the step reads it in (`opened_in`), every slot free, and the store of
+        row states beside it (`_keep_states`)."""
+        self._resident, self._carried = split_donated(opened_in(self._formats)(
+            self.model, self.variables, self.pad_id, self.slots, self.capacity, self.rows.placement.plan,
+            self.prng, self._types))
+        self._keep_states(self._formats)
+        self._released = False
+
+    def release(self) -> None:
+        """Free what the server holds on its devices between uses, as a rollout engine beside a trainer
+        sleeps through the trainer's update (verl's vLLM `sleep`): its cache's pages and row states and its
+        copy of the weights, each prefix page forgotten; what it planned and compiled it keeps. Refused while
+        a request runs or waits on any process the server spans, every process taking the release together,
+        and, as `reload`, not thread-safe against `step` or a request's admission,
+        which the caller serializes it with. A released server admits no request until `reload` hands it
+        weights, its cache opened anew: an episode collector's served cohorts, one server reloaded with each
+        cohort's snapshot (`dew.objectives.rl.EpisodeCollector.cache`)."""
+        # A server over several processes releases with no request on any of them, where one releasing
+        # alone beside a process still holding one discarded the buffers their next step reads.
+        if not self.idle():
+            raise ValueError("a server releases its cache and weights with no request running or waiting on "
+                             "any process it spans; settle them (run) first")
+        # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
+        # weights by.
+        self.variables = _abstract(self.variables)
+        if self.prefill_mesh is not None:
+            self._prefill_variables = _abstract(self._prefill_variables)
+        self._resident, self._carried = _abstract(self._resident), _abstract(self._carried)
+        self._states = self._host = self._host_states = None
+        self.rows.reloaded()
+        self._released = True
+
+    def idle(self) -> bool:
+        """Whether no request waits or runs, and no call's draws wait to be read (`busy`), on any process the
+        server spans: on a mesh over several, every process asks together and hears every one's answer."""
+        return not any(self._agreed("serving idle", lambda: self.busy, bool)[1])
+
+    @property
+    def released(self) -> bool:
+        """Whether the server holds no cache and no weights (`release`) until `reload` hands it some."""
+        return self._released
 
     def _prefill_apart(self, mesh: Mesh | None) -> None:
         """Prefill the admitted prompts on `mesh`, apart from the decoding mesh (`from_task`'s
@@ -892,8 +959,8 @@ class Server:
 
     def _keep_states(self, formats) -> None:
         """Open the store of row states a shared prefix is read with, where the rows keep state beside
-        their pages (`PagedRows.stateful`), and the programs that move them (`state_programs`), each run by
-        its executable as the steps are (`Fetched`): its slots and entries are padded to fixed sizes."""
+        their pages (`PagedRows.stateful`), and the host tiers' stores, every entry free: its slots and
+        entries are padded to fixed sizes. The programs that move them are the server's (`_move_programs`)."""
         self._states: Variables | None = None
         """Each row state leaf (`row_state`) with its slot axis holding the groups' `States` entries,
         placed as the slots are; None where rows keep none."""
@@ -924,9 +991,7 @@ class Server:
                 return jax.device_put(jnp.zeros((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]),
                                                 leaf.dtype), leaf.sharding) if row_state(path) else None
 
-            states = jax.tree_util.tree_map_with_path(store, self.cache)
-            self._states = states
-            self._restored, self._captured = map(Fetched, state_programs(formats, states))
+            self._states = jax.tree_util.tree_map_with_path(store, self.cache)
         self._host_states: dict[int, list[np.ndarray]] | None = None
         """The row state store's host tier: each of this process's host slots, by the slot's global index,
         its entry of each state leaf (`dew.inference.pages.States`); None without one."""
@@ -934,13 +999,23 @@ class Server:
                        and rows.pages[0].states is not None else 0)
         if self._states is not None and states_host:
             self._host_states = {}
-            self._read_entries, self._written_entries = map(Fetched, entry_programs(self._states,
-                                                                                    self._admitted))
         self._host: dict[int, list[np.ndarray]] | None = None
         """The prefix cache's host tier: each of this process's host slots, by the slot's global index, its
         page of each pool leaf (`dew.inference.pages.Transfers`); None without one."""
         if isinstance(rows, PagedRows) and rows.pages[0].host:
             self._host = {}
+
+    def _move_programs(self, formats) -> None:
+        """The programs that move row states between the cache and their store (`state_programs`) and the
+        store's entries and the pool's pages to and from the host (`entry_programs`, `page_programs`), each
+        run by its executable as the steps are (`Fetched`): made once a server, by the placements alone,
+        which every opening of its cache (`_open`) keeps."""
+        if self._states is not None:
+            self._restored, self._captured = map(Fetched, state_programs(formats, self._states))
+            if self._host_states is not None:
+                self._read_entries, self._written_entries = map(Fetched, entry_programs(self._states,
+                                                                                        self._admitted))
+        if self._host is not None:
             self._read_pages, self._written_pages = map(Fetched, page_programs(formats, self._admitted))
 
     @contextlib.contextmanager
@@ -1043,12 +1118,12 @@ class Server:
         mesh = _served_mesh(task)
         policy = task.controls()
         transforms, stopping, strategy = policy.components()
-        layout = _laid(task.model, cache, capacity, strategy, prefill_mesh)
+        layout = _laid(task.model, cache, capacity, strategy, prefill_mesh, chunk)
         # What the server keeps of its prompts' prefixes: a paged cache's, as it names it.
         kept = cache if isinstance(cache, PagedKV) else PagedKV()
         prefix_cache = (_reuses_prefixes(task.model, layout, strategy, prefill_mesh)
                         if kept.prefix_cache is None else kept.prefix_cache)
-        plan = _served_plan(strategy, mesh, chunk, prefix_cache)
+        plan = _served_plan(strategy, chunk, prefix_cache)
         if chunk is not None and (type(chunk) is not int or chunk < 1):
             raise ValueError("chunk must be a positive number of prompt tokens per piece")
         model, layout, rounded = _served_layout(task.model, layout, capacity)
@@ -1109,7 +1184,8 @@ class Server:
         """Whether a request waits or runs, or a call's draws wait to be read."""
         return bool(self._waiting.queue or self._rows or self._pending is not None)
 
-    def reload(self, variables: Variables, progress: Progress | None = None) -> None:
+    def reload(self, variables: Variables, progress: Progress | None = None, *,
+               borrowed: bool = False) -> None:
         """Serve `variables` from the next step on, in place of the current weights, at the run's
         `progress` where one is given (a run's version, `NativeRolloutServer.load`), else at the one it
         served. A progress takes the place of one of its kind: a server built at the run's end serves
@@ -1119,13 +1195,25 @@ class Server:
         that is not floating point must match its dtype too. A floating leaf
         is cast to the served precision, so the compiled step keeps running
         without a recompile. The leaves are copied onto the served placement,
-        so the caller may donate its buffers right after. Running rows keep
+        so the caller may donate its buffers right after; `borrowed`, a leaf
+        already on that placement and in the served dtype, in the tree's own
+        layout of its projections (each group's members apart) and its runs
+        laid out as the served tree holds them (stacked by stage where it does),
+        is served as it is, for a caller that holds the
+        tree unchanged until the server is released (an episode collector's
+        cohort, run whole between its trainer's updates,
+        `dew.objectives.rl.EpisodeCollector`): a tree held a layer at a time
+        over a served store holding its runs stacked (`tasks.resident`) has its
+        runs stacked into banks of the server's, its other leaves served as
+        they are. Running rows keep
         their cache and draw their next token from the new weights, and
         prefix pages the old weights wrote are no longer shared. `reload` is
         not thread-safe against `step`, so the caller must serialize the two.
         A server drawing speculative blocks reloads between requests alone: a
         running row's next block opens on the boundary logits its last block
-        verified under the old weights, which no next-step draw recomputes.
+        verified under the old weights, which no next-step draw recomputes. A
+        released server (`release`) places the weights where its own were and
+        opens its cache anew.
         """
         if self.rows.placement.plan is not None and self._rows:
             raise ValueError("a server drawing speculative blocks reloads with no row running, as a running "
@@ -1134,20 +1222,42 @@ class Server:
         if progress is not None and (progress.updates is None) != (self.progress.updates is None):
             raise ValueError("a server serves the run's end or a run's progress, as it was built; build it "
                              "from a task at a run's progress (LMObjective.policy) to serve a run's versions")
-        # A stage-local run's state is read on its stored layers, as the served tree holds them.
-        from dew.nn.backbones.layer_names import stored_layers
-
+        # Each leaf read on its stored layer (a stage-local run's state cut back onto them), checked against
+        # the served leaf's layer and cast where it lies (`normalized`): checked before they stack, a layer's
+        # rows of unlike dtypes (int32 beside float32) never promote into one float bank that reads as a
+        # float cast. A served tree holding its runs stacked by stage (`resident`, row 14219, or a
+        # stage-local state's, over its stages) has the leaves laid out as it holds them (`restaged`: its
+        # runs stacked over its stages, the leaves it keeps on their layers left there), then checked
+        # against it whole, so a layout the rebuild misses is refused, never placed over another's.
+        # Read under the kernel choices the server was made under (`_context`), which plan a stage-local
+        # store's runs as the served layout's were planned (a pipeline's banks a layer each under
+        # `layer_scan="plain"`), whatever thread reloads it.
+        sites, staged, served = self._scanned
+        # A tree laid out as the served one already, leaf for leaf (a one-stage state's next snapshot), is
+        # checked whole where it lies, its banks never cut and stacked again; any other layout is cut onto
+        # its layers first.
+        laid_out = staged and [path for path, _ in jax.tree_util.tree_flatten_with_path(variables)[0]] == [
+            path for path, _ in self._source_shapes]
+        with self._context():
+            if laid_out:
+                incoming = normalized(variables, self._source_shapes)
+            else:
+                incoming = normalized(stored_layers(self.model, variables), self._layered_shapes)
+                if staged:
+                    incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
         # row 10822).
-        packed = pack_projections(normalized(stored_layers(self.model, variables), self._source_shapes),
-                                  self._weight_groups)
-        self.variables = reloaded(packed, self.variables)
+        packed = pack_projections(incoming, self._weight_groups)
+        self.variables = reloaded(packed, self.variables, borrowed=borrowed)
         if self.prefill_mesh is not None:
             self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)
         if progress is not None:
             self.progress = progress
         self.rows.reloaded()
+        if self.released:
+            with self._context():
+                self._open()
 
     def submit(self, prompt: Prompt, max_new_tokens: int | None = None, *,
                key: int | jax.Array, adapter: str | None = None) -> Ticket:
@@ -1179,6 +1289,8 @@ class Server:
         a continuation (`_Row.continuation`) with its own tokens and pages, all on the request's one ticket,
         which the first seated claims (`_claimed`) and the last finished settles with their generations in
         order (`_finish`)."""
+        if self.released:
+            raise ValueError("a released server admits a request once reload hands it weights")
         first = self._prepared(prompt, max_new_tokens, seed, fold, adapter)
         ticket = self._queued(first)
         for continuation in range(1, self.n):
@@ -1897,16 +2009,16 @@ def _reuses_prefixes(model: nn.Module, kv_cache: KVCache | None, strategy: Strat
 
 
 def _laid(model: nn.Module, cache: ServedCache | None, capacity: int, strategy: Strategy,
-          prefill_mesh: Mesh | None) -> KVCache | None:
+          prefill_mesh: Mesh | None, chunk: int | None = None) -> KVCache | None:
     """The layout a server lays its rows' cache in for `from_task`'s `cache`, None for a model of no
     layout, whose rows are whole: for None the model's own; for `DenseKV` the model's own unpaged, each
     row's cache whole; for `PagedKV` the model's own in pages of its `page_size` (the model's own, else
     `PAGE_SIZE`), its pool of `pages` (the model's own where its pages are the model's); and for
-    `PagedKV.shared` over a model that pages none, those pages only where they pay: where a server over them
-    keeps a prefix cache (`_reuses_prefixes`) and the model's max_seq_len holds a row of `capacity` in whole
-    pages (`_holds`), so requests over one prompt prefill it once (rows 5374, 5375), the model's own unpaged
-    elsewhere. A layout either names (`layout`) is laid in place of the model's, exactly: its format, its
-    offload, a paged one's page size (`PAGE_SIZE` where it names none) and pool."""
+    `PagedKV.shared` over a model that pages none, those pages only where they pay (`_pages_pay`: a prefix
+    cache kept, rows held in whole pages, at least the measured crossover's capacity), so requests over one
+    prompt prefill it once (rows 5374, 5375, 7420), the model's own unpaged elsewhere. A layout either names
+    (`layout`) is laid in place of the model's, exactly: its format, its offload, a paged one's page size
+    (`PAGE_SIZE` where it names none) and pool."""
     own = model.kv_cache if isinstance(model, Layered) else None
     if cache is None:
         return own
@@ -1928,8 +2040,43 @@ def _laid(model: nn.Module, cache: ServedCache | None, capacity: int, strategy: 
     paged = dataclasses.replace(base, page_size=size, pages=pages, groups=1)
     if not cache.shared or base.page_size is not None:
         return paged
-    pays = _holds(model, capacity, size) and _reuses_prefixes(model, paged, strategy, prefill_mesh)
+    measured = _measured(cache, base, chunk)
+    pays = _pages_pay(model, paged, capacity, strategy, prefill_mesh, measured=measured)
     return paged if pays else unpaged(base)
+
+
+def _measured(cache: ServedCache | None, base: KVCache | None, chunk: int | None = None) -> bool:
+    """Whether shared pages over `base` (`PagedKV.shared`) are chosen over whole rows by the measured
+    crossover (`SHARED_PAGES_FROM`): where pages are the server's own choice, not a layout's (`base`'s own
+    pages, the model's or the cache's) nor a requirement the caller states, a prefix cache it names
+    (`prefix_cache`), pages it offloads (`host_pages`) or a prompt prefilled in pieces (`chunk`), which
+    whole rows prefill only in a mixed admitting step a model or a mesh's row groups may refuse: each holds
+    at any capacity as before the crossover (rows 13278, 13539). One policy `_laid` and `served_layout`
+    read."""
+    stated = isinstance(cache, PagedKV) and (cache.prefix_cache is not None or cache.host_pages > 0)
+    return not stated and chunk is None and (base is None or base.page_size is None)
+
+
+SHARED_PAGES_FROM = 2048
+"""The row capacity from which a server pages its rows by itself (`PagedKV.shared`), where neither its
+caller (a stated prefix cache or host pages) nor the model's layout chooses pages (`_measured`): its
+measured workload's crossover. A GH200 serving Qwen3-0.6B's groups of 8 samples a prompt took 0.453 s paged
+against 0.439 s whole at 512-token prompts and 0.615 s against 1.154 s at 2048 (M-IG-11, row 7420); over
+prompts no two of which share (M-IG-12, an A100 and a GH200), pages of 64 drew 13-30% fewer output tokens a
+second at 256-512, and at 2048 the GH200 +1.1/+8.3/-3.2% at 32/64/128 slots, the A100 -11.0/-4.4% at 32/64.
+A heuristic of that workload: matched sweeps by device, concurrency, context and sharing would place it
+better."""
+
+
+def _pages_pay(model: nn.Module, paged: KVCache, capacity: int, strategy: Strategy,
+               prefill_mesh: Mesh | None, *, measured: bool = True) -> bool:
+    """Whether shared pages (`PagedKV.shared`) pay over whole rows of `capacity` slots: a server over
+    `paged` keeps a prefix cache (`_reuses_prefixes`), the model's max_seq_len holds a row in whole pages
+    (`_holds`), and, where `measured` (pages chosen over whole rows, not a model's own), the row is at
+    least the measured crossover's (`SHARED_PAGES_FROM`)."""
+    return ((not measured or (type(capacity) is int and capacity >= SHARED_PAGES_FROM))
+            and _holds(model, capacity, paged.page_size)
+            and _reuses_prefixes(model, paged, strategy, prefill_mesh))
 
 
 def _holds(model: nn.Module, capacity: int, page_size: int | None) -> bool:
@@ -1940,19 +2087,16 @@ def _holds(model: nn.Module, capacity: int, page_size: int | None) -> bool:
             and _rounded(capacity, ceiling, page_size) >= capacity)
 
 
-def _served_plan(strategy: Strategy, mesh: Mesh | None, chunk: int | None,
-                 prefix_cache: bool) -> Speculative | None:
+def _served_plan(strategy: Strategy, chunk: int | None, prefix_cache: bool) -> Speculative | None:
     """The speculative blocks a server's rows draw (`Dense.plan`), or None where they sample a token a step
-    (`Sample`); a beam search, and speculation where its rows cannot run it, refused by name."""
+    (`Sample`); a beam search, and speculation where its rows cannot run it, refused by name. Speculative
+    rows serve on a mesh as on one device: each block's device checks reach the next model call through
+    a mixture's `shard_map` (jax-ml/jax#40907, fixed in the pinned jax)."""
     if not isinstance(strategy, Sample | Speculative):
         raise ValueError("a server runs the row-wise sampler or speculative blocks; a beam search is "
                          "batch-wide")
     if isinstance(strategy, Sample):
         return None
-    if mesh is not None:
-        raise ValueError("speculative rows check each block's draws between its model calls, and jax's "
-                         "checkify carries no check into the shard_map a model on a mesh may run "
-                         "(jax-ml/jax#40907); serve speculation on one device")
     if chunk is not None or prefix_cache:
         raise ValueError("speculative rows prefill each prompt whole, its drafting state seeded by its "
                          "own prefill; serve without chunk and prefix_cache")
@@ -1970,10 +2114,11 @@ def _on_mesh(variables: Variables, mesh: Mesh) -> Variables:
 def _moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], jax.sharding.Sharding], *,
               phase: str) -> T:
     """`tree` placed by `sharding`, one for every leaf or each leaf's: where JAX moves it between the
-    device sets (`jax.device_put`, every array within this process's devices), as it does; between meshes
-    over several processes, each leaf gathered to every process's host (`collective_host`, every process
-    calling it) and each process's shards made of it, as JAX's transfers cannot move a sharded array to
-    another processes' device set."""
+    device sets (`jax.device_put`, every array within this process's devices); between meshes over several
+    processes, each leaf gathered to every process's host (`collective_host`, every process calling it)
+    and each process's shards made of it. JAX moves some such arrays directly (matching shard layouts over
+    a supported transport); this gather serves every placement until a two-slice witness qualifies that
+    arm."""
     leaves, structure = jax.tree.flatten(tree)
     targets = [sharding if isinstance(sharding, jax.sharding.Sharding) else sharding(leaf) for leaf in leaves]
     if all(leaf.is_fully_addressable and target.is_fully_addressable

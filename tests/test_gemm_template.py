@@ -15,7 +15,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, SUMS_IN_IEEE, generations, lowers, runs
 from jax.experimental.pallas import fuser
 from jax.sharding import AbstractDevice, AbstractMesh, AxisType, Mesh
-from reference_error import as_given, assert_as_exact, with_gradients
+from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
 from dew.nn.kernels import (
@@ -32,6 +32,7 @@ from dew.nn.kernels import (
 from dew.nn.kernels.templates import cost, mosaic_sm90, product, resources, tail
 from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
 from dew.nn.kernels.templates.gemm.hooks import Hooks
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
 
@@ -149,36 +150,38 @@ def doubled(acc):
 
 @dataclasses.dataclass(frozen=True)
 class Case:
-    """One call of the template: its hooks, their side operands from the drawn inputs, its outputs."""
+    """One call of the template: its hooks, their sides (`hooks.Side`) from the drawn inputs, its outputs."""
     prologue: object = None
-    prologue_operands: object = lambda x, w, ms, nw, b, u, s: ()
+    prologue_sides: object = lambda x, w, ms, nw, b, u, s: ()
     epilogue: object = None
-    epilogue_operands: object = lambda x, w, ms, nw, b, u, s: ()
+    epilogue_sides: object = lambda x, w, ms, nw, b, u, s: ()
     out_dtypes: tuple = (jnp.bfloat16,)
     dense: bool = False
 
 
 CASES = {
     "plain": Case(),
-    "norm and bias": Case(normed, lambda x, w, ms, nw, b, u, s: ((ms, ("rows",)), (nw, ("depth",))),
-                          biased, lambda x, w, ms, nw, b, u, s: ((b, ("columns",)),)),
-    "gated prologue": Case(gated, lambda x, w, ms, nw, b, u, s: ((u, ("rows", "depth")),)),
-    "cast prologue": Case(casted, lambda x, w, ms, nw, b, u, s: ((s, ("depth",)),)),
+    "norm and bias": Case(normed, lambda x, w, ms, nw, b, u, s: (Side(ms, ("rows",)), Side(nw, ("depth",))),
+                          biased, lambda x, w, ms, nw, b, u, s: (Side(b, ("columns",)),)),
+    "gated prologue": Case(gated, lambda x, w, ms, nw, b, u, s: (Side(u, ("rows", "depth")),)),
+    "cast prologue": Case(casted, lambda x, w, ms, nw, b, u, s: (Side(s, ("depth",)),)),
     "broadcast axes": Case(normed_broadcast,
-                           lambda x, w, ms, nw, b, u, s: ((ms[:, None], ("rows", None)), (nw, ("depth",))),
-                           biased_row, lambda x, w, ms, nw, b, u, s: ((b[None, :], (None, "columns")),)),
-    "scaled": Case(epilogue=scaled, epilogue_operands=lambda x, w, ms, nw, b, u, s: ((s, ("columns",)),),
+                           lambda x, w, ms, nw, b, u, s: (Side(ms[:, None], ("rows", None)),
+                                                          Side(nw, ("depth",))),
+                           biased_row, lambda x, w, ms, nw, b, u, s: (Side(b[None, :], (None, "columns")),)),
+    "scaled": Case(epilogue=scaled, epilogue_sides=lambda x, w, ms, nw, b, u, s: (Side(s, ("columns",)),),
                    out_dtypes=(jnp.float32,)),
     # Each row its own scale (routing weights'): a cooperative consumer reads its half's rows of it.
     "row scaled": Case(epilogue=scaled_rows,
-                       epilogue_operands=lambda x, w, ms, nw, b, u, s: ((ms, ("rows",)),)),
+                       epilogue_sides=lambda x, w, ms, nw, b, u, s: (Side(ms, ("rows",)),)),
     "two outputs": Case(epilogue=doubled, out_dtypes=(jnp.bfloat16, jnp.float32)),
     "wide output": Case(out_dtypes=(jnp.float32,)),
     "dense": Case(out_dtypes=(jnp.float32,), dense=True),
-    "dense norm and bias": Case(normed, lambda x, w, ms, nw, b, u, s: ((ms, ("rows",)), (nw, ("depth",))),
-                                biased, lambda x, w, ms, nw, b, u, s: ((b, ("columns",)),), dense=True),
+    "dense norm and bias": Case(normed,
+                                lambda x, w, ms, nw, b, u, s: (Side(ms, ("rows",)), Side(nw, ("depth",))),
+                                biased, lambda x, w, ms, nw, b, u, s: (Side(b, ("columns",)),), dense=True),
     "dense scaled": Case(epilogue=scaled,
-                         epilogue_operands=lambda x, w, ms, nw, b, u, s: ((s, ("columns",)),),
+                         epilogue_sides=lambda x, w, ms, nw, b, u, s: (Side(s, ("columns",)),),
                          out_dtypes=(jnp.float32,), dense=True),
     "dense two outputs": Case(epilogue=doubled, out_dtypes=(jnp.bfloat16, jnp.float32), dense=True),
 }
@@ -202,8 +205,8 @@ def _dew(case, **kw):
     def run(x, w, ms, nw, b, u, s):
         drawn = (x, w, ms, nw, b, u, s)
         outs = gemm.gemm(x, w[1] if case.dense else w, None if case.dense else jnp.asarray(SIZES),
-                             prologue=case.prologue, prologue_operands=case.prologue_operands(*drawn),
-                             epilogue=case.epilogue, epilogue_operands=case.epilogue_operands(*drawn),
+                             prologue=Hook(case.prologue, case.prologue_sides(*drawn)),
+                             epilogue=Hook(case.epilogue, case.epilogue_sides(*drawn)),
                              out_dtype=case.out_dtypes[0],
                              out_dtypes=case.out_dtypes if len(case.out_dtypes) > 1 else None, **kw)
         return outs if isinstance(outs, tuple) else (outs,)
@@ -226,7 +229,7 @@ def _plain(case, *, truth: bool = False):
     def run(x, w, ms, nw, b, u, s):
         drawn, h = (x, w, ms, nw, b, u, s), x
         if case.prologue is not None:
-            h = operand(case.prologue(x, *(a for a, _ in case.prologue_operands(*drawn))), jnp.bfloat16)
+            h = operand(case.prologue(x, *(side.value for side in case.prologue_sides(*drawn))), jnp.bfloat16)
         wide = jnp.promote_types(x.dtype, jnp.float32)
         matrix = operand(w, jnp.bfloat16).astype(h.dtype)
         if case.dense:
@@ -234,7 +237,7 @@ def _plain(case, *, truth: bool = False):
         else:
             acc = jax.lax.ragged_dot(h, matrix, jnp.asarray(SIZES), preferred_element_type=wide)
         if case.epilogue is not None:
-            acc = case.epilogue(acc, *(a for a, _ in case.epilogue_operands(*drawn)))
+            acc = case.epilogue(acc, *(side.value for side in case.epilogue_sides(*drawn)))
         outs = acc if isinstance(acc, tuple) else (acc,)
         dtypes = (jnp.float64,) * len(outs) if truth else case.out_dtypes
         return tuple(out.astype(dtype) for out, dtype in zip(outs, dtypes, strict=True))
@@ -320,16 +323,16 @@ def a_cooperative_tile_holds_check_1_with_its_hooks(case: str, forward: tiling.T
 @pytest.mark.parametrize("forward", [PINGPONG, PINGPONG_PAIRED], ids=["one multiprocessor", "a pair"])
 @pytest.mark.parametrize("case", ["plain", "dense plain"])
 def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
-    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: its two consumers take
-    alternate tiles whole, their products in turn on the tensor cores, each finishing its tile while the
-    other issues the next), interpreted, grouped and dense, a program's tiles more than its consumers: the
-    value and every gradient as exact as the plain program's from float64 truth, the kernel gradient on the
-    cooperative tile (which takes no ping-pong, its consumers each preparing half of a step's rows); on one
-    multiprocessor and on a multicast pair (`PINGPONG_PAIRED`)."""
+    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: two consumers taking
+    alternate tiles whole, each finishing its tile while the other issues the next), interpreted, grouped and
+    dense: as exact as the plain program's from float64 truth; a dense kernel gradient on 64 x 64 ping-pong
+    (its stages read as loaded: four tiles a multiprocessor, two a pair), a grouped one's on the cooperative
+    tile (its consumers preparing halves of a step's rows); on one multiprocessor and on a multicast pair."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
-    pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: COOPERATIVE}
+    gradient = dataclasses.replace(forward, block_m=64, block_n=64) if spec.dense else COOPERATIVE
+    pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: gradient}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients at {forward}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
@@ -340,12 +343,12 @@ def test_a_tile_its_consumers_feed_holds_check_1_with_its_gradients(case):
     """The Hopper launches pinned to a cooperative tile its first consumer feeds (`FED`), interpreted, its
     rings reused across a program's tiles, grouped and dense: the value and every gradient through the
     template's reverse mode, each product (forward, input gradient, kernel gradient) on that tile, as exact
-    as the plain program's from float64 truth, eagerly (the interpreter's ordered callbacks). Its hooked
+    as the plain program's from float64 truth. Its hooked
     forms hold check 1 at `test_a_cooperative_tile_holds_check_1_with_its_hooks`."""
     spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
     pinned = {grouped_matmul.MosaicGmm: FED, grouped_matmul.MosaicTgmm: FED}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients at {FED}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
@@ -369,15 +372,11 @@ def _gradients(run):
 @pytest.mark.parametrize("case", GRADIENT_CASES)
 def test_the_templates_gradients_hold_check_1(generation_name, case):
     """Every operand's cotangent through the template's own reverse mode, against JAX's derivative of
-    the plain program, from float64 truth. The Mosaic interpreters run ordered callbacks, which a jitted
-    `linear_call` cannot carry, so their gradients run eagerly."""
+    the plain program, from float64 truth, each generation's arm compiled by the gate."""
     spec = CASES[case]
     with generation.assumed(generation_name):
-        dew = _gradients(_dew(spec, interpret_on_cpu=True))
-        # The sm90 interpreter runs eagerly; the gate compiles the other generations' arm itself.
-        dew = as_given(dew) if generation_name == "sm90" else dew
-        assert_as_exact(dew, _gradients(_plain(spec)), _gradient_draw(spec),
-                        f"{case} gradients on {generation_name}", seeds=SEEDS,
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
+                        _gradient_draw(spec), f"{case} gradients on {generation_name}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
 
@@ -422,8 +421,8 @@ def test_every_variant_of_the_mosaic_launches_holds_check_1(generation_name):
         for kernel, dew, plain in calls:
             configs = each_config(kernel, dew, *draw(0))
             assert len(configs) > 1, kernel.__name__
-            for config in configs:
-                with tuning.pinned({kernel: config}):
+            for pin, config in configs:
+                with tuning.pinned({pin: config}):
                     assert_as_exact(dew, jax.jit(plain), draw, f"{kernel.__name__} at {config}", seeds=SEEDS,
                                     truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
@@ -500,9 +499,9 @@ def test_an_empty_rows_undefined_derivative_reaches_no_shared_gradient():
     w = jnp.ones((1, DEPTH, WIDTH)) / DEPTH
 
     def through(x, ms, nw, w, *, sizes, interpret):
-        out = gemm.gemm(x, w, jnp.asarray(sizes), prologue=normed,
-                            prologue_operands=((ms, ("rows",)), (nw, ("depth",))), out_dtype=jnp.float32,
-                            interpret_on_cpu=interpret)
+        out = gemm.gemm(x, w, jnp.asarray(sizes),
+                        prologue=Hook(normed, (Side(ms, ("rows",)), Side(nw, ("depth",)))),
+                        out_dtype=jnp.float32, interpret_on_cpu=interpret)
         return jnp.sum(out)
 
     with generation.assumed("sm80"):
@@ -543,9 +542,8 @@ def test_the_prologues_rounding_is_in_its_derivative():
     ct = jnp.zeros((1, WIDTH)).at[0, :2].set(jnp.asarray([1.0, 0.125]))
 
     def loss(scale, *, interpret):
-        out = gemm.gemm(x, w, jnp.asarray([1]), prologue=casted,
-                            prologue_operands=((scale, ("depth",)),), out_dtype=jnp.float32,
-                            interpret_on_cpu=interpret)
+        out = gemm.gemm(x, w, jnp.asarray([1]), prologue=Hook(casted, (Side(scale, ("depth",)),)),
+                        out_dtype=jnp.float32, interpret_on_cpu=interpret)
         return jnp.sum(out * ct)
 
     def plain(scale):
@@ -570,7 +568,7 @@ def test_a_prologue_never_sees_the_depths_padding(generation_name, sizes):
     with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as routes):
         out = jax.jit(lambda x, w: gemm.gemm(x, w, None if sizes is None else jnp.asarray(sizes),
-                                             prologue=reciprocal, out_dtype=jnp.float32,
+                                             prologue=Hook(reciprocal), out_dtype=jnp.float32,
                                              interpret_on_cpu=True))(x, w)
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
     np.testing.assert_array_equal(np.asarray(out), np.full((3, 16), 17.0))
@@ -592,10 +590,9 @@ def test_a_dense_product_whose_extents_no_tile_divides_holds_check_1(transpose_r
         return x, w, ms, nw, b, jnp.asarray(rng.normal(size=(65, 100)), jnp.bfloat16)
 
     def dew(x, w, ms, nw, b):
-        return gemm.gemm(x, w, None, prologue=normed,
-                             prologue_operands=((ms, ("rows",)), (nw, ("depth",))), epilogue=biased,
-                             epilogue_operands=((b, ("columns",)),), out_dtype=jnp.bfloat16,
-                             transpose_rhs=transpose_rhs, interpret_on_cpu=True)
+        return gemm.gemm(x, w, None, prologue=Hook(normed, (Side(ms, ("rows",)), Side(nw, ("depth",)))),
+                         epilogue=Hook(biased, (Side(b, ("columns",)),)), out_dtype=jnp.bfloat16,
+                         transpose_rhs=transpose_rhs, interpret_on_cpu=True)
 
     def plain(x, w, ms, nw, b, wide=jnp.float32, out=jnp.bfloat16):
         # A 16-bit output: an fp32 one's cotangent makes the kernel gradient an fp32 product, XLA's.
@@ -760,7 +757,7 @@ def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs)
 def test_an_amperes_decode_product_splits_its_depth_over_the_wave(rows, transpose_rhs):
     """An A100 decode step's dense product over a 2048 x 2048 matrix (row 483's input gradient), the matrix
     lying either way, derives a legal tile, swapped or not as its walk prices, whose depth splits until its
-    programs fill most of the wave (`pricing.split_count` pricing the matrix's stream): its steps priced
+    programs fill most of the wave (`pricing.best_splits` pricing the matrix's stream): its steps priced
     at their MMA alone, it walked 12 programs on 108 multiprocessors at 2.8-3.0x XLA's time (M-NS-12)."""
     launch = grouped_matmul.MosaicGmm()
     bound = launch.bind(jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16),
@@ -1020,10 +1017,10 @@ def test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_on
     row tile's columns are one band and no band walks a group's rows again (M-EM-68: Mixtral's down on a
     GH200 read 7.40 GB at the band of 8 and 6.73 at every column tile, 1.037x and 0.997x CUTLASS's
     forward)."""
-    band = resources.band(132, 128, 128, columns, grouped=grouped, cluster=2)
+    rows = 6
+    band = resources.band(132, 256, 128, columns, row_tiles=rows, grouped=grouped, cluster=2)
     assert 1 <= band <= columns, band
     assert band == columns if grouped else band & (band - 1) == 0, band
-    rows = 6
     walk = jax.vmap(lambda index: tail.planar_snake(index, (rows, columns), 1, band))(
         jnp.arange(rows * columns, dtype=jnp.int32))
     assert sorted(zip(*(np.asarray(side).tolist() for side in walk), strict=True)) == [
@@ -1079,14 +1076,16 @@ def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic()
     def per_flop(tiles, target):
         family = pricing.family_of(tiles, jnp.bfloat16)
         flops = 2 * tiles.block_m * pricing.tile_columns(tiles, family) * tiles.block_k
-        return pricing.step_seconds(tiles, target, (2, 2)) / flops
+        return pricing.step_seconds(tiles, target, (2, 2), issued=jnp.bfloat16) / flops
 
     assert per_flop(pair, b200) < per_flop(one_cta, b200)
     cooperative = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, family="wgmma")
     tensor = cost.rates(h100, device=False).tensor
-    assert pricing.step_seconds(cooperative, h100, (2, 2)) == 2 * 128 * 256 * 64 / tensor
-    walk = pricing.split_walk(pair, groups=1, rows=24576, depth=9216, width=2560, itemsizes=(2, 2), stored=2,
-                                 multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
+    assert pricing.step_seconds(cooperative, h100, (2, 2), issued=jnp.bfloat16) == 2 * 128 * 256 * 64 / tensor
+    walk = pricing.gmm_walk(pair, pricing.family_of(pair, jnp.bfloat16), rows=9216, called=9216, width=2560,
+                            depth=24576, groups=None).priced(
+        operand_bytes=0, held=9216, width=2560, stored=2, uniform_depth=True, itemsizes=(2, 2),
+        multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
     assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
 
 
@@ -1137,10 +1136,10 @@ def test_a_kernel_gradients_tail_is_priced_in_its_parts_steps_whatever_multiproc
     times too short)."""
     h100 = generation.gpu_target("sm90")
     few, more = (dataclasses.replace(h100, multiprocessors=count) for count in (8, 64))
-    assert (pricing.step_seconds(COOPERATIVE, few, (2, 2))
-            == pricing.step_seconds(COOPERATIVE, more, (2, 2)))
-    assert (pricing.handoff_steps(COOPERATIVE, few, (2, 2))
-            == pricing.handoff_steps(COOPERATIVE, more, (2, 2)))
+    assert (pricing.step_seconds(COOPERATIVE, few, (2, 2), issued=jnp.bfloat16)
+            == pricing.step_seconds(COOPERATIVE, more, (2, 2), issued=jnp.bfloat16))
+    assert (pricing.handoff_steps(COOPERATIVE, few, (2, 2), issued=jnp.bfloat16)
+            == pricing.handoff_steps(COOPERATIVE, more, (2, 2), issued=jnp.bfloat16))
     for steps in (2, 4, 16, 64):
         decided = {pricing.balanced_tail(COOPERATIVE, (1, 11), steps, (2, 2), target, 8) is not None
                    for target in (few, more)}
@@ -1328,7 +1327,7 @@ def test_a_side_operands_rows_may_be_any_of_its_dimensions(generation_name):
     sizes = jnp.asarray(SIDE_SIZES)
     for hook, layout, transposed in SIDE_LAYOUTS:
         def dew(x, w, dy, side, hook=hook, layout=layout, transposed=transposed):
-            options = {"prologue": hook, "prologue_operands": ((side.T if transposed else side, layout),),
+            options = {"prologue": Hook(hook, (Side(side.T if transposed else side, layout),)),
                        "out_dtype": jnp.float32, "interpret_on_cpu": True}
             return gemm.gemm(x, w, sizes, **options), gemm.gemm_t(x, dy, sizes, **options)
 
@@ -1357,7 +1356,7 @@ def test_a_side_operand_names_one_launch_axis_per_dimension():
     for operand, axes in ((jnp.ones((8,)), ("columns",)), (jnp.ones((8, 2)), ("rows", None)),
                           (jnp.ones((1,)), (None,))):
         with pytest.raises(ValueError):
-            gemm.gemm(x, w, jnp.asarray([8]), prologue=normed, prologue_operands=((operand, axes),),
+            gemm.gemm(x, w, jnp.asarray([8]), prologue=Hook(normed, (Side(operand, axes),)),
                           out_dtype=jnp.float32)
 
 
@@ -1409,7 +1408,7 @@ def test_the_epilogue_applies_to_every_row(generation_name):
     x, w, _, _, b, *_ = _draw(1)
     with generation.assumed(generation_name):
         out = jax.jit(lambda x, w, b: gemm.gemm(
-            x, w, jnp.asarray(SIZES), epilogue=biased, epilogue_operands=((b, ("columns",)),),
+            x, w, jnp.asarray(SIZES), epilogue=Hook(biased, (Side(b, ("columns",)),)),
             out_dtype=jnp.float32, interpret_on_cpu=True))(x, w, b)
     expected = np.broadcast_to(np.asarray(b), (ROWS - ROUTED, WIDTH))
     np.testing.assert_array_equal(np.asarray(out)[ROUTED:], expected)
@@ -2130,12 +2129,12 @@ def test_a_cooperative_tiles_gradients_hold_check_1():
     cotangent passes through it 16-bit, so every reverse
     product is a Mosaic launch: the input gradient through the cooperative transposed launch, the kernel
     gradient through the cooperative kernel gradient, each consumer its depth half, against JAX's
-    derivative of the plain program (eagerly: `test_the_templates_gradients_hold_check_1`)."""
+    derivative of the plain program (`test_the_templates_gradients_hold_check_1`)."""
     case = "bias"
-    spec = Case(epilogue=biased, epilogue_operands=lambda x, w, ms, nw, b, u, s: ((b, ("columns",)),))
+    spec = Case(epilogue=biased, epilogue_sides=lambda x, w, ms, nw, b, u, s: (Side(b, ("columns",)),))
     pinned = {grouped_matmul.MosaicGmm: COOPERATIVE, grouped_matmul.MosaicTgmm: COOPERATIVE}
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
-        assert_as_exact(as_given(_gradients(_dew(spec, interpret_on_cpu=True))), _gradients(_plain(spec)),
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} cooperative gradients", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
 
@@ -2231,8 +2230,7 @@ def test_a_pin_names_only_a_config_the_launchs_kernel_takes():
                 jax.jit(run).trace(*args)
             with tuning.pinned({launch: legal}), tuning.seen() as launches:
                 jax.jit(run).trace(*args)
-        assert legal in {config for (op, _), (config, _) in zip(launches, launches.taken, strict=True)
-                         if isinstance(op, launch)}
+        assert legal in {observed.config for observed in launches if isinstance(observed.op, launch)}
 
 
 @pytest.mark.parametrize("trans_rhs", [False, True], ids=["forward", "input gradient"])
@@ -2329,9 +2327,8 @@ def test_an_integer_side_operand_takes_no_gradient():
 
     def gradient(*, interpret):
         def loss(x, w):
-            out = gemm.gemm(x, w, jnp.asarray(SIZES), prologue=selected,
-                                prologue_operands=((mask, ("rows",)),), out_dtype=jnp.float32,
-                                interpret_on_cpu=interpret)
+            out = gemm.gemm(x, w, jnp.asarray(SIZES), prologue=Hook(selected, (Side(mask, ("rows",)),)),
+                            out_dtype=jnp.float32, interpret_on_cpu=interpret)
             return jnp.sum(out)
         return jax.jit(jax.grad(loss))
 

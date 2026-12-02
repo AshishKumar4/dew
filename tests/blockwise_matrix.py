@@ -7,8 +7,9 @@ Each cell runs the product's forward alone: the primitive has no gradient of its
 FP8 products of their own requantized operands, row 2513). It is held to the product with the selector's other
 kernel named, `xla` (`generation.chosen`, check 1), from the float64 sum of the dequantized blocks.
 
-The kernel under test is the template, named where the cells run it (no receipt yet qualifies it, so its
-selector, `gemm.BLOCKWISE_FP8`, takes it by name alone): the cells' `CHOICES` are `blockwise_fp8`.
+The kernel under test is the template, named where the cells run it (its selector, `gemm.BLOCKWISE_FP8`,
+takes it unnamed only for the products a receipt timed, `grouped_cells.BLOCKWISE_CELLS`): the cells'
+`CHOICES` are `blockwise_fp8`.
 
 What the route serves is read from the product's own selector: the product traced for its shapes as the
 case's generation with the template named, the route its choice reports the template.
@@ -100,12 +101,12 @@ xla/stream_executor/cuda/cuda_blas_lt.cc), and a dot stating none takes the lane
 JAX_DEFAULT_MATMUL_PRECISION=highest (tests/lane_environment.py), under which the arm summed in fp32."""
 
 
-def cublaslt_arm(fn, inputs):
+def cublaslt_arm(fn):
     """`fn`, a program whose dots multiply FP8 codes into fp32, compiled as cuBLASLt's FP8 GEMM runs each
     (`generation_support.cublas_compiled`), the reference arm of a block-scaled FP8 form on Hopper
     (docs/design/testing.md, "FP8 products": held at parity with cuBLASLt, the owner's ruling of 2026-11-11);
     on a CPU its dots are XLA's own, exact."""
-    return cublas_compiled(fn, inputs, "__cublas$lt$matmul$f8")
+    return cublas_compiled(fn, "__cublas$lt$matmul$f8")
 
 
 def cublaslt(sizes, out_dtype: str) -> callable:
@@ -130,6 +131,33 @@ def cublaslt(sizes, out_dtype: str) -> callable:
                 out = out + jnp.where(mine, partial * row_scales[block, :, None] * columns[None, :], 0)
         return out.astype(out_dtype)
     return run
+
+
+def cublaslt_shares(rows, matrices, row_scales, column_scales):
+    """The receipt reference, one expert's equally sized share of rows at a time. Only its current
+    128-deep block goes to cuBLASLt; no change of layout copies the bank of E4M3 bytes. Scale each fp32
+    partial by its row and column scales, then add it to the running sum in depth order."""
+    groups, width, depth = matrices.shape
+    count, blocks = rows.shape[0], row_scales.shape[0]
+    share, per = count // groups, width // column_scales.shape[-1]
+
+    def expert(operands):
+        codes, matrix, by_rows, by_columns = operands
+
+        def scaled(block):
+            def slab(bits):
+                current = jax.lax.dynamic_slice_in_dim(bits, block * 128, 128, axis=1)
+                return jax.lax.bitcast_convert_type(current, jnp.float8_e4m3fn)
+
+            partial = jnp.dot(slab(codes), slab(matrix).T, precision=CUBLASLT_PRECISION,
+                              preferred_element_type=jnp.float32)
+            return partial * by_rows[block, :, None] * jnp.repeat(by_columns[block], per)[None, :]
+
+        return jax.lax.fori_loop(1, blocks, lambda block, out: out + scaled(block), scaled(0))
+
+    row_blocks = row_scales.reshape(blocks, groups, share).swapaxes(0, 1)
+    return jax.lax.map(expert, (rows.reshape(groups, share, depth), matrices, row_blocks,
+                                column_scales)).reshape(count, width)
 
 
 def truth(sizes) -> callable:
@@ -164,7 +192,7 @@ def a_blockwise_fp8_product_is_on_par(case: tuple[str, ...]) -> None:
     combination = dict(zip(AXES["blockwise_fp8"], case, strict=True))
     groups, out_dtype = int(combination["groups"]), combination["out_dtype"]
     draw = functools.partial(_operands, combination)
-    reference = cublaslt_arm(cublaslt(_sizes(groups), out_dtype), draw(0))
+    reference = cublaslt_arm(cublaslt(_sizes(groups), out_dtype))
     with generation.routes() as routes:
         assert_as_exact(jax.jit(_product(groups, out_dtype, "mosaic")), reference, draw, "-".join(case),
                         seeds=SEEDS, truth_fn=truth(_sizes(groups)))

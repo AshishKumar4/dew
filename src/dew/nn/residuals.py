@@ -6,6 +6,10 @@ import contextlib
 import contextvars
 import enum
 
+from jax.ad_checkpoint import checkpoint_name
+
+from dew import _cache
+
 
 class Residual(enum.StrEnum):
     """A value a block names as it runs (`checkpoint_name`), each after the projection that
@@ -25,8 +29,8 @@ class Residual(enum.StrEnum):
     network and momentum as each chunk of its scan hands them on
     (`dew.nn.memory.CARRY`), `memory_chunk` the values a chunk of its scan
     computes for its backward (each token's inner gradients and steps), which a
-    rung recomputing it has the chunk recompute from its carry, and the MLP names cover the dense MLP
-    and the routed experts alike. A remat policy picks from these; a
+    rung recomputing it has the chunk recompute from its carry. `gated_product` is the rounded activation
+    between gate/up and down; only a rung naming it retains it. A remat policy picks from these; a
     name off the list is a typo that would otherwise recompute silently."""
 
     Q_PROJ = 'q_proj'
@@ -46,6 +50,7 @@ class Residual(enum.StrEnum):
     MEMORY_CHUNK = 'memory_chunk'
     GATE_PROJ = 'gate_proj'
     UP_PROJ = 'up_proj'
+    GATED_PRODUCT = 'gated_product'
     DOWN_PROJ = 'down_proj'
 
 
@@ -62,6 +67,35 @@ MEMORY_RESIDUALS = (Residual.MEMORY_CARRY, Residual.MEMORY_CHUNK)
 RESIDUALS = tuple(Residual)
 """Every name a block marks (`Residual`): a remat policy picks from these, a name off them a typo that would
 otherwise recompute silently."""
+GATHERED_WEIGHTS = 'gathered_weights'
+"""A layer's compute weight gathered whole from its shards where a product reads it (`sharding.on_shards`'
+`gathered` operands, `dew.nn.moe`'s expert banks), named on the gathered value itself. No `Residual`, so no
+remat policy names it: a step saves it only where its plan keeps gathered weights (`keeping_gathered`), the
+forward's copy read by the backward's recompute and products at the cost of holding every layer's across the
+step; otherwise the recompute gathers it again."""
+
+@contextlib.contextmanager
+def keeping_gathered(kept: bool = True):
+    """Trace the step inside with each layer's gathered weights kept for its backward or not
+    (`dew._cache.GATHERED`, which JAX keys its traces on): every block's remat saves them beside its rung's
+    names (`with_gathered`), a launch's product per shard gathering its weight in its map
+    (`dew.nn.kernels.projections.mapped_shards`) and the partitioner's reading its weight gathered whole
+    before it (`dew.nn.kernels.projections.held_whole`), each gathered value named (`GATHERED_WEIGHTS`)."""
+    with _cache.GATHERED(new_value=kept):
+        yield
+
+
+def keeps_gathered() -> bool:
+    """Whether the step traced keeps each layer's gathered weights for its backward (`keeping_gathered`)."""
+    return bool(_cache.GATHERED.value)
+
+
+def with_gathered(names) -> tuple[str, ...]:
+    """`names` a remat saves, with the gathered weights' where the step traced keeps them
+    (`keeps_gathered`)."""
+    return (*names, GATHERED_WEIGHTS) if keeps_gathered() else tuple(names)
+
+
 ATTENTION_CONTEXT_RESIDUALS = (*ATTENTION_RESIDUALS, Residual.CONTEXT)
 """An attention mixer's names, its projections and its context."""
 DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_RESIDUALS)
@@ -69,7 +103,8 @@ DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_R
 the delta rule's three."""
 
 
-RECOMPUTED: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("recomputed", default=())
+RECOMPUTED: contextvars.ContextVar[tuple[str, ...] | None] = contextvars.ContextVar(
+    "recomputed", default=None)
 """The residuals a decoder block's remat rung has the layers that compute them recompute, the block
 keeping every other (`dew.nn.backbones.decoder_block.RematPolicy.recompute`): a delta rule traced
 inside recomputes its memory in its backward where this names 'delta_memory'
@@ -77,20 +112,72 @@ inside recomputes its memory in its backward where this names 'delta_memory'
 layers (`recomputing`); held here, beside the names, so a block reads it without importing a recurrence's
 kernels."""
 
+RETAINED: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("explicitly_retained", default=())
+"""Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
+
+
+def recurrence_output(x):
+    """A recurrence's output `x` under both names a remat policy reads it by: `Residual.SCAN`, the
+    recurrence's own, and `Residual.CONTEXT`, a mixer's output before its out projection, as MaxText's recipes
+    keep it. A mixer whose gated norm follows its recurrence names the output the norm reads so, never the
+    normed output (`dew.nn.kernels.recurrence_chunk`): a rung keeping it keeps one array a layer and forms the
+    norm again in XLA for the out projection's pullback (row 14433)."""
+    return checkpoint_name(checkpoint_name(x, Residual.SCAN), Residual.CONTEXT)
+
 
 def recomputed_memory() -> bool:
     """Whether the layers traced here recompute the delta rule's memory in their backward (`RECOMPUTED`): the
     template's call takes it as an argument (`template.mosaic_rule`'s `recomputed`), so the selectors' binds
     (`port_kernel`, `scan_kernel`) and the run's (`template_rule`) read it alike, and a launch a compile
     refused under the rung is the one the route judges (row 4133)."""
-    return Residual.DELTA_MEMORY in RECOMPUTED.get()
+    return Residual.DELTA_MEMORY in (RECOMPUTED.get() or ())
 
 
 @contextlib.contextmanager
-def recomputing(names: tuple[str, ...]):
-    """Trace the layers inside with `names` recomputed by the layers that compute them (`RECOMPUTED`)."""
+def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = ()):
+    """Install a rung's recomputed and retained names; None restores a trace with no rung."""
     token = RECOMPUTED.set(names)
+    saved = RETAINED.set(retained)
     try:
         yield
     finally:
+        RETAINED.reset(saved)
         RECOMPUTED.reset(token)
+
+
+def memory_chunks(laid, *operands):
+    """An in-context memory's chunks in turn (`lax.scan`) from its call's own `operands`: `laid(*operands)`
+    gives `(body, carry, xs)`, its pure layout of them into chunks (pads, transposes, casts, its entering
+    carry) and `body(carry, x) -> (carry, outputs)`, run over `xs` with the memory's remat seams
+    (`MEMORY_RESIDUALS`): each chunk's entering carry named its carry (`Residual.MEMORY_CARRY`), the carry it
+    leaves with its outputs its chunk's own values (`Residual.MEMORY_CHUNK`). Where the run's rung recomputes
+    the chunks (`RECOMPUTED`, read at the call) the layout and the scan are one recompute region over the
+    operands, saving each chunk's entering carry and what the rung itself keeps (`RETAINED`), so the backward
+    lays the chunks out again from the operands and recomputes each from the carry it entered with: laid out
+    before the region, the scan kept its chunk-laid copies of a call's queries, keys and values, three fp32
+    copies a call's size (row 14639). One driver for every memory's chunks (`dew.nn.memory`'s, the
+    mini-batched forms', `dew.nn.kernels.recurrence_inner`)."""
+    import jax
+    from jax.ad_checkpoint import checkpoint_name
+
+    recomputed = Residual.MEMORY_CHUNK in (RECOMPUTED.get() or ())
+
+    def walked(*operands):
+        body, carry, xs = laid(*operands)
+
+        def chunk(entered, x):
+            return checkpoint_name(body(entered, x), Residual.MEMORY_CHUNK)
+
+        # Each chunk recomputed from the carry it entered with where the rung recomputes them, that carry
+        # named outside the chunk's own recompute, so the region's policy keeps it.
+        step = jax.checkpoint(chunk, prevent_cse=False) if recomputed else chunk
+
+        def named(carry, x):
+            return step(checkpoint_name(carry, Residual.MEMORY_CARRY), x)
+
+        return jax.lax.scan(named, carry, xs)
+
+    if not recomputed:
+        return walked(*operands)
+    policy = jax.checkpoint_policies.save_only_these_names(Residual.MEMORY_CARRY, *RETAINED.get())
+    return jax.checkpoint(walked, policy=policy)(*operands)

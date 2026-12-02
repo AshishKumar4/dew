@@ -54,11 +54,11 @@ from dew.decision.layout import (
     Layout,
     Specials,
     per_question,
-    render,
     with_context,
 )
 from dew.decision.model import DecisionModel
 from dew.decision.questions import (
+    JEV_SCORE_LEVELS,
     KINDS,
     Answer,
     Choice,
@@ -67,9 +67,11 @@ from dew.decision.questions import (
     JevConfidence,
     NoulAnswer,
     Question,
+    Score,
     ScoreAnswer,
 )
 from dew.decision.shared_state import fork_depth, joint
+from dew.decision.values import render
 from dew.inference import scoring
 from dew.inference.tasks import (
     InItsForm,
@@ -1415,9 +1417,9 @@ class Decide(SavedRunTask, InItsForm):
         responses, in order.
 
         A list's bodies are answered as each would be alone, their rows scored
-        together within the budget (`batch`); a body Jev would refuse takes its
-        refusal, the ValueError a lone body raises, in its place, and the others
-        are answered all the same.
+        together within the budget (`batch`); a body the task refuses alone, under
+        the same mode, takes that refusal, the ValueError a lone body raises, in its
+        place, and the others are answered all the same.
 
         The request holds `state` and `questions` in Jev's wire format, and
         optionally `model`, which this task ignores. The response holds `model` (this
@@ -1430,8 +1432,11 @@ class Decide(SavedRunTask, InItsForm):
 
         Beyond Jev's fields a request may carry `images`: a list of
         images, each a PIL image, encoded image bytes, or a base64 string, bare or as
-        a `data:` URL. `strict` answers as Jev's own endpoint does: the request's
-        extension fields are dropped and the response holds Jev's fields alone.
+        a `data:` URL; and a score of more than ten levels, as many as the layout
+        letters, or keyed by numeric level. `strict` answers as Jev's own endpoint
+        does: the request's extension fields are dropped, a score Jev refuses (its
+        criteria not a list of 1 to 10 levels, `JEV_SCORE_LEVELS`) is refused, and
+        the response holds Jev's fields alone.
         Otherwise a task whose labels are read at an answer cue (a readout of
         labels that pools no spans) over a looped backbone under an exit
         threshold (`Loop.exit_threshold`) adds each answer's `exit_pass`, the
@@ -1492,10 +1497,13 @@ class Decide(SavedRunTask, InItsForm):
             raise ValueError(f"a request holds state, questions and model, not {sorted(unknown)}")
         if "state" not in request:
             raise ValueError("a request needs a state")
+        wires = record(request.get("questions"), "questions")
         questions = {name: Question.from_wire(record(wire, f"questions.{name}"))
-                     for name, wire in record(request.get("questions"), "questions").items()}
+                     for name, wire in wires.items()}
         if not questions:
             raise ValueError("a request needs at least one question")
+        if strict:
+            _jev_scores(wires, questions)
         state = json_value(request["state"], "state")
         context = None if strict or "context" not in request else json_value(request["context"], "context")
         return state, questions, [] if strict else decoded_images(request.get("images")), context
@@ -1520,6 +1528,18 @@ class Decide(SavedRunTask, InItsForm):
                                         exit_pass=exits.get(name))
                             for name, answer in answers.items()},
                 "usage": reported}
+
+
+def _jev_scores(wires: Mapping[str, object], questions: Mapping[str, Question]) -> None:
+    """Refuse a score Jev's API refuses, read off its request as written (`JEV_SCORE_LEVELS`): criteria
+    that are not a list (an object keyed by level, which Dew reads), or of other than 1 to 10 levels."""
+    least, most = JEV_SCORE_LEVELS
+    for name, question in questions.items():
+        criteria = record(wires[name], f"questions.{name}").get("criteria")
+        listed = isinstance(criteria, list) and least <= len(criteria) <= most
+        if isinstance(question, Score) and not listed:
+            raise ValueError(f"Jev's API takes a score's criteria as a list of {least} to {most} levels, and "
+                             f"question {name!r} holds other")
 
 
 EXTENSIONS = ("images", "context")

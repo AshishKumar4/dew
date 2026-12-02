@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 import typing
@@ -11,10 +12,14 @@ from typing import TYPE_CHECKING
 import pytest
 from flax import linen as nn
 
+from dew import registry
 from dew._records import JSON
 from dew.config import ObjectiveConfig
 from dew.inputs import Field, InputSpec
 from dew.nn import activations
+from dew.nn.backbones.dit import SimpleDiT
+from dew.nn.backbones.jepa import JepaPredictor
+from dew.objectives.supervised import Supervised
 from dew.registry import Aliases, from_record
 
 if TYPE_CHECKING:
@@ -104,7 +109,8 @@ def test_a_dataclass_members_field_rebuilds_through_a_function_member():
 
 
 def supervised(loss: dict) -> ObjectiveConfig:
-    return ObjectiveConfig("supervised", {"loss": loss, "inputs": InputSpec(Field("x", (3,)))})
+    return ObjectiveConfig(functools.partial(Supervised, loss=loss,
+                                             inputs=InputSpec(Field("x", (3,)))))
 
 
 def test_a_model_records_wrappers_round_trip_by_their_class_and_refuse_what_wraps_nothing():
@@ -115,11 +121,11 @@ def test_a_model_records_wrappers_round_trip_by_their_class_and_refuse_what_wrap
     from dew.registry import ModelConfig, to_record
 
     quantized = InputQuantization(format="modelopt", sites=(("lm_head", "fp8"),))
-    wrapped = ModelConfig("simple_dit", wrappers=(quantized,))
+    wrapped = ModelConfig(functools.partial(SimpleDiT), wrappers=(quantized,))
     rebuilt = ModelConfig.from_dict(to_record(wrapped, ModelConfig))
     assert rebuilt == wrapped and type(rebuilt.wrappers[0]) is InputQuantization
     with pytest.raises(TypeError):
-        ModelConfig("simple_dit", wrappers=(Field("image", (4, 4, 3)),))
+        ModelConfig(functools.partial(SimpleDiT), wrappers=(Field("image", (4, 4, 3)),))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -309,12 +315,12 @@ class Defaulted(nn.Module):
 
 
 def test_a_configs_defaults_read_back_as_the_records_it_wrote():
-    """A model config's defaults (`Registered.defaults`) are records, and read back as those records
+    """A model config's defaults (`Bound.defaults`) are records, and read back as those records
     (`JsonRecords`): written and read, or replaced, the config is the one it was, a function's default its
     `{"function": ...}`, never the value it names."""
     from dew.registry import ModelConfig, to_record
 
-    config = ModelConfig(f"{__name__}:Defaulted")
+    config = ModelConfig(functools.partial(registry.models[f"{__name__}:Defaulted"]))
     assert config.defaults["activation"] == {"function": "dew.nn.activations:silu"}
     assert ModelConfig.from_dict(json.loads(json.dumps(to_record(config, ModelConfig)))) == config
     assert dataclasses.replace(config) == config
@@ -524,3 +530,218 @@ def test_an_unnamed_record_of_a_union_naming_a_class_twice_builds_it_once():
     unnamed record of its fields builds it, where two trials of the one class read as two that fit it (the
     review of API02b)."""
     assert from_record(Overlapping, {"either": {"fraction": 0.5}}).either == Halt(0.5)
+
+
+def test_a_bound_member_reads_back_as_its_annotation_admits():
+    """A member bound by keyword (`functools.partial`) reads back from its class record as the partial it
+    was: under `functools.partial[Any]` and the bare partial whatever its class, under a class's partial only
+    as a binding of that class, a built partial and its record alike (row 12896)."""
+    import functools
+    from typing import Any
+
+    from dew.nn.backbones.jepa import JepaEncoder, JepaPredictor
+    from dew.registry import from_record, to_record
+
+    bound = functools.partial(JepaPredictor, num_layers=1, predictor_features=8)
+    record = to_record(bound, functools.partial[JepaPredictor])
+    for annotation in (functools.partial[Any], functools.partial, functools.partial[JepaPredictor]):
+        again = from_record(annotation, record)
+        assert isinstance(again, functools.partial)
+        assert (again.func, again.keywords) == (JepaPredictor, {"num_layers": 1, "predictor_features": 8})
+    other = functools.partial(JepaEncoder, num_layers=1)
+    for given in (other, to_record(other, functools.partial)):
+        with pytest.raises(ValueError):
+            from_record(functools.partial[JepaPredictor], given)
+    # A factory declared to return the class binds it too, given and as its record alike.
+    from model_support import decoder
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    made = functools.partial(decoder, kind="attention")
+    for given in (made, to_record(made, functools.partial)):
+        read = from_record(functools.partial[CausalTransformer], given)
+        assert isinstance(read, functools.partial) and read.func is decoder
+
+
+USER_ENVS = """
+import dataclasses
+from typing import ClassVar
+
+
+@dataclasses.dataclass(frozen=True)
+class Opened:
+    assets: str = "scene"
+    built: ClassVar[list[str]] = []
+
+    def __post_init__(self):
+        self.built.append(self.assets)
+
+
+@dataclasses.dataclass(frozen=True)
+class Simulated:
+    renderer: Opened
+"""
+
+
+def test_a_bound_record_holds_its_arguments_until_its_member_is_built(tmp_path):
+    """A bound member holds its arguments as given until it is built (row 12896, train 1412's review): a
+    model's views named by their entries alone, which its environment widens, held as named; and a record
+    naming a part of a recorded kind (a trusted package's environment's renderer, one that opens assets)
+    builds none of it, the record saved again as read, until the environment is built."""
+    from dew.objectives.rl.dreamer import WorldModel
+    from dew.registry import ModelConfig
+
+    named = ModelConfig(functools.partial(WorldModel, reads="image")).with_fields(auxiliary=[["state", 256]])
+    assert named.fields["auxiliary"] == [["state", 256]]
+    (tmp_path / "users_envs.py").write_text(USER_ENVS)
+    report = json.loads(_ran(tmp_path, """
+import json
+from dew.config.env import EnvConfig
+from dew.registry import from_record, import_trusted, to_record
+import_trusted(None, ("users_envs",))
+import users_envs
+renderer = {"class": "users_envs:Opened", "fields": {"assets": "track"}}
+record = {"name": "users_envs:Simulated", "fields": {"renderer": renderer}}
+env = from_record(EnvConfig, record)
+read = list(users_envs.Opened.built)
+written = to_record(env, EnvConfig)
+built = env.build()
+print(json.dumps({"read": read, "same": written["fields"] == record["fields"],
+                  "built": built.renderer.assets, "opened": users_envs.Opened.built}))
+"""))
+    assert report == {"read": [], "same": True, "built": "track", "opened": ["track"]}, report
+
+
+def test_a_record_naming_no_member_is_its_kinds_default_ones():
+    """A record of a kind with a default member that names none, as an earlier Dew's could, binds that
+    default (row 12896, train 1412's review): a model's the simple DiT, a rollout's Dreamer's."""
+    from dew.config.env import RolloutConfig
+    from dew.objectives.rl.dreamer import DreamerRollout
+    from dew.registry import ModelConfig
+
+    model = ModelConfig.from_dict({"fields": {"patch_size": 2}})
+    assert (model.member, dict(model.fields)) == (SimpleDiT, {"patch_size": 2})
+    assert from_record(RolloutConfig, {"fields": {"batch": 4}}).member is DreamerRollout
+
+
+type _Predictor = functools.partial[JepaPredictor]
+
+
+def test_a_bound_member_reads_back_through_its_alias():
+    """A partial named by a type alias reads back as the partial it names (train 1412's review)."""
+    from dew.registry import to_record
+
+    bound = functools.partial(JepaPredictor, num_layers=4)
+    again = from_record(_Predictor, to_record(bound, _Predictor))
+    assert isinstance(again, functools.partial)
+    assert (again.func, again.keywords) == (JepaPredictor, {"num_layers": 4})
+
+
+def test_a_bound_records_fields_that_are_no_record_are_refused():
+    """A bound member's `fields` that are no record (an empty list, an empty string, zero) are refused, not
+    read as no fields; fields absent are none (train 1416's review)."""
+    from dew.config.env import RolloutConfig
+    from dew.registry import ModelConfig
+
+    for fields in ([], "", 0):
+        with pytest.raises(ValueError):
+            ModelConfig.from_dict({"name": "simple_dit", "fields": fields})
+        with pytest.raises(ValueError):
+            from_record(RolloutConfig, {"fields": fields})
+    assert dict(ModelConfig.from_dict({"name": "simple_dit"}).fields) == {}
+
+
+def test_a_partial_is_recorded_only_where_its_field_reads_one_back():
+    """A partial held where its field declares no `functools.partial[...]` (a function's or a class's under
+    a callable or a class) is refused as it is written, not saved as a class record its reader builds the
+    class from, or refuses as a function's (train 1416's review: a reward's partial saved, its run unread).
+    """
+    from dew.registry import Unrecordable, import_path, to_record
+
+    for value, annotation in ((functools.partial(json.dumps, indent=2), Callable[..., str]),
+                              (functools.partial(JepaPredictor, num_layers=1), JepaPredictor)):
+        with pytest.raises(Unrecordable):
+            to_record(value, annotation)
+    # Under the partial its field declares, or its Optional, it is the class record that reads back.
+    bound = functools.partial(JepaPredictor, num_layers=1)
+    for annotation in (functools.partial[JepaPredictor], functools.partial[JepaPredictor] | None,
+                       _Predictor | None):
+        record = to_record(bound, annotation)
+        assert isinstance(record, dict) and record["class"] == import_path(JepaPredictor)
+        again = from_record(annotation, record)
+        assert isinstance(again, functools.partial)
+        assert (again.func, again.keywords) == (JepaPredictor, {"num_layers": 1})
+
+
+def test_a_held_argument_partial_is_recorded_only_where_its_member_reads_one_back():
+    """A model's held argument that is a partial of a function, where the member's field declares a
+    callable (Unet's `activation`), is refused as its record is written: its reader refuses a function's
+    class record (train 1429's review: a bound member's arguments were written against no annotation)."""
+    from dew.nn.activations import cast_rounded
+    from dew.nn.backbones.unet import Unet
+    from dew.registry import ModelConfig, Unrecordable
+
+    rounded = functools.partial(cast_rounded, dtype="bfloat16")
+    for held in (ModelConfig(functools.partial(Unet, activation=rounded)),
+                 ModelConfig(functools.partial(Unet, feature_depths=(64, rounded)))):
+        with pytest.raises(Unrecordable):
+            held.record()
+
+
+type _MaybePredictor = _Predictor | None
+type _TaggedPredictor = typing.Annotated[functools.partial[JepaPredictor] | None, "tag"]
+
+
+def test_a_partial_under_a_nested_optional_alias_reads_back():
+    """A partial under an Optional of an alias of an Optional of its partial alias reads back as the
+    partial it was, as its reader flattens the nesting, an Annotated alias's among them (train 1429's
+    review: the writer refused it; theme 73's: the reader kept an Annotated alias's record a dict)."""
+    from dew.registry import to_record
+
+    bound = functools.partial(JepaPredictor, num_layers=2)
+    for annotation in (_MaybePredictor, _MaybePredictor | None, _TaggedPredictor):
+        again = from_record(annotation, to_record(bound, annotation))
+        assert isinstance(again, functools.partial)
+        assert (again.func, again.keywords) == (JepaPredictor, {"num_layers": 2})
+
+
+type _Predictors = list[functools.partial[JepaPredictor]]
+
+
+def test_a_held_container_of_partials_is_checked_as_its_reader_types_its_entries():
+    """A held argument's container of partials is typed as its reader types it, its alias and Optional
+    flattened before its entries' types are read: a list of predictor partials under `_Predictors | None`
+    reads back, and a function's partial in it does not (theme 73's review)."""
+    from dew.nn.activations import cast_rounded
+
+    predictors = [functools.partial(JepaPredictor, num_layers=1)]
+    assert registry._unread_partial(predictors, _Predictors | None) is None
+    stray = functools.partial(cast_rounded, dtype="bfloat16")
+    assert registry._unread_partial([*predictors, stray], _Predictors | None) is stray
+
+
+
+class Predicting(nn.Module):
+    """A user's module holding a name or a tuple of predictor partials: a union whose one sequence member
+    a record's list reads as."""
+
+    predictors: str | tuple[functools.partial[JepaPredictor], ...] = "none"
+
+    @nn.compact
+    def __call__(self, x):
+        return x
+
+
+def test_a_tuple_of_partials_under_a_union_records_and_builds_as_its_sequence_member():
+    """A bound member's tuple of partials under a union of a name and a tuple of partials is written as its
+    reader reads it, the union's one sequence member, and builds back the partials it held (train 1430's
+    review: the writer typed the entries by no member and refused them)."""
+    from dew.registry import ModelConfig
+
+    predictor = functools.partial(JepaPredictor, num_layers=2)
+    member = registry.models[f"{__name__}:Predicting"]
+    config = ModelConfig(functools.partial(member, predictors=(predictor,)))
+    rebuilt = ModelConfig.from_dict(json.loads(json.dumps(config.record())))
+    (built,) = rebuilt.build().predictors
+    assert isinstance(built, functools.partial)
+    assert (built.func, built.keywords) == (JepaPredictor, {"num_layers": 2})

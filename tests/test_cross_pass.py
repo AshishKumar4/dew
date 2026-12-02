@@ -17,20 +17,23 @@ from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
-    as_stepped,
     attending,
     compiled_apply,
     decode_steps,
+    decode_with,
+    ids_beside,
     model_draw,
+    prefixes_forward,
+    variables_vjp,
     with_logit_cotangent,
 )
-from reference_error import assert_as_exact, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, equations, with_gradients
 
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
-from dew.nn.cross_pass import MERGE_PREFIX, MESSAGES_UNWRITTEN, CrossPass, CrossPassMerge
+from dew.nn.cross_pass import MERGE_PREFIX, MESSAGES_UNWRITTEN, CrossPass, CrossPassMerge, merged_sites
 from dew.optim import AdamW
 from dew.training import TrainerAdvanced
 
@@ -41,7 +44,8 @@ DELTA_NETS = {'linear_attention': {'mixer': {'class': 'gated_delta_net', 'fields
     'linear_value_head_dim': 8, 'linear_conv_kernel_dim': 4}}}}
 """Gated delta nets, a hybrid's recurrent layers, whose one input site their mixer reads."""
 
-SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "retrofitted": 8}
+SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "packed gradients": 8, "packed watched": 8,
+         "retrofitted": 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` on armada (XP-SIZE, the most
 any of a site's cases asked)."""
 
@@ -134,12 +138,13 @@ def merged_by_hand(params, read, bank, spec: CrossPass, eps: float, dtype=jnp.fl
         keys = bank * jax.lax.rsqrt(jnp.mean(bank * bank, axis=-1, keepdims=True) + eps)
         depth = {name: jnp.asarray(value, dtype) for name, value in params["depth"].items()}
         query = depth["scale"] * depth["kernel"][:, 0]
-        weights = jax.nn.softmax(keys @ query, axis=-1)
+        scores = keys @ query
+        weights = jax.nn.softmax(scores / np.sqrt(keys.shape[-1]) if spec.scaled else scores, axis=-1)
         mixed = jnp.einsum("bsn,bsnd->bsd", weights, keys if spec.normalize_values else bank)
         message = mixed * jax.lax.rsqrt(jnp.mean(mixed * mixed, axis=-1, keepdims=True) + eps)
         sigma = jnp.sqrt(jnp.mean(read * read, axis=-1, keepdims=True) + eps)
         state = (read / sigma) @ wide["input_down"] + message @ wide["message_down"]
-        sent = jnp.tanh(state @ wide["gain"]) * message
+        sent = jnp.tanh(state @ wide["gain"]) * (message if spec.normalize_message else mixed)
         if spec.additive:
             sent = sent + jnp.tanh(state @ wide["added"])
         kept = (1 - jnp.tanh(state @ wide["forget"])) * read
@@ -148,13 +153,19 @@ def merged_by_hand(params, read, bank, spec: CrossPass, eps: float, dtype=jnp.fl
 
 @pytest.mark.parametrize("spec", [MESSAGES, dataclasses.replace(MESSAGES, additive=False),
                                   dataclasses.replace(MESSAGES, scale_by_input_rms=False,
-                                                      normalize_values=False)],
-                         ids=["additive", "gained alone", "unit scale, raw values"])
+                                                      normalize_values=False),
+                                  dataclasses.replace(MESSAGES, additive=False, scale_by_input_rms=False,
+                                                      normalize_message=False),
+                                  dataclasses.replace(MESSAGES, additive=False, scale_by_input_rms=False,
+                                                      normalize_message=False, scaled=True)],
+                         ids=["additive", "gained alone", "unit scale, raw values", "raw message",
+                              "raw message, scaled scores"])
 def test_a_merge_is_its_formula(spec):
     """A merge of a bank of three summaries into a sublayer input, every parameter drawn off its init,
     computes its formula (`merged_by_hand`) on par with the formula written in float32 (check 1 against
-    it in float64), whether its message adds a term of its own, joins at the input's RMS and mixes the
-    summaries normed or raw."""
+    it in float64), whether its message adds a term of its own, joins at the input's RMS, mixes the
+    summaries normed or raw and joins at unit RMS or as the mixture left it, its scores over the root of the
+    width or not (Inkling 2's, row 12939)."""
     merge = CrossPassMerge(spec, 16, 1e-6)
 
     def draw(seed):
@@ -173,6 +184,69 @@ def test_a_merge_is_its_formula(spec):
 
     assert_as_exact(jax.jit(merge.apply), by_hand(jnp.float32), draw, "a merge", seeds=SEEDS["merge"],
                     truth_fn=by_hand(jnp.float64))
+
+
+def products(closed) -> list:
+    """`closed`'s dot products, every jaxpr's it holds."""
+    return [eqn for eqn in equations(closed) if eqn.primitive.name == "dot_general"]
+
+
+def test_an_attention_layers_sites_read_their_bank_once_each_by_its_formula():
+    """Three merges of one bank into one sublayer input, as an attention layer's query, key and value sites
+    run them (`merged_sites`), each its own parameters drawn off its init: each computes its own formula
+    (`merged_by_hand`, check 1 against it in float64), the bank read by the products one site's read takes
+    for them all (its keys' scores and its mixture, each over every site's query: row 12923), and each
+    site's controller as many as that read (its down and up projections over the joined kernels, where
+    apart it took five: row 12922)."""
+    merges = tuple(CrossPassMerge(MESSAGES, 16, 1e-6, name=f"site_{index}") for index in range(3))
+    shape = (2, 5, 3, 16)
+
+    def draw(seed):
+        rng = np.random.default_rng([0xC406, seed])
+        read = rng.normal(size=shape[:2] + shape[3:]).astype(np.float32)
+        bank = rng.normal(size=shape).astype(np.float32)
+        def drawn(leaf):
+            return jnp.asarray(rng.normal(scale=0.3, size=leaf.shape), leaf.dtype)
+        params = tuple(jax.tree.map(drawn, nn.unbox(merge.init(jax.random.key(seed), read, bank)))["params"]
+                       for merge in merges)
+        return params, read, bank
+
+    def ours(params, read, bank):
+        bound = tuple(merge.bind({"params": each}) for merge, each in zip(merges, params, strict=True))
+        return merged_sites(bound, read, bank)
+
+    def by_hand(dtype):
+        def formula(params, read, bank):
+            return tuple(merged_by_hand(each, read, bank, MESSAGES, 1e-6, dtype) for each in params)
+        return jax.jit(formula)
+
+    assert_as_exact(jax.jit(ours), by_hand(jnp.float32), draw, "an attention layer's sites",
+                    seeds=SEEDS["merge"], truth_fn=by_hand(jnp.float64))
+    # Counted against one site traced alike, however this platform's programs form a product (`accumulated`).
+    params, read, bank = draw(0)
+
+    def reading(dots):
+        return sum(any(var.aval.shape == shape for var in eqn.invars) for eqn in dots)
+    one = products(jax.make_jaxpr(merges[0].apply)({"params": params[0]}, read, bank))
+    together = products(jax.make_jaxpr(ours)(params, read, bank))
+    # A site's controller as many products as its depth read: one down, one up (two scores and a sum).
+    assert len(one) - reading(one) == reading(one)
+    assert reading(together) == reading(one)
+    assert len(together) == reading(one) + len(merges) * (len(one) - reading(one))
+
+
+def test_a_bf16_merge_contracts_in_bf16_under_the_runs_precision():
+    """A merge whose sublayer computes in bf16 takes every product of its depth read and its controller in
+    bf16, at the precision the run gives bf16 operands (`dew.nn.precision.operand_precision`: a bf16 run's
+    Tensor Cores), not widened to float32 at a precision of its own (row 12918)."""
+    merge = CrossPassMerge(MESSAGES, 16, 1e-6)
+    read = jnp.ones((2, 5, 16), jnp.bfloat16)
+    bank = jnp.ones((2, 5, 3, 16), jnp.bfloat16)
+    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                             nn.unbox(merge.init(jax.random.key(0), read, bank)))
+    dots = products(jax.make_jaxpr(merge.apply)(variables, read, bank))
+    assert dots
+    assert {str(var.aval.dtype) for eqn in dots for var in eqn.invars} == {"bfloat16"}
 
 
 def _messages_by_hand(module, ids):
@@ -316,22 +390,13 @@ def test_a_loop_passing_messages_decodes_as_it_prefills():
     (132 s whole in train 1180's CI, row 11793)."""
     looped = decoder("hybrid", steps=3)
     draw = gated_draw(looped, salt=0xC404)
-    made, step = decode_steps(looped)
+    steps = decode_steps(looped)
 
-    def decoded(variables, ids, prompt=4):
-        logits, cache = step(variables, made(variables, ids.shape[0]), ids[:, :prompt])
-        steps = [logits]
-        for position in range(prompt, ids.shape[1]):
-            logits, cache = step(variables, cache, ids[:, position:position + 1])
-            steps.append(logits)
-        return jnp.concatenate(steps, axis=1)
+    def decoded(variables, ids):
+        return decode_with(steps, variables, ids[:, :4], ids[:, 4:], prefilled=True)
 
-    def passes(model):
-        forward = jax.jit(model.apply)
-        return lambda variables, ids: as_stepped(lambda held: forward(variables, held), ids, 4)
-
-    assert_as_exact(decoded, passes(looped), draw, "decode", seeds=SEEDS["decode"],
-                    truth_fn=passes(looped.clone(dtype=jnp.float64)))
+    assert_as_exact(decoded, prefixes_forward(looped, 4), draw, "decode", seeds=SEEDS["decode"],
+                    truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), 4))
 
 
 @attending("reference")
@@ -367,35 +432,109 @@ def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
             np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=kept)
 
 
+def _packed_for_the_plain_decoder(looped):
+    """`looped`'s draw (`gated_draw`), and the groups a server packs a tree of the decoder without its loop in
+    (`pending`), which pack every layer's attention (`qkv_proj`)."""
+    from dew.nn.projections import pending
+
+    draw = gated_draw(looped, salt=0xC406)
+    variables, _ = draw(0)
+    groups = pending(decoder("attention"), {"params": _without_merges(variables["params"])})
+    assert {group.path[0] for group in groups if group.packed == "qkv_proj"} == {
+        f"layers_{index}" for index in range(4)}
+    return draw, groups
+
+
 @attending("reference")
-def test_a_packed_attention_projects_each_site_apart_as_its_own_projections_do():
+def test_a_packed_attention_projects_each_site_by_its_own_columns_as_its_own_projections_do():
     """A decoder passing messages packs none of its block's attention projections anew (`pending`: a later
-    pass would run the packed product once a site), the prelude's alone, its feed-forwards' as any; a
-    tree a server packed as the decoder without the loop packs (`qkv_proj`) runs each site's input apart
-    through the packed product (`ProjectionGroup.apart`), computing what its own three projections compute
-    at drawn gates (check 1 against them in float64), and unpacks back to them (`unpacked`)."""
+    pass's sites read inputs of their own), the prelude's alone, its feed-forwards' as any. A tree a server
+    packed as the decoder without the loop packs (`qkv_proj`), handed to its compiled call as stored, has
+    each later pass project each site's input by its own members' columns alone (`joined.members_apart`):
+    the products it traces are its own projections' (`forward_products`, the members' widths, as the counts
+    take them), its logits are theirs, and the packed kernel's gradient, split back to its members, is
+    theirs (check 1 against them in float64); it unpacks back to them (`unpacked`)."""
+    from test_model_flops import forward_products
+
     from dew.nn.projections import pack_projections, pending, unpacked
 
     looped = decoder("attention", steps=3)
-    draw = gated_draw(looped, salt=0xC406)
-    variables, _ = draw(0)
-    def attended_by(groups):
-        return {group.path[0] for group in groups if group.packed == "qkv_proj"}
-
-    assert attended_by(pending(looped, variables)) == {"layers_0"}
-    plain = decoder("attention")
-    groups = pending(plain, {"params": _without_merges(variables["params"])})
-    assert attended_by(groups) == {f"layers_{index}" for index in range(4)}
+    draw, groups = _packed_for_the_plain_decoder(looped)
+    variables, ids = draw(0)
+    attended = {group.path[0] for group in pending(looped, variables) if group.packed == "qkv_proj"}
+    assert attended == {"layers_0"}
     packed_tree = pack_projections(variables, groups)
     for one, other in zip(jax.tree.leaves(unpacked(looped, packed_tree)), jax.tree.leaves(variables),
                           strict=True):
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
+    assert forward_products(looped.apply, packed_tree, ids) == forward_products(looped.apply, variables, ids)
 
+    apply = jax.jit(looped.apply)
+
+    @as_given
     def packed(variables, ids):
-        return looped.apply(pack_projections(variables, groups), ids)
+        return apply(pack_projections(variables, groups), ids)
 
-    assert_as_exact(jax.jit(packed), jax.jit(looped.apply), draw, "packed attention",
-                    seeds=SEEDS["packed"], truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
+    # Its own projections are Dew's own path (`dew_path`): the packed tree's invariance.
+    assert_as_exact(packed, dew_path(apply), draw, "packed attention", seeds=SEEDS["packed"],
+                    truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
+    run = variables_vjp(looped.apply)
+
+    @as_given
+    def packed_gradients(variables, ids, cotangent):
+        out, gradients = run(pack_projections(variables, groups), ids, cotangent)
+        return out, unpacked(looped, gradients)
+
+    assert_as_exact(packed_gradients, dew_path(run), with_logit_cotangent(draw, VOCAB, 0xC407),
+                    "packed attention's gradients", seeds=SEEDS["packed gradients"],
+                    truth_fn=variables_vjp(looped.clone(dtype=jnp.float64).apply))
+
+
+def _doubled(next_fun, args, kwargs, context):
+    """A Flax method interceptor doubling every attention projection's output, packed or not (a wrapper
+    that changes its call's result), every other call as it is."""
+    out = next_fun(*args, **kwargs)
+    projected = context.method_name == "__call__" and context.module.name in (
+        "qkv_proj", "q_proj", "k_proj", "v_proj")
+    return 2 * out if projected else out
+
+
+def _watched(apply):
+    """`apply(variables, ids)` under an interceptor (`_doubled`)."""
+    def run(variables, ids):
+        with nn.intercept_methods(_doubled):
+            return apply(variables, ids)
+
+    return run
+
+
+@attending("reference")
+def test_a_packed_attention_a_wrapper_intercepts_runs_its_packed_call_on_each_site():
+    """Where a wrapper intercepts the packed projection's own call (a Flax method interceptor doubling its
+    output), no product of its columns stands in for that call: each later pass runs the packed layer's own
+    call, intercepted, on each site's input (`joined.members_apart`'s fallback), its logits its own three
+    projections' under the same wrapper, each doubled (check 1 against them in float64). The products its
+    compiled program runs (`hlo_flops`' hardware count) exceed its own projections', which the model's
+    analytic counts take."""
+    from dew.nn.projections import pack_projections
+    from dew.telemetry.instrumentation import hlo_flops
+
+    looped = decoder("attention", steps=3)
+    draw, groups = _packed_for_the_plain_decoder(looped)
+    variables, ids = draw(0)
+    packed_tree = pack_projections(variables, groups)
+    watched = _watched(looped.apply)
+    apply = jax.jit(watched)
+    executed = [hlo_flops(apply.lower(tree, ids).compile()) for tree in (packed_tree, variables)]
+    assert all(found.unsized == found.bounded == 0 for found in executed)  # each a count, no bound
+    assert executed[0].hardware > executed[1].hardware
+
+    @as_given
+    def packed(variables, ids):
+        return apply(pack_projections(variables, groups), ids)
+
+    assert_as_exact(packed, dew_path(apply), draw, "watched packed attention", seeds=SEEDS["packed watched"],
+                    truth_fn=jax.jit(_watched(looped.clone(dtype=jnp.float64).apply)))
 
 
 @attending("reference")
@@ -426,20 +565,18 @@ def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     lambda: dataclasses.replace(decoder("depth", steps=2), loop=Loop(
         2, step_norm=False, layers=(2, 4), messages=CrossPass(block_size=1))).init(
         jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
-    lambda: dataclasses.replace(decoder("attention"), kv_shared_layers=(3,), loop=Loop(
-        2, step_norm=False, messages=MESSAGES)).init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
     lambda: decoder("attention", steps=2, messages=None).with_passes(3, messages=MESSAGES),
     lambda: dataclasses.replace(decoder("attention", steps=2), normed_residual=True).init(
         jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
     lambda: decoder("depth", steps=2, exit_gate=True).init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))],
     ids=["a step norm", "implicit", "an empty block", "an empty message block", "depth blocks misaligned",
-         "a message block not the depth block", "shared keys", "messages joining a loop of passes",
+         "a message block not the depth block", "messages joining a loop of passes",
          "a normed residual", "exits over depth residuals"])
 def test_a_loop_whose_messages_cannot_summarize_its_blocks_is_refused(refused):
     """A loop passing messages is refused where its passes would not each enter at the block's input (a
     step norm, the θ-method), where it banks nothing (an empty block or message block), where under
     attention residuals a summary would not be a whole depth block's partial sum or a pass would exit
-    through a depth state uncollapsed, where a layer's keys would cross a message block's end, and where
+    through a depth state uncollapsed, and where
     it would join a loop already of several passes, changing what it computes at the merges' draw, and
     where a normed residual makes a sublayer's normed input the stream its merge would leave as it is."""
     with pytest.raises(ValueError):
@@ -472,13 +609,10 @@ def test_a_loaded_decoder_gains_messages_that_leave_it_as_it_was_and_train_fresh
     for (path, held), (_, was) in zip(jax.tree_util.tree_leaves_with_path(kept), loaded, strict=True):
         np.testing.assert_array_equal(np.asarray(held), np.asarray(was), err_msg=jax.tree_util.keystr(path))
 
-    def draw(seed):
-        ids = jax.random.randint(jax.random.key(seed), (2, 8), 0, source.model.vocab_size)
-        return looped.variables, ids
-
     def plain(dtype):
         return jax.jit(lambda _, ids: source.model.clone(dtype=dtype).apply(source.variables, ids))
 
+    draw = ids_beside(looped.variables, source.model.vocab_size)
     assert_as_exact(jax.jit(looped.model.apply), plain(jnp.float32), draw, "a loaded decoder retrofitted",
                     seeds=SEEDS["retrofitted"], truth_fn=plain(jnp.float64))
     with pytest.raises(ValueError):
@@ -572,7 +706,9 @@ def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes(w
     memory past its arguments grows from three passes to seven by no more than a message-free loop's growth
     plus the added passes' saved banks, rather than holding deferred fp32 merge intermediates or un-summed
     bank cotangents live across its passes (row 11713); so too where the step watches its MLPs. Each a cell
-    of its own (row 11902: their six compiles in one cell took 360 s)."""
+    of its own (row 11902: their six compiles in one cell took 360 s), its loop two layers of a block each,
+    two blocks as four layers of two are, each pass's body half theirs to compile (row 13685: four layers'
+    four compiles took 400 s a cell on armada)."""
     from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH, STEP_LAYOUT
     from token_support import token_rows
 
@@ -585,14 +721,14 @@ def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes(w
     from dew.training.inspection import Inspection
 
     devices = 2
-    spec = CrossPass(block_size=2, rank=64)
+    spec = CrossPass(block_size=1, rank=64)
 
     def live_past_args(steps: int, messages: CrossPass | None, inspection=None) -> int:
         model = CausalTransformer(
-            vocab_size=512, emb_features=MIXER_WIDTH, num_layers=4, num_heads=8, head_dim=MIXER_HEAD,
+            vocab_size=512, emb_features=MIXER_WIDTH, num_layers=2, num_heads=8, head_dim=MIXER_HEAD,
             mlp_features=4 * MIXER_WIDTH, max_seq_len=MIXER_LENGTH, dtype="bfloat16",
             remat=REMAT_POLICIES["full"],
-            loop=Loop(steps, step_norm=False, layers=(0, 4), exit_gate=True, messages=messages))
+            loop=Loop(steps, step_norm=False, layers=(0, 2), exit_gate=True, messages=messages))
         trainer = Trainer(LMObjective(model, MIXER_LENGTH, exit_entropy=0.1),
                           OptimConfig(optimizer=AdamW(), lr=1e-3).build(None),
                           key=jax.random.key(0),
@@ -751,3 +887,27 @@ def test_a_rule_over_a_merges_own_path_owns_its_matmuls_and_not_its_depth_mixtur
               "op_names": (op,)} for op in ("dot_general", "einsum")]
     _, unused = qwix_owned("qt", rules, dataclasses.replace(MESSAGES, additive=False))
     assert [tuple(rule.op_names) for rule in unused] == [("einsum",)]
+
+
+def test_a_watched_merge_reads_its_bank_as_its_sites_do():
+    """A merge a caller watches (`capture_intermediates`) runs through its module, and reads its bank in
+    the read's dtype as the merges a block reads together do: a bf16 read beside a float32 bank merges
+    alike, bit for bit, watched or not."""
+    merge = CrossPassMerge(MESSAGES, 16, 1e-6)
+    rng = np.random.default_rng(0x3A7)
+    read = jnp.asarray(rng.normal(size=(2, 5, 16)), jnp.bfloat16)
+    bank = jnp.asarray(rng.normal(size=(2, 5, 3, 16)), jnp.float32)
+    variables = merge.init(jax.random.key(0), read, bank)
+    variables = jax.tree.map(lambda leaf: leaf + 0.1, variables)
+    plain = merge.apply(variables, read, bank)
+    watched, _ = merge.apply(variables, read, bank, capture_intermediates=True, mutable=["intermediates"])
+    np.testing.assert_array_equal(np.asarray(watched), np.asarray(plain))
+
+
+def test_a_positional_spelling_keeps_the_fields_it_named_before_inkling_2s_options():
+    """`CrossPass` spelled by position as before Inkling 2's options (`normalize_message`, `scaled`,
+    `gained`) fills the fields it filled then, its input RMS and epsilon, those options at their defaults
+    (row 13136), where options placed between them took its last values."""
+    positions = (4, 64, True, True, False, 1e-5)
+    assert CrossPass(*positions) == CrossPass(block_size=4, rank=64, additive=True, normalize_values=True,
+                                              scale_by_input_rms=False, norm_eps=1e-5)

@@ -16,6 +16,7 @@ from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
+from dew.nn.kernels.templates.hooks import Hook
 
 TILE = tiling.Tiles(128, 128, 64, 4, 1, family='tcgen05')
 """A legal tcgen05 tile of every product `_on_tcgen05` pins (`tuning.pinned`): a CTA's 128 rows by 128
@@ -345,7 +346,7 @@ def test_a_pairs_tile_is_twice_a_ctas_and_takes_only_what_its_views_read():
 
 def test_a_pairs_tile_is_legal_for_a_dense_product_on_a_b200():
     """A pair's tile is a dense product's legal tile on a B200, its streams planned as its kernel loads them
-    (`mosaic_gpu.multicast`: each CTA its half of the pair's block, no multicast ring), at Qwen3.5-4B's up
+    (`allocations.multicast`: each CTA its half of the pair's block, no multicast ring), at Qwen3.5-4B's up
     projection over a step's 24,576 tokens; a pair's tile was never legal while the planner multicast its
     matrix, which the pair's streams refuse."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -375,8 +376,8 @@ def test_a_b200s_products_lower_at_the_tiles_their_launch_derives():
     for name, (call, specs) in calls.items():
         with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
             lowered_for(call, specs, "sm100")
-        taken = [(op, config, ba) for (op, _), (config, ba) in zip(seen, seen.taken, strict=True)
-                 if isinstance(op, grouped_matmul.MosaicGmm)]
+        taken = [(observed.op, observed.config, observed.arguments) for observed in seen
+                 if isinstance(observed.op, grouped_matmul.MosaicGmm)]
         assert taken, name
         with generation.assumed("sm100"):
             assert all(op.legal(ba, config, generation.gpu_target()) for op, config, ba in taken), name
@@ -441,7 +442,7 @@ def _gated_product(tile):
     the epilogue, bf16 out), pinned at `tile`."""
     def product(x, gate, up):
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
-            return gemm.gemm(x, gate, None, paired=up, epilogue=_gated, out_dtype=jnp.bfloat16)
+            return gemm.gemm(x, gate, None, paired=up, epilogue=Hook(_gated), out_dtype=jnp.bfloat16)
 
     shapes = (jax.ShapeDtypeStruct((12288, 2560), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16) for _ in range(2)))

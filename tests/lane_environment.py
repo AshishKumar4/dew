@@ -7,6 +7,12 @@ import sys
 from collections.abc import Mapping, MutableMapping
 
 import tier_wire
+from tool_support import REPO_ROOT, loaded
+
+xla_flags = loaded("_dew_xla_flags", REPO_ROOT / "src" / "dew" / "_xla_flags.py")
+"""Dew's own XLA flag lexer (src/dew/_xla_flags.py), loaded by its path (`tool_support.loaded`): `import dew`
+here would set up Dew's process (its XLA flags, its pool) before the lane's settings, which tests/conftest.py
+makes first."""
 
 # Enough simulated devices to exercise a 4x2 data/fsdp mesh. A test marked
 # `mesh` needs this many devices, or its `devices=`; a run with fewer, such
@@ -50,9 +56,10 @@ autotuning off as the lane's, so a program compiled ahead for it is the one its 
 
 
 def without_flags(flags: str, *names: str) -> str:
-    """XLA `flags` without each flag of `names` (`--xla_...`), whatever value it carries: every test that
-    runs XLA without one of the lane's flags filters them here."""
-    return " ".join(flag for flag in flags.split() if flag.split("=")[0] not in names)
+    """XLA `flags` without each flag of `names` (`--xla_...`), whatever value it carries, each flag read whole
+    as XLA reads it (`dew._xla_flags`, Dew's own flag readers' lexer), a quoted value holding spaces one flag:
+    every test that runs XLA without one of the lane's flags filters them here."""
+    return xla_flags.without(flags, *names)
 
 
 def without_deterministic_ops(flags: str) -> str:
@@ -79,8 +86,12 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
     """
     environ.setdefault("JAX_PLATFORMS", "cpu")
     platforms = environ["JAX_PLATFORMS"].split(",")
-    flags = [environ.get("XLA_FLAGS", "")]
-    if "--xla_allow_excess_precision" not in flags[0]:
+    # The flags XLA reads from the inherited XLA_FLAGS, a file of them read once (`_xla_flags.inline`), so the
+    # lane's choices and its flags read the same file's one state. The lane's own flags, each replacing an
+    # inherited one of its name; every other inherited flag kept as stated, in its order (`overridden`).
+    inherited = xla_flags.inline(environ.get("XLA_FLAGS", ""))
+    flags = []
+    if xla_flags.flag(inherited, "xla_allow_excess_precision") is None:
         # Every rounding the program states, as a run keeps them
         # (`dew._devices.keep_roundings`).
         flags.append("--xla_allow_excess_precision=false")
@@ -111,7 +122,7 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
             environ["JAX_PLATFORMS"] = ",".join([*platforms, "cpu"])
         cpu_devices = max(1, local[flagged](environ))
     flags.append(f"--xla_force_host_platform_device_count={cpu_devices}")
-    environ["XLA_FLAGS"] = " ".join(flags).strip()
+    environ["XLA_FLAGS"] = xla_flags.overridden(inherited, " ".join(flags))
     # XLA:CPU runs every device of a launch on one pool of max(cores,
     # devices) threads (PJRT_NPROC overrides the cores), each held until the
     # launch's collectives meet, and dispatches the next launch on the same
