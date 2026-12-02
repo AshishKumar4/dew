@@ -399,8 +399,8 @@ def test_accurate_mixed_decode_reads_the_continuing_prompts_own_prefix(layout, n
                            decode=True)
         with (generation.run_precision(Numerics(forms="accurate")),
               generation.chosen(attention="reference", decode="reference", paged_decode="gathered")):
-            first, state = layer.apply(variables, tokens[0, jnp.asarray([0, 2]), None], MixerCall(decode=True),
-                                       mutable=["cache"])
+            first, state = layer.apply(variables, tokens[0, jnp.asarray([0, 2]), None],
+                                       MixerCall(decode=True), mutable=["cache"])
             last, state = layer.apply({**variables, **state}, tokens[0, jnp.asarray([1, 3]), None], second,
                                       mutable=["cache"])
         np.testing.assert_array_equal(out[0, jnp.asarray([0, 2, 3])], jnp.concatenate((first[:, 0], last[1])))
@@ -532,7 +532,8 @@ def test_an_otherwise_eligible_tpu_paged_step_refuses_the_accurate_form():
     args = key, key, jnp.zeros((1, 1), jnp.int32), query, jnp.ones((1,), jnp.int32)
     cache = jax.eval_shape(decoder.init, jax.random.key(0), *args)
     step = jax.jit(lambda cache, *args: decoder.apply(cache, *args, mutable=["cache"]))
-    with (generation.assumed("v5e"), jax.default_matmul_precision(None), generation.chosen(paged_decode="tpu")):
+    with (generation.assumed("v5e"), jax.default_matmul_precision(None),
+          generation.chosen(paged_decode="tpu")):
         with generation.run_precision(Numerics()), generation.routes() as routes:
             step.trace(cache, *args)
         assert [r.kernel for r in routes if r.choice == "paged_decode"] == ["tpu"]
