@@ -1083,8 +1083,8 @@ def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic()
     tensor = cost.rates(h100, device=False).tensor
     assert pricing.step_seconds(cooperative, h100, (2, 2), issued=jnp.bfloat16) == 2 * 128 * 256 * 64 / tensor
     walk = pricing.gmm_walk(pair, pricing.family_of(pair, jnp.bfloat16), rows=9216, called=9216, width=2560,
-                            depth=24576, groups=None).priced(operand_bytes=0, held=9216, width=2560, stored=2,
-        itemsizes=(2, 2), multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
+                            depth=24576, groups=None).priced(
+        operand_bytes=0, held=9216, width=2560, stored=2, uniform_depth=True, itemsizes=(2, 2), multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
     assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
 
 

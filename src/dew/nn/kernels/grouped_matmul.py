@@ -1302,6 +1302,7 @@ class MosaicGmm(_Mosaic):
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
+                           uniform_depth=bool(ba.arguments.get('dense')),
                            stored=_stored_bytes(ba, rows, width), itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target),
                            step_seconds=pricing.step_seconds(unswapped, target, itemsizes, decoded,
@@ -1769,7 +1770,7 @@ class MosaicTgmm(_Mosaic):
                                  depth=rows, called=rows, groups=groups, per=None if whole else groups,
                                  bounded=not (bool(ba.arguments.get('dense')) or whole_steps))
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
-                           held=groups * depth, width=width,
+                           held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
                            stored=jnp.dtype(ba.arguments['out_dtype']).itemsize,
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target),
                            step_seconds=pricing.step_seconds(tile, target, itemsizes, issued=tokens.dtype),
