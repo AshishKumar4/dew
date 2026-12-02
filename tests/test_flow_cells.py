@@ -172,13 +172,15 @@ def test_a_mosaic_cell_runs_only_where_the_device_lowers_its_generations_copies(
     assert ran == ["triton sm80", "mosaic sm90"]
     assert skipped == ["mosaic sm80"]
 
-def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lower():
+
+def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lower(tmp_path, monkeypatch):
     """The actual retained 32×32 sm80 cell, not a surrogate: its GPU-only fault stays in the covering,
     its A100 prepare can enter the check, and Hopper never asks to compile that instruction-family pin."""
     import dataclasses
 
     import test_gpu_attention
 
+    import tier_wire
     from dew.nn.kernels import generation
 
     cells = gpu_flow.covering(test_gpu_attention.mosaic_cells())
@@ -186,12 +188,14 @@ def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lowe
                test_gpu_attention._mma_sync_fused_32x32_backward_is_on_par_on_an_a100]
     reached = []
     cell = dataclasses.replace(fused, run=lambda: reached.append(generation.device_generation()))
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "a100", gpu="sm80")))
     with generation.assumed("sm80"):
         run_cells([cell])
+    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "hopper", gpu="sm90")))
     with generation.assumed("sm90"), pytest.raises(pytest.skip.Exception):
         run_cells([cell])
     assert reached == ["sm80"]
-
 
 
 def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fault():

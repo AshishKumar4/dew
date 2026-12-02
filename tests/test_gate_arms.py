@@ -106,10 +106,15 @@ def test_stability_arms_reuse_prepared_computations_not_their_host_draws(tmp_pat
     import subprocess
     import sys
     from pathlib import Path
+    import tier_wire
+    from generation_support import node_topology
+    from process_support import fresh_environment
+
+    topology = node_topology(tmp_path / "topology.bin", gpu="sm90")
+    env = fresh_environment(platforms="cpu", variables={tier_wire.TOPOLOGY: str(topology), tier_wire.PREPARE: "1"})
 
     subprocess.run([sys.executable, "-c", "from test_gate_arms import _prepared_reference as run; "
-                    "import os, sys; os.environ['DEW_TIER_PREPARE'] = '1'; run(sys.argv[1])", str(tmp_path)],
-                   cwd=Path(__file__).parent, check=True)
+                    "import sys; run(sys.argv[1])", str(tmp_path)], cwd=Path(__file__).parent, env=env, check=True)
     _prepared_reference(tmp_path, consume=True)
 
 
