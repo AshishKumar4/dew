@@ -28,7 +28,7 @@ from jax.custom_derivatives import SymbolicZero
 from dew.nn import activations
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
-from dew.nn.kernels import gemm, projections
+from dew.nn.kernels.generation import INHERENT, Choice, chosen, device_generation, gpu_target, symbolic_tangent
 from dew.nn.kernels.generation import INHERENT, Choice, chosen, device_generation, gpu_target
 from dew.nn.kernels.selection import Kernel, Op, Requirement, forced, select
 from dew.nn.kernels.templates.gemm import launched_whole, wide
@@ -72,6 +72,7 @@ class GatedCase:
     scatter: jax.ShapeDtypeStruct | None = None
     layer: jax.ShapeDtypeStruct | None = None
     names: tuple[str, str, str] | None = None
+    unclamped_swiglu: bool = False
     placement: tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None = dataclasses.field(
         default=None, compare=False)
 
@@ -121,7 +122,8 @@ class GatedCase:
                 case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
                 if selection.selected(grouped_matmul.GROUPED, case).name != grouped_matmul.MOSAIC.name:
                     return False
-                if not projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole):
+                if not _packed_pull(self.unclamped_swiglu) and not projections.launches(
+                        hidden, down, self.dtype, self.precision, whole=self.whole):
                     return False
             except KernelRefused:
                 return False
@@ -134,6 +136,10 @@ def _wide_backend():
     an explicit product choice still controls both admission and execution."""
     return (chosen(grouped_matmul="mosaic") if forced(Choice.GROUPED_MATMUL) is None
             else contextlib.nullcontext())
+
+
+def _packed_pull(unclamped_swiglu: bool) -> bool:
+    return unclamped_swiglu and device_generation() == "sm80" and RECOMPUTED.get() == frozenset()
 
 
 def _recomputes_gate_up() -> bool:
@@ -359,7 +365,7 @@ def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
                                               jax.ShapeDtypeStruct(kernels[2].shape, dtype)),
         whole=placement is not None or launched_whole(x, kernels),
         precision=gate.precision, hook=activations.gated_hook(activation, limit), names=names,
-        placement=placement)
+        placement=placement, unclamped_swiglu=activation == "swiglu" and limit is None)
 
 
 def _placement(x: jax.Array, projections_: Sequence[nn.Module], kernels: tuple[jax.Array, ...]):
@@ -472,8 +478,8 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
 
 
 @dataclasses.dataclass(frozen=True)
-class _WideMinimalSpec:
-    """Static specification of a minimal-remat wide MLP call (`_wide_minimal_rule`)."""
+class _WideSpec:
+    """Static wide-producer call shared by the retained and rematerialized rules."""
 
     hook: Callable
     epilogue: wide.Gated
@@ -488,7 +494,7 @@ class _WideMinimalSpec:
         return chosen(grouped_matmul=self.backend) if self.backend is not None else contextlib.nullcontext()
 
 
-def _wide_minimal_primal(spec: _WideMinimalSpec, rows: jax.Array, combined: jax.Array,
+def _wide_minimal_primal(spec: _WideSpec, rows: jax.Array, combined: jax.Array,
                          down: jax.Array) -> jax.Array:
     """Forward-only primal of minimal-remat `wide_products`: writes only the narrowed hidden output."""
     with spec.product_scope():
@@ -498,7 +504,7 @@ def _wide_minimal_primal(spec: _WideMinimalSpec, rows: jax.Array, combined: jax.
                          interpret_on_cpu=spec.interpret_on_cpu)
 
 
-def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
+def _wide_minimal_jvp(spec: _WideSpec, primals, tangents):
     """Differentiated path of minimal-remat `wide_products`: writes `(rounded, hidden)` once, names `rounded`
     under `spec.labels`, and feeds formed `hidden` into `down` so `jax.checkpoint` keeps `rounded` only."""
     live = [index for index, tangent in enumerate(tangents) if not isinstance(tangent, SymbolicZero)]
@@ -526,8 +532,43 @@ def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
                        tuple(tangents[index] for index in live))
 
 
-_wide_minimal_rule = contracted("test_a_minimal_remat_wide_mlp_holds_every_order")(
+_wide_minimal_rule = contracted("test_a_wide_mlp_holds_every_order")(
     declared_tangent(KernelGlue(), _wide_minimal_primal, _wide_minimal_jvp, nondiff_argnums=(0,),
+                     symbolic_zeros=True))
+
+
+def _wide_packed_primal(spec, rows, kernel):
+    with spec.product_scope():
+        return wide.gated_product(rows, kernel, spec.hook, out_dtype=spec.dtype, precision=spec.precision,
+                                  interpret_on_cpu=spec.interpret_on_cpu)
+
+
+def _wide_packed_jvp(spec, primals, tangents):
+    """Read the wide producer's rounded residual in its native [run, 2, GROUP] order. The production
+    packed SwiGLU pull writes its cotangent in that same order; plain dense products consume it."""
+    from dew.nn.precision import float32_matmul
+
+    rows, kernel = primals
+    with spec.product_scope():
+        rounded, hidden = gemm.gemm(rows, kernel, epilogue=Hook(spec.epilogue), out_dtype=spec.dtype,
+                                    out_dtypes=(spec.dtype,) * 2, precision=spec.precision,
+                                    interpret_on_cpu=spec.interpret_on_cpu)
+    for name in spec.labels:
+        rounded = checkpoint_name(rounded, name)
+    packed = activations.packed_gated_product("swiglu")
+
+    def activate(value):
+        return packed(value.reshape(*value.shape[:-1], -1, 2, wide.GROUP)).reshape(hidden.shape)
+
+    def dense(lhs, rhs):
+        return float32_matmul(lhs, rhs, precision=spec.precision)
+
+    direction = symbolic_tangent(dense, primals, tangents, rounded)
+    return hidden, symbolic_tangent(activate, (rounded,), (direction,), hidden)
+
+
+_wide_packed_rule = contracted("test_a_wide_mlp_holds_every_order")(
+    declared_tangent(KernelGlue(), _wide_packed_primal, _wide_packed_jvp, nondiff_argnums=(0,),
                      symbolic_zeros=True))
 
 
@@ -549,9 +590,15 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
     labels = _wide_labels(names)
     epilogue = _wide_epilogue(hook, dtype, labels)
     combined = wide.interleaved(kernels[0], kernels[1])
-    if epilogue.returned:
-        spec = _WideMinimalSpec(hook, epilogue, labels, dtype, precision, interpret_on_cpu,
-                                forced(Choice.GROUPED_MATMUL))
+    spec = _WideSpec(hook, epilogue, labels, dtype, precision, interpret_on_cpu,
+                     forced(Choice.GROUPED_MATMUL))
+    if _packed_pull(activation == "swiglu" and limit is None):
+        from dew.nn.precision import float32_matmul
+
+        spec = dataclasses.replace(spec, epilogue=dataclasses.replace(epilogue, returned=True))
+        hidden = _wide_packed_rule(spec, rows, combined)
+        out = float32_matmul(named_gated_product(hidden), kernels[2], precision=precision)
+    elif epilogue.returned:
         out = _wide_minimal_rule(spec, rows, combined, kernels[2])
     else:
         hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
