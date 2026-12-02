@@ -147,27 +147,21 @@ def block_of(family: mosaic.Family) -> int:
     return family.depths(jnp.bfloat16)[0]
 
 
-KEYED = frozenset({"recurrence_keys_back"})
-"""The launches that walk a key block of their own (`Keys`): each program one key block of a chunk and value
-head, its terms each key block's apart, which their caller sums (`mainloop_backward._keys_back`)."""
-
-
 @dataclasses.dataclass(frozen=True)
 class Keys(resources.ByLaunch):
-    """The key block a config's launches of their own key block (`KEYED`) walk, where a compile found one
-    spilling with its producers' and residents' ladders run out (`template.Mosaic._narrowed`), every other
-    launch the call's (`Call.block`): a launch whose need sits at a thread's registers on a family whose
-    products read registers spills at some calls and holds at others with the same code (the gated delta
-    net's keys' backward at Qwen3.5-27B's packed training on an sm120, 8 bytes at 255 registers where one
-    row's held, row 13064), and half its key block halves its fp32 tiles."""
+    """The block a config's narrowable launches (`Launch.block`) walk where a compile found one spilling with
+    its producers' and residents' ladders run out (`template.Mosaic._narrowed`), every other launch its
+    derivation's own: a launch whose need sits at a thread's registers on a family whose products read
+    registers spills at some calls and holds at others with the same code (the gated delta net's keys'
+    backward at Qwen3.5-27B's packed training on an sm120, 8 bytes at 255 registers, row 13064; the SSD's
+    query-key backward on an sm80 at 24 bytes and 255 registers, rows 14261, 14264), and half its block
+    halves its tiles or operand fragments."""
 
     def halved(self, blocks: Mapping[str, int], narrowest: int) -> "Keys | None":
-        """These with each of `blocks`' launches at half the key block it walks now; None where one walks
-        `narrowest` already."""
-        if any(block // 2 < narrowest for block in blocks.values()):
-            return None
-        return self.held({name: block // 2 for name, block in blocks.items()})
-
+        """These with each of `blocks`' launches whose halved block still meets `narrowest` at half the
+        block it walks now; None where none can narrow further."""
+        narrowed = {name: block // 2 for name, block in blocks.items() if block // 2 >= narrowest}
+        return self.held(narrowed) if narrowed else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -876,6 +870,10 @@ class Launch:
     """The warpgroups whose arithmetic reduces across their warps implicitly, each its share of Mosaic GPU's
     scratch (`launch_kernel`'s `reducing`): an own pairs' launch taking anchored products
     (`anchored.step`), whose guard reduces a tile."""
+    block: int | None = None
+    """The narrowable block this launch walks (its key block for `_keys_back`, its product value block for
+    `_query_key` where products read registers), which `template.Mosaic._narrowed` halves past its residency
+    ladder; None where the launch narrows no block of its own."""
 
     def deepened(self, stages: int, target: generation.GpuTarget) -> "Launch":
         """This launch as a trace at tiles `stages` deep on `target` records it: its plan at that depth
@@ -1157,7 +1155,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   after: tuple = (), consumers: int = 1, swizzles: dict[str, int] | None = None,
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
-                  after_walks: tuple = (), read: dict[int, jax.ShapeDtypeStruct] | None = None):
+                  after_walks: tuple = (), read: dict[int, jax.ShapeDtypeStruct] | None = None,
+                  block: int | None = None):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs)` holds (a laid call's chunks and sequences are as many as its
     worst case, most of them empty): its streams' allocations (of `blocks`, `stages` deep, and of `once`'s
@@ -1229,7 +1228,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
         stepped = sum(math.prod(shape) * jnp.dtype(dtype).itemsize for shape, dtype in blocks.values())
         record = Launch(name, programs, threads, resources.shared_bytes(family, scope(stages)), registers,
                         stages, stepped, found.programs if found else 0, consumers, family, producer,
-                        planning if ringed else None, consumers * reducing)
+                        planning if ringed else None, consumers * reducing, block)
         return functools.partial(_recorded, collected, record, out_type)
 
     # The products' own memory where the family's issuer keeps each (`Family.scoped`'s `products`): a

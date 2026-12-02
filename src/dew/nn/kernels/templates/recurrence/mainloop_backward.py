@@ -945,9 +945,10 @@ def _query_key_split(call: Call) -> tuple[int, int]:
     from its accumulator, because CUDA 12.9's ptxas folded the read's sign flip (an xor) so that the
     product's HGMMA wrote the zero register, not the split (row 4346: the JAX fork's float-sign-ops
     lowering, post66; M-JS-22q native as interpreted)."""
+    blocks = _query_key_blocks(call)
     return next(((vq, vb) for vq in whole_blocks(call.value_width, call.value_block)
-                 for vb in _query_key_blocks(call) if _query_key_fits(call, vq, vb, holds=False)),
-                (call.value_block, call.value_block))
+                 for vb in blocks if _query_key_fits(call, vq, vb, holds=False)),
+                (call.value_block, blocks[0]))
 
 
 def _query_key_blocks(call: Call) -> list[int]:
@@ -956,11 +957,14 @@ def _query_key_blocks(call: Call) -> list[int]:
     a family stages (`value_unit`), their operands' fragments and the memories' parts' a block's (a limbed
     call's two, `Call.limbed`): at Nemotron-H 30B's 64-wide value tile an RTX PRO 6000's query_key stated
     268 registers past its 255, a 32-wide block's within them. Products reading shared memory hold no
-    fragments a block narrows."""
+    fragments a block narrows. Capped by `Call.keys` where a compile spilled at wider blocks
+    (`template.Mosaic._narrowed`)."""
     blocks = [call.value_block]
     while call.family.operands_in_registers and blocks[-1] // 2 >= value_unit(call.family):
         blocks.append(blocks[-1] // 2)
-    return blocks
+    cap = call.keys.of("recurrence_query_key")
+    capped = [vb for vb in blocks if cap is None or vb <= cap]
+    return capped or blocks[-1:]
 
 
 def _query_key_fits(call: Call, vq: int, vb: int, *, holds: bool) -> bool:
@@ -1205,12 +1209,12 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     dq, dk, *weights, after, leaving, memory = launch_kernel(
         program, call, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
         grid=(splits, width // call.block, call.chunks, call.heads // group), live=chunk_liveness(10),
-        grid_names=("values", "blocks", "chunks", "heads"), blocks=tiles, once=once or None,
-        steps=call.group, model=_query_key_model(call) / splits,
+        grid_names=("values", "blocks", "chunks", "heads"), blocks=tiles, once=once or None, steps=call.group,
+        model=_query_key_model(call) / splits, block=vb if family.operands_in_registers else None,
         held=_query_key_held(call, vq, vb, holds=holds), swizzles=_query_key_swizzles(call, vq, vb),
         landing=_query_key_landing(call, splits, summed), staging=_query_key_staging(call) if holds else (),
-        persistent=call.delta or not call.family.operands_in_registers, together=(call.block,) * (
-            2 + call.delta + 2 * (splits == 1)))(
+        persistent=call.delta or not family.operands_in_registers,
+        together=(call.block,) * (2 + call.delta + 2 * (splits == 1)))(
         q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta,
         *(() if turn_loads is None else (turn_loads,)))
     # The splits' own sums added (one split's, as they are, where a program takes every value column).
@@ -1651,5 +1655,6 @@ def _keys_back(a, k, dw, dl, hi, lo, beta, taken, call: Call, reads=None):
                          steps=1, model=model, held=held_tiles,
                          staging=(staging_tiles(held, *dict.fromkeys(((chunk, chunk), (chunk, block))))
                                   + summing_staging(call)),
-                         landing={"block": held.landing(chunk, block)})(
+                         landing={"block": held.landing(chunk, block)},
+                         block=block)(
         a, k, dw, dl, hi, lo, beta, taken, *(() if reads is None else (reads,)))
