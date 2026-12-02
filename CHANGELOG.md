@@ -13,6 +13,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   separate group-by-group reduction for each output field.
 - Fusion discovery no longer builds discarded grouped products or reports their launches to callers;
   analysis of a direct region reuses its shape trace.
+- Two-turn GEMM pricing no longer overlaps output writes with the first dense tile’s products before
+  any output exists. Data-dependent grouped gradients retain their existing estimate.
+
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
 - A Blackwell GEMM can stage byte outputs in chunks that fit its 64-column accumulator reads.
