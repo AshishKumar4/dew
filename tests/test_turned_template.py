@@ -11,10 +11,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import DOCUMENTS, GIVEN, HELD
+from contract_support import GIVEN, HELD
 from generation_support import COMPILES_ON_CPU
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import CHUNK, TURNED, chunk_on, token_by_token
+from test_recurrence_chunk import CHUNK, DOCUMENTS, TURNED, chunk_on, token_by_token
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
@@ -90,17 +90,14 @@ def test_a_turned_forked_call_adding_a_slot_lowers_with_gradient_under_a_mesh():
     `_template_launch`)."""
     from test_recurrence_chunk import entered_draw, entering_documents
 
-    operands = entering_documents(entered_draw(TURNED, 0, entries=True)[0], added=True)
+    operands, seeded = entered_draw(TURNED, 0, entries=True)
+    operands = entering_documents(operands, added=True)
     mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-
-    def loss(given):
-        out, final = chunk_on('mosaic_gpu', TURNED, given)
-        return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
-
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(lambda given: chunk_on('mosaic_gpu', TURNED, given)).trace(operands).lower(
             lowering_platforms=("cuda",))
-        jax.jit(jax.grad(loss, allow_int=True)).trace(operands).lower(lowering_platforms=("cuda",))
+        jax.jit(with_gradients(lambda given: chunk_on('mosaic_gpu', TURNED, given))).trace(
+            operands, seeded).lower(lowering_platforms=("cuda",))
 
 
 def _turned_document_by_document(operands, loads, stores, adds):
