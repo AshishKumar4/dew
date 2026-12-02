@@ -1438,11 +1438,12 @@ def phase_key[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], partition: Dat
 
 
 def readable_ahead(loader: Loader, phase: int) -> bool:
-    """Whether data phase `phase` of `loader` draws only from sources that hold their records by place, in
-    memory or a store (`Loader.stored`), so a step planned for it before the run reaches it reads its first
-    batch off records a store holds: a phase fed by an iterator's or a network's stream, whose next record
-    waits on what the stream hands it, is never read before the run enters it, as no Dew reader can be
-    stopped inside such a wait, and its step compiles at its boundary."""
+    """Whether data phase `phase` of `loader` draws only from sources that hold their records, in memory or a
+    store (`Loader.stored`), so a step planned for it before the run reaches it reads its first batch off
+    records a store holds: a phase fed by a producer's iterator (`from_iter`, a Grain `IterDataset`, a
+    streamed Hugging Face `IterableDataset`), whose next record waits on what the producer hands it, is
+    never read before the run enters it, as no Dew reader can be stopped inside such a wait, and its step
+    compiles at its boundary."""
     return loader.phases[phase].stored
 
 
