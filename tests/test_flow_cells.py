@@ -179,8 +179,8 @@ def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lowe
     import dataclasses
 
     import test_gpu_attention
-
     import tier_wire
+
     from dew.nn.kernels import generation
 
     cells = gpu_flow.covering(test_gpu_attention.mosaic_cells())
