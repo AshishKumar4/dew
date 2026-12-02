@@ -482,7 +482,8 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     them (`rounded` False, `_Config.operand_dtypes`). `interpret` runs the GPU mainloops on the CPU, as the
     device in effect's (`generation.assumed`'s `interpreted`), where an interpreted call is chosen for."""
     found = _backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale,
-                      natural=natural, accurate=accurate, rounded=rounded, interpret=interpret, query_only=False)
+                      natural=natural, accurate=accurate, rounded=rounded, interpret=interpret,
+                      query_only=False)
     if not isinstance(found, Gradients):
         raise TypeError("a full attention backward must return its parameter gradients")
     return found
@@ -495,25 +496,18 @@ def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natura
     form = {"scale": scale, "natural": natural, "accurate": accurate}
 
     @functools.cache
-    def binding():
+    def admitted():
         from dew.nn.kernels.templates import attention_mosaic
 
-        return attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded,
-                                              interpret=interpret, query_only=query_only, **form)
-
-    @functools.cache
-    def admitted():
-        op, ba = binding()
         target = generation.gpu_target()
-        refusal = op.declined(ba, target) or op.uncertified(ba, target)
-        if refusal is not None and op.query_only:
-            # The full launch may still fit (e.g. a family with only a fused backward). Do not turn
-            # an optional output elision into an admission change for an otherwise supported call.
-            from dew.nn.kernels.templates.attention_mosaic import MosaicBackward, backward_result
-
-            op, ba = backward_result(op, ba, MosaicBackward)
-            refusal = op.declined(ba, target) or op.uncertified(ba, target)
-        return op, ba, refusal
+        full, bound = attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded,
+                                                    interpret=interpret, **form)
+        if query_only and full.pinned(bound) is None:
+            op, ba = attention_mosaic.query_backward(full, bound)
+            if op.declined(ba, target) is None and op.uncertified(ba, target) is None:
+                return op, ba, None
+        # A full pin or a family admitting no independent dQ schedule still takes its original program.
+        return full, bound, full.declined(bound, target) or full.uncertified(bound, target)
 
     def mosaic():
         return admitted()[2]

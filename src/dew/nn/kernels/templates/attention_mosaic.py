@@ -1672,8 +1672,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial, residuals,
              drop=None, *, interpret: bool, config: BackwardTiles, return_residuals: bool = False):
         finish = query_gradient if self.query_only else functools.partial(gradients, rounded=self.rounded)
-        return self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
-                                   score_params, initial, residuals, drop, interpret=interpret, config=config), None
+        result = self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
+                                     score_params, initial, residuals, drop,
+                                     interpret=interpret, config=config)
+        return result, None
 
     def _gradient_call[Result](self, finish: Callable[..., Result], query, key, value, dout, start, end,
                                query_ids, key_ids, score_params, initial, residuals, drop=None, *,
@@ -2408,20 +2410,16 @@ def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     return (op.uncertified if certified else op.declined)(ba, generation.gpu_target())
 
 
-def bind_backward(query, key, value, spans, hooks, dout, *, residuals, interpret=False, query_only=False,
-                  **form):
+def bind_backward(query, key, value, spans, hooks, dout, *, residuals, interpret=False, **form):
     query, key, hooks = prologues_taken(query, key, hooks)
     op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, **form)
-    ba = op.bind(*args, interpret=interpret)
-    if query_only and op.pinned(ba) is None:
-        return backward_result(op, ba, MosaicQueryBackward)
-    return op, ba
+    return op, op.bind(*args, interpret=interpret)
 
 
-def backward_result(op, ba, cls):
-    """Rebind the already prologued operands to the full or query-only launch class."""
-    changed = cls(**{field.name: getattr(op, field.name) for field in dataclasses.fields(op) if field.init})
-    return changed, tokamax.BoundArguments(changed, ba.arguments)
+def query_backward(full, bound):
+    """The dQ walk on the already prologued and bound operands of a full pullback."""
+    op = MosaicQueryBackward(**{f.name: getattr(full, f.name) for f in dataclasses.fields(full) if f.init})
+    return op, tokamax.BoundArguments(op, bound.arguments)
 
 
 class MosaicQueryBackward(MosaicBackward):

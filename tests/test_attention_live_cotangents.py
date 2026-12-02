@@ -11,9 +11,11 @@ from reference_error import FEWEST_SEEDS, assert_as_exact
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import attention as template
-from dew.nn.kernels.templates import attention_mosaic as mosaic
-from dew.nn.kernels.templates import attention_route as route
+from dew.nn.kernels.templates import (
+    attention as template,
+    attention_mosaic as mosaic,
+    attention_route as route,
+)
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
@@ -78,21 +80,63 @@ def test_a_cached_query_or_key_prologue_pullback_matches_the_independent_referen
             return jax.jvp(query_pull, (q,), (dy,))
         return jax.jit(run)
     if side:
-        assert np.count_nonzero(arm(True)(*_draw(0))[1]) == 2
-    assert_as_exact(arm(False), arm(True), _draw, f"frozen-cache higher-order/side VJP: side={side}",
+        assert np.count_nonzero(arm(reference=True)(*_draw(0))[1]) == 2
+    assert_as_exact(arm(reference=False), arm(reference=True), _draw, f"frozen-cache VJP: side={side}",
                     seeds=FEWEST_SEEDS)
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(here() != "sm90", reason="sm90 Mosaic frozen-context native accuracy")
-@pytest.mark.parametrize("side", [False, True], ids=["query", "key-scale"])
-def test_a_native_cached_query_pullback_matches_the_reference(side):
+@pytest.mark.skipif(here() != "sm90", reason="sm90 cached attention accuracy")
+def test_a_native_cached_read_uses_the_query_walk_and_matches_the_reference():
+    """Judge the actual NormalAttention VJP: the context is frozen, its projected keys/values populated,
+    and different numbers of keys are live per row. Also verify this exact shape does not fall back."""
+    from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE, NormalAttention
+
+    batch, queries, tokens, heads, kv_heads, width = 2, 129, 257, 4, 2, 64
+    module = NormalAttention(256, heads, width, kv_heads=kv_heads, use_bias=False, cache_length=tokens,
+                             dtype=jnp.bfloat16)
+
+    def draw(seed):
+        seeds = jax.random.split(jax.random.key(seed), 6)
+        shapes = [(batch, queries, 256), (batch, tokens, kv_heads, width), (batch, tokens, kv_heads, width),
+                  (256, heads, width), (heads, width, 256), (batch, queries, 256)]
+        return tuple((jax.random.normal(key, shape, jnp.float32) * 0.125).astype(jnp.bfloat16)
+                     for key, shape in zip(seeds, shapes, strict=True))
+
+    def layer(x, key, value, wq, wo, dy):
+        variables = {"params": {"to_q": {"kernel": wq}, "to_out_0": {"kernel": wo}},
+                     "cache": {CROSS_KEY: key, CROSS_VALUE: value}}
+        def f(x):
+            return module.apply(variables, x, cached=True, key_value_seq_lengths=jnp.asarray([257, 113]))
+        return jax.vjp(f, x)[1](dy)[0]
+
+    def reference(x, key, value, wq, wo, dy):
+        def f(x):
+            dtype = jnp.promote_types(x.dtype, jnp.float32)
+            q = jnp.einsum("bqc,chd->bqhd", x, wq, preferred_element_type=dtype).astype(x.dtype)
+            result = scaled_dot_product_attention(q, key, value, key_value_seq_lengths=jnp.asarray([257, 113]),
+                                                  implementation="reference")
+            return jnp.einsum("bqhd,hdo->bqo", result, wo, preferred_element_type=dtype).astype(x.dtype)
+        return jax.vjp(f, x)[1](dy)[0]
+
+    specs = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), draw(0))
+    lowered = lowered_for(layer, specs, "sm90")
+    calls = kernel_calls(lowered, unrun=True)
+    assert any(c.name.startswith("attention_dq") for c in calls)
+    assert not any(c.name.startswith("attention_dkv") for c in calls)
+    assert_as_exact(jax.jit(layer), jax.jit(reference), draw, "native NormalAttention frozen cache, dQuery",
+                    seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(here() != "sm90", reason="sm90 key-prologue gradient accuracy")
+def test_a_native_live_key_scale_matches_its_full_reference():
     def actual(*args):
         with generation.chosen(attention_mainloop="mosaic"):
-            return _pull(*args, side=side, reference=False)
+            return _pull(*args, side=True, reference=False)
     def ref(*args):
-        return _pull(*args, side=side, reference=True)
-    assert_as_exact(jax.jit(actual), jax.jit(ref), _draw, f"native frozen-context VJP: side={side}",
+        return _pull(*args, side=True, reference=True)
+    assert_as_exact(jax.jit(actual), jax.jit(ref), _draw, "native frozen keys with live scale: dQ,dScale",
                     seeds=FEWEST_SEEDS)
 
 
