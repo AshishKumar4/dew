@@ -79,6 +79,7 @@ from dew.nn.protocols import (
     Generating,
     Lacks,
     Layered,
+    Looped,
     Predicting,
     ProjectionGroup,
     Selective,
@@ -712,7 +713,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         return _reindexed(state, rows)
 
     regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None,
-                                  looped=getattr(model, "loop", None) is not None)
+                                  looped=isinstance(model, Looped) and model.loop is not None)
 
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
