@@ -35,10 +35,11 @@ from dew import _position
 from dew.batch import VALID_ROWS, freeze, thaw
 from dew.data import Files, Loading, Memory, Phase, Steps, Tokens, from_grain, phases, presets
 from dew.data.compile import compile, held, iterate, publish, validation
-from dew.data.dataset import CAPTION, DataPartition, GlobalStream, Loader, PhasedStream, Ramp, Stage, ramped
+from dew.data.dataset import CAPTION, DataPartition, GlobalStream, Loader, PhasedStream, Ramp, Stage
 from dew.data.images import EncodeCaptions
 from dew.data.pipeline import DeviceStep, Pipeline, mix
 from dew.data.plan import Manifest, Plan
+from dew.data.ramp import ramped
 from dew.data.sources import TokenFiles
 from dew.objectives.base import Aux, Objective, Ratio
 from dew.optim import AdamW
@@ -773,15 +774,19 @@ def test_a_phased_run_resumes_past_a_switch_and_refuses_a_changed_history(tmp_pa
         trained(mixed_packed(both)).train(DataPartition()).set_state(state)
 
 
-def test_phases_are_a_list_of_ends_and_refuse_a_ramp(tmp_path):
+def test_phases_are_a_list_of_ends_and_a_ramp_ends_none_on_the_token_clock(tmp_path):
+    """Phases end at rising steps, the last running on; a batch ramp cuts the steps of phases on the step
+    clock (`test_step_phases.test_phases_under_a_ramp_end_after_the_ramps_steps`), and is refused phases on
+    the committed-token clock, which end at the step whose commit reaches their tokens, as a token budget
+    refuses one."""
     _, first, second = weighted_packed(tmp_path, (1.0, 1.0))
     with pytest.raises(ValueError):
         phased_packed((first, 3), (second, 3), (first, None)).train(DataPartition())
     with pytest.raises(ValueError):
         phased_packed((first, 3), (second, 5)).train(DataPartition())
     with pytest.raises(TypeError):
-        ramped(phased_packed((first, 3), (second, None)), Ramp(start=2, increment=2,
-                                                               samples=8)).train(DataPartition())
+        ramped(scheduled_packed((first, 1000), (second, None)), Ramp(start=2, increment=2,
+                                                                     samples=8)).train(DataPartition())
 
 
 def scheduled_packed(*entries: tuple[str | dict[str, float], float | None]) -> Loader:
