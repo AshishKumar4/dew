@@ -1837,13 +1837,12 @@ def test_a_forked_call_of_entry_writes_of_no_terms_lowers_on_the_template(hooks)
         jax.jit(jax.grad(loss, allow_int=True)).trace(operands).lower(lowering_platforms=('cuda',))
 
 
-def test_a_turned_forked_call_adding_a_slot_is_refused():
-    """A turned call's documents adding a second table slot (`Chunk.adds` under `Hooks.turns`) are refused:
-    its turns' gradient composes each document's frames from the one slot it loads (`turned._forked_frames`),
-    so an added slot's turns would take no gradient (row 8284)."""
-    operands, _ = entered_draw(TURNED, 0, entries=True)
-    with pytest.raises(ValueError):
-        chunk_on('xla', TURNED, entering_documents(operands, added=True), chunk_size=CHUNK)
+def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
+    """A turned forked call whose documents add a second table slot (`Chunk.adds` under `Hooks.turns`, row
+    8284): its output, final memory and every gradient (including the storing document's turns) on par with
+    each document alone (`assert_forked_on_par`, check 1)."""
+    assert_forked_on_par('xla', TURNED, functools.partial(entered_draw, TURNED, entries=True),
+                         f"xla {TURNED} a forked call's documents adding a slot", seeds=32, added=True)
 
 
 UNDELTA_HEADS = 8
