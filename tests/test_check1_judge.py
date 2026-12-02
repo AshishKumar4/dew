@@ -121,9 +121,9 @@ def test_a_site_sharded_across_map_tasks_is_judged_by_their_pooled_draws_as_whol
 
 
 def test_a_pool_of_map_tasks_on_two_host_classes_is_judged_as_one(tmp_path, monkeypatch):
-    """A site's map tasks each record the host class they ran on (`map_judge.host_class`); a pool of two classes
-    (CI pins no CPU: owner, 2026-12-02) is judged as one class's pool is, each draw's errors its own host's from
-    its own float64 truth."""
+    """A site's map tasks each record the host class they ran on (`map_judge.host_class`); a pool of two
+    classes (CI pins no CPU: owner, 2026-12-02) is judged as one class's pool is, each draw's errors its own
+    host's from its own float64 truth."""
     import os
 
     import reference_error

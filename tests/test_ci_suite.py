@@ -32,9 +32,9 @@ def suite_maps(checkout: Path, tmp_path: Path) -> list[list[str]]:
 
 
 def test_every_map_of_cis_suite_runs_on_the_cpus_a_pin_names_and_dews_names_none(tmp_path):
-    """CI's suite gate (tools/ci/suite.sh) runs every armada job it sends, its multi-host gangs too, on the CPUs a
-    checkout's .armada.json pins its tasks to (task.cpu), where it pins any; Dew's pins none (owner, 2026-12-02: a
-    GPU/TPU library's CI is held by no CPU model), so its maps name none."""
+    """CI's suite gate (tools/ci/suite.sh) runs every armada job it sends, its multi-host gangs too, on the
+    CPUs a checkout's .armada.json pins its tasks to (task.cpu), where it pins any; Dew's pins none (owner,
+    2026-12-02: a GPU/TPU library's CI is held by no CPU model), so its maps name none."""
     assert "cpu" not in json.loads((ROOT / ".armada.json").read_text())["task"]
     maps = suite_maps(ROOT, tmp_path / "dew")
     assert not any(word.startswith("--cpu") for words in maps for word in words), maps
