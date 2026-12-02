@@ -323,33 +323,56 @@ class Tiles:
     (`transposed_swizzles`), where its family reads operands from registers: a load one instruction's depth
     of them (`Family.rhs_fragment_depth`), not a wide swizzle tile's, a wide stage's bandwidth traded for
     registers (ET-CENSUS80: a 64 x 192 forward's keys at the widest 162 of its 291 registers)."""
+    shared: tuple[int, int] | None = dataclasses.field(default=None, repr=False)
+    """A rewalk's parent's query and key row multiples (`relaunch`), the operands both walks read being
+    padded once to them; None for a launch of its own operands. Not in the kernel's name: the launch's
+    program is its own tiles', its operands' extents its call's."""
 
     def __post_init__(self):
         if self.stages < 2:
             raise ValueError(f"{self}: two stages or more")
 
     @property
+    def _rewalk_axes(self) -> tuple[int, int, int]:
+        return (self.relaunch_q or self.block_q, self.relaunch_k or self.block_k,
+                self.relaunch_consumers or self.consumers)
+
+    @property
+    def has_rewalk(self) -> bool:
+        return (self.relaunch_q, self.relaunch_k, self.relaunch_consumers, self.relaunch_family,
+                self.relaunch_columns) != (None,) * 5
+
+    def main_walk(self) -> "Tiles":
+        """The same main walk with no rewalk requested."""
+        if not self.has_rewalk:
+            return self
+        return dataclasses.replace(self, relaunch_k=None, relaunch_q=None, relaunch_consumers=None,
+                                   relaunch_family=None, relaunch_columns=None)
+
+    @property
     def query_multiple(self) -> int:
-        """Query rows covering whole consumer groups of both the forward and its natural rewalk."""
-        rows = self.block_q * self.consumers
-        if self.relaunch_q is None and self.relaunch_consumers is None:
-            return rows
-        return math.lcm(rows, (self.relaunch_q or self.block_q) * (self.relaunch_consumers or self.consumers))
+        """Query rows covering whole consumer groups of both the forward and its natural rewalk, or of a
+        rewalk and the parent whose operands it reads (`shared`)."""
+        q, _, consumers = self._rewalk_axes
+        rows = math.lcm(self.block_q * self.consumers, q * consumers)
+        return rows if self.shared is None else math.lcm(rows, self.shared[0])
 
     @property
     def key_multiple(self) -> int:
-        """Key rows covering both walks' key tiles, independent of the query consumers."""
-        return self.block_k if self.relaunch_k is None else math.lcm(self.block_k, self.relaunch_k)
+        """Key rows covering both walks' key tiles, independent of the query consumers, or a rewalk's and
+        its parent's (`shared`)."""
+        keys = math.lcm(self.block_k, self._rewalk_axes[1])
+        return keys if self.shared is None else math.lcm(keys, self.shared[1])
 
     @property
     def relaunch(self) -> "Tiles":
         """The natural form's rewalk's tiles (`algebra.walked_launches`)."""
-        return dataclasses.replace(self, block_q=self.relaunch_q or self.block_q,
-                                   block_k=self.relaunch_k or self.block_k,
-                                   consumers=self.relaunch_consumers or self.consumers,
+        q, k, consumers = self._rewalk_axes
+        return dataclasses.replace(self, block_q=q, block_k=k, consumers=consumers,
                                    family=self.relaunch_family or self.family, relaunch_k=None,
                                    relaunch_consumers=None, relaunch_columns=None, relaunch_family=None,
-                                   relaunch_q=None, natural_form=True, columns=self.relaunch_columns)
+                                   relaunch_q=None, natural_form=True, columns=self.relaunch_columns,
+                                   shared=(self.query_multiple, self.key_multiple))
 
 
 @dataclasses.dataclass(frozen=True, order=True)
