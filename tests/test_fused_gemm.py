@@ -24,6 +24,38 @@ from dew.nn.kernels.templates import cost
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
+@pytest.mark.parametrize('transpose', [False, True], ids=['direct product', 'direct weight gradient'])
+def test_probing_a_direct_region_does_not_build_or_publish_a_discarded_launch(transpose):
+    """Compare the public fusion entry with executing the same direct program, not a predicted number
+    of traces (platform_dependent can trace both CUDA and interpreted CPU branches)."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    x = jnp.broadcast_to(jnp.arange(128, dtype=jnp.bfloat16) % 4, (128, 128))
+    w = jnp.eye(128, dtype=x.dtype)
+    def region(a, b):
+        if transpose:
+            return gemm.gemm_t(a, b, None, out_dtype=jnp.float32, interpret_on_cpu=True) + 1
+        return gemm.gemm(a, b, None, out_dtype=jnp.float32, interpret_on_cpu=True) + 1
+
+    def observed(fn):
+        with generation.routes() as routes, tuning.seen() as launched, grouped_matmul.weighed() as decisions:
+            out = jax.jit(fn)(x, w)
+        return out, routes, [item.op.KERNEL for item in launched], [name for _, name in decisions]
+
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
+        want, decisions, kernels, calls = observed(region)
+        got, selected, launched, weighed = observed(functools.partial(fused_gemm.fused, region))
+        np.testing.assert_array_equal(got, want)
+        assert decisions and selected == decisions
+        assert kernels and launched == kernels
+        assert calls and weighed == calls
+        with generation.routes() as leaked, tuning.seen() as built, grouped_matmul.weighed() as probed:
+            result = fused_gemm.analysis(region, x, w)
+        assert result.launch == decisions[-1] and result.refused is None
+        assert not leaked and not built and not probed
+        assert result.epilogue is result.prologue is result.fused_seconds is result.unfused_seconds is None
+
+
 def test_a_whole_depth_producer_derivative_is_not_spliced_into_a_partial_tile():
     """A pointwise primal can have a custom tangent whose depth cannot be tiled."""
     @jax.custom_jvp
