@@ -29,7 +29,14 @@ from dew.nn import activations
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
-from dew.nn.kernels.generation import INHERENT, Choice, chosen, device_generation, gpu_target, symbolic_tangent
+from dew.nn.kernels.generation import (
+    INHERENT,
+    Choice,
+    chosen,
+    device_generation,
+    gpu_target,
+    symbolic_tangent,
+)
 from dew.nn.kernels.selection import Kernel, Op, Requirement, forced, select
 from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
@@ -488,6 +495,7 @@ class _WideSpec:
     precision: PrecisionLike
     interpret_on_cpu: bool
     backend: str | None
+
     def projections(self, rows, kernel):
         with self.product_scope():
             rounded, hidden = gemm.gemm(rows, kernel, epilogue=Hook(self.epilogue), out_dtype=self.dtype,
@@ -497,7 +505,6 @@ class _WideSpec:
             rounded = checkpoint_name(rounded, label)
         return rounded, hidden
 
-    def product_scope(self):
     def product_scope(self):
         # A checkpoint stages the custom JVP after the MLP's selection scope has exited.
         return chosen(grouped_matmul=self.backend) if self.backend is not None else contextlib.nullcontext()
