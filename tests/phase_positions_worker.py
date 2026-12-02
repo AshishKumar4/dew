@@ -52,8 +52,9 @@ def mixed_order_positions(args) -> dict:
     report: dict = {"whole": steps(whole), "head": steps(head)}
     try:
         report["one process"] = len(read_position(table, f"step {STOP}", DataPartition(0, 1)))
-    except _position.PlanChanged as changed:
-        report["one process"] = list(changed.differs)
+    except ValueError as refused:
+        report["one process"] = (list(refused.differs) if isinstance(refused, _position.PlanChanged)
+                                 else str(refused))
     try:
         saved = read_position(table, f"step {STOP}", share)
     except ValueError as refused:
