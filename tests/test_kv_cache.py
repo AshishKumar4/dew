@@ -532,12 +532,11 @@ def test_an_otherwise_eligible_tpu_paged_step_refuses_the_accurate_form():
     args = key, key, jnp.zeros((1, 1), jnp.int32), query, jnp.ones((1,), jnp.int32)
     cache = jax.eval_shape(decoder.init, jax.random.key(0), *args)
     step = jax.jit(lambda cache, *args: decoder.apply(cache, *args, mutable=["cache"]))
-    with generation.assumed("v5e"), generation.chosen(paged_decode="tpu"):
-        with generation.run_precision(Numerics(matmul="bfloat16")), generation.routes() as routes:
+    with (generation.assumed("v5e"), jax.default_matmul_precision(None), generation.chosen(paged_decode="tpu")):
+        with generation.run_precision(Numerics()), generation.routes() as routes:
             step.trace(cache, *args)
         assert [r.kernel for r in routes if r.choice == "paged_decode"] == ["tpu"]
-        with (generation.run_precision(Numerics(forms="accurate", matmul="bfloat16")),
-              pytest.raises(KernelRefused) as exc):
+        with generation.run_precision(Numerics(forms="accurate")), pytest.raises(KernelRefused) as exc:
             step.trace(cache, *args)
         assert exc.value.first.code == "form"
 
