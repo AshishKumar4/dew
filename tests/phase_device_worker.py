@@ -23,6 +23,7 @@ either side of it, or at it, and resumed, where the run nobody stopped does.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import itertools
 import json
 from pathlib import Path
@@ -39,7 +40,7 @@ from dew import _position
 from dew._position import STEP_PHASES
 from dew.data import Loading, Memory, Phase, Steps, Tokens as Committed, mix, phases
 from dew.data.compile import compile
-from dew.data.dataset import DataPartition
+from dew.data.dataset import DataPartition, Loader, StepPhases
 from dew.data.pipeline import DeviceStep
 from dew.data.plan import DataResume
 from dew.objectives.base import Aux, Objective
@@ -301,6 +302,56 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     return report
 
 
+def made_where_entered(loader: Loader, ends: list[int | None], made: list[int]) -> Loader:
+    """`loader`, its phases read each on its own stream on the step clock, ending at `ends`, its training read
+    making each phase's reader (its phase's loader's own) through a factory that lists the phase in `made`,
+    what each states before it opens (`Loader.stated`) its own: what a run of it asks of a phase's reader
+    before it enters the phase, where it would make it."""
+    def training(partition: DataPartition) -> StepPhases:
+        def make(index: int):
+            made.append(index)
+            return loader.phases[index].train(partition)
+
+        stated = [functools.partial(phase.stated, partition) for phase in loader.phases if phase.stated]
+        return StepPhases([functools.partial(make, index) for index in range(len(loader.phases))], ends,
+                          batches=loader.batches, stated=stated,
+                          steps=[tuple(map(id, phase.device)) for phase in loader.phases])
+
+    return dataclasses.replace(loader, train=training)
+
+
+def lazy_runs(directory: Path) -> dict:
+    """Runs of `token_chains`' phases on the step clock, read each on its own stream, ending at steps 6 and 8
+    (`made_where_entered`), each of the pool's processes with its own: one of two steps, which enters no later
+    phase; one of seven, saving every two steps, which enters the second phase at its seventh; and, on a pool,
+    one whose third phase mixes another corpus on each process, which the pool's agreement on what it reads
+    refuses at its start. The phases each run made a reader of, in order, and the refusal reported."""
+    def data(last: int = 3):
+        first, middle, final = token_chains(last)
+        return compile(phases(Phase(first, Steps(6)), Phase(middle, Steps(8)), Phase(final)), read="indexed",
+                       loading=READ)
+
+    def trainer(name: str) -> Trainer:
+        return Trainer(Committing(), optax.sgd(RATE), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(directory / name), keep=16))
+
+    report: dict = {}
+    for name, steps in (("short", 2), ("long", 7)):
+        made: list[int] = []
+        state = trainer(name).fit(made_where_entered(data(), [6, 8, None], made), steps=steps, log_every=100,
+                                  checkpoint_every=2)
+        report[name] = {"step": int(state.step), "made": made}
+    if jax.process_count() > 1:
+        made, refused = [], None
+        try:
+            trainer("refused").fit(made_where_entered(data(3 + jax.process_index()), [6, 8, None], made),
+                                   steps=2, log_every=100)
+        except Exception as error:  # the pool's agreement fails as its collective does
+            refused = type(error).__name__
+        report["refused"] = {"error": refused, "made": made}
+    return report
+
+
 def phase_device_fit(args) -> dict:
     """`runs` as a rank of a pool, every rank's checkpoints in the pool's one directory."""
     return runs(args.out.parent / "runs")
@@ -311,7 +362,13 @@ def token_phase_fit(args) -> dict:
     return token_runs(args.out.parent / "runs")
 
 
-MODES = {"phase_device_fit": phase_device_fit, "token_phase_fit": token_phase_fit}
+def lazy_phase_fit(args) -> dict:
+    """`lazy_runs` as a rank of a pool, every rank's checkpoints in the pool's one directory."""
+    return lazy_runs(args.out.parent / "runs")
+
+
+MODES = {"phase_device_fit": phase_device_fit, "token_phase_fit": token_phase_fit,
+         "lazy_phase_fit": lazy_phase_fit}
 
 
 def main(argv=None) -> None:
