@@ -164,10 +164,7 @@ def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: 
     (row 2816). `decoded`, each binary's SASS findings too (`sass_findings_of`, the compile gate's), each
     cubin disassembled from a file of its own; `spills`, each spilling binary's roles its spill stands in
     (`Binary.spilled_in`, certification's: its ladder steps by them), its cubin disassembled alike."""
-    entries = carried_entries(executable_thunks(executable))
-    if not decoded and not spills:
-        return [binary for binary, _ in entries]
-    return [decoded_entry(binary, elf, decoded=decoded, spills=spills) for binary, elf in entries]
+    return _decode_entries(carried_entries(executable_thunks(executable)), decoded=decoded, spills=spills)
 
 
 def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]]:
@@ -211,13 +208,17 @@ def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: b
                                raised=raised, uses_tmem=tensor_memory)
 
 
-def carried(serialized: bytes, decoded: bool = False, spills: bool = False) -> list[Binary]:
-    """`binaries`' reading of an executable as XLA serializes it (a program's, or a kernel's compiled alone,
-    `report.compiled_alone`)."""
-    entries = carried_entries(_thunk_protos(serialized))
+def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spills: bool) -> list[Binary]:
+    """Finish `carried_entries` into `Binary` records, decoding cubins only when requested."""
     if not decoded and not spills:
         return [binary for binary, _ in entries]
     return [decoded_entry(binary, elf, decoded=decoded, spills=spills) for binary, elf in entries]
+
+
+def carried(serialized: bytes, decoded: bool = False, spills: bool = False) -> list[Binary]:
+    """`binaries`' reading of an executable as XLA serializes it (a program's, or a kernel's compiled alone,
+    `report.compiled_alone`)."""
+    return _decode_entries(carried_entries(_thunk_protos(serialized)), decoded=decoded, spills=spills)
 
 def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, int]]:
     """Every custom kernel `executable` launches, by the name its thunk gives it, with its cubin and the
