@@ -290,7 +290,10 @@ def test_an_unnamed_grouped_call_reuses_its_whole_hook_across_candidates():
         left, right = (call.bound[k][1].arguments['hooks'].epilogue for k in ('mosaic', 'triton'))
         assert left is right
         chosen.add(id(left))
-    assert chosen and chosen == {id(obs.arguments.arguments['hooks'].epilogue) for obs in emitted}
+    # The emitted launch runs the restriction of that one hook (`locality.epilogue_restriction`).
+    from dew.nn.kernels.templates.gemm import locality
+    assert chosen and chosen == {id(locality._program(obs.arguments.arguments['hooks'].epilogue).function)
+                                 for obs in emitted}
 
 
 @pytest.mark.parametrize('view', ['reversed', 'rotated', 'padded'])
