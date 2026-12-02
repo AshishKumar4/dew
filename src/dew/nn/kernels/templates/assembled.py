@@ -195,17 +195,26 @@ def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes
     return found
 
 
-def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: bool = False) -> Binary:
-    """`binary` decoded from its cubin `elf` (`sass_listing`), preserving its metadata (`shared`, `caller`,
-    `notes`, `spilled`) without re-parsing ELF headers or thunk protos."""
-    spilling = binary.spills
-    listing = sass_listing(elf) if decoded or (spills and spilling) else None
+def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool,
+                 listing: str | None = None) -> dict:
+    """SASS-derived fields for a cubin (`decoded_entry`, `binary_of`), reusing `listing` where given."""
+    if listing is None:
+        listing = sass_listing(elf) if decoded or (spills and spilling) else None
     decreased, raised = (None, None) if listing is None else reconfigured(listing)
-    sass = (None if listing is None else sass_findings_of(listing)) if decoded else ()
-    tensor_memory = None if listing is None else uses_tmem(listing)
-    spilled_in = (None if listing is None else spilled_roles(listing)) if spilling else ()
-    return dataclasses.replace(binary, sass=sass, spilled_in=spilled_in, decreased=decreased,
-                               raised=raised, uses_tmem=tensor_memory)
+    return {
+        "sass": (None if listing is None else sass_findings_of(listing)) if decoded else (),
+        "spilled_in": (None if listing is None else spilled_roles(listing)) if spilling else (),
+        "decreased": decreased,
+        "raised": raised,
+        "uses_tmem": None if listing is None else uses_tmem(listing),
+    }
+
+
+def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: bool = False) -> Binary:
+    """`binary` decoded from its cubin `elf` (`_sass_fields`), preserving its metadata (`shared`, `caller`,
+    `notes`, `spilled`) without re-parsing ELF headers or thunk protos."""
+    return dataclasses.replace(binary, **_sass_fields(elf, spilling=binary.spills, decoded=decoded,
+                                                      spills=spills))
 
 
 def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spills: bool) -> list[Binary]:
@@ -383,14 +392,8 @@ def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = F
     if REGISTER_COUNT not in stated:
         raise ValueError(f"the binary of {function} states no registers")
     frame = stated.get(FRAME_SIZE, 0)
-    spilling = spilled_bytes(frame, spilled)
-    if listing is None:
-        listing = sass_listing(elf) if decoded or (spills and spilling) else None
-    decreased, raised = (None, None) if listing is None else reconfigured(listing)
-    sass = (None if listing is None else sass_findings_of(listing)) if decoded else ()
-    tensor_memory = None if listing is None else uses_tmem(listing)
+    fields = _sass_fields(elf, spilling=spilled_bytes(frame, spilled), decoded=decoded, spills=spills,
+                          listing=listing)
     kernel, launch, index = kernel_of(function)
-    return Binary(kernel, launch, stated[REGISTER_COUNT], frame, kind=kind, sass=sass,
-                  spilled_in=(None if listing is None else spilled_roles(listing)) if spilling else (),
-                  threads=stated.get(MAX_THREADS), decreased=decreased, raised=raised,
-                  uses_tmem=tensor_memory, index=index, spilled=spilled)
+    return Binary(kernel, launch, stated[REGISTER_COUNT], frame, kind=kind,
+                  threads=stated.get(MAX_THREADS), index=index, spilled=spilled, **fields)
