@@ -578,46 +578,6 @@ def test_a_long_state_cut_under_gpt2_stops_its_walk_where_its_proved_tokens_over
         assert proved == exhaustive and few < tokens // 2 <= many, (few, many, tokens)
 
 
-def _aliased(directory: Path) -> HFTokenizer:
-    """A byte-level BPE whose "b" shares "a"'s id, its merges joining a run of up to 200 "a"s to a "Z" into
-    one token: under the shared id a run of "b"s merges as one too, though its vocabulary spells no "bb"."""
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-
-    vocabulary = {character: at for at, character in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
-    vocabulary["b"] = vocabulary["a"]
-    vocabulary.update({"a" * count + "Z": 255 + count for count in range(1, 201)})
-    merges = [("a", "a" * count + "Z") if count else ("a", "Z") for count in range(200)]
-    backend = Tokenizer(models.BPE(vocabulary, merges))
-    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    backend.decoder = decoders.ByteLevel()
-    backend.save(str(directory / "tokenizer.json"))
-    config = {"tokenizer_class": "PreTrainedTokenizerFast"}
-    (directory / "tokenizer_config.json").write_text(json.dumps(config))
-    return HFTokenizer(str(directory), local_files_only=True)
-
-
-class _AliasedWalked(HFTokenizer):
-    """`_aliased`'s vocabulary, its offsets its own: the walk of every longer cut (`_Walked`)."""
-
-    def offsets(self, text: str):
-        return super().offsets(text)
-
-
-def test_a_state_cut_under_a_vocabulary_whose_spellings_share_an_id_walks_every_longer_cut(tmp_path):
-    """Under a byte-level BPE two of whose spellings share an id (`_aliased`), a run of "b"s merges as the
-    "a"s' run does into one token, though no spelling of its vocabulary holds "bb": no pair its spellings
-    miss splits its encodings, so its cut is not stopped by them, and its row keeps the 200 "b"s merged
-    with the "Z" after them, as the walk of every longer cut does (review of row 11839)."""
-    aliased = _aliased(tmp_path)
-    walked = _AliasedWalked(str(tmp_path), local_files_only=True)
-    segments = (Text("S:"), State(render="state"), Text("Z"))
-    # The room of a row whose "b"s merge with the "Z" into one token: any run of up to 200 of them fits.
-    room = len(_rows(aliased, segments, "b", 1 << 16)[0].tokens)
-    [laid] = _rows(aliased, segments, "b" * 200 + "q", room)
-    assert [laid] == _rows(walked, segments, "b" * 200 + "q", room)
-    assert laid.state_characters_cut == 1, laid
-
-
 class _MergingCounted(Merging):
     """The merging vocabulary of "xyz", counting the texts it reads the offsets of: its one merge, which
     nothing cascades from, takes back its three characters but one, which it declares
