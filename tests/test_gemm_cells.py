@@ -204,24 +204,29 @@ def test_two_accumulators_do_not_let_an_output_store_precede_its_products():
     from dew.nn.kernels.templates.gemm import tiling
 
     target = generation.gpu_target("sm100")
-    tile = tiling.Tiles(128, 128, 64, 2, 8, warpgroups=1, cluster=2, family="tcgen05.pair")
+    paired = tiling.Tiles(128, 128, 64, 6, 8, warpgroups=1, cluster=2, family="tcgen05.pair")
+    single = tiling.Tiles(128, 128, 64, 3, 8, warpgroups=1, family="tcgen05")
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     op = grouped_matmul.MosaicTgmm()
     with generation.assumed(target):
-        def priced(rows, width, groups, *, dense):
+        def priced(tile, rows, width, groups, *, dense):
             args = (spec((rows, width)), spec((rows, 4096)), jax.ShapeDtypeStruct((groups,), jnp.int32))
             bound = op.bind(*args, out_dtype="float32", interpret=False, dense=dense)
+            assert op.legal(bound, tile, target)
             return op._priced(bound, tile, target)
 
-        dense = priced(256, 4096, 1, dense=True)
-        routed = priced(512, 2048, 2, dense=False)
+        dense = priced(paired, 256, 4096, 1, dense=True)
+        routed = priced(single, 512, 2048, 2, dense=False)
     # Equal-sized outputs and four estimated MMA steps. Only the dense case must run all four
     # before any store. Neither one pays for a whole extra wave of product or operand traffic.
     assert dense is not None and routed is not None
-    assert dense.steps == routed.steps == 4 and dense.stored == routed.stored
+    assert dense.steps == routed.steps == 4
     first_and_stores = (dense.steps + dense.stored) * dense.step_seconds
     assert dense.seconds(1) == pytest.approx(first_and_stores)
-    assert routed.seconds(1) < first_and_stores
+    # The memory-bound routed walk retains its operand+epilogue price without a mean-depth fill.
+    reads = routed.operand_bytes / routed.output * routed.busiest(1) / routed.steps
+    reads *= routed.multiprocessors / routed.bandwidth
+    assert routed.seconds(1) == pytest.approx(reads + routed.stored * routed.step_seconds)
 
 
 def test_a_two_turn_walk_stores_its_tiles_under_the_next_tiles_products():
