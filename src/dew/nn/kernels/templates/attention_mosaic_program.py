@@ -64,7 +64,7 @@ from dew.nn.kernels.templates.attention import (
     kind_of,
     shared_place,
 )
-from dew.nn.kernels.templates.cost import Stated
+from dew.nn.kernels.templates.cost import SegmentSteps, Stated
 from dew.nn.kernels.templates.hooks import Side
 from dew.nn.programs import branches, called, equations, flattened, is_inlined_call, live, on_tile
 
@@ -1517,9 +1517,10 @@ def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk
     walked = walks(spec, tile_walk, whole=segmented)
     if walked is None:
         return None
-    segments = ((walked.whole / walked.steps, 1 - walked.whole / walked.steps) if segmented and walked.steps
-                else None)
-    return Stated(walked.steps * batch * heads, longest=walked.longest, segments=segments)
+    steps = walked.steps * batch * heads
+    whole = walked.whole * batch * heads
+    segments = SegmentSteps((whole, steps - whole)) if segmented else None
+    return Stated(steps, longest=walked.longest, segments=segments)
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:
