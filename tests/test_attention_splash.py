@@ -186,6 +186,31 @@ def test_packed_v5e_span_entries_keep_each_rows_document_and_each_heads_values()
                                   np.asarray(jnp.asarray(expected, jnp.bfloat16))[ids != 0])
 
 
+@INTERPRETS
+def test_mxu_query_gradients_are_zero_with_only_one_admissible_key():
+    """The first query of each document sees only itself after the causal window, even though the
+    batch has many queries, keys and nonzero output cotangents. Exercise the real saved chosen index."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    ids = packed_ids((43, 90), (71, 64), length=135)
+    q, k, v = qkv((2, 135, 3, 64), jnp.bfloat16, seed=0)
+    bias = (0.5 * jax.random.normal(jax.random.key(1), (2, 3, 135, 135))).astype(q.dtype)
+    dout = jax.random.normal(jax.random.key(2), q.shape).astype(q.dtype)
+    spans = template.spans(135, 135, 2, causal=True, sliding_window=64, segment_ids=ids)
+
+    def pull(q, k, v, bias, dout):
+        hooks = template.Hooks(score=Hook(template.Biased(None), (Side(bias, template.Kind.TILE),)))
+        _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, residuals=template.Kept.SPLIT, interpret=True)
+        return attention_mosaic.backward(q, k, v, spans, hooks, dout, residuals=tuple(saved), interpret=True).query
+
+    with generation.assumed("v5e", interpreted=True):
+        dq = jax.jit(pull)(q, k, v, bias, jnp.where(ids[:, :, None, None] != 0, dout, 0))
+    for row, place in [(0, 0), (0, 43), (1, 0), (1, 71)]:
+        np.testing.assert_array_equal(dq[row, place], jnp.zeros_like(q[row, place]))
+
+
 ORACLE_CASES = {
     "full": ((2, 256, 4, 64), None, {}),
     "causal": ((2, 256, 4, 64), None, {"causal": True}),
