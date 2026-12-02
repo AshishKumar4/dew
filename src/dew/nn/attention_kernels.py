@@ -19,7 +19,7 @@ from dew import _cache, _facts
 from dew._devices import deterministic_ops_requested
 
 from .kernels import decode_attention, generation
-from .kernels.generation import INHERENT, Choice, bf16_dot_runs, capability, device_generation, gpu_placed
+from .kernels.generation import INHERENT, Choice, capability, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Requirement
 from .kernels.templates.attention import DROPS_NOT, DTYPES as TEMPLATE_DTYPES, drops
 from .precision import wide_cpu_arithmetic
@@ -404,7 +404,7 @@ def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
 CUDNN_SUPPORTS = (
     _WHOLE_PRODUCTS,
     _ON_GPU,
-    _Need('capability', lambda case: bf16_dot_runs(), "cuDNN takes bf16 and fp16 from sm80",
+    _Need('capability', lambda case: generation.cuda_at_least(8, 0), "cuDNN takes bf16 and fp16 from sm80",
                 row=INHERENT),
     _Need('dtype', lambda case: cudnn_takes(case.dtype), lambda case: f"the query is {case.dtype}",
                 row=INHERENT),
@@ -453,7 +453,7 @@ TRITON_SUPPORTS = (
     _FAST,
     _WHOLE_PRODUCTS,
     _ON_GPU,
-    _Need('capability', lambda case: bf16_dot_runs(), "tokamax's Triton kernel needs sm80",
+    _Need('capability', lambda case: generation.cuda_at_least(8, 0), "tokamax's Triton kernel needs sm80",
                 row=INHERENT),
     _Need('dtype', lambda case: case.dtype in SIXTEEN_BIT,
                 lambda case: f"the query is {case.dtype}, where it was measured on bf16 and fp16 alone",
