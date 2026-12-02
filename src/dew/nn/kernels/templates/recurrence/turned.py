@@ -289,8 +289,8 @@ def _level_plan(length: int, group: int) -> tuple:
         starts.append((np.arange(half_c) % half) == 0)
         ends.append(((np.arange(half_c) + 1) % half) == 0)
         perms.append(perm)
-    return tuple(np.stack(items, axis=0) for items in (readers, writers, mids, same_blocks, starts, ends,
-                                                       perms))
+    return tuple(np.stack(tables, axis=0) for tables in (readers, writers, mids, same_blocks, starts, ends,
+                                                         perms))
 
 
 def _segmented_sum(terms: jax.Array, resets: jax.Array) -> jax.Array:
