@@ -42,6 +42,7 @@ from test_recurrence_stability import (
     REGIMES,
     SEEDS,
     SITES,
+    bf16,
     bounded,
     cotangents,
     restarting,
@@ -79,16 +80,6 @@ INTERPRETED = ('aligned keys', 'decays near zero')
 """The regimes the CPU interprets each form's forward under: where the template's tiles grow most, the
 inverse's fp16 doubling (aligned keys, the write gate near one) and its pairs' clip (`algebra.between`'s
 and `algebra.decay`'s, zero from a wholes' difference of -127) over chunks spanning tens of e-folds."""
-
-
-def bf16(operands: Chunk, hooks) -> Chunk:
-    """`operands` as a 16-bit call under `hooks` takes them: its queries, keys and values in bf16, its write
-    gate in bf16 with the delta rule (as fla's layer holds it) and fp32 without (Mamba-2's step, which the
-    template takes unrounded), its log decay and memory fp32."""
-    names = ('query', 'key', 'value', 'beta') if hooks.delta else ('query', 'key', 'value')
-    return dataclasses.replace(operands, **{name: getattr(operands, name).astype(jnp.bfloat16)
-                                            for name in names})
-
 
 FINITE_SEEDS = 2
 """The first draws a site holds finite wherever the float64 truth is (`assert_finite`), before its check 1."""
