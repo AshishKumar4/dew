@@ -105,7 +105,6 @@ from dew.nn.sharding import varying_like
 
 if TYPE_CHECKING:
     from . import grouped_quantized
-    from .templates import base
     from .templates.gemm import tiling
 
 

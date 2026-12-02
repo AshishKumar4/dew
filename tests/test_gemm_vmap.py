@@ -11,7 +11,7 @@ import pytest
 from generation_support import lowers
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import gemm, generation, grouped_cutlass, grouped_matmul
+from dew.nn.kernels import gemm, generation, grouped_cutlass
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
