@@ -457,16 +457,16 @@ def _split_walked(declaration: Scan, names: Sequence[str], affine, chunk: Mappin
     dead_along = {n: v for n, v in along.items() if n not in update_names and n not in readout_names}
     if not update_along:
         raise Refused(f"readout_stride={stride} requires at least one walked update operand")
-    counts = {val.shape[0] for val in update_along.values()}
+    counts = {operand.shape[0] for operand in update_along.values()}
     if len(counts) != 1:
         raise Refused(f"walked update operands have mismatched lengths: {sorted(counts)}")
     (count,) = counts
     _readout_stride(declaration, affine, count)
     readouts = count // stride
-    for name, val in readout_only.items():
-        if val.shape[0] != readouts:
-            raise Refused(f"readout operand {name!r} has walked length {val.shape[0]}, expected {readouts} "
-                          f"for readout_stride={stride} over {count} update tokens")
+    for name, operand in readout_only.items():
+        if operand.shape[0] != readouts:
+            raise Refused(f"readout operand {name!r} has walked length {operand.shape[0]}, "
+                          f"expected {readouts} for readout_stride={stride} over {count} update tokens")
     placeholders = {n: jnp.zeros(v.shape[1:], v.dtype)
                     for n, v in (*readout_only.items(), *dead_along.items())}
     return update_along, readout_only, dead_along, every, placeholders, readout_names, count
