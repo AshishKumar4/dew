@@ -2250,8 +2250,27 @@ def _rows_of(launches, arguments) -> int:
     return (arguments[7] if len(arguments) > 7 and arguments[7] is not None else arguments[0]).shape[0]
 
 
+def _output_launch(call, route, arguments, options):
+    """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
+    Use the chosen binding's prepared epilogue. All prologue arguments and route previews are intact."""
+    from .templates.gemm import grouped_epilogue
+
+    implementation, ba = call.bound[route.kernel]
+    checked = grouped_epilogue.restriction(ba)
+    if checked is None:
+        # Pins take precedence over a domain handoff, exactly as they do in KernelOp.__call__.
+        if implementation.pinned(ba) is not None:
+            implementation.taken(ba)
+        why = selection.Refusal('epilogue domain', 'the epilogue needs the whole grouped output',
+                                'ledger 13734', 'handoff')
+        return dataclasses.replace(route, kernel='xla', refusal=why), None
+    # Both emitters already store the epilogue of a zero accumulator past the groups.
+    hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
+    return route, functools.partial(implementation, *arguments, **{**options, 'hooks': hooks})
+
+
 def launched(launches, arguments, options, *, product: Product, whole: bool,
-             selected: generation.Route | None = None):
+             selected: generation.Route | None = None, visible_epilogue: bool = False):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it,
     ready to call, `APART` where a paired call's products run apart, or None where XLA's program takes it:
     on the call's target, a CPU process's own (whose
@@ -2263,11 +2282,15 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     # A caller's route is taken as it found it unless it names a launch its operands' placement refuses
     # (`whole`; a preview of their shapes alone, row 13724): the call is then selected again as it lies.
     if selected is None or (not whole and selected.kernel not in ('xla', APART.name)):
-        route = selection.select(GROUPED, case)
-    else:
-        route = generation.published(selected)
+        selected = selection.decided(GROUPED, case)
+    finish = None
+    if visible_epilogue and selected.kernel in ('mosaic', 'triton'):
+        selected, finish = _output_launch(case.call, selected, arguments, options)
+    route = generation.published(selected)
     if (collected := _WEIGHED.get()) is not None:
         collected.append((case.call, route.kernel))
+    if finish is not None:
+        return finish
     if route.kernel in ('xla', APART.name):
         return None if route.kernel == 'xla' else APART
     return functools.partial(case.call.implementation(route.kernel), *arguments, **options)

@@ -18,6 +18,7 @@ import functools
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -172,7 +173,7 @@ class Capture:
         self.stacks_file = self.where / "stacks.txt"
         self.variables: dict[str, str] = {}
         self.collector: subprocess.Popen | None = None
-        self.signalled = 0
+        self.signalled = self.recorded = self.read = 0
         library, self.why = built()
         spy = spy.resolve()
         if library is None:
@@ -210,19 +211,28 @@ class Capture:
                 self.collector.kill()
         read = self.stacks_file.read_text(errors="replace") if self.stacks_file.is_file() else (
             f"no native stacks were captured: {self.why}\n" if self.why else "")
-        # Each process a signal ended, read or not: its handler marks it first (`SHIM`).
-        self.signalled = len(list(self.done.glob("seen.*"))) if self.done.is_dir() else 0
+        # Each process a signal ended, read or not: its handler marks it first (`SHIM`); and the collector's
+        # record of each it took (`collect`), whose stacks it read or did not. Counted from those marks, never
+        # from the text, which holds what each process wrote too (`captured`).
+        def marked(word: str) -> int:
+            return len(list(self.done.glob(f"{word}.*"))) if self.done.is_dir() else 0
+        self.signalled, self.read = marked("seen"), marked("read")
+        self.recorded = self.read + marked("unread")
         shutil.rmtree(self.where, ignore_errors=True)
         return read
 
-    def evidence(self, stacks: str) -> dict[str, str]:
-        """What a red row says of its capture (`stacks`, what it read): `capture`, "armed", or why it was not;
-        and where a signal ended a process of it, `natives`, "read" where every such process's stacks were
-        read, else "unread". The land queue publishes a red that does not repeat only on both (bible §88)."""
-        held = stacks.count(f"): {HELD}\n")
-        ended = max(self.signalled, stacks.count(" ended by signal "))
+    def evidence(self) -> dict[str, str]:
+        """What a red row says of its capture, once `stacks` has ended it: `capture`, "armed", or why it was
+        not; and where a signal ended a process of it, `natives`, "read" where the collector read every such
+        process's stacks and closed its record, else "unread" (a process seen whose record the collector never
+        closed among them), by the marks each process's handler and the collector made, never by words in the
+        stacks' text, which carries each process's own output (audit, 2026-12-02: an abort whose stderr said
+        "worker ended by signal 6" read as unread, and output could mimic a read). A mark says how the
+        collector read a process, not that its stacks are kept: an exception that rests on them rests on the
+        record itself. The land queue publishes a red that does not repeat only on both (bible §88)."""
+        ended = max(self.signalled, self.recorded)
         return {"capture": "armed" if self.variables else self.why or "not armed",
-                **({"natives": "read" if held == ended else "unread"} if ended else {})}
+                **({"natives": "read" if self.read == ended else "unread"} if ended else {})}
 
 
 UNREAD = "no native stack was read"
@@ -259,6 +269,96 @@ def read(pid: str, spy: Path, began: float) -> tuple[str, bool]:
     return "\n".join(said), False
 
 
+def addresses(pid: str, spy: Path, began: float) -> tuple[str, bool]:
+    """Every native frame's address in the stopped process `pid`, each with the file it lies in, that file's
+    load base, its offset into the file's image and the file's GNU build ID (`located`), so a frame read as
+    `???` is symbolized after the run against that library's own build (row 15042: train 1583's abort left 14
+    frames of jaxlib read as `in ???`, no address kept). Read by pystack's engine under the task environment's
+    interpreter, beside py-spy (`spy`), within the time the dying process's handler still waits; and whether
+    they were read."""
+    left = COLLECT_SECONDS - 5 - (time.monotonic() - began)
+    python = spy.with_name("python")
+    if left < 1:
+        return "no time left to read them", False
+    try:
+        done = subprocess.run([str(python), str(Path(__file__).resolve()), "located", pid],
+                              capture_output=True, text=True, timeout=left, check=False)
+    except (subprocess.TimeoutExpired, OSError) as error:
+        return f"{python} read none: {error}", False
+    if done.returncode == 0 and done.stdout.strip():
+        return done.stdout, True
+    return f"{python} read none: {done.stderr.strip()[-300:]}", False
+
+
+def mapped(pid: int) -> list[tuple[int, int, int, str]]:
+    """The process's file-backed mappings: each one's start, end, file offset and path (/proc/PID/maps)."""
+    held = []
+    for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) == 6 and parts[5].startswith("/"):
+            start, end = (int(bound, 16) for bound in parts[0].split("-"))
+            held.append((start, end, int(parts[2], 16), parts[5]))
+    return held
+
+
+def build_id(path: str) -> str:
+    """The GNU build ID of the 64-bit little-endian ELF file at `path` (its NT_GNU_BUILD_ID note, from its
+    PT_NOTE segments), "none" where it carries none, or why it was not read."""
+    try:
+        with open(path, "rb") as elf:
+            header = elf.read(64)
+            if len(header) < 64 or header[:4] != b"\x7fELF" or header[4:6] != b"\x02\x01":
+                return "unread (not a 64-bit little-endian ELF)"
+            table, = struct.unpack_from("<Q", header, 0x20)
+            size, count = struct.unpack_from("<HH", header, 0x36)
+            for index in range(count):
+                elf.seek(table + index * size)
+                kind, _, offset, _, _, length, _, align = struct.unpack("<IIQQQQQQ", elf.read(56))
+                if kind != 4:  # PT_NOTE
+                    continue
+                elf.seek(offset)
+                notes, at, step = elf.read(length), 0, 8 if align == 8 else 4
+                while at + 12 <= len(notes):
+                    named, described, note = struct.unpack_from("<III", notes, at)
+                    described_at = at + 12 + -(-named // step) * step
+                    if note == 3 and notes[at + 12:at + 12 + named] == b"GNU\x00":  # NT_GNU_BUILD_ID
+                        return notes[described_at:described_at + described].hex()
+                    at = described_at + -(-described // step) * step
+    except (OSError, struct.error) as error:
+        return f"unread ({error})"
+    return "none"
+
+
+def located(pid: int) -> str:
+    """Each thread's native frames as pystack's engine reads them (`NativeReportingMode.ALL`), in its order
+    (the innermost last), one line a frame: its address (a caller's frame holds its return address), the file
+    it lies in, that file's load base (the least of its mappings' start less file offset: its first mapping's
+    start for a shared library or a PIE), the offset into it (address less base: the address a symbolizer
+    reads, `addr2line -e FILE`, for such files), the file's GNU build ID, and pystack's symbol. Run in the
+    task environment, where pystack is installed."""
+    from pystack.engine import NativeReportingMode, get_process_threads
+
+    maps = mapped(pid)
+    bases: dict[str, int] = {}
+    for start, _, offset, path in maps:
+        bases[path] = min(bases.get(path, start - offset), start - offset)
+    ids: dict[str, str] = {}
+    lines = ["== its native frames' addresses: address, file, load base, offset, GNU build ID, symbol"]
+    for thread in get_process_threads(pid, stop_process=True, native_mode=NativeReportingMode.ALL):
+        lines.append(f"thread {thread.tid}" + (f" ({thread.name})" if thread.name else ""))
+        for depth, frame in enumerate(thread.native_frames):
+            path = next((path for start, end, _, path in maps if start <= frame.address < end), None)
+            if path is None:
+                lines.append(f"  #{depth} {frame.address:#x} in no mapped file  {frame.symbol}")
+                continue
+            if path not in ids:
+                ids[path] = build_id(path)
+            base = bases[path]
+            lines.append(f"  #{depth} {frame.address:#x} {path} base {base:#x} "
+                         f"offset {frame.address - base:#x} build-id {ids[path]}  {frame.symbol}")
+    return "\n".join(lines) + "\n"
+
+
 CAPTURED_BYTES = 65536
 """How much of the end of each file a signalled process's stdout or stderr held a record keeps
 (`captured`)."""
@@ -290,9 +390,11 @@ def captured(pid: str) -> str:
 
 def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
     """The collector: each process that writes `<pid> <signal>` to `pipe` as a signal ends it (`SHIM`) gets
-    every thread's stack read (`read`) and what its stdout and stderr held where those are files
-    (`captured`), appended to `stacks`, then `done/done.<pid>`, its word that it may die. Opened for reading
-    and writing, so the pipe never reads its end between writers."""
+    every thread's stack read (`read`), every native frame's address located (`addresses`) and what its stdout
+    and stderr held where those are files (`captured`), appended to `stacks`; once that record is closed, its
+    own mark of the process, `done/read.<pid>` or `done/unread.<pid>` (`Capture.evidence`); then
+    `done/done.<pid>`, its word that it may die. Opened for reading and writing, so the pipe never reads its
+    end between writers."""
     with open(os.open(pipe, os.O_RDWR), encoding="ascii", errors="replace") as said:
         (done / "ready").touch()
         for line in said:
@@ -302,17 +404,26 @@ def collect(pipe: Path, done: Path, stacks: Path, spy: Path) -> None:
                 continue
             pid, signum = parts
             frames, held = read(pid, spy, began)
+            where, _ = addresses(pid, spy, began)
             output = captured(pid)
             with stacks.open("a") as out:
                 at = time.strftime("%H:%M:%SZ", time.gmtime())
                 header = HELD if held else UNREAD
-                out.write(f"== process {pid} ended by signal {signum} ({at}): {header}\n{frames}\n{output}")
+                out.write(f"== process {pid} ended by signal {signum} ({at}): {header}\n"
+                          f"{frames}\n{where}\n{output}")
+            # The collector's own mark of how it read the process (`Capture.evidence`), made only once the
+            # process's record is written and closed: a collector stopped before then leaves it seen and
+            # unread.
+            (done / f"{'read' if held else 'unread'}.{pid}").touch()
             (done / f"done.{pid}").touch()
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["collect"]:
         collect(*map(Path, sys.argv[2:6]))
+        sys.exit(0)
+    if sys.argv[1:2] == ["located"]:
+        print(located(int(sys.argv[2])), end="")
         sys.exit(0)
     # A check of the capture where it runs: a child that aborts, its stacks printed.
     capture = Capture(Path(sys.executable).with_name("py-spy"))
