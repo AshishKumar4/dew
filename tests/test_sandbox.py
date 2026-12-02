@@ -46,7 +46,6 @@ def test_the_sandbox_refuses_windows_before_starting_anything(monkeypatch):
 
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(subprocess, "Popen", started)
-    monkeypatch.setattr(sandbox, "owned_group", started)
     with pytest.raises(NotImplementedError):
         sandbox.launched(("python", "-c", "pass"), sandbox.SandboxLimits(), ".")
 

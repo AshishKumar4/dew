@@ -378,7 +378,7 @@ def _removed_by_path(tree: Path, log: logging.Logger) -> None:
     junction"), so nothing outside the tree is touched; an entry whose read-only attribute keeps it made
     writable to remove it, and one that still is not removed logged, not raised. A folder put in the tree's
     place while it is removed is not told apart from it, as the descriptor walk tells it apart on POSIX."""
-    def left(function: Callable[..., object], path: str, failure: BaseException) -> None:
+    def left(function: Callable[[str], None], path: str, failure: BaseException) -> None:
         if isinstance(failure, PermissionError):
             try:
                 os.chmod(path, stat.S_IWRITE)

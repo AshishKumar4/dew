@@ -189,7 +189,7 @@ def publication(root: Path) -> None:
         try:
             locked(lock, wait=False)
         except BlockingIOError:
-            pass
+            print("publication: a second taker is refused while another process holds the lock", flush=True)
         else:
             raise AssertionError("a release's publication lock was taken beside another process's")
         (directory / "release-lock").touch()
@@ -263,16 +263,17 @@ def sandbox(root: Path) -> None:
     def started(*_: object, **__: object) -> None:
         raise AssertionError("the sandbox started a process on Windows")
 
-    kept = spawning.Popen, rl_sandbox.owned_group
-    spawning.Popen = rl_sandbox.owned_group = started
+    # Every process the sandbox could start goes through subprocess's Popen: one started fails the proof.
+    kept = spawning.Popen
+    spawning.Popen = started
     try:
         rl_sandbox.launched((sys.executable, "-c", "pass"), rl_sandbox.SandboxLimits(), str(root))
-    except NotImplementedError:
-        pass
+    except NotImplementedError as refused:
+        print(f"sandbox: refused before any process started: {refused}", flush=True)
     else:
         raise AssertionError("the sandbox did not refuse Windows")
     finally:
-        spawning.Popen, rl_sandbox.owned_group = kept
+        spawning.Popen = kept
 
 
 STEPS = (shared, exclusive, waits, publication, integrity, tree,
