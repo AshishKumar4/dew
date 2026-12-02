@@ -64,7 +64,7 @@ from dew.nn.kernels.templates.cost import (
     repeated,
     stored,
 )
-from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean
+from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean, merged_walk
 from dew.nn.kernels.templates.product import product_mode
 from dew.telemetry.instrumentation import BOUNDED
 
@@ -129,7 +129,8 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
             counting = _Counting(place, shared, root)
             counting.run(body, values)
             roles.append(Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
-                              counting.peak, streamed=counting.streamed, proven=tuple(counting.proven)))
+                              counting.peak, streamed=counting.streamed, proven=tuple(counting.proven),
+                              ordered=counting.ordered))
         return roles
 
     roles = counted()
@@ -811,6 +812,7 @@ class _Counting:
         self.fuses = generation.gpu_target().architecture.multiprocessor is not None
         self.fixed = Work()
         self.walks: list[Work] = []
+        self.ordered = True
         # The steps a program walks each walk where the count proves them (`_proven`), else None.
         self.proven: list[float | None] = []
         self.tiled = Work()
@@ -1404,6 +1406,7 @@ class _Counting:
                                      for each in trials))
             reads = tuple(units(steady) * read for read in least)
         self.fixed = self.fixed + steady.fixed
+        self.ordered &= steady.ordered
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         self.proven.extend([None] * len(steady.walks))
         work = dataclasses.replace(mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
@@ -1473,7 +1476,8 @@ class _Counting:
             walk = functools.partial(_walked_at, len(self.walks) if counted.walks else None)
             self.endings.extend(_rewalked(ending, walk) for ending in counted.endings)
             if counted.walks:
-                steps.append(mean(counted.walks))
+                self.ordered &= counted.ordered and len(counted.walks) == 1
+                steps.append(merged_walk(counted.walks))
             if self.loops:
                 self.loops[-1].work = self.loops[-1].work + counted.loops[-1].work
                 marks = max(marks, counted.loops[-1].marks)
@@ -1671,13 +1675,17 @@ class _Counting:
         # Arms walking as many loops each their walk loop by loop, a segment each where their launch states
         # its walk's segments (Train 1536's review, F4: two arms of two marked loops each folded to one walk,
         # which their two segments then refused); else their loops' mean, one walk.
+        self.ordered &= all(trial.ordered for trial in trials)
         if aligned:
             self.walks.extend(taken([trial.walks[at] for trial in trials]) for at in range(count))
             # A walk its arms prove alike proven so.
             self.proven.extend(trials[0].proven[at] if len({trial.proven[at] for trial in trials}) == 1
                                else None for at in range(count))
         elif any(trial.walks for trial in trials):
-            self.walks.append(taken([mean(trial.walks) if trial.walks else Work() for trial in trials]))
+            self.ordered = False
+            arms = [merged_walk(trial.walks) for trial in trials]
+            least = by_buffer(min, *(arm.device_reads for arm in arms))
+            self.walks.append(dataclasses.replace(taken(arms), device_reads=least))
             self.proven.append(None)
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
         self.streamed = self.streamed + taken([trial.streamed for trial in trials])
@@ -2298,12 +2306,13 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
     body = _body(kernel)
     # The share of its walk's steps whose consumer's share issues its products, each where it states none.
     share = 1.0 if stated.issued is None or not stated.steps else stated.issued / stated.steps
+    shares = stated.segment_shares
     if kernel.primitive is mpmd.mpmd_map_p:
         (mesh,) = kernel.params["meshes"]
         counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
-                          cluster=_cluster(kernel), segments=stated.segments)
+                          cluster=_cluster(kernel), segments=shares)
     else:
-        counted = emitted(body, 1, None, forms=forms, issued=share, segments=stated.segments)
+        counted = emitted(body, 1, None, forms=forms, issued=share, segments=shares)
     # Its programs as its count's: a cluster's CTAs one program of the count (`Emitted.ctas`), each CTA a
     # multiprocessor's program (`launch_programs`).
     programs = math.prod(_grid(kernel))
@@ -2327,7 +2336,7 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
     # tiles' reads where it states the tiles its programs visit, none where not: a program may visit none.
     reads: dict[int, float] = collections.defaultdict(float)
     for at in counted.touched & buffers.keys():
-        reads[buffers[at][0]] += counted.read(at, stated.steps, programs, stated.tiles or 0)
+        reads[buffers[at][0]] += counted.read(at, stated, programs)
     rereads = sum(max(0.0, read - stored(touched[buffer])) for buffer, read in reads.items())
     # The tiles on its critical path: its programs' mean share, one where it states none.
     visited = 1 if stated.tiles is None else stated.tiles / programs
