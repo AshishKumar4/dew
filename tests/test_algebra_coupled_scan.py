@@ -86,6 +86,88 @@ def test_a_coupled_pairs_derived_chunks_compute_its_token_scan(packed):
                     f"coupled momentum chunks, packed {packed}", seeds=16)
 
 
+@pytest.mark.parametrize("coupled", [False, True], ids=["single", "coupled"])
+@pytest.mark.parametrize("weak_first", [False, True], ids=["strong-first", "weak-first"])
+def test_scan_reader_preserves_weak_scalar_promotion(coupled, weak_first):
+    # A weak gain multiplies in the query's bfloat16; a strong float32 gain widens the query first.
+    base = declaration(1.0, 1, 1, jnp.float32, reset=False, bound=1.0)
+    state = base.state if coupled else base.state[0]
+
+    def update(h, gain, **xs):
+        del gain
+        if coupled:
+            return base.update(h, **xs)
+        return jnp.exp(xs["g"]) * h + xs["k"][:, None] * xs["v"][None, :]
+
+    def readout(h, q, gain, **unused):
+        factor = q * gain
+        reader = factor.astype(jnp.float32) + jnp.exp2(factor).astype(jnp.float32)
+        return reader @ (h[0] if coupled else h)
+
+    spec = dataclasses.replace(base, state=state, operands={**base.operands, "gain": ()},
+                               update=update, readout=readout)
+    forms = scan.derive_scan(spec, saturation=SATURATION)
+    tokens = {"q": jnp.full((2, 1), 3, jnp.bfloat16), "k": jnp.ones((2, 1)), "v": jnp.ones((2, 1)),
+              "g": jnp.zeros(2), "mu": jnp.zeros(2), "beta": jnp.ones(2), "p": jnp.zeros((2, 1))}
+    initial = forms.init({})
+    pair = tuple(initial[1]) if coupled else initial[1]
+
+    def check(gain):
+        def step(h, token):
+            h = update(h, gain, **token)
+            return h, readout(h, gain=gain, **token)
+
+        _, expected = jax.lax.scan(step, pair, tokens)
+        chunk = {**tokens, "gain": gain}
+        prepared = forms.prepare(chunk)
+        _, kept = forms.step(initial, prepared)
+        np.testing.assert_array_equal(forms.mapped(prepared, initial, kept), expected)
+        np.testing.assert_array_equal(forms.replay(chunk, initial[1])[0], expected)
+
+    with jax.enable_x64(new_val=False):
+        weak, strong = jnp.asarray(0.2), jnp.float32(0.2)
+        for gain in ((weak, strong) if weak_first else (strong, weak)):
+            check(gain)
+
+
+@pytest.mark.parametrize("expanded", [False, True], ids=["singleton-axes", "broadcast-matrix"])
+def test_laid_write_factors_round_before_the_outer_product(expanded):
+    def update(h, k, v, g, gain):
+        left, right = k[:, None], v[None, :]
+        if expanded:
+            left, right = jnp.broadcast_arrays(left, right)
+        return jnp.exp(g) * h + (left * gain) * (right * gain)
+
+    def readout(h, k, v, g, gain):
+        del v, g, gain
+        return k.astype(jnp.float32) @ h
+
+    axes = {"k": ("time", "key"), "v": ("time", "value"), "g": ("time",), "gain": ()}
+    spec = scan.Scan(update, readout, axes, walked="time", state=((2, 3), jnp.float32))
+    forms = scan.derive_scan(spec, saturation=SATURATION)
+    keys, values = (jnp.asarray([row], jnp.bfloat16) for row in ([3, 0], [0, 6, 3]))
+    with jax.enable_x64(new_val=False):
+        gain = jnp.asarray(1 / 3)
+        tokens = {"k": keys, "v": values, "g": jnp.zeros(1, jnp.bfloat16), "gain": gain}
+        state = forms.init({})
+        expected = update(state[1], keys[0], values[0], tokens["g"][0], gain)
+        prepared = forms.prepare(tokens)
+        leaving, _ = forms.step(state, prepared)
+        np.testing.assert_array_equal(leaving[1], expected)
+        np.testing.assert_array_equal(forms.replay(tokens, state[1])[1], expected)
+
+
+def test_coupled_chunk_checks_its_length_after_a_short_chunk_with_the_same_token_types():
+    spec = declaration(1.0, STATE, WIDTH, jnp.float32, reset=False, bound=2.0 ** 120)
+    forms = scan.derive_scan(spec, saturation=SATURATION)
+    tokens = dict(zip(spec.operands, draws(packed=False)(0)[:-1], strict=True))
+    h = forms.init({})[1]
+    # The bound on the sum grows with length even when the same token program serves both.
+    forms.replay({name: value[:2] for name, value in tokens.items()}, h)
+    with pytest.raises(Refused):
+        forms.replay({name: jnp.concatenate([value] * 4) for name, value in tokens.items()}, h)
+
+
 def test_a_coupled_chunks_replay_is_its_token_scan():
     """A chunk's replay (`Derived.replay`, the adjoint's walk) from an entering pair: each output and the pair
     leaving it the token-by-token scan's from that pair, bit for bit."""
