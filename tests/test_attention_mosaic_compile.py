@@ -2067,8 +2067,8 @@ def test_wide_epilogue_chunks_tcgen05_chunks_and_prices_masked_rewalks():
                                           jnp.bfloat16)
         rows_family = program.bundle_of(attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows"),
                                         jnp.bfloat16)
-        assert plan.epilogue_chunk(chunks_family, 256, jnp.bfloat16) > 0
-        assert plan.epilogue_chunk(rows_family, 256, jnp.bfloat16) == 0
+        assert plan.epilogue_chunk(chunks_family, 256, jnp.bfloat16, rows=128) > 0
+        assert plan.epilogue_chunk(rows_family, 256, jnp.bfloat16, rows=128) == 0
 
     with generation.assumed("sm90"):
         wgmma = program.bundle_of(attention_mosaic.Tiles(64, 64, 2, 1, family="wgmma"), jnp.bfloat16)
