@@ -1753,8 +1753,8 @@ def test_a_wide_mlp_holds_every_order(edge, rung):
     product = activations.gated_product("swiglu", implementation="xla")
 
     def formed(rows, gate, up, down):
-        with (generation.assumed("sm80", interpreted=True), generation.chosen(grouped_matmul="xla", swiglu="xla"),
-              recomputing(recomp, retained=retained)):
+        with (generation.assumed("sm80", interpreted=True),
+              generation.chosen(grouped_matmul="xla", swiglu="xla"), recomputing(recomp, retained=retained)):
             return wide_products(rows, (gate, up, down), "swiglu")
 
     def plain(rows, gate, up, down):
