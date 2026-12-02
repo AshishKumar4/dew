@@ -1085,11 +1085,11 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
     if product is not None:
         s = product()
     elif program.ahead:
-        # The product it issues ahead, the logits (`declared`): no group of the step before in flight as it
-        # reads them (`pending`), its walk's step-end wait retiring them all (`RingFamily._walked`); 1, the
-        # step's weighted values, once a ring gives its values' slot back a step late.
+        # The product it issues ahead, the logits (`declared`), read with the step before's weighted values
+        # still running where its walk keeps them past the step (`_runs_past`: FlashAttention 3's PV under
+        # the next logits and softmax), its values' slot given back a step late (`RingFamily._walked`).
         s = family.scored(next(product for product in program.products if product.ahead), q, index, slots,
-                          shape, pending=0)
+                          shape, pending=0 if training else _runs_past(program))
     elif program.parts > 1:
         # An fp32 call's logits its parts' products (`product.terms`), smallest first, into one fresh
         # accumulator in place (`Family.issued`: a term's own accumulator read before the next serializes
@@ -1376,6 +1376,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                 ahead = (program.tiles.block_q, program.tiles.block_k) if program.ahead else None
                 return inference(_walk_of(family, streams, lo, hi, counted, interpret=interpret,
                                           products=program.products, ahead=ahead,
+                                          in_flight=_runs_past(program),
                                           segment=lambda step, lo, hi: program.segmented(step, run, lo, hi)))
             assert anchors is not None
             known = algebra.Argmax(family.rows_of(anchors[0].at[state_rows]),
@@ -1700,9 +1701,15 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
                   smem=residuals.keys_smem)
 
 
+def _runs_past(program: _Program) -> int:
+    """The steps an inference walk issuing its logits ahead keeps its weighted values' products running past
+    (`Family.in_flight` on a register family: FlashAttention 3's `warpgroup_wait<1>`); none otherwise."""
+    return program.family.in_flight if program.ahead and not scopes_products(program.family) else 0
+
+
 def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool,
              products: Sequence[mosaic.Product] = (), segment: Callable | None = None,
-             ahead: tuple[int, int] | None = None) -> Callable:
+             ahead: tuple[int, int] | None = None, in_flight: int = 0) -> Callable:
     """A consumer's walk of its key tiles `lo` to `hi` over its program's `streams` from the program's
     `counted`-th step (`Family.walk`, which places its declared `products`), as `walk(step, start, shapes,
     initial=)` takes it. Where `segment` is given (`_Program.segmented`), delegates masked/unmasked segment
@@ -1713,7 +1720,7 @@ def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool
 
         def walked():
             return family.walk(streams, segments, start, shapes, interpret, first=counted,
-                               initial=initial, products=products)
+                               initial=initial, products=products, in_flight=in_flight)
 
         return walked() if ahead is None else family.ahead_scoped(ahead, walked)
 
