@@ -1708,11 +1708,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                    drop=placed_draws(drop, padded_queries, padded_keys), rounded=self.rounded,
                                    registered=self.registered(query, value, score_params, drop, config),
                                    certify=certify)
-        if certify:
-            return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                             scale=self.scale, rounded=self.rounded, prepare=padding_for(family), certify=True)
         return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                         scale=self.scale, rounded=self.rounded, prepare=padding_for(family))
+                         scale=self.scale, rounded=self.rounded, prepare=padding_for(family), certify=certify)
 
     def _spec(self, queries: int, keys: int, *, ids: bool, initial: bool,
               config: BackwardTiles) -> algebra.Forward:

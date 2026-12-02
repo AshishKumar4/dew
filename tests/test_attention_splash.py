@@ -272,7 +272,7 @@ def test_packed_tpu_bias_is_widened_on_the_tile_in_both_gradient_walks(shared, n
         return jnp.where(visible, out, 0), grads.query, grads.key, grads.value, grads.score_params[0]
 
     assert_as_exact(jax.jit(mosaic_step), jax.jit(with_gradients(reference)), draw,
-                    f"TPU BF16 tile-local packed bias, shared={shared}, nonlinear={nonlinear}", seeds=FEWEST_SEEDS)
+                    f"TPU BF16 packed score side, shared={shared}, nonlinear={nonlinear}", seeds=FEWEST_SEEDS)
 
 
 ORACLE_CASES = {
