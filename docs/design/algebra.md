@@ -364,10 +364,8 @@ fitted to them, and a rule set ships only with measured receipts.
   `program.fused_bodies` (each body it rewrites as a region of its own, as it reads it, weighed in the
   context it weighs it in, a manual mesh's; for a platform, a platform choice's branch its lowering runs
   alone), never a copy of their rules.
-  A dense paired gated MLP can keep the gate and up projections as residuals of the producer GEMM.
-  Its ordinary forward writes only the gated product; its differentiated forward saves both rounded
-  projections for the activation pullback. A rung recomputing the gated product can instead reconstruct
-  it at the down projection. Neither form is selected by default without a native whole-MLP receipt.
+  The [paired gated MLP](kernel-templates.md#appendix-c-coverage-gemm) places its activation pullback at the
+  producer or at down according to the rung's retained operands. Its default needs a native whole-MLP receipt.
   A shape-only region price can survive a process restart (row 5556). The sealed decision store keys the
   sized region, target capacities and rates, and its typed selection context; opaque values, unregistered
   contexts, and unstated fact readers stay in-process only. A hit re-asks the recorded facts before taking

@@ -177,12 +177,11 @@ class _RetainedPair:
         return self.rounded(first, second)[-1:]
 
 
-def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool):
+def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool) -> tuple[Callable, tuple]:
     rounded = activations.rounded_gated(hook, dtype)
-    if (dense and not _recomputes_gate_up()
-            and Residual.GATED_PRODUCT not in (RECOMPUTED.get() or ())):
-        return _RetainedPair(rounded)
-    return rounded
+    # Without a Dew rung a caller's ordinary JAX checkpoint may save gate and up, but not hidden.
+    retained = dense and kept_gated_product() is not None and not _recomputes_gate_up()
+    return (_RetainedPair(rounded) if retained else rounded), (dtype, dtype, dtype)
 
 
 def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct,
@@ -216,11 +215,12 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
     def selected_name(call, product) -> str:
         case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
         return selection.selected(grouped_matmul.GROUPED, case).name
-    epilogue = _paired_epilogue(hook, dtype, dense=dense)
 
-    def pair_name(lhs: jax.ShapeDtypeStruct, table: jax.ShapeDtypeStruct | None, after, outputs: int) -> str:
+    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=dense)
+
+    def pair_name(lhs: jax.ShapeDtypeStruct, table: jax.ShapeDtypeStruct | None, after, dtypes: tuple) -> str:
         call, product = gemm._gemm_call(
-            lhs, gate_3d, sizes, None, (), (), after, (), (), (dtype,) * outputs,
+            lhs, gate_3d, sizes, None, (), (), after, (), (), dtypes,
             several=True, transpose_rhs=False, interpret=False, precision=precision, dense=dense,
             paired=gate_3d, first=first, gather=table, scatter=None, summed_as=())
         return selected_name(call, product)
@@ -238,15 +238,17 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
         try:
             # Mirror `gemm._gemm`: only when no tabled launch takes `gather`/`scatter` (`XLA`), `gemm._gemm`
             # gathers/scatters around the untabled grouped launch; CUTLASS runs with an XLA-formed prologue.
-            pair_picked = pair_name(rows, gather, epilogue, 3)
+            pair_picked = pair_name(rows, gather, epilogue, output_dtypes)
             if pair_picked != mosaic:
                 if pair_picked != xla or gather is None:
                     return False
                 sorted_lhs = jax.ShapeDtypeStruct((sorted_rows, rows.shape[-1]), dtype)
-                if pair_name(sorted_lhs, None, epilogue, 3) != mosaic:
+                if pair_name(sorted_lhs, None, epilogue, output_dtypes) != mosaic:
                     return False
-            if isinstance(epilogue, _RetainedPair) and pair_name(rows, None, epilogue.unsaved(), 1) != mosaic:
-                return False
+            if isinstance(epilogue, _RetainedPair):
+                visible = output_dtypes[epilogue.residuals:]
+                if pair_name(rows, None, epilogue.unsaved(), visible) != mosaic:
+                    return False
             down_picked = down_name(scatter)
             if down_picked != mosaic and (
                     down_picked != xla or scatter is None or down_name(None) != mosaic):
@@ -549,16 +551,14 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
     checkpoint names. `interpret_on_cpu` is GEMM's interpreter switch."""
     dtype = rows.dtype
     hook = activations.gated_hook(activation, limit)
-    epilogue = _paired_epilogue(hook, dtype, dense=True)
+    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=True)
     retained = isinstance(epilogue, _RetainedPair)
     pair = gemm.gemm(rows, kernels[0], paired=kernels[1], epilogue=Hook(epilogue), out_dtype=dtype,
-                     out_dtypes=(dtype,) * 3, named=names[:2] if retained and names is not None else (),
+                     out_dtypes=output_dtypes, named=names[:2] if retained and names is not None else (),
                      precision=precision, interpret_on_cpu=interpret_on_cpu)
     if retained:
         (hidden,) = pair
-        name = kept_gated_product()
-        if name is not None:
-            hidden = checkpoint_name(hidden, name)
+        hidden = checkpoint_name(hidden, Residual.GATED_PRODUCT)
         out = gemm.gemm(hidden, kernels[2], out_dtype=dtype, precision=precision,
                         interpret_on_cpu=interpret_on_cpu)
     else:

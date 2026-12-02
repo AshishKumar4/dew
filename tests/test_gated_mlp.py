@@ -52,6 +52,8 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
     """Both fused gated MLP forms (`fused_products` paired and Formulation (C) `wide_products`) on the
     template's launches, interpreted as `generation_name`: output and all four gradients (rows, gate, up,
     down) hold check 1 against the three products apart from float64 truth, recording mosaic routes."""
+    from dew.nn.residuals import recomputing
+
     runner = wide_products if form == "wide" else fused_products
 
     def run_form(x, gate, up, down):
@@ -60,7 +62,7 @@ def test_the_fused_mlp_holds_check_1_with_its_gradients(form, generation_name, a
     label = f"{form} {activation} MLP, limit {limit}, on {generation_name}"
     apart, truth = (with_gradients(_apart(activation, limit, truth=truth)) for truth in (False, True))
     with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
-          generation.routes() as routes):
+          generation.routes() as routes, recomputing(())):
         assert_as_exact(with_gradients(run_form), jax.jit(apart), _draw, label, seeds=SEEDS, truth_fn=truth)
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
 
@@ -275,6 +277,23 @@ def test_the_gated_mlp_retains_the_named_down_input(products):
         kept = saved_residuals(pinned, rows, gate, up, down)
     shapes = [aval.shape for aval, source in kept if isinstance(aval, ShapedArray) and str(name) in source]
     assert shapes == [(rows.shape[0], gate.shape[-1])]
+
+
+def test_a_down_only_pull_keeps_named_projections_under_a_plain_checkpoint():
+    from jax._src.ad_checkpoint import saved_residuals
+
+    rows, gate, up, down, _ = _draw(0)
+    names = ("first_projection", "second_projection", "output_projection")
+
+    def block(rows, gate, up, down):
+        return fused_products(jax.lax.stop_gradient(rows), (jax.lax.stop_gradient(gate),
+                              jax.lax.stop_gradient(up), down), "swiglu", names=names)
+
+    pinned = jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(*names[:2]))
+    with generation.chosen(grouped_matmul="xla"):
+        kept = saved_residuals(pinned, rows, gate, up, down)
+    for label in names[:2]:
+        assert any(label in source and aval.shape == (rows.shape[0], gate.shape[-1]) for aval, source in kept)
 
 
 @pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
