@@ -1827,6 +1827,7 @@ fasttext-numpy2-wheel==0.9.2 \
     --hash=sha256:5432ebdbac8cb90d91305f9d985bfd64fbd0d30a8f27de9a508c926e47d33051 \
     --hash=sha256:561a6895416cdf3af5fdd792a51da92c40981951311971efae7b5cca280637ae \
     --hash=sha256:5c7baab6f9419c99c4a69b01c06886314d147ea547c7be87e1ba68d37316bb1c \
+    --hash=sha256:61d21bf10d2ae334058426b2f3c53dd21c9b74232f418322088805709d5d7427 \
     --hash=sha256:630d0a9332e34e7e3bb344128492fe7d8b7e3ee91fd61c410ca2f8ba2fe8ab2f \
     --hash=sha256:63f47b7e92f8a5d919b2ed4d0275f97da2a78d2639d882ba9564c8993c3af5d2 \
     --hash=sha256:6782ae35d79dcd57f7cc45f540c20b03a2f2d1e5612bb17c0163fbffe6d12aeb \
@@ -1841,6 +1842,7 @@ fasttext-numpy2-wheel==0.9.2 \
     --hash=sha256:80d57ee6a92c377d9a5d3fba632342889fbe40cedd4ccaa84d14e1ea1a6160a7 \
     --hash=sha256:8a14c5b85251f0f42d5804840f24f27fcb76d2d733780f1ab0db78ccfc1b5b60 \
     --hash=sha256:8dd3fc0e4f4448c67eded39ea243c2393d3ae1ff862826c17b1ceb0714e55e76 \
+    --hash=sha256:90073c9328457cce3445db340bce895c2fd863c0beee119fdca0240428931660 \
     --hash=sha256:92a3f8a59adcd0ff4fed20e0cda5697c38e15a0c57554305621f6c07b93e2d47 \
     --hash=sha256:a0f791752978043692c6bb5094bae0afeee505f4d50f441d4fa1f9da5233f1dc \
     --hash=sha256:a913f7ca57d3f3595d6e1221a2b724b131df2f304433e5ff3ba1fee5731f153a \
@@ -1850,6 +1852,7 @@ fasttext-numpy2-wheel==0.9.2 \
     --hash=sha256:c98ad821cfc02a3e194892130bda970c1d8f6801a49c7117eae337d6b5be38db \
     --hash=sha256:d47fc7b0f7a4410eb45437397803f9be217240baba660c1cdc8b493365dd1421 \
     --hash=sha256:e1d50a174457a11d9317c5eaef007d0971a1baed4b15b8f5c404d69ba7ed2346 \
+    --hash=sha256:e2aad4152292678cfa834a04b3af2230bb851b5592c8dff694b08daeb58889ba \
     --hash=sha256:e50ab4f2ddd050a42fe7d634fb6237e855739e6d186aa9e6f879f0606bff8256 \
     --hash=sha256:e74587b007d0fcc30d15374f4882efb9a42af8657c57c45d42e0a41227b6bcd8 \
     --hash=sha256:ef2f5caf30f7186eb08d3fc3ef598895aa534fc3a1cc31150904aaacee8a3c80 \
@@ -4863,7 +4866,9 @@ pluggy==1.6.0 \
 portalocker==4.4.0 \
     --hash=sha256:90c0df939d4ffba121f8e925bbf98ecea8b9381718666ab871a226938d2b63b2 \
     --hash=sha256:a8e99ea29bfb61766ee0b4008cbaf0651e8e050f7a2485ebf54316480e99226e
-    # via sacrebleu
+    # via
+    #   dewml (pyproject.toml)
+    #   sacrebleu
 portpicker==1.6.0 \
     --hash=sha256:b2787a41404cf7edbe29b07b9e0ed863b09f2665dcc01c1eb0c2261c1e7d0755 \
     --hash=sha256:bd507fd6f96f65ee02781f2e674e9dc6c99bbfa6e3c39992e3916204c9d431fa
@@ -5790,6 +5795,7 @@ pywin32==312 ; sys_platform == 'win32' \
     # via
     #   docker
     #   mcp
+    #   portalocker
 pywin32-ctypes==0.2.3 ; sys_platform == 'win32' \
     --hash=sha256:8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8 \
     --hash=sha256:d162dc04946d704503b2edc4d55f3dba5c1d539ead017afa00142c38b9885755

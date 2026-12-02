@@ -3,26 +3,29 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
-from typing import BinaryIO
 
 from filelock import FileLock
 
-from dew._files import write_atomically
+from dew._files import Unlocking, locked, write_atomically
 
 
-def read_pin(path: Path) -> BinaryIO:
+def read_pin(path: Path) -> Unlocking:
     """A reader's pin at `path`, shared with every other process's, held until the returned file is
-    closed: while any is, what the pin guards is not evicted (`evictable`)."""
+    closed, whose close releases it first (`Unlocking`): while any is, what the pin guards is not evicted
+    (`evictable`). A pin's file holds no bytes, which a Windows lock would keep from other readers."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    pin = path.open("a+b")
-    fcntl.flock(pin.fileno(), fcntl.LOCK_SH)
+    pin = Unlocking(path, "a+")
+    try:
+        locked(pin, shared=True)
+    except BaseException:
+        pin.close()
+        raise
     return pin
 
 
@@ -33,9 +36,9 @@ def evictable(path: Path) -> Iterator[bool]:
     it again. A generation's retention and the transport cache each choose what to evict, by their
     own policy, through it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as pin:
+    with Unlocking(path, "a+") as pin:
         try:
-            fcntl.flock(pin.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked(pin, wait=False)
         except BlockingIOError:
             yield False
         else:
@@ -52,7 +55,7 @@ class LocalRetention:
         self.directory, self.max_bytes, self.evicts = directory, max_bytes, evicts
 
     @staticmethod
-    def pin(directory: Path) -> BinaryIO:
+    def pin(directory: Path) -> Unlocking:
         return read_pin(_pin_path(directory))
 
     @staticmethod
