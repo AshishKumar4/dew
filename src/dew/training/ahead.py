@@ -1269,10 +1269,6 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     with nn.logical_axis_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition()
     if target.phases:
-        if streamed := [phase for phase in target.phases if not readable_ahead(loader, phase)]:
-            raise ValueError(f"data phases {streamed} are fed by a stream, which no step compiled ahead "
-                             "reads before the run does: their steps compile at their boundaries; name "
-                             "phases drawn from memory or a store")
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
                                                       for phase in target.phases)
     else:
@@ -1437,14 +1433,25 @@ def phase_key[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], partition: Dat
     return trainer.phase_passes.key_of(counted, batch_signature(split_fields(counted)[0])), counted
 
 
-def readable_ahead(loader: Loader, phase: int) -> bool:
-    """Whether data phase `phase` of `loader` draws only from sources that hold their records, in memory or a
-    store (`Loader.stored`), so a step planned for it before the run reaches it reads its first batch off
-    records a store holds: a phase fed by a producer's iterator (`from_iter`, a Grain `IterDataset`, a
-    streamed Hugging Face `IterableDataset`), whose next record waits on what the producer hands it, is
-    never read before the run enters it, as no Dew reader can be stopped inside such a wait, and its step
-    compiles at its boundary."""
-    return loader.phases[phase].stored
+def laid_like[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, phase: int) -> Batch:
+    """`batch`, the run's first step's as its loop read it (its work counted, its rows marked), as data phase
+    `phase` delivers one of its fields: marked read in it (`dew.batch.PHASE`), so its step is built at that
+    phase's pass count and device steps (`PhasePasses`), and holding that phase's rows (`RunShape.rows`, a
+    phase each, as its loader states them), each row field's rows the first's taken in turn. Laid out from
+    no reader: no source's or step's code runs, so planning a later phase off the loop (`LaterPlans`) waits
+    on no read the run may never make. A phase whose reader delivers other fields, widths or dtypes keys
+    another step (`phase_key`), which its boundary compiles."""
+    from dew.batch import PHASE, Phase
+
+    rows = trainer._shape.rows
+    held = next(len(leaf) for name, leaf in batch.items() if name != PHASE and np.ndim(leaf))
+    wanted = held if not rows or len(rows) == 1 else rows[phase]
+
+    def resized(leaf):
+        return np.resize(leaf, (wanted, *np.shape(leaf)[1:])) if np.ndim(leaf) and len(leaf) == held else leaf
+
+    return {**{name: jax.tree.map(resized, leaf) for name, leaf in batch.items() if name != PHASE},
+            PHASE: Phase(phase)}
 
 
 def _new_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loader, partition: DataPartition,
@@ -1469,52 +1476,52 @@ def later_phases[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Loa
     step of yet, each as it is reached, with its key and its first batch as its loader delivers it
     (`_new_step`): those whose step's key (`phase_key`: its batch's shapes, its pass count and device steps)
     neither `key`, the run's first step's, nor a phase before it holds, each by its first phase, a phase of
-    the same program and other rows among them; a phase that delivers no batch, or whose read waits on a
-    stream (`readable_ahead`), passed over. None for a run whose phases differ in neither pass count nor
-    device steps (`PhasePasses.phased`), whose phases of other rows compile at their boundaries."""
+    the same program and other rows among them; a phase that delivers no batch passed over. Each phase's
+    reader is run, its source's and steps' code among it, as the caller of an explicit compile ahead asks
+    (`compiled_for`). None for a run whose phases differ in neither pass count nor device steps
+    (`PhasePasses.phased`), whose phases of other rows compile at their boundaries."""
     if not trainer.phase_passes.phased:
         return
     seen = {key}
     for phase in range(first + 1, len(loader.phases)):
-        if readable_ahead(loader, phase) and (step := _new_step(trainer, loader, partition, phase,
-                                                                seen)) is not None:
+        if (step := _new_step(trainer, loader, partition, phase, seen)) is not None:
             yield phase, step[0], step[1]
 
 
 class LaterPlans:
-    """The later data phases' steps of a run (`later_phases`), each read and planned on a thread of this
-    process once the run's first step is dispatched, so its loop's thread reads no later phase's batch: the
-    first batch its own reader delivers (`phase_batch`), a phase that delivers none passed over, planned over
-    its state's shapes as they stand at an update's end, at the split the run was given or the planner's
-    own, its objective a copy at its pass count (`PhasePasses.apart`), so the loop's objectives and plan are
-    never touched. Each is the step of its key (`phase_key`), planned once, by the first phase of it, which
-    its boundary waits for (`waited`): it holds every executable it compiled, those that missed on the
-    devices the running phase holds among them (`FitSearch.provisional`), so the boundary's plan, made there
-    against the devices' allocators as they stand, finds each candidate's trace (`candidate_for`) and
-    executable (`FitSearch.executables`, the run's compiler's) made: the GPUs no longer idle while it
-    compiles (336 s at a 4B decision run's second phase on a GH200, M-MC-3q). One thread, joined: each
-    phase's at its boundary, every phase's as the run ends, however it ends, those not begun then never
-    begun. A phase whose read or plan failed off the loop says so at its boundary, which plans it as it
-    would have. A pooled run, a host-master or rollout run, one that tunes its kernels or runs PGLE plans
-    its phases at their boundaries."""
+    """The later data phases' steps of a run, each planned and compiled on a thread of this process once the
+    run's first step is dispatched, over the run's first batch laid out as that phase delivers one of its
+    fields (`laid_like`: its rows, pass count and device steps), so no later phase's reader, nor any source's
+    or step's code, runs before the run enters that phase, and over its state's shapes as they stand at an
+    update's end, at the split the run was given or the planner's own, its objective a copy at its pass count
+    (`PhasePasses.apart`), so the loop's objectives and plan are never touched. Each is the step of its key
+    (`phase_key`), planned once, by the first phase of it, which its boundary takes only where the batch it
+    reads is of that key (`waited`), a phase of other fields compiling its own there: it holds every
+    executable it compiled, those that missed on the devices the running phase holds among them
+    (`FitSearch.provisional`), so the boundary's plan, made there against the devices' allocators as they
+    stand, finds each candidate's trace (`candidate_for`) and executable (`FitSearch.executables`, the run's
+    compiler's) made: the GPUs no longer idle while it compiles (336 s at a 4B decision run's second phase on
+    a GH200, M-MC-3q). One thread, joined: each phase's at its boundary, every phase's as the run ends,
+    however it ends, those not begun then never begun. A phase whose plan failed off the loop says so at its
+    boundary, which plans it as it would have. A pooled run, a host-master or rollout run, one that tunes its
+    kernels or runs PGLE plans its phases at their boundaries."""
 
     def __init__(self, futures: Mapping[int, Future[tuple[Hashable, Release] | None]],
                  stop: threading.Event, pool: concurrent.futures.ThreadPoolExecutor) -> None:
         self.futures, self._stop, self._pool = dict(futures), stop, pool
 
     @classmethod
-    def started[LossT, EffectsT](cls, trainer: Trainer[LossT, EffectsT], loader: Loader,
-                                 partition: DataPartition | None, batch: Batch, key: Hashable,
-                                 state: TrainState) -> LaterPlans | None:
-        """The thread planning the later phases of `trainer`'s run of `loader`'s `partition` whose steps
-        are other than the step of `batch`, its first, whose key is `key`, over the shapes of `state`, the
-        state its first step returned, each phase drawn from stores (`readable_ahead`); None where it plans
-        none, as for a run that reads no share of its own, whose phases differ in neither pass count nor
-        device steps, or whose later phases are each fed by a stream."""
+    def started[LossT, EffectsT](cls, trainer: Trainer[LossT, EffectsT], phases: int, batch: Batch,
+                                 key: Hashable, state: TrainState) -> LaterPlans | None:
+        """The thread planning the later of `trainer`'s run's `phases` data phases whose steps are other
+        than the step of `batch`, its first as its loop read it, whose key is `key`, over the shapes of
+        `state`, the state its first step returned; None where it plans none, as for a run whose phases
+        differ in neither pass count nor device steps."""
         from dew.batch import PHASE
-        from dew.distributed.batches import split_fields
+        from dew.distributed.batches import batch_signature, split_fields
 
-        if (partition is None or not trainer.phase_passes.phased or jax.process_count() > 1
+        first = int(batch[PHASE].index)
+        if (not trainer.phase_passes.phased or first + 1 >= phases or jax.process_count() > 1
                 or trainer.host_master or trainer.rollout is not None or trainer.tune_kernels or pgle_runs()
                 or state.inner is not None):
             return None
@@ -1530,15 +1537,16 @@ class LaterPlans:
             # `seen` is this one thread's alone, its phases planned in their order.
             if stop.is_set():
                 return None
+            laid = laid_like(trainer, batch, phase)
+            device = split_fields(laid)[0]
+            held = trainer.phase_passes.key_of(laid, batch_signature(device))
+            if held in seen:
+                return None
+            seen.add(held)
             with entered():
-                if (step := _new_step(trainer, loader, partition, phase, seen)) is None:
-                    return None
-                return step[0], _phase_plan(trainer, shapes, split_fields(step[2])[0], phase)
+                return held, _phase_plan(trainer, shapes, device, phase)
 
-        later = [phase for phase in range(int(batch[PHASE].index) + 1, len(loader.phases))
-                 if readable_ahead(loader, phase)]
-        if not later:
-            return None
+        later = range(first + 1, phases)
         pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-later-phases")
         try:
             futures = {phase: pool.submit(contextvars.copy_context().run, planned, phase) for phase in later}
