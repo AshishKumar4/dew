@@ -66,8 +66,9 @@ if part == "causal":
 else:
     assert ro.holds(armed("ModernBERT bf16 states")), "ModernBERT bf16 dew arm not prepared"
 
-# 2. Capture both cells' arms in PREPARE (cpus[0]) and RUN (cpus[1]) and prove
-#    every arm has a statement and keeps the same arm_role across devices.
+# 2. Capture the cells' arms this part reads in PREPARE (cpus[0]) and RUN (cpus[1]) and prove every arm
+#    has a statement and keeps the same arm_role across devices: the causal part reads the causal cell's
+#    alone; ModernBERT's reads its own and the causal cell's reference arm (3. below).
 captured = []
 
 def capture(dew_fn, ref_fn, draw, label, **kw):
@@ -75,19 +76,22 @@ def capture(dew_fn, ref_fn, draw, label, **kw):
 
 causal.assert_as_exact = capture
 modernbert.assert_as_exact = capture
+cells = [causal.a_bf16_decoder_trains_and_serves_through_its_gpu_kernels]
+if part == "modernbert":
+    cells.append(modernbert.modernbert_states_in_bf16_on_the_gpu_kernels)
 
 os.environ[tier_wire.PREPARE] = "1"
 with jax.default_device(cpus[0]):
-    causal.a_bf16_decoder_trains_and_serves_through_its_gpu_kernels()
-    modernbert.modernbert_states_in_bf16_on_the_gpu_kernels()
-prep_causal, prep_mb = captured[0], captured[1]
+    for cell in cells:
+        cell()
+prep_causal, *prep_rest = captured
 
 captured.clear()
 os.environ.pop(tier_wire.PREPARE, None)
 with jax.default_device(cpus[1]):
-    causal.a_bf16_decoder_trains_and_serves_through_its_gpu_kernels()
-    modernbert.modernbert_states_in_bf16_on_the_gpu_kernels()
-run_causal, run_mb = captured[0], captured[1]
+    for cell in cells:
+        cell()
+run_causal, *run_rest = captured
 
 if part == "causal":
     c_label = prep_causal[3]
@@ -122,6 +126,7 @@ if part == "causal":
                     named(role_name, c_sample), sorted(c_programs))
     raise SystemExit(0)
 
+(prep_mb,), (run_mb,) = prep_rest, run_rest
 m_label = prep_mb[3]
 m_dew_prep = arm_role("dew", prep_mb[0], m_label)
 m_dew_run = arm_role("dew", run_mb[0], m_label)
