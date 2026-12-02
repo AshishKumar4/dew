@@ -254,8 +254,7 @@ def _safe_renorm(left: tuple[jax.Array, jax.Array],
     zeros = jnp.zeros_like(total)
     lh_a, ll_a, rh_a, rl_a = (_match_anchor(leaf, zeros) for leaf in (lh, ll, rh, rl))
     with rounding_alone():
-        hi, lo = renormalized_sum((jnp.where(finite, lh_a, zeros), jnp.where(finite, ll_a, zeros)),
-                                  (jnp.where(finite, rh_a, zeros), jnp.where(finite, rl_a, zeros)))
+        hi, lo = renormalized_sum((lh_a, ll_a), (rh_a, rl_a))
     return jnp.where(finite, hi, total), jnp.where(finite & jnp.isfinite(hi), lo, zeros)
 
 
@@ -287,9 +286,9 @@ def _scale_bands(gate: jax.Array, bands: tuple) -> tuple:
     s_hi, s_lo, b_hi, b_lo = (_match_anchor(leaf, zeros) for leaf in (s_hi, s_lo, b_hi, b_lo))
     all_finite = (jnp.isfinite(factor) & jnp.isfinite(s_hi) & jnp.isfinite(s_lo)
                   & jnp.isfinite(b_hi) & jnp.isfinite(b_lo))
-    g = jnp.where(all_finite, factor, zeros)
-    sh, sl = jnp.where(all_finite, s_hi, zeros), jnp.where(all_finite, s_lo, zeros)
-    bh, bl = jnp.where(all_finite, b_hi, zeros), jnp.where(all_finite, b_lo, zeros)
+    # Nonfinite elements are replaced as a complete represented value below; masking their
+    # intermediate operands again duplicates selects in every compiled use of the band product.
+    g, sh, sl, bh, bl = factor, s_hi, s_lo, b_hi, b_lo
     # Route small-band product by product magnitude: normal products stay unscaled (no FTZ flush).
     prod_s = g * sh
     to_big = jnp.abs(prod_s) > split_t
