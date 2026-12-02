@@ -2122,12 +2122,13 @@ class StepPhases(Forwarding):
         if self._current is not None:
             closing = self._readers.pop(self._current)
             if carry:
-                self._carry_from(self._current, closing)
-            own = closing.get_state() if isinstance(closing, Checkpointable) else None
-            # Whether the phase it read last kept a position any process count reads, which a boundary save
-            # that holds no reader's says for it (`get_state`, `dew._position.translates`).
-            self._translates = own is not None and _position.translates(
-                own if isinstance(own, bytes) else json.dumps(own).encode())
+                # Whether the phase it read last kept a position any process count reads, which a boundary
+                # save that holds no reader's says for it (`get_state`, `dew._position.translates`); a reader
+                # a restore retires says nothing, the restored position saying it.
+                own = closing.get_state() if isinstance(closing, Checkpointable) else None
+                self._translates = own is not None and _position.translates(
+                    own if isinstance(own, bytes) else json.dumps(own).encode())
+                self._carry_from(self._current)
             if isinstance(closing, Closeable):
                 closing.close()
         self._current, self._source = None, None
@@ -2156,19 +2157,15 @@ class StepPhases(Forwarding):
                 frontier.add(pull, position)
         return {**batch, PHASE: Phase(phase)}
 
-    def _carry_from(self, phase: int, reader: Iterator[Batch]) -> None:
-        """Each corpus phase `phase`, read by `reader`, shares with a later phase, as the run left it
+    def _carry_from(self, phase: int) -> None:
+        """Each corpus phase `phase`, just left, shares with a later phase, as the run left it
         (`_Frontier.left`), by mix read in the order the phase's position named them, carried to the phase
         that reads it next (`carried`): held apart a share (`apart`) where the phase's reads are its
-        share's alone, its position no other process count's (`dew._position.translates`)."""
-        members = self._shared[phase]
-        own = reader.get_state() if members and isinstance(reader, Checkpointable) else None
-        shared = own is not None and _position.translates(
-            own if isinstance(own, bytes) else json.dumps(own).encode())
-        for member, corpus in members.items():
+        share's alone, its reader's position no other process count's (`_translates`, `_left`)."""
+        for member, corpus in self._shared[phase].items():
             self._carried[corpus] = [frontier.left() for (_, held), frontier in self._trained.items()
                                      if held == member]
-            (self._apart.discard if shared else self._apart.add)(corpus)
+            (self._apart.discard if self._translates else self._apart.add)(corpus)
         self._trained.clear()
 
     def _started(self, phase: int, reader: Iterator[Batch]) -> None:
@@ -2271,13 +2268,12 @@ class StepPhases(Forwarding):
         steps = integer(saved["steps"], "the saved steps")
         tokens = list(listed(saved.get("tokens", []), "saved phase tokens", read=integer,
                              what="a list of committed tokens"))
-        held = self._held_ends(ends, steps, tokens)
-        if own is None and not (self._tokens is not None and phase and steps == held[phase - 1]
-                                and len(identities) == phase):
+        if own is None and not (0 < phase == len(ends) == len(identities) and steps == ends[-1]):
             # No reader's position stands only for a phase on the committed-token clock the run had read
-            # nothing of, saved at the step that opened it (`get_state`).
+            # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
             raise _position.MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no "
                                               "position of its reader: it was written by dew and is damaged")
+        held = self._held_ends(ends, steps, tokens)
         if (phase >= len(self._make) or ends != held[:phase]
                 or not self._read_alike(identities, phase, version)):
             raise _position.PlanChanged(
