@@ -332,6 +332,44 @@ def test_a_subnormal_scaled_epsilons_share_rounds_once():
         assert derivative[0] == np.float32(2.0 ** -7 + 2.0 ** -26), derivative
 
 
+FOUR_CHANNELS = dict.fromkeys(range(4), 2.0 ** 62)
+"""A head of four equal channels `2^62` (the rest zero), past an 8-wide head's bound: giant."""
+
+
+@pytest.mark.parametrize(("head", "threshold", "epsilon", "seed", "expected"), [
+    (FOUR_CHANNELS, 2.0 ** 62, 1e-6, dict.fromkeys(range(4), 2.0 ** 127),
+     dict.fromkeys(range(4), float(np.float32(1e-6)) * 2.0 ** 63)),
+    (FOUR_CHANNELS, 2.0 ** 62, 1e-6, {0: -1.75 * 2.0 ** 127, 1: 1.25 * 2.0 ** 127, 2: 1.25 * 2.0 ** 127,
+                                      3: 1.25 * 2.0 ** 127},
+     {0: -1.125 * 2.0 ** 127, 1: 0.375 * 2.0 ** 127, 2: 0.375 * 2.0 ** 127, 3: 0.375 * 2.0 ** 127}),
+    ({0: 2.0 ** 62, 1: 2.0 ** 42}, 2.0 ** 61, 1.0, {0: 1.0},
+     {0: 2.0 ** -41 * (1 + 2.0 ** -22), 1: -(2.0 ** -21)}),
+], ids=["its-projection-past-the-range", "its-part-across-past-the-range", "its-part-across-near-an-axis"])
+def test_a_giant_heads_derivative_holds_a_seed_of_any_size_and_its_part_across_near_an_axis(
+        head, threshold, epsilon, seed, expected):
+    """A giant head clipped to half its length moves a seed (a tangent forward, a cotangent back) to its
+    exact derivative, bit for bit: four seeds `2^127` along four equal channels to epsilon's share alone
+    (`eps 2^63`), where their projection `2^128` overflowed and the channels across met `0 * inf` (row 13232's
+    (d)); `[-7/4, 5/4, 5/4, 5/4] 2^127` to `[-9/8, 3/8, 3/8, 3/8] 2^127`, where its part across, `-9/4 2^127`
+    at the first, overflowed before the gain brought it back (its (f)); and a unit seed along a head `[2^62,
+    2^42]` near its first axis to `2^-41 (1 + 2^-22)` there, its part across `2^-40` the other channel's
+    square, where `1 - u_0^2` cancelled to leave epsilon's `2^-63` (its (g))."""
+    from dew.nn.attention_terms import clipped
+
+    x, seeded, wanted = (np.zeros(8, np.float32) for _ in range(3))
+    for held, values in ((x, head), (seeded, seed), (wanted, expected)):
+        for at, value in values.items():
+            held[at] = value
+
+    def clip(x):
+        return clipped(x, threshold, epsilon)
+
+    moved = jax.jit(lambda x, seed: jax.jvp(clip, (x,), (seed,))[1])(jnp.asarray(x), jnp.asarray(seeded))
+    np.testing.assert_array_equal(np.asarray(moved), wanted)
+    pulled = jax.jit(lambda x, seed: jax.vjp(clip, x)[1](seed)[0])(jnp.asarray(x), jnp.asarray(seeded))
+    np.testing.assert_array_equal(np.asarray(pulled), wanted)
+
+
 def test_an_ordinary_heads_clip_differentiates_as_its_formula():
     """A head whose squares sum in range clips by its formula as written, so JAX differentiates it: at the
     tie `|x| + eps = threshold` (`[1]`, eps 1, threshold 2) its derivative is `min`'s half, `3/4`; clipped
