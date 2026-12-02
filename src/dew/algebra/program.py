@@ -249,10 +249,15 @@ def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels
     began = time.perf_counter()
     made = closed
     if closed.eqns:
-        scope = _scope_for(accurate, saturation, kernels)
-        from dew.nn.kernels.tuning import storing_choices
+        # Import tuning (and its tokamax trace-context states) before `_scope_for` captures
+        # `trace_context()` so a fresh process's first rewrite holds a complete snapshot.
+        storing = None
+        if kernels:
+            from dew.nn.kernels.tuning import storing_choices
 
-        with storing_choices() if kernels else contextlib.nullcontext():
+            storing = storing_choices
+        scope = _scope_for(accurate, saturation, kernels)
+        with storing() if storing is not None else contextlib.nullcontext():
             made = _rewritten(closed, accurate, saturation, kernels, _scope=scope)
     kernel_report.record_pass(time.perf_counter() - began)
     return made
