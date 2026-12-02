@@ -1236,3 +1236,23 @@ def test_phases_on_the_committed_token_clock_read_per_share_switch_together_in_a
     script = Path(phase_device_worker.__file__)
     for report in run_pool("token_phase_fit", tmp_path / "pool", 2, script=script):
         assert_switched_where_committed(report)
+
+
+def test_phases_read_per_share_around_one_in_one_order_resume_on_their_own_shares_as_read(tmp_path):
+    """Two processes reading phases each on its own stream, the first per share and the third continuing the
+    corpus they share from each share's own draws, around a second read in one global order: a position
+    saved inside the second phase holds each share's draws apart, so read back as a checkpoint reads it each
+    share resumes its own and reads on as the read nobody stopped does, through the third phase, and a share
+    of one process is refused it as a topology another than the one that wrote it
+    (`phase_positions_worker`)."""
+    import phase_positions_worker
+    from process_support import run_pool
+
+    reports = run_pool("mixed_order_positions", tmp_path / "pool", 2,
+                       script=Path(phase_positions_worker.__file__))
+    assert reports[0]["whole"][-1][1] == 2, "the read reaches its third phase"
+    assert reports[0]["whole"] != reports[1]["whole"], "the shares read apart"
+    for report in reports:
+        assert "refused" not in report, report.get("refused")
+        assert report["head"] + report["rest"] == report["whole"]
+        assert report["one process"] == ["topology"]

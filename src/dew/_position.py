@@ -333,9 +333,10 @@ def translates(position: bytes) -> bool:
     """Whether a process count other than the one that wrote `position` can
     read it: true for a global position, an elastic read's and a ramp's over
     one, false for one shard's own offset; a read of phases' as its phase's
-    own reader's (`phase_position`)."""
+    own reader's (`phase_position`) where the draws it carries for later phases are the pool's, and not
+    where a phase read per share left any of them (`apart`), which hold that share's alone."""
     if (phased := phase_position(position)) is not None:
-        return translates(phased)
+        return not _held(position, STEP_PHASES).get("apart") and translates(phased)
     # A global position by its envelope alone: one a reader refuses (`decode`) still translates.
     return (_enveloped(position, ENVELOPE) is not None or replicated(position) is not None
             or ramped(position) is not None)

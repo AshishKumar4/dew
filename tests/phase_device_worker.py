@@ -208,9 +208,9 @@ def token_chains():
     shared, last = corpus(1, 96), ShiftedLast()
     first = mix([shared, corpus(2, 48, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
     middle = mix([shared, corpus(5, 48, endless=True)], weights=(0.5, 0.5))
-    # Read once, so the run's stream may run out, which a run reads its next batch ahead of a step's save to
-    # learn (`FitRun.ends_here`).
-    final = mix([shared, corpus(3, 48, endless=True)], weights=(0.25, 0.75)).repeat(1)
+    # Read once, its corpora too, so the run's stream may run out, which a run reads its next batch ahead of a
+    # step's save to learn (`FitRun.ends_here`).
+    final = mix([shared, corpus(3, 96)], weights=(0.25, 0.75)).repeat(1)
     return (first.batch(tokens=128).map(handed).map(Scaled()),
             middle.batch(tokens=128).map(without_a).map(last),
             final.batch(tokens=128).map(without_a).map(last))
