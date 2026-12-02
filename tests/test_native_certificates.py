@@ -114,12 +114,9 @@ operands on Hopper, its one tile, no exact sums or steps of its own, so its prod
 (a)); a GPU whose installed wheel holds no sm90 kernels refuses it."""
 GRADIENTS = {"mosaic": grouped_matmul.MosaicTgmm, "triton": grouped_triton.Tgmm}
 """Each kernel's kernel-gradient launch."""
-STEPS = {grouped_matmul.MosaicTgmm: ("block_k", True), grouped_triton.Tgmm: ("block_m", False),
-         grouped_triton.Gmm: ("block_k", False)}
-"""Each launch of exact sums: its tile's field that is its depth step's width, and whether its steps are
-the global blocks of that many rows a group's rows meet (Mosaic GPU's kernel gradient,
-`row_tiles.group_blocks`) rather than runs from the contraction's first (Triton's: a kernel gradient's
-from its group's first row, `ragged_dot.tgmm`; a forward's from the first column, `ragged_dot.gmm`)."""
+STEP_WIDTH = {grouped_matmul.MosaicTgmm: "block_k", grouped_triton.Tgmm: "block_m",
+              grouped_triton.Gmm: "block_k"}
+"""The selected launch tile's contraction axis, in rows for a kernel gradient and columns for a forward."""
 
 
 def bf16(array) -> np.ndarray:
@@ -254,24 +251,30 @@ def assert_products_certify(x, w, dy, read, fmt: Format, made: tuple, label) -> 
                                    flushes=False)), label
 
 
-def depth_step(launch: type, fn, *operands) -> tuple[int, bool]:
-    """The width of each depth step of the one `launch` of `fn(*operands)` and whether its steps are aligned
-    (`STEPS`), from the tile it takes as it traces (`tuning.seen`): a power of two from 16, which the kernels
-    keep, and unsplit, as exact sums are."""
+def depth_step(launch: type, fn, *operands) -> tuple[int, int]:
+    """The observed exact-sums launch's step width and the alignment of its first step. Triton starts
+    at each group's own first row. Mosaic rounds that row down to the family's copy origin, not to a
+    whole step: the ordinary bf16 Hopper TGMM here has an 8-row origin and a 64-row contraction."""
+    from dew.nn.kernels.templates.gemm import pricing, row_tiles
+    from dew.nn.kernels.templates.gemm.boundaries import step_origin
+
     with as_run(), tuning.seen() as launches:
         jax.jit(fn).trace(*operands)
-    [tile] = [observed.config for observed in launches if isinstance(observed.op, launch)]
-    field, aligned = STEPS[launch]
-    width = getattr(tile, field)
+    [observed] = [item for item in launches if isinstance(item.op, launch)]
+    tile = observed.config
+    width = getattr(tile, STEP_WIDTH[launch])
     assert width >= 16 and width & (width - 1) == 0 and getattr(tile, "splits", 1) == 1, tile
-    return width, aligned
+    if isinstance(observed.op, grouped_matmul.MosaicTgmm):
+        dtype = operands[0].dtype
+        family = pricing.family_of(tile, dtype)
+        return width, step_origin(family, row_tiles.row_unit(family, dtype), width, whole=False)
+    return width, 1
 
 
-def steps_of(sizes, width: int, aligned: bool) -> list[list[slice]]:
-    """Each group's depth steps, each the rows it sums: `width` rows each from the group's first, or
-    (`aligned`) the global blocks of `width` rows its rows meet, clipped to them; none for an empty group."""
+def steps_of(sizes, width: int, origin: int) -> list[list[slice]]:
+    """Clip each launch step to the group. Its start is aligned once, then advances by the full width."""
     return [[slice(max(start, at), min(end, at + width))
-             for at in range(start // width * width if aligned else start, end, width)]
+             for at in range(start // origin * origin, end, width)]
             if end > start else [] for start, end in spans(sizes)]
 
 
