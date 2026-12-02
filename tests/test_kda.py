@@ -357,12 +357,18 @@ def test_an_idle_rows_rate_gradient_is_zero_whatever_its_rate():
     np.testing.assert_array_equal(np.asarray(found['A_log']), np.zeros_like(np.asarray(found['A_log'])))
 
 
+FORKED_GRADIENT_SEEDS = {"permuted": 64, "one token each": 256, "tree": 64}
+"""Check 1's declared seeds for Kimi delta attention's gradients over forks by layout (`forks_support`), sized
+by `seeds_for` on armada."""
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_memory_and_history_as_their_own_rows_do(layout):
     """Kimi delta attention over forks (`dew.batch.Forks`) gives each document's tokens, and the gradients
     through them, what its own row of its ancestors and itself gives (check 1; `forks_support`)."""
     module, _, variables = layer_and_params(-5.0)
-    assert_forks_as_own_rows(module, variables, E, layout, "Kimi delta attention")
+    assert_forks_as_own_rows(module, variables, E, layout, "Kimi delta attention",
+                             gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
 
 def test_a_decode_token_on_the_fused_step_is_the_layers_own():

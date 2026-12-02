@@ -56,7 +56,13 @@ os.environ["JAX_PLATFORMS"] = "cpu"
 
 import numpy as np
 import torch
-from diffusers_reference_helpers import fed_noise as fed_noise, scheduler_module, step_noise as step_noise
+from diffusers_reference_helpers import (
+    fed_noise as fed_noise,
+    kept_apart,
+    reads_draws,
+    scheduler_module,
+    step_noise as step_noise,
+)
 from float64_schedulers import ORACLES as SCHEDULER_ORACLES
 from scheduler_cases import Case as Stepping, calls
 
@@ -460,13 +466,25 @@ def trajectory(case: Case, inputs: Mapping[str, np.ndarray], dtype: torch.dtype,
             "grad": grad.numpy()}
 
 
-def seeds(family: str) -> Path:
+def drawing_case(case: Case) -> bool:
+    """Whether `case`'s float32 walk from one seed's inputs reads its per-step draws (`reads_draws`)."""
+    sys.path.insert(0, str(FIXTURES.parents[1]))
+    from diffusion_support import SCHEDULER_SHAPE, scheduler_draw
+
+    inputs = scheduler_draw(0, scale=np.float32(initial_scale(case)))
+    return reads_draws(lambda noises: trajectory(case, inputs, torch.float32, noises),
+                       step_noise(SCHEDULER_SHAPE, len(case.grid) - 1, np.float64))
+
+
+def seeds(family: str, drawing: bool = False) -> Path:
     """Family `family`'s cases (the name before the dot) over the seeds check 1 draws (`record_case`): a
     seed's x_T at the case's top marginal deviation and its cotangent (tests/diffusion_support.py's
     `scheduler_draw`), the float32 walk from it and its float64 twin, each fed the draws Dew's solver
     makes at its key 0, the count confirmed paired with Dew's own walk (tests/test_samplers.py's
     `diffusers_walked`); with each case's grid (`<case>.grid`) and the deviation x_T was drawn at
-    (`<case>.scale`). Returns the file written."""
+    (`<case>.scale`). With `drawing`, only the cases whose walk reads those draws (`drawing_case`) are
+    recorded again, every other case kept as the family's recording holds it: what a change of JAX's normal
+    draws moves (JAX 0.12.1's accurate erf_inv). Returns the file written."""
     import functools
 
     import diffusers
@@ -484,6 +502,11 @@ def seeds(family: str) -> Path:
     if not named:
         raise SystemExit(f"no cases in a family named {family!r}")
     arrays: dict[str, np.ndarray] = {}
+    if drawing:
+        from reference_error import recording
+
+        named = {name: case for name, case in named.items() if drawing_case(case)}
+        arrays = kept_apart(recording(SEEDS / f"{family}.npz"), named)
     for name, case in named.items():
         grid, scale = np.asarray(case.grid, np.float32), np.float32(initial_scale(case))
         noises = step_noise(SCHEDULER_SHAPE, len(case.grid) - 1, np.float64)
@@ -504,7 +527,8 @@ def seeds(family: str) -> Path:
         arrays[f"{name}.grid"], arrays[f"{name}.scale"] = grid, np.asarray(scale)
         print(f"{name}: {int(arrays[f'{name}.seeds'])} seeds")
     version = diffusers.__version__
-    command = f"PYTHONPATH=src:tools:tests python tools/diffusers_reference.py seeds {family}"
+    command = (f"PYTHONPATH=src:tools:tests python tools/diffusers_reference.py seeds {family}"
+               + (" --drawing" if drawing else ""))
     return save(SEEDS / f"{family}.npz", {**arrays, "provenance": provenance(
         "diffusers", version, "cpu", command, torch=torch.__version__)},
         reference=f"huggingface/diffusers {version}", license="Apache-2.0")
@@ -540,6 +564,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["seeds"]:
-        print(seeds(sys.argv[2]))
+        print(seeds(sys.argv[2], drawing="--drawing" in sys.argv[3:]))
     else:
         main()

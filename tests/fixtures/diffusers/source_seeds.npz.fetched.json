@@ -1,10 +1,10 @@
 {
- "bytes": 256930573,
+ "bytes": 269930031,
  "license": "Apache-2.0",
  "origin": "github",
- "path": "c6b80ec136cace32198c880a0ee32681feca1b26754bbb101a9eab274b013889.npz",
+ "path": "d45a04382f920e72ac6a7adf1e437e27e33553f6fe25f8aa5be2b5e5952406ed.npz",
  "reference": "huggingface/diffusers 0.39.0",
  "repo": "AshishKumar4/dew-fixtures",
  "revision": "store-1",
- "sha256": "c6b80ec136cace32198c880a0ee32681feca1b26754bbb101a9eab274b013889"
+ "sha256": "d45a04382f920e72ac6a7adf1e437e27e33553f6fe25f8aa5be2b5e5952406ed"
 }

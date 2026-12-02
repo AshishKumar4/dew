@@ -481,6 +481,13 @@ class WarpgroupBarrier:
         mgpu_utils.warpgroup_barrier(collective=True)
 
 
+READ = plgpu.RefType(write=False)
+"""An inline body's (`plgpu.inline_mgpu`'s) argument type for a ref it reads alone: the one every launch's
+lane-level code takes a launch's input by (its tokens, a gather's or a scatter's table, a merge's partials),
+which JAX 0.12.1's kernel effects refuse a body may write unless the launch aliases it, where a `RefType`
+states a write by default (`pallas.mpmd`'s check of a written input)."""
+
+
 def synced(interpret: bool) -> None:
     """The warpgroup's threads past their shared-memory reads and writes before any goes on: a tile one thread
     wrote that another reads, or one written again that another still reads (a walk's scratch tile). Mosaic
@@ -1214,6 +1221,14 @@ class Issuer[Accumulator](abc.ABC):
         """The columns of a tile's accumulator an epilogue's hook takes at once (`chunks`' `columns`, the
         hook's temporaries one chunk's, as `pricing.epilogue_registers` counts them): its read-out chunk
         (`chunk_columns`) where the issuer reads out no fewer."""
+        return self.chunk_columns(columns)
+
+    def shared_chunk(self, columns: int, held: int) -> int:
+        """The columns of a `columns`-wide tile's accumulators a consumer reads out at once where a hook
+        holds `held` fp32 tiles of each chunk beside each other (its accumulators and its side tiles of the
+        tile's shape, `gemm.pricing.hook_staging`): its read-out chunk (`chunk_columns`), whatever it holds,
+        where its accumulators are in registers whole or read out so."""
+        del held
         return self.chunk_columns(columns)
 
     def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:

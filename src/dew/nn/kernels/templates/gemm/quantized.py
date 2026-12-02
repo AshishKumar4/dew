@@ -224,7 +224,11 @@ def nvfp4_epilogue(activation=None, out_dtype=jnp.bfloat16):
     E2M1 codes one a byte (uint8) and E4M3 block scales broadcast over each block's 16 columns
     (`_nvfp4_quantize_epilogue`), bitwise `formats.NvFp4Block.quantized` of that activation at the scale,
     which a separate pass formed from the stored products. Its product the fp32 sums a caller has scaled
-    (`gemm.nvfp4_block_finished`: its operands' two tensor scales)."""
+    (`gemm.nvfp4_block_finished`: its operands' two tensor scales). Column-local (`hooks.ColumnLocal`)
+    where `activation` is none or declared so: its 16-column blocks whole at every read-out a launch takes
+    (`pricing.read_out_columns`: tcgen05's 32 or 64 columns, a register accumulator's whole or 64)."""
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, column_local
+
     _read_in_fp32(out_dtype)
 
     def quantized(acc, *sides):
@@ -232,7 +236,7 @@ def nvfp4_epilogue(activation=None, out_dtype=jnp.bfloat16):
         rounded, next_rows = _activated(acc, tuple(tiles), activation, out_dtype)
         return rounded, *_nvfp4_quantize_epilogue(next_rows, tensor_scale)
 
-    return quantized
+    return ColumnLocal(quantized) if activation is None or column_local(activation) else quantized
 
 
 def _read_in_fp32(out_dtype) -> None:

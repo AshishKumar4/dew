@@ -66,7 +66,7 @@ from dew.distributed.placement import Layout, RefinesLayout
 from dew.nn.dense import NVFP4_AMAX, QUANTIZATION
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.inspection import INSPECTED, QK, Watched, watching
-from dew.nn.kernels.options import Option, compiler_options, owned_program
+from dew.nn.kernels.options import Option, compiler_options, merged, owned_program
 from dew.nn.precision import (
     ROUNDING_STREAM,
     Numerics,
@@ -1568,7 +1568,7 @@ class Objective(ABC, Generic[Loss, Effects]):
             self._program_cache = cached
         from dew.nn.sharding import trace_context
         # The options follow where the program runs (`compiler_options`), so they key it too.
-        options = {**compiler_options(), **(step or {})}
+        options = merged(compiler_options(), step)
         key = (name, trace_context(), tuple(sorted(options.items())))
         held = cached[1].get(key)
         kept = (*holds, *modules)
