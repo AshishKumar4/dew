@@ -84,6 +84,12 @@ def stacked(scanned: bool):
     return generation.chosen(layer_scan="scanned" if scanned else "plain")
 
 
+def ids_beside(variables, vocab_size: int, shape: tuple[int, ...] = (2, 8)):
+    """A check-1 draw of a decoder's arms: seed `seed`'s `variables` and token ids of `shape` below
+    `vocab_size`, drawn by the seed."""
+    return lambda seed: (variables, jax.random.randint(jax.random.key(seed), shape, 0, vocab_size))
+
+
 def recorded_site(path: Path, site: str, inputs_of, truth_fn):
     """A summarized recording's `site` at `path` (`tools/recorded_references.record_case`): its draw,
     recorded reference and truth over its declared seeds, Dew's float64 run `truth_fn` its truth, held to
@@ -109,6 +115,22 @@ def model_draw(model, shape: tuple[int, ...], vocab: int):
         ids = jax.random.randint(jax.random.fold_in(jax.random.key(1), seed), shape, 0, vocab)
         return init(jax.random.fold_in(jax.random.key(0), seed), ids), ids
     return draw
+
+
+def variables_vjp(apply):
+    """`apply(variables, ids)` and its variables' gradients under a cotangent, compiled: a gradient site's arm
+    over a draw of variables, ids and a cotangent (`with_logit_cotangent`), the ids' own none."""
+    def run(variables, ids, cotangent):
+        out, pull = jax.vjp(lambda held: apply(held, ids), variables)
+        return out, pull(cotangent)[0]
+
+    return jax.jit(run)
+
+
+def draft_taps(model: nn.Module, variables, ids):
+    """A block drafter's context over `ids`: the taps its target's forward records (`draft_context`)."""
+    _, state = model.apply(variables, ids, mutable=["prediction_inputs"])
+    return model.apply(variables, state["prediction_inputs"], method="draft_context")
 
 
 def with_logit_cotangent(draw, vocab: int, salt: int):
@@ -266,6 +288,13 @@ def as_stepped(forward: Callable[[jax.Array], jax.Array], sequence: jax.Array, p
     """`forward`'s outputs over `sequence` `[B, S, ...]` at the shapes a cached decode computes them
     (`stepped_outputs`)."""
     return stepped_outputs(lambda length: forward(sequence[:, :length]), sequence.shape[1], prefill)
+
+
+def prefixes_forward(model: nn.Module, prefill: int):
+    """`model`'s whole forward over each prefix of its tokens past `prefill`, at the shapes a cached decode
+    computes them (`as_stepped`), a function of the variables and the tokens: a cached decode's reference."""
+    forward = jax.jit(model.apply)
+    return lambda variables, ids: as_stepped(lambda held: forward(variables, held), ids, prefill)
 
 
 def float64_twin(model: nn.Module) -> nn.Module:

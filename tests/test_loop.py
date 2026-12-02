@@ -20,13 +20,13 @@ from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
-    as_stepped,
     assert_forwards_alike,
     attending,
     compiled_apply,
     decode_steps,
     float64_twin,
     model_draw,
+    prefixes_forward,
     unrolled as layer_at_a_time,
     with_logit_cotangent,
 )
@@ -91,13 +91,6 @@ def cached_layers(cache) -> list[int]:
     return sorted(index for name in cache for index in (group_layers(name) or ()))
 
 
-def passes(model, prompt=4):
-    """`model`'s full passes over a draw's ids at the shapes `decoded` computes them (`as_stepped`): the
-    prompt's from one pass over it, each later position's from one over the ids up to it."""
-    forward = jax.jit(model.apply)
-    return lambda params, ids: as_stepped(lambda held: forward(params, held), ids, prompt)
-
-
 def whole_pass(model):
     """`model`'s one full pass over a draw's ids: a float64 truth's, whose products round alike at every
     shape, where its arms read each call's (`passes`; `model_support.called_outputs`, ledger 1543): one
@@ -139,7 +132,7 @@ def test_decoding_a_loop_matches_its_prefill(rng, stack_scan):
     """A loop decoded a token at a time is on par with its prefills, each step's at the width it reads
     (check 1), and its cache holds each pass's layers."""
     model = tiny()
-    assert_as_exact(lambda params, ids: decoded(model, params, ids)[0], passes(model),
+    assert_as_exact(lambda params, ids: decoded(model, params, ids)[0], prefixes_forward(model, 4),
                     drawn(model), f'{stack_scan} loop decode', seeds=SEEDS['decode'], truth_fn=wide(model))
     ids = tokens(rng)
     _, cache = decoded(model, nn.unbox(model.init(rng, ids)), ids)
@@ -252,7 +245,7 @@ def test_a_loop_over_a_block_is_the_stack_with_the_block_repeated_cache_and_all(
         jax.tree.map(np.testing.assert_array_equal, cache[f'layers_{stored}'],
                      deep_cache[f'layers_{deep_index}'])
     assert_as_exact(layer_at_a_time(lambda params, ids: decoded(looped, params, ids)[0]),
-                    layer_at_a_time(passes(looped)),
+                    layer_at_a_time(prefixes_forward(looped, 4)),
                     drawn(looped), 'block loop decode', seeds=SEEDS['block decode'],
                     truth_fn=layer_at_a_time(wide(looped)))
     scanned = tiny(num_layers=4, loop=Loop(2, step_norm=False, layers=(1, 3)))
@@ -775,7 +768,8 @@ def test_decoding_a_loop_that_exits_through_each_passs_coda_matches_its_prefill(
     # A prompt of eight, then four tokens a step: each step's prefix a program of its own (`passes`), so
     # four steps compile four where eight compiled eight (row 10827).
     prompt = 8
-    assert_as_exact(lambda params, ids: decoded(looped, params, ids, prompt)[0], passes(looped, prompt), draw,
+    assert_as_exact(lambda params, ids: decoded(looped, params, ids, prompt)[0],
+                    prefixes_forward(looped, prompt), draw,
                     "an exiting loop's decode", seeds=EXITING_SEEDS["decode"],
                     truth_fn=whole_pass(looped.clone(dtype=jnp.float64)))
     variables, ids = draw(0)

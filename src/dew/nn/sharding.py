@@ -480,12 +480,14 @@ def sequence_shards() -> int:
 
 
 def split_positions(x: jax.Array, head_shape: tuple[int, int],
-                    project: Callable[[jax.Array], tuple[jax.Array, jax.Array]]
-                    ) -> tuple[jax.Array, jax.Array]:
+                    project: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array]],
+                    values: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
     """Project a context's keys and values on each sequence shard's positions.
 
-    `project(x)` returns the two HEADS-shaped projections, each ending in
-    `head_shape`. Bytes and FLOPs are priced at the head width the active rules
+    `project(x, values)` returns the two HEADS-shaped projections, each ending in
+    `head_shape`: the keys of `x` and the values of `values`, its own input where a
+    caller reads them apart (a depth site's, DeepCrossAttention's), else `x`, each
+    padded and trimmed alike. Bytes and FLOPs are priced at the head width the active rules
     leave on each device. Where the sequence link pays, pad to a multiple of
     its shard count, project, and trim; otherwise project the context
     unchanged. A cross-attention's context (SD's 77 text tokens) is the input
@@ -496,7 +498,7 @@ def split_positions(x: jax.Array, head_shape: tuple[int, int],
     shards = sequence_shards()
     length = x.shape[1]
     if shards == 1 or length % shards == 0:
-        return project(x)
+        return project(x, x if values is None else values)
     padded_length = length + -length % shards
     mesh = jax.sharding.get_abstract_mesh()
     rows = x.shape[0] / math.prod(mesh.shape[axis] for axis in row_axes(x.shape[0]))
@@ -505,9 +507,11 @@ def split_positions(x: jax.Array, head_shape: tuple[int, int],
     features = 2 * math.prod(head_shape) // feature_shards
     if not _spreads(SEQUENCE_AXIS, x, features, rows * length,
                     padding=rows * (padded_length - length)):
-        return project(x)
-    padded = jnp.pad(x, ((0, 0), (0, padded_length - length)) + ((0, 0),) * (x.ndim - 2))
-    return jax.tree.map(lambda out: out[:, :length], project(padded))
+        return project(x, x if values is None else values)
+    widths = ((0, 0), (0, padded_length - length)) + ((0, 0),) * (x.ndim - 2)
+    keyed = jnp.pad(x, widths)
+    valued = keyed if values is None else jnp.pad(values, widths)
+    return jax.tree.map(lambda out: out[:, :length], project(keyed, valued))
 
 
 def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs,
