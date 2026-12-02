@@ -35,8 +35,8 @@ from dew.nn.kernels.templates.attention_mosaic_fused import _fused_launch
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
     _block,
-    _padded,
     _columns,
+    _padded,
     _Program,
     _spans_of,
     approximate,
