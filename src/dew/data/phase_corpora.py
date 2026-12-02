@@ -150,15 +150,17 @@ class _OrderKeys:
 
 
 def _bound(chain: Pipeline) -> tuple[int, int] | None:
-    """The first bound `chain` cuts its view (`_view`) to before it places its records (`_placing`), a take or
-    a slice from its start, by its stage and the records it keeps a pass; None where it cuts none."""
+    """The bound `chain` cuts its view (`_view`) to before it places its records (`_placing`), the takes and
+    slices from its start there: the stage of its first, before which its view is whole, and the fewest
+    records any keeps a pass, which a pass of the chain reads; None where it cuts none."""
+    bounds = []
     for at in range(len(_view(chain)), _placing(chain)):
         match chain.stages[at]:
             case Limit(count=count):
-                return at, count
+                bounds.append((at, count))
             case Slice(selection=selection) if selection.stop is not None and selection.stop >= 0:
-                return at, selection.stop
-    return None
+                bounds.append((at, selection.stop))
+    return (bounds[0][0], min(kept for _, kept in bounds)) if bounds else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -211,10 +213,11 @@ class _Coordinates:
     def drawn(self, before: _Trained, count: int) -> _Trained:
         """`before`, places of the whole, and the next `count` rows this chain draws reading on in order from
         where they leave it (`_Trained.drawn`), as places of the whole."""
-        if self.limit is None:
-            return before.drawn(count)
         mine = self.chain(before)
         after = mine.drawn(count)
+        if self.limit is None or (mine is before and after.low <= self.limit):
+            # Places of the whole read in order within the bound's first pass, which `drawn` counts on alone.
+            return before.drawn(count)
         drew = (place for place in range(mine.low, after.low) if place not in mine.past)
         return before.joined(map(self.whole, drew))
 

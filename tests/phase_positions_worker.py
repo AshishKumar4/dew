@@ -11,7 +11,7 @@ from __future__ import annotations
 import jax
 from process_support import serve_mode, worker_parser
 from test_data_mixtures import READ, Indexed
-from test_step_phases import SHARED, member, read
+from test_step_phases import SHARED, member, own_streams, read
 
 from dew import _position
 from dew.data import Memory, Phase, Steps, mix, phases
@@ -44,11 +44,11 @@ def mixed_order_positions(args) -> dict:
     def steps(batches) -> list:
         return [[ids, phase.index] for ids, phase in batches]
 
-    whole, stream = read(loader, STEPS, loader.train(share))
-    stream.close()
-    head, stopped = read(loader, STOP, loader.train(share))
-    table = gather_positions(stopped.get_state(), share)
-    stopped.close()
+    with own_streams(loader, share) as stream:
+        whole, _ = read(loader, STEPS, stream)
+    with own_streams(loader, share) as stopped:
+        head, _ = read(loader, STOP, stopped)
+        table = gather_positions(stopped.get_state(), share)
     report: dict = {"whole": steps(whole), "head": steps(head)}
     try:
         report["one process"] = len(read_position(table, f"step {STOP}", DataPartition(0, 1)))
@@ -60,10 +60,9 @@ def mixed_order_positions(args) -> dict:
     except ValueError as refused:
         report["refused"] = str(refused)
         return report
-    resumed = loader.train(share)
-    resumed.set_state(saved)
-    rest, resumed = read(loader, STEPS - STOP, resumed)
-    resumed.close()
+    with own_streams(loader, share) as resumed:
+        resumed.set_state(saved)
+        rest, _ = read(loader, STEPS - STOP, resumed)
     report["rest"] = steps(rest)
     return report
 
