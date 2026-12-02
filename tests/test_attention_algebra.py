@@ -879,6 +879,114 @@ def test_a_bf16_querys_gradient_over_a_large_key_with_small_cotangents_is_exact(
         assert float(grads.query[0, 0, 0, 0]) == -(2.0 ** 116), name
 
 
+@pytest.mark.parametrize("mainloop", ["portable", "triton"])
+def test_a_bf16_querys_accurate_gradient_keeps_its_cotangents_below_2_to_the_minus_110(mainloop):
+    """bf16's accurate backward, a query of zeros over four keys of equal logits, its score hook's slopes
+    `(2^-112 + 2^-135, 2^-112, 2^127, 0)` against cotangents `(1, -1, 1, -1)` of values `(4, -4, 4, -4)`, its
+    keys' first column `(2^30, 2^30, 0, 0)` and second `(0, 0, 2^-30, 0)`: dQ is exactly `(2^-105, 2^97)`,
+    the first the cancellation of two cotangents below `2^-110` whose three bf16 parts lose `2^-135` under
+    bf16's least subnormal, so the portable and Triton mainloops' accurate form takes what they lose in parts
+    of its own raised by `2^64` (`product.kept_summed`, row 6639: `(0, 2^97)` before), the second beside
+    them."""
+    width = 64
+    query = jnp.zeros((1, 1, 1, width), jnp.bfloat16)
+    key = jnp.zeros((1, 4, 1, width), jnp.bfloat16)
+    key = key.at[0, :2, 0, 0].set(2.0 ** 30).at[0, 2, 0, 1].set(2.0 ** -30)
+    value = jnp.zeros_like(key).at[0, :, 0, 0].set(jnp.asarray([4.0, -4.0, 4.0, -4.0]))
+    dout = jnp.zeros_like(query).at[..., 0].set(1.0)
+    slope = jnp.asarray([[[2.0 ** -112 + 2.0 ** -135, 2.0 ** -112, 2.0 ** 127, 0.0]]], jnp.float32)
+    hooks = template.Hooks(score=Hook(lambda s, q, k, t: s * t, (Side(slope, template.Kind.KEY),)))
+    spans = template.spans(1, 4, 1)
+    kwargs = {"scale": 1.0, "natural": True, "accurate": True}
+
+    def gradient(query, key, value, dout):
+        if mainloop == "portable":
+            return attention_portable.backward(attention_portable.Tiles(16, 16, 16), query, key, value, spans,
+                                               hooks, dout, **kwargs).query
+        return attention_triton.backward(query, key, value, spans, hooks, dout, interpret=True,
+                                         **kwargs).query
+
+    found = np.asarray(jax.jit(gradient)(query, key, value, dout), np.float64)[0, 0, 0, :2]
+    assert found.tolist() == [2.0 ** -105, 2.0 ** 97]
+
+
+@pytest.mark.parametrize("mainloop", ["portable", "triton"])
+def test_a_bf16_keys_accurate_gradient_keeps_its_cotangents_below_2_to_the_minus_110(mainloop):
+    """bf16's accurate backward, four queries over two keys of zeros (equal logits), values 4 and -4 and an
+    output cotangent of 1 a query, so each query's score cotangents are `(1, -1)`, under a score hook's
+    query slopes `(2^-112 + 2^-135, 2^-112, 2^126, 0)` against queries whose first column is
+    `(2^30, -2^30, 0, 0)` and second `(0, 0, 2^-30, 0)`: the first key's dK is exactly `(2^-104, 2^97)`, the
+    first the cancellation of two cotangents below `2^-110` whose parts' loss is taken in parts raised by
+    `2^64` (`product.kept_summed`, row 6639), the second beside them."""
+    width = 64
+    query = jnp.zeros((1, 4, 1, width), jnp.bfloat16)
+    query = query.at[0, :2, 0, 0].set(jnp.asarray([2.0 ** 30, -(2.0 ** 30)])).at[0, 2, 0, 1].set(2.0 ** -30)
+    key = jnp.zeros((1, 2, 1, width), jnp.bfloat16)
+    value = jnp.zeros_like(key).at[0, :, 0, 0].set(jnp.asarray([4.0, -4.0]))
+    dout = jnp.zeros_like(query).at[..., 0].set(1.0)
+    slope = jnp.asarray([[[2.0 ** -112 + 2.0 ** -135, 2.0 ** -112, 2.0 ** 126, 0.0]]], jnp.float32)
+    hooks = template.Hooks(score=Hook(lambda s, q, k, t: s * t, (Side(slope, template.Kind.QUERY),)))
+    spans = template.spans(4, 2, 1)
+    kwargs = {"scale": 1.0, "natural": True, "accurate": True}
+
+    def gradient(query, key, value, dout):
+        if mainloop == "portable":
+            return attention_portable.backward(attention_portable.Tiles(16, 16, 16), query, key, value, spans,
+                                               hooks, dout, **kwargs).key
+        return attention_triton.backward(query, key, value, spans, hooks, dout, interpret=True,
+                                         **kwargs).key
+
+    found = np.asarray(jax.jit(gradient)(query, key, value, dout), np.float64)[0, 0, 0, :2]
+    assert found.tolist() == [2.0 ** -104, 2.0 ** 97]
+
+
+def _accurate_product(cotangents, keys):
+    """bf16's accurate cotangent product (`algebra.cotangent_product`) of fp32 `cotangents` and bf16 `keys`,
+    each part's product exact in fp32 and summed in it, jitted."""
+    def dot(a, b):
+        return jnp.matmul(a, b, preferred_element_type=jnp.float32)
+
+    product = jax.jit(lambda c, k: algebra.cotangent_product(c, k, dot, accurate=True))
+    return np.asarray(product(jnp.asarray(cotangents, jnp.float32), jnp.asarray(keys, jnp.bfloat16)))
+
+
+def test_a_bf16_cotangent_product_keeps_every_normal_binades_bits():
+    """bf16's accurate cotangent product, a cotangent of each normal binade of fp32, `2^-126` to `2^127`, its
+    last significand bit set, of either sign, against a key of `2^60` below 1 and `2^-60` from 1: exactly
+    the cotangent times its key. Three bf16 parts lose a value's last bits below `2^-103`, which their loss's
+    own parts raised by `2^64` keep (`product.kept_summed`, row 6639)."""
+    exponents = np.tile(np.arange(-126, 128), 2)
+    value = (2.0 ** exponents * (1 + 2.0 ** -23) * np.repeat([1, -1], 254)).astype(np.float32)
+    below = exponents < 0
+    cotangents = np.stack([np.where(below, value, 0), np.where(below, 0, value)], axis=1)
+    keys = np.diag([2.0 ** 60, 2.0 ** -60])
+    expected = (cotangents.astype(np.float64) @ keys).astype(np.float32)
+    np.testing.assert_array_equal(_accurate_product(cotangents, keys), expected)
+
+
+def test_a_bf16_cotangent_products_cancellation_across_2_to_the_minus_103_is_exact():
+    """bf16's accurate cotangent product, cotangents `(1.75 * 2^-103 + 2^-126, -2^-103 - 2^-126,
+    1.1875 * 2^-104)` against keys `(1.25 * 2^103, 2^103, -2^104)`: exactly `2^-25`, the leading parts of all
+    three cancelling in one sum, the second parts' `2^-25` beside it. A sum of the cotangents below `2^-103`
+    apart from the rest's rounds the rest's `1.1875 + 2^-25` to `1.1875` first, and cancels to 0."""
+    cotangents = [[1.75 * 2.0 ** -103 + 2.0 ** -126, -(2.0 ** -103) - 2.0 ** -126, 1.1875 * 2.0 ** -104]]
+    keys = [[1.25 * 2.0 ** 103], [2.0 ** 103], [-(2.0 ** 104)]]
+    assert _accurate_product(cotangents, keys).tolist() == [[2.0 ** -25]]
+
+
+def test_a_bf16_cotangent_products_loss_meets_its_parts_before_they_round():
+    """bf16's accurate cotangent product where the leading parts' sum rounds what a value below `2^-103`
+    loses: cotangents `(1 + 2^-23, 2^-106 - 2^-129)` against keys `(0.5, 2^105)` are exactly 1, the second's
+    lost `-2^-24` meeting the first's `2^-24` before the leading 1 rounds it (`1 - 2^-24` where the loss was
+    added last); `(7 * 2^-128, 2^-125 + 2^-148)` against `(1, 9/8)` is `2^-124 + 2^-147`, the loss
+    `9 * 2^-151` added at a raised scale past half the sum's ulp (restored alone first, it rounded to half,
+    and the sum tied back to `2^-124`)."""
+    cases = [([[1 + 2.0 ** -23, 2.0 ** -106 - 2.0 ** -129]], [[0.5], [2.0 ** 105]], 1.0),
+             ([[7 * 2.0 ** -128, 2.0 ** -125 + 2.0 ** -148]], [[1.0], [9 / 8]], 2.0 ** -124 + 2.0 ** -147)]
+    for cotangents, keys, expected in cases:
+        assert _accurate_product(cotangents, keys).tolist() == [[expected]]
+
+
 @pytest.mark.parametrize("accurate", [False, True], ids=["default", "accurate"])
 def test_an_fp16_querys_gradient_over_equal_large_keys_whose_cotangents_cancel_is_finite(accurate):
     """fp16, a query of zeros over three equal keys of first entry 65504, values -65504, 16384 and 65504 there
