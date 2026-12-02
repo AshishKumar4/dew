@@ -183,7 +183,9 @@ def reader_factors(scale: float, dtype, terms: int) -> tuple[float, ...]:
     components a smaller shift instead. Once their largest possible magnitude times the reduction
     length is at most one, even a largest-finite FP32 partner is safe without a shift.
     """
-    if not 0 < abs(scale) < 1:
+    if scale == 0:
+        return (0., 1.)
+    if not abs(scale) < 1:
         return (1.,)
     shift = math.frexp(abs(scale))[1] - 1
     minimum = int(jnp.finfo(dtype).minexp)
@@ -203,6 +205,9 @@ def scaled_read(x, scale, factors, apply):
     `apply(operand, residual, first)` takes independent contributions (such as a final-state
     cotangent) only on its first invocation. A homogeneous operand needs just one read.
     """
+    if scale == 0:
+        return apply(jnp.zeros_like(x), 1., True)
+
     def read(x, factors, first):
         factor = factors[0]
         if len(factors) == 1:
@@ -350,15 +355,17 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     landed = jnp.dtype(after.read_in or jnp.float32) if after is not None else out_dtype
     read_prefix = readout_prefix(run.prefix, call)
     def emit(reader, factor):
-        return output_launch(reader, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
-                             scale=factor, out_dtype=jnp.float32 if split_read else landed, scores=run.scores,
+        return output_launch(reader, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta,
+                             call, tiles, scale=factor, out_dtype=jnp.float32 if split_read else landed,
+                             scores=run.scores,
                              skip=fused, normed=epilogue, sides=sides, turn_loads=turn_loads,
                              read_prefix=read_prefix)
 
     if split_read:
         def projected(q, factor, first):
             del first
-            reader = call.read_given.split(run.read_laid(zero_padded(q, 3, call.width)).reshape(call.rows, -1))
+            laid = run.read_laid(zero_padded(q, 3, call.width)).reshape(call.rows, -1)
+            reader = call.read_given.split(laid)
             return emit(reader, factor)
 
         o = (projected(q, run.scale, True) if PLANNED.get() is not None

@@ -107,6 +107,7 @@ def test_read_before_routes_to_the_template_while_unsupported_forms_hand_off(lab
 
 @pytest.mark.parametrize(('query_value', 'seed', 'cotangent', 'scale'), [
     (2.0 ** 65, 2.0 ** 64, 2.0 ** 64, 0.25),
+    (2.0 ** 65, 2.0 ** 64, 2.0 ** 64, 0.),
     (2.0 ** -120, 2.0 ** 120, 2.0 ** -120, 2.0 ** -16),
 ])
 def test_before_read_scales_the_contraction_in_range(query_value, seed, cotangent, scale):
