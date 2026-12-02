@@ -1311,19 +1311,23 @@ def token_terms(parts, token: tuple, states: int = 1) -> tuple[tuple[int, ...], 
     envs: dict = {}
 
     def read(index: int):
-        traced, atom = parts.atoms[index]
+        source = parts.atoms[index]
+        traced, atom, indexer = source.traced, source.atom, source.index
         if isinstance(atom, jcore.Literal):
-            return jnp.asarray(atom.val)
+            literal = jnp.asarray(atom.val)
+            return literal if indexer is None else literal[indexer]
         env = envs.get(id(traced))
         if env is None:
             env = envs[id(traced)] = environment(traced, (*(zero,) * states, *token), {})
         if atom not in env:
             evaluate(traced, env, read_by(traced.jaxpr, {atom}))
-        return env[atom].astype(at_least_fp32(env[atom].dtype))
+        value = env[atom] if indexer is None else env[atom][indexer]
+        return value if source.narrow_power else value.astype(at_least_fp32(value.dtype))
 
     def along(term, extent: int | None):
         """`term`'s value broadcast to `[extent]`, or as it is where `extent` is None (a scalar)."""
         value = linear_scan.value_of(term, read, shape[0], carried)
+        value = value.astype(at_least_fp32(value.dtype))
         if extent is None:
             return value
         return jnp.broadcast_to(jnp.reshape(value, (-1,)) if jnp.ndim(value) == 2 else value, (extent,))

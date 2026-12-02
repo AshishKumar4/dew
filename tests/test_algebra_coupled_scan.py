@@ -100,7 +100,9 @@ def test_scan_reader_preserves_weak_scalar_promotion(coupled, weak_first):
         return jnp.exp(xs["g"]) * h + xs["k"][:, None] * xs["v"][None, :]
 
     def readout(h, q, gain, **unused):
-        return (q * gain).astype(jnp.float32) @ (h[0] if coupled else h)
+        factor = q * gain
+        reader = factor.astype(jnp.float32) + jnp.exp2(factor).astype(jnp.float32)
+        return reader @ (h[0] if coupled else h)
 
     spec = dataclasses.replace(base, state=state, operands={**base.operands, "gain": ()},
                                update=update, readout=readout)
@@ -128,25 +130,27 @@ def test_scan_reader_preserves_weak_scalar_promotion(coupled, weak_first):
             check(gain)
 
 
-def test_laid_write_factors_round_before_the_outer_product():
+@pytest.mark.parametrize("expanded", [False, True], ids=["singleton-axes", "broadcast-matrix"])
+def test_laid_write_factors_round_before_the_outer_product(expanded):
     def update(h, k, v, g, gain):
-        left = (k[:, None] * gain).astype(jnp.float32)
-        right = (v[None, :] * gain).astype(jnp.float32)
-        return jnp.exp(g) * h + left * right
+        left, right = k[:, None], v[None, :]
+        if expanded:
+            left, right = jnp.broadcast_arrays(left, right)
+        return jnp.exp(g) * h + (left * gain) * (right * gain)
 
     def readout(h, k, v, g, gain):
         del v, g, gain
         return k.astype(jnp.float32) @ h
 
     axes = {"k": ("time", "key"), "v": ("time", "value"), "g": ("time",), "gain": ()}
-    spec = scan.Scan(update, readout, axes, walked="time", state=((2, 2), jnp.float32))
+    spec = scan.Scan(update, readout, axes, walked="time", state=((2, 3), jnp.float32))
     forms = scan.derive_scan(spec, saturation=SATURATION)
-    vectors = jnp.asarray([[3, 0]], jnp.bfloat16)
+    keys, values = (jnp.asarray([row], jnp.bfloat16) for row in ([3, 0], [0, 6, 3]))
     with jax.enable_x64(new_val=False):
         gain = jnp.asarray(1 / 3)
-        tokens = {"k": vectors, "v": vectors, "g": jnp.zeros(1), "gain": gain}
+        tokens = {"k": keys, "v": values, "g": jnp.zeros(1, jnp.bfloat16), "gain": gain}
         state = forms.init({})
-        expected = update(state[1], vectors[0], vectors[0], tokens["g"][0], gain)
+        expected = update(state[1], keys[0], values[0], tokens["g"][0], gain)
         prepared = forms.prepare(tokens)
         leaving, _ = forms.step(state, prepared)
         np.testing.assert_array_equal(leaving[1], expected)
