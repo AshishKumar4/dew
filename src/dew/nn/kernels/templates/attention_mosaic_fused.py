@@ -56,6 +56,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _rescaled_parts,
     _splits_scores,
     _tile_scores,
+    uses_anchor_key,
 )
 
 
@@ -484,8 +485,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     stages = min(program.tiles.stages, q_steps)
     # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
+    anchored = uses_anchor_key(family, walk.dropped)
     plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
-                         grouped=heads != kv_heads, rounded=walk.rounded, anchored=walk.dropped,
+                         grouped=heads != kv_heads, rounded=walk.rounded, anchored=anchored,
                          head=None if walk.registered is None else walk.registered.width,
                          keys=bounding_keys(walk.spec.form, walk.spec.keys))
     stats_streamed, typed, shared = plan.streamed, plan.typed, plan.shared
@@ -508,7 +510,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         exchange = held.exchange(family, consumers)
         key_head = lax.div(head, group)
         statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=stats_streamed,
-                                          anchored=walk.dropped)
+                                          anchored=anchored)
         views = {**_views_of(family, {"queries": q_ref, "douts": do_ref}, row, head, heads=heads),
                  **statistics}
         streams = family.opened(streams, views)

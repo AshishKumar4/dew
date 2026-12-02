@@ -1515,6 +1515,10 @@ class Issuer[Accumulator](abc.ABC):
         TPU core's copy into its scalar memory."""
         return ref[0]
 
+    def entry_of(self, row, index) -> jax.Array:
+        """One entry of a 1-D integer table. A GPU loads the scalar; a TPU stages its containing word."""
+        return row[index]
+
     def keys_read(self, tile) -> tuple[jax.Array, int]:
         """A values tile `tile` `[keys, columns]` in shared memory read for its keys' largest magnitudes, and
         the axis its columns lie along, which the one rule reduces (`attention_algebra.magnitudes`): read
