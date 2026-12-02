@@ -158,6 +158,32 @@ def on_default_device(variables: Variables, *, cast: Callable[[KeyPath, Leaf], L
     return onto_default_device(variables, cast)
 
 
+def site_norms_started(added: Variables, loaded: Variables) -> Variables:
+    """`added` with each mixer input site's own input norm (a block's `site_norms`, under `depth_sites`)
+    that it draws beside its layer's loaded input norm holding that norm's loaded values: the site read
+    the layer's norm until the decoder gained sites of its own (DeepCrossAttention's query, key and value),
+    so a decoder that gains them computes what its source computes. Starting there is the retrofit's
+    choice, not the paper's, which states only that a gained decoder is the source at its start; a model
+    drawn whole draws every norm afresh."""
+    from flax.traverse_util import unflatten_dict
+
+    from dew.batch import at_path, thaw
+    from dew.nn.norms import NormSite
+
+    own = f"{NormSite.INPUT}_"
+    drawn: dict[tuple[str, ...], object] = dict(flatten_dict(dict(added.get("params", {}))))
+    sites = [(path, at) for path in drawn for at, part in enumerate(path) if part.startswith(own)]
+    if not sites:
+        return added
+    params = unboxed(thaw(loaded)).get("params", {})
+    for path, at in sites:
+        layer_norm = at_path(params, (*path[:at], str(NormSite.INPUT), *path[at + 1:]))
+        if layer_norm is not None:
+            drawn[path] = layer_norm
+    return {**added, "params": unflatten_dict(drawn)}
+
+
+
 @dataclass(frozen=True)
 class Pretrained:
     """A native model with explicit variables and its checkpoint's host processor.
@@ -658,8 +684,10 @@ class Pretrained:
         holds none of drawn from its initializer under `key` (`extension_drawn`) and named among what it
         drew fresh (`fresh`), so a run trains it in its fresh group as it trains a module drawn beside the
         base: a transformation of a loaded model that gives its loaded modules parameters of their own (a
-        loop's) starts them as a fresh model would. A model that declares none is this source's own; one
-        that declares none of a parameter the source holds is refused, naming it, its weights unread."""
+        loop's) starts them as a fresh model would, but for a mixer input site's own input norm, which
+        starts as its layer's loaded one (`site_norms_started`). A model that declares none is this
+        source's own; one that declares none of a parameter the source holds is refused, naming it, its
+        weights unread."""
         from dew.batch import merge, thaw
         from dew.nn.cross_pass import MERGE_PREFIX
         from dew.optim import parameter_name
@@ -689,7 +717,8 @@ class Pretrained:
         if not named - held:
             return replace(self, model=model)
         shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(self.variables))
-        added = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
+        drawn_fresh = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
+        added = site_norms_started(drawn_fresh, self.variables)
         drawn = {parameter_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(added["params"])}
         return replace(self, model=model, variables=merge(self.variables, added),
                        fresh=tuple(sorted({*self.fresh, *drawn})))

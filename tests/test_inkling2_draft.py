@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from model_support import attending
+from model_support import attending, draft_taps
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
 from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, greedy_walk
 
@@ -47,12 +47,6 @@ def draw(seed):
             'forced': rng.integers(0, vocabulary, (SHAPE[0], block - 1)).astype(np.int32)}
 
 
-def context_of(model, variables, ids):
-    """The draft's context over `ids`: the forward's taps (`draft_context`)."""
-    _, state = model.apply(variables, ids, mutable=['prediction_inputs'])
-    return model.apply(variables, state['prediction_inputs'], method='draft_context')
-
-
 def forcing(forced):
     """A choice of each drafted place's token: the drawn one, fed back at the next place."""
     return lambda index, logits: forced[:, index]
@@ -61,7 +55,7 @@ def forcing(forced):
 def drafted(model, variables, inputs, valid=None):
     """The taps over the drawn ids and the draft's logits after them, uncached, over the context's real
     tokens (`valid`, every one where None)."""
-    context = context_of(model, variables, inputs['input_ids'])
+    context = draft_taps(model, variables, inputs['input_ids'])
     coordinates = None if valid is None else laid_out(valid.shape, valid=valid)
     draft = model.apply(variables, context, inputs['anchor'], decode=False, choose=forcing(inputs['forced']),
                         coordinates=coordinates, method='draft')
@@ -78,7 +72,7 @@ def accepted():
 def cached(model, variables, inputs):
     """The draft's logits after its context written to its cache in two calls, the prefill's (`SPLIT`) then
     a block's whose rows a verification accepted apart (`accepted`), drafted from it."""
-    context = context_of(model, variables, inputs['input_ids'])
+    context = draft_taps(model, variables, inputs['input_ids'])
     _, opened = model.apply(variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
     cache = opened['cache']
     valid = accepted()
@@ -197,7 +191,7 @@ def test_a_local_draft_layers_window_is_its_own_under_a_paged_target(source):
         held = opened['cache']['block_drafter'][f'layers_{index}']['self_attn']['held_context']
         assert held['cached_key'].shape[1] == spec['sliding_window_size']
     inputs = draw(0)
-    context = context_of(model, source.variables, inputs['input_ids'])
+    context = draft_taps(model, source.variables, inputs['input_ids'])
     _, written = model.apply({**source.variables, 'cache': opened['cache']}, context, None, method='draft',
                              mutable=['cache'])
     drafted = model.apply({**source.variables, 'cache': written['cache']}, None, inputs['anchor'],

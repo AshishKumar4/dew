@@ -680,7 +680,7 @@ _recipe_chain = contracted("test_a_recipe_chain_holds_every_reverse_order")(
                         nondiff_argnums=(0, 6, 7, 8, 9, 10)))
 
 
-def dot_general(xla, path: tuple | None = None):
+def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], jax.Array] | None = None):
     """`xla`, a layer's product (a `jax.lax.dot_general`, as flax's `Dense` takes one), in the run's
     low-precision recipe where its role takes the matrix product (`recipe_projection`), else through the
     template's dense product (`gemm` of one group) where the call is a matrix product (`lhs`'s last axis
@@ -698,7 +698,14 @@ def dot_general(xla, path: tuple | None = None):
     it; XLA's own product takes it inside its rule, the input's cotangent returned only with the kernel's
     and the bias's gradients formed, one barrier for both where the bias's own rule would add two (row
     6740). A `tensor_scale`, the rows' tensor scale under the run's delayed NVFP4 scaling, goes to the
-    recipe's product (`recipe_general`); a product the recipe leaves reads none."""
+    recipe's product (`recipe_general`); a product the recipe leaves reads none.
+
+    `columns`, where given, takes the columns of the matrix `rhs` the product keeps (a packed projection's
+    members' own, `dew.nn.dense.column_product`): the matrix placed and gathered whole as its own product's
+    is (`mapped_shards`, `held_whole` at `path`, a device's rows its own call with the whole matrix gathered
+    there), its columns taken after, the product the recipe's, the template's or XLA's over them, the recipe
+    asked once, of them; the bias given as those columns already. A matrix product's alone: a batched one
+    takes none."""
     def product(lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None, bias=None,
                 tensor_scale=None, **kwargs):
         def added(out):
@@ -709,10 +716,17 @@ def dot_general(xla, path: tuple | None = None):
         out_dtype = jnp.dtype(preferred_element_type or lhs.dtype)
         # An empty product is the layer's plain dot: no launch takes zero work (`recipe_general` declines it).
         nonempty = lhs.size != 0 and rhs.size != 0
-        # The run's low-precision recipe takes the product where the projection's role takes it.
-        if not kwargs and (recipe := recipe_general(lhs, rhs, dimension_numbers, out_dtype,
-                                                    tensor_scale=tensor_scale)) is not None:
-            return added(recipe)
+        if columns is not None and (jnp.ndim(rhs) != 2 or tuple(map(tuple, batch)) != ((), ())):
+            raise ValueError("a product keeps columns of a matrix, and this one batches")
+
+        def recipe(matrix):
+            # The run's low-precision recipe takes the product where the projection's role takes it.
+            return None if kwargs else recipe_general(lhs, matrix, dimension_numbers, out_dtype,
+                                                      tensor_scale=tensor_scale)
+
+        # Kept columns are asked once, of the matrix they keep (below, inside the map where one maps it).
+        if columns is None and (taken := recipe(rhs)) is not None:
+            return added(taken)
         plain = (nonempty and not kwargs and jnp.ndim(rhs) == 2 and lhs.dtype == rhs.dtype
                  and tuple(contracted) == (lhs.ndim - 1,) and tuple(against) == (0,)
                  and tuple(map(tuple, batch)) == ((), ()))
@@ -724,7 +738,12 @@ def dot_general(xla, path: tuple | None = None):
                                    gathered=gathered))
         if plain and path is not None:
             (rhs,) = held_whole(lhs, (rhs,), (path,))
-        if plain:
+        if columns is not None:
+            # Placed and gathered whole above, the columns the product keeps taken now.
+            rhs = columns(rhs)
+            if (taken := recipe(rhs)) is not None:
+                return added(taken)
+        if plain and rhs.size != 0:  # no launch takes no columns
             rows = lhs.reshape(-1, lhs.shape[-1])
             if launched(rows, rhs, out_dtype, precision):
                 out = gemm(rows, rhs, out_dtype=out_dtype, precision=precision)

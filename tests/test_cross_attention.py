@@ -881,6 +881,36 @@ def test_zero_gates_leave_a_pretrained_ngpt_decoder_bit_for_bit():
     assert np.isfinite(moved).all() and not np.array_equal(moved, base)
 
 
+@pytest.mark.parametrize("depth", [AttentionResiduals(block_size=2), AttentionResiduals.deep_cross(window=2)],
+                         ids=["kimi", "dca"])
+@pytest.mark.parametrize("cross", [CROSS, SharedCrossAttention(layer_ids=(0, 2), context_length=6)],
+                         ids=["gated", "shared"])
+def test_cross_flops_count_a_blocks_reads_of_the_depth_state(cross, depth):
+    """Before a layer under a depth state a block reads the stream through the layer's attention's depth read
+    (`DecoderBlock._crossed`): the gated block twice, its attention's input and its feed-forward's, the
+    shared one once, a layer that takes its partial as it is (Kimi's first) never. The work a depth state
+    adds to a decoder with blocks, its layers' reads (`model_flops`) and its blocks' (`cross_flops`), is
+    the products its forward traces beyond the same decoder's on the plain stream, every row's tokens and
+    context real; the blocks' gates' scalings, which the traced products show and no count takes, are
+    each decoder's alike."""
+    from test_model_flops import forward_products
+
+    ids = jnp.ones((B, SEQ), jnp.int32)
+    rows, context = np.full(B, SEQ, np.int64), np.full(B, cross.context_length, np.int64)
+
+    def counted_and_traced(model: CausalTransformer) -> tuple[float, float]:
+        variables = nn.unbox(model.init(jax.random.key(0), ids))
+        conditioning = {CONTEXT: jnp.ones((B, cross.context_length, model.context_width)),
+                        CONTEXT_LENGTHS: jnp.full((B,), cross.context_length, jnp.int32)}
+        traced = forward_products(lambda held: model.apply(held, ids, conditioning=conditioning), variables)
+        return model.model_flops(rows) + model.cross_flops(rows, context), traced
+
+    plain = MODEL.clone(cross_attention=cross, causal=False)
+    deep = counted_and_traced(plain.clone(attention_residuals=depth))
+    flat = counted_and_traced(plain)
+    assert deep[0] - flat[0] == deep[1] - flat[1] > 0
+
+
 @pytest.mark.parametrize("loop", [None, (1, 3)], ids=["whole", "partial"])
 def test_cross_flops_count_each_pass_of_a_looped_layer(loop):
     """A looped decoder runs a block on every pass of its layer: `cross_flops` counts it that many
