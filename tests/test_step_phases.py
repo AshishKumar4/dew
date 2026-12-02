@@ -28,7 +28,7 @@ from dew import _position
 from dew.batch import PHASE, VALID_ROWS, Phase
 from dew.data import Memory, Phase as DataPhase, Steps, mix, phases
 from dew.data.compile import compile
-from dew.data.dataset import Checkpointable, Closeable, DataPartition, Ramp
+from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, Ramp
 from dew.data.pipeline import Pipeline
 from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
@@ -879,11 +879,10 @@ def tagged(row: dict) -> dict:
     return {**row, "id": row["id"] + 10_000}
 
 
-def ramped_phases(case: str, until: int):
-    """The training read of two phases under a batch ramp from two records a step to four over the first
-    eight: one corpus read in batches of four, the second phase's records tagged (`tagged`), the first
-    until `until` steps; or, for `case` "mix", four corpora mixed in turn until `until` steps, then the third
-    alone."""
+def ramped_phases(case: str, until: int) -> Loader:
+    """Two phases under a batch ramp from two records a step to four over the first eight: one corpus read
+    in batches of four, the second phase's records tagged (`tagged`), the first until `until` steps; or, for
+    `case` "mix", four corpora mixed in turn until `until` steps, then the third alone."""
     if case == "mix":
         members = [Pipeline(Memory(Indexed(tag, 64)), name=name) for tag, name in enumerate("abcd", start=1)]
         first, second = mix(members).batch(4), members[2].batch(4)
@@ -892,7 +891,7 @@ def ramped_phases(case: str, until: int):
         first, second = corpus.batch(4), corpus.map(tagged).batch(4)
     loader = compile(phases(DataPhase(first, until=Steps(until)), DataPhase(second)), read="memory",
                      loading=READ)
-    return ramped(loader, Ramp(start=2, increment=2, samples=8)).train
+    return ramped(loader, Ramp(start=2, increment=2, samples=8))
 
 
 def read_steps(build, state: bytes | None, steps: int, processes: int = 1) -> tuple[list, list[bytes]]:
@@ -944,8 +943,12 @@ def test_phases_under_a_ramp_end_after_the_ramps_steps(case, until, expected, sh
     batch start a resume reopens its phase at). A restart at a step (the relaxed contract, `restarted`)
     reads the phase the run stands in again from its start, at the ramp's own steps. A run whose first
     phase ends before a saved position refuses it, and restarts there in its second phase; a ramp over
-    phases of other batches is refused."""
-    build = ramped_phases(case, until)
+    phases of other batches is refused. An epoch of the first phase's corpus takes the ramp's steps: eight
+    records two a step, then four a step (the review of 415455000f, F7: it took the phases' batch's)."""
+    loader = ramped_phases(case, until)
+    build = loader.train
+    if case == "corpus":
+        assert loader.epoch_steps() == 8 // 2 + (64 - 8) // 4
     read, saved = read_steps(build, None, len(expected))
     assert read == expected
     assert read_steps(build, None, len(expected), processes=2)[0] == expected
@@ -972,7 +975,7 @@ def test_phases_under_a_ramp_end_after_the_ramps_steps(case, until, expected, sh
                 == [step for step in expected[steps:] if step[1] != finished])
     if shortened is not None:
         # Its first phase a step shorter: the position after that phase's last step stands past its end.
-        shorter = ramped_phases(case, until - 1)
+        shorter = ramped_phases(case, until - 1).train
         refusing = shorter(DataPartition())
         assert isinstance(refusing, RampedStream)
         with pytest.raises(_position.PlanChanged):
