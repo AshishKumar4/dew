@@ -368,9 +368,10 @@ def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
     # branch, its plain launch's maxima the guard's (`algebra.walked_launches`).
     family = bundle_of(walk["tiles"], query.dtype)
     # A value of the keys' columns rewalks in the guard's branch: its launch reads no value array in place.
-    in_place = rewalks_in_place(family, query, value, masked=masked,
-                                has_output_mod=hooks.output.fn is not None,
-                                in_key=bool(walk.get("in_key")))
+    mode = walk["tiles"].mode
+    in_place = (mode[1] if mode is not None else rewalks_in_place(
+        family, query, value, masked=masked, has_output_mod=hooks.output.fn is not None,
+        in_key=bool(walk.get("in_key"))))
     spec, launch, finished = _inference_walk(query, key, value, spans, hooks, masked=masked, flagged=in_place,
                                              **walk)
     return spec, launch, finished, in_place
