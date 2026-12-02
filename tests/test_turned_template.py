@@ -1,7 +1,8 @@
 """The recurrence template's turned calls (`recurrence.Hooks.turns`, Mamba-3's rotating basis) as a GPU
-compiles them: a forked call's load rotation placed on a mesh, and a forward-only call's temporaries
-(`templates.recurrence.turned`). Their numbers are the turned sites' (tests/test_recurrence_chunk.py,
-tests/test_recurrence_stability.py)."""
+compiles them and over forked calls adding a second table slot (`Chunk.adds`, row 8284): a forked call's
+load rotation placed on a mesh, its added-slot walks and crossing gradients, and a forward-only call's
+temporaries (`templates.recurrence.turned`). Their other numbers are the turned sites'
+(tests/test_recurrence_chunk.py, tests/test_recurrence_stability.py)."""
 
 import dataclasses
 import math
@@ -9,8 +10,11 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
+from contract_support import DOCUMENTS, GIVEN, HELD
 from generation_support import COMPILES_ON_CPU
-from test_recurrence_chunk import chunk_on
+from reference_error import assert_as_exact, with_gradients
+from test_recurrence_chunk import CHUNK, TURNED, chunk_on, token_by_token
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
@@ -68,3 +72,162 @@ def test_a_forward_only_turned_call_keeps_no_more_than_its_frames():
     whole = temporaries(called(hooks), *pairs, *rest, turn)
     unturned = temporaries(called(dataclasses.replace(hooks, turns=0)), *pairs, *rest)
     assert whole <= unturned + framed
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=1)
+def test_a_turned_forked_call_adding_a_slot_holds_on_the_template_interpreted():
+    """The template's walks over a turned forked call whose documents add a second table slot (`Chunk.adds`
+    under `Hooks.turns`, row 8284), interpreted off a GPU: `table.Taking`, `table.Returning`,
+    `_tabled_gradients` and `turned._laid_documents` on par with each document alone."""
+    from test_recurrence_chunk import the_templates_forked_documents_are_as_exact_as_each_alone
+
+    the_templates_forked_documents_are_as_exact_as_each_alone(TURNED, added=True)
+
+
+def test_a_turned_forked_call_adding_a_slot_lowers_with_gradient_under_a_mesh():
+    """A turned forked call adding a second table slot (`Chunk.adds`, row 8284) with entry writes lowers both
+    its forward and its gradient on the template for an H100 under a mesh (`_turned_launch`,
+    `_template_launch`)."""
+    from test_recurrence_chunk import entered_draw, entering_documents
+
+    operands = entering_documents(entered_draw(TURNED, 0, entries=True)[0], added=True)
+    mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
+
+    def loss(given):
+        out, final = chunk_on('mosaic_gpu', TURNED, given)
+        return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
+
+    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
+        jax.jit(lambda given: chunk_on('mosaic_gpu', TURNED, given)).trace(operands).lower(
+            lowering_platforms=("cuda",))
+        jax.jit(jax.grad(loss, allow_int=True)).trace(operands).lower(lowering_platforms=("cuda",))
+
+
+def _turned_document_by_document(operands, loads, stores, adds):
+    """Each document of a turned forked call run alone through `token_by_token`, summing its `loads` and
+    `adds` slots from the row's table (`GIVEN` given slots then `HELD` stored slots)."""
+    named = ('query', 'key', 'value', 'log_decay', 'beta', 'turn')
+    bounds = [tuple(zip(begins, (*begins[1:], operands.query.shape[1]), strict=True)) for begins in DOCUMENTS]
+    zero_state = jnp.zeros_like(operands.state[0, 0])
+    tables = [list(operands.state[row]) + [zero_state] * HELD for row in range(len(DOCUMENTS))]
+    pieces = [[] for _ in DOCUMENTS]
+    finals = jnp.zeros_like(operands.state[:, 0])
+    for doc in range(len(DOCUMENTS[0])):
+        row_finals = []
+        for row in range(len(DOCUMENTS)):
+            begin, end = bounds[row][doc]
+            state = tables[row][loads[row][doc] - 1] if loads[row][doc] else zero_state
+            if adds[row][doc]:
+                state = state + tables[row][adds[row][doc] - 1]
+            piece = dataclasses.replace(
+                operands, **{name: getattr(operands, name)[row:row + 1, begin:end] for name in named},
+                state=state[None], starts=None, loads=None, stores=None, adds=None, held=0,
+                entry_key=None, entry_value=None, entry_weight=None)
+            out, final = token_by_token(TURNED, piece)
+            pieces[row].append(out[0])
+            row_finals.append(final[0])
+            if stores[row][doc]:
+                tables[row][GIVEN + stores[row][doc] - 1] = final[0]
+        finals = jnp.stack(row_finals)
+    return jnp.stack([jnp.concatenate(row) for row in pieces]), finals
+
+
+def _with_topology(operands, loads, stores, adds):
+    """`operands` laid as a forked call with `DOCUMENTS` starts and explicit `(loads, stores, adds)`."""
+    starts = jnp.zeros(operands.query.shape[:2], bool)
+    for row, begins in enumerate(DOCUMENTS):
+        starts = starts.at[row, jnp.asarray(begins)].set(True)
+    return dataclasses.replace(
+        operands, starts=starts, loads=jnp.asarray(loads, jnp.int32),
+        stores=jnp.asarray(stores, jnp.int32), adds=jnp.asarray(adds, jnp.int32), held=HELD)
+
+
+@pytest.mark.parametrize("topology", [
+    pytest.param((((1, 0, 0), (1, 2, 0)), ((1, 0, 0), (1, 2, 0)), ((0, 2, 2), (0, 0, 2))), id="zero-load"),
+    pytest.param((((1, 2, 2), (1, 2, 3)), ((1, 0, 0), (1, 2, 0)), ((0, 2, 2), (0, 0, 3))), id="same-slot"),
+])
+def test_turned_forked_adds_edge_topologies_hold_first_and_second_order(topology):
+    """Turned forked calls where a document loads slot zero while adding a stored slot (`zero-load`) or loads
+    and adds the same stored slot (`same-slot`, doubling its state and storing-document turn gradient): both
+    first-order VJP and second-order JVP of the turn gradient hold check 1 against each document alone."""
+    from test_recurrence_chunk import entered_draw
+
+    loads, stores, adds = topology
+
+    def draw(seed):
+        operands, seeded = entered_draw(TURNED, seed)
+        assert operands.turn is not None
+        rng = np.random.default_rng([8284, seed])
+        turn_dir = jnp.asarray(rng.standard_normal(operands.turn.shape), operands.turn.dtype)
+        return operands, seeded, turn_dir
+
+    def evaluated(run):
+        def step(operands, seeded, turn_dir):
+            out, grads = with_gradients(run)(operands, seeded)
+
+            def turn_grad(turn):
+                return with_gradients(run)(dataclasses.replace(operands, turn=turn), seeded)[1].turn
+
+            _, d2_turn = jax.jvp(turn_grad, (operands.turn,), (turn_dir,))
+            return out, grads, d2_turn
+
+        return step
+
+    ours = evaluated(lambda op: chunk_on('xla', TURNED, _with_topology(op, loads, stores, adds),
+                                         chunk_size=CHUNK))
+    alone = evaluated(lambda op: _turned_document_by_document(op, loads, stores, adds))
+    assert_as_exact(ours, alone, draw, f"turned forked adds {topology}", seeds=8, truth_fn=alone)
+
+
+def test_turned_forked_adds_large_state_keeps_gradients_finite():
+    """A turned forked call adding two `1.25 * 2^125` given slots (past `2^125`, triggering `_entering`'s
+    power-of-two scale guard) and a `2^126` `turn_gradient` call with `2^126` final cotangent (triggering
+    `_gather_slot`'s scale guard): every output and gradient stays finite wherever float64 is normal."""
+    from test_recurrence_chunk import entered_draw
+
+    from dew.nn.kernels.templates.recurrence import turned
+
+    loads, stores, adds = ((1, 1, 2), (1, 1, 2)), ((1, 0, 0), (1, 0, 0)), ((1, 1, 1), (1, 1, 2))
+    operands, seeded = entered_draw(TURNED, 0)
+    assert operands.state is not None and operands.log_decay is not None
+    scaled = dataclasses.replace(
+        operands, state=jnp.full_like(operands.state, 1.25 * 2.0 ** 125),
+        log_decay=jnp.full_like(operands.log_decay, -2.0))
+
+    def ours(op, cot):
+        return with_gradients(
+            lambda given: chunk_on('xla', TURNED, _with_topology(given, loads, stores, adds),
+                                   chunk_size=CHUNK))(op, cot)
+
+    def reference(op, cot):
+        return with_gradients(lambda given: _turned_document_by_document(given, loads, stores, adds))(op, cot)
+
+    found = jax.jit(ours)(scaled, seeded)
+    with jax.enable_x64():
+        wide_op = jax.tree.map(
+            lambda x: x.astype(jnp.float64) if jnp.issubdtype(x.dtype, jnp.floating) else x, scaled)
+        wide_cot = jax.tree.map(lambda x: x.astype(jnp.float64), seeded)
+        truth = jax.jit(reference)(wide_op, wide_cot)
+    tiny, huge = float(np.finfo(np.float32).tiny), float(np.finfo(np.float32).max)
+    for got, exact in zip(jax.tree.leaves(found), jax.tree.leaves(truth), strict=True):
+        got_np, exact_np = np.asarray(got), np.asarray(exact)
+        if not np.issubdtype(got_np.dtype, np.floating):
+            continue
+        normal = np.isfinite(exact_np) & ((exact_np == 0.0) | ((np.abs(exact_np) >= tiny)
+                                                                & (np.abs(exact_np) <= huge)))
+        assert np.all(np.isfinite(got_np[normal])), (got_np.shape, np.sum(~np.isfinite(got_np[normal])))
+
+    # Exercise `_gather_slot`'s 2^125 guard directly on two stored-slot cotangent merges.
+    assert operands.beta is not None and operands.turn is not None
+    heads = operands.value.shape[2]
+    query_h = jnp.repeat(operands.query, heads // operands.query.shape[2], axis=2)
+    key_h = jnp.repeat(operands.key, heads // operands.key.shape[2], axis=2)
+    firsts = jnp.asarray(DOCUMENTS, jnp.int32)
+    docs = (firsts, jnp.asarray(loads, jnp.int32), jnp.asarray(stores, jnp.int32),
+            jnp.asarray(adds, jnp.int32))
+    d_turn = jax.jit(lambda st, df: turned.turn_gradient(
+        query_h, key_h, operands.value, seeded[0], jnp.full_like(operands.log_decay, -2.0),
+        operands.beta, st, df, operands.turn, None, scale=1.0, group=1, pairs=TURNED.turns,
+        documents=docs, held=HELD))(jnp.full_like(operands.state, 2.0 ** 126),
+                                    jnp.full_like(seeded[1], 2.0 ** 126))
+    assert np.all(np.isfinite(np.asarray(d_turn)))

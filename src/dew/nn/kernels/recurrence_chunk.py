@@ -1410,7 +1410,7 @@ def _turned_launch(query, key, value, state, turn, starts, forked: Forked | None
     def bound(query, key, value, state, turn, starts, forked):
         entry = None if forked is None else forked.entry
         query, key, entry = _value_headed(query, key, value, entry)
-        documents = None if forked is None else (forked.firsts, forked.loads, forked.stores)
+        documents = _turned_documents(forked)
         query, key, _, entry, turning = turned.bound(query, key, value, state, entry, turn, starts, documents)
         if forked is not None:
             forked = dataclasses.replace(forked, entry=entry, turning=turning)
@@ -1793,18 +1793,23 @@ def _turned_or_plain(launch, query, key, value, g, beta, state, skip, turn, *, s
     entry = None if forked is None else forked.entry
     if turn is None:
         return launch((starts, firsts, forked), query, key, value, g, beta, state, skip, entry, None)
-    if forked is not None and forked.adds is not None:
-        raise ValueError("a turned call's documents add no second slot (`Chunk.adds`, row 8284): its turns' "
-                         "gradient composes each document's frames from the one slot it loads "
-                         "(`turned._forked_frames`)")
     query, key, entry = _value_headed(query, key, value, entry)
-    documents = None if forked is None else (forked.firsts, forked.loads, forked.stores)
+    documents = _turned_documents(forked)
     held = 0 if forked is None else forked.held
     # The call's arrays its launch reads, the entry write and rotation its own operands (`turned.call`'s).
     unrotated = None if forked is None else dataclasses.replace(forked, entry=None, turning=None)
     context = (starts, firsts, unrotated)
     return turned.call(launch, query, key, value, g, beta, state, skip, turn, starts, scale=scale,
                        group=group, documents=documents, held=held, entry=entry, context=context)
+
+
+def _turned_documents(forked: Forked | None):
+    """`turned.call`'s `documents` tuple for `forked`, including `adds` where the call adds a second slot."""
+    if forked is None:
+        return None
+    if forked.adds is None:
+        return (forked.firsts, forked.loads, forked.stores)
+    return (forked.firsts, forked.loads, forked.stores, forked.adds)
 
 
 def _value_headed(query, key, value, entry) -> tuple:
