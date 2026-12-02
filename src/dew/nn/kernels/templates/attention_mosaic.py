@@ -1468,34 +1468,32 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     `value` its keys' leading columns (`MosaicForward.in_key`): its programs read them from the key's slot,
     and the value array, a view of the key's, is no operand of the launch.
     """
-    # The key prologue taken as XLA's program before the launch (`key_prologue_taken`); the query's where the
-    # call's consumers cannot take it (`_forward_call`).
+    op, ba = bind_forward(query, key, value, spans, hooks, scale=scale, natural=natural, residuals=residuals,
+                          in_key=in_key, interpret=interpret, table=table, scales=scales, out_dtype=out_dtype,
+                          masked=masked, splits=splits, sources=sources, subtracted=subtracted, scaled=scaled,
+                          bounded=bounded)
+    return op.run_bound(ba)
+
+
+def bind_forward(query, key, value, spans, hooks, *, residuals, in_key, interpret=False, table=None,
+                 scales=None, **form):
+    """Prepare the operands once for the admission, certification and execution of one ordinary launch."""
     in_key = reads_in_key(in_key, key, value, hooks, residuals, table=table, scales=scales)
     key, hooks = key_prologue_taken(key, Hooks() if hooks is None else hooks)
-    if residuals is Kept.SPLIT:
-        # The training walk reads an interval a query (`KeySpans.per_query`); the inference walk by position.
-        spans = spans.per_query()
-    op, args = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
-                             out_dtype=out_dtype, masked=masked, splits=splits, table=table, sources=sources,
-                             subtracted=subtracted, scales=scales, scaled=scaled, bounded=bounded,
-                             residuals=residuals, in_key=in_key)
-    return op(*args, residuals=residuals, interpret=interpret)
+    spans = spans.per_query() if residuals is Kept.SPLIT else spans
+    op, args = _forward_call(query, key, value, spans, hooks, table=table, scales=scales, residuals=residuals,
+                             in_key=in_key, **form)
+    return op, op.bind(*args, residuals=residuals, interpret=interpret)
 
 
 def forward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                      hooks: Hooks | None = None, *, scale: float | None = None, natural: bool = NATURAL,
                      residuals: Kept = Kept.NONE, in_key: bool = False,
                      certified: bool = False) -> Refusal | None:
-    """Why `forward` runs no call of these arrays compiled on this device (`MosaicForward.declined`), and
-    where `certified` (the route's selected mainloop alone) as the GPU assembles its configs
-    (`MosaicForward.uncertified`), or None."""
-    spans = spans.per_query() if residuals is Kept.SPLIT else spans
-    in_key = reads_in_key(in_key, key, value, hooks, residuals)
-    key, hooks = key_prologue_taken(key, Hooks() if hooks is None else hooks)
-    op, args = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
-                             residuals=residuals, in_key=in_key)
-    ba, target = op.bind(*args, residuals=residuals, interpret=False), generation.gpu_target()
-    return op.uncertified(ba, target) if certified else op.declined(ba, target)
+    """Why the forward is refused on this device, or None, optionally inspecting its assembled config."""
+    op, ba = bind_forward(query, key, value, spans, hooks, scale=scale, natural=natural, residuals=residuals,
+                          in_key=in_key)
+    return (op.uncertified if certified else op.declined)(ba, generation.gpu_target())
 
 
 def reads_in_key(in_key: bool, key: jax.Array, value: jax.Array, hooks: Hooks | None,
@@ -2425,11 +2423,9 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     it: a differentiated call applies `output_mod` past the kernel, where its own derivative runs, and passes
     `dout` before it. `interpret` runs it on the CPU, as a GPU of the family `generation.assumed` names. Its
     query's and key's gradients are under their prologues (`attention_route._pulled` takes them back)."""
-    # The prologues taken as XLA's program before the launch (`prologues_taken`).
-    query, key, hooks = prologues_taken(query, key, hooks)
-    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, scale=scale, natural=natural,
-                              accurate=accurate, rounded=rounded)
-    return op(*args, interpret=interpret)
+    op, ba = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale,
+                           natural=natural, accurate=accurate, rounded=rounded, interpret=interpret)
+    return op.run_bound(ba)
 
 
 def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -2437,13 +2433,16 @@ def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans:
                       residuals: tuple[jax.Array, jax.Array, jax.Array, Split], scale: float | None = None,
                       natural: bool = NATURAL, accurate: bool = ACCURATE, rounded: bool = True,
                       certified: bool = False) -> Refusal | None:
-    """Why `backward` runs no call of these arrays compiled on this device (`MosaicBackward.declined`), and
-    where `certified` (the route's selected mainloop alone) as the GPU assembles its configs
-    (`MosaicBackward.uncertified`), or None."""
-    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, scale=scale, natural=natural,
-                              accurate=accurate, rounded=rounded)
-    ba, target = op.bind(*args, interpret=False), generation.gpu_target()
-    return op.uncertified(ba, target) if certified else op.declined(ba, target)
+    """Why the backward is refused on this device, or None, optionally inspecting its assembled config."""
+    op, ba = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale,
+                           natural=natural, accurate=accurate, rounded=rounded)
+    return (op.uncertified if certified else op.declined)(ba, generation.gpu_target())
+
+
+def bind_backward(query, key, value, spans, hooks, dout, *, residuals, interpret=False, **form):
+    query, key, hooks = prologues_taken(query, key, hooks)
+    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, **form)
+    return op, op.bind(*args, interpret=interpret)
 
 
 class CertifiedBackward(MosaicBackward):

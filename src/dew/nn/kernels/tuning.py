@@ -676,7 +676,10 @@ class KernelOp(tokamax.Op):
         # gradient's call of an op carrying its derivative is its pulled op's (`moded`), keyed and timed so.
         if (moded := self.moded()) is not self:
             return moded(*args, **kwargs)
-        ba = self.bind(*args, **kwargs)
+        return self.run_bound(self.bind(*args, **kwargs))
+
+    def run_bound(self, ba: tokamax.BoundArguments):
+        """Execute this op on its bound arguments, including config selection and launch observation."""
         config = self.config
         collected = keyed = None
         if config is None:

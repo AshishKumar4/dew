@@ -977,6 +977,66 @@ def test_a_narrowed_calls_forward_mode_reads_its_operands_as_its_forward_does(na
     np.testing.assert_array_equal(np.asarray(tangent, np.float32), np.zeros((1, 1, 1, width), np.float32))
 
 
+def test_a_portable_h100_call_never_prepares_native_attention(monkeypatch):
+    """A forced portable FP32 primal and pullback must work without forming Mosaic operand parts,
+    probing decode, or fitting Triton. A portable oracle on this host needs no native compiler."""
+    from dew.nn.kernels.templates import attention_decode, attention_mosaic, attention_triton
+
+    def unselected(*args, **kwargs):
+        pytest.fail("prepared an unselected attention mainloop")
+
+    candidates = ((attention_mosaic, ("_forward_call", "_backward_call")), (attention_decode, ("serves",)),
+                  (attention_triton, ("unfitted", "backward_unfitted")))
+    for module, names in candidates:
+        for name in names:
+            monkeypatch.setattr(module, name, unselected)
+    q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.float32)
+    k = jax.ShapeDtypeStruct((1, 64, 1, 64), jnp.float32)
+    spans = template.spans(1, 64, 1)
+
+    def call(q, k, v):
+        return attention_route.attend(q, k, v, spans).sum()
+
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="portable"),
+          generation.routes() as seen):
+        jax.jit(call).trace(q, k, k)
+        jax.jit(jax.grad(call, argnums=(0, 1, 2))).trace(q, k, k)
+    assert [r.kernel for r in seen if r.choice == "attention_mainloop"] == ["portable"] * 3
+
+def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
+    """Mosaic takes the key prologue outside its launch. Its two user-visible hook calls prepare the
+    operands of the forward and backward, not separately for feasibility, certification and execution."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import attention_mosaic
+
+    q = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 128, 1, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    pin = attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma")
+    prepared = []
+
+    def key_prologue(tile, places):
+        # A prologue first taken during emission would observe its own already-published route.
+        prepared.append(tuple(r.kernel for r in routes if r.choice == "attention_mainloop"))
+        return -tile
+
+    hooks = template.Hooks(key=Hook(key_prologue))
+    config = attention_route._Config(scale=None, natural=False, accurate=False, operand_dtypes=None)
+
+    def both(q, k, v):
+        out, *saved = attention_route._forward(q, k, v, spans, hooks, config, residuals=True)
+        return attention_route.backward(q, k, v, spans, hooks, jnp.ones_like(out), residuals=tuple(saved)).key
+
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"),
+          tuning.pinned({attention_mosaic.MosaicForward: pin}), tuning.seen() as observed,
+          generation.routes() as routes):
+        jax.make_jaxpr(both)(q, k, k)
+        forward, backward = observed
+        assert forward.config == forward.op.completed(forward.arguments, pin)
+    assert isinstance(backward.op, attention_mosaic.MosaicBackward)
+    assert prepared == [(), ("mosaic",)]
+
+
 def test_the_template_reports_the_mainloop_each_pass_runs():
     """A template call reports the mainloop its forward and its backward run (`generation.route`,
     'attention_mainloop'), one route a pass, which the kernel report reads (bible §6); which mainloop runs
@@ -1281,20 +1341,12 @@ def test_flash_inference_infers_on_flashattention_and_trains_on_the_template():
 
 
 @pytest.mark.usefixtures("without_deterministic_ops")
-@pytest.mark.parametrize(("rows", "tokens", "width", "causal", "infers"), [
-    (1, 4096, 64, True, "flash"), (2, 8192, 256, False, "flash"), (1, 4096, 128, False, "cudnn"),
-    (2, 8192, 128, True, "cudnn")], ids=["1x4096-d64-causal", "2x8192-d256-full", "1x4096-d128-full",
-                                         "2x8192-d128-causal"])
-def test_an_rtx_pro_6000s_bf16_call_trains_on_the_template_and_infers_on_its_fastest_qualified_forward(
-        rows, tokens, width, causal, infers):
-    """A bf16 call an RTX PRO 6000's receipts timed (32 query heads over 8, M-NA-39b-g4's pairs), through the
-    default route, as a user's process runs it (no deterministic ops, which FlashAttention's backward
-    refuses): differentiated, the template's kernels alone, forward and derivatives, every reference's
-    training failing check 1 or not compiling there; undifferentiated, the fastest qualified forward alone,
-    FlashAttention-2's at widths 64 and 256 and cuDNN's at 128, where this host lowers it for the target, else
-    its program refused as it lowers, named (`selection.Unlowerable`). The cell sent the 1 x 4096 d64 causal
-    call's training to FlashAttention-2, took none of the others, and then sent every width's inference to
-    FlashAttention-2, cuDNN's measured faster at 128."""
+@pytest.mark.parametrize(("rows", "tokens", "width", "causal"), [
+    (1, 4096, 64, True), (2, 8192, 256, False), (1, 4096, 128, False), (2, 8192, 128, True)])
+def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback(rows, tokens, width, causal):
+    """Default dispatch on a measured G4 cell must emit the receipt's qualified program, not merely
+    report its name. An inference-only vendor's receipt never qualifies that vendor's backward. Where
+    the target's program cannot lower on this host, report that vendor rather than substituting one."""
     from dew.nn import attention_kernels
     from dew.nn.kernels import selection
 
@@ -1305,15 +1357,20 @@ def test_an_rtx_pro_6000s_bf16_call_trains_on_the_template_and_infers_on_its_fas
         return scaled_dot_product_attention(query, key, value, causal=causal)
 
     with generation.assumed("sm120"):
-        trained = _launches(jax.grad(lambda *x: jnp.sum(call(*x).astype(jnp.float32)), argnums=(0, 1, 2)),
-                            query, key, key)
-        if attention_kernels.unlowered(infers) is None:
-            assert _launches(call, query, key, key) == {infers}
-        else:
-            with pytest.raises(selection.Unlowerable) as refused:
-                jax.jit(call).trace(query, key, key).lower(lowering_platforms=("cuda",))
-            assert refused.value.kernel == infers
-    assert trained == {"template"}, trained
+        receipt = attention_kernels.RECEIPTS[attention.attention_case(query, key, causal=causal).cell]
+        # The receipt qualifies either a whole implementation or a vendor forward alone. In the latter
+        # case the template must compute all gradients; a reported split is not proof that it did.
+        implementation = receipt.kernel.name
+        primal = implementation.removesuffix("_inference")
+        backward = "template" if primal != implementation else implementation
+        grad = jax.grad(lambda *args: call(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
+        for fn, qualified in ((call, primal), (grad, backward)):
+            if attention_kernels.unlowered(qualified) is None:
+                assert _launches(fn, query, key, key) == (set() if qualified == "xla" else {qualified})
+            else:
+                with pytest.raises(selection.Unlowerable) as refused:
+                    jax.jit(fn).trace(query, key, key).lower(lowering_platforms=("cuda",))
+                assert refused.value.kernel == qualified
 
 
 def test_flash_inference_takes_a_call_under_deterministic_ops_that_flash_refuses(monkeypatch):

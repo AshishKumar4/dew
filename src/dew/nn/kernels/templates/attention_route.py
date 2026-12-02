@@ -59,9 +59,6 @@ def _plain():
     return attention_portable, attention_portable.Tiles(BLOCK, BLOCK, BLOCK)
 
 
-def _unfitted_none(**_kw) -> None:
-    return None
-
 
 Residuals = tuple[jax.Array, jax.Array, jax.Array, Split]
 """A training forward's residuals, which both backwards read: each query's running maximum and denominator
@@ -297,21 +294,10 @@ by name (`selection.select`); each pass reports its route, so the kernel-route a
 leaves the Mosaic template, with Mosaic's own reason."""
 
 
-def _mainloop(declined: selection.Refusal | None, spans: KeySpans, hooks: Hooks, unfitted, *,
-              interpret: bool = False, uncertified=None) -> str:
-    """The mainloop a pass runs, reported (`MAINLOOP`), from Mosaic's reason it `declined` the pass and the
-    Triton mainloop's refusal of its spans and hooks (`attention_triton.refused`: a dropping call's) or of
-    the call, no config of whose launch fits the GPU (`unfitted()`, its own fitting); the GPU in effect's
-    mainloops where `interpret` runs them on the CPU. The selected mainloop's launch is certified, the GPU's
-    assembler refusing each config that spills or serializes its products: Mosaic's (`uncertified()`) and,
-    where the Triton mainloop is the one selected, Triton's (`unfitted(certified=True)`: each config it
-    derives compiled alone, a spilling one refused and the next derived, to its least tile). A call every
-    config of which is refused is declined for its registers, reported so, and the next mainloop takes it, a
-    call another mainloop takes compiling none of the refused mainloop's kernels."""
-    @functools.cache
-    def mosaic() -> selection.Refusal | None:
-        return declined or (None if uncertified is None else uncertified())
-
+def _mainloop(mosaic: Callable[[], selection.Refusal | None], spans: KeySpans, hooks: Hooks, unfitted, *,
+              interpret: bool = False) -> str:
+    """Choose a pass without preparing another mainloop. A candidate's own requirements run only when
+    reached: fit before certification, and a decode plan certifies its own walks."""
     @functools.cache
     def triton() -> selection.Refusal | None:
         from dew.nn.kernels.templates import attention_triton
@@ -319,10 +305,11 @@ def _mainloop(declined: selection.Refusal | None, spans: KeySpans, hooks: Hooks,
         return (attention_triton.refused(spans, hooks) or unfitted()
                 or (None if interpret else unfitted(certified=True)))
 
-    return selection.select(MAINLOOP, _Pass(on_gpu() or interpret, _on_mosaic() or interpret, mosaic,
-                                            triton)).kernel
+    return selection.select(MAINLOOP, _Pass(on_gpu() or interpret, _on_mosaic() or interpret,
+                                            functools.cache(mosaic), triton)).kernel
 
 
+@tuning.one_call
 def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
              config: _Config, *, residuals: bool):
     """The forward on its mainloop (`_mainloop`): a training forward keeping its output for the backward's D
@@ -339,37 +326,40 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         kept = Kept.OUTPUT
     else:
         kept = Kept.SPLIT
-    on_mosaic = _on_mosaic()
-    if on_mosaic:
-        from dew.nn.kernels.templates import attention_decode, attention_mosaic
 
-        declined = attention_mosaic.forward_declined(query, key, value, spans, hooks, residuals=kept,
-                                                     in_key=config.in_key, **form)
-        # A decode step's work list certifies the launches its plan derives (`attention_decode.plan`).
-        decodes = kept is Kept.NONE and attention_decode.serves(query, key, hooks, natural=config.natural,
-                                                                target=generation.gpu_target())
-        uncertified = None if decodes else functools.partial(
-            attention_mosaic.forward_declined, query, key, value, spans, hooks, residuals=kept,
-            in_key=config.in_key, certified=True, **form)
-    else:
-        declined, decodes, uncertified = None, False, None
-    if on_gpu():
+    @functools.cache
+    def binding():
+        from dew.nn.kernels.templates import attention_mosaic
+
+        return attention_mosaic.bind_forward(query, key, value, spans, hooks, residuals=kept,
+                                             in_key=config.in_key, **form)
+
+    @functools.cache
+    def decodes():
+        from dew.nn.kernels.templates import attention_decode
+
+        return kept is Kept.NONE and attention_decode.serves(query, key, hooks, natural=config.natural,
+                                                             target=generation.gpu_target())
+
+    def mosaic():
+        op, ba = binding()
+        target = generation.gpu_target()
+        return op.declined(ba, target) or (None if decodes() else op.uncertified(ba, target))
+
+    def unfitted(**check):
         from dew.nn.kernels.templates import attention_triton
 
-        unfitted = functools.partial(attention_triton.unfitted, query, key, value, spans, hooks,
-                                     residuals=kept, **form)
-    else:
-        unfitted = _unfitted_none
-    mainloop = _mainloop(declined, spans, hooks, unfitted, uncertified=uncertified)
-    if mainloop == 'mosaic':
-        from dew.nn.kernels.templates import attention_decode, attention_mosaic
+        return attention_triton.unfitted(query, key, value, spans, hooks, residuals=kept, **form, **check)
 
-        if decodes:
-            # A memory-bound inference call (a decode step's, a verify block's) as the decode's work list.
+    mainloop = _mainloop(mosaic, spans, hooks, unfitted)
+    if mainloop == 'mosaic':
+        if decodes():
+            from dew.nn.kernels.templates import attention_decode
+
             return attention_decode.attend(query, key, value, spans, hooks, scale=config.scale,
                                            in_key=config.in_key)
-        return attention_mosaic.forward(query, key, value, spans, hooks, residuals=kept, in_key=config.in_key,
-                                        **form)
+        op, ba = binding()
+        return op.run_bound(ba)
     if mainloop == 'triton':
         from dew.nn.kernels.templates import attention_triton
 
@@ -478,27 +468,28 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     walked_initial(hooks.initial)
     call = (query, key, value, spans, hooks, dout)
     form = {"scale": scale, "natural": natural, "accurate": accurate}
-    on_mosaic = _on_mosaic() or interpret
-    if on_mosaic:
+
+    @functools.cache
+    def binding():
         from dew.nn.kernels.templates import attention_mosaic
 
-        declined = attention_mosaic.backward_declined(*call, residuals=residuals, rounded=rounded, **form)
-        uncertified = functools.partial(attention_mosaic.backward_declined, *call, residuals=residuals,
-                                        rounded=rounded, certified=True, **form)
-    else:
-        declined, uncertified = None, None
-    if on_gpu() or interpret:
+        return attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded,
+                                              interpret=interpret, **form)
+
+    def mosaic():
+        op, ba = binding()
+        target = generation.gpu_target()
+        return op.declined(ba, target) or op.uncertified(ba, target)
+
+    def unfitted(**check):
         from dew.nn.kernels.templates import attention_triton
 
-        unfitted = functools.partial(attention_triton.backward_unfitted, *call, residuals=residuals, **form)
-    else:
-        unfitted = _unfitted_none
-    mainloop = _mainloop(declined, spans, hooks, unfitted, interpret=interpret, uncertified=uncertified)
-    if mainloop == 'mosaic':
-        from dew.nn.kernels.templates import attention_mosaic
+        return attention_triton.backward_unfitted(*call, residuals=residuals, **form, **check)
 
-        return attention_mosaic.backward(*call, residuals=residuals, rounded=rounded, interpret=interpret,
-                                         **form)
+    mainloop = _mainloop(mosaic, spans, hooks, unfitted, interpret=interpret)
+    if mainloop == 'mosaic':
+        op, ba = binding()
+        return op.run_bound(ba)
     if mainloop == 'triton':
         from dew.nn.kernels.templates import attention_triton
 
