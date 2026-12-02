@@ -1093,6 +1093,32 @@ def _state_mean(query, key, value, spans, m, total):
     return template.reference(query, key, value, spans, hooks, scale=1.0)
 
 
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+def test_a_signed_attention_mean_rounds_only_the_weights_numerator_pull(dtype):
+    """A signed numerator beside a carried sum (-3/4) and mass (1/2). All reference arithmetic is
+    dyadic. The cotangent has bits beyond BF16; round only its pull through the values."""
+    logits = jnp.asarray([0., -np.log(2.)], jnp.float32).reshape(1, 1, 1, 2)
+    values = jnp.asarray([1., -2.], dtype).reshape(1, 2, 1, 1)
+    anchor = jnp.zeros((1, 1, 1), jnp.float32)
+    mass = jnp.full_like(anchor, 0.5)
+    carried = jnp.full((1, 1, 1, 1), -0.75, jnp.float32)
+
+    def law(scores, total, acc):
+        return template._scaled_mean(scores, values, anchor, total, acc)
+
+    out, pull = jax.vjp(jax.jit(law), logits, mass, carried)
+    upstream = 513 / 512
+    scores, total, acc = pull(jnp.full_like(out, upstream))
+    # Numerator N = -3/4, denominator D = 2. The denominator contributes -u*N/D² to each weight.
+    # u*V/D gives [513/1024, -513/512]; rounded to BF16 these are exactly [1/2, -1].
+    value_pull = np.array([0.5, -1.0]) * (1.0 if dtype == jnp.bfloat16 else upstream)
+    mass_pull = upstream * 3 / 16
+    np.testing.assert_array_equal(out, -3 / 8)
+    np.testing.assert_array_equal(scores.ravel(), (value_pull + mass_pull) * [1.0, 0.5])
+    np.testing.assert_array_equal(total, mass_pull)
+    np.testing.assert_array_equal(acc, upstream / 2)
+
+
 def test_the_references_mean_past_the_format_differentiates_beside_any_state():
     """The reference's mean whose sums pass the format, or whose total does `2^+-63`, differentiates at
     every order as the convex mean law does (`held_mean`, `_law_mean`, rows 2654 and 12388), beside a
