@@ -843,15 +843,13 @@ def ptxas_of(build: str) -> Path:
         # A namespace another of its wheels installs (a CUDA library's) holds no assembler.
         raise RuntimeError(f"no ptxas in {package} here ({ptxas}): the gate judges {build}'s GPUs' kernels "
                            f"with CUDA {release}'s")
-    reported = subprocess.run([str(ptxas), "--version"], capture_output=True, text=True, check=False).stdout
-    if f"V{release}" not in reported.split():
-        raise RuntimeError(f"{ptxas} must be {wheel} {release} from {lock}; "
-                           f"--version reported {reported.strip()}")
+    identity = providers.ptxas_identity(ptxas.resolve())
+    if identity is None or identity.version != release:
+        raise RuntimeError(f"{ptxas} must be {wheel} {release} from {lock}; read {identity}")
     if cuda_builds() == [build]:
         provider = providers.mosaic()
-        identity = reported.strip().splitlines()[-1]
-        if provider != ('SubprocessCompilationProvider', identity):
-            raise RuntimeError(f"{ptxas} ({identity}) cannot judge {build}'s Mosaic provider {provider}")
+        if provider != ('SubprocessCompilationProvider', identity.build):
+            raise RuntimeError(f"{ptxas} ({identity.build}) cannot judge {build}: Mosaic provider {provider}")
     return ptxas
 
 
