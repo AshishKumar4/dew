@@ -220,28 +220,30 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
 
     # One-token consumer loading and adding stored slot 1 with readout cotangent ~3 * 2^126 and zero decay:
     # the unscaled sum (~6 * 2^126) overflows fp32 unless `_gather_slot` doubles the slot's scale.
-    doc_firsts = ((0, 2),)
-    doc_loads, doc_stores, doc_adds = ((0, 2),), ((1, 0),), ((0, 2),)
+    rows, heads = 8, 4
+    doc_firsts = ((0, 2),) * rows
+    doc_loads, doc_stores, doc_adds = ((0, 2),) * rows, ((1, 0),) * rows, ((0, 2),) * rows
     docs = (jnp.asarray(doc_firsts, jnp.int32), jnp.asarray(doc_loads, jnp.int32),
             jnp.asarray(doc_stores, jnp.int32), jnp.asarray(doc_adds, jnp.int32))
     unit_turned = dataclasses.replace(TURNED, scale=1.0, turns=2, skip=False)
-    log_decay = jnp.zeros((1, 3, 1), jnp.float32)
-    beta = jnp.asarray([[[1.0], [1.0], [0.0]]], jnp.float32)
-    given_state = jnp.zeros((1, 1, 1, 4, 2), jnp.float32)
-    d_final = jnp.zeros((1, 1, 4, 2), jnp.float32)
+    log_decay = jnp.zeros((rows, 3, heads), jnp.float32)
+    beta = jnp.broadcast_to(jnp.asarray([[[1.0], [1.0], [0.0]]], jnp.float32), (rows, 3, heads))
+    given_state = jnp.zeros((rows, 1, heads, 4, 2), jnp.float32)
+    d_final = jnp.zeros((rows, heads, 4, 2), jnp.float32)
 
     def draw_gather(seed: int):
         rng = np.random.default_rng([8284, seed])
-        q = np.zeros((1, 3, 1, 4), np.float32)
-        q[0, 2, 0, :2] = rng.choice([-1.0, 1.0], 2) * rng.uniform(0.75, 1.0, 2)
-        k = np.zeros((1, 3, 1, 4), np.float32)
-        k[0, :2, 0, :2] = rng.standard_normal((2, 2))
-        v = np.zeros((1, 3, 1, 2), np.float32)
-        v[0, :2, 0, 0] = rng.standard_normal(2) * (2.0 ** -120)
-        do = np.zeros((1, 3, 1, 2), np.float32)
-        do[0, 2, 0, 0] = rng.choice([-1.0, 1.0]) * rng.uniform(2.75, 3.25) * (2.0 ** 126)
-        t = np.zeros((1, 3, 1, 2), np.float32)
-        t[0, :2, 0, 0] = rng.uniform(-1.0, 1.0, 2)
+        q = np.zeros((rows, 3, heads, 4), np.float32)
+        q[:, 2] = rng.choice([-1.0, 1.0], (rows, heads, 4)) * rng.uniform(0.75, 1.0, (rows, heads, 4))
+        k = np.zeros((rows, 3, heads, 4), np.float32)
+        k[:, :2] = rng.standard_normal((rows, 2, heads, 4))
+        v = np.zeros((rows, 3, heads, 2), np.float32)
+        v[:, :2, :, 0] = rng.standard_normal((rows, 2, heads)) * (2.0 ** -120)
+        do = np.zeros((rows, 3, heads, 2), np.float32)
+        do[:, 2, :, 0] = rng.choice([-1.0, 1.0], (rows, heads)) * rng.uniform(2.75, 3.25, (rows, heads)) * (
+            2.0 ** 126)
+        t = np.zeros((rows, 3, heads, 2), np.float32)
+        t[:, :2] = rng.uniform(-1.0, 1.0, (rows, 2, heads, 2))
         return tuple(jnp.asarray(x) for x in (q, k, v, do, t))
 
     def ours_gather(q, k, v, do, t):
