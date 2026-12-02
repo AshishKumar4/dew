@@ -282,15 +282,16 @@ def shadowing(name: str) -> str:
     return f"{LOOKUP}tests/{name.partition('.')[0]}"
 
 
-def opening(recorded: Callable[[str], None], root: str) -> None:
+def opening(recorded: Callable[[str], None], root: str, scope: Callable[[], object] = lambda: None) -> None:
     """`os.open` wrapped, whose audit event names a path relative to `dir_fd` without the descriptor:
     such an open, once it has opened to read, is passed to `recorded` as what the descriptor it
     opened names (`placed`). Each existence or size probe (`PROBES`) is passed to `recorded` as the path it
     asks after (`probed`), there or not, which the record then keys (ci.py's `contents`): a fixture's
-    arrival reruns its probers, and no other file (the maintainer, 2026-10-29)."""
+    arrival reruns its probers, and no other file (the maintainer, 2026-10-29). A path is recorded once for
+    each `scope` (the record's owner where files share a process: lifetime.py's `owner`)."""
     for owner, names in PROBES:
         for name in names:
-            setattr(owner, name, probed(getattr(owner, name), recorded, root))
+            setattr(owner, name, probed(getattr(owner, name), recorded, root, scope))
     plain = os.open
 
     def opened(path, flags, mode=0o777, *, dir_fd=None):
@@ -498,7 +499,8 @@ def absolute(path: str, root: str) -> str | None:
     return placed(os.path.abspath(path), root)
 
 
-def probed(probe: Callable[..., object], recorded: Callable[[str], None], root: str) -> Callable[..., object]:
+def probed(probe: Callable[..., object], recorded: Callable[[str], None], root: str,
+           scope: Callable[[], object] = lambda: None) -> Callable[..., object]:
     """`probe` (`PROBES`), which passes the path it is asked about to `recorded`, as `PROBED` and that path,
     before it answers: but a listing tool's (`listing_tool`), whose probes, as its listings, look for what
     it then records as it runs, and one a probe makes in answering (pathlib's `is_dir` asks `stat`), whose
@@ -507,14 +509,27 @@ def probed(probe: Callable[..., object], recorded: Callable[[str], None], root: 
     probes are of the environment's packages, and placing each was 1.3-1.9% of a task (py-spy,
     2026-11-12)."""
 
+    # The checkout paths recorded as probed, by the record they went to (`scope`): a path is recorded once a
+    # record, so a probe of one already in it reads no frame and records nothing (2026-12-02: one row's tests
+    # spent 21.5 of 111 s here, recording the same paths again on every probe).
+    recorded_once: set[tuple[object, str]] = set()
+
     @functools.wraps(probe)
     def asked(path, *arguments, **keywords):
         if getattr(placing, "probing", False):
             return probe(path, *arguments, **keywords)
+        if type(path) is str and (scope(), path) in recorded_once:
+            placing.probing = True
+            try:
+                return probe(path, *arguments, **keywords)
+            finally:
+                placing.probing = False
         if type(path) is str and path.startswith(os.sep):
             name = absolute(path, root)
             if name is not None and listing_tool(sys._getframe(1).f_code.co_filename):
                 name = None
+            elif name is not None:
+                recorded_once.add((scope(), path))
         else:
             # A path relative to a directory descriptor (os.stat's dir_fd) is placed in the directory it
             # names.
