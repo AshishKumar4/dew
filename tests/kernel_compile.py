@@ -418,19 +418,19 @@ def _certified_since(count: int) -> list[dict]:
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
               earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None
               ) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
-    """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a
-    compile-only device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and
-    the lowered program's Triton calls by name
-    (`triton_kernels`), or None, `record` holding why: the error, or the shared bytes of a block XLA
-    refused. `record['modules']` holds each Mosaic GPU kernel's module (its kernel hash) by its name and
-    launch, and `record['certified']` each one certification compiled alone in the process
-    (`report.certifications`). Given a `directory`, its Mosaic GPU kernels' evidence too (`_dumped`):
-    `record['estimates']` each one's resource estimate Pallas prints as it lowers, `record['binaries']` each
-    one's binary (`_executable_binaries`: decoded, or supplied directly by a `_Rebuilt` `judge` when it
-    rebuilds every kernel in the executable so discarded host disassembly is skipped), and in `directory` the
-    PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each. `record['lowered']` is its lowering's
-    digest; where an `earlier` run lowered the same program (by that digest), nothing is compiled: that run's
-    compile is this one's (`record['same']`, its name)."""
+    """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a compile-only
+    device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and the lowered
+    program's Triton calls by name (`triton_kernels`), or None, `record` holding why: the error, or the shared
+    bytes of a block XLA refused. Given a `directory` it returns None whether or not it compiled: its evidence
+    is `record['binaries']`, its failure `record`'s error or shared bytes. `record['modules']` holds each
+    Mosaic GPU kernel's module (its kernel hash) by its name and launch, and `record['certified']` each one
+    certification compiled alone in the process (`report.certifications`). Given a `directory`, its Mosaic GPU
+    kernels' evidence too (`_dumped`): `record['estimates']` each one's resource estimate Pallas prints as it
+    lowers, `record['binaries']` each one's binary (`_executable_binaries`: decoded, or supplied directly by a
+    `_Rebuilt` `judge` when it rebuilds every kernel in the executable so discarded host disassembly is
+    skipped), and in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each.
+    `record['lowered']` is its lowering's digest; where an `earlier` run lowered the same program (by that
+    digest), nothing is compiled: that run's compile is this one's (`record['same']`, its name)."""
     fn, args = case.call()
     expected = getattr(case, "expected", None)
     # Each launch's derived config is certified as it traces, as a start on the GPU certifies it
