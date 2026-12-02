@@ -2132,11 +2132,11 @@ def cotangent_parts(cotangents: jax.Array, dtype, *, accurate: bool) -> Parts:
     reference differentiates (its score cotangents are fp32), so a key's or a query's gradient whose
     cotangents cancel across the other axis loses no more than the reference's fp32 product does, where one
     16-bit product loses every bit the cancellation exposes (bf16 small weights on large values: dK's worst
-    row 3700x the reference's). A bf16 operand takes three bf16 products, the cotangents split exactly into
-    three bf16 parts (each what the parts before it lost, rounded), 24 bits in all, with no scaling: bf16
-    holds fp32's range, so no part leaves it (measured on the H100: 28% over one product, where a scaled
-    bf16-and-fp16 pair cost 3x). An fp16 one takes two fp16 products at power-of-two scales that keep each
-    part in its range: the cotangents' largest at 2^14, and what their rounding lost likewise, 21 bits."""
+    row 3700x the reference's). A bf16 operand takes three bf16 products, the cotangents split into three bf16
+    parts (each what the parts before it lost, rounded), a value's 24 bits from 2^-103 up (the rest kept by
+    `product.kept_summed`), no scaling (measured on the H100: 28% over one product, where a scaled bf16 and
+    fp16 pair cost 3x). An fp16 one takes two fp16 products at power-of-two scales that keep each part in its
+    range: the cotangents' largest at 2^14, and what their rounding lost likewise, 21 bits."""
     return tuple(formed_parts(cotangents, dtype, accurate=accurate))
 
 
@@ -2167,7 +2167,7 @@ def cotangent_product(cotangents: jax.Array, operand: jax.Array,
     mainloop's `dot` (dQ's `dS K`, `a @ b`; dK's `dSᵀ Q`, `aᵀ @ b`), fp32: its parts' products, each taken
     back by its power of two, summed in order, and what bf16's parts lose (`product.kept_summed`)."""
     parts = cotangent_parts(cotangents, operand.dtype, accurate=accurate)
-    return product.kept_summed(cotangents, parts, lambda each: summed_products(each, operand, dot))
+    return product.kept_summed(cotangents, parts, operand, functools.partial(summed_products, dot=dot))
 
 
 def summed_products(parts: Parts, operand: jax.Array,
