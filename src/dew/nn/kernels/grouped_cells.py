@@ -161,6 +161,11 @@ class Timing(NamedTuple):
     epilogued: bool = False
 
 
+PARITY = 1.05
+"""The measured ratio to a reference within which a route is at parity with it (owner, 2026-12-02, bible §6:
+"5% plus or minus is okay and not a reason to hold off something"): only a loss past it keeps a route off."""
+
+
 class Scoreboard(NamedTuple):
     """One receipt's dense products on one GPU `generation` at `rows` tokens, the template against XLA's dot
     (cuBLAS/cuBLASLt, compiled and autotuned on the GPU), each product's routes' rounds and their compiled
@@ -183,10 +188,11 @@ class Scoreboard(NamedTuple):
         return math.exp(sum(map(math.log, ratios)) / len(ratios))
 
     def at_parity(self, made: Made, projection: str) -> bool:
-        """Whether the template's rounds at `projection` making `made` lie at or under XLA's (none of them
-        past every one of XLA's) and its program's temporaries no more than XLA's."""
+        """Whether the template at `projection` making `made` is at parity with XLA's dot: its median within
+        `PARITY` of XLA's, or its rounds overlapping XLA's (none past every one of XLA's), and its program's
+        temporaries no more than XLA's."""
         template, reference, (held, theirs) = self.times[made][projection]
-        return template[0] <= reference[2] and held <= theirs
+        return (template[1] <= PARITY * reference[1] or template[0] <= reference[2]) and held <= theirs
 
     def winner(self, made: Made) -> str:
         """The route a kind making `made` takes: `TEMPLATE` where every product it timed is at parity
@@ -457,7 +463,7 @@ def timings() -> tuple[Timing, ...]:
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
             *(Timing('v5e', made, matrix, Timed(frozenset(ratios), 8192, 8192, stored=STORED[made]),
-                     TEMPLATE if ratio <= 1 else REFERENCE,
+                     TEMPLATE if ratio <= PARITY else REFERENCE,
                      f"{M_10152_V5E}: the template {ratio:.3f}x XLA's dot")
               for made, ratios in V5E_TIMED.items() for matrix, ratio in ratios.items()),
             *(Timing(generation, made, matrix, timed, TEMPLATE, evidence, formed=True)
@@ -528,7 +534,7 @@ B200_GRID = ("the B200 grid (base/kernels 5ac163abbec, medians of 5 rounds' same
 
 FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
     ('sm90', Made.FORWARD, (2560, 9216)): (TEMPLATE, f"{M_EM_36}: the template 0.866x XLA's dot"),
-    ('sm90', Made.FORWARD, (9216, 2560)): (REFERENCE, f"{M_EM_36}: the template 1.01x XLA's dot"),
+    ('sm90', Made.FORWARD, (9216, 2560)): (TEMPLATE, f"{M_EM_36}: the template 1.01x XLA's dot"),
     ('sm90', Made.FORWARD, (2560, 1024)): (TEMPLATE, f"{M_EM_36}: the template 0.96x XLA's dot"),
     ('sm90', Made.FORWARD, (2560, 64)): (REFERENCE, f"{M_EM_36}: the template 1.294x XLA's dot"),
     ('sm90', Made.INPUT_GRADIENT, (2560, 9216)): (TEMPLATE, f"{M_EM_36}: the template 0.943x XLA's dot"),
@@ -536,7 +542,7 @@ FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
     ('sm90', Made.INPUT_GRADIENT, (2560, 1024)): (TEMPLATE, f"{M_EM_36}: the template 0.949x XLA's dot"),
     ('sm90', Made.INPUT_GRADIENT, (2560, 64)): (TEMPLATE, f"{M_EM_36}: the template 0.93x XLA's dot"),
     ('sm90', Made.KERNEL_GRADIENT, (2560, 9216)): (
-        REFERENCE, f"{M_EM_52}: the template 1.042x XLA's dot (1.559 against 1.496 ms)"),
+        TEMPLATE, f"{M_EM_52}: the template 1.042x XLA's dot (1.559 against 1.496 ms)"),
     ('sm90', Made.KERNEL_GRADIENT, (9216, 2560)): (
         TEMPLATE, f"{M_EM_52}: the template 0.755x XLA's dot (1.493 against 1.977 ms)"),
     ('sm90', Made.KERNEL_GRADIENT, (2560, 1024)): (
@@ -545,7 +551,7 @@ FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
         TEMPLATE, f"{M_EM_52}: the template 0.39x XLA's dot (0.053 against 0.136 ms)"),
     ('sm100', Made.FORWARD, (2560, 64)): (
         REFERENCE, f"{B200_GRID}: the template 1.216x XLA's dot (em35d 1.225x)"),
-    ('sm100', Made.INPUT_GRADIENT, (2560, 9216)): (REFERENCE, f"{EM35D}: the template 1.009x XLA's dot"),
+    ('sm100', Made.INPUT_GRADIENT, (2560, 9216)): (TEMPLATE, f"{EM35D}: the template 1.009x XLA's dot"),
     ('sm100', Made.KERNEL_GRADIENT, (2560, 9216)): (
         REFERENCE, f"{B200_GRID}: the template 1.355x XLA's dot (em35d 1.303x)"),
     ('sm100', Made.KERNEL_GRADIENT, (2560, 1024)): (
