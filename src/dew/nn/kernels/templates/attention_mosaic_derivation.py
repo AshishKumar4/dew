@@ -11,7 +11,8 @@ import tokamax
 
 from dew._code import op_provenance
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import cost, mosaic, report, resources, swizzling
+from dew.nn.kernels.templates import band, cost, mosaic, report, resources, swizzling
+from dew.nn.kernels.templates.attention import Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
     Tiles,
@@ -26,6 +27,46 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 
 WARPGROUP_WARPS = 4
 """The warps of a consumer role, a warpgroup's."""
+
+
+def _pages_hold(page: int, tile: int, family: mosaic.Family) -> bool:
+    """Whether a paged call's key tiles of `tile` keys lie in its pages of `page`: whole tiles a page, each
+    read where it lies (`attention_mosaic_forward._paged_views`), or whole pages a tile, any page, its rows
+    gathered through the table where `family` gathers rows (`attention_mosaic_forward.paged_reads`)."""
+    return page % tile == 0 or (tile % page == 0 and family.gathers_rows)
+
+
+def _keys(ba: tokamax.BoundArguments) -> int:
+    """A call's keys, from its arrays: its key rows, or a paged call's table's slots, its pages a row times
+    its pools' page (`forward`'s `table`)."""
+    page = _page(ba)
+    return ba.arguments["key"].shape[1] if page is None else ba.arguments["table"].shape[1] * page
+
+
+def _computed(ba: tokamax.BoundArguments):
+    """The dtype a call's values are read in: the query's where they are quantized codes (their `scales`
+    given, `_codes_of`), their own otherwise."""
+    query, value = ba.arguments["query"], ba.arguments["value"]
+    return query.dtype if ba.arguments.get("scales") is not None else value.dtype
+
+
+def _page(ba: tokamax.BoundArguments) -> int | None:
+    """A paged call's keys a page, its pools' own (`forward`'s `table`); None for a call of rows of keys."""
+    return None if ba.arguments.get("table") is None else ba.arguments["key"].shape[2]
+
+
+def _band_held(kinds: tuple[Kind, ...], config: Tiles | BackwardTiles) -> bool:
+    """Whether every tile `config`'s launches read a band side of (`Kind.BAND`) lies within one of its
+    origins' groups and wholly within its band or wholly past it: a program's query rows (its consumers')
+    dividing `band.BAND_GROUP`, a tile's origin one scalar (`attention_mosaic_program._param`), and each key
+    tile dividing `band.BAND_ALIGN` (`band.band_column`: a 192-key tile from key 192 straddles an origin of
+    256, and read as past the band dropped keys 256 to 383's biases, head review), the forward's, the dQ
+    launch's and the dK/dV launch's own (`BackwardTiles.dkv`)."""
+    if Kind.BAND not in kinds:
+        return True
+    tiles = (config, config.dkv) if isinstance(config, BackwardTiles) else (config,)
+    return all(band.BAND_GROUP % (tile.consumers * tile.block_q) == 0 and band.BAND_GROUP % tile.block_q == 0
+               and band.BAND_ALIGN % tile.block_k == 0 for tile in tiles)
 
 
 def _column_blocks_of(family: mosaic.Family, dtype, value_width: int) -> list[int | None]:
