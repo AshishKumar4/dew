@@ -1880,11 +1880,15 @@ class PhasedStream(Cursored):
             # The ends the saved run reached, and none past them, which this run reaches as it reads.
             for index in range(len(self._ends)):
                 self._resolve(index, saved.completed[index][1] if index < len(saved.completed) else None)
+        # A phase the run ended the one before at and read nothing of yet (a token schedule's, saved at the
+        # step whose commit opened it) opens as this run writes it: its order's saved start binds nothing a
+        # resume holds the run to, the phases before it everything.
+        unread = bool(saved.completed) and saved.records == saved.completed[-1][1] and not saved.origin
         if saved.plan is not None:
             plans = saved.plan.get("phases") if "phases" in saved.plan else [saved.plan]
             if not isinstance(plans, list) or len(plans) != len(saved.completed) + 1:
                 raise ValueError("saved phase plans do not cover the completed and current phases")
-            for index, plan in enumerate(plans):
+            for index, plan in enumerate(plans[:len(saved.completed)] if unread else plans):
                 if index >= len(self._open) or (plan is not None and not isinstance(plan, Mapping)):
                     raise _position.PlanChanged(("phases",), "a saved phase is not part of this run")
                 end = saved.completed[index][1] if index < len(saved.completed) else saved.records
@@ -1907,7 +1911,8 @@ class PhasedStream(Cursored):
                     f"run has read cannot change under it"
                 )
         phase = len(saved.completed)
-        if phase >= len(self._open) or (planless and not same_order(saved.order, self._stream(phase).order)):
+        if phase >= len(self._open) or (planless and not unread
+                                        and not same_order(saved.order, self._stream(phase).order)):
             raise _position.PlanChanged(
                 (f"phases.{phase}",),
                 f"the saved position is {saved.records} records into phase {phase}, "
@@ -2277,11 +2282,16 @@ class StepPhases(Forwarding):
             if isinstance(closing, Closeable):
                 closing.close()
             self._current, self._source = None, None
-        stream = self._stream(phase, carry=False)
+        # A phase the run ended the one before at and read nothing of yet (a token schedule's, saved at the
+        # step whose commit opened it) opens as this run writes it, the corpora it carries carried into it:
+        # its reader's saved start binds nothing a resume holds the run to, the phases before it everything.
+        unread = bool(phase) and steps == self._ends[phase - 1]
+        stream = self._stream(phase, carry=unread)
         if not isinstance(stream, Checkpointable):
             raise TypeError(f"phase {phase}'s stream keeps no position")
-        encoded = boolean(saved["encoded"], "the saved position's encoding")
-        stream.set_state(own if encoded else json.loads(own))
+        if not unread:
+            encoded = boolean(saved["encoded"], "the saved position's encoding")
+            stream.set_state(own if encoded else json.loads(own))
         self._steps = steps
 
     def _held_ends(self, ends: list[int], steps: int, tokens: list[int]) -> list[int | None]:

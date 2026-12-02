@@ -34,6 +34,7 @@ from flax import linen as nn
 from process_support import serve_mode, worker_parser
 from test_chain_compile import Tokens
 
+from dew import _position
 from dew._position import STEP_PHASES
 from dew.data import Loading, Memory, Phase, Steps, Tokens as Committed, mix, phases
 from dew.data.compile import compile
@@ -201,24 +202,24 @@ def without_a(batch):
     return {name: value for name, value in batch.items() if name != "a"}
 
 
-def token_chains(last: int = 3):
+def token_chains(last: int = 3, between: int = 5):
     """Three phases' chains, each a mix of one shared corpus and one of its own batched by 128 tokens (eight
     rows): the first shuffling its draws after its mix and scaling `x` by `a` on the device, the second and
-    the third, whose batches hold no `a`, shifting its last two positions by `b`, one step object, the third
-    mixing the `last`th corpus; their host steps fix no field (`handed`)."""
-    shared, last = corpus(1, 96), ShiftedLast()
+    the third, whose batches hold no `a`, shifting its last two positions by `b`, one step object, the second
+    mixing the `between`th corpus, the third the `last`th; their host steps fix no field (`handed`)."""
+    shared, shifted = corpus(1, 96), ShiftedLast()
     first = mix([shared, corpus(2, 48, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
-    middle = mix([shared, corpus(5, 48, endless=True)], weights=(0.5, 0.5))
+    middle = mix([shared, corpus(between, 48, endless=True)], weights=(0.5, 0.5))
     final = mix([shared, corpus(last, 48, endless=True)], weights=(0.25, 0.75))
     return (first.batch(tokens=128).map(handed).map(Scaled()),
-            middle.batch(tokens=128).map(without_a).map(last),
-            final.batch(tokens=128).map(without_a).map(last))
+            middle.batch(tokens=128).map(without_a).map(shifted),
+            final.batch(tokens=128).map(without_a).map(shifted))
 
 
-def token_phases(first: int, second: int, last: int = 3):
-    """`token_chains` on the committed-token clock, the first ending at `first` committed tokens, the second
-    at `second`, the third, mixing the `last`th corpus, running on."""
-    chains = token_chains(last)
+def token_phases(first: int, second: int, last: int = 3, between: int = 5):
+    """`token_chains` (of `last` and `between`) on the committed-token clock, the first ending at `first`
+    committed tokens, the second at `second`, the third running on."""
+    chains = token_chains(last, between)
     return phases(Phase(chains[0], Committed(first)), Phase(chains[1], Committed(second)), Phase(chains[2]))
 
 
@@ -238,8 +239,8 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
                        accumulation=accumulation, checkpoints=Checkpoints(str(directory / name), keep=16),
                        advanced=TrainerAdvanced(data_resume=resume))
 
-    def data(first: int, second: int, last: int = 3):
-        return compile(token_phases(first, second, last), read="indexed", loading=READ)
+    def data(first: int, second: int, last: int = 3, between: int = 5):
+        return compile(token_phases(first, second, last, between), read="indexed", loading=READ)
 
     measured = RecordingTracker()
     reach = 2 * accumulation
@@ -279,9 +280,15 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     assert saved is not None
     report["moved"] = {"stop": stop, "ends": json.loads(saved)[STEP_PHASES]["ends"]}
     # Stopped at the step whose commit ended its first two phases, the third read nothing of, and resumed
-    # exactly by phases whose third mixes another corpus: its position is the step's batch's, the third's
-    # reader none of it, so the resume reads the new third.
+    # exactly: by phases whose third mixes another corpus, which reads the new third; by phases whose first
+    # ends at other tokens, or whose second, which read nothing, mixes another, both of which it refuses.
     trainer("swapped").fit(scheduled, steps=reach, log_every=100, checkpoint_every=accumulation)
+    report["refused"] = []
+    for changed in (data(end - 2, end), data(end - 1, end, between=7)):
+        try:
+            trainer("swapped", resume="exact").fit(changed, steps=reach + accumulation, log_every=100)
+        except _position.PlanChanged as refused:
+            report["refused"].append(list(refused.differs))
     swapped = trainer("swapped", resume="exact").fit(data(end - 1, end, last=6), steps=reach + accumulation,
                                                       log_every=100)
     report["swapped"] = [int(swapped.step), reach + accumulation]
