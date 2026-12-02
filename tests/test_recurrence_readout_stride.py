@@ -230,7 +230,8 @@ def test_off_grid_document_peels_its_last_real_write():
     v = jnp.zeros_like(k).at[0, :, 0, 0].set(jnp.array([0, big, -big, big], jnp.bfloat16))
     g = jnp.zeros(k.shape[:-1], jnp.float32)
     _, final = template.mosaic_rule(
-        jnp.zeros_like(k[:, 1::2]), k, v, g, jnp.ones_like(g), starts=jnp.array([[False, True, False, False]]),
+        jnp.zeros_like(k[:, 1::2]), k, v, g, jnp.ones_like(g),
+        starts=jnp.array([[False, True, False, False]]),
         max_segments=1, tiles=mainloop.Tiles(block_v=32, stages=1, chunk=64), readout_stride=2,
         delta=False, scale=1.)
     np.testing.assert_array_equal(final[0, 0, 0, 0], big)

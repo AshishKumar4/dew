@@ -176,9 +176,10 @@ def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
         return kept_backward(q, k, v, g, beta, h0, reader, dfinal if first else jnp.zeros_like(dfinal),
                              **{**options, 'scale': factor}, skip_do=skip_do, wide_grads=True)[0]
 
-    result = (pull(do, scale, True) if PLANNED.get() is not None else scaled_read(do, scale, factors, pull))
+    cotangents = (pull(do, scale, True) if PLANNED.get() is not None
+                  else scaled_read(do, scale, factors, pull))
     return tuple(x.astype(source.dtype) if x is not None and source is not None else x
-                 for x, source in zip(result, (q, k, v, g, beta, h0, options.get('skip'), None,
+                 for x, source in zip(cotangents, (q, k, v, g, beta, h0, options.get('skip'), None,
                                                options.get('reads')), strict=True))
 
 
@@ -219,8 +220,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed))
     call = run.call
     rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
-    laid_do = call.read_given.split(
-        run.read_laid(zero_padded(do.astype(run.dtype), 3, columns)).reshape(call.read_rows, -1))
+    laid_do = _laid_read(run, do)
     dht = zero_padded(zero_padded(dfinal.astype(jnp.float32), 2, width), 3, columns).reshape(-1, columns)
     if call.per_key:
         return _key_kept_backward(run, (q, k, v, g, beta), laid_do, dht, tiles, starts, reads)
@@ -269,9 +269,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
         if decayed and after_w is not None and decay_w is not None:
             after_w, decay_w = after_w.sum(0).reshape(heads, chunks, call.chunk), decay_w.sum(0)
     else:
-        skip_gradient = (laid_do if skip_do is None else call.given.split(
-            run.laid(zero_padded(skip_do, 3, columns)).reshape(rows, -1)))
-        dv, dbeta, dskip = _gate_back(run, call, dv2, gated, skip_gradient, skip)
+        skip_grad = laid_do if skip_do is None else _laid_read(run, skip_do)
+        dv, dbeta, dskip = _gate_back(run, call, dv2, gated, skip_grad, skip)
         dk_w, after_w, decay_w = None, 0.0, 0.0
     # Each token's decay's gradient from the launches' terms (`algebra.decay_gradient`, linear in them): the
     # query/key launch's ranges, `after` from each token to the chunk's end and `leaving` from its start to
@@ -304,6 +303,13 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     dreads = (None if d_reads is None or reads is None
               else keyed(headed(call.held.joined(d_reads), width)).astype(reads.dtype))
     return (*_tabled_gradients(run, grads, taken), dskip, _entered_gradient(run, taken), dreads), kept_
+
+
+def _laid_read(run, cotangent):
+    """A readout cotangent in the forward's compact tiled layout."""
+    call = run.call
+    padded = zero_padded(cotangent.astype(run.dtype), 3, call.value_width)
+    return call.read_given.split(run.read_laid(padded).reshape(call.read_rows, -1))
 
 
 def _taken_up(run, taken):
@@ -1359,11 +1365,9 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                         _scores_summed, call, issue, ds, tile("keys", given, None)(0),
                         tile("queries", read_given, None)(0), sums=sums, landing=landing,
                         held_sums=block_sums, scored=scored))
-                if (after is not None and leaving is not None
-                        and after_ref is not None and leaving_ref is not None):
-                    after_row = after_ref.at[split * key_blocks + c, h, read_span]
-                    plgpu.store(after_row, after, optimized=call.read_pair * after.dtype.itemsize >= 128)
-                    leaving_ref.at[split * key_blocks + c, h, span][...] = leaving
+                if after_ref is not None and leaving_ref is not None:
+                    _store_range(after_ref, leaving_ref, (split * key_blocks + c, h), read_span, span,
+                                 after, leaving)
                 if block_sums is not None:
                     _sums_stored(call, block_sums, sums, landing, index == group - 1)
             if memory_ref is not None:
@@ -1402,6 +1406,12 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                               else (None,) * 3)
     dw = None if not weights else weights[0] if splits == 1 else held.split(weights[0])
     return dq, dk, dw, after, leaving, memory
+
+
+def _store_range(after_ref, leaving_ref, at, read_span, span, after, leaving):
+    """Store both range derivatives; a compact read need not cover a whole GPU cache line."""
+    plgpu.store(after_ref.at[*at, read_span], after, optimized=after.size * after.dtype.itemsize >= 128)
+    leaving_ref.at[*at, span][...] = leaving
 
 
 def _scored_products(call: Call, slots, r: int) -> tuple:
@@ -1901,16 +1911,23 @@ def _keys_back(a, k, dw, dl, hi, lo, beta, taken, call: Call, reads=None):
             def stored(kind: str, index: int, grad) -> None:
                 stores[kind](kind, index, grad)
 
-            d_beta, after, pairs = algebra.keys_gradient(
-                stream_tile(slots, "lower", held), functools.partial(whole, "keys", given), 1,
-                functools.partial(whole, "w_grads", held), stream_tile(slots, "system", held), beta, gate,
-                low, held.dtype, Issuer(call, {"inverse_t": blocked, "keys_dlt": square}), emit=stored,
-                reads=functools.partial(whole, "reads", given) if reading else None, decayed=call.decayed)
-            dbeta_ref.at[c, h, span][...] = d_beta
-            if call.decayed:
-                assert after_ref is not None and decay_ref is not None
+            # Finish the system's pair reduction before forming the row gradients: no decay term
+            # or key gradient needs to stay in registers across the three-part triangle product.
+            system = stream_tile(slots, 'system', held)
+            key = stream_tile(slots, 'keys', given)
+            issue = Issuer(call, {"inverse_t": blocked, "keys_dlt": square})
+            if decay_ref is not None:
+                rows = stream_tile(slots, 'reads', given) if reading else key
+                pairs = algebra.key_decay_pairs(system, key, rows, beta, issue)
                 summed, columns = summed_issuer(tuple(summing), call)
                 decay_ref.at[c, h, span][...] = algebra.summed_pairs(pairs, summed, columns)
+            d_beta, after = algebra.keys_gradient(
+                stream_tile(slots, "lower", held), functools.partial(whole, "keys", given), 1,
+                functools.partial(whole, "w_grads", held), system, beta, gate, low, held.dtype, issue,
+                emit=stored,
+                reads=functools.partial(whole, "reads", given) if reading else None, decayed=call.decayed)
+            dbeta_ref.at[c, h, span][...] = d_beta
+            if after_ref is not None:
                 after_ref.at[c, h, span][...] = after
             return carry, accumulators
 

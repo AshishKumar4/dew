@@ -128,6 +128,29 @@ def test_before_read_scales_the_contraction_in_range(query_value, seed, cotangen
     np.testing.assert_array_equal(dh[0, 0, 0, 0], np.float32((query_value * scale) * cotangent))
 
 
+def test_read_before_preserves_tiny_components_beside_an_overflowing_dot():
+    """Two reader bands on the same row: each contraction and its transpose sees both components."""
+    q = jnp.zeros((1, 1, 1, 64), jnp.bfloat16).at[0, 0, 0, :2].set(
+        jnp.array([2.0 ** 65, 2.0 ** -125], jnp.bfloat16))
+    k = jnp.zeros_like(q)
+    state = jnp.diag(jnp.zeros(64, jnp.float32).at[:2].set(jnp.array([2.0 ** 64, 2.0 ** 125])))[None, None]
+    g = jnp.zeros((1, 1, 1), jnp.float32)
+    hooks = recurrence.Hooks(decay='scalar', reads='before', scale=0.375)
+
+    def forward(q, state):
+        return chunk_on('mosaic_gpu', hooks, Chunk(q, k, k, state=state, log_decay=g, beta=g))
+
+    (out, final), pull = jax.vjp(forward, q, state)
+    dy = jnp.zeros_like(out).at[0, 0, 0, :2].set(jnp.array([2.0 ** 64, 2.0 ** -125], jnp.bfloat16))
+    dq, dh = pull((dy, jnp.ones_like(final)))
+    q64 = np.asarray(q[0, 0, 0], np.float64)
+    dy64 = np.asarray(dy[0, 0, 0], np.float64)
+    h64 = np.asarray(state[0, 0], np.float64)
+    np.testing.assert_array_equal(out[0, 0, 0], (q64 * 0.375) @ h64)
+    np.testing.assert_array_equal(dq[0, 0, 0], h64 @ (dy64 * 0.375))
+    np.testing.assert_array_equal(dh[0, 0], (1. + np.outer(q64, dy64 * 0.375)).astype(np.float32))
+
+
 def test_read_before_does_not_hit_port_cell_on_sm100():
     """A `reads='before'` delta-rule call at a timed B200 port-cell geometry (`recurrence_chunk.PORT_CELLS`)
     bypasses the port receipt (`PortCase.cell`), never routes to `fla` even when `port_kernel` is called
