@@ -32,6 +32,11 @@ ENVIRONMENTS=2026-10-17T00:00:00Z
 # certifi resolves past RESOLVED to 2026.10.19, the first without the emSign root whose intermediates'
 # keys were compromised (constraints.txt holds that floor); nothing else moves.
 CERTIFI=2026-10-20T03:00:00Z
+# orbax-checkpoint resolves as it stood when 0.12.9 was published (PyPI, 2026-11-03T01:30:42Z), the first whose
+# save lets go of its source arrays once their host transfer is done, with the etils 1.15.0 it requires
+# (2026-11-02). 0.12.7's commit coroutine held the arrays until the write landed: a full device copy of a scanned
+# run's stacked weights and moments (row 12132). constraints.txt holds that floor; nothing else moves.
+ORBAX=2026-11-03T01:31:00Z
 # Every package Dew's package index (constraints.txt's extra indexes: the index, and a release under test's
 # staging of it) serves its own builds of, as their root pages list them (the fork's patch_stack.py writes
 # them: jax, qwix), takes no date: the index's static pages give no upload times, which a date would need.
@@ -67,6 +72,7 @@ resolve() {
     --exclude-newer-package "certifi=$CERTIFI" -P certifi --emit-index-url \
     -P fasttext-numpy2-wheel \
     $(dated "$JAXLIB" jaxlib jax-cuda12-plugin jax-cuda12-pjrt jax-cuda13-plugin jax-cuda13-pjrt libtpu ml-dtypes) \
+    $(dated "$ORBAX" orbax-checkpoint etils) \
     $(for package in openenv daytona daytona-api-client daytona-api-client-async daytona-toolbox-api-client \
         daytona-toolbox-api-client-async daytona-analytics-api-client daytona-analytics-api-client-async; do
       echo --exclude-newer-package "$package=$ENVIRONMENTS"; done) \

@@ -884,9 +884,9 @@ einshape==1.0 \
     # via
     #   -c locks/cpu.txt
     #   tokamax
-etils==1.14.0 \
-    --hash=sha256:8136e7f4c4173cd0af0ca5481c4475152f0b8686192951eefa60ee8711e1ede4 \
-    --hash=sha256:b5df7341f54dbe1405a4450b2741207b4a8c279780402b45f87202b94dfc52b4
+etils==1.15.0 \
+    --hash=sha256:7a7e242b299813f454d3c2910b8428fd5758ef3c6df58af4808fd0a511f0a032 \
+    --hash=sha256:b9e7f3d7ab980c564245cd54e2b928e6abcb0521d6042ad3fdb13eea725309f0
     # via
     #   -c locks/cpu.txt
     #   array-record
@@ -1085,6 +1085,7 @@ gcsfs==2026.8.1 \
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
+    #   etils
     #   xprof
 google-api-core==2.42.0 \
     --hash=sha256:82cf5daa2ef1b456d4e29ff1de1a5c2995c7be3ccf4fc608184326e03390c1ee \
@@ -2240,10 +2241,11 @@ optax==0.2.8 \
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
     #   flax
-orbax-checkpoint==0.12.7 \
-    --hash=sha256:96b352c3d017bf268a05977ea7677ce5af1faa728a99204ea3dc8157c6ce575a \
-    --hash=sha256:ed62a3efcdbce9639a6f6ecbefc050ced035f6fb90e578033deffd492983da92
+orbax-checkpoint==0.12.9 \
+    --hash=sha256:96acaecc0a4c1fb8b187ff3fcceb894d0fd6bbec8134a625bfc5dd4a585970a0 \
+    --hash=sha256:be2359210cd1d6582ff2b0ed2c261fcd7cce790ee23f9efe2d235a3c2abbc58f
     # via
+    #   -c constraints.txt
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
     #   flax

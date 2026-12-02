@@ -211,6 +211,17 @@ The `ci` extra is the test suite's environment, every package a test file import
 
 ## Bumping JAX
 
+Before accepting a new pin, install its CUDA 13 lock in a fresh Linux environment from the checkout
+(`sh tools/install_environment.sh cuda13`). On a host with no GPU allocated, run:
+
+```bash
+JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES='' PYTHONPATH=src:tests:tools python tests/qualify_cuda13_ptxas.py
+```
+
+This compiles a B200 gathered input gradient with the installed plugin, then independently assembles
+the fresh PTX for the same launch. Missing register or spill evidence, or disagreement between the two
+assemblies, fails the qualification.
+
 CI runs on CPUs. Two diagnostics read a new JAX release on a GPU when you want them, Colab's among them:
 
 - `tests/test_gpu_recurrence.py`'s cell "a gated delta net decodes on its step kernel" and `tests/test_decode_attention.py::test_the_decode_kernel_reads_each_row_to_its_length_at_every_config`: the gated delta net's and the decode attention's kernels are on the Pallas Triton backend JAX 0.11 deprecates, and each one's `fits` is its off switch;
