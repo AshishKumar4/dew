@@ -72,21 +72,22 @@ def largest_binade(value: jax.Array, axis: int = -1) -> jax.Array:
 
 
 def binade_parts(value: jax.Array, axis: int = -1) -> tuple[tuple[jax.Array, jax.Array], ...]:
-    """`value` as two parts along `axis`, each over its own largest binade (`largest_binade`, exact) with
-    that binade, whose sum, each set back (`precision.power2`), is `value`: the first its entries within the
-    normal range beneath its largest, the second what the first flushed, at its own scale. So a map linear in
-    `value` takes each part at its significands' scale and a small entry beside a large one keeps its share
-    (`2^-30` beside `2^127`, row 13232). An entry more than twice the format's normal range beneath the
-    largest flushes; a non-finite value is its first part whole, its second zero."""
+    """`value` as two parts along `axis`, each entry wholly in one by its own binade (`_binade`) and each part
+    over its own largest binade (`largest_binade`) with that binade, whose sum, each set back
+    (`precision.power2`), is `value`: the first the entries within the normal range beneath the largest, the
+    second the rest, so every entry a part holds normalizes exactly. A map linear in `value` takes each part
+    at its significands' scale and a small entry beside a large one keeps its share (`2^-30` beside `2^127`,
+    row 13232). An entry beneath the second part's normal range flushes; a non-finite entry's row is its first
+    part whole."""
     from .precision import power2
 
     parts = []
     rest = value
     for _ in range(2):
         exponent = largest_binade(rest, axis)
-        part = power2(rest, -exponent)
-        parts.append((part, exponent))
-        rest = jnp.where(jnp.isfinite(rest), rest - power2(part, exponent), 0)
+        held = _binade(rest) >= exponent + jnp.finfo(rest.dtype).minexp
+        parts.append((power2(jnp.where(held, rest, 0), -exponent), exponent))
+        rest = jnp.where(held, 0, rest)
     return tuple(parts)
 
 
