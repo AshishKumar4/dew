@@ -1516,10 +1516,14 @@ class LaterPlans:
         """The thread planning the later of `trainer`'s run's `phases` data phases whose steps are other
         than the step of `batch`, its first as its loop read it, whose key is `key`, over the shapes of
         `state`, the state its first step returned; None where it plans none, as for a run whose phases
-        differ in neither pass count nor device steps."""
+        differ in neither pass count nor device steps. A read of one batch whose records mark their own
+        phase (`dew.batch.PHASE`) states none of its loader's: its phases are those its pass counts or device
+        steps name (`PhasePasses`)."""
         from dew.batch import PHASE
         from dew.distributed.batches import batch_signature, split_fields
 
+        passes = trainer.phase_passes
+        phases = max(phases, len(passes.counts), len(passes.devices))
         first = int(batch[PHASE].index)
         if (not trainer.phase_passes.phased or first + 1 >= phases or jax.process_count() > 1
                 or trainer.host_master or trainer.rollout is not None or trainer.tune_kernels or pgle_runs()
