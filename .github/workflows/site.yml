@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       run_cells:
-        description: "A deployed landing page whose live cells to run, such as https://preview.dewml.dev"
+        description: "A deployed landing page whose live cells to run, such as https://dewml.dev"
         required: false
         default: ""
 
