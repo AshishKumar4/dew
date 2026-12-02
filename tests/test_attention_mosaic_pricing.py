@@ -256,7 +256,8 @@ def test_a_split_plans_the_query_grid_shared_with_its_rewalk():
 
     config = attention_mosaic.Tiles(64, 64, 2, 3, family=WGMMA, relaunch_k=64, relaunch_consumers=2)
     grids = _forward_grids(config, 129, 256, splits=2, residuals=template.Kept.OUTPUT)
-    rows = jax.ShapeDtypeStruct((1, 129, 2, 64), jnp.float16)
+    # The launch's rows as it walks them: a row's query heads each (4), 129 queries.
+    rows = jax.ShapeDtypeStruct((1, 129, 4, 64), jnp.float16)
     assert grids["main"] == 2 * attention_decode.launch_programs(rows, config), grids
 
 
