@@ -164,6 +164,19 @@ def xla_flag(name: str) -> str | None:
     return _flag(os.environ.get('XLA_FLAGS', ''), name)
 
 
+def run_flag(name: str) -> str | None:
+    """The value the run itself names for `--<name>` in XLA_FLAGS (`xla_flag`), None where it names none or
+    holds the setting `keep_roundings` appended there (`APPLIED`, inherited by a process `import dew`
+    started): an option a program's compiler options may take over
+    (`dew.nn.kernels.options.compiler_options`), where a flag the run named wins, though it is Dew's own
+    value."""
+    value = xla_flag(name)
+    policy = _POLICY.get(name)
+    applied = (name in os.environ.get(APPLIED, "").split() and policy is not None
+               and _flag(policy, name) == value)
+    return None if value is None or applied else value
+
+
 def _flag(flags: str, name: str) -> str | None:
     """The value `--<name>` carries in `flags`, as `xla_flag` reads it: as XLA does (`dew._xla_flags`), a
     quoted value naming another flag no flag of its own."""
@@ -171,13 +184,12 @@ def _flag(flags: str, name: str) -> str | None:
 
 
 def keep_roundings() -> None:
-    """Keep declared narrow-dtype roundings unless the caller names XLA's policy.
+    """Keep declared narrow-dtype roundings, and XLA:CPU's own dot products, unless the caller names
+    XLA's policy for either (`_POLICY`, each setting's reason beside it).
 
-    Fusion must not normalize an unrounded FP32 value where the program
-    produces a BF16 sum. `import dew` applies it before anything it imports
-    loads jaxlib, before which XLA parses no flag (`flags_hold`). In an
-    already-used notebook, restart with
-    `XLA_FLAGS=--xla_allow_excess_precision=false` set before importing JAX.
+    `import dew` applies both before anything it imports loads jaxlib, before
+    which XLA parses no flag (`flags_hold`). In an already-used notebook,
+    restart with `XLA_FLAGS` naming both set before importing JAX.
     """
     global _late_policy_warned
     if backend_open():
@@ -185,10 +197,28 @@ def keep_roundings() -> None:
             _late_policy_warned = True
             _log.warning(
                 "Dew was imported after the JAX backend opened; its numerical policy cannot take effect. "
-                "Restart with XLA_FLAGS=--xla_allow_excess_precision=false set before importing JAX.")
+                "Restart with XLA_FLAGS='%s' set before importing JAX.", " ".join(_POLICY.values()))
         return
-    if xla_flag("xla_allow_excess_precision") is None:
-        apply_xla_flags("--xla_allow_excess_precision=false")
+    for name, setting in _POLICY.items():
+        if xla_flag(name) is None:
+            apply_xla_flags(setting)
+            os.environ[APPLIED] = " ".join(sorted({*os.environ.get(APPLIED, "").split(), name}))
+
+
+# Dew's two departures from XLA's defaults on every platform, each applied by `keep_roundings` only where
+# the run names no value of its own. Fusion must not normalize an unrounded fp32 value where the program
+# produces a bf16 sum. XLA:CPU's YNNPACK route for a single dot (`individual_dot`, which JAX 0.12.1's XLA
+# widened to matrix-vector products) sums 1.79x further from float64 than an fp32 reference does (MDLM's
+# head gradient, train 1533) where XLA's own dot holds Dew's accuracy: that route is out, every other
+# YNNPACK fusion kept.
+_POLICY = {
+    "xla_allow_excess_precision": "--xla_allow_excess_precision=false",
+    "xla_cpu_experimental_ynn_fusion_type": "--xla_cpu_experimental_ynn_fusion_type=-individual_dot",
+}
+APPLIED = "DEW_XLA_POLICY_APPLIED"
+"""The names of the `_POLICY` flags `keep_roundings` appended to XLA_FLAGS itself, in the environment its
+process's children inherit with them: which of XLA_FLAGS' settings are Dew's defaults (`run_flag`), and which
+the run named, a caller's though it names Dew's value."""
 
 
 def backend_open() -> bool:
@@ -279,6 +309,12 @@ def multi_gpu_ungraphed(env: Mapping[str, str],
     return gpus is not None and len(gpus) > 1
 
 
+def backend_option(name: str) -> str | None:
+    """The value XLA's backend option `name` takes in this process's XLA_FLAGS
+    (`_xla_flags.backend_option`)."""
+    return _xla_flags.backend_option(os.environ.get("XLA_FLAGS", ""), name)
+
+
 def divide_exactly() -> None:
     """Have the GPU divide fp32 to the nearest float, unless the run named
     XLA's backend options.
@@ -293,8 +329,12 @@ def divide_exactly() -> None:
     source, each within the float64 rule with division rounded. XLA reads
     the option from `xla_backend_extra_options` when it compiles, so
     `import dew` sets it before the first computation, as it does
-    `keep_roundings`."""
-    _gpu_default("xla_backend_extra_options", "--xla_backend_extra_options=-nvptx-prec-divf32=2")
+    `keep_roundings`, unless the run names the option itself (XLA merges every
+    `--xla_backend_extra_options` into one map, so another option of it the run
+    names leaves it to Dew)."""
+    if (not backend_open() and cuda_plugin() and not opens_tpu()
+            and backend_option("-nvptx-prec-divf32") is None):
+        apply_xla_flags("--xla_backend_extra_options=-nvptx-prec-divf32=2")
 
 
 FRACTIONS = ("XLA_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_MEM_FRACTION")

@@ -35,6 +35,7 @@ from dew.nn.kernels.templates import (
     mosaic,
     outputs,
     persistent,
+    product,
     report,
     resources,
     rings,
@@ -458,7 +459,7 @@ def _row_copied(source, table, slot, swizzle: int, interpret: bool) -> None:
         lax.fori_loop(0, slot.shape[0], copied, None)
         return
     transforms = swizzling.swizzle_transforms(source.dtype, swizzle)
-    refs = (plgpu.RefType(), plgpu.RefType(), plgpu.RefType(transforms))
+    refs = (mosaic.READ, mosaic.READ, plgpu.RefType(transforms))
     plgpu.inline_mgpu(arg_types=refs)(gathered_rows.RowCopies(swizzle))(source, table, slot)
 
 
@@ -847,8 +848,9 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
             # depths are its own, its accumulator's the same.
             return self.for_dtype(lhs.dtype).products(acc, lhs, rhs)
         if interpret:
-            # mma has no rule on a CPU: its sum, in fp32, its rows past a bound kept as `_mma` keeps them.
-            summed = acc + jnp.dot(lhs[...], rhs[...], preferred_element_type=jnp.float32)
+            # mma has no rule on a CPU: its instructions' sum (`product.stepped_sum`), its rows past a bound
+            # kept as `_mma` keeps them.
+            summed = product.stepped_sum(lhs[...], rhs[...], acc)
             if self.row_bound is None or self.dtype == jnp.float32:
                 return summed
             starts = lax.broadcasted_iota(jnp.int32, summed.shape, 0) // self.rows * self.rows

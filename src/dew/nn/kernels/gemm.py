@@ -1705,10 +1705,10 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
         return finish(twice_scaled(acc, *wide[:2]), *held, *wide[2:])
 
     side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
-    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=scaled,
-                         sides=(*tiles, *vectors), side_axes=side_axes,
-                         dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
-                         dense=dense)
+    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, side_axes=side_axes,
+                         epilogue=ColumnLocal(scaled) if column_local(finish) else scaled,  # scaled entrywise
+                         sides=(*tiles, *vectors), out_forms=out_forms, dense=dense,
+                         dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes))
 
 
 def nvfp4_quantized_product(lhs: jax.Array, matrix: NvFp4, *, out_dtype,

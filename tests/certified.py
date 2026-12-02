@@ -1926,6 +1926,11 @@ def _probes(primitive, fmt: Format) -> list[np.ndarray]:
         value[2 * quarter:3 * quarter] = rng.uniform(-0.5, 1, quarter) * 2.0 ** rng.integers(0, 4, quarter)
         value[3 * quarter:] = np.abs(scaled(0, 127))[:PROBES - 3 * quarter]
         value[0] = 0.0
+        if primitive is jax.lax.log1p_p:
+            # XLA:CPU's float32 log1p from jaxlib 0.12.1 a step past faithful across (0.4164, 0.4166) (at
+            # 0.41653404, 0.3482131 against 0.34821308...: `log(1 + x)`'s rewritten right side, check 2, train
+            # 1533), where these draws found none, which the probes grew by (0x3ed533f7, one of them).
+            value[1] = np.float32(np.uint32(0x3ED533F7).view(np.float32))
         drawn = [value]
     elif primitive is jax.lax.rsqrt_p:
         value = np.abs(scaled(-149, 127))

@@ -196,14 +196,14 @@ def test_a_process_whose_xla_refuses_the_ynn_options_moves_no_site_onto_the_fusi
 
 @pytest.mark.skipif(jax.default_backend() != "cpu", reason="WITHOUT_YNN is XLA:CPU's")
 def test_without_ynn_takes_a_callers_compiler_options_over_its_own():
-    """A caller who asks for YNNPACK's dot fusion gets the dot the default XLA:CPU computes, bit for
-    bit."""
+    """A caller who asks for YNNPACK's dot fusion gets the dot that fusion computes, bit for bit, whatever
+    route the process's own flags name (`import dew` takes YNNPACK's single-dot route out)."""
     from reference_error import without_ynn
     from ynn_programs import w, x
 
     dot_fusion = {"xla_cpu_experimental_ynn_fusion_type": "LIBRARY_FUSION_TYPE_DOT"}
     np.testing.assert_array_equal(without_ynn(jnp.dot, compiler_options=dot_fusion)(x, w),
-                                  jax.jit(jnp.dot)(x, w))
+                                  jax.jit(jnp.dot, compiler_options=dot_fusion)(x, w))
 
 
 def test_over_jax_inputs_an_arm_runs_only_compiled_and_a_numpy_one_is_refused_there():
@@ -684,10 +684,11 @@ def test_a_float64_truth_runs_as_one_compiled_program():
 @pytest.mark.usefixtures("switched")
 def test_an_arm_of_dew_programs_compiles_them_as_the_gate_compiles_its_other_arm(monkeypatch):
     """Beside another Dew arm, an arm of Dew's own programs (`dew_programs`) runs with Dew's compile
-    seam holding WITHOUT_YNN open (`compiled_with`), so a program it compiles through the seam
-    (`dew.nn.kernels.options.program`) carries the option, and beside an arm `as_given` it runs as it
-    is; the seam adds nothing once the arm returns, and a run's own XLA flag for an option wins."""
-    from arm_forms import WITHOUT_YNN, _arms
+    seam holding the gate's switch open (`switched_off`, `compiled_with`), so a program it compiles
+    through the seam (`dew.nn.kernels.options.program`) carries its options, and beside an arm `as_given`
+    it runs as it is; the seam adds nothing once the arm returns, and a run's own XLA flag for an option
+    wins."""
+    from arm_forms import _arms, switched_off
     from reference_error import as_given, dew_programs
 
     from dew.nn.kernels import options
@@ -704,12 +705,29 @@ def test_an_arm_of_dew_programs_compiles_them_as_the_gate_compiles_its_other_arm
 
     mine, _ = _arms(programs, written)
     np.testing.assert_array_equal(mine(np.ones(3, np.float32)), 2 * np.ones(3, np.float32))
-    expected = WITHOUT_YNN if jax.default_backend() == "cpu" else {}
+    # The switch's options, as the gate's other arm takes them (`switched_off`): `import dew`'s policy
+    # setting of YNNPACK's routes in XLA_FLAGS is no flag of the run's own (`dew._devices.run_flag`), so
+    # the seam keeps the switch's YNNPACK off whole, as the other arm's compile does.
+    from dew._devices import run_flag
+
+    expected = switched_off() if jax.default_backend() == "cpu" else {}
     assert seen == [expected] and options.compiler_options() == {}
+    if expected and run_flag("xla_cpu_experimental_ynn_fusion_type") is None:
+        assert expected["xla_cpu_experimental_ynn_fusion_type"] == "", expected
     mine, _ = _arms(programs, as_given(lambda x: np.asarray(x) * 2))
     mine(np.ones(3, np.float32))
     assert seen[-1] == {}
+    # A run naming no flag for the option takes the seam's, as one holding the setting `import dew` appended
+    # does (`APPLIED`); one naming its own keeps it, Dew's own value among them.
+    from dew._devices import APPLIED
+
+    monkeypatch.setenv("XLA_FLAGS", "")
+    monkeypatch.delenv(APPLIED, raising=False)
     with options.compiled_with({"xla_cpu_experimental_ynn_fusion_type": ""}):
+        assert options.compiler_options() == {"xla_cpu_experimental_ynn_fusion_type": ""}
+        monkeypatch.setenv("XLA_FLAGS", "--xla_cpu_experimental_ynn_fusion_type=-individual_dot")
+        assert options.compiler_options() == {}
+        monkeypatch.setenv(APPLIED, "xla_allow_excess_precision xla_cpu_experimental_ynn_fusion_type")
         assert options.compiler_options() == {"xla_cpu_experimental_ynn_fusion_type": ""}
         monkeypatch.setenv("XLA_FLAGS", "--xla_cpu_experimental_ynn_fusion_type=dot")
         assert options.compiler_options() == {}

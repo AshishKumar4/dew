@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from jax.sharding import SingleDeviceSharding
+from jax.sharding import make_single_device_sharding
 
 from dew.training.inspection import Inspection, stacked, summaries
 from dew.training.staging import chunks, flattened, staged
@@ -108,15 +108,16 @@ def test_a_staged_commit_is_the_whole_commit_and_rests_where_it_rested():
     params, gradients = drawn(1), drawn(2)
     state = optimizer.update(drawn(3), optimizer.init(params), params)[1]
     device = jax.devices()[0]
-    host = SingleDeviceSharding(device, memory_kind="pinned_host")
+    host = make_single_device_sharding(device, memory_kind="pinned_host")
     resting, shardings = jax.device_put(state, host), jax.tree.map(lambda _: host, state)
 
     def commit(state, gradients, params):
         updates, new = optimizer.update(gradients, state, params)
         return new, optax.apply_updates(params, updates)
 
+    resident = make_single_device_sharding(device, memory_kind="device")
     whole = jax.jit(lambda resting, gradients, params: commit(
-        jax.device_put(resting, SingleDeviceSharding(device, memory_kind="device")), gradients, params))
+        jax.device_put(resting, resident), gradients, params))
     chunked = jax.jit(lambda resting, gradients, params: staged(commit, resting, shardings,
                                                                 (gradients, params), gradients))
     expected, found = whole(resting, gradients, params), chunked(resting, gradients, params)
@@ -141,7 +142,7 @@ def test_a_staged_weakly_typed_scalar_scales_as_it_does_unstaged():
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), drawn(4))
     state = optimizer.init(params)
     device = jax.devices()[0]
-    host = SingleDeviceSharding(device, memory_kind="pinned_host")
+    host = make_single_device_sharding(device, memory_kind="pinned_host")
     resting, shardings = jax.device_put(state, host), jax.tree.map(lambda _: host, state)
 
     def commit(state, gradients):
@@ -149,7 +150,7 @@ def test_a_staged_weakly_typed_scalar_scales_as_it_does_unstaged():
         return new, updates
 
     whole = jax.jit(lambda resting, gradients: commit(
-        jax.device_put(resting, SingleDeviceSharding(device, memory_kind="device")), gradients))
+        jax.device_put(resting, make_single_device_sharding(device, memory_kind="device")), gradients))
     chunked = jax.jit(lambda resting, gradients: staged(commit, resting, shardings, (gradients,), gradients))
     (_, expected), (_, found) = whole(resting, params), chunked(resting, params)
     assert [leaf.dtype for leaf in jax.tree.leaves(found)] == [jnp.bfloat16] * len(SHAPES)
@@ -164,7 +165,7 @@ def a_staged_commit_holds_two_layers_of_host_resident_moments_at_once():
     there: without them XLA fetched the moments ahead, as the whole fetch behind the gradient did, 11.5 MB of
     the 16.8 on an H100 against 3.2 staged, and 4.2 MB on an A100 (row 3526's residency probe)."""
     device = jax.devices()[0]
-    host = SingleDeviceSharding(device, memory_kind="pinned_host")
+    host = make_single_device_sharding(device, memory_kind="pinned_host")
     params = {f"layer{index}": jnp.ones((512, 512), jnp.float32) for index in range(8)}
     optimizer = optax.adamw(1e-3)
     state = jax.device_put(optimizer.init(params), host)
