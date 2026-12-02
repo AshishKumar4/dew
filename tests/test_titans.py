@@ -1131,6 +1131,26 @@ def test_inner_memory_preserves_mixed_binades_cancellations_jvp_and_subnormals()
 
 
 @pytest.mark.mesh(devices=2)
+def test_a_width_sharded_momentum_walk_accepts_replicated_entering_states():
+    mesh = Mesh(np.array(jax.devices()[:2]), ('width',), axis_types=(jax.sharding.AxisType.Explicit,))
+    u = np.arange(32, dtype=np.float32).reshape(2, 4, 4)
+    m = np.ones(u.shape[:2], np.float32)
+    s = np.zeros((2, 4), np.float32)
+
+    def loss(s, u):
+        x, y = recurrence_inner.momentum_walk(m, m, m.astype(bool), u, s, s)
+        return x.sum() + y.sum()
+
+    fn = jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))
+    expected = fn(s, u)
+    with jax.set_mesh(mesh):
+        actual = fn(jax.device_put(s, jax.sharding.NamedSharding(mesh, P())),
+                    jax.device_put(u, jax.sharding.NamedSharding(mesh, P(None, None, 'width'))))
+    for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.mesh(devices=2)
 def test_inner_memory_pullbacks_under_shadowed_vmap_in_checked_shard_map():
     """Differentiating `layer_normed`, `_prefix_added`, and `momentum_walk` under a local
     `vmap(axis_name='data')` inside a checked `shard_map` over `'data'` leaves manual-axis sums to

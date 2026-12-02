@@ -54,7 +54,7 @@ import jax.numpy as jnp
 from dew.nn import sharding
 from dew.nn.aligned import aligned_sum
 from dew.nn.derivatives import Protected, contracted, declared_tangent
-from dew.nn.float_bits import float_bits, two_factor_reach
+from dew.nn.float_bits import float_bits, narrowed_float32, two_factor_reach, widened_exactly
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
 from dew.nn.norms import row_shift
@@ -479,9 +479,12 @@ def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
         # A CPU walks the token axis in one compiled loop. Unrolling a tree of compensated
         # affine compositions duplicates the scale/renormalization graphs at each height.
         gates = (m00, m10, m11)
-        inputs = jax.tree.map(lambda x: jnp.moveaxis(x, axis, 0), (gates, u0_b, u1_b))
-        initial = jax.tree.map(lambda x: sharding.varying_like(x, *jax.tree.leaves(inputs)),
-                               (_split_bands(init0), _split_bands(init1)))
+        leaves, drives_tree = jax.tree.flatten((u0_b, u1_b))
+        full = sharding.placed_alike(sharding.varied_alike([*leaves, jnp.expand_dims(init0, axis),
+                                                         jnp.expand_dims(init1, axis)]), whole=(axis,))
+        drives = jax.tree.unflatten(drives_tree, full[:-2])
+        inputs = jax.tree.map(lambda x: jnp.moveaxis(x, axis, 0), (gates, *drives))
+        initial = tuple(_split_bands(jnp.squeeze(seed, axis=axis)) for seed in full[-2:])
 
         def step(carried, token):
             x, y = carried
@@ -503,11 +506,71 @@ def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
     return x_b, y_b
 
 
+def _wide_walk(spec, m00, m10, m11, init0, init1, terms):
+    """CPU fp32 triangular walk in the native FP64 exponent range. Keep independent high/low
+    words: a tiny drive cannot disappear while waiting for a large entering memory to cancel.
+    Inputs are lifted exactly, including subnormals on flushing CPUs; the caller narrows only
+    after the walk (and, in reverse mode, its contractions).
+    """
+    axis = m00.ndim - 1
+    extra = init0.ndim - axis
+
+    def lift(x):
+        return widened_exactly(x, jnp.float64)
+
+    def add(left, right):
+        total = left[0] + right[0]
+        hi, lo = renormalized_sum(left, right)
+        return jnp.where(jnp.isfinite(total), hi, total), jnp.where(jnp.isfinite(hi), lo, 0.)
+
+    def times(g, term):
+        hi, lo = term
+        hi = g * hi
+        return hi, jnp.where(jnp.isfinite(hi), g * lo, 0.)
+
+    def expand(g):
+        return g.reshape(*g.shape, *(1,) * extra)
+
+    wide_gates = tuple(map(lift, (m00, m10, m11)))
+    built = [None, None]
+    cursor = iter(terms)
+    for target, paired in spec:
+        x = lift(next(cursor))
+        drive = expand(x) * lift(next(cursor)) if paired else x
+        pair = (drive, jnp.zeros_like(drive))
+        built[target] = pair if built[target] is None else add(built[target], pair)
+    empty = jnp.zeros((*m00.shape, *init0.shape[axis:]), jnp.float64)
+    packed = tuple((empty, empty) if item is None else item for item in built)
+    leaves, tree = jax.tree.flatten(packed)
+    placed = sharding.placed_alike(sharding.varied_alike([*leaves, jnp.expand_dims(lift(init0), axis),
+                                                        jnp.expand_dims(lift(init1), axis)]), whole=(axis,))
+    operands = (wide_gates, *jax.tree.unflatten(tree, placed[:-2]))
+    steps = jax.tree.map(lambda x: jnp.moveaxis(x, axis, 0), operands)
+
+    def initial(x):
+        hi = sharding.varying_like(jnp.squeeze(x, axis=axis), *jax.tree.leaves(steps))
+        return hi, jnp.zeros_like(hi)
+
+    def step(carried, token):
+        x, y = carried
+        (a, b, c), dx, dy = token
+        next_x = add(times(expand(a), x), dx)
+        next_y = add(add(times(expand(b), x), times(expand(c), y)), dy)
+        return (next_x, next_y), (next_x, next_y)
+
+    _, states = jax.lax.scan(step, tuple(map(initial, placed[-2:])), steps)
+    return jax.tree.map(lambda x: jnp.moveaxis(x, 0, axis), states)
+
+
 def _lower_tri_walk_value(spec: tuple[tuple[int, bool], ...], m00, m10, m11, init0, init1,
                           *terms) -> tuple[jax.Array, jax.Array]:
     """Lower-triangular 2-state affine walk `X_t = m00_t X_{t-1} + sum u0_t`,
     `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + sum u1_t` in two-band double-float coordinates (rows 14199,
     14200): `spec` pairs `(target, paired)` for each drive term in `terms` (`vec` or `(gate, vec)`)."""
+    if init0.dtype == jnp.float32 and generation.backend() == 'cpu':
+        with jax.enable_x64():
+            x, y = _wide_walk(spec, m00, m10, m11, init0, init1, terms)
+            return narrowed_float32(x[0] + x[1]), narrowed_float32(y[0] + y[1])
     x_b, y_b = _lower_tri_walk_bands(spec, m00, m10, m11, init0, init1, *terms)
     return _recombine_bands(x_b), _recombine_bands(y_b)
 
@@ -629,6 +692,19 @@ def _lower_tri_adjoint_value(spec: tuple[tuple[int, bool], ...], live: tuple[int
                              extra: int, shape_axes: tuple[int, ...], r00, r10, r11, xp, yp, gx, gy,
                              *r_terms) -> tuple[jax.Array, ...]:
     """Reverse adjoint walk and slot contractions in unrecombined two-band double-floats (row 14200)."""
+    if gx.dtype == jnp.float32 and generation.backend() == 'cpu':
+        with jax.enable_x64():
+            count = r00.shape[axis]
+            gates = tuple(_shifted_rev(g, axis, count) for g in (r11, r10, r00))
+            zeros = tuple(jnp.zeros_like(jnp.take(d, 0, axis=axis)) for d in (gy, gx))
+            ly, lx = _wide_walk(((0, False), (1, False)), *gates, *zeros,
+                                (jnp.flip(gy, axis), jnp.flip(gx, axis)))
+            args = jax.tree.map(lambda x: widened_exactly(x, jnp.float64), (r00, r10, r11, xp, yp, *r_terms))
+
+            def partials(i):
+                return _pullback_slots(spec, live, *args[:5], jnp.flip(lx[i], axis), jnp.flip(ly[i], axis),
+                                       args[5:], axis=axis, extra=extra, shape_axes=shape_axes, banded=False)
+            return jax.tree.map(lambda hi, lo: narrowed_float32(hi + lo), partials(0), partials(1))
     lam_x_b, lam_y_b = _reverse_walk_states(r00, r10, r11, gx, gy, axis, banded=True)
     return _pullback_slots(spec, live, r00, r10, r11, xp, yp, lam_x_b, lam_y_b, r_terms, axis=axis,
                            extra=extra, shape_axes=shape_axes, banded=True)
