@@ -23,7 +23,7 @@ from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivatives import KernelGlue, contracted
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels import generation
+from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
@@ -240,6 +240,7 @@ def _template_tiles(case: SparseCase) -> bool:
 
 
 TEMPLATE_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (
+    decode_attention.FAST_FORM,
     Requirement('dtype',
                 lambda case: len(set(case.dtypes)) == 1 and case.dtypes[0] in (jnp.bfloat16, jnp.float16),
                 lambda case: f"the template's decode reads matching 16-bit operands, not {case.dtypes}",
