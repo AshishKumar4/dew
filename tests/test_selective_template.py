@@ -1227,6 +1227,15 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     np.testing.assert_array_equal(np.asarray(y[:, 1:]), 1)
     np.testing.assert_array_equal(np.asarray(final[:, :, 0]), 1)
 
+    # The first warp's opposing buckets sum to zero before the second warp writes a unit.
+    x = jnp.zeros_like(x).at[:, 0].set(2. ** 111).at[:, 1:3].set(-2. ** 110).at[:, 32].set(1.)
+    y, final = jax.jit(_routed_selective)(x, jnp.ones_like(x), a_zero, coefficient, coefficient,
+                                         d_zero, jnp.zeros_like(h0))
+    expected = np.zeros(length, np.float32)
+    expected[:2], expected[32:] = (2. ** 111, 2. ** 110), 1.
+    np.testing.assert_array_equal(y, np.broadcast_to(expected[None, :, None], y.shape))
+    np.testing.assert_array_equal(final[:, :, 0], 1.)
+
     # 2. Opposing-bucket cancellation inside a 4-item thread (512 tokens): carry 2^111 with
     # [-2^110, -2^110, 1, 0] in the last thread must yield [2^110, 0, 1, 1] and final carry 1.
     length = 512
