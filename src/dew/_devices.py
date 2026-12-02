@@ -128,11 +128,11 @@ def deviceless(device) -> bool:
     return device.client.runtime_type == "compile_only_runtime"
 
 
-def lowering_target(device) -> tuple[str | None, str | None]:
+def _lowering_target(device) -> tuple[str | None, str | None]:
     """JAX lowering platform and, only for CUDA, its numeric compute capability.
 
-    A GPU client's version identifies its backend. Abstract devices omit that client
-    but retain the architecture: CUDA's ``major.minor`` or ROCm's ``gfx...``.
+    This is the PJRT boundary: concrete devices have a client; abstract devices do not.
+    Both can carry a backend-specific architecture: CUDA's ``major.minor`` or ROCm's ``gfx...``.
     A generic GPU with neither fact has no identified lowering platform.
     """
     platform = device.platform
@@ -149,7 +149,7 @@ def lowering_target(device) -> tuple[str | None, str | None]:
     if isinstance(arch, str) and re.fullmatch(r'[0-9]+\.[0-9]+', arch):
         return 'cuda', arch
     if platform is None and ((isinstance(arch, str) and arch.startswith('gfx'))
-                             or getattr(device, 'device_kind', '').startswith('gfx')):
+                             or device.device_kind.startswith('gfx')):
         return 'rocm', None
     return platform, None
 

@@ -1540,18 +1540,19 @@ def device_generation() -> str:
     import jax
     if (found := assumption()) is not None:
         return found.generation
-    if (platform := placed_platform()) != jax.default_backend():
-        device = jax.sharding.get_abstract_mesh().abstract_device
-        return _generation(device) if platform == 'gpu' and device is not None else platform
+    platform = placed_platform()
+    if platform != jax.default_backend() and (platform != 'gpu' or
+                                               jax.sharding.get_abstract_mesh().abstract_device is None):
+        return platform
     return _generation(placed_device())
 
 
 def _generation(device) -> str:
     """`device`'s own generation: a CUDA device's by its compute capability, a TPU's by its kind, another
     platform's its name."""
-    from dew._devices import lowering_target
+    from dew._devices import _lowering_target
 
-    platform, cc = lowering_target(device)
+    platform, cc = _lowering_target(device)
     if cc is not None:
         return 'sm' + cc.replace('.', '')
     if platform == 'tpu':
@@ -2235,9 +2236,11 @@ def device_memory() -> int | None:
         import jax
 
         # An AOT mesh names the target but has no local allocator to query.
-        if isinstance(placed_device(), jax.sharding.AbstractDevice):
+        override = _target_override()
+        if isinstance(override, jax.sharding.AbstractDevice):
             return None
-        limits = [stats['bytes_limit'] for device in placed_devices()
+        devices = (override,) if override is not None else _placed()
+        limits = [stats['bytes_limit'] for device in devices
                   if 'bytes_limit' in (stats := device.memory_stats() or {})]
         return min(limits, default=None)
     return gpu_target().memory if platform == 'gpu' else None
@@ -2251,19 +2254,29 @@ def placed_devices() -> list:
 
 
 def placed_device():
-    """The device a call's target and generation are read from (`gpu_target`, `device_generation`): the
-    first its context places it on (`placed_devices`), so a call on a second local GPU reads that GPU's
-    instruction family and resources; where the context places it on an abstract mesh alone (devices none
-    of this process's, a compile-only lowering's, `jax.sharding.use_abstract_mesh`), that mesh's abstract
-    device, whose kind names its SKU."""
+    """The target device for lowering: the concrete placement's first local device,
+    unless an explicit abstract mesh replaces its target for this trace."""
+    return _target_override() or _placed()[0]
+
+
+def _target_override():
+    """JAX's target in an abstract-only context or one overriding a concrete mesh.
+
+    A matching abstract mesh still refers to the concrete devices (and their own
+    resources). An abstract mesh with no device declares no target of its own:
+    JAX uses its default device, not the shadowed mesh's device.
+    """
     import jax
     from jax._src import mesh as mesh_lib
+    from jax.extend.backend import get_default_device
 
     concrete = mesh_lib.get_concrete_mesh()
     abstract = jax.sharding.get_abstract_mesh().abstract_device
-    if abstract is not None and (concrete is None or concrete.empty):
+    if concrete is None or concrete.empty:
         return abstract
-    return _placed()[0]
+    if abstract != concrete.abstract_mesh.abstract_device:
+        return abstract or get_default_device()
+    return None
 
 
 def _placed() -> Sequence:
