@@ -413,6 +413,28 @@ def test_a_signalled_processs_outcome_is_the_collectors_record_never_its_output(
     assert capture.evidence() == {"capture": "armed", "natives": "unread"}
 
 
+def test_a_collector_stopped_before_its_record_is_closed_leaves_its_process_unread(ci, tmp_path):
+    """A process whose stacks the collector read, but whose record it had not yet written and closed when it
+    was stopped, is unread and its stacks are in no record: the collector marks how it read a process only
+    once that process's record is closed (audit, 2026-12-02: the read mark preceded the record, so a collector
+    stopped between them said read and kept no stack)."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    # pystack reads the process's frames at once; locating their addresses then holds the collector until the
+    # capture stops it, the dying process having stopped waiting for it after 3 s.
+    for name, text in (("py-spy", "exit 1"), ("pystack", "echo 'Thread 1: its native frames'"),
+                       ("python", "sleep 60")):
+        (tools / name).write_text(f"#!/bin/sh\n{text}\n")
+        (tools / name).chmod(0o755)
+    capture = ci.natives.Capture(tools / "py-spy")
+    assert capture.variables, capture.why
+    environment = {**os.environ, **capture.variables, "DEW_NATIVE_SECONDS": "3"}
+    subprocess.run([sys.executable, "-c", "import os; os.abort()"], env=environment, check=False, timeout=120)
+    stacks = capture.stacks()
+    assert capture.signalled == 1 and "Thread 1: its native frames" not in stacks
+    assert capture.evidence() == {"capture": "armed", "natives": "unread"}
+
+
 SECOND_FAULT = """import ctypes, faulthandler, os, threading, time
 faulthandler.enable()
 seen = os.path.join(os.environ["DEW_NATIVE_DONE"], f"seen.{os.getpid()}")
