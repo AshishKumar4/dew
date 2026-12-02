@@ -1017,6 +1017,10 @@ def test_a_balanced_denominator_derivative_rounds_once_at_the_largest():
     assert float(forward) == -largest
     _, pull = jax.vjp(lambda d: divided(numerator, d), denominator)
     assert float(pull(seed)[0]) == -largest
+    # A zero seed's sign through the balanced order (`1 / 2^-100`'s `(n / d) / d` overflows): `-0` in, the
+    # negated `+0` out, as the plain product gives it.
+    _, zero = jax.jvp(lambda d: divided(np.float32(1), d), (np.float32(2.0 ** -100),), (np.float32(-0.0),))
+    assert float(zero) == 0.0 and not np.signbit(np.asarray(zero))
 
 
 @pytest.mark.parametrize("lowered", [0, 3], ids=["plain", "lowered"])
