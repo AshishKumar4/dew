@@ -50,6 +50,11 @@ KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
 program writes no head's or query's gradient (`DKV_GRADS`)."""
 
 
+def uses_anchor_key(family: mosaic.Family, dropped: bool) -> bool:
+    """Fast backwards that subtract the selected key's exact self-difference."""
+    return dropped or family.copies_tiled_rows
+
+
 @dataclasses.dataclass(frozen=True)
 class _Backward:
     """A backward launch's static choices: its program's geometry, its forward's (`spec`: the call's form, the
@@ -331,7 +336,7 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
         # On the MXU, dP from a tiled matmul and its centre from a row dot can round differently even
         # when they are the very same inner product. Other keys keep their normal subtraction order.
         at_anchor = (coords.k_pos == coords.queries(_read(chosen), coords.k_pos)
-                     if walk.program.family.copies_tiled_rows else None)
+                     if uses_anchor_key(walk.program.family, walk.dropped) else None)
         cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen, at_anchor=at_anchor)
         return exponentials, weights, cotangents, slopes, seen
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)

@@ -138,7 +138,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     whole_tiles,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters, ForwardRegisters
-from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles
+from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
 from dew.nn.precision import asks_default_precision
@@ -2124,7 +2124,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             padded_width = _width(query.shape[3], family, query.dtype)
             reduced = reducing(family, config.consumers, self.score_reduces,
                                scaled=staged_parts(query.dtype) > 1)
-            anchored = ba.arguments["drop"] is not None
+            anchored = uses_anchor_key(family, ba.arguments["drop"] is not None)
             grouped = query.shape[2] != ba.arguments["key"].shape[2]
 
             def streamed_at(stages: int) -> int:
@@ -2315,7 +2315,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             else:
                 allocs = fused_staging(family, config, width, dtype, q_stages, head=query.shape[-1],
                                        reduced=reduced, grouped=query.shape[2] != key.shape[2],
-                                       rounded=self.rounded, anchored=ba.arguments["drop"] is not None,
+                                       rounded=self.rounded,
+                                       anchored=uses_anchor_key(family, ba.arguments["drop"] is not None),
                                        target=target, keys=bounding_keys(self.form, self.keys)).allocations
             launches = [(family, config, allocs, config.shared_keys or fused_reduces(family, reduced),
                          False, True)]
