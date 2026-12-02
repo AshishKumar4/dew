@@ -53,7 +53,7 @@ from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_tangents_formed_at
 from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
 from dew.nn.kernels.templates.hooks import Hook, Side
-from dew.nn.residuals import GATHERED_WEIGHTS, Residual
+from dew.nn.residuals import GATHERED_WEIGHTS, RECOMPUTED, RETAINED, Residual, recomputing
 
 from .activations import (
     GatedActivation,
@@ -1193,7 +1193,15 @@ def expert_dispatch[Parameters](
         # pipeline trains, so its forward has nothing to save by reading
         # the kernels as stored.
         return run(x, indices, _widened(parameters), input_weights)
-    return _stored_primal(run, x, indices, parameters, input_weights)
+    at_rung = functools.partial(_at_rung, run, RECOMPUTED.get(), RETAINED.get())
+    return _stored_primal(at_rung, x, indices, parameters, input_weights)
+
+
+def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...], *operands):
+    """Trace the launch and its delayed JVP under the same immutable residual policy. A checkpoint
+    can linearize the stored primal after the layer that requested its expert activations has returned."""
+    with recomputing(recomputed, retained=retained):
+        return run(*operands)
 
 
 def _stored(run, x, indices, parameters, input_weights):

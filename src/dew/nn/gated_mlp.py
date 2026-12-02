@@ -131,7 +131,7 @@ class GatedCase:
 
 def _recomputes_gate_up() -> bool:
     """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
-    recomputed = RECOMPUTED.get()
+    recomputed = RECOMPUTED.get() or ()
     return Residual.GATE_PROJ in recomputed or Residual.UP_PROJ in recomputed
 
 
