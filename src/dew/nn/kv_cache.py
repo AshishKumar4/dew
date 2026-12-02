@@ -1116,9 +1116,9 @@ class KVStore:
         or codes the template converts in its walk (`_converts`, ledger 3624), a paged pool's pages each
         whole tiles or tiles of whole pages (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is
         qualified on."""
-        from dew.nn.kernels.templates import attention_mosaic_program
+        from dew.nn.kernels.templates import attention as template, attention_mosaic_program
 
-        if backend() != "gpu" or query.dtype not in (jnp.bfloat16, jnp.float16):
+        if not template.on_gpu() or query.dtype not in (jnp.bfloat16, jnp.float16):
             return False
         if not decode_attention.fast_form():
             return False
@@ -1391,8 +1391,7 @@ def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
 
 
 TRITON_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
-    Requirement('capability', lambda case: generation.cuda_at_least(8, 0),
-                "the paged decode kernel needs a CUDA GPU of sm80 or later", row=INHERENT),
+    decode_attention.CUDA,
     *_paged_layout('GPU'),
     decode_attention.PAGED_GEOMETRY,
 )
@@ -1408,8 +1407,6 @@ def _template_tiles(case: PagedCase) -> bool:
     pages an A100's copies join, which no tile of its holds at width 128, dd-q5p4)."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
-    if backend() != "gpu":
-        return False
     rows, keys, page = case.rows, case.keys, case.page_size
     query = jax.ShapeDtypeStruct((rows, case.queries, case.heads, case.head_dim), case.dtype)
     stored = case.dtype if case.quantized is None else jnp.dtype(case.quantized)
@@ -1452,14 +1449,12 @@ TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     _OWNED,
     Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
+    decode_attention.CUDA,
     Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16)
                 and (case.pool == case.dtype if case.quantized is None
                      else _converts(case.quantized)),
                 lambda case: f"the template's decode reads a 16-bit query over pages of its dtype or of "
                              f"codes it dequantizes, not {case.dtype} over {case.pool}", row='ledger 3624'),
-    Requirement('tiles', _template_tiles,
-                lambda case: f"the attention template's decode derives no launch over pages of "
-                             f"{case.page_size} keys on this GPU", row='ledger 3648'),
     Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,
                 "a mesh splits the query heads past the pool's key heads, whose pages the kernel reads "
                 "per shard", row=INHERENT),
@@ -1516,7 +1511,10 @@ def _paged_preferred(case: PagedCase) -> str:
 
 PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
     Kernel('triton', TRITON_PAGED_SUPPORTS),
-    Kernel('template', TEMPLATE_PAGED_SUPPORTS),
+    decode_attention.IndexedKernel[PagedCase]('template', TEMPLATE_PAGED_SUPPORTS, tiles=Requirement(
+        'tiles', _template_tiles,
+        lambda case: f"the attention template's decode derives no launch over pages of {case.page_size} keys "
+                     "on this GPU", row='ledger 3648')),
     Kernel('tpu', TPU_PAGED_SUPPORTS),
     Kernel('gathered', (), generic=True),
 ), _paged_preferred)
