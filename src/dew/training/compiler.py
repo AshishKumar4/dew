@@ -1162,14 +1162,21 @@ class StepCompiler[L, E]:
         unknown, `Start.freed`), every miss measured and each beyond that room on some process (a
         candidate's room is its tightest device's; row 11712: a 4B step on two H100s at its one split, short
         by 70 GiB of 72.71 free at each of four rungs, searched them all again once its state was placed,
-        1.5 h). Else the placed devices are searched again (`compile`). Every process decides together, each
-        reading its own devices within one agreement (`agreed`)."""
+        1.5 h). A search refused by the place that needs least at the finest split (`PlanRefused.least`,
+        `FitSearch.settled_least`), which no candidate needs less than, measured every candidate in it: that
+        miss beyond the room on some process refuses the run. Else the placed devices are searched again
+        (`compile`). Every process decides together, each reading its own devices within one agreement
+        (`agreed`)."""
         kept, self._refused = self._refused, None
         # The search's outcome is every process's (`FitSearch.gather`), and so is the batch it was over.
         if kept is None or kept[0] != signature:
             return
         refusal = kept[1]
         probes = refusal.probes
+        least = refusal.least
+        # A refusal by the place that needs least is judged by its miss alone, every candidate's least.
+        settled = least is not None and isinstance(least.headroom, int) and not refusal.recorded_start
+        judged = (least,) if settled else probes
 
         def rungs(split: int | None = None) -> set[str]:
             return {json.dumps(probe.rung, sort_keys=True) for probe in probes
@@ -1179,14 +1186,14 @@ class StepCompiler[L, E]:
             """This process's answer: whether its search measured every candidate a placed search could
             reach, whether each candidate misses by more than placing frees here, and what it frees; read
             within one agreement, so a process whose read fails ends every process's with its error."""
-            whole = (bool(probes) and bool(refusal.candidates) and not refusal.variants
-                     and not refusal.recorded_start
-                     and all(probe.fits or isinstance(probe.headroom, int) for probe in probes)
-                     and all(rungs(split) == rungs() for split in refusal.candidates))
+            whole = settled or (bool(probes) and bool(refusal.candidates) and not refusal.variants
+                                and not refusal.recorded_start
+                                and all(probe.fits or isinstance(probe.headroom, int) for probe in probes)
+                                and all(rungs(split) == rungs() for split in refusal.candidates))
             room = freed() if whole else None
             if room is None:
                 # Searched again on the placed devices: the start's compile keeps its overlap.
-                return False, [False] * len(probes), None
+                return False, [False] * len(judged), None
             # The start's own compile, begun beside the search (`begun`), ended: its scratch held in the
             # allocators no more, which a reading during it counts (row 11712's review).
             if begun is not None:
@@ -1202,7 +1209,7 @@ class StepCompiler[L, E]:
                 margin = ceiling_headroom(devices, *probe.admitted)
                 return margin is not None and -margin > room
 
-            return True, [beyond(probe) for probe in probes], room
+            return True, [beyond(probe) for probe in judged], room
 
         whole, beyond, room = agreed("a step's refusal before its state is placed", report)
         every = from_every_process([whole, beyond])
