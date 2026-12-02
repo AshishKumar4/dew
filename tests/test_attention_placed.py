@@ -695,7 +695,8 @@ def test_a_refusal_of_the_rows_forwards_rewalk_alone_steps_its_rewalk_alone_inte
         report.refuse_launch(op, ba, completed, {f"attention_forward{NATURAL_NAME}{columns}"})
         stepped = op.completed(ba, ROWS_TILES)
         assert stepped.relaunch_family is not None, stepped
-        assert dataclasses.replace(stepped, **dict.fromkeys(fields)) == ROWS_TILES, stepped
+        # Its own tiles the pin's: the mode it binds at the call (`Tiles.mode`) is no tile (`tuning_config`).
+        assert op.tuning_config(dataclasses.replace(stepped, **dict.fromkeys(fields))) == ROWS_TILES, stepped
         assert [getattr(stepped, name) for name in fields] != [getattr(completed, name) for name in fields]
 
     with report.refusals():
