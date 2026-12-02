@@ -1801,10 +1801,12 @@ def _tpu_unrated_launch(context, query, key, value, g, beta, state, skip, entry,
 def _on_tpu(hooks: recurrence.Hooks, query, key, value, g, beta, state, turn, *, starts, firsts, forked,
             scale: float, chunk_size: int, work, apart: int):
     """Unrated scalar-decay non-delta recurrence (Mamba-3 turned calls, row 7940) on the TPU Pallas scan."""
+    if forked is not None and forked.entry is not None:
+        forked = dataclasses.replace(forked, entry=tuple(part.astype(work) for part in forked.entry))
     launch = functools.partial(_tpu_unrated_launch, scale=scale, chunk_size=chunk_size, work=work,
                                apart=apart)
-    return _turned_or_plain(launch, query, key, value, g, beta, state, None, turn, starts=starts,
-                            firsts=firsts, forked=forked, scale=scale, group=hooks.group)
+    return _turned_or_plain(launch, query.astype(work), key.astype(work), value, g, beta, state, None, turn,
+                            starts=starts, firsts=firsts, forked=forked, scale=scale, group=hooks.group)
 
 
 def _on_portable(hooks: recurrence.Hooks, query, key, value, g, beta, state, turn, *, starts, firsts, forked,
