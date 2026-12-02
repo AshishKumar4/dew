@@ -20,6 +20,16 @@ class InContextMemoryMixer(MixerBase):
 
     memory: InContextMemory
 
+    def mixed_refusal(self, ctx: MixerContext) -> str | None:
+        """Why the memory's admission prefills in a forward of its own (ledger 5321): its state is each row's
+        own, as the mixed call's rows apart continue it (`dew.nn.kv_cache.AdmittedRows`), but its cached
+        paths read and write the cache themselves (`InContextMemory._cached`, `_decoded`,
+        `_recurrent_decoded`), not a state handed to each side, and a fresh piece's rounding key is its
+        request's (`ROUNDING_KEYS`, which a prefill writes), which the mixed call does not carry."""
+        return ("an in-context memory's cached paths read its cache themselves, not a state handed to the "
+                "mixed call's rows apart, and a fresh piece's rounding key is its request's, which the mixed "
+                "call does not carry")
+
     reads_forks = True
     """A call's forks, on either path of the memory (`InContextMemory.__call__`): on its shared recurrence
     (`InContextMemory.recurrent`) each document continues the state its parent's tokens leave, through
