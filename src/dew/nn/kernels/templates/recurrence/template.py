@@ -410,6 +410,17 @@ def _spread(held: int, programs: int, target: generation.GpuTarget) -> int:
     return cost.sharing(programs, held, target)
 
 
+def _states_ring_limit(ba: tokamax.BoundArguments, chunk: int) -> int:
+    """Useful slots in an automatically staged states ring. An ordinary sequence consumes its own
+    row's chunks, including one partial last chunk, then drains. Its initial memory has a separate
+    one-slot ring. Do not infer a packed or forked walk's depth from a mean sequence length.
+    """
+    length = ba.arguments["query"].shape[1]
+    if ba.arguments.get("starts") is None and ba.arguments.get("forked") is None and isinstance(length, int):
+        return min(resources.MOST_STAGES, max(1, -(-length // chunk)))
+    return resources.MOST_STAGES
+
+
 def _states_launch(launches: tuple[mainloop.Launch, ...]) -> mainloop.Launch:
     """The forward's states launch of one product's `launches`: the one whose ring its tiles' stages are
     (`mainloop.Launch.ring`)."""
@@ -1112,7 +1123,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # one trace): planned again, each depth traced the call's layout again, a forked call's table
         # (`forked_table`) among it (row 12086).
         rings = [(tiles, launches)]
-        for stages in range(2, min(resources.MOST_STAGES,
+        for stages in range(2, min(_states_ring_limit(ba, chunk),
                                    generation.shared_budget(target) // max(states.step_bytes, 1)) + 1):
             deep = dataclasses.replace(tiles, stages=stages)
             deepened = tuple(launch.deepened(stages, target) for launch in launches)
@@ -1137,12 +1148,14 @@ class Mosaic(base.Template[mainloop.Tiles]):
         at = blocks.index(config.block_v)
         beside = [self._staged(ba, blocks[index], target, config.chunk) for index in (at - 1, at + 1)
                   if 0 <= index < len(blocks)]
-        other = dataclasses.replace(config, stages=config.stages - 1 if config.stages > 1 else 2)
+        stages = config.stages - 1 if config.stages > 1 else 2
+        if stages <= _states_ring_limit(ba, config.chunk):
+            beside.append(dataclasses.replace(config, stages=stages))
         # Each at the derived config's producers and residents, stepped past its own compiles' spills
         # (`_settled`).
         return [self._settled(ba, _limited(tiles, producers=config.producers, residents=config.residents,
                                            keys=config.keys), target)
-                for tiles in (*beside, other) if tiles is not None]
+                for tiles in beside if tiles is not None]
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: mainloop.Tiles,
                      target: generation.GpuTarget) -> int:
