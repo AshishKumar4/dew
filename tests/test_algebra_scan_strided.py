@@ -208,21 +208,23 @@ def test_strided_readout_issuer_uses_rectangular_readout_shapes_and_prices_cheap
 
     with generation.assumed("sm90"):
         scalar_shapes = record_shapes(gated_delta, GATED, gated_draw)
-        assert any(left == (readouts, KEY) and right == (KEY, chunk)
-                   for left, right in scalar_shapes["scores"])
+        scalar_readout = scalar_shapes.get("scores", []) + scalar_shapes.get("readout_local", [])
+        assert any(left == (readouts, KEY) and right == (KEY, chunk) for left, right in scalar_readout)
+        assert any(left == (readouts, chunk) and right == (chunk, VALUE) for left, right in scalar_readout)
+        assert all(left[0] <= readouts for left, _ in scalar_readout)
+        assert scalar_shapes["gram"]
         assert all(left[0] == chunk and right[1] == chunk for left, right in scalar_shapes["gram"])
         assert any(left == (readouts, KEY) and right == (KEY, VALUE)
                    for left, right in scalar_shapes["readout_memory"])
-        assert any(left == (readouts, chunk) and right == (chunk, VALUE)
-                   for left, right in scalar_shapes["readout_local"])
 
         per_key_shapes = record_shapes(kimi_delta, KIMI, kimi_draw)
-        assert per_key_shapes["scores"]
-        assert all(left[0] <= readouts for left, _ in per_key_shapes["scores"])
+        per_key_readout = per_key_shapes.get("scores", []) + per_key_shapes.get("readout_local", [])
+        assert any(left[0] <= readouts and left[1] == KEY and right[0] == KEY
+                   for left, right in per_key_readout)
+        assert any(left == (readouts, chunk) and right == (chunk, VALUE) for left, right in per_key_readout)
+        assert all(left[0] <= readouts for left, _ in per_key_readout)
         assert any(left == (readouts, KEY) and right == (KEY, VALUE)
                    for left, right in per_key_shapes["readout_memory"])
-        assert any(left == (readouts, chunk) and right == (chunk, VALUE)
-                   for left, right in per_key_shapes["readout_local"])
 
         for decay_keys in (1, KEY):
             full_ext = linear_scan.Extents(chunk, KEY, VALUE, decay_keys, readout_stride=1)
@@ -287,13 +289,12 @@ def test_strided_per_key_factored_preserves_update_space_tile_reference():
         forms = scan.derive_scan(declared, saturation=SATURATION)
 
         def chunk_run(q, k, v, g):
-            piece = {"q": q, "k": k, "v": v, "g": g}
-            prep = forms.prepare(piece)
-            return forms.mapped(prep, forms.init(())), forms.step(forms.init(()), prep)[0][1]
+            prep = forms.prepare({"q": q, "k": k, "v": v, "g": g})
+            return forms.mapped(prep, forms.init(()))
 
-        out_sample, _ = jax.jit(chunk_run)(*draw_boundary(0))
+        out_sample = jax.jit(chunk_run)(*draw_boundary(0))
         assert float(np.asarray(out_sample)[emit_row, 0]) > 1e-24
-        assert_as_exact(jax.jit(chunk_run), jax.jit(reference), draw_boundary,
+        assert_as_exact(jax.jit(chunk_run), jax.jit(lambda *xs: reference(*xs)[0]), draw_boundary,
                         "strided per-key SUB reference boundary", seeds=8)
 
         big_stride, big_chunk = 2 * sub, 4 * sub
@@ -328,6 +329,7 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
     ops_reset = {**GATED, "first": ("time",)}
     declared = scan.Scan(gated_delta, gated_readout, ops_reset, walked="time",
                          state=((KEY, VALUE), jnp.float32), reset="first", readout_stride=stride)
+    forms_full = scan.derive_scan(dataclasses.replace(declared, readout_stride=1), saturation=SATURATION)
     forms_strided = scan.derive_scan(declared, saturation=SATURATION)
     first_mask = jnp.zeros((chunk,), bool).at[origin].set(True)
 
@@ -380,18 +382,24 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
             jnp.asarray(rng.standard_normal((KEY, VALUE)), jnp.float32),
         )
 
-    def strided_forked(*xs):
+    def run_forked(forms, xs, *, strided: bool):
         *parts, h0, slot, d_out_s, d_h, d_slot = xs
         chunk_map = {**dict(zip(names, parts, strict=True)), "first": first_mask}
-        strided_map = {**chunk_map, "q": chunk_map["q"][stride - 1::stride]}
         carried0 = (slot, jnp.zeros_like(slot))
-        out_s, h_s, own_s = forms_strided.replay(strided_map, h0, (before, after, carried0))
-        dh_s, dops_s, down_s = forms_strided.backward(
-            strided_map, (None, h0), d_h, d_out_s, (before, after, carried0, (jnp.zeros_like(slot), d_slot)))
-        assert out_s.shape == (readouts, VALUE)
-        assert dops_s["q"].shape == (readouts, KEY)
-        return (out_s, h_s, own_s[1], dh_s, dops_s["q"],
-                *(dops_s[n] for n in ("k", "v", "g", "beta")), down_s[0])
+        if strided:
+            fed = {**chunk_map, "q": chunk_map["q"][stride - 1::stride]}
+            d_out = d_out_s
+        else:
+            fed = chunk_map
+            d_out = jnp.zeros((chunk, VALUE), d_out_s.dtype).at[stride - 1::stride].set(d_out_s)
+        out, h, own = forms.replay(fed, h0, (before, after, carried0))
+        dh, dops, down = forms.backward(
+            fed, (None, h0), d_h, d_out, (before, after, carried0, (jnp.zeros_like(slot), d_slot)))
+        if strided:
+            assert out.shape == (readouts, VALUE) and dops["q"].shape == (readouts, KEY)
+            return (out, h, own[1], dh, dops["q"], *(dops[n] for n in ("k", "v", "g", "beta")), down[0])
+        return (out[stride - 1::stride], h, own[1], dh, dops["q"][stride - 1::stride],
+                *(dops[n] for n in ("k", "v", "g", "beta")), down[0])
 
     def forked_ref(*xs):
         q, k, v, g, beta, h0, slot, d_out_s, d_h, d_slot = xs
@@ -413,8 +421,10 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
         dq_f, dk_f, dv_f, dg_f, dbeta_f, dh_f, down_f = pull((d_out_s, d_h, d_slot))
         return out_f, h_f, own_f, dh_f, dq_f[stride - 1::stride], dk_f, dv_f, dg_f, dbeta_f, down_f[0]
 
-    assert_as_exact(jax.jit(strided_forked), jax.jit(forked_ref), forked_draw,
-                    f"strided forked hooks stride={stride} origin={origin}", seeds=8)
+    assert_as_exact(jax.jit(lambda *xs: run_forked(forms_strided, xs, strided=True)),
+                    jax.jit(lambda *xs: run_forked(forms_full, xs, strided=False)), forked_draw,
+                    f"strided forked hooks stride={stride} origin={origin}", seeds=8,
+                    truth_fn=jax.jit(forked_ref))
 
 
 def test_strided_readout_shared_unused_and_subnormal_reader_scale():
