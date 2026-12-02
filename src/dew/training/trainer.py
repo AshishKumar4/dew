@@ -2393,8 +2393,9 @@ class Trainer(Generic[Loss, Effects]):
         """
         state = self._staged(state, run.current)
         signature = self.phase_passes.key(batch_signature(batch))
-        later = self._later is not None and self._later.holds(signature)
-        if signature not in compiled and (self.phase_passes.begins(run.programs) or later) and (
+        later = (None if signature in compiled or self._later is None  # its phase's plan off the loop
+                 else self._later.waited(self.phase_passes.phase, signature))
+        if signature not in compiled and (self.phase_passes.begins(run.programs) or later is not None) and (
                 not occupied(state.window)):
             # A phase of other passes, or one whose step was planned off the loop, begins at an update's end:
             # planned afresh, as off the loop, at the split given or its own, over a fresh state's holding,
@@ -2404,9 +2405,8 @@ class Trainer(Generic[Loss, Effects]):
                 state = freshly_held(state)
                 # Its empty window binds no split: the new step's window is built over it.
                 self._compiler.afresh = True
-            if self._later is not None:
-                # The plan off the loop of this key waited for, its executables but the plan's dropped.
-                self._compiler.settle_with(self._later.waited(signature))
+        if later is not None:  # its executables but the plan's dropped once the compile takes one
+            self._compiler.settle_with(later)
         # Trials here serve only explicitly enabled AutoPGLE, never frontier timing.
         trials = Trials(state, batch)
         if signature not in compiled:
