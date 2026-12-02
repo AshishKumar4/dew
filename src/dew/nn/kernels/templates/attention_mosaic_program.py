@@ -511,7 +511,9 @@ def _tpu_score_side(param: Side, queries: int, keys: int, value_width: int) -> j
 
 
 def padding_for(family: mosaic.Family) -> Callable:
-    return functools.partial(padded_call, pad_score=_tpu_score_side) if family.copies_tiled_rows else padded_call
+    if family.copies_tiled_rows:
+        return functools.partial(padded_call, pad_score=_tpu_score_side)
+    return padded_call
 
 
 def _padded(queries: int, keys: int, config: Tiles | BackwardTiles) -> tuple[int, int]:
