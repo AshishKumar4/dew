@@ -99,6 +99,50 @@ def test_a_library_arm_leaves_the_leaves_it_does_not_cover_judged_by_their_examp
     assert not isinstance(failed.value, Inconclusive)
 
 
+def test_stability_arms_reuse_prepared_computations_not_their_host_draws(tmp_path):
+    """Prepare a real stability reference on CPU and call its executable from a fresh process. The
+    preparing process has a different tier environment, not a different numerical program. Changing
+    the mask without changing any input shape must still be refused."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import tier_wire
+    from generation_support import node_topology
+    from process_support import fresh_environment
+
+    topology = node_topology(tmp_path / "topology.bin", gpu="sm90")
+    env = fresh_environment(platforms="cpu", variables={tier_wire.TOPOLOGY: str(topology),
+                                                       tier_wire.PREPARE: "1"})
+
+    code = "from test_gate_arms import _prepared_reference; import sys; _prepared_reference(sys.argv[1])"
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=Path(__file__).parent,
+                   env=env, check=True)
+    _prepared_reference(tmp_path, consume=True)
+
+
+def _prepared_reference(directory, *, consume=False):
+    import dataclasses
+
+    from test_attention_stability import FAMILIES, _cast, _normalized_first
+    from truths_ahead import MissingTruth
+
+    family = FAMILIES["values at fp32's largest over 2 equal keys"]
+    q, k, v, extra, _ = _cast(family, family.draw)(0)
+    # Use exactly representable, unequal values to distinguish a served executable from prepare's zeros.
+    v = np.broadcast_to(np.asarray([0, 2], np.float32)[None, :, None, None], v.shape)
+    inputs = (q, k, v, extra)
+    with compiled_truths(directory, prepare=not consume, stamp="stability"):
+        arm = ahead_arm(jax.jit(_normalized_first(family)), "stored equal-key mean")
+        got = arm(*inputs)
+        if consume:
+            np.testing.assert_array_equal(got, np.ones_like(q))
+            changed = dataclasses.replace(family, keep=family.keep & (np.arange(2) == 0))
+            other = ahead_arm(jax.jit(_normalized_first(changed)), "stored equal-key mean")
+            with pytest.raises(MissingTruth):
+                other(*inputs)
+
+
 def test_a_prepared_sites_arms_report_the_routes_their_unprepared_run_reports(tmp_path):
     """A site whose arms its prepare compiled ahead (`truths_ahead.compiled_truths`, a GPU tier part's)
     reports, as its run calls each arm's program, the routes the arm's trace reported where its prepare traced

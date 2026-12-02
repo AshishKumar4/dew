@@ -1370,10 +1370,10 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
             command, {**environment, **capture.variables}, deadline, grace, pid, spy)
     finally:
         stacks = capture.stacks()
-    root, evidence = run_keys.armada_dir("ARMADA_ARTIFACTS", ARTIFACTS), capture.evidence(stacks)
+    root, evidence = run_keys.armada_dir("ARMADA_ARTIFACTS", ARTIFACTS), capture.evidence()
     if expired:
         kept = stalls.kept(root, name, dump, time.time() - (time.monotonic() - began))
-    elif returncode != 0 and (returncode < 0 or "ended by signal" in stacks):
+    elif returncode != 0 and (returncode < 0 or capture.signalled or capture.recorded):
         kept = stalls.kept(root, f"signalled-{name}", f"{output}\n== native stacks\n{stacks}",
                            time.time() - (time.monotonic() - began))
     else:

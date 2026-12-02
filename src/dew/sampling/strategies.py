@@ -93,6 +93,7 @@ class Draws:
 
 Advance = Callable[[DecoderState, jax.Array, jax.Array], DecoderState]
 Reindex = Callable[[DecoderState, jax.Array], DecoderState]
+Regrouped = Callable[[DecoderState, jax.Array, jax.Array, jax.Array], DecoderState]
 
 
 class Verify(Protocol):
@@ -136,7 +137,11 @@ class DecodeOps:
     `following` carries past the position where the model's cached keys go
     stale (`text.rebuild_position`), each such row rebuilding every cache in
     `verify`; None where none goes stale. `capacity` is the cache slots a row
-    holds, None where unbounded.
+    holds, None where unbounded. `regrouped(state, rows, token, active)` is
+    `advance(reindex(state, rows), token, active)` in one call, its state and
+    logits theirs exactly, a scanned run's bank gathered a layer at a time as
+    the layer steps rather than whole beforehand (row 14271); None where the
+    ops compose the two (`regrouped_advance`).
     """
 
     advance: Advance
@@ -150,6 +155,17 @@ class DecodeOps:
     draft_tree: DraftTree | None = None
     crosses: Callable[[jax.Array, jax.Array], jax.Array] | None = None
     capacity: int | None = None
+    regrouped: Regrouped | None = None
+
+
+def regrouped_advance(ops: DecodeOps, state: DecoderState, rows: jax.Array, token: jax.Array,
+                      active: jax.Array) -> DecoderState:
+    """`ops.advance(ops.reindex(state, rows), token, active)`: each row's state gathered from row `rows`
+    names, then its token fed where `active`, an inactive row holding its gathered parent's; in one call
+    where the ops make one (`DecodeOps.regrouped`)."""
+    if ops.regrouped is not None:
+        return ops.regrouped(state, rows, token, active)
+    return ops.advance(ops.reindex(state, rows), token, active)
 
 
 class Strategy(Protocol):
@@ -472,16 +488,15 @@ def _beam_rows(parent, prompts: int, width: int):
     return (parent + jnp.arange(prompts)[:, None] * width).reshape(-1)
 
 
-def _beam_continue(state: DecoderState, beams: StepState, ops: DecodeOps, parent, token,
-                   forward, real, prompts: int, width: int):
-    """The `width` beams the step carries on with, each parent's decode state
-    gathered onto its child's row before the child's token is committed."""
+def _beam_continue(beams: StepState, parent, token, forward, real, prompts: int, width: int):
+    """The `width` beams the step carries on with: each child's parent row, which the child's decode state
+    is gathered from as its token is fed (`regrouped_advance`), its sampling state gathered from its parent's
+    and its token committed, and the tokens."""
     parents = gather_positions(parent, forward)
     selected = gather_positions(token, forward).reshape(-1)
-    state = ops.reindex(state, _beam_rows(parents, prompts, width))
-    beams = jax.tree.map(lambda leaf: jnp.take(leaf, _beam_rows(parents, prompts, width), axis=0),
-                         beams)
-    return state, beams.commit(selected, real), selected
+    rows = _beam_rows(parents, prompts, width)
+    beams = jax.tree.map(lambda leaf: jnp.take(leaf, rows, axis=0), beams)
+    return rows, beams.commit(selected, real), selected
 
 
 def _completed(done: Completed, search: Beam, top, extending, position: int, *,
@@ -565,8 +580,7 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
 
         alive = best + hit.astype(jnp.float32) * DEAD
         _, forward, kept = _ranked(alive, width, search.boundaries)
-        state, beams, selected = _beam_continue(carry.state, carry.beams, ops, parent, token, forward,
-                                                real, prompts, width)
+        rows, beams, selected = _beam_continue(carry.beams, parent, token, forward, real, prompts, width)
 
         searching = carry.extending & (position < limit)
         done, completed = _completed(carry.done, search, top, searching, position,
@@ -579,15 +593,15 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         worst = jnp.where(done.flag, jnp.min(done.score, axis=1, keepdims=True), DEAD)
         extending = carry.extending & jnp.any(live[:, :1] / jnp.power(reach, penalty) > worst,
                                 axis=-1, keepdims=True)
-        # The reparented rows' state: a scanned run's layers step their slices of its gathered bank in
-        # place (`donated_state`), the loop copying the whole bank into its carry once a step (row 14271,
-        # open); an unrolled stack's layers write their next states apart, into the buffers the loop
-        # carries, which their gather made states of their own, where stepped in place on the gathered rows
-        # the loop copied each back.
+        # The reparented rows' state, gathered and stepped in one call: a scanned run's layers each gather
+        # their slices of its bank and step them in place (`donated_state`), the loop carrying the bank
+        # whole, no copy of it (row 14271); an unrolled stack's layers write their next states apart, into
+        # the buffers the loop carries, which their gather made states of their own, where stepped in place
+        # on the gathered rows the loop copied each back.
         from dew.nn.backbones.decoder_stages import scanned
 
         with donated_state() if scanned() else contextlib.nullcontext():
-            state = ops.advance(state, selected, real)
+            state = regrouped_advance(ops, carry.state, rows, selected, real)
         drawn = gather_positions(grown, forward).reshape(prompts * width, budget)
         scored = gather_positions(traced, forward).reshape(prompts * width, budget)
         # The three are None together, where the search asks for no boundaries.

@@ -38,7 +38,7 @@ from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
 from dew.nn.kernels import recurrence
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, kept, stated
 from dew.nn.linear import Heads, fork_start, forked_scan, over_sequence, sequence_entered, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.norms import RMSNorm
@@ -80,7 +80,8 @@ class LightningAttention(nn.Module):
     place among `layers` (`MixerCall.depth`). The decode state is `recurrent_state` `[B, H, D, D]` in
     at least fp32, which the first decode call only allocates."""
 
-    reads: ClassVar[frozenset[str]] = frozenset({"forks"})
+    # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
+    reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
     (`dew.batch.Forks`), each from the memory its parent leaves (`dew.nn.linear.forked_scan`); none of the
     others: a recurrence reads every earlier token of its document, with no mask or bias to narrow it."""
@@ -142,6 +143,8 @@ class LightningAttention(nn.Module):
         batch, length, _ = x.shape
         tokens = coordinates_of(call.metadata, batch, length)
         shards = sequence_split(call.decode, tokens)
+        # A server's mixed call runs its rows' memories apart, its projections and norm on its one row.
+        admitted = admitted_rows(self, call.metadata, length, STATE) if call.decode else None
         qkv = ACTIVATIONS[self.activation](self.qkv_proj(x))
         heads = qkv.reshape(batch, length, self.num_heads, 3 * self.head_dim)
         query, key, value = jnp.split(heads, 3, axis=-1)
@@ -159,9 +162,10 @@ class LightningAttention(nn.Module):
             log_decay = jnp.where(tokens.valid[:, :, None], log_decay, 0.0)
             value = jnp.where(tokens.valid[:, :, None, None], value, 0)
         held = None
+        rows = batch if admitted is None else admitted.rows
+        spec = self.cache_spec(rows) if call.decode else {}
         if call.decode:
-            spec = self.cache_spec(batch)
-            stated(spec, STATE, (batch, self.num_heads, self.head_dim, self.head_dim), wide)
+            stated(spec, STATE, (rows, self.num_heads, self.head_dim, self.head_dim), wide)
             held = cache_variables(self, spec)[STATE]
         if tokens.forks is not None:
             # Each document from the memory its parent leaves, a root from the row's; a cached call's memory
@@ -188,16 +192,24 @@ class LightningAttention(nn.Module):
                                 shards, (query, key, value, log_decay, tokens.starts), (),
                                 heads=Heads(self.num_heads, self.num_heads, dict.fromkeys(range(4), 2)))
         else:
-            if held is not None and length == 1:
-                out, _, final = recurrence.step_reference(LIGHTNING, recurrence.Step(
-                    state=held.value, query=query[:, 0], key=key[:, 0], value=value[:, 0],
-                    log_decay=log_decay[:, 0], active=None if tokens.valid is None else tokens.valid[:, 0]))
-                out = out[:, None]
+            def recur(heads, valid, state):
+                # A decoding row's token stepped, a sequence's tokens chunked, from `state` where held.
+                query, key, value, log_decay = heads
+                if state is not None and query.shape[1] == 1:
+                    out, _, final = recurrence.step_reference(LIGHTNING, recurrence.Step(
+                        state=state, query=query[:, 0], key=key[:, 0], value=value[:, 0],
+                        log_decay=log_decay[:, 0], active=None if valid is None else valid[:, 0]))
+                    return out[:, None], final
+                return chunk(LIGHTNING, Chunk(query, key, value, log_decay=log_decay, state=state,
+                                              starts=None if admitted else tokens.starts,
+                                              firsts=None if admitted else tokens.firsts),
+                             chunk_size=self.chunk_size, max_segments=tokens.max_segments)
+
+            heads = (query, key, value, log_decay)
+            if admitted is not None and held is not None:
+                out, final = admitted.held(recur, heads, tokens.valid, held.value, spec[STATE])
             else:
-                out, final = chunk(LIGHTNING, Chunk(query, key, value, log_decay=log_decay,
-                                                    state=None if held is None else held.value,
-                                                    starts=tokens.starts, firsts=tokens.firsts),
-                                   chunk_size=self.chunk_size, max_segments=tokens.max_segments)
+                out, final = recur(heads, tokens.valid, None if held is None else held.value)
             if held is not None:
                 # The memory kept in the cache's dtype, as it always was.
                 kept(held, final.astype(held.value.dtype), STATE)
@@ -228,6 +240,9 @@ class LightningAttentionMixer(MixerBase):
 
     residuals = (Residual.CONTEXT, Residual.SCAN)
     reads_depth = True
+    # A server's mixed call: its rows' recurrences apart (`dew.nn.kv_cache.AdmittedRows`), its projections
+    # on the call's one row.
+    mixed_step = True
     # Each document from the memory its parent leaves (`dew.nn.linear.forked_scan`).
     reads_forks = True
 

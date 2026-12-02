@@ -58,7 +58,7 @@ from .grouped_launch import INTERPRETED, _GroupedLaunch
 from .grouped_triton import Gmm, Tgmm, _gradient_sides, _product_sides
 from .templates import base, copies
 from .templates.gemm import tiling
-from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms, sides_in_order
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms
 from .templates.product import Product, eight
 
 if TYPE_CHECKING:
@@ -380,11 +380,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         whose issuer's bundle takes it: the derivation's, each group's tiles tried before the next's, so a
         call the most capable issuer takes but derives no tile of (a B200's paired product of three outputs,
         whose register model holds none on tcgen05) runs on the next issuer's (mma.sync's); none on a GPU
-        where a side operand's axes are out of the launch's order (`hooks.sides_in_order`, row 14207), before
+        where a side operand's axes are out of the launch's order (`hooks.sides_in_order`), before
         any tile is searched."""
         from .templates import bundles
 
-        if not generation.tpu(target) and not sides_in_order(ba.arguments['hooks']):
+        if not generation.tpu(target) and not ba.arguments['hooks'].sides_in_order:
             return ()
 
         found = bundles.groups(target.generation, ba.arguments['tokens'].dtype, stated=True,
@@ -694,7 +694,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         steps = self._steps(ba, config)
-        scope = self._scope(ba, config, family, steps)
+        scope = self._scope(ba, config, family, steps, target)
         shared = resources.program_shared(generation.shared_budget(target), config.programs)
         most = shared // ((config.block_m + config.block_n) * config.block_k)
         if steps is not None:
@@ -931,19 +931,23 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         ran, tile = self._ran(ba, config, target)
         ran_family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        return resources.shared_bytes(family, self._scope(ran, tile, ran_family, self._steps(ran, tile))(
-            config.stages))
+        scope = self._scope(ran, tile, ran_family, self._steps(ran, tile), target)
+        return resources.shared_bytes(family, scope(config.stages))
 
-    def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None) -> Callable:
+    def _scope(self, ba, config: tiling.Tiles, family: mosaic.Family, steps: int | None, target) -> Callable:
         """The launch's allocations at a ring depth (`_allocations`) on `family`, `steps` deep, the call as
         it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without the register model."""
 
+        from .templates.gemm.hooks import epilogue_scratch
+
+        scratch = epilogue_scratch(ba.arguments['hooks'], family, config, _stored_dtypes(ba), target)
         def scope(stages: int) -> resources.Scope:
             staged = dataclasses.replace(config, stages=stages)
             # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
             allocations = dataclasses.replace(self._allocations(ba, staged, family),
                                               carried=bool(ba.arguments.get('exact_sums')))
-            return allocations.scope(family, staged, steps, rewritten=self.rewritten(ba, family))
+            return allocations.scope(family, staged, steps, rewritten=self.rewritten(ba, family),
+                                     epilogue_scratch=scratch)
         return scope
 
     def _steps(self, ba, config: tiling.Tiles) -> int | None:
@@ -1152,14 +1156,16 @@ class MosaicGmm(_Mosaic):
         aligned = super()._aligned(ba, target, config=config)
         hooks = aligned.arguments['hooks']
         depth = self._padded_extents(ba).get('depth')
+        # A binding aligned once keeps its mask (planning aligns the bound call again). A call
+        # with no issuing family cannot use a mask; rebuilding it would recheck the same side axes.
+        if hooks.prologue is None or hooks.depth_masked or depth is None:
+            return aligned
+        if not (layouts := self._families(ba, target)):
+            return aligned
+        steps = self._step_sizes(ba) or layouts[0].depths(ba.arguments['tokens'].dtype)
         padded = self._padded_extents(aligned).get('depth')
-        # A depth run with its last step partial (`_partial_axes`) is masked too, its mask a vector of the
-        # depth whose last step's load past it reads zeros.
-        layouts = self._families(ba, target)
-        steps = self._step_sizes(ba) or (layouts[0].depths(ba.arguments['tokens'].dtype) if layouts else ())
-        whole = depth is not None and any(depth % step == 0 for step in steps)
-        # A binding aligned once keeps its mask (planning aligns the bound call again: `_ran`, `registers`).
-        if hooks.prologue is None or depth is None or (depth == padded and whole) or hooks.depth_masked:
+        # A partial final step also needs the mask, even when the input wasn't padded.
+        if depth == padded and any(depth % step == 0 for step in steps):
             return aligned
         abstract = isinstance(ba.arguments['tokens'], jax.ShapeDtypeStruct)
         valid = (jax.ShapeDtypeStruct((padded,), jnp.float32) if abstract
@@ -1302,6 +1308,7 @@ class MosaicGmm(_Mosaic):
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
+                           uniform_depth=bool(ba.arguments.get('dense')),
                            stored=_stored_bytes(ba, rows, width), itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target),
                            step_seconds=pricing.step_seconds(unswapped, target, itemsizes, decoded,
@@ -1769,7 +1776,7 @@ class MosaicTgmm(_Mosaic):
                                  depth=rows, called=rows, groups=groups, per=None if whole else groups,
                                  bounded=not (bool(ba.arguments.get('dense')) or whole_steps))
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
-                           held=groups * depth, width=width,
+                           held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
                            stored=jnp.dtype(ba.arguments['out_dtype']).itemsize,
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target),
                            step_seconds=pricing.step_seconds(tile, target, itemsizes, issued=tokens.dtype),
@@ -2250,10 +2257,45 @@ def _rows_of(launches, arguments) -> int:
     return (arguments[7] if len(arguments) > 7 and arguments[7] is not None else arguments[0]).shape[0]
 
 
+def _pinned_epilogue(implementation, arguments, options, pin):
+    """Transfer a validated original pin to just the issued key; ordinary launch validation and
+    tuning observers must still see the restricted binding and its actual config."""
+    from . import tuning
+
+    key = tuning._launch_key(implementation.keyed(implementation.bind(*arguments, **options)))
+    with tuning.pinned({key: pin}):
+        return implementation(*arguments, **options)
+
+
+def _output_launch(call, route, arguments, options):
+    """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
+    Use the chosen binding's prepared epilogue. All prologue arguments and route previews are intact."""
+    from .templates.gemm import grouped_epilogue
+
+    implementation, ba = call.bound[route.kernel]
+    pin = implementation.pinned(ba, exact=True)
+    if pin is not None:
+        implementation.taken(ba)
+    checked = grouped_epilogue.restriction(ba)
+    if checked is None:
+        if pin is None and implementation.pinned(ba) is not None:
+            implementation.taken(ba)
+        why = selection.Refusal('epilogue domain', 'the epilogue needs the whole grouped output',
+                                'ledger 13734', 'handoff')
+        return dataclasses.replace(route, kernel='xla', refusal=why), XLA
+    # Both emitters already store the epilogue of a zero accumulator past the groups.
+    hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
+    options = {**options, 'hooks': hooks}
+    if pin is not None:
+        return route, functools.partial(_pinned_epilogue, implementation, arguments, options, pin)
+    return route, functools.partial(implementation, *arguments, **options)
+
+
 def launched(launches, arguments, options, *, product: Product, whole: bool,
-             selected: generation.Route | None = None):
+             selected: generation.Route | None = None, visible_epilogue: bool = False):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it,
-    ready to call, `APART` where a paired call's products run apart, or None where XLA's program takes it:
+    ready to call, `APART` where a paired call runs apart, `XLA` where the hook needs the complete call
+    with its original row tables, or None where the usual transport retry or XLA program takes it:
     on the call's target, a CPU process's own (whose
     kernels run nowhere, so XLA's program takes every call and a kernel `generation.chosen` names raises)
     or the GPU it states (`generation.assumed`). Every branch insists on a named kernel. `selected`, the
@@ -2263,11 +2305,15 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     # A caller's route is taken as it found it unless it names a launch its operands' placement refuses
     # (`whole`; a preview of their shapes alone, row 13724): the call is then selected again as it lies.
     if selected is None or (not whole and selected.kernel not in ('xla', APART.name)):
-        route = selection.select(GROUPED, case)
-    else:
-        route = generation.published(selected)
+        selected = selection.decided(GROUPED, case)
+    finish = None
+    if visible_epilogue and selected.kernel in ('mosaic', 'triton'):
+        selected, finish = _output_launch(case.call, selected, arguments, options)
+    route = generation.published(selected)
     if (collected := _WEIGHED.get()) is not None:
         collected.append((case.call, route.kernel))
+    if finish is not None:
+        return finish
     if route.kernel in ('xla', APART.name):
         return None if route.kernel == 'xla' else APART
     return functools.partial(case.call.implementation(route.kernel), *arguments, **options)

@@ -40,6 +40,7 @@ from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
 from dew.objectives.lm.chunked import head_products
 from dew.state import Accumulation, TrainState, apart, taken, together
+from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
 from dew.training.diloco import group_of, windowed
 from dew.training.distributed import microbatch, microbatch_shapes
@@ -262,6 +263,28 @@ def copies_narrow(settings: StepSettings, state: TrainState) -> bool:
     state's collections), so a search may read a rung and its copy-free form as one."""
     return (settings.step is None and not settings.dynamic_scale and settings.diloco is None
             and narrow_copies(state))
+
+
+def step_weights(executable: jax.stages.Compiled) -> Origins:
+    """The origins of a compiled step's entry parameters (`entry_weights`), read off the arguments it traced
+    (`_candidate`: the state apart from its frozen trees, those trees, the batch and the microbatch's part):
+    the model's variables are the state's own (`variables`), its narrow copies (`compute`), its replicas'
+    (`ReplicaState.variables`) and its frozen trees; its optimizer's state, averages, sums, counters, key
+    and scale, the batch and the part are not. Every origin unknown for an executable over other
+    arguments."""
+    arguments, keywords = jax.tree.unflatten(executable.in_tree, range(executable.in_tree.num_leaves))
+    if keywords or len(arguments) != 4 or not isinstance(arguments[0], TrainState):
+        return lambda number, element: None
+    moving, held, batch, part = arguments
+    marks = jax.tree.map(lambda _: False, moving)
+    variables = {"variables": jax.tree.map(lambda _: True, moving.variables),
+                 "compute": jax.tree.map(lambda _: True, moving.compute)}
+    if moving.inner is not None:
+        variables["inner"] = dataclasses.replace(marks.inner, variables=jax.tree.map(lambda _: True,
+                                                                                     moving.inner.variables))
+    leaves = [*jax.tree.leaves(dataclasses.replace(marks, **variables)), *[True] * len(jax.tree.leaves(held)),
+              *[False] * len(jax.tree.leaves((batch, part)))]
+    return entry_weights(executable, leaves)
 
 
 def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,

@@ -306,6 +306,107 @@ def test_a_quantized_caches_scales_and_codes_are_its_formats_quotients(quantized
     np.testing.assert_array_equal(np.asarray(codes).view(np.uint8), np.asarray(rounded).view(np.uint8))
 
 
+
+def _two_key_window(layout, tokens, *, sinks=False):
+    """A cached layer with Q=(x0,x0), K=(x1,x2), V=x3 and one observable output channel."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.mixer_base import MixerContext
+    from dew.nn.mixers.attention import CausalSelfAttention
+
+    context = MixerContext(emb_features=4, num_heads=1, num_kv_heads=1, head_dim=128, max_seq_len=64,
+                           sliding_window=2, kv_cache=layout, dtype=jnp.bfloat16, qk_norm=False,
+                           attention_sinks=sinks)
+    layer = CausalSelfAttention(context, nope=True)
+    variables = layer.init(jax.random.key(4), tokens[:, :1], MixerCall(decode=True))
+    for name, rows, cols in (("q_proj", [0, 0], [0, 1]), ("k_proj", [1, 2], [0, 1]),
+                             ("v_proj", [3], [0]), ("o_proj", [0], [0])):
+        kernel = variables["params"][name]["kernel"]
+        indices = jnp.asarray(rows), jnp.asarray(cols)
+        variables["params"][name]["kernel"] = jax.tree.map(
+            lambda w, at=indices: jnp.zeros_like(w).at[at].set(1), kernel)
+    with generation.chosen(attention="reference"):
+        _, mutable = layer.apply(variables, tokens, MixerCall(decode=True), mutable=["cache"])
+    return layer, {**variables, **mutable}
+
+
+def test_an_accurate_paged_step_gathers_its_window_instead_of_the_fold():
+    """Two opposed values expose the form's rounding; a larger logit outside the window must not enter it."""
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.precision import Numerics
+
+    layout = KVCache(page_size=16)
+    prefix = jnp.zeros((1, 17, 4), jnp.bfloat16).at[:, 15:].set(
+        jnp.asarray([[1, 2**28, 0, 256], [1, 2**27, 0, 1]], jnp.bfloat16))
+    layer, variables = _two_key_window(layout, prefix, sinks=True)
+    token = jnp.asarray([[[1, 2**27, 16, -1]]], jnp.bfloat16)
+
+    def step():
+        out, cache = layer.apply(variables, token, MixerCall(decode=True), mutable=["cache"])
+        np.testing.assert_array_equal(cache["cache"][CURSOR], [18])
+        return np.asarray(out[0, 0, 0])
+
+    with generation.assumed("sm90"), generation.chosen(attention_mainloop="portable"):
+        with generation.run_precision(Numerics(forms="fast")), generation.routes() as fast_routes:
+            fast = step()
+        assert [r.kernel for r in fast_routes if r.choice == "paged_decode"] == ["template"]
+        with generation.run_precision(Numerics(forms="accurate")), generation.routes() as routes:
+            accurate = step()
+            assert [r.kernel for r in routes if r.choice == "paged_decode"] == ["gathered"]
+            # With a sink the natural walk scales the logits before subtraction. They are one apart
+            # in fp32; the fast raw fold subtracts first, then scales the difference 16 / sqrt(128).
+            def context(delta):
+                weight = np.exp(-np.float32(delta))
+                numerator = np.float32(jnp.bfloat16(weight)) - 1
+                return jnp.bfloat16(numerator / (1 + weight))
+
+            np.testing.assert_array_equal(accurate, context(1))
+            np.testing.assert_array_equal(fast, context(16 / np.sqrt(128)))
+            for named in ("template", "triton"):
+                with generation.chosen(paged_decode=named), pytest.raises(KernelRefused) as refused:
+                    step()
+                assert refused.value.first.code == "form"
+
+
+@pytest.mark.parametrize("layout", [KVCache(), KVCache(page_size=16)], ids=["dense", "paged"])
+@pytest.mark.parametrize("named", [False, True], ids=["auto", "template"])
+def test_accurate_mixed_decode_reads_the_continuing_prompts_own_prefix(layout, named):
+    """One row decodes while the other admits a two-token continuation over its own previous value."""
+    from dew.batch import coordinates
+    from dew.nn.inputs import Admitted, AttentionMetadata, MixerCall
+    from dew.nn.precision import Numerics
+
+    prefix = jnp.zeros((2, 2, 4), jnp.bfloat16).at[..., 3].set(jnp.asarray([[256, 8], [512, 16]]))
+    layer, variables = _two_key_window(layout, prefix)
+    table = variables["cache"][TABLE][1:2] if layout.page_size else None
+    admitted = Admitted(jnp.asarray([1]), jnp.asarray([2]), tables=table, continuing=True)
+    valid = jnp.asarray([[True, False, True, True, False]])
+    call = MixerCall(AttentionMetadata(admitted=admitted, coordinates=coordinates(valid.shape, valid=valid)),
+                     decode=True)
+    tokens = jnp.zeros((1, 5, 4), jnp.bfloat16).at[..., 3].set(jnp.asarray([[4, 128, 2, 6, 128]]))
+    choices = {"attention": "template"} if named else {}
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="portable", **choices),
+          generation.run_precision(Numerics(forms="accurate")), generation.routes() as routes):
+        out, mutable = layer.apply(variables, tokens, call, mutable=["cache"])
+    np.testing.assert_array_equal(mutable["cache"][CURSOR], [3, 4])
+    np.testing.assert_array_equal(np.asarray(out)[0, [0, 2, 3], 0], [6, 9, 4])
+    assert any(r.choice == "attention_mainloop" for r in routes)
+    if named:
+        np.testing.assert_array_equal(out[0, 4], 0)
+        # Two ordinary gathered steps, not the mixed prompt implementation. Row zero is idle on step two.
+        second_valid = jnp.asarray([[False], [True]])
+        second = MixerCall(AttentionMetadata(coordinates=coordinates(second_valid.shape, valid=second_valid)),
+                           decode=True)
+        with (generation.run_precision(Numerics(forms="accurate")),
+              generation.chosen(attention="reference", decode="reference", paged_decode="gathered")):
+            first, state = layer.apply(variables, tokens[0, jnp.asarray([0, 2]), None],
+                                       MixerCall(decode=True), mutable=["cache"])
+            last, state = layer.apply({**variables, **state}, tokens[0, jnp.asarray([1, 3]), None], second,
+                                      mutable=["cache"])
+        np.testing.assert_array_equal(out[0, jnp.asarray([0, 2, 3])], jnp.concatenate((first[:, 0], last[1])))
+        jax.tree.map(np.testing.assert_array_equal, mutable, state)
+
+
 @pytest.mark.parametrize("tpu", ["v5e", "v6e"])
 @pytest.mark.parametrize("declared", ["highest", "float32", "F32_F32_F32", "bfloat16"])
 def test_a_v5e_refuses_the_tpu_paged_decode_wherever_a_run_declares_fp32_products(tpu, declared):
@@ -417,6 +518,28 @@ def _decode_drawn(rows: int, capacity: int, kv_heads: int, width: int):
         return key, value, jax.random.normal(streams[2], (rows, 2 * kv_heads, width), jnp.bfloat16)
 
     return draw
+
+
+
+def test_an_otherwise_eligible_tpu_paged_step_refuses_the_accurate_form():
+    """Same query and unwindowed, unsunk BF16 pool in both forms: only the requested arithmetic changes."""
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.precision import Numerics
+
+    decoder = Decoder(KVCache(page_size=16), 64)
+    key = jax.ShapeDtypeStruct((1, 1, 1, 128), jnp.bfloat16)
+    query = jax.ShapeDtypeStruct((1, 2, 128), jnp.bfloat16)
+    args = key, key, jnp.zeros((1, 1), jnp.int32), query, jnp.ones((1,), jnp.int32)
+    cache = jax.eval_shape(decoder.init, jax.random.key(0), *args)
+    step = jax.jit(lambda cache, *args: decoder.apply(cache, *args, mutable=["cache"]))
+    with (generation.assumed("v5e"), jax.default_matmul_precision(None),
+          generation.chosen(paged_decode="tpu")):
+        with generation.run_precision(Numerics()), generation.routes() as routes:
+            step.trace(cache, *args)
+        assert [r.kernel for r in routes if r.choice == "paged_decode"] == ["tpu"]
+        with generation.run_precision(Numerics(forms="accurate")), pytest.raises(KernelRefused) as exc:
+            step.trace(cache, *args)
+        assert exc.value.first.code == "form"
 
 
 @pytest.mark.parametrize("starts", [None, (3, 17)], ids=["whole", "window"])

@@ -47,6 +47,15 @@ class Hooks:
     """Whether the prologue's result is zeroed past the call's depth by its last side vector
     (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned`)."""
 
+    @functools.cached_property
+    def sides_in_order(self) -> bool:
+        """Whether Mosaic GPU can load these sides in their declared order. It tests a binding's
+        families during search and for explicit pins; no candidate changes the side axes."""
+        from .sides import in_launch_order
+
+        return (all(in_launch_order(axes, 'prologue') for axes in self.prologue_axes)
+                and all(in_launch_order(axes, 'epilogue') for axes in self.epilogue_axes))
+
     def before(self):
         """The prologue as a kernel traces it: on the squeezed side tiles."""
         return _unsqueezing(self.prologue, self.prologue_broadcast)
@@ -284,23 +293,51 @@ def read_out(family, part: tuple[int, int], dtypes: tuple, forms: tuple, staging
                                                 local=column_local(epilogue)))
 
 
+def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
+    """Mosaic's shared scratch for the epilogue in this consumer's finish. Trace its actual chunk,
+    not the square tile used to check admission. The fork's estimator handles nested programs and
+    takes the peak of sequential operations, not one allocation per reduction or per consumer.
+    """
+    if hooks.epilogue is None or not family.reduction_scratch:
+        return 0
+    from jax._src.pallas.mosaic_gpu import lowering
+
+    from dew.nn.kernels import launches, tuning
+    from dew.nn.kernels.templates.gemm import pricing, quantized
+
+    rows, width = tile.share, pricing.tile_columns(tile, family)
+    forms = quantized.forms_of(hooks.out_forms, dtypes)
+    epilogue = hooks.after()
+    if not callable(epilogue):
+        raise TypeError("pricing a GEMM epilogue requires its live callable")
+    columns = read_out(family, (rows, width), dtypes, forms, tile.staging, epilogue).columns
+    shape = (rows, columns or family.chunk_columns(width))
+    extents = {"rows": rows, "groups": rows, "columns": shape[1]}
+    acc = jax.ShapeDtypeStruct(shape, jnp.float32)
+    sides = tuple(jax.ShapeDtypeStruct(tuple(extents[axis] for axis in axes), dtype)
+                  for axes, dtype in zip(hooks.epilogue_axes, hooks.epilogue_dtypes[1:], strict=True))
+    arguments = (acc,) * hooks.accumulators + sides
+    layout = family.layout
+    params = family.compiled_with(approx_math=False)
+    def scratch() -> int:
+        with (launches.tracing_body(interpret=False), quantized.epilogue_layout(layout)):
+            program = jax.make_jaxpr(epilogue)(*arguments)
+        ctx = lowering.ResourceEstimatorContext(reduction_scratch_bytes=family.reduction_scratch,
+                                               lowering_semantics=params.lowering_semantics,
+                                               axis_names=lowering._AxisNames(("programs",), wg="wg"))
+        return lowering._estimate_resources(ctx, program.jaxpr).smem_scratch_bytes
+
+    with generation.assumed(target):
+        key = ("epilogue_scratch", arguments, hooks.epilogue_broadcast, layout,
+               params.lowering_semantics, family.reduction_scratch)
+        return tuning.once_a_call(hooks.epilogue, key, scratch)
+
+
 def hook_lowers(hook, tiles: tuple, target) -> bool:
     """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `hooks.lowers`): a caller's
     hook asked before it is bound to a launch (`dew.nn.gated_mlp`'s gated product)."""
     dtype = tiles[0].dtype if tiles else jnp.bfloat16
     return _lowers(hook, tiles, (), target, dtype, epilogue=True)
-
-
-def sides_in_order(hooks: Hooks) -> bool:
-    """Whether each of `hooks`' side operands names the launch axes it follows in the order a Mosaic GPU
-    launch lays its own tile (`sides.in_launch_order`), which it loads the side's tile in and whose lowering
-    takes no transpose: an epilogue adding one on its columns before its rows found no layout in Mosaic GPU's
-    inference on wgmma (row 14207), so another route takes it (Triton's, which transposes a tile, or the
-    portable program)."""
-    from dew.nn.kernels.templates.gemm.sides import in_launch_order
-
-    return (all(in_launch_order(axes, 'prologue') for axes in hooks.prologue_axes)
-            and all(in_launch_order(axes, 'epilogue') for axes in hooks.epilogue_axes))
 
 
 def hooks_lower(ba, dtype, target) -> bool:

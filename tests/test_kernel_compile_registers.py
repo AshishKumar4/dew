@@ -479,3 +479,65 @@ def test_a_case_runs_as_another_builds_verdicts_select_its_program():
     verdicts = [any(refused for *_, refused in cert["kernels"].values())
                 for cert in refusing["certifications"]]
     assert verdicts[0] and not verdicts[-1], refusing["certifications"]
+
+
+@lowers("sm90")
+def test_rebuilt_judge_preserves_mixed_and_rejected_fallback_judgments(monkeypatch):
+    """Under a non-host CUDA build (`_Rebuilt`), a mixed Mosaic+Triton executable falls back to native decode
+    on the same serialized thunks so the Triton kernel preserves its disassembly (`uses_tmem is False`) and
+    is the only kernel in `unqualified` while the Mosaic kernel carries the alternate build's assembly
+    evidence; a real ptxas rejection of invalid PTX falls back to native decode while preserving typed
+    `rejected` evidence."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
+
+    rebuilt_builds = [build for build in kc.judged_builds("sm90") if build not in kc.cuda_builds()]
+    if not rebuilt_builds:
+        pytest.skip("environment judges no non-host CUDA build on sm90")
+    other = rebuilt_builds[0]
+    shapes = (jax.ShapeDtypeStruct((64, 128), jnp.float16), jax.ShapeDtypeStruct((128, 128), jnp.float16))
+
+    def doubled(x_ref, o_ref):
+        o_ref[...] = x_ref[...] * 2
+
+    row = jax.ShapeDtypeStruct((1024,), jnp.float32)
+    doubling = pl.pallas_call(doubled, out_shape=row, compiler_params=pltriton.CompilerParams(),
+                              name="doubled__l0123456789")
+    product = _register_bound_product(128)
+
+    def mixed(a, b, vec):
+        return product(a, b), doubling(vec)
+
+    mixed_case = KernelCase("mixed_mosaic_triton", lambda: (mixed, (*shapes, row)))
+    (mixed_run,) = kc._compiled_here([mixed_case], "sm90", builds=(other,))
+    assert "error" not in mixed_run, mixed_run
+    triton_bins = [binary for binary in mixed_run["binaries"] if binary["kind"] == "triton"]
+    triton_names = sorted(assembled.launch_name(b["kernel"], b["launch"]) for b in triton_bins)
+    assert triton_bins and all(binary["uses_tmem"] is False for binary in triton_bins), triton_bins
+    assert mixed_run["unqualified"] == triton_names, (mixed_run["unqualified"], triton_names)
+    assert not mixed_run["rejected"] and not mixed_run["unjudged"], mixed_run
+    (module,) = mixed_run["modules"].values()
+    (mosaic_kernel,) = [kernel for kernel in mixed_run["kernels"] if kernel["kind"] == "mosaic_gpu"]
+    expected = kc._assembly(module, "sm90", other)
+    assert expected.read is not None and expected.binary is not None, expected
+    assert mosaic_kernel["ptxas"] == f"{other}'s compile of its PTX", mosaic_kernel
+    assert mosaic_kernel["registers"] == expected.read.registers, (mosaic_kernel, expected)
+    assert mosaic_kernel["binary_registers"] == expected.binary.registers, (mosaic_kernel, expected.binary)
+    assert mosaic_kernel["binary_spilled"] == expected.binary.spills, (mosaic_kernel, expected.binary)
+    assert tuple(mosaic_kernel["sass"]) == tuple(expected.binary.sass or ()), (mosaic_kernel, expected.binary)
+
+    # Feed real invalid PTX into the alternate build's ptxas so rejection traverses real `_assembly` and
+    # preserves both native decode (`uses_tmem is False`) and typed `rejected` failure evidence.
+    mosaic_case = KernelCase("rejected_mosaic", lambda: (_register_bound_product(128), shapes))
+    bad_ptx = "//\n.version 8.0\n.target sm_90a\n.address_size 64\nnot an instruction;\n"
+    monkeypatch.setitem(kc.PTX, module, bad_ptx)
+    kc._assembly.cache_clear()
+    try:
+        (rejected_run,) = kc._compiled_here([mosaic_case], "sm90", builds=(other,))
+    finally:
+        kc._assembly.cache_clear()
+    assert "error" not in rejected_run, rejected_run
+    (mosaic_key,) = rejected_run["modules"]
+    assert list(rejected_run["rejected"]) == [mosaic_key] and rejected_run["rejected"][mosaic_key].strip()
+    assert any("ptxas rejects" in msg for msg in kc.mosaic_failures([rejected_run])), rejected_run
+    assert any(binary["uses_tmem"] is False for binary in rejected_run["binaries"]), rejected_run["binaries"]

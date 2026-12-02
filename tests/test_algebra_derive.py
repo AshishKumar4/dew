@@ -972,6 +972,78 @@ def test_scalar_weights_broadcast_before_subnormal_moment_dispatch(mode):
         np.testing.assert_array_equal(gradient, np.full(x.shape, 0.25, np.float32))
 
 
+@pytest.mark.parametrize("mode", ["direct", "walk", "merge"])
+def test_weighted_moments_keep_subnormal_variance_nonnegative_and_exact_cotangent_bits(mode):
+    """Subnormal-weight rows keep a single-live-sample variance zero (never negative) and preserve
+    stored subnormal cotangents through reverse-over-forward variance centering on FTZ backends."""
+    from dew.algebra import moments
+
+    weighted = (moments.weighted_moments if mode == "direct"
+                else functools.partial(moments.chunked_moments, tile=1, mode=mode))
+    t = np.float32(2.0 ** -23)
+    single_x = np.asarray([[np.float32((1.0 + 3.0 * t) * 2.0 ** 60), 0.0]], np.float32)
+    single_w = np.asarray([[np.float32((1.0 + 16.0 * t) * 2.0 ** -127), 0.0]], np.float32)
+    mean, variance = jax.jit(weighted)(single_x, single_w)
+    np.testing.assert_array_equal(mean, [single_x[0, 0]])
+    np.testing.assert_array_equal(variance, [0.0])
+
+    x = np.asarray([[0.0, 0.0]], np.float32)
+    w = np.asarray([[2.0 ** -128, 1.0]], np.float32)
+    dx = np.asarray([[1.0, 0.0]], np.float32)
+
+    def jvp_var(xv):
+        return jax.jvp(lambda a: weighted(a, w)[1].sum(), (xv,), (dx,))[1]
+
+    mixed = jax.jit(jax.grad(jvp_var))(x)
+    expected = np.asarray([[2.0 ** -127, -(2.0 ** -127)]], np.float32)
+    np.testing.assert_array_equal(np.asarray(mixed).view(np.uint32), expected.view(np.uint32))
+
+    # Subnormal narrow weights must be classified before widening so large-mean centering does not
+    # round small x values onto one binade before differentiating the mean.
+    mx = np.asarray([1.0, 0.0, 2.0 ** 30], np.float32)
+    mw = np.asarray([0.0, 0.0, 2.0 ** -24], np.float16)
+    mdw = np.asarray([1.0, -1.0, 0.0], np.float16)
+    _, dm = jax.jit(lambda xv, wv, dwv: jax.jvp(lambda w_: weighted(xv, w_)[0], (wv,), (dwv,)))(mx, mw, mdw)
+    np.testing.assert_array_equal(dm, np.float32(2.0 ** 24))
+
+
+@pytest.mark.parametrize("argnum", [0, 1], ids=["value", "weight"])
+@pytest.mark.parametrize("mode", ["direct", "walk", "merge"])
+def test_weighted_moments_keep_subnormal_mass_through_second_order_variance_derivatives(mode, argnum):
+    """Subnormal-weight rows stay accurate through 1st and 2nd derivatives of variance per gradient
+    leaf (including mixed subnormal/normal/zero-weight batches and singleton-weight direct calls)."""
+    from dew.algebra import moments
+
+    weighted = (moments.weighted_moments if mode == "direct"
+                else functools.partial(moments.chunked_moments, tile=1, mode=mode))
+    x = np.asarray([[2.0 ** 30, 0.0], [1.0, 2.0], [1.0, 3.0], [1.0, 3.0]], np.float32)
+    w = np.asarray([[2.0 ** -128, 1.0], [2.0 ** -128, 2.0 ** -128], [1.0, 1.0], [0.0, 0.0]], np.float32)
+    dx = np.asarray([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]], np.float32)
+    dw = np.asarray([[1.0, 0.0], [2.0 ** -128, 0.0], [1.0, 0.0], [1.0, 0.0]], np.float32)
+
+    def leaf_orders(fn, xv, wv, dxv, dwv):
+        grad_leaf = jax.grad(lambda a, b: fn(a, b)[1].sum(), argnums=argnum)
+        return jax.jvp(grad_leaf, (xv, wv), (dxv, dwv))
+
+    got = jax.jit(lambda xv, wv, dxv, dwv: leaf_orders(weighted, xv, wv, dxv, dwv))(x, w, dx, dw)
+    with jax.enable_x64(new_val=True):
+        truth = jax.jit(lambda xv, wv, dxv, dwv: leaf_orders(moments.weighted_moments, xv, wv, dxv, dwv))(
+            x.astype(np.float64), w.astype(np.float64), dx.astype(np.float64), dw.astype(np.float64))
+    for leaf, ref in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
+        np.testing.assert_array_equal(np.asarray(leaf, np.float32), np.asarray(ref, np.float32))
+    if mode == "direct":
+        sx = np.asarray([[1.0, 3.0], [2.0, 4.0]], np.float32)
+        sw = np.asarray([[2.0 ** -128], [1.0]], np.float32)
+        sdx = np.asarray([[1.0, 0.0], [1.0, 0.0]], np.float32)
+        sdw = np.asarray([[2.0 ** -128], [1.0]], np.float32)
+        got_s = jax.jit(lambda xv, wv, dxv, dwv: leaf_orders(weighted, xv, wv, dxv, dwv))(sx, sw, sdx, sdw)
+        with jax.enable_x64(new_val=True):
+            ref_s = jax.jit(lambda xv, wv, dxv, dwv: leaf_orders(moments.weighted_moments, xv, wv, dxv, dwv))(
+                sx.astype(np.float64), sw.astype(np.float64), sdx.astype(np.float64), sdw.astype(np.float64))
+        for leaf, ref in zip(jax.tree.leaves(got_s), jax.tree.leaves(ref_s), strict=True):
+            np.testing.assert_array_equal(np.asarray(leaf, np.float32), np.asarray(ref, np.float32))
+
+
 @pytest.mark.parametrize("mode", ["walk", "merge"])
 def test_a_zero_leading_extent_masked_moment_retains_its_shapes_and_pullback(mode):
     from dew.algebra import moments
@@ -2354,3 +2426,78 @@ def test_term_clamp_preserves_explicit_sharding():
             lo_s, mid_r, hi_r)
         np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
         assert explicit_spec(got_out) == explicit_spec(ref_out)
+
+
+def test_derived_walks_and_merges_match_declared_math_across_moment_boundaries():
+    """Public `derive.derive` walks and split-half merges match their declared math (check 1) for a
+    two-sum-and-division near-miss, a single-sum subtract-and-divide near-miss, and a real masked central
+    moment over distinct tiles."""
+    rows, length, tile = 8, 96, 32
+
+    def _check_walk_and_merge(decl: derive.Reduction, draw_fn, label: str) -> None:
+        forms = derive.derive(decl, accurate=False, saturation=SATURATION)
+        names = tuple(decl.operands)
+        walked_keys = {name for name, axes in decl.operands.items() if decl.walked in axes}
+
+        def _tiles(values: dict[str, jax.Array]) -> list[dict[str, jax.Array]]:
+            return [{name: value[:, start:start + tile] if name in walked_keys else value
+                     for name, value in values.items()} for start in range(0, length, tile)]
+
+        def run_walk(*args):
+            values = dict(zip(names, args, strict=True))
+            tiles = _tiles(values)
+            return forms.finish(walked(forms, tiles), values, shapes=shaped(tiles[0]))
+
+        def run_merge(*args):
+            values = dict(zip(names, args, strict=True))
+            tiles = _tiles(values)
+            part_shapes = shaped(tiles[0])
+            merged_state = forms.merge(walked(forms, tiles[:1]), walked(forms, tiles[1:]),
+                                       shapes=part_shapes)
+            return forms.finish(merged_state, values, shapes=part_shapes)
+
+        assert_as_exact(jax.jit(run_walk), jax.jit(decl.function), draw_fn, f"{label} walk", seeds=16)
+        assert_as_exact(jax.jit(run_merge), jax.jit(decl.function), draw_fn, f"{label} merge", seeds=16)
+
+    def weighted_mean(x, w):
+        w_pos = jnp.abs(w) + jnp.float32(0.25)
+        return jnp.sum(w_pos * x, axis=-1) / jnp.sum(w_pos, axis=-1)
+
+    def shifted_scaled_sum(x, shift, scale):
+        return jnp.sum((x - shift[:, None]) / scale[:, None], axis=-1)
+
+    def masked_variance(x, mask):
+        count = jnp.sum(mask.astype(x.dtype), axis=-1)
+        safe = jnp.where(count > 0, count, jnp.ones_like(count))
+        mean = jnp.sum(jnp.where(mask, x, jnp.zeros_like(x)), axis=-1) / safe
+        centered = jnp.where(mask, x - mean[:, None], jnp.zeros_like(x))
+        return jnp.sum(jnp.square(centered), axis=-1) / safe
+
+    def draw_weighted(seed):
+        rng = np.random.default_rng([14463, 1, seed])
+        return (jnp.asarray(rng.standard_normal((rows, length)), jnp.float32),
+                jnp.asarray(rng.standard_normal((rows, length)), jnp.float32))
+
+    def draw_shifted(seed):
+        rng = np.random.default_rng([14463, 2, seed])
+        return (jnp.asarray(rng.standard_normal((rows, length)), jnp.float32),
+                jnp.asarray(rng.standard_normal((rows,)), jnp.float32),
+                jnp.asarray(rng.uniform(0.5, 2.0, (rows,)), jnp.float32))
+
+    def draw_masked(seed):
+        rng = np.random.default_rng([14463, 3, seed])
+        mask = rng.random((rows, length)) > 0.25
+        mask[:, 0] = True
+        return (jnp.asarray(1e4 + rng.standard_normal((rows, length)), jnp.float32),
+                jnp.asarray(mask, jnp.bool_))
+
+    _check_walk_and_merge(
+        derive.Reduction(weighted_mean, {"x": ("rows", "keys"), "w": ("rows", "keys")}, walked="keys"),
+        draw_weighted, "weighted mean near-miss")
+    _check_walk_and_merge(
+        derive.Reduction(shifted_scaled_sum,
+                         {"x": ("rows", "keys"), "shift": ("rows",), "scale": ("rows",)}, walked="keys"),
+        draw_shifted, "shifted scaled sum near-miss")
+    _check_walk_and_merge(
+        derive.Reduction(masked_variance, {"x": ("rows", "keys"), "mask": ("rows", "keys")}, walked="keys"),
+        draw_masked, "masked central moment")

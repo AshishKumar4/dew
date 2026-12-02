@@ -284,42 +284,45 @@ def rounded_float32(sign: jax.Array, significand: jax.Array, exponent: jax.Array
 def rounded_binary(sign: jax.Array, significand: jax.Array, exponent: jax.Array, dtype: DTypeLike, *,
                    tail: jax.Array | int = 0, last: jax.Array | None = None,
                    infinite: jax.Array | bool = False, nan: jax.Array | bool = False) -> jax.Array:
-    """Round a uint32 significand at a binary exponent to an IEEE format at most 32 bits wide.
+    """Round an unsigned significand times a binary power to the nearest IEEE value, ties to even.
 
-    The input sign is bit 31. Where more than one bit is discarded, a tail of less than half an
-    input significand unit can only affect a half-way tie; its sign is in magnitude units.
+    The significand and sign use uint32 for destinations through float32 and uint64 for float64,
+    with the sign at the top of that word. A tail smaller than half an input unit can only break a
+    midpoint when bits are discarded; its sign is relative to the magnitude.
     """
     limits = jnp.finfo(dtype)
     mantissa = limits.nmant
     bias = 1 - limits.minexp
     least = limits.minexp - mantissa
     special = 2 * bias + 1
-    infinity = np.uint32(special << mantissa)
+    width = max(32, limits.bits)
+    word = np.uint64 if width == 64 else np.uint32
+    infinity = word(special << mantissa)
     exponent = jnp.clip(exponent, -EXPONENT_REACH, EXPONENT_REACH)
     last = (jnp.maximum(exponent + _bit_length(significand) - (mantissa + 1), least) if last is None
             else jnp.clip(last, least, EXPONENT_REACH))
     drop = last - exponent
-    shift = jnp.clip(drop, 1, 31).astype(jnp.uint32)
-    kept = jnp.where(drop <= 0, significand << jnp.clip(-drop, 0, 31).astype(jnp.uint32),
-                     jnp.where(drop <= 31, significand >> shift, np.uint32(0)))
-    rest = significand & ((np.uint32(1) << shift) - np.uint32(1))
-    half = np.uint32(1) << (shift - np.uint32(1))
-    odd = (kept & np.uint32(1)) == np.uint32(1)
+    shift = jnp.clip(drop, 1, width - 1).astype(word)
+    kept = jnp.where(drop <= 0, significand << jnp.clip(-drop, 0, width - 1).astype(word),
+                     jnp.where(drop < width, significand >> shift, word(0)))
+    rest = significand & ((word(1) << shift) - word(1))
+    half = word(1) << (shift - word(1))
+    odd = (kept & word(1)) == word(1)
     midpoint = (tail > 0) | ((tail == 0) & odd)
-    far_half = np.uint32(1 << 31)
-    up = (((drop >= 1) & (drop <= 31) & ((rest > half) | ((rest == half) & midpoint)))
-          | ((drop == 32) & ((significand > far_half) | ((significand == far_half) & (tail > 0)))))
-    kept = kept + up.astype(jnp.uint32)
+    far_half = word(1 << (width - 1))
+    up = (((drop >= 1) & (drop < width) & ((rest > half) | ((rest == half) & midpoint)))
+          | ((drop == width) & ((significand > far_half) | ((significand == far_half) & (tail > 0)))))
+    kept = kept + up.astype(word)
     # A rounded significand's carry becomes the next binade, including from subnormal to normal,
     # or from the last finite binade to infinity.
     biased = last + bias + mantissa
     magnitude = jnp.where(biased >= special, infinity,
-                          (jnp.clip(biased, 1, special - 1).astype(jnp.uint32) << np.uint32(mantissa)) + kept
-                          - np.uint32(1 << mantissa))
-    if limits.bits != 32:
-        sign = sign >> np.uint32(32 - limits.bits)
-    bits = sign | jnp.where(significand == 0, np.uint32(0), magnitude)
-    bits = jnp.where(nan, np.uint32(quiet_nan_bits(dtype)), jnp.where(infinite, sign | infinity, bits))
+                          (jnp.clip(biased, 1, special - 1).astype(word) << word(mantissa)) + kept
+                          - word(1 << mantissa))
+    if limits.bits != width:
+        sign = sign >> word(width - limits.bits)
+    bits = sign | jnp.where(significand == 0, word(0), magnitude)
+    bits = jnp.where(nan, word(quiet_nan_bits(dtype)), jnp.where(infinite, sign | infinity, bits))
     return jax.lax.bitcast_convert_type(bits.astype(f"uint{limits.bits}"), dtype)
 
 
@@ -397,12 +400,13 @@ review: `last + 150` wrapped at 2^31 - 1, a minimal normal in place of an infini
 
 
 def _bit_length(x: jax.Array) -> jax.Array:
-    """The position of `x`'s leading one (uint32; 0 for a zero), int32, by halving searches of its bits: the
-    shifts and compares every kernel's lowering takes (a Triton kernel's has no count of leading zeros)."""
+    """Number of significant bits of an unsigned word (zero for zero), using only shifts and compares:
+    some kernel lowerings, including Triton, have no count of leading zeros."""
     length = jnp.zeros(x.shape, jnp.int32)
-    for width in (16, 8, 4, 2, 1):
-        high = (x >> np.uint32(width)) != 0
-        x = jnp.where(high, x >> np.uint32(width), x)
+    word = x.dtype.type
+    for width in ((32, 16, 8, 4, 2, 1) if x.dtype == jnp.uint64 else (16, 8, 4, 2, 1)):
+        high = (x >> word(width)) != 0
+        x = jnp.where(high, x >> word(width), x)
         length = length + jnp.where(high, width, 0).astype(jnp.int32)
     return length + (x != 0).astype(jnp.int32)
 

@@ -64,7 +64,6 @@ from dew.nn.kernels.templates.attention import (
     kinds_of,
     output_hooked,
     output_split,
-    padded_call,
     prescale,
     prologued,
     shared_place,
@@ -105,6 +104,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     modelled,
     output_program,
     output_stage_swizzle,
+    padding_for,
     param_types,
     params_read,
     powered_in_kernel,
@@ -362,9 +362,10 @@ def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
     # branch, its plain launch's maxima the guard's (`algebra.walked_launches`).
     family = bundle_of(walk["tiles"], query.dtype)
     # A value of the keys' columns rewalks in the guard's branch: its launch reads no value array in place.
-    in_place = rewalks_in_place(family, query, value, masked=masked,
-                                has_output_mod=hooks.output.fn is not None,
-                                in_key=bool(walk.get("in_key")))
+    mode = walk["tiles"].mode
+    in_place = (mode[1] if mode is not None else rewalks_in_place(
+        family, query, value, masked=masked, has_output_mod=hooks.output.fn is not None,
+        in_key=bool(walk.get("in_key"))))
     spec, launch, finished = _inference_walk(query, key, value, spans, hooks, masked=masked, flagged=in_place,
                                              **walk)
     return spec, launch, finished, in_place
@@ -780,10 +781,9 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     # The padded query stays unscaled until `_rewalked` decides per launch (plain or natural rewalk, which
     # may switch families) whether its consumers take the power in their stage (`powered_in_kernel`) or
     # XLA multiplies before the launch (row 5274).
-    call = padded_call(query, key, value, spans, hooks,
-                       _block(tiles), table, by_position=True,
-                       query_block=inference_query_block(tiles) if inference else None,
-                       widths=head_width)
+    call = padding_for(family)(query, key, value, spans, hooks, _block(tiles), table, by_position=True,
+                               query_block=inference_query_block(tiles) if inference else None,
+                               widths=head_width)
     weights = query.dtype if scales is not None else value.dtype
     spec, taken = folded_form(spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
                               width=query.shape[3], scale=scale, natural=natural, score_mod=hooks.score.fn,
@@ -1118,7 +1118,9 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
         first = first_at()
     coords = _coords(family, spans, row, first, k_first, shape, read=read,
                      draw=None if hooked.drop is None else hooked.drop.draw(row, head), held=held)
-    if training and score_places(hooks)[0]:
+    # A local dropout draw reduces these places to one word per query before hashing its keys. Without
+    # the tile layout, Hopper's solver exhausts its search through that reduction and the hash.
+    if (drawn and coords.drop_at is None) or (training and score_places(hooks)[0]):
         coords = coords._replace(q_pos=family.as_tile(coords.q_pos))
     kinds = kinds_of(hooks.score.sides)
     streamed = riding(family, kinds, "keys")

@@ -68,7 +68,7 @@ from dew.nn.inputs import (
     intersected_runs,
 )
 from dew.nn.inspection import QK
-from dew.nn.joined import side_by_side
+from dew.nn.joined import members_apart, side_by_side
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.selection import select
@@ -1257,8 +1257,8 @@ class CausalSelfAttention(nn.Module):
         side (`joined.side_by_side`: one launch, their input gradient chained, where its selector takes
         them). The projections carry the names a remat policy saves or offloads
         (residuals.RESIDUALS). With `sites` (`MixerCall.site_inputs`) the keys and values read their own
-        sites' inputs: a packed `qkv_proj` projects each input apart (`ProjectionGroup.apart`), and their
-        own projections read theirs (`_projected_kv`)."""
+        sites' inputs: a packed `qkv_proj` projects each distinct input by its own members' columns
+        (`joined.members_apart`), and their own projections read theirs (`_projected_kv`)."""
         B, S, _ = x.shape
         projected_kv = None
         group = self._group()
@@ -1267,7 +1267,8 @@ class CausalSelfAttention(nn.Module):
                 projected, key, value = group.split(self.qkv_proj(x))
             else:
                 # The query's input, then the keys' and values' sites in the group's member order.
-                projected, key, value = group.apart(self.qkv_proj, (x, *(sites[site] for site in ('k', 'v'))))
+                projected, key, value = members_apart(self.qkv_proj, group,
+                                                      (x, *(sites[site] for site in ('k', 'v'))))
             projected_kv = (key, value)
         elif sites is not None:
             # The keys and values project their own sites' inputs in `_projected_kv`.
@@ -1903,18 +1904,22 @@ class CausalSelfAttention(nn.Module):
             real = prompt >= 0
             slots = jnp.where(real, jnp.arange(width, dtype=jnp.int32), -1)
             key_groups = {name: held[rows:].reshape(pieces, width) for name, held in groups.items()}
-        # Each query's keys up to its own slot, widened by the groups it reads whole as a prefill's are
-        # (`visibility_mask`: a block or an image holding its key runs on to its end).
-        keep = visibility_mask(width, keys.shape[1], causal=True, sliding_window=window, key_valid=real,
-                               query_slots=slots, block_groups=key_groups.get("block_groups"),
-                               image_groups=key_groups.get("image_groups"))
-        # A padding query reads one key, so its (unused) output stays finite.
-        keep = keep | ((prompt < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
-        prefilled = scaled_dot_product_attention(
-            queries, keys, values, dtype=self.ctx.dtype, precision=self.ctx.precision,
-            force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-            implementation=self._mask_kernel(queries, keys, decode=True), causal=False, mask=keep,
+        prefill = functools.partial(
+            scaled_dot_product_attention, queries, keys, values, dtype=self.ctx.dtype,
+            precision=self.ctx.precision, force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
             softcap=self.ctx.attn_logit_softcap, sinks=self.sinks)
+        blocks, images = key_groups.get("block_groups"), key_groups.get("image_groups")
+        if chosen_attention() == 'template':
+            # A negative query slot reads nothing, as in the work list. These are the piece's own
+            # coordinates; _mixed_attended refuses an additional arbitrary mask before writing the cache.
+            prefilled = prefill(implementation='template', causal=True, sliding_window=window,
+                                key_valid=real, query_slots=slots, block_groups=blocks, image_groups=images)
+        else:
+            keep = visibility_mask(width, keys.shape[1], causal=True, sliding_window=window, key_valid=real,
+                                   query_slots=slots, block_groups=blocks, image_groups=images)
+            # A padding query reads one key, so its (unused) output stays finite.
+            keep = keep | ((prompt < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
+            prefilled = prefill(implementation=self._mask_kernel(queries, keys, decode=True), mask=keep)
         return jnp.concatenate([decoded.reshape(1, rows, *decoded.shape[2:]),
                                 prefilled.reshape(1, -1, *prefilled.shape[2:])], axis=1)
 
