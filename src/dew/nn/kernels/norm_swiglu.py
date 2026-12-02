@@ -128,6 +128,12 @@ of 4096 with four warps was the fastest packed forward on an A100 80GB and an H1
 fastest reverse, level with the apart kernel's best (forward 0.323 against 0.315 ms on the A100, 0.181
 against 0.178 on the H100), where 512 columns, the largest power of two dividing the width, lost 3 to
 10%."""
+BACKWARD_BLOCK = 1024
+"""SwiGLU's reverse's heuristic elements a program (`SwigluBackward`), four warps. Of 1024, 2048 and 4096 at
+Qwen3.5-0.8B's 24576 x 3584 and a 4B's 8192 x 9216 (bf16, 2026-12-02, FS-SWIGLU-PARITY), 1024 was the
+fastest on a GH200 at both (0.269 and 0.218 ms; 4096 took 1.05 and 1.27 times as long) and on an A100 at
+the 4B's (0.562 ms; 4096 1.28 times), within 2.4% of 4096 at the 0.8B's (0.668 against 0.653 ms): a
+whole row of 4096 holds 121 to 184 registers a thread on these, 1024 56 to 63 (row 5556)."""
 
 
 def _neighbours[C: (RowsConfig, ReverseConfig, BlockConfig)](config: C,
@@ -1417,9 +1423,13 @@ class SwigluForward(_Rows):
 
 @dataclasses.dataclass(frozen=True)
 class SwigluBackward(_Rows):
-    """SwiGLU's reverse launch (`_swiglu_backward`): both inputs' gradients."""
+    """SwiGLU's reverse launch (`_swiglu_backward`): both inputs' gradients, `BACKWARD_BLOCK` elements a
+    program by its heuristic."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate', 'up', 'dy')
+
+    def _get_heuristics_config(self, ba) -> BlockConfig:
+        return BlockConfig(BACKWARD_BLOCK, 4)
 
     def _fwd(self, gate: jax.Array, up: jax.Array, dy: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
