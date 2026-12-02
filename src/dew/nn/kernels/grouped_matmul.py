@@ -2258,14 +2258,15 @@ def _output_launch(call, route, arguments, options):
     implementation, ba = call.bound[route.kernel]
     checked = grouped_epilogue.restriction(ba)
     if checked is None:
+        # Pins take precedence over a domain handoff, exactly as they do in KernelOp.__call__.
+        if implementation.pinned(ba) is not None:
+            implementation.taken(ba)
         why = selection.Refusal('epilogue domain', 'the epilogue needs the whole grouped output',
                                 'ledger 13734', 'handoff')
         return dataclasses.replace(route, kernel='xla', refusal=why), None
-    domain, tiled = checked
-    hooks = options['hooks']
-    adapted = dataclasses.replace(hooks, epilogue=tiled, epilogue_broadcast=())
-    run = functools.partial(implementation, *arguments, **{**options, 'hooks': adapted})
-    return route, functools.partial(grouped_epilogue.finished, run, ba, domain, hooks.epilogue)
+    # Both emitters already store the epilogue of a zero accumulator past the groups.
+    hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
+    return route, functools.partial(implementation, *arguments, **{**options, 'hooks': hooks})
 
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,

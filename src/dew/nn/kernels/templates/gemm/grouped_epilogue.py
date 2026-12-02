@@ -184,30 +184,4 @@ def restriction(ba):
     if rule.cell is None:
         return None
     run = ColumnLocal(rule, rows_local=True) if column_local(hooks.epilogue) else rule
-    return rule, tuning.prepared_as(run)
-
-
-def finished(launch, ba, rule, source):
-    """A launch writes its groups. Where they cover fewer rows than the output, the remaining
-    accumulators are zero, *not* absent epilogue outputs. Evaluate the epilogue there and retain the
-    original scatter permutation. No extra product or pass on the common fully routed execution."""
-    from . import scattered
-    from .sides import rows as expanded
-
-    args = ba.arguments
-    sizes = args['sizes']
-    count, width = rule.inputs[0].shape
-    def tail(output):
-        sides = expanded(args['epilogue_operands'], args['hooks'].epilogue_axes, sizes, count)
-        broadcast = args['hooks'].epilogue_broadcast
-        if broadcast:
-            sides = tuple(jnp.expand_dims(x, at) if at else x for x, at in zip(sides, broadcast, strict=True))
-        zero = jnp.zeros((count, width), jnp.float32)
-        empty = source(*((zero,) * args['hooks'].accumulators), *sides)
-        scatter = args.get('scatter')
-        empty = scattered(empty, scatter)
-        active = scattered(jnp.arange(count) < jnp.sum(sizes), scatter)
-        return jax.tree.map(lambda value, off: jnp.where(active[:, None], value, off.astype(value.dtype)),
-                            output, empty)
-    out = launch()
-    return jax.lax.cond(jnp.sum(sizes) < count, tail, lambda unchanged: unchanged, out)
+    return tuning.prepared_as(run)
