@@ -42,6 +42,31 @@ def _table_tiles(sizes, row_tile, first, within=None):
     return rows, table.shape[0], infos, walked
 
 
+@COMPILES_ON_CPU
+def test_decode_tile_metadata_needs_no_group_by_field_by_group_workspace():
+    """Each of 128 expert slots and the unrouted tail needs only five int32 fields, not five separate
+    prefix reductions. The actual GH200 resident decode stored 330,240 bytes before its final reduction."""
+    groups = 128
+    def table(sizes, first):
+        return row_tiles.grouped_table(sizes, 8, 64, first)
+    args = (jax.ShapeDtypeStruct((groups,), jnp.int32), jax.ShapeDtypeStruct((), jnp.int32))
+    compiled = lowered_for(table, args, 'sm90').compile()
+    mem = compiled.memory_analysis()
+    assert mem.temp_size_in_bytes <= mem.output_size_in_bytes, mem
+
+    # Execute the same function on CPU. Capture empty slots exactly, not just the nonempty walks.
+    for sizes in (np.zeros(groups, np.int32), np.eye(1, groups, groups-1, dtype=np.int32)[0] * 8,
+                  np.bincount([0, 0, 2, 2, 2, 75, 96], minlength=groups).astype(np.int32)):
+        want = np.zeros((groups + 1, 5), np.int32)
+        start, first = 0, 11
+        for slot, count in enumerate(sizes):
+            if count:
+                want[slot] = slot, start, start, start+count, first+slot
+            start += count
+        want[groups] = groups, start, start, 8, first+groups-1
+        np.testing.assert_array_equal(jax.jit(table)(sizes, np.int32(first)), want)
+
+
 @pytest.mark.parametrize("sizes, row_tile, first", TABLE_CASES)
 def test_a_grouped_tables_tiles_are_each_groups_from_its_first_row(sizes, row_tile, first):
     """A grouped call's tile table (`row_tiles.grouped_table`, in its one-tile or its packed form) gives each
