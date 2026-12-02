@@ -1400,8 +1400,13 @@ def test_an_amperes_gemm_copies_its_blocks_promised_in_bounds():
                     found: list[bool] = []
 
                     def visit(operation, found=found):
-                        # Each copy, whether it states its bounds (an operand past its two addresses).
+                        # Each copy, whether it states its bounds (an operand past its two addresses): the
+                        # dialect's op, or the inline PTX a block copy prefetching its L2 line issues
+                        # (`gathered._Tiled.copied`), its source size an operand where it states one.
                         if operation.name == "nvvm.cp.async.shared.global":
+                            found.append(len(operation.operands) > 2)
+                        elif operation.name == "llvm.inline_asm" and "cp.async" in str(
+                                operation.attributes["asm_string"]):
                             found.append(len(operation.operands) > 2)
                         return ir.WalkResult.ADVANCE
 
