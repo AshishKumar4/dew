@@ -383,36 +383,47 @@ value's last bits fall under bf16's least subnormal, `2^-133`, on every machine 
 
 RAISED = 64
 """The power of two what a split loses of a value below `2^SMALL_EXPONENT` is raised by to take parts of its
-own (`kept_summed`), their products' sum taken back by `2^-RAISED`: fp32's least subnormal `2^-149` raised
-has its last bit at bf16's least normal, and no raised product's sum leaves fp32's."""
+own (`kept_summed`): that loss lies under `2^-103`, its last bit at fp32's least subnormal `2^-149` or above,
+so raised it spans `2^-39` down to `2^-85`, every bit of its three bf16 parts normal."""
 
 
-def kept_summed(x: jax.Array, parts: tuple, summed: Callable[[tuple], jax.Array]) -> jax.Array:
-    """`summed(parts)`, the sum of the products of fp32 `x`'s parts (`bf16_parts`'), with what a split of more
-    than one bf16 part (an accurate form's) loses of `x` added (row 6639): where a value lies below
-    `2^SMALL_EXPONENT`, what its normal parts miss of it (a subnormal part taken as zero), raised by
-    `2^RAISED` exactly, in parts of its own, their products' sum taken back by `2^-RAISED` (a power of two in
-    fp32's normal range) and added in. Every value's leading parts stay in the split's own sums, so values
-    that cancel across the power cancel there as before; a tile with no value below it computes no more than
-    its compare and its vote. A subnormal cotangent or result is as the machine's fp32 arithmetic holds it:
-    one that flushes them forms no subnormal cotangent to keep. Any other split (one bf16 part, fp16's
-    scaled parts, fp32's value) is `summed(parts)`."""
+def kept_summed(x: jax.Array, parts: tuple, operand: jax.Array,
+                summed: Callable[[tuple, jax.Array], jax.Array]) -> jax.Array:
+    """`summed(parts, operand)`, the sum of the products of fp32 `x`'s parts (`bf16_parts`') with `operand`,
+    with what a split of more than one bf16 part (an accurate form's) loses of `x` (row 6639). In a tile
+    holding a nonzero value below `2^SMALL_EXPONENT`: what each value's normal parts miss of it (a subnormal
+    part taken as zero), raised by `2^RAISED` exactly, in parts of its own, their products summed first, then
+    each normal part's products, the smallest part's first, into one sum, at a scale of `2^RAISED` where the
+    tile's largest value and operand bound every term under fp32's largest (else 1, the loss restored first),
+    taken back once. A value's leading parts and what its later ones miss thus meet in one sum before the
+    leading products round it; a result below fp32's least normal rounds twice. A tile with no such value
+    computes no more than its compare and its vote, where the vote is one scalar: under a vmap that batches
+    it, JAX's conditional computes both. A subnormal cotangent or result is as the machine's fp32 arithmetic
+    holds it: one that flushes them forms no subnormal cotangent to keep. Any other split (one bf16 part,
+    fp16's scaled parts, fp32's value) is `summed(parts, operand)`."""
     bf16 = [isinstance(part, jax.Array) and part.dtype == jnp.bfloat16 for part in parts]
     if len(parts) < 2 or not all(bf16):
-        return summed(parts)
+        return summed(parts, operand)
     small = (jnp.abs(x) < np.float32(2.0 ** SMALL_EXPONENT)) & (x != 0)
 
     def kept() -> jax.Array:
         # A subnormal part is none in the products and in what they miss alike, however a machine reads one.
         tiny = jnp.asarray(jnp.finfo(jnp.bfloat16).smallest_normal, jnp.bfloat16)
         normal = tuple(jnp.where(jnp.abs(part) < tiny, jnp.zeros_like(part), part) for part in parts)
-        scale = np.float32(2.0 ** RAISED)
-        raised = jnp.where(small, x, 0.0) * scale
+        raised = jnp.where(small, x, 0.0) * np.float32(2.0 ** RAISED)
         for part in normal:
-            raised = raised - jnp.where(small, part.astype(jnp.float32), 0.0) * scale
-        return summed(normal) + summed(formed(raised, len(parts))) * np.float32(2.0 ** -RAISED)
+            raised = raised - jnp.where(small, part.astype(jnp.float32), 0.0) * np.float32(2.0 ** RAISED)
+        # Every term at most the tile's largest value times its operand's, summed over its longest axis.
+        bound = jnp.max(jnp.abs(x)) * jnp.max(jnp.abs(operand.astype(jnp.float32))) * max(x.shape)
+        lifted = bound < np.float32(2.0 ** (124 - RAISED))
+        up = jnp.where(lifted, np.float32(2.0 ** RAISED), np.float32(1.0))
+        total = summed(formed(raised, len(parts)), operand) * jnp.where(lifted, np.float32(1.0),
+                                                                        np.float32(2.0 ** -RAISED))
+        for part in reversed(normal):
+            total = total + summed((part,), operand) * up
+        return total * jnp.where(lifted, np.float32(2.0 ** -RAISED), np.float32(1.0))
 
-    return jax.lax.cond(jnp.any(small), kept, lambda: summed(parts))
+    return jax.lax.cond(jnp.any(small), kept, lambda: summed(parts, operand))
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
