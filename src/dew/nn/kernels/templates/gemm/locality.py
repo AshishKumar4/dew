@@ -522,8 +522,7 @@ def _row_invariant(value, axis: int, producers: dict, known: dict) -> bool:
     if isinstance(value, core.Literal):
         # Compared by their bits: -0.0 and 0.0 are distinct values an entrywise program tells apart.
         entries = np.asarray(value.val)
-        bits = np.frombuffer(np.ascontiguousarray(entries).tobytes(), np.uint8).reshape(
-            *entries.shape, entries.dtype.itemsize)
+        bits = np.ascontiguousarray(entries).view(np.uint8).reshape(*entries.shape, entries.dtype.itemsize)
         return bool(np.all(bits == bits.take([0], axis=axis)))
     if (value, axis) not in known:
         known[value, axis] = _produced_invariant(producers.get(value), axis, producers, known)
