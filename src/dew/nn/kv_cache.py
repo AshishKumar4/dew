@@ -1299,8 +1299,7 @@ def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
 
 
 TRITON_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
-    Requirement('capability', lambda case: generation.cuda_at_least(8, 0),
-                "the paged decode kernel needs a CUDA GPU of sm80 or later", row=INHERENT),
+    decode_attention.CUDA,
     *_paged_layout('GPU'),
     decode_attention.PAGED_GEOMETRY,
 )
@@ -1316,8 +1315,6 @@ def _template_tiles(case: PagedCase) -> bool:
     pages an A100's copies join, which no tile of its holds at width 128, dd-q5p4)."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
-    if not template.on_gpu():
-        return False
     rows, keys, page = case.rows, case.keys, case.page_size
     query = jax.ShapeDtypeStruct((rows, case.queries, case.heads, case.head_dim), case.dtype)
     stored = case.dtype if case.quantized is None else jnp.dtype(case.quantized)
@@ -1359,6 +1356,7 @@ TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     _OWNED,
     Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
+    decode_attention.CUDA,
     Requirement('dtype', lambda case: case.dtype in (jnp.bfloat16, jnp.float16)
                 and (case.pool == case.dtype if case.quantized is None
                      else _converts(case.quantized)),
