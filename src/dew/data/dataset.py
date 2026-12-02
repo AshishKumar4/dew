@@ -1684,7 +1684,8 @@ class PhasedStream(Cursored):
 
     def __init__(self, phases: Sequence[tuple[Callable[[tuple[int, ...]], GlobalReader], int | None]],
                  stop_seconds: float, *, batches: Sequence[int], stages: Sequence[Stage] = (),
-                 tokens: Sequence[int | None] | None = None, steps: Sequence[int | None] | None = None):
+                 tokens: Sequence[int | None] | None = None, steps: Sequence[int | None] | None = None,
+                 order_records: Callable[[tuple[int, ...]], int | None] | None = None):
         ends = [end for _, end in phases]
         if len(batches) != len(phases):
             raise ValueError(f"phases need one batch each: {len(phases)} phases and {len(batches)} batches")
@@ -1711,6 +1712,9 @@ class PhasedStream(Cursored):
         # its own records (`ramp`); whether one has, its phases' last reads cut where they end.
         self._steps = None if steps is None else tuple(steps)
         self._ramped = False
+        # The records the last phase's order holds, opened past the ends of the phases before it, where it
+        # ends (`order_end`); None where it runs on.
+        self._order_records = order_records
 
     def ramp(self, stages: Sequence[Stage]) -> None:
         """End each phase after its steps as a batch ramp's `stages` cut them (`Ramp.stages`): at the records
@@ -1932,12 +1936,27 @@ class PhasedStream(Cursored):
             records=records, order=self._stream(phase).order, completed=completed, tokens=tokens,
             origin=records - self._start(phase)))
 
-    def inside(self, place: _position.Global) -> int:
-        """The records `place`, a position of this run, stands past the start of the batch of its phase's
-        order it falls inside: a batch ramp's steps (`ramp`) end inside one, which a resume reads from its
-        start, the run's records before the position skipped (`RampedStream.set_state`)."""
+    def resumed(self, state: bytes) -> int:
+        """`set_state` at a batch ramp's count (`RampedStream.set_state`), which can stand inside a batch its
+        phase's order reads (`ramp`): the place checked as the count's, then its phase reopened at the start
+        of that batch; the records it reopens before the count, which the ramp skips."""
+        self.set_state(state)
+        place = _position.read(state)
         phase = len(place.completed)
-        return (place.records - self._start(phase) - place.origin) % self.batches[phase]
+        skip = (place.records - self._start(phase) - place.origin) % self.batches[phase]
+        self._records -= skip
+        return skip
+
+    def order_end(self) -> int | None:
+        """The run's count where its last phase's order ends: past the ends of the phases before it and the
+        records a restart opened it past (`_shift`); None where it runs on, or the phases before it have not
+        ended."""
+        last = len(self._open) - 1
+        before = self._ends[:last]
+        if self._order_records is None or any(end is None for end in before):
+            return None
+        records = self._order_records(tuple(end for end in before if end is not None))
+        return None if records is None else self._start(last) + self._shift(last) + records
 
     def placed(self, records: int) -> bytes:
         """This run's position on the step clock where its progress has read `records` records, the phase

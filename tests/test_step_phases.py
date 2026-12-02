@@ -21,10 +21,10 @@ from test_data_mixtures import (
     checkpointed_trainer,
     ids as batch_ids,
     parameters,
-    pooled,
     taken,
 )
 
+from dew import _position
 from dew.batch import PHASE, VALID_ROWS, Phase
 from dew.data import Memory, Phase as DataPhase, Steps, mix, phases
 from dew.data.compile import compile
@@ -875,71 +875,137 @@ def test_a_phase_continuing_a_corpus_under_a_repeat_its_phases_share_reads_it_on
 
 
 def tagged(row: dict) -> dict:
-    """`row` as the second phase reads it, its id ten thousand on, so a step says which phase made it."""
+    """`row` as the second phase reads it, its id ten thousand on."""
     return {**row, "id": row["id"] + 10_000}
 
 
-@pytest.mark.parametrize(("until", "expected"), [
+def ramped_phases(case: str, until: int):
+    """The training read of two phases under a batch ramp from two records a step to four over the first
+    eight: one corpus read in batches of four, the second phase's records tagged (`tagged`), the first
+    until `until` steps; or, for `case` "mix", four corpora mixed in turn until `until` steps, then the third
+    alone."""
+    if case == "mix":
+        members = [Pipeline(Memory(Indexed(tag, 64)), name=name) for tag, name in enumerate("abcd", start=1)]
+        first, second = mix(members).batch(4), members[2].batch(4)
+    else:
+        corpus = Pipeline(Memory(Indexed(1, 64)), name="a")
+        first, second = corpus.batch(4), corpus.map(tagged).batch(4)
+    loader = compile(phases(DataPhase(first, until=Steps(until)), DataPhase(second)), read="memory",
+                     loading=READ)
+    return ramped(loader, Ramp(start=2, increment=2, samples=8)).train
+
+
+def read_steps(build, state: bytes | None, steps: int, processes: int = 1) -> tuple[list, list[bytes]]:
+    """`steps` global steps a pool of `processes` reads from `state` (None, the start), each its records' ids
+    in the global order and its phase, and the position after it, which every share saves alike."""
+    shares = [build(DataPartition(index, processes)) for index in range(processes)]
+    for share in shares:
+        assert isinstance(share, RampedStream)
+        if state is not None:
+            share.set_state(state)
+    read, saved = [], []
+    for _ in range(steps):
+        batches = [next(share) for share in shares]
+        ids = (batch["id"] for batch in batches)
+        rows = [int(value) for held in zip(*ids, strict=True) for value in held]
+        assert len({batch[PHASE].index for batch in batches}) == 1
+        read.append((rows, batches[0][PHASE].index))
+        states = {share.get_state() for share in shares}
+        assert len(states) == 1
+        saved.append(states.pop())
+    return read, saved
+
+
+@pytest.mark.parametrize(("case", "until", "expected", "shortened"), [
     # Ending inside the ramp's first stage, two records into a batch of four its order read: the phase's
     # last step cut out of that batch, the rest of it none of the run's; the second phase reads the corpus
-    # on from record six, two a step until the ramp's eighth record, then four.
-    (3, [[1000, 1001], [1002, 1003], [1004, 1005], [11006, 11007], [11008, 11009, 11010, 11011],
-         [11012, 11013, 11014, 11015]]),
-    # Ending where the ramp reaches the run's batch, at its eighth record.
-    (4, [[1000, 1001], [1002, 1003], [1004, 1005], [1006, 1007], [11008, 11009, 11010, 11011],
-         [11012, 11013, 11014, 11015]]),
-], ids=["inside a stage", "with the ramp"])
-def test_phases_under_a_ramp_end_after_the_ramps_steps(until, expected):
-    """Two phases reading one corpus in batches of four, the first until `until` steps, the second each record
-    tagged (`tagged`), ramped from two records a step to four over the first eight: the first phase ends after
-    its steps as the ramp cuts them, not after that many batches of four, and the second reads the corpus on
-    from the records the first read, at the ramp's own stage, no step reading two phases' records (row 5401).
-    One process or two read those steps; a read saved after any step resumes there exactly, and saved again
-    once restored, before a read, it is the same place (its phase the step's, not that of the batch start a
-    resume reopens its phase at). A restart at a step (the relaxed contract, `restarted`) reads the phase the
-    run stands in again from its start, at the ramp's own steps: each step the size and the phase of the
-    run's, the phase after it as the run read it."""
-    corpus = Pipeline(Memory(Indexed(1, 64)), name="a")
-    loader = compile(phases(DataPhase(corpus.batch(4), until=Steps(until)),
-                            DataPhase(corpus.map(tagged).batch(4))),
-                     read="memory", loading=READ)
-    build = ramped(loader, Ramp(start=2, increment=2, samples=8)).train
-
-    def phase_of(step: list[int]) -> int:
-        return int(step[0] >= 10_000)
-
-    stream = build(DataPartition())
-    assert isinstance(stream, RampedStream)
-    read, saved = [], []
-    for _ in expected:
-        batch = next(stream)
-        read.append(([int(value) for value in batch["id"]], batch[PHASE].index))
-        saved.append(stream.get_state())
-    assert read == [(step, phase_of(step)) for step in expected]
-    assert pooled(build, 2, len(expected)) == expected
+    # on from record six, two a step until the ramp's eighth record, then four. A step shorter, the first
+    # phase ends at record four, and a restart after the third step reads the second from there, two a step.
+    ("corpus", 3, [([1000, 1001], 0), ([1002, 1003], 0), ([1004, 1005], 0), ([11006, 11007], 1),
+                   ([11008, 11009, 11010, 11011], 1), ([11012, 11013, 11014, 11015], 1)],
+     ([11004, 11005], 1)),
+    # Ending where the ramp reaches the run's batch, at its eighth record; a step shorter, at record six, and
+    # a restart after the fourth step reads the second phase from there, four a step.
+    ("corpus", 4, [([1000, 1001], 0), ([1002, 1003], 0), ([1004, 1005], 0), ([1006, 1007], 0),
+                   ([11008, 11009, 11010, 11011], 1), ([11012, 11013, 11014, 11015], 1)],
+     ([11006, 11007, 11008, 11009], 1)),
+    # The mix's first step draws one record of each of its first two corpora, none of the third, which the
+    # second phase reads from its first (its batch of four drew one of each).
+    ("mix", 1, [([1000, 2000], 0), ([3000, 3001], 1), ([3002, 3003], 1), ([3004, 3005], 1),
+                ([3006, 3007, 3008, 3009], 1)], None),
+], ids=["inside a stage", "with the ramp", "a corpus the steps drew none of"])
+def test_phases_under_a_ramp_end_after_the_ramps_steps(case, until, expected, shortened):
+    """Phases under a batch ramp (`ramped_phases`): the first ends after its steps as the ramp cuts them,
+    not after that many batches of four, and the second reads its corpora on from the records the first
+    read, at the ramp's own stage, no step reading two phases' records (row 5401). One process or two read
+    those steps, every share saving one position after each: its records, the phases it finished with
+    their ends, no restart's shift. Saved after any step, a read resumes there exactly, the phase of each
+    step its own, and saved again once restored, before a read, it is the same place (not that of the
+    batch start a resume reopens its phase at). A restart at a step (the relaxed contract, `restarted`)
+    reads the phase the run stands in again from its start, at the ramp's own steps. A run whose first
+    phase ends before a saved position refuses it, and restarts there in its second phase; a ramp over
+    phases of other batches is refused."""
+    build = ramped_phases(case, until)
+    read, saved = read_steps(build, None, len(expected))
+    assert read == expected
+    assert read_steps(build, None, len(expected), processes=2)[0] == expected
+    end = sum(len(rows) for rows, phase in expected if phase == 0)
     for steps, state in enumerate(saved[:-1], start=1):
-        assert pooled(build, 1, len(expected) - steps, state) == expected[steps:]
-        assert pooled(build, 2, len(expected) - steps, state) == expected[steps:]
-        # Restored and saved again before a read: the same place, its phase the step's, and it resumes alike.
+        place = _position.read(state)
+        finished = expected[steps - 1][1]
+        assert place.records == sum(len(rows) for rows, _ in expected[:steps])
+        assert [record for _, record in place.completed] == [end] * finished and place.origin == 0
+        for processes in (1, 2):
+            assert read_steps(build, state, len(expected) - steps, processes)[0] == expected[steps:]
         restored = build(DataPartition())
         assert isinstance(restored, RampedStream)
         restored.set_state(state)
-        resaved = restored.get_state()
-        assert resaved == state
-        assert pooled(build, 1, len(expected) - steps, resaved) == expected[steps:]
-        assert pooled(build, 2, len(expected) - steps, resaved) == expected[steps:]
+        assert restored.get_state() == state
         restarting = build(DataPartition())
         assert isinstance(restarting, RampedStream)
-        again = pooled(build, 1, len(expected) - steps, restarting.restarted(steps))
-        assert [(len(step), phase_of(step)) for step in again] == [(len(step), phase_of(step))
-                                                                   for step in expected[steps:]]
-        standing = phase_of(expected[steps - 1])
-        reread = [row for step in again if phase_of(step) == standing for row in step]
-        whole = [row for step in expected if phase_of(step) == standing for row in step]
-        assert reread == whole[:len(reread)]
-        assert ([step for step in again if phase_of(step) != standing]
-                == [step for step in expected[steps:] if phase_of(step) != standing])
+        again, _ = read_steps(build, restarting.restarted(steps), len(expected) - steps)
+        assert [(len(rows), phase) for rows, phase in again] == [(len(rows), phase)
+                                                                 for rows, phase in expected[steps:]]
+        reread = [row for rows, phase in again if phase == finished for row in rows]
+        assert reread == [row for rows, phase in expected if phase == finished for row in rows][:len(reread)]
+        assert ([step for step in again if step[1] != finished]
+                == [step for step in expected[steps:] if step[1] != finished])
+    if shortened is not None:
+        # Its first phase a step shorter: the position after that phase's last step stands past its end.
+        shorter = ramped_phases(case, until - 1)
+        refusing = shorter(DataPartition())
+        assert isinstance(refusing, RampedStream)
+        with pytest.raises(_position.PlanChanged):
+            refusing.set_state(saved[until - 1])
+        restarting = shorter(DataPartition())
+        assert isinstance(restarting, RampedStream)
+        assert read_steps(shorter, restarting.restarted(until), 1)[0] == [shortened]
+    corpus = Pipeline(Memory(Indexed(1, 64)), name="a")
     other = compile(phases(DataPhase(corpus.batch(4), until=Steps(until)), DataPhase(corpus.batch(8))),
                     read="memory", loading=READ)
     with pytest.raises(TypeError):
         ramped(other, Ramp(start=2, increment=2, samples=8)).train(DataPartition())
+
+
+def test_a_ramped_last_phase_of_a_short_order_ends_with_its_records():
+    """A phase of one step of a corpus, then a last phase of one record read once (`repeat(1)`) in batches
+    of four kept short (`drop_remainder=False`), under a batch ramp from two records a step: the last phase's
+    step holds its one record and a repeat marked as none, and the read ends there, on one process or two,
+    no step of repeats alone after it (as a ramp over one order ends at its records, `Loader.order_records`;
+    the review of 5c671b04e4, F3)."""
+    corpus, last = Pipeline(Memory(Indexed(1, 64)), name="a"), Pipeline(Memory(Indexed(5, 1)), name="e")
+    loader = compile(phases(DataPhase(corpus.batch(4), until=Steps(1)),
+                            DataPhase(last.repeat(1).batch(4, drop_remainder=False))), read="memory",
+                     loading=READ)
+    build = ramped(loader, Ramp(start=2, increment=2, samples=8)).train
+    for processes in (1, 2):
+        shares = [build(DataPartition(index, processes)) for index in range(processes)]
+        steps = [[next(share) for share in shares] for _ in range(2)]
+        held = [[(int(row), bool(valid)) for batch in step
+                 for row, valid in zip(batch["id"], batch.get(VALID_ROWS, [True] * len(batch["id"])),
+                                       strict=True)] for step in steps]
+        assert sorted(held[0]) == [(1000, True), (1001, True)]
+        assert sorted(row for row, valid in held[1] if valid) == [5000] and len(held[1]) == 2
+        for share in shares:
+            with pytest.raises(StopIteration):
+                next(share)
