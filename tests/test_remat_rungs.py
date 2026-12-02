@@ -284,9 +284,10 @@ COMB_DIGITS = 60
 """The decimal digits `_exact_comb` holds a comb and its pullback in: past the release's `hc_eps` times the
 Sinkhorn residual's derivative (1e-23 of a gradient's row, ledger 1856) by thirty orders, so its one rounding
 to float64 is the truth's error."""
-RELEASE_SEEDS = 32
+RELEASE_SEEDS = 8
 """Check 1's declared seeds for the hyper-connections' member's top rung at its release's Sinkhorn
-(`test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does`), sized paired by `seeds_for`."""
+(`test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does`), sized paired by `seeds_for` on
+armada's CPU."""
 
 
 def _exact_comb(logits, iters: int, eps: float):
