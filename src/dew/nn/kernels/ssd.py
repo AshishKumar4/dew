@@ -38,7 +38,7 @@ from jax.typing import DTypeLike
 
 from dew.nn import derivatives, programs
 from dew.nn.kernels import launches
-from dew.nn.precision import accurate_exp
+from dew.nn.precision import accurate_exp, vanishing
 
 from . import generation
 
@@ -220,17 +220,52 @@ TURN_LOAD_SCALE = 4.0
 """Power-of-two scale carried out of a turned forked load (`_opened`) until `_chunk_forward` /
 `_chunk_backward` applies the decay so rotating large summed slots (`<= FLT_MAX`) stays finite first."""
 
-def _chunk_weights(a, *, apart: int, load_scale: float | jax.Array):
-    """A chunk's decay matrix, active pair mask, raw and load-scaled entering-state factors, leaving-state
-    factors, and raw and load-scaled carry decays."""
+_SPLIT_FLOOR = -65.0
+"""Per-factor log-decay floor for 3-factor carry decays: `exp(-65) ~= 5.9e-29` keeps query/state scales well
+above fp32 `tiny`, while `exp(-195)` spans `FLT_MAX` down to fp32's least subnormal (row 9660)."""
+
+
+def _split_exp(exponent, live):
+    """Split `exp(exponent)` (`exponent <= 0`, live where `live > 0`) into 3 normal fp32 factors `(f1, f2,
+    f3)` whose product equals `exp(exponent)` without premature underflow; returns `(0, 0, 0)` where cut."""
+    floor = jnp.asarray(_SPLIT_FLOOR, exponent.dtype)
+    active = live > 0.0
+    masked = jnp.where(active, exponent, 0.0)
+    first = jnp.maximum(masked, floor)
+    second = jnp.maximum(masked - first, floor)
+    third = masked - first - second
+    return (jnp.where(active, accurate_exp(first), 0.0),
+            jnp.where(active, accurate_exp(second), 0.0),
+            jnp.where(active, accurate_exp(third), 0.0))
+
+
+def _chunk_weights(a, *, apart: int):
+    """A chunk's cut-aware segment decays, active pair mask, and 3-factor split carry decays (`entered`,
+    `leaving`, `alpha`) with their float32 live flags (`1.0` where no reset/vanishing token cuts the span
+    and the cumulative exponent stays above `2 * vanishing(fp32)`)."""
     below, above = _triangles(a.shape[0])
     mask = _read_mask(a.shape[0], apart, below, above)
-    spread, segments = _segment_sums(a, below, above)
-    decay = jnp.where(mask, accurate_exp(segments), 0.0)
-    entered_raw = accurate_exp(jnp.sum(spread, axis=-1))
-    leaving, alpha_raw = accurate_exp(_last_row(segments)), accurate_exp(jnp.sum(a))
-    return (below, above, mask & (decay > 0.0), decay, entered_raw, entered_raw * load_scale,
-            leaving, alpha_raw, alpha_raw * load_scale)
+    vanish = jnp.asarray(vanishing(a.dtype), a.dtype)
+    walk_floor = jnp.asarray(2.0 * vanishing(a.dtype), a.dtype)
+    is_cut = a <= vanish
+    cut_f = is_cut.astype(a.dtype)
+    a_live = jnp.where(is_cut, 0.0, a)
+    spread, segments = _segment_sums(a_live, below, above)
+    cut_spread, seg_cuts = _segment_sums(cut_f, below, above)
+
+    pair_live = mask & (seg_cuts == 0.0)
+    decay = jnp.where(pair_live, accurate_exp(jnp.where(pair_live, segments, 0.0)), 0.0)
+    active = pair_live & (decay > 0.0)
+
+    entered_exp = jnp.sum(spread, axis=-1)
+    entered_live = ((jnp.sum(cut_spread, axis=-1) == 0.0) & (entered_exp > walk_floor)).astype(a.dtype)
+    leaving_exp = _last_row(segments)
+    leaving_live = ((_last_row(seg_cuts) == 0.0) & (leaving_exp > walk_floor)).astype(a.dtype)
+    alpha_exp = jnp.sum(a_live)
+    alpha_live = ((jnp.sum(cut_f) == 0.0) & (alpha_exp > walk_floor)).astype(a.dtype)
+    return (below, above, cut_f, active, decay, entered_live, _split_exp(entered_exp, entered_live),
+            leaving_live, _split_exp(leaving_exp, leaving_live),
+            alpha_live, _split_exp(alpha_exp, alpha_live))
 
 
 def _gate_rows(weights, target):
@@ -248,14 +283,19 @@ def _chunk_forward(x, b, c, a, state, *, apart: int = 0, load_scale: float | jax
     """One chunk in fp32: `x` `[C, P]` already scaled by `dt`, `b` and `c`
     `[C, N]`, `a` `[C]` the per-step `A dt`, `state` `[P, N]` entering it.
     Returns the chunk's output `[C, P]` and the state leaving it."""
-    _, _, active, decay, entered_raw, entered, leaving, alpha_raw, alpha = _chunk_weights(
-        a, apart=apart, load_scale=load_scale)
+    (_, _, _, active, decay, entered_live, (ef1, ef2, ef3),
+     leaving_live, (lf1, lf2, lf3), alpha_live, (af1, af2, af3)) = _chunk_weights(a, apart=apart)
     gram = jnp.where(active, _mm(c, b.T), 0.0)
-    c_entered = _gate_rows(entered_raw, c)
-    state_read = _gate_rows(entered_raw, _mm(c_entered, state.T))
-    y = _mm(gram * decay, x) + entered[:, None] * state_read
-    carry_out = _gate_matrix(alpha_raw, alpha * state)
-    return y, carry_out + _mm(x.T, b * leaving[:, None])
+    # Apply the leading normal carry factor (`ef1`) before contracting with `state` so live decays keep large
+    # carries in range while the remaining factors (`ef2`, `ef3`) prevent premature underflow.
+    c_entered = _gate_rows(entered_live, c) * ef1[:, None]
+    state_read = _gate_rows(entered_live, _mm(c_entered, state.T))
+    y_carry = ((state_read * load_scale) * ef2[:, None]) * ef3[:, None]
+    y = _mm(gram * decay, x) + y_carry
+    carry_out = (((_gate_matrix(alpha_live, state) * af1) * load_scale) * af2) * af3
+    b_leave = _gate_rows(leaving_live, b) * lf1[:, None]
+    x_leave = (_gate_rows(leaving_live, x) * lf2[:, None]) * lf3[:, None]
+    return y, carry_out + _mm(x_leave.T, b_leave)
 
 
 def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
@@ -264,42 +304,45 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     `[P, N]` are the gradients of the chunk's output and of the state leaving
     it; returns those of `x`, `b`, `c`, `a` and the unscaled gradient of the
     memory that entered (`load_scale * state`)."""
-    below, above, active, decay, entered_raw, entered, leaving, alpha_raw, alpha = _chunk_weights(
-        a, apart=apart, load_scale=load_scale)
+    (below, above, cut_f, active, decay, entered_live, (ef1, ef2, ef3),
+     leaving_live, (lf1, lf2, lf3), alpha_live, (af1, af2, af3)) = _chunk_weights(a, apart=apart)
 
     gram = jnp.where(active, _mm(c, b.T), 0.0)
     outer = jnp.where(active, _mm(dy, x.T), 0.0)
     dgram = outer * decay
-    written = _gate_rows(leaving, _mm(x, dnext))
-    c_entered = _gate_rows(entered_raw, c)
-    dy_entered = _gate_rows(entered_raw, dy)
-    state_read = _gate_rows(entered_raw, _mm(c_entered, state.T))
-    dc_carry = _gate_rows(entered_raw, entered[:, None] * _mm(dy_entered, state))
-    dx = _mm((gram * decay).T, dy) + _mm(b * leaving[:, None], dnext.T)
-    db = _mm(dgram.T, c) + written * leaving[:, None]
+    b_live = _gate_rows(leaving_live, b)
+    x_lf1 = _gate_rows(leaving_live, x) * lf1[:, None]
+    db_write = (_gate_rows(leaving_live, _mm(x_lf1, dnext)) * lf2[:, None]) * lf3[:, None]
+    dx_write = (_gate_rows(leaving_live, _mm(b_live * lf1[:, None], dnext.T)) * lf2[:, None]) * lf3[:, None]
+    c_live = _gate_rows(entered_live, c)
+    dy_f1 = _gate_rows(entered_live, dy) * ef1[:, None]
+    dc_carry = ((_gate_rows(entered_live, _mm(dy_f1, state)) * load_scale) * ef2[:, None]) * ef3[:, None]
+    dx = _mm((gram * decay).T, dy) + dx_write
+    db = _mm(dgram.T, c) + db_write
     dc = _mm(dgram, b) + dc_carry
-    # Sum decaying chunk terms smallest-first in 8-row TPU-aligned tiles using unscaled `entered_raw` and
-    # `alpha_raw` so dstate matches reverse tokenwise without `lax.rev` (unimplemented in Mosaic TPU
-    # lowering) and never overflows `load_scale * dnext` before unscaling forked slots.
-    wdy = _gate_rows(entered_raw, dy_entered * entered_raw[:, None])
-    step = 8 if wdy.shape[0] % 8 == 0 else wdy.shape[0]
-    dstate = _gate_matrix(alpha_raw, alpha_raw * dnext)
-    for k in range(wdy.shape[0] - step, -1, -step):
-        dstate = dstate + _mm(wdy[k:k + step].T, c_entered[k:k + step])
+    # Sum decaying chunk terms smallest-first in 8-row TPU-aligned tiles without `load_scale` so dstate
+    # matches reverse tokenwise without `lax.rev` (unimplemented in Mosaic TPU lowering) and never overflows
+    # `load_scale * dnext` before unscaling forked slots.
+    wc = (c_live * ef2[:, None]) * ef3[:, None]
+    step = 8 if dy_f1.shape[0] % 8 == 0 else dy_f1.shape[0]
+    dnext_live = _gate_matrix(alpha_live, dnext)
+    dstate = ((dnext_live * af1) * af2) * af3
+    for k in range(dy_f1.shape[0] - step, -1, -step):
+        dstate = dstate + _mm(dy_f1[k:k + step].T, wc[k:k + step])
 
-    dleaving = jnp.sum(written * b, axis=1) * leaving
+    dleaving = jnp.sum(db_write * b_live, axis=1)
     dsegments = (jnp.where(active, outer * gram * decay, 0.0)
                  + jnp.where(_bottom(below.shape[0]), dleaving[None, :], 0.0))
     dspread = jax.lax.dot_general(dsegments, above.astype(dy.dtype), (((1,), (1,)), ((), ())),
                                   precision=programs.mosaic_tpu_fp32_precision())
-    # Every step of the chunk feeds `acs` and the chunk's total alike, so what
-    # reaches those two spreads back over the whole of `a` rather than a step.
-    entered_da = jnp.broadcast_to((jnp.sum(dy_entered * state_read, axis=1) * entered)[:, None],
-                                  dspread.shape)
-    dspread = dspread + _gate_rows(entered_raw, entered_da)
-    carry_da = jnp.sum(_gate_matrix(alpha_raw, dnext * state)) * alpha
-    da = jnp.sum(jnp.where(below, dspread, 0.0), axis=0) + carry_da
+    # Every live step of the chunk feeds `acs` and the chunk's total alike, so what reaches those two spreads
+    # back over the live steps of `a` rather than a cut.
+    entered_da = jnp.broadcast_to(jnp.sum(dc_carry * c_live, axis=1)[:, None], dspread.shape)
+    dspread = dspread + _gate_rows(entered_live, entered_da)
+    carry_da = jnp.sum(((_gate_matrix(alpha_live, state) * af1) * load_scale) * ((dnext_live * af2) * af3))
+    da = jnp.where(cut_f > 0.0, 0.0, jnp.sum(jnp.where(below, dspread, 0.0), axis=0) + carry_da)
     return dx, db, dc, da, dstate
+
 
 def _tpu_forward(x_ref, b_ref, c_ref, a_ref, state_ref, y_ref, final_ref, *saved, apart: int = 0):
     """`grid=(batch, heads, chunks)` with the chunk innermost. `final_ref`'s
