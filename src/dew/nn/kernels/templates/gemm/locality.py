@@ -384,8 +384,12 @@ def _declared_local(hook) -> bool:
     """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
     `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s), whose any fragment
     computes that fragment of its whole program, bound as it is."""
+    from .hooks import ColumnLocal
+    from .quantized import BlockCodec
+    from .wide import Gated
+
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    return getattr(source, 'rows_local', False) is True
+    return isinstance(source, (ColumnLocal, Gated, BlockCodec)) and source.rows_local
 
 
 def admitted(hooks, *, epilogue: bool = True) -> bool:
@@ -477,10 +481,11 @@ def _same_rows(jaxpr, axes):
             return False
         # A value of no row's (a shared side's, a literal's, an iota's, a captured array's) meets a row's
         # only where it is constant along the row axis: a substituted row keeps no position of its own.
-        if row != _SUMMED_ROWS and not all(
+        out = eq.outvars[0].aval
+        if row != _SUMMED_ROWS and isinstance(out, ShapedArray) and not all(
                 _row_invariant(v, row, producers, invariant) for v in eq.invars
                 if not (isinstance(v, core.Var) and tracks.get(v) is not None) and not _index_operand(eq, v)
-                and len(v.aval.shape) == len(eq.outvars[0].aval.shape)):
+                and isinstance(v.aval, ShapedArray) and len(v.aval.shape) == len(out.shape)):
             return False
         tracks.update((out, row) for out in eq.outvars)
         # These operations preserve a zero cotangent on a row after replacing that row's undefined

@@ -14,8 +14,8 @@ read-out holds a pair of: the epilogue splits its accumulator by selecting regis
 """
 
 import dataclasses
-from typing import ClassVar
 from collections.abc import Callable
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
