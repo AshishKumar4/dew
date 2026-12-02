@@ -1500,10 +1500,12 @@ class SegmentLayout(Layout):
             return 0 if (fewer := fewest(at)) is None else fewer(*span(at, count))
 
         for at, copy in enumerate(copies):
-            if len(laid.tokens) > self.max_len or copy.keep == "all":
+            if len(laid.tokens) > self.max_len or copy.keep == "all" or kept[at] >= lengths[at]:
                 continue
-            proved, cap = proof() is not None, caps[at]
-            others = sum(inside(other, kept[other]) for other in range(len(copies)) if other != at)
+            # The proof re-reads the vocabulary, the cost of a few rows: a walk of more counts reads it.
+            proved, cap = lengths[at] - kept[at] > 32 and proof() is not None, caps[at]
+            others = (sum(inside(other, kept[other]) for other in range(len(copies)) if other != at)
+                      if proved else 0)
             for count in range(kept[at] + 1, lengths[at] + 1):
                 if proved and ((spent := inside(at, count)) + others > self.max_len
                                or (cap is not None and spent > cap)):
