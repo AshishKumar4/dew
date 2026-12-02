@@ -612,7 +612,7 @@ class MosaicForward(_Mainloop[Tiles]):
         if config.family not in self._named(target.generation, query.dtype, query.shape[1]):
             return config  # Let pinnable diagnose an unavailable family.
         config = self._with_mode(ba, config, target)
-        if config.has_rewalk:
+        if config != config.main_walk():
             return config.main_walk() if config.natural_form or self._unrewalked(ba) else config
         if config.natural_form:
             return config
