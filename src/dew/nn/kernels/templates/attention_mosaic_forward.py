@@ -599,22 +599,22 @@ def _walked_outputs(walked: tuple, *, queries: int, heads: int, width: int, rows
     return out, maximum, total, jnp.full(maximum.shape, -1, jnp.int32), output_split(out)
 
 
-def column_slices(total: int, columns: int | None, *, whole: bool = True) -> list[tuple[int | None, int]]:
+def column_slices(total: int, columns: int | None) -> list[tuple[int | None, int]]:
     """The `(first, width)` partition of `total` value columns walked `columns` at a time (`value_columns`):
-    `[(None, total)]` where `whole` and one block covers all columns (row 9528)."""
+    `[(None, total)]` where one block covers all columns (row 9528)."""
     width = value_columns(total, columns)
-    if whole and width >= total:
+    if width >= total:
         return [(None, total)]
     return [(first, min(width, total - first)) for first in range(0, total, width)]
 
 
-def _column_blocks(value: jax.Array, hooked: _Hooked, columns: int | None, *, whole: bool = True
+def _column_blocks(value: jax.Array, hooked: _Hooked, columns: int | None
                    ) -> list[tuple[int | None, jax.Array, _Hooked]]:
     """The blocks of `value`'s columns a launch walks `columns` at a time (`column_slices`), each its first
     column, its slice and `hooked` with the initial state's sums of its own columns (`_Hooked.initial`, its
-    maximum and denominator the rows'): where `whole`, the whole, first None, where a block holds every
-    column (`Tiles.columns` None)."""
-    slices = column_slices(value.shape[-1], columns, whole=whole)
+    maximum and denominator the rows'): the whole, first None, where a block holds every column
+    (`Tiles.columns` None)."""
+    slices = column_slices(value.shape[-1], columns)
     if len(slices) == 1 and slices[0][0] is None:
         return [(None, value, hooked)]
 
