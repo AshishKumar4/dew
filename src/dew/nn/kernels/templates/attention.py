@@ -73,11 +73,8 @@ BLOCK = WARPS * ROWS
 
 
 def on_gpu() -> bool:
-    """Whether calls are chosen for a GPU of sm80 or later, where the GPU mainloops run (`bf16_dot_runs`):
-    the target's backend (`generation.backend`), which an assumed GPU answers for, so a step a Trainer or an
-    AOT lowering traces under `generation.assumed` compiles the mainloop the GPU runs, not the host's (audit
-    K5: the host's placement, `gpu_placed`, sent such a step to the plain-JAX mainloop)."""
-    return generation.backend() == 'gpu' and generation.bf16_dot_runs()
+    """Whether the template can use its NVIDIA mainloops on the assumed or placed lowering target."""
+    return generation.cuda_at_least(8, 0)
 
 
 DROPS_NOT = ("the template's GPU mainloops draw probability dropout over 16-bit operands alone (the Mosaic "

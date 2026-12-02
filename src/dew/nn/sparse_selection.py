@@ -219,7 +219,7 @@ def _template_tiles(case: SparseCase) -> bool:
     launch (`attention_decode.planned`, as `templated_context` takes the call)."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
-    if backend() != "gpu":
+    if not template.on_gpu():
         return False
     dtype = case.dtypes[0]
     width = case.rank + case.rope
