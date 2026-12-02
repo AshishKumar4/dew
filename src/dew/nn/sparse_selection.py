@@ -246,7 +246,7 @@ TEMPLATE_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (
     Requirement('precision', lambda case: exact_products(case.precision, case.dtypes[0]),
                 lambda case: f"the template's decode runs exact 16-bit products, not {case.precision}",
                 row=INHERENT),
-    Requirement('tiles', _template_tiles,
+    Requirement('tiles', lambda case: not decode_attention.CUDA.holds(case) or _template_tiles(case),
                 lambda case: f"the attention template's decode derives no launch over {case.top_k} selected "
                              f"latents {case.rank + case.rope} wide on this GPU", row=INHERENT),
 )

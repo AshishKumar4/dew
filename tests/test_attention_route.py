@@ -1132,7 +1132,7 @@ def test_an_amd_gpu_reads_indexed_keys_without_a_cuda_work_list(choice, fallback
         assert "stablehlo.gather" in operations(lowered)
         with generation.chosen(**{choice: "template"}), pytest.raises(KernelRefused) as refused:
             step.trace(*args)
-        assert refused.value.first.code == "capability"
+        assert [reason.code for reason in refused.value.refusals] == ["capability"]
 
 
 @pytest.mark.parametrize("named", ["portable", "mosaic", "triton"])

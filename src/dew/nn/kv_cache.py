@@ -1362,7 +1362,7 @@ TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
                      else _converts(case.quantized)),
                 lambda case: f"the template's decode reads a 16-bit query over pages of its dtype or of "
                              f"codes it dequantizes, not {case.dtype} over {case.pool}", row='ledger 3624'),
-    Requirement('tiles', _template_tiles,
+    Requirement('tiles', lambda case: not decode_attention.CUDA.holds(case) or _template_tiles(case),
                 lambda case: f"the attention template's decode derives no launch over pages of "
                              f"{case.page_size} keys on this GPU", row='ledger 3648'),
     Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,
