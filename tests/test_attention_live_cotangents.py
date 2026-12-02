@@ -4,14 +4,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS, here
 from kernel_compile import lowered_for
 from reference_error import FEWEST_SEEDS, assert_as_exact
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import attention as template, attention_mosaic as mosaic, attention_route as route
+from dew.nn.kernels.templates import attention as template
+from dew.nn.kernels.templates import attention_mosaic as mosaic
+from dew.nn.kernels.templates import attention_route as route
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
@@ -31,42 +33,66 @@ def _hooks(scale):
     return template.Hooks(key=Hook(_prologue, (Side(scale, template.Kind.HEAD),)))
 
 
-def _reference(q, k, v, scale, dy, *, side):
+def _pull(q, k, v, scale, dy, *, side, reference):
+    lengths = jnp.asarray([37, 19])
+    spans = template.spans(q.shape[1], k.shape[1], q.shape[0], lengths=lengths)
     def call(x, s):
-        return scaled_dot_product_attention(x, k * s[None, None, :, None], v,
-                                            key_value_seq_lengths=jnp.asarray([37, 19]), implementation="reference")
+        if reference:
+            return scaled_dot_product_attention(x, k * s[None, None, :, None], v,
+                                                key_value_seq_lengths=lengths, implementation="reference")
+        return route.attend(x, k, v, spans, _hooks(s))
     if side:
         return jax.vjp(call, q, scale)[1](dy)
     return jax.vjp(lambda x: call(x, scale), q)[1](dy)[0]
 
 
 @INTERPRETS
-def test_only_queries_use_the_single_query_gradient_walk_against_the_reference():
+@pytest.mark.parametrize("accurate", [False, True], ids=["output-residual", "refined"])
+def test_only_queries_use_the_single_query_gradient_walk_against_the_reference(accurate):
     def step(q, k, v, scale, dy):
         hooks = _hooks(scale)
         spans = template.spans(q.shape[1], k.shape[1], q.shape[0], lengths=jnp.asarray([37, 19]))
+        kept = template.Kept.SPLIT if accurate else template.Kept.OUTPUT
         with generation.assumed("sm90", interpreted=True), generation.chosen(attention_mainloop="mosaic"):
-            _, *saved = mosaic.forward(q, k, v, spans, hooks, residuals=template.Kept.SPLIT, interpret=True)
-            return route._backward(q, k, v, spans, hooks, dy, residuals=tuple(saved), scale=None, natural=True,
-                                   accurate=True, rounded=True, interpret=True, query_only=True)
+            _, *saved = mosaic.forward(q, k, v, spans, hooks, residuals=kept, natural=accurate,
+                                       interpret=True)
+            return route._backward(q, k, v, spans, hooks, dy, residuals=tuple(saved), scale=None,
+                                   natural=accurate, accurate=accurate, rounded=True, interpret=True,
+                                   query_only=True)
 
-    def ref(q, k, v, scale, dy):
-        return _reference(q, k, v, scale, dy, side=False)
-    assert_as_exact(jax.jit(step), jax.jit(ref), _draw, "frozen grouped keys and masked tail: dQ", seeds=FEWEST_SEEDS)
+    def ref(*args):
+        return _pull(*args, side=False, reference=True)
+    label = f"frozen keys over a masked tail: dQ, accurate={accurate}"
+    assert_as_exact(jax.jit(step), jax.jit(ref), _draw, label, seeds=FEWEST_SEEDS)
 
 
-def test_a_live_key_prologue_scale_keeps_its_gradient_with_frozen_keys():
-    def ours(q, k, v, scale, dy):
-        spans = template.spans(q.shape[1], k.shape[1], q.shape[0], lengths=jnp.asarray([37, 19]))
-        def call(x, s):
-            return route.attend(x, k, v, spans, _hooks(s))
-        return jax.vjp(call, q, scale)[1](dy)
+@pytest.mark.parametrize("side", [False, True], ids=["query-hvp", "key-scale-gradient"])
+def test_a_cached_query_or_key_prologue_pullback_matches_the_independent_reference(side):
+    def arm(reference):
+        def run(q, k, v, scale, dy):
+            def query_pull(x):
+                return _pull(x, k, v, scale, dy, side=side, reference=reference)
+            if side:
+                return query_pull(q)
+            # Differentiate the returned dQ with a nonuniform direction at the next order.
+            return jax.jvp(query_pull, (q,), (dy,))
+        return jax.jit(run)
+    if side:
+        assert np.count_nonzero(arm(True)(*_draw(0))[1]) == 2
+    assert_as_exact(arm(False), arm(True), _draw, f"frozen-cache higher-order/side VJP: side={side}",
+                    seeds=FEWEST_SEEDS)
 
-    def ref(q, k, v, scale, dy):
-        return _reference(q, k, v, scale, dy, side=True)
-    args = _draw(0)
-    assert np.any(np.abs(np.asarray(ref(*args)[1], np.float32)) > 1e-4)
-    assert_as_exact(jax.jit(ours), jax.jit(ref), _draw, "frozen keys with a live key-prologue scale: dQ,dScale",
+
+@pytest.mark.gpu
+@pytest.mark.skipif(here() != "sm90", reason="sm90 Mosaic frozen-context native accuracy")
+@pytest.mark.parametrize("side", [False, True], ids=["query", "key-scale"])
+def test_a_native_cached_query_pullback_matches_the_reference(side):
+    def actual(*args):
+        with generation.chosen(attention_mainloop="mosaic"):
+            return _pull(*args, side=side, reference=False)
+    def ref(*args):
+        return _pull(*args, side=side, reference=True)
+    assert_as_exact(jax.jit(actual), jax.jit(ref), _draw, f"native frozen-context VJP: side={side}",
                     seeds=FEWEST_SEEDS)
 
 

@@ -376,7 +376,8 @@ def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     return _forward(query, key, value, spans, hooks, config, residuals=True)[0]
 
 
-def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: jax.Array, live: tuple) -> tuple:
+def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: jax.Array,
+                     live: tuple) -> tuple:
     """The cotangents of the query, key, value, spans and hooks, from the residuals, each in its primal's
     tangent dtype (`float0` along non-floating leaves)."""
     query, key, value, spans, hooks = operands
@@ -390,7 +391,8 @@ def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: j
         # Only q is live: no parameter gradient (including key prologue or initial state) may depend
         # on the omitted dK/dV walk. Differentiate the query prologue in its original units.
         if hooks.query.fn is not None:
-            applied = lambda q: prologued(q, hooks.query.fn, hooks.query.sides)
+            def applied(q):
+                return prologued(q, hooks.query.fn, hooks.query.sides)
             transformed, pull = jax.vjp(applied, narrow_query)
             dq, = pull(dq.astype(transformed.dtype))
         return (dq.astype(query.dtype),)
@@ -479,8 +481,8 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     resources, else the plain-JAX one's; its key's and value's gradients unrounded where the call narrowed
     them (`rounded` False, `_Config.operand_dtypes`). `interpret` runs the GPU mainloops on the CPU, as the
     device in effect's (`generation.assumed`'s `interpreted`), where an interpreted call is chosen for."""
-    found = _backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale, natural=natural,
-                      accurate=accurate, rounded=rounded, interpret=interpret, query_only=False)
+    found = _backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale,
+                      natural=natural, accurate=accurate, rounded=rounded, interpret=interpret, query_only=False)
     if not isinstance(found, Gradients):
         raise TypeError("a full attention backward must return its parameter gradients")
     return found
@@ -507,8 +509,9 @@ def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natura
         if refusal is not None and op.query_only:
             # The full launch may still fit (e.g. a family with only a fused backward). Do not turn
             # an optional output elision into an admission change for an otherwise supported call.
-            op = op.replace(query_only=False)
-            ba = type(ba)(op, ba.arguments)
+            from dew.nn.kernels.templates.attention_mosaic import MosaicBackward, backward_result
+
+            op, ba = backward_result(op, ba, MosaicBackward)
             refusal = op.declined(ba, target) or op.uncertified(ba, target)
         return op, ba, refusal
 

@@ -85,6 +85,8 @@ class _Backward:
     not, the fused launch stores them fp32 (`attention_mosaic_fused.stores_typed`)."""
     registered: BackwardRegisters | None = None
     """The call's facts its launches' registers read (`BackwardRegisters`), none where None."""
+    query_only: bool = False
+    """No score-side gradients or keys-first walk read the query launch's output rows."""
     overlapped: bool = True
     """Whether its step may overlap S's weights with dP's product (`_splits_scores`): not where its launch's
     consumers share dQ (`attention_mosaic_fused.DqShare`), whose S, dP and weights live at once beside the
@@ -135,7 +137,7 @@ class _Backward:
     def summed(self) -> tuple[bool, ...]:
         """Which score parameters the dQ program sums per query (`DQ_GRADS`); the others' gradients the dK/dV
         program writes."""
-        return tuple(kind in DQ_GRADS for kind in self.kinds)
+        return tuple(not self.query_only and kind in DQ_GRADS for kind in self.kinds)
 
 def _relay_tiles(family: mosaic.Family, consumers: int, rows: int, depth: int, dtype) -> list:
     """A backward launch's relay tiles, one a consumer, where its register left operands of `rows` x `depth`

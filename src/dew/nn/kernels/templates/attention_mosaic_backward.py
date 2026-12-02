@@ -6,6 +6,7 @@ forward's do (`attention_mosaic_program`), the algebra's steps between its produ
 
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax.numpy as jnp
 
@@ -23,11 +24,9 @@ from dew.nn.kernels.templates.attention import (
     Kind,
     PaddedCall,
     anchor_multipliers,
-    gradients,
     by_power,
     interpreted_rows,
     kept,
-    query_gradient,
 )
 from dew.nn.kernels.templates.attention_mosaic_coop import _coop_launch
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_launch
@@ -59,7 +58,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                      score_params, *, score_mod, score_kinds, score_dtypes, scale: float, prescale: float,
                      spec: algebra.Forward, accurate: bool, tiles: BackwardTiles, family: mosaic.Family,
                      interpret: bool, drop: Dropout | None = None, rounded: bool = True,
-                     registered: BackwardRegisters | None = None, certify: bool = False, query_only: bool = False):
+                     registered: BackwardRegisters | None = None, certify: bool = False,
+                     query_only: bool = False):
     """`gradients`' launch on this mainloop: D from the forward's split sums, each query's anchor key as the
     first pass chose it. Two launches: the dQ program's sums, their finish (`gradient.dq_finish`) and the
     dK/dV program under its refined D, whose cotangents sum to 0 where the first pass's do not (a small weight
@@ -109,22 +109,23 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                                                differentiated=True)
     walk = _Backward(program, spec, accurate, tiles.consumers, interpret, tiles.fused, score_kinds,
                      approx_math, score_places(hooks), drop is not None, hook_reduces(hooks), rounded,
-                     registered)
+                     registered, query_only=query_only)
     padded = PaddedCall(query, key, value, start, end, query_ids, key_ids, (), (), query.shape[1], spec.keys)
-    spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, readers=True,
+    spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, readers=not query_only,
                       pair=tiles.consumers * tiles.block_q)
     # The queries taken by the call's power: the logits' operand of the two launches (`_dkv_step`).
     scaled = by_power(query, prescale)
-    # The dK/dV launch on its own layout (`BackwardTiles.dkv`).
-    dkv_tiles = tiles.dkv
-    dkv_walk = dataclasses.replace(walk, program=dataclasses.replace(
-        program, family=backward_family(bundles.named(dkv_tiles.family, query.dtype, generation.gpu_target()),
-                                        dkv_tiles),
-        tiles=dkv_tiles),
-        consumers=dkv_tiles.consumers)
-    # The dK/dV launch's readers by its own blocks where it has them (`BackwardTiles.dkv_blocks`).
-    dkv_spans = (spans if (dkv_tiles.block_q, dkv_tiles.block_k) == (tiles.block_q, tiles.block_k)
-                 else _spans_of(spec, padded, dkv_tiles.block_q, dkv_tiles.block_k, readers=True))
+    if not query_only:
+        # The dK/dV launch on its own layout (`BackwardTiles.dkv`).
+        dkv_tiles = tiles.dkv
+        dkv_layout = bundles.named(dkv_tiles.family, query.dtype, generation.gpu_target())
+        dkv_walk = dataclasses.replace(walk, program=dataclasses.replace(
+            program, family=backward_family(dkv_layout, dkv_tiles),
+            tiles=dkv_tiles),
+            consumers=dkv_tiles.consumers)
+        # The dK/dV launch's readers by its own blocks where it has them (`BackwardTiles.dkv_blocks`).
+        dkv_spans = (spans if (dkv_tiles.block_q, dkv_tiles.block_k) == (tiles.block_q, tiles.block_k)
+                     else _spans_of(spec, padded, dkv_tiles.block_q, dkv_tiles.block_k, readers=True))
     if walk.fused:
         if tiles.shared_keys:
             dq, dk, dv = _coop_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
@@ -144,6 +145,9 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     # The dQ program reads its queries for their logits alone.
     dq_sum, keyed, rows = _dq_launch(scaled, key, value, dout, maximum, forward_total,
                                      anchor, delta, chosen, spans, score_params, drop, walk=walk)
+    if query_only and not accurate:
+        _, ratio = gradient.dq_denominator(forward_total, state_total, rows[0])
+        return (dq_sum[..., :width] * jnp.swapaxes(ratio, 1, 2)[..., None],)
     dq_swapped = jnp.swapaxes(dq_sum, 1, 2)
     # The fast form's keyed sums are never read (`dq_finish`): a placeholder there.
     keyed = jnp.zeros_like(dq_swapped) if keyed is None else jnp.swapaxes(keyed, 1, 2)
@@ -162,29 +166,17 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
             *head_query, dk[..., :width], dv[..., :value_width], *key_tile, *((delta,) if certify else ()))
 
 
-def launch_gradients(op, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial,
-                 residuals, drop=None, *, interpret: bool, config: BackwardTiles, certify: bool = False):
-    """The call's gradients at `config` (`template.gradients` over `_launch_backward`), `_fwd`'s and its
-    certify form's (`backward_certified`) alike: under `certify` its launch returns last the D
-    `split_delta` took, and the rows of D its launches took come beside the gradients."""
+def launch_gradients[Result](finish: Callable[..., Result], query, key, value, dout, spans, hooks, residuals,
+                             *, interpret, config, spec, registered, accurate, rounded, query_only, certify
+                             ) -> Result:
+    """Run the configured walk and hand its padded outputs to their requested gradient form."""
     family = bundle_of(config, query.dtype)
-    spans = op.spans(start, end, query_ids, key_ids)
-    hooks = Hooks(score=Hook(op.score_mod, tuple(map(Side, score_params, op.score_kinds))),
-                  initial=initial, drop=drop)
-    if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=True,
-                         family=family):
+    if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=True, family=family):
         raise NotImplementedError(reason)
-    queries = start.shape[1]
-    padded_queries, padded_keys = _padded(queries, key.shape[1], config)
-    spec = op._spec(queries, key.shape[1], ids=query_ids is not None,
-                      initial=initial is not None, config=config)
-    launch = functools.partial(_launch_backward, spec=spec, accurate=op.accurate, tiles=config,
-                               family=family, interpret=interpret,
-                               drop=placed_draws(drop, padded_queries, padded_keys), rounded=op.rounded,
-                               registered=op.registered(query, value, score_params, drop, config),
-                               query_only=op.query_only, certify=certify)
-    if op.query_only:
-        return query_gradient(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                              scale=op.scale, prepare=padding_for(family))
-    return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                     scale=op.scale, rounded=op.rounded, prepare=padding_for(family), certify=certify)
+    padded_queries, padded_keys = _padded(spans.start.shape[1], key.shape[1], config)
+    launch = functools.partial(_launch_backward, spec=spec, accurate=accurate, tiles=config, family=family,
+                               interpret=interpret,
+                               drop=placed_draws(hooks.drop, padded_queries, padded_keys),
+                               rounded=rounded, registered=registered, query_only=query_only, certify=certify)
+    return finish(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
+                  scale=spec.scale, prepare=padding_for(family))

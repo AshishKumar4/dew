@@ -289,7 +289,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
     pair = consumers * block_q
     summed = walk.summed
-    rows_count = len(DQ_ROWS) + 2 * sum(summed)
+    mass_only = walk.query_only and not walk.accurate
+    rows_count = 1 if mass_only else len(DQ_ROWS) + 2 * sum(summed)
     leaves, treedef = jax.tree.flatten((spans, score_params, drop))
 
     def body(*refs, streams, after=None):
@@ -349,10 +350,13 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
             staged_after(after, out_smem, index,
                          lambda stage: family.stored(*zip(*written, strict=True), smem=stage))
             # Each row in a row's layout whatever its own (a call without a hook's keyed mass is a constant).
-            summed_grads = tuple(part for part, on in zip(grads, summed, strict=True) if on)
-            summed_weighed = tuple(part for part, on in zip(weighed, summed, strict=True) if on)
-            parts = dq_rows({"residual": residual, "mass": mass, "keyed_mass": keyed_mass,
-                             "keyed_shift": keyed_shift}, summed_grads, summed_weighed)
+            if mass_only:
+                parts = (mass,)
+            else:
+                summed_grads = tuple(part for part, on in zip(grads, summed, strict=True) if on)
+                summed_weighed = tuple(part for part, on in zip(weighed, summed, strict=True) if on)
+                parts = dq_rows({"residual": residual, "mass": mass, "keyed_mass": keyed_mass,
+                                 "keyed_shift": keyed_shift}, summed_grads, summed_weighed)
             family.stored(tuple(family.as_row(part) for part in parts),
                           tuple(rows_ref.at[place, row, head, pl.ds(first, block_q)]
                                 for place in range(rows_count)),
