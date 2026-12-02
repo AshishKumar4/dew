@@ -516,10 +516,15 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
         return through(out, gate, weight), final
 
     def trained(primals, tangents):
-        return jax.jvp(apart, primals, tangents)
+        symbolic = jax.custom_derivatives.SymbolicZero
+        directions = jax.tree.leaves(tangents, is_leaf=lambda leaf: isinstance(leaf, symbolic))
+        keep = [not isinstance(direction, symbolic) for direction in directions]
+        moving, fill = holes(primals, keep)
+        return jax.jvp(lambda *values: apart(*fill(values)), moving,
+                       [direction for direction, kept in zip(directions, keep, strict=True) if kept])
 
     return contracted("test_the_chunked_op_holds_every_order")(
-        declared_tangent(KernelGlue(), alone, trained))(operands, walked, gate, weight)
+        declared_tangent(KernelGlue(), alone, trained, symbolic_zeros=True))(operands, walked, gate, weight)
 
 
 def _transition(hooks: recurrence.Hooks, correction) -> tuple[bool, jax.Array | None]:

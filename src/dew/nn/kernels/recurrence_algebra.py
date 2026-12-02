@@ -1238,7 +1238,8 @@ def key_memory_sums(out_grads: TileLoad, corrected: TileLoad, value_grads: TileL
 def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tuple, lower: Tile, betas,
                      system, scale: float, dtype, issue: Issue, *, emit: Callable[[str, jax.Array], None],
                      columns: Callable[[jax.Array], jax.Array] | None = None,
-                     read: Tile | None = None, memory_scale=None) -> tuple[jax.Array, jax.Array]:
+                     read: Tile | None = None, memory_scale=None,
+                     decayed: bool = True) -> tuple[jax.Array, jax.Array]:
     """One key block's part of a decay a key dimension's backward (`templates.recurrence.key_backward`), its
     queries `query` and keys `key` `[C, BK]`, their prefix from the chunk's start `gates` `[C, BK]` and the
     chunk's last token's `last` as a row's vectors (each its limbs, `Call.prefix_limbs`), and its memory
@@ -1266,15 +1267,16 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     # thread on an H100 (kda-gate5 at db546905d); the weights' first, 232 (kda-gate8 at b1e1fcb9b).
     d_query = query_sum() * (decays if memory_scale is None else decays * memory_scale) * scale
     emit("dq", d_query)
-    d_decay = query.value().astype(jnp.float32) * d_query
+    d_decay = query.value().astype(jnp.float32) * d_query if decayed else None
     keys = key.value().astype(jnp.float32)
     d_key = key_sum() * to_last
-    # The chunk's last prefix's term on its last token through the gated keys' `exp2(g_last - g)` every
-    # token's.
-    keyed = keys * d_key
-    at_last = jnp.sum(keyed, axis=0) if columns is None else columns(keyed)
-    rows, _ = tile_indices(d_key.shape)
-    d_decay = d_decay - keyed + jnp.where(rows == rows.shape[0] - 1, at_last[None, :], 0.0)
+    if decayed:
+        # The chunk's last prefix's term on its last token through the gated keys' `exp2(g_last - g)` every
+        # token's.
+        keyed = keys * d_key
+        at_last = jnp.sum(keyed, axis=0) if columns is None else columns(keyed)
+        rows, _ = tile_indices(d_key.shape)
+        d_decay = d_decay - keyed + jnp.where(rows == rows.shape[0] - 1, at_last[None, :], 0.0)
     d_weight = weight_sum() if memory_scale is None else weight_sum() * memory_scale
     # terms (and `d_system`) so its narrow rounding cancels across `(I + L)^T` and between `dbeta_m` and
     # `dbeta_p` as fla's `dw = -dw.astype(dtype)` does (row 8716).
@@ -1289,7 +1291,8 @@ def key_memory_block(query: Tile, key: Tile, gates: tuple, last: tuple, sums: tu
     gated = (keys if read is None else read.value().astype(jnp.float32)) * decays
     gated_rows = Transposed(write_gated(gated, betas).astype(dtype))
     system = system - issue("weights_merge", d_weight_narrow, gated_rows)
-    emit("dg", d_decay + gated * d_gated * betas[:, None])
+    if decayed:
+        emit("dg", d_decay + gated * d_gated * betas[:, None])
     d_betas = jnp.sum(d_gated * gated, axis=1)
     return system, d_betas
 
@@ -1635,10 +1638,14 @@ def skipped_back(out_grad, values, skip) -> tuple[jax.Array, jax.Array]:
 def skipped_bands(out_grad, values, skip) -> tuple[jax.Array, jax.Array, jax.Array]:
     """`skipped_back` with its skip sum split along the last axis into two magnitude bands `(hi, lo)`
     (`|v do| >= 0.125 * max(|v do|)` vs below), so wide value blocks preserve small terms before
-    `compensated_sum` reduces across blocks and tokens without layout-specific column slicing."""
+    `compensated_sum` reduces across blocks and tokens without layout-specific column slicing. Rows whose peak
+    magnitude cannot bound a band sum within fp32 range or is nonfinite stay unbanded in `hi` so neither band
+    overflows nor hides a NaN."""
     prod = out_grad * values
     mag = jnp.abs(prod)
-    big = mag >= (jnp.max(mag, axis=-1) * jnp.float32(0.125))[..., None]
+    peak = jnp.max(mag, axis=-1)
+    safe = peak <= jnp.float32(np.finfo(np.float32).max / prod.shape[-1])
+    big = (~safe[..., None]) | ~(mag < (peak * jnp.float32(0.125))[..., None])
     return (skip * out_grad, jnp.sum(jnp.where(big, prod, 0.0), axis=-1),
             jnp.sum(jnp.where(big, 0.0, prod), axis=-1))
 
@@ -1660,7 +1667,8 @@ def values_gradient(lower, values: TileLoad, blocks: int, u_grads: TileLoad, bet
 
 def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, beta, gate, low, dtype,
                   issue: Issue, *, emit: Callable[[str, int, jax.Array], None],
-                  reads: TileLoad | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+                  reads: TileLoad | None = None,
+                  decayed: bool = True) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """The WY representation's backward under a decay a head, its keys' part, given the system's gradient
     `d_l` (`system_gradient`'s, a tile its products read as they are, in `dtype`): each key block's gradient,
     through `w` (`X^T dw` scaled, 'inverse_t') and through the system (`dL k` and `dL^T (k beta)`,
@@ -1682,7 +1690,8 @@ def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, b
         # `X^T dw` decayed, then its sum with `dL k` (each term's own beta its row's): one tile of them live.
         through_w = (w_grad + issue("inverse_t", lower.T, w_grad.astype(dtype))) * decay[:, None]
         read_value = read.value().astype(jnp.float32)
-        d_gate = _added(d_gate, beta * jnp.sum(through_w * read_value, axis=1))
+        if decayed:
+            d_gate = _added(d_gate, beta * jnp.sum(through_w * read_value, axis=1))
         combined = through_w + issue("keys_dl", d_l, key)
         d_betas.append(jnp.sum(combined * read_value, axis=1))
         # `dL^T (b beta)` as `(beta dL)^T b`: one operand in registers, the reads a tile.
@@ -1692,6 +1701,8 @@ def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, b
         else:
             emit("reads", c, combined * beta[:, None])
             emit("keys", c, columned)
+    if not decayed:
+        return _summed(d_betas), None, None
     # The system's own pairs once every block's gradient is out: a tile not live beside theirs.
     products = None
     for c in range(columns):

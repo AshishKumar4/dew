@@ -176,7 +176,8 @@ def backward_holds(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: 
                    delta: bool = True, rounded: bool = False, apart: int = 0, values_gated: bool = False,
                    unit_pairs: bool = False, decay_bound: float | None = None, wide: bool = False,
                    ranged: bool = False, skip=None,
-                   forked: chunk_forward.ForkedTable | None = None, reads=None) -> bool:
+                   forked: chunk_forward.ForkedTable | None = None, reads=None,
+                   decayed: bool = True) -> bool:
     """Whether the launches a fast backward runs (`mainloop_backward.gradients`'s and the forward it takes,
     `chunk_forward.kept_forward`'s, its output fp32 where `wide`) hold on `family`'s bundle at `tiles` on
     `target`, planned there and within
@@ -191,7 +192,7 @@ def backward_holds(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: 
     both = _planned(tuple(shapes), tiles, family, target, max_segments, delta, backward=True,
                     rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
                     decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip, forked=_shaped(forked),
-                    reads=reads)
+                    reads=reads, decayed=decayed)
     return holds(both, family, generation.shared_budget(target))
 
 PLANS_KEPT = 1024
@@ -348,7 +349,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     fast = (trained_form(delta, rounded, dtype, per_key=g.ndim == 4, wide=wide, normed=normed)
             and backward_holds(query, key, value, g, beta, state, tiles=tiles, family=issuing,
                                target=Mosaic.launched(), starts=starts, ranged=run["ranged"], skip=skip,
-                               forked=table, reads=reads, **forms))
+                               forked=table, reads=reads, decayed=decayed, **forms))
 
     # The launch tracing the forward (`report.launch_digest`), whose name the fast backward's kernels carry
     # too (`report.relaunched`): JAX traces the backward after that launch's scope ended.
