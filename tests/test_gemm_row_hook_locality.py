@@ -277,7 +277,8 @@ def test_a_feature_view_before_a_shared_scale_norm_keeps_only_routed_gradients(v
     slice padded back) before normalizing the row by its sum and scaling it by a shared side: three
     routed rows and an unrouted zero row, whose 0 / 0 slope must reach neither its own cotangent nor the
     shared scale's (rows 15064, 15066), each gradient exactly the routed rows' own."""
-    x = np.array([[1., 2., 1., 4.], [2., 2., 3., 1.], [4., 1., 1., 2.], [0., 0., 0., 0.]], np.float32)
+    # Each routed row's feature sums, whole or less its last, are powers of two: every gradient exact.
+    x = np.array([[1., 1., 2., 4.], [2., 2., 4., 8.], [1., 3., 4., 8.], [0., 0., 0., 0.]], np.float32)
     s = jnp.asarray([1., 2., 4., 1.], jnp.float32)
     w = jnp.eye(4, dtype=jnp.float32)[None]
     dy = jnp.broadcast_to(jnp.array([1., -2., 3., -4.], jnp.float32), x.shape)
@@ -302,18 +303,25 @@ def test_a_feature_view_before_a_shared_scale_norm_keeps_only_routed_gradients(v
     np.testing.assert_array_equal(ds, want_ds)
 
 
-def test_a_prologue_reading_its_rows_positions_keeps_its_whole_pullback():
-    """A prologue dividing a shared scale by each row plus its position (an iota over the rows): a row
-    substituted for an unrouted one would keep its own position's divisor (the routed row's -1 plus the
-    unrouted row's position 1: a 0 / 0 in the shared scale's cotangent), so its pullback is the whole
-    program's, the unrouted row's cotangent zero and the shared scale's every routed row's (row 13734)."""
-    x = jnp.asarray([[-1., -1., -1., -1.], [1., 1., 1., 1.]], jnp.float32)
+@pytest.mark.parametrize('divisor', ['positions', 'filled'])
+def test_a_prologue_dividing_by_a_value_of_no_rows_keeps_routed_gradients(divisor):
+    """A prologue dividing a shared scale by each row plus a value no row's input makes: its rows'
+    positions (an iota over a 2 x 2 grid read as four rows, which no extent test finds), whose substitution
+    for unrouted rows would keep their own positions (rows 2 and 3: the routed row's -1 plus 1, a 0 / 0 in
+    the shared scale's cotangent), so its pullback is the whole program's; or a constant fill, the same
+    along the rows, whose substituted pullback is exact. Only row 0 is routed: each gradient its own,
+    every divisor a power of two (rows 13734, 15064)."""
+    x = jnp.asarray([[-1.] * 4] + [[1.] * 4] * 3, jnp.float32)
     s = jnp.asarray([1., 2., 4., 8.], jnp.float32)
     w = jnp.eye(4, dtype=jnp.float32)[None]
     dy = jnp.broadcast_to(jnp.array([1., -2., 3., -4.], jnp.float32), x.shape)
 
     def scaled(a, scale):
-        return scale / (a + jax.lax.broadcasted_iota(a.dtype, a.shape, 0))
+        if divisor == 'positions':
+            offset = jax.lax.broadcasted_iota(a.dtype, (2, 2), 0).reshape(4, 1)
+        else:
+            offset = jnp.full_like(a, 3.)
+        return scale / (a + offset)
 
     def step(a, scale):
         return gemm.gemm(a, w, jnp.array([1]), prologue=Hook(scaled, (Side(scale, ('depth',)),)),
@@ -321,6 +329,6 @@ def test_a_prologue_reading_its_rows_positions_keeps_its_whole_pullback():
 
     with generation.chosen(grouped_matmul='xla'):
         dx, ds = jax.vjp(step, x, s)[1](dy)
-    want_dx, want_ds = jax.vjp(scaled, x, s)[1](dy.at[1].set(0))
-    np.testing.assert_array_equal(dx, want_dx.at[1].set(0))
+    want_dx, want_ds = jax.vjp(scaled, x, s)[1](dy.at[1:].set(0))
+    np.testing.assert_array_equal(dx, want_dx)
     np.testing.assert_array_equal(ds, want_ds)

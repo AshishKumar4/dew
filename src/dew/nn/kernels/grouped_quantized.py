@@ -45,6 +45,8 @@ class MosaicPackedGmm(MosaicGmm):
     the matrix the products' rows, each stage of it decoded in registers into their left operand, the call's
     rows the columns."""
 
+    HANDED_EPILOGUE: ClassVar[bool] = False  # its launch is emitted as selected, no handoff
+
     STEPS: ClassVar[tuple[int, ...] | None] = (packed.NVFP4_STEP,)
 
     def _fwd(self, tokens: jax.Array, kernel: jax.Array, sizes: jax.Array,
@@ -233,6 +235,8 @@ class MosaicWordPackedGmm(MosaicPackedGmm):
 class _ScaledGmm(MosaicGmm):
     """`MosaicGmm` of a product whose rows' and matrix's scales its binding takes as one operand (`scales`),
     reaching the mainloop as the keyword of `mosaic_gpu.gmm`'s its subclass names (`SCALES`)."""
+
+    HANDED_EPILOGUE: ClassVar[bool] = False  # its launch is emitted as selected, no handoff
 
     SCALES: ClassVar[str]
 

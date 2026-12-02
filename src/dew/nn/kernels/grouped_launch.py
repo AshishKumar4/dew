@@ -100,17 +100,26 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             accumulators=1 if ba.arguments.get('paired') is None else 2)
         if self.name in ('mosaic', 'triton') and (stated.prologue is not None or stated.epilogue is not None):
             from .templates.gemm.locality import bound
-            stated = bound(stated, ba.arguments)
+            stated = bound(stated, ba.arguments, epilogue=self.binds_epilogue(ba))
             return type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
         return ba if stated == hooks else type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
 
-    @staticmethod
-    def tiled_hooks(ba) -> bool:
+    HANDED_EPILOGUE: ClassVar[bool] = False
+    """Whether a grouped call's epilogue is bound only once its route is chosen, handed the whole output
+    where no fragment computes it (`grouped_matmul._output_launch`), not at binding."""
+
+    def binds_epilogue(self, ba) -> bool:
+        """Whether binding `ba` binds its epilogue to its fragment (`locality.bound`): a dense call's, and a
+        grouped call's whose launch hands none off (`HANDED_EPILOGUE`)."""
+        return bool(ba.arguments.get('dense')) or not self.HANDED_EPILOGUE
+
+    def tiled_hooks(self, ba) -> bool:
+        """Whether every hook the launch binds runs as a fragment of its whole program (`locality`)."""
         hooks = ba.arguments['hooks']
         if hooks.prologue is None and hooks.epilogue is None:
             return True
         from .templates.gemm.locality import admitted
-        return admitted(hooks, epilogue=bool(ba.arguments.get('dense')))
+        return admitted(hooks, epilogue=self.binds_epilogue(ba))
 
     ROWS: ClassVar[tuple[str, ...]]
     """The operands whose rows the launch's groups split: a product's `tokens`, a kernel gradient's
