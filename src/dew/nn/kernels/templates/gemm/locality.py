@@ -16,6 +16,7 @@ from typing import Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.core import ShapedArray
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
@@ -461,7 +462,7 @@ def _index_operand(eq, value) -> bool:
 
 
 def _zero_literal(value) -> bool:
-    return isinstance(value, core.Literal) and not jnp.any(jnp.asarray(value.val))
+    return isinstance(value, core.Literal) and not np.any(np.asarray(value.val))
 
 
 def _feature_view(eq, marked) -> int | None:
