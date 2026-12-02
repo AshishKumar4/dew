@@ -942,9 +942,9 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
     `ssd_forward` and `ssd_backward` within v5e's 16 MiB scoped VMEM;
     (2) a 3,000-document turned forked call (`C=64, P=N=16`, 1 given slot, no held/entries) whose rotation
     tables alone exceed physical `(8, 128)` VMEM tiles routes off TPU to XLA and compiles cleanly on v5e."""
-    from test_recurrence_chunk import TURNED, entering_documents, narrowed_draw
+    from test_recurrence_chunk import TURNED, entering_documents
 
-    turned_op, turned_cot = narrowed_draw(TURNED, 0, entries=True)
+    turned_op, turned_cot = _narrowed_entries(TURNED, 0)
     turned_op = entering_documents(turned_op)
     turned_cot = (turned_cot[0].astype(turned_op.value.dtype), turned_cot[1])
     turned_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
