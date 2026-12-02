@@ -333,7 +333,8 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
     segment's gradients from its window (`_chunk_backward`), the state it left's its slot's gradient where it
     stored one (each later document that took it up's) and the next chunk's where it ends the chunk; the
     gradient of the memory it entered the chunk before's where its document continued, else its slot's
-    (`dgiven` for a given memory's, `dtable` for a stored one's) and its entry write's operands'."""
+    (`dgiven` for a given memory's, `dtable` for a stored one's) and its entry write's (`dentries`, pulled
+    back to its operands outside the kernel in `_backward`)."""
     table, *refs = refs if held else (None, *refs)
     entries = refs[0] if entered else None
     refs = refs[1:] if entered else refs
@@ -390,11 +391,12 @@ def _tpu_forked_backward(loads_ref, stores_ref, begun_ref, adds_ref, x_ref, b_re
                     dtable[slot] = dtable[slot] + jnp.where(at == jnp.int32(count_given + slot + 1), dmemory,
                                                             0.0)
         if dentries is not None:
+            entries_grad = dentries
             # Accumulated only where the segment opens its document: a continuation's memory gradient is the
             # chunk's, never its entry write's (base review 13abb0d6b F1).
             @pl.when(load >= jnp.int32(0))
             def _():
-                dentries[document] = dentries[document] + dmemory
+                entries_grad[document] = entries_grad[document] + dmemory
         return (jnp.where(inside, dx + wx, dx), jnp.where(inside, db + wb, db),
                 jnp.where(inside, dc + wc, dc), jnp.where(within, da + wa, da),
                 jnp.where(load < jnp.int32(0), dmemory, dprev))
@@ -509,7 +511,7 @@ def _tokens_spec(chunks: int, chunk_size: int, *, reverse: bool = False):
 
 
 def _whole(shape: tuple[int, ...]):
-    """The block spec of a head's whole `shape` (an entry write's operands, a table), not moving with the
+    """The block spec of a head's whole `shape` (a table, materialized entry writes), not moving with the
     chunk."""
     def over_carry(*grid):
         return tuple(jnp.asarray(value, jnp.int32) for value in (grid[0], grid[1], *(0,) * len(shape)))
