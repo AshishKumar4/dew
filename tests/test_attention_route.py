@@ -52,6 +52,88 @@ from dew.nn.kernels.templates import attention as template, attention_route
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import Numerics
 
+
+@pytest.mark.parametrize(("device", "dense_route", "decode_route"), [
+    (("gfx942", "rocm", "gfx942"), 'template', 'xla'),
+    (("gfx942", "gpu", "gfx942"), 'template', 'xla'),
+    (("Intel GPU Max", "oneapi", None), 'xla', 'xla'),
+    (("unidentified GPU", "gpu", None), 'template', 'xla'),
+    (("NVIDIA T4", "gpu", "7.5"), 'template', 'template'),
+    (("NVIDIA H100", "gpu", "9.0"), 'template', 'decode'),
+])
+def test_cuda_attention_pins_require_the_placed_cuda_architecture(device, dense_route, decode_route):
+    from dew.nn.attention_kernels import DECODE
+    from dew.nn.kernels.selection import KernelRefused, select
+
+    kind, platform, cc = device
+    mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
+        kind, None, platform, cc))
+    dense = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    query = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
+    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
+    with jax.sharding.use_abstract_mesh(mesh):
+        assert attention.resolve_implementation('auto', dense, dense).kernel == dense_route
+        assert attention.resolve_implementation('auto', query, dense, key_value_seq_lengths=lengths
+                                                ).kernel == decode_route
+        case = attention.attention_case(query, dense, key_value_seq_lengths=lengths)
+        for name in ('cudnn', 'triton'):
+            if decode_route == 'decode':
+                assert attention.resolve_implementation(name, dense, dense).kernel == name
+            else:
+                with pytest.raises(KernelRefused) as exc:
+                    attention.resolve_implementation(name, dense, dense)
+                assert exc.value.first.code in ('backend', 'capability')
+        # The context's decode pin only applies to the DECODE op. Check that op itself,
+        # even on oneAPI where the public attention call already chose ordinary XLA.
+        with generation.chosen(decode='decode'):
+            if decode_route == 'decode':
+                assert select(DECODE, case).kernel == 'decode'
+            else:
+                with pytest.raises(KernelRefused) as exc:
+                    select(DECODE, case)
+                assert exc.value.first.code == 'capability'
+
+
+def test_an_explicit_abstract_gfx_target_does_not_inherit_its_outer_cuda_mesh():
+    from jax.experimental.pallas import triton
+
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.selection import KernelRefused
+
+    gpu, = generation.compile_only_gpus('sm90', multiprocessors=114)
+    cuda_mesh = Mesh(np.array([gpu]), ('x',))
+    gfx_mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
+        'gfx942', None, 'gpu', 'gfx942'))
+    q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
+    kv = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    @jax.jit
+    def decode(q, k, v, lengths):
+        return scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths)
+
+    def has_decode_kernel(platform):
+        lowered = decode.trace(q, kv, kv, lengths).lower(lowering_platforms=(platform,))
+        return any(call.target == triton.CUSTOM_CALL_TARGET_NAME for call in custom_calls(lowered))
+
+    with jax.set_mesh(cuda_mesh):
+        assert has_decode_kernel('cuda')
+        with jax.sharding.use_abstract_mesh(gfx_mesh):
+            with pytest.raises(KernelRefused) as exc:
+                attention.resolve_implementation('cudnn', kv, kv)
+            assert exc.value.first.code == 'capability'
+            assert not has_decode_kernel('rocm')
+            assert generation.device_memory() is None  # No local allocator for the target.
+        # With no target metadata JAX uses the default device. The outer topology still
+        # enumerates its physical devices, but cannot supply a CUDA decision for this scope.
+        with (jax.default_device(jax.local_devices(backend='cpu')[0]),
+              jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ('x',)))):
+            assert generation.placed_devices() == [gpu]
+            assert generation.device_generation() == 'cpu' and not generation.cuda_at_least(8, 0)
+        assert generation.gpu_target().multiprocessors == 114
+        assert has_decode_kernel('cuda')
+
+
 HEADS, KV_HEADS, WIDTH = 4, 2, 32
 MESH_TENSOR, MESH_HEADS = 4, 8
 """The tensor shards of the per-shard test's mesh, beside its `ROWS` data shards, and its query heads: two on
