@@ -1541,7 +1541,8 @@ def device_generation() -> str:
     if (found := assumption()) is not None:
         return found.generation
     if (platform := placed_platform()) != jax.default_backend():
-        return platform
+        device = jax.sharding.get_abstract_mesh().abstract_device
+        return _generation(device) if platform == 'gpu' and device is not None else platform
     return _generation(placed_device())
 
 
@@ -1550,9 +1551,13 @@ def _generation(device) -> str:
     platform's its name."""
     from dew._devices import _compute_capability
 
-    capability = _compute_capability(device) if device.platform == 'gpu' else None
-    if capability:
-        return 'sm' + capability.replace('.', '')
+    if device.platform in ('gpu', 'cuda'):
+        from dew.nn import programs
+
+        platform = programs.lowering_platform(device)
+        if platform == 'cuda' and (cc := _compute_capability(device)) is not None:
+            return 'sm' + cc.replace('.', '')
+        return platform or device.platform
     if device.platform == 'tpu':
         kind = device.device_kind or 'tpu'
         return gpu_target(kind).generation
@@ -1564,7 +1569,10 @@ def device_target(device) -> GpuTarget:
     unassumed (`_resolved`): its generation (`_generation`), its kind's SKU and, a CUDA device's, the facts it
     reports of itself (`runtime_facts`), its multiprocessors among them. What a program compiled for a target
     is checked against before it loads (`dew.training.ahead.BuildTarget`)."""
-    return _resolved(device, _generation(device), device.platform == 'gpu')
+    import jax
+
+    physical = device.platform == 'gpu' and not isinstance(device, jax.sharding.AbstractDevice)
+    return _resolved(device, _generation(device), physical)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1635,7 +1643,7 @@ def _resolved(device, generation: str, real: bool) -> GpuTarget:
     if target.generation != generation:
         canonical = TARGETS.get(generation, GpuTarget(generation, kind, host_links={}))
         target = dataclasses.replace(canonical, device_kind=kind) if real else canonical
-    return runtime_facts(target, device) if real else target
+    return runtime_facts(target, device) if real and capability(generation) is not None else target
 
 
 def chosen_kernel(choice: Choice, default: str) -> str:
@@ -2229,6 +2237,11 @@ def device_memory() -> int | None:
     if platform == 'cpu':
         return host_memory_share()
     if assumption() is None:
+        import jax
+
+        # An AOT mesh names the target but has no local allocator to query.
+        if isinstance(placed_device(), jax.sharding.AbstractDevice):
+            return None
         limits = [stats['bytes_limit'] for device in placed_devices()
                   if 'bytes_limit' in (stats := device.memory_stats() or {})]
         return min(limits, default=None)
@@ -2316,12 +2329,12 @@ def lowering_architecture() -> Architecture | None:
 
 
 def _lowering_generation() -> str | None:
-    """The generation a call's kernels lower for (`lowering_capability`): a non-interpreted assumption's, else
-    a placed CUDA device's; None off a CUDA GPU, or interpreted."""
+    """The assumed or placed GPU target, before any conversion to a CUDA capability.
+    A ROCm target is not an SM generation; interpretation targets no GPU compiler."""
     if (found := assumption()) is not None:
         return None if found.interpreted else found.generation
     device = placed_device()
-    return _generation(device) if device.platform == 'gpu' else None
+    return _generation(device) if device.platform in ('gpu', 'cuda', 'rocm') else None
 
 
 def lowering_platform() -> str | None:
@@ -2339,13 +2352,26 @@ def lowering_platform() -> str | None:
     return programs.lowering_platform(placed_device())
 
 
-def triton_runs() -> bool:
-    """Return whether Dew's Pallas GPU (Triton) kernels can run here.
+def cuda_at_least(major: int, minor: int) -> bool:
+    """Whether this lowering targets CUDA at or above the required compute capability."""
+    cc = lowering_capability()
+    return cc is not None and cc >= (major, minor)
 
-    This is the one eligibility rule for those kernels: a GPU of compute
-    capability 8.0 or later, the same bound JAX's own Pallas lowerings apply.
-    A T4 fails to compile them ("Triton support is only enabled for
-    cc>=8.0"). Within `assumed`, the GPU is the assumed generation's.
+
+def triton_runs() -> bool:
+    """Whether Pallas Triton lowers portable kernels for this target, not a native qualification.
+
+    The pinned Pallas lowering handles ROCm and CUDA, not oneAPI or an unspecified GPU.
+    Its CUDA compiler requires sm80. A schedule using CUDA instructions or CUDA resource
+    assumptions checks `cuda_at_least` instead; a ROCm lowering needs its own PJRT to execute.
     """
-    # JAX's bound is `_backend_supports_triton`.
-    return backend() == 'gpu' and bf16_dot_runs()
+    name = _lowering_generation()
+    if name == 'rocm':
+        from jax.experimental.pallas import triton
+
+        try:
+            return triton.get_gpu_info().arch_name.startswith('gfx')
+        except ValueError:  # No target recognized by the pinned Pallas frontend.
+            return False
+    cc = capability(name) if name is not None else None
+    return cc is not None and cc >= (8, 0)

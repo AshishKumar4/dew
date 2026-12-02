@@ -49,7 +49,7 @@ import jax.numpy as jnp
 from dew.nn.decode_geometry import grouped_query
 from dew.nn.precision import FP32_PRODUCTS, precision_names
 
-from .generation import INHERENT, triton_runs
+from .generation import INHERENT, cuda_at_least
 from .selection import Requirement
 
 if TYPE_CHECKING:
@@ -134,7 +134,7 @@ requirement beside the call's own `arithmetic`: no kernel replaces a declaration
 
 
 SUPPORTS = (
-    _Need('capability', lambda case: triton_runs(), "the decode kernel needs a GPU of sm80 or later",
+    _Need('capability', lambda case: cuda_at_least(8, 0), "the decode kernel needs a CUDA GPU of sm80 or later",
           row=INHERENT),
     _Need('queries', lambda case: case.heads % case.kv_heads == 0
           and case.queries * (case.heads // case.kv_heads) <= QUERIES,
