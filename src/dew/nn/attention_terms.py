@@ -104,7 +104,7 @@ def _exact_share(eps: jax.Array, factor: jax.Array, denominator: jax.Array) -> j
     # rounded before its division, the balanced one's (row 13260's review).
     plain = _plain_share(eps, factor, denominator)
     return jnp.where(normal(eps * factor) & normal(plain), plain,
-                     balanced(eps, (factor,), (denominator,), held=True))
+                     balanced(eps, (factor,), (denominator,)))
 
 
 def _ranged_share(eps: jax.Array, factor: jax.Array, denominator: jax.Array) -> jax.Array:
@@ -155,35 +155,33 @@ def _giant_value(direction, radial_share, ratio, threshold, factor, denominator,
     """`_giant_map`'s value: the seed over its head's largest binade (`binades.largest_binade`, exact, so its
     projection `u . dx` and its parts stay in range whatever its size: four seeds `2^127` along four channels
     of a head, row 13232's (d); `[-7/4, 5/4, 5/4, 5/4] 2^127`'s `dx - u (u . dx)`, its (f)), its part across
-    the head taken from the other components' squares (`_across`) and its part along it weighed by its share,
-    then the gain applied and the binade set back at once over the operands' significands
-    (`binades.balanced`): `g` where it is normal, else `threshold s / (|y| + eps s)` as its factors (four
-    channels of `2^127` under 2, a tangent `2^127` across: row 13169). A non-finite seed's own product,
-    IEEE's."""
+    the head `t_k sum_{j != k} u_j^2 - u_k sum_{j != k} u_j t_j` (`_others`: `1 - u_k^2` taken as the other
+    components' squares, which keep it where `u_k` rounds near one, `[2^62, 2^42, ...]` along its first axis,
+    its (g)) and its part along it weighed by its share, then the gain applied and the binade set back at
+    once over the operands' significands (`binades.balanced`): `g` where it is normal, else `threshold s /
+    (|y| + eps s)` as its factors (four channels of `2^127` under 2, a tangent `2^127` across: row 13169). An
+    entry the binade takes below the normal range keeps its own part across at its own scale (`2^-30` beside
+    `2^127` across a head is `2^-30 g`). A non-finite seed's own product, IEEE's."""
     exponent = largest_binade(tangent)
     seed = power2(tangent, -exponent)
+    lost = tangent - power2(seed, exponent)
+    others = _others(direction * direction)
     along = direction * jnp.sum(direction * seed, axis=-1, keepdims=True)
-    kept = _across(direction, seed) + along * radial_share
+    kept = (seed * others - direction * _others(direction * seed)) + along * radial_share
     gain = jnp.minimum(ratio, 1)
     whole = normal(gain)
-    finite = jnp.isfinite(kept)
+    finite = jnp.isfinite(kept) & jnp.isfinite(lost)
     multipliers = (jnp.where(whole, gain, threshold), jnp.where(whole, 1, factor))
-    landed = balanced(jnp.where(finite, kept, 0), multipliers, (jnp.where(whole, 1, denominator),), held=True,
-                      exponent=exponent)
-    return jnp.where(ratio > 1, tangent, jnp.where(finite, landed, kept * gain))
-
-
-def _across(direction: jax.Array, seed: jax.Array) -> jax.Array:
-    """`seed - u (u . seed)` of the unit `direction` `u` over the last axis, each entry
-    `t_k sum_{j != k} u_j^2 - u_k sum_{j != k} u_j t_j`: `1 - u_k^2` taken as the other components' squares,
-    which keep it where `u_k` rounds near one (`[2^62, 2^42, ...]` along its first axis: `2^-40` where `1 -
-    u_0^2` cancelled, row 13232's (g)); each sum over the others its entries' before and after it (`_others`),
-    no own term subtracted."""
-    return seed * _others(direction * direction) - direction * _others(direction * seed)
+    divisors = (jnp.where(whole, 1, denominator),)
+    landed = balanced(jnp.where(finite, kept, 0), multipliers, divisors, exponent=exponent)
+    apart = balanced(jnp.where(finite, lost * others, 0), multipliers, divisors)
+    joined = jnp.where(apart == 0, landed, landed + apart)
+    return jnp.where(ratio > 1, tangent, jnp.where(finite, joined, kept * gain))
 
 
 def _others(values: jax.Array) -> jax.Array:
-    """Each entry's sum of the other entries along the last axis: the running sums before it and after it."""
+    """Each entry's sum of the other entries along the last axis: the running sums before it and after it,
+    no own term subtracted."""
     axis = values.ndim - 1
     shifted = [(0, 0)] * axis
     before = jnp.pad(jax.lax.cumsum(values, axis)[..., :-1], [*shifted, (1, 0)])
@@ -193,33 +191,39 @@ def _others(values: jax.Array) -> jax.Array:
 
 def _giant_ranged(direction, radial_share, ratio, threshold, factor, denominator, tangent):
     """`_giant_map` as one scaled contraction (`scaled_contraction.contract`), whose derivatives it takes:
-    where the clip clips, `threshold s / (|y| + eps s)` times `t_k sum_{j != k} u_j^2 - u_k sum_{j != k} u_j
-    t_j + c u_k sum_j u_j t_j` (`_across`, the radial share `c`), every factor apart from its binade and the
-    terms landed once, so a derivative of the map in its operands (a higher order of the clip) forms no term
-    past the range its sum does not reach (row 13232); at a tie the gain one, unclipped the seed itself."""
+    the gain times `t_k sum_{j != k} u_j^2 - u_k sum_{j != k} u_j t_j + c u_k sum_j u_j t_j`
+    (`_giant_value`'s, the radial share `c`), the seed one operand (its own part through the identity) and
+    every factor apart from its binade, the terms landed once, so a derivative of the map in its operands or
+    its seed (a higher order of the clip) forms no term past the range its sum does not reach (row 13232). The
+    gain clipping `threshold s / (|y| + eps s)` as its factors; at a tie the min's, one, its derivative half
+    the ratio's (JAX's); unclipped the seed itself."""
     from .kernels.templates.scaled_contraction import contract
 
     clipping = ratio < 1
-    gains = tuple(jnp.where(clipping, operand, 1)[..., 0] for operand in (threshold, factor, denominator))
+    numerator = jnp.where(clipping, threshold, jnp.where(ratio == 1, 0.5 * (ratio + 1), 1))
+    gains = tuple(operand[..., 0] for operand in (numerator, jnp.where(clipping, factor, 1),
+                                                   jnp.where(clipping, denominator, 1)))
     width = tangent.shape[-1]
-    apart = 1 - jnp.eye(width, dtype=tangent.dtype)
-    mapped = contract(_giant_form(tangent.ndim), *gains, radial_share[..., 0], direction, direction, tangent,
-                      tangent, apart)
+    identity = jnp.eye(width, dtype=tangent.dtype)
+    mapped = contract(_giant_form(tangent.ndim), *gains, radial_share[..., 0], direction, direction,
+                      _others(direction * direction), tangent, identity, 1 - identity)
     return jnp.where(ratio > 1, tangent, mapped)
 
 
 @functools.cache
 def _giant_form(rank: int):
     """`_giant_ranged`'s form over a head of `rank` axes, the last `k` and again `j`: the gain's factors, the
-    radial share, `u_k`, `u_j`, `t_k`, `t_j` and the off-diagonal ones `[k, j]`."""
+    radial share, `u_k`, `u_j`, `sum_{j != k} u_j^2` at `k`, `t_j`, the identity and the off-diagonal ones
+    `[k, j]`."""
     from .kernels.templates.scaled_contraction import Form
 
     rows, k, j = string.ascii_letters[:rank - 1], string.ascii_letters[rank - 1], string.ascii_letters[rank]
     gain = ((0, 1), (1, 1), (2, -1))
-    terms = ((1, ((*gain, (6, 1), (8, 1), (5, 1), (5, 1)),)),
-             (-1, ((*gain, (4, 1), (8, 1), (5, 1), (7, 1)),)),
+    terms = ((1, ((*gain, (6, 1), (8, 1), (7, 1)),)),
+             (-1, ((*gain, (4, 1), (9, 1), (5, 1), (7, 1)),)),
              (1, ((*gain, (3, 1), (4, 1), (5, 1), (7, 1)),)))
-    return Form((rows, rows, rows, rows, rows + k, rows + j, rows + k, rows + j, k + j), terms, rows + k)
+    subscripts = (rows, rows, rows, rows, rows + k, rows + j, rows + k, rows + j, k + j, k + j)
+    return Form(subscripts, terms, rows + k)
 
 
 _giant_map = contracted("test_a_giant_heads_clip_holds_every_order")(
