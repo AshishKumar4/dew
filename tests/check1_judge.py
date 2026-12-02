@@ -129,7 +129,8 @@ def _pooled_draws(label: str, references: int):
                           held)
     hosts = sorted({str(payload.get("host")) for _, _, payload in pieces})
     if len(hosts) > 1:
-        logger.info("%s: its map tasks ran on %d host classes, %s, their draws pooled", label, len(hosts), hosts)
+        logger.info("%s: its map tasks ran on %d host classes, %s, their draws pooled", label, len(hosts),
+                    hosts)
     if refused is not None:
         SWITCHED.append({"label": label, "refused": refused})
     for start, stop, payload in pieces:
