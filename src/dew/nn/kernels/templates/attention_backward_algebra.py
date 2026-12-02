@@ -28,13 +28,18 @@ def softmax_weights(logits, peak, total, *, keys_first: bool = False,
     return e, e * over
 
 
-def softmax_from_weights(weights, products, anchor, delta, seen=None, *, keys_first: bool = False):
+def softmax_from_weights(weights, products, anchor, delta, seen=None, at_anchor=None, *,
+                         keys_first: bool = False):
     """Undropped fast-form score cotangents from normalized `weights` and `dP` (`products`)
     (`softmax_cotangents`'s second half, runnable while `dV = Pᵀ dO` is in flight, row 5272)."""
     def per_query(x):
         return x[None, :] if keys_first else x[:, None]
 
-    cotangents = weights * ((products - per_query(anchor)) - per_query(delta))
+    centred = products - per_query(anchor)
+    if at_anchor is not None:
+        # Only dP_c - c is identically zero. Its score cotangent still includes -p_c * (D - c).
+        centred = jnp.where(at_anchor, 0.0, centred)
+    cotangents = weights * (centred - per_query(delta))
     return gradient.where_seen(seen, cotangents, 0.0)
 
 
@@ -116,11 +121,11 @@ def derived_weights(keys_first: bool, how: algebra.Recompute = algebra.PLAIN,
 
 
 @functools.cache
-def derived_from_weights(keys_first: bool, masked: bool) -> derive.Derived:
+def derived_from_weights(keys_first: bool, masked: bool, *, anchored: bool = False) -> derive.Derived:
     """Derived form of `softmax_from_weights` (`derived_cotangents`'s second half, row 5272)."""
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
     axes = {"weights": tile, "products": tile, "anchor": ("rows",), "delta": ("rows",),
-            **({"seen": tile} if masked else {})}
+            **({"seen": tile} if masked else {}), **({"at_anchor": tile} if anchored else {})}
     declared = functools.partial(softmax_from_weights, keys_first=keys_first)
     return derive.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=False,
                          saturation=SATURATION)

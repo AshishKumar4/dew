@@ -53,10 +53,11 @@ from dew.nn.kernels.templates.attention import (
     logit_scale,
     prologued,
     prologues_taken,
+    query_gradient,
     walked_initial,
 )
 from dew.nn.kernels.templates.attention_launch import AttentionLaunch
-from dew.nn.kernels.templates.attention_mosaic_backward import _launch_backward
+from dew.nn.kernels.templates.attention_mosaic_backward import launch_gradients
 from dew.nn.kernels.templates.attention_mosaic_coop import _coop_allocations
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
     WARPGROUP_WARPS,
@@ -105,7 +106,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     ROUNDED,
     BackwardTiles,
     Tiles,
-    _block,
     _padded,
     _width,
     backward_bundle,
@@ -126,7 +126,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     loads_parts,
     mixed_operands,
     most_consumers,
-    placed_draws,
     placed_scratch,
     reducing,
     refused,
@@ -142,7 +141,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     whole_tiles,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters, ForwardRegisters
-from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles
+from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
 from dew.nn.precision import asks_default_precision
@@ -1461,34 +1460,32 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     `value` its keys' leading columns (`MosaicForward.in_key`): its programs read them from the key's slot,
     and the value array, a view of the key's, is no operand of the launch.
     """
-    # The key prologue taken as XLA's program before the launch (`key_prologue_taken`); the query's where the
-    # call's consumers cannot take it (`_forward_call`).
+    op, ba = bind_forward(query, key, value, spans, hooks, scale=scale, natural=natural, residuals=residuals,
+                          in_key=in_key, interpret=interpret, table=table, scales=scales, out_dtype=out_dtype,
+                          masked=masked, splits=splits, sources=sources, subtracted=subtracted, scaled=scaled,
+                          bounded=bounded)
+    return op.run_bound(ba)
+
+
+def bind_forward(query, key, value, spans, hooks, *, residuals, in_key, interpret=False, table=None,
+                 scales=None, **form):
+    """Prepare the operands once for the admission, certification and execution of one ordinary launch."""
     in_key = reads_in_key(in_key, key, value, hooks, residuals, table=table, scales=scales)
     key, hooks = key_prologue_taken(key, Hooks() if hooks is None else hooks)
-    if residuals is Kept.SPLIT:
-        # The training walk reads an interval a query (`KeySpans.per_query`); the inference walk by position.
-        spans = spans.per_query()
-    op, args = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
-                             out_dtype=out_dtype, masked=masked, splits=splits, table=table, sources=sources,
-                             subtracted=subtracted, scales=scales, scaled=scaled, bounded=bounded,
-                             residuals=residuals, in_key=in_key)
-    return op(*args, residuals=residuals, interpret=interpret)
+    spans = spans.per_query() if residuals is Kept.SPLIT else spans
+    op, args = _forward_call(query, key, value, spans, hooks, table=table, scales=scales, residuals=residuals,
+                             in_key=in_key, **form)
+    return op, op.bind(*args, residuals=residuals, interpret=interpret)
 
 
 def forward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                      hooks: Hooks | None = None, *, scale: float | None = None, natural: bool = NATURAL,
                      residuals: Kept = Kept.NONE, in_key: bool = False,
                      certified: bool = False) -> Refusal | None:
-    """Why `forward` runs no call of these arrays compiled on this device (`MosaicForward.declined`), and
-    where `certified` (the route's selected mainloop alone) as the GPU assembles its configs
-    (`MosaicForward.uncertified`), or None."""
-    spans = spans.per_query() if residuals is Kept.SPLIT else spans
-    in_key = reads_in_key(in_key, key, value, hooks, residuals)
-    key, hooks = key_prologue_taken(key, Hooks() if hooks is None else hooks)
-    op, args = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural,
-                             residuals=residuals, in_key=in_key)
-    ba, target = op.bind(*args, residuals=residuals, interpret=False), generation.gpu_target()
-    return op.uncertified(ba, target) if certified else op.declined(ba, target)
+    """Why the forward is refused on this device, or None, optionally inspecting its assembled config."""
+    op, ba = bind_forward(query, key, value, spans, hooks, scale=scale, natural=natural, residuals=residuals,
+                          in_key=in_key)
+    return (op.uncertified if certified else op.declined)(ba, generation.gpu_target())
 
 
 def reads_in_key(in_key: bool, key: jax.Array, value: jax.Array, hooks: Hooks | None,
@@ -1654,6 +1651,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     config_cls = BackwardTiles
     WALKED = "block_q"
     accurate: bool = ACCURATE
+    query_only: ClassVar[bool] = False
+    """True only for the separate query-only op; full backward retains its lookup and program identity."""
     rounded: bool = True
     score_slopes: tuple[int, int] = (0, 0)
     """The tiles its score hook's pullback forms that vary in its dQ launch and its dK/dV launch
@@ -1665,47 +1664,25 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     them, and its registers hold each it reads (`backward_registers`' `hooked`)."""
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial, residuals,
              drop=None, *, interpret: bool, config: BackwardTiles, return_residuals: bool = False):
-        return self.gradients_of(query, key, value, dout, start, end, query_ids, key_ids, score_params,
-                                 initial, residuals, drop, interpret=interpret, config=config), None
+        finish = query_gradient if self.query_only else functools.partial(gradients, rounded=self.rounded)
+        cotangents = self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
+                                         score_params, initial, residuals, drop,
+                                         interpret=interpret, config=config)
+        return cotangents, None
 
-    @overload
-    def gradients_of(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial,
-                     residuals, drop=None, *, interpret: bool, config: BackwardTiles,
-                     certify: Literal[False] = False) -> Gradients:
-        ...
-
-    @overload
-    def gradients_of(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial,
-                     residuals, drop=None, *, interpret: bool, config: BackwardTiles,
-                     certify: Literal[True]) -> tuple[Gradients, BackwardRows]:
-        ...
-
-    def gradients_of(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial,
-                     residuals, drop=None, *, interpret: bool, config: BackwardTiles, certify: bool = False):
-        """The call's gradients at `config` (`template.gradients` over `_launch_backward`), `_fwd`'s and its
-        certify form's (`backward_certified`) alike: under `certify` its launch returns last the D
-        `split_delta` took, and the rows of D its launches took come beside the gradients."""
-        family = bundle_of(config, query.dtype)
+    def _gradient_call[Result](self, finish: Callable[..., Result], query, key, value, dout, start, end,
+                               query_ids, key_ids, score_params, initial, residuals, drop=None, *,
+                               interpret, config, certify=False) -> Result:
         spans = self.spans(start, end, query_ids, key_ids)
         hooks = Hooks(score=Hook(self.score_mod, tuple(map(Side, score_params, self.score_kinds))),
                       initial=initial, drop=drop)
-        if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=True,
-                             family=family):
-            raise NotImplementedError(reason)
-        queries = start.shape[1]
-        padded_queries, padded_keys = _padded(queries, key.shape[1], config)
-        spec = self._spec(queries, key.shape[1], ids=query_ids is not None,
+        spec = self._spec(start.shape[1], key.shape[1], ids=query_ids is not None,
                           initial=initial is not None, config=config)
-        launch = functools.partial(_launch_backward, spec=spec, accurate=self.accurate, tiles=config,
-                                   family=family, interpret=interpret,
-                                   drop=placed_draws(drop, padded_queries, padded_keys), rounded=self.rounded,
-                                   registered=self.registered(query, value, score_params, drop, config),
-                                   certify=certify)
-        if certify:
-            return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                             scale=self.scale, rounded=self.rounded, certify=True)
-        return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                         scale=self.scale, rounded=self.rounded)
+        registered = self.registered(query, value, score_params, drop, config)
+        return launch_gradients(finish, query, key, value, dout, spans, hooks, residuals, interpret=interpret,
+                                config=config, spec=spec, registered=registered, accurate=self.accurate,
+                                rounded=self.rounded,
+                                query_only=self.query_only, certify=certify)
 
     def _spec(self, queries: int, keys: int, *, ids: bool, initial: bool,
               config: BackwardTiles) -> algebra.Forward:
@@ -1780,6 +1757,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # (`gradient.split_mass`), its weights' denominator the forward's. A dropping call's only queries
         # first, each consumer its own keys and its own draw, under the dropping call's D (FlashAttention
         # 2's).
+        if self.query_only and (config.fused or config.dkv_family or config.dkv_consumers or config.dkv_blocks
+                                or config.columns != 1 or config.staged_logits):
+            return False
         hooked, dropped = bool(self.score_kinds), ba.arguments["drop"] is not None
         if config.fused and (self.score_mod is not None or ba.arguments["initial"] is not None or dropped
                              ) and not config.queries_first:
@@ -1935,35 +1915,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return (*((model.cap(1), model.moves) for model in models), self.resident(ba, config, target))
 
     def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> BackwardTiles | None:
-        """Its tiles from the facts (`_derived`): each dK/dV consumer a unit of keys, the query tile both
-        launches walk the largest the block holds, its registers the assembler's to judge (`ranks_alone`: a
-        config that spills is refused where it compiles, and the derivation steps past it), two stages, one
-        consumer, whose step
-        issues its products back to back (TRAINC-h100: 6.88 against 3.72 ms causal, 9.68 against 7.56 full,
-        at 64 x 64 with two consumers and one). The fast form of a hookless call (or one whose hook takes no
-        parameters, a softcap, or under an initial state, sinks) takes one launch where one holds the whole
-        width, its dK/dV program queries first adding each tile's dQ atomically, where the cost model prices
-        it below the two launches (`_cheaper`: an A100's two launches measured faster at every cell,
-        M-NA-13-a100, MHA d64 2706 against 2419 us, Llama d64 6688 against 4582, Qwen d128 12950 against
-        12401, d256 20454 against 12909, its dQ adds throttled on the global queue, M-NA-9-a100; on an H100
-        FUSEDFORM-h100: 1.05 to 1.4 times as fast at widths 64 and 128 over 1k to 8k tokens; ET-A05AB3-h100:
-        5.20 against 6.19 ms the two keys-first launches at Qwen3-8B causal, 1.19 against 1.53 at width 64;
-        check 1 on drawn inputs and finite over every stability family it takes, FUSEDSTAB-h100; 384 MB of
-        temporaries against 258 at llama-d128 2 x 4096, its dQ fp32), a call over key spans, windows,
-        documents or runs as a plain one (ET-CROSS-h100 and ET-SPAN4-h100, the attention launches a training
-        step: Qwen3-8B's heads over four documents 0.67 to 0.72 times the two launches' from 1 x 1024 to
-        8192, under a causal window of 4096 at 8192 0.65; width 64's 8 heads over 2 0.56 to 0.88, 16 over
-        16 under the window 0.54; check 1 over documents and a window at 1 x 2048; of every call measured,
-        row 3171's toy one alone the slower, 1 x 1024 over three short documents and a window of 256,
-        1.38 times: 20 us a step); otherwise (deterministic mode, `deterministic_ops_requested`; the
-        accurate form, a hook with parameters, a width no fused launch holds) two launches, the dQ launch
-        then the keys-first dK/dV one, in a fixed order. On a device whose walks are placed on a role
-        (tcgen05's, `walked_layouts`), the walked config first where it takes the call (`walked`: on an
-        emulated B200 0.18, 0.15 and 0.42 of the mma.sync two launches' time at Qwen3-8B's 2 x 4096 and
-        1 x 16384 and Qwen3-4B's width 256, M-ET-74, row 6918)."""
+        """Choose among the admitted backward schedules. A fast full pullback can prefer the one-launch
+        atomic dQ vs the two fixed-order launches (M-NA-13-A100, M-ET-74, ET-CROSS-h100). A deterministic
+        or accurate pullback needs the latter. A query-only pullback has just the ordinary dQ walk: it
+        searches its own tiles and ring depth, never a fused or independently tiled dKV schedule."""
         if self._family(ba, target) is None:
             return None
-        if (walked := self.walked(ba, target)) is not None:
+        if not self.query_only and (walked := self.walked(ba, target)) is not None:
             return self._deepened(ba, walked, target)
         candidates = self.candidates(ba, target)
         return self._cheaper(ba, candidates, target) if candidates else None
@@ -1978,6 +1936,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         FlashAttention 2's on an RTX PRO 6000, row 14113). None on a target of no family."""
         family = self._family(ba, target)
         if family is None:
+            return []
+        if self.query_only:
+            for stages in (2, 1):
+                if config := self._two_launches(ba, target, family, {}, stages=stages):
+                    return [self._deepened(ba, config, target)]
             return []
         query = ba.arguments["query"]
         # The dK/dV launch on the layout whose consumers feed their rings where one is, its two consumers
@@ -2089,8 +2052,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         staged = ([resources.shared_bytes(layout, scope)
                    for layout, _, scope in self._scopes(ba, config, target)]
                   if target.shared_limit else [None, None])
-        launches = (((config.dkv, dkv, staged[0]),) if config.fused
-                    else ((config, dq, staged[1]), (config.dkv, dkv, staged[0])))
+        launches = (((config, dq, staged[0]),) if self.query_only else
+                    ((config.dkv, dkv, staged[0]),) if config.fused else
+                    ((config, dq, staged[1]), (config.dkv, dkv, staged[0])))
         return tuple((tiles, registers, resources.register_model(
             bundle_of(tiles, dtype, target=target), tiles.consumers, registers, target=target, shared=shared))
             for tiles, registers, shared in launches)
@@ -2118,7 +2082,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             padded_width = _width(query.shape[3], family, query.dtype)
             reduced = reducing(family, config.consumers, self.score_reduces,
                                scaled=staged_parts(query.dtype) > 1)
-            anchored = ba.arguments["drop"] is not None
+            anchored = uses_anchor_key(family, ba.arguments["drop"] is not None)
             grouped = query.shape[2] != ba.arguments["key"].shape[2]
 
             def streamed_at(stages: int) -> int:
@@ -2137,7 +2101,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 want -= 1
         base_scopes = self._scopes(ba, config, target)
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
-        launch_regs = (dkv_regs,) if config.fused else (dkv_regs, dq_regs)
+        launch_regs = (dq_regs,) if self.query_only else (dkv_regs,) if config.fused else (dkv_regs, dq_regs)
         planned = min(
             _planned_stages(layout, lambda s, i=i: self._scopes(
                 ba, dataclasses.replace(config, stages=s), target)[i][2],
@@ -2271,11 +2235,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         residing = [] if dq.products_overlap or (not dq.budgets_registers and dq.programs(1) < 2) else [
             lambda config: fits(config) and self.resident(ba, config, target) >= 2]
         for wanted in (*residing, fits):
-            for columns in (1, 2, 4):
+            for columns in ((1,) if self.query_only else (1, 2, 4)):
                 fewer = fewer_rows(dq) if _fewer_hooked(self.score_mod, dq) else ()
                 for rows in (None, *fewer):
                     walks = _query_walk(rows)
-                    for staged in (False, True):
+                    for staged in ((False,) if self.query_only else (False, True)):
                         def tiles(rows: int, walked: int, consumers: int, columns=columns, staged=staged
                                   ) -> BackwardTiles:
                             return BackwardTiles(walked, rows, stages, consumers, family=dq.name,
@@ -2309,10 +2273,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             else:
                 allocs = fused_staging(family, config, width, dtype, q_stages, head=query.shape[-1],
                                        reduced=reduced, grouped=query.shape[2] != key.shape[2],
-                                       rounded=self.rounded, anchored=ba.arguments["drop"] is not None,
+                                       rounded=self.rounded,
+                                       anchored=uses_anchor_key(family, ba.arguments["drop"] is not None),
                                        target=target, keys=bounding_keys(self.form, self.keys)).allocations
             launches = [(family, config, allocs, config.shared_keys or fused_reduces(family, reduced),
                          False, True)]
+        elif self.query_only:
+            launches = []
         else:
             dkv_stages = min(config.stages, padded_q // config.dkv.block_q)
             launches = [(dkv_family, config.dkv, _dkv_allocations(
@@ -2370,7 +2337,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         registered = self.registered(arguments["query"], arguments["value"], arguments["score_params"],
                                      arguments["drop"], config)
         return (registered.at(config, dq=True, target=target),
-                registered.at(config.dkv, dq=False, target=target))
+                0 if self.query_only else registered.at(config.dkv, dq=False, target=target))
 
     def registered(self, query, value, score_params, drop, config: BackwardTiles) -> BackwardRegisters:
         """The call's facts its launches' registers read at `config` (`BackwardRegisters`)."""
@@ -2420,11 +2387,9 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     it: a differentiated call applies `output_mod` past the kernel, where its own derivative runs, and passes
     `dout` before it. `interpret` runs it on the CPU, as a GPU of the family `generation.assumed` names. Its
     query's and key's gradients are under their prologues (`attention_route._pulled` takes them back)."""
-    # The prologues taken as XLA's program before the launch (`prologues_taken`).
-    query, key, hooks = prologues_taken(query, key, hooks)
-    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, scale=scale, natural=natural,
-                              accurate=accurate, rounded=rounded)
-    return op(*args, interpret=interpret)
+    op, ba = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale,
+                           natural=natural, accurate=accurate, rounded=rounded, interpret=interpret)
+    return op.run_bound(ba)
 
 
 def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -2432,18 +2397,32 @@ def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans:
                       residuals: tuple[jax.Array, jax.Array, jax.Array, Split], scale: float | None = None,
                       natural: bool = NATURAL, accurate: bool = ACCURATE, rounded: bool = True,
                       certified: bool = False) -> Refusal | None:
-    """Why `backward` runs no call of these arrays compiled on this device (`MosaicBackward.declined`), and
-    where `certified` (the route's selected mainloop alone) as the GPU assembles its configs
-    (`MosaicBackward.uncertified`), or None."""
-    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, scale=scale, natural=natural,
-                              accurate=accurate, rounded=rounded)
-    ba, target = op.bind(*args, interpret=False), generation.gpu_target()
-    return op.uncertified(ba, target) if certified else op.declined(ba, target)
+    """Why the backward is refused on this device, or None, optionally inspecting its assembled config."""
+    op, ba = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale,
+                           natural=natural, accurate=accurate, rounded=rounded)
+    return (op.uncertified if certified else op.declined)(ba, generation.gpu_target())
+
+
+def bind_backward(query, key, value, spans, hooks, dout, *, residuals, interpret=False, **form):
+    query, key, hooks = prologues_taken(query, key, hooks)
+    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, **form)
+    return op, op.bind(*args, interpret=interpret)
+
+
+def query_backward(full, bound):
+    """The dQ walk on the already prologued and bound operands of a full pullback."""
+    op = MosaicQueryBackward(**{f.name: getattr(full, f.name) for f in dataclasses.fields(full) if f.init})
+    return op, tokamax.BoundArguments(op, bound.arguments)
+
+
+class MosaicQueryBackward(MosaicBackward):
+    """The existing dQ walk alone; this class owns its certification, timings and reclamation of dKV."""
+    query_only = True
 
 
 class CertifiedBackward(MosaicBackward):
     """`MosaicBackward` as its certify form launches it (`backward_certified`): the same launches, returning
-    the rows of D they took too (`gradients_of`'s `certify`). Its class keys its launches apart from
+    the rows of D they took too (`launch_gradients`'s `certify`). Its class keys its launches apart from
     `MosaicBackward`'s (`report._identity`), so its derivations, refusals and timings are its own, warming no
     production call."""
 
@@ -2471,7 +2450,10 @@ def backward_certified(query: jax.Array, key: jax.Array, value: jax.Array, spans
     kwargs = {name: value for name, value in ba.kwargs.items() if name != "return_residuals"}
     # Its kernels named and refused as its own launch's (`report.launching`), as a call's are.
     with report.launching(op, ba, config):
-        return (*op.gradients_of(*ba.args, config=config, certify=True, **kwargs), config)
+        def finish(launch, *args, **params) -> tuple[Gradients, BackwardRows]:
+            return gradients(launch, *args, rounded=op.rounded, certify=True, **params)
+        found, rows = op._gradient_call(finish, *ba.args, config=config, certify=True, **kwargs)
+        return found, rows, config
 
 
 def _backward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,

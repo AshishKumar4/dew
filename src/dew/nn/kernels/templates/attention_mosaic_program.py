@@ -60,8 +60,11 @@ from dew.nn.kernels.templates.attention import (
     floating_params,
     head_width,
     kept_dtype,
+    kept_value,
     key_tiles,
     kind_of,
+    padded_call,
+    padded_side,
     shared_place,
 )
 from dew.nn.kernels.templates.cost import SegmentSteps, Stated
@@ -503,6 +506,19 @@ def dkv_holders(config: BackwardTiles) -> int:
     """The key blocks a program of the dK/dV launch at `config` holds (`holders`), its layout's own."""
     dkv = config.dkv
     return holders(bundles.named(dkv.family, jnp.bfloat16, None), dkv.consumers)
+
+
+def _tpu_score_side(param: Side, queries: int, keys: int, value_width: int) -> jax.Array:
+    # Full BF16 score matrices stay in HBM as stored. Every score hook still receives its logical
+    # dtype from params_read. Integer/boolean sides, BANDs and other floating types are unchanged.
+    tile_bf16 = kind_of(param) == Kind.TILE and param.value.dtype == jnp.bfloat16
+    return padded_side(param, queries, keys, value_width, widened=not tile_bf16)
+
+
+def padding_for(family: mosaic.Family) -> Callable:
+    if family.copies_tiled_rows:
+        return functools.partial(padded_call, pad_score=_tpu_score_side)
+    return padded_call
 
 
 def _padded(queries: int, keys: int, config: Tiles | BackwardTiles) -> tuple[int, int]:
@@ -1223,6 +1239,11 @@ def held_params(family: mosaic.Family, refs: tuple, kinds: tuple, row, head, fir
     return tuple(held(ref, kind, index) for index, (ref, kind) in enumerate(zip(refs, kinds, strict=True)))
 
 
+def keys_first_sides(family: mosaic.Family) -> tuple[Kind, ...]:
+    """Score inputs physically reordered for the keys-first walk. TPU transposes dense tiles locally."""
+    return (Kind.BAND,) if family.copies_tiled_rows else TILED
+
+
 def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_first=None, *,
            keys_first: bool = False, held=None, slot=None, at: tuple = (0, 0), origins=None,
            column: int | None = None):
@@ -1235,9 +1256,9 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
     operation takes (jax 0.11.2's layout inference finds none for a `[64, 1]` or `[1, 64]` array's convert or
     compare, a lowering probe for an H100), so a hook that reshapes or indexes an axis fails to lower here,
     never silently; a pointwise hook is the same function of either. A score tile whose rows are its keys
-    (`keys_first`, `[bk, bq]`) reads a tile parameter's entries from its keys-first copy `[B, H, Kp, Qp]`. A
-    walk's `held` value of it (`held_params`), where it holds one, is the tile's, its vector broadcast along
-    the tile's rows; a step's `slot` of it where it rides the walk's stream (`score_streams`), the tile's
+    (`keys_first`, `[bk, bq]`) reads a keys-first dense copy or transposes the selected tile locally on TPU.
+    A held side (`held_params`) is its vector broadcast along the rows. A step reads a side that rides
+    its stream (`score_streams`) from the slot's
     share of the slot from `at` (its rows' first and its columns'), a vector's along the tile's columns, the
     stream's axis. A band's (`Kind.BAND`) the tile at the keys' column of its query tile's band from their
     origin (`origins`, its QUERY side after it, a scalar a query tile: one origin a `band.BAND_GROUP`),
@@ -1258,15 +1279,17 @@ def _param(family: mosaic.Family, ref, kind: Kind, row, head, first, like, k_fir
         return ref[head]
     if kind is not Kind.OUTPUT:
         row, head = shared_place(ref.shape, row, head)
-    # Its block at the tile's place along each of its axes (its `Kind`), a tile parameter's keys-first
-    # copy's keys before its queries.
-    laid = kind[:2] + kind[2:][::-1] if keys_first and kind is Kind.TILE else kind
+    # A TPU reads the original dense side in query order. Reorient the tile in VMEM, not the full input.
+    transposed = keys_first and kind is Kind.TILE
+    local = transposed and kind not in keys_first_sides(family)
+    laid = kind[:2] + kind[2:][::-1] if transposed and not local else kind
     places = {"batch": row, "heads": head, "queries": pl.ds(first, queries), "keys": pl.ds(k_first, keys)}
     if column is not None:
         places["width"] = pl.ds(column, like.shape[-1])
     block = ref.at[axes.placed(laid, places)]
     if kind in (Kind.TILE, Kind.OUTPUT):
-        return family.tile_of(block)
+        value = family.tile_of(block)
+        return value.T if local else value
     # A query's or a key's along the tile's rows or its columns, as the tile lays its queries.
     along_rows = (kind is Kind.QUERY) != keys_first
     return (algebra.expand(family.rows_of(block), like) if along_rows
@@ -1310,7 +1333,8 @@ def params_read(refs: tuple, kinds: tuple[Kind, ...], read: Callable) -> tuple:
     origins (`band_paired`), and its origins' side `ORIGINS_READ`, which its hook leaves."""
     origins = band_paired(refs, kinds)
     skipped = set(band_origins_of(kinds).values())
-    return tuple(jnp.int32(ORIGINS_READ) if index in skipped else read(index, ref, kind, origins[index])
+    return tuple(jnp.int32(ORIGINS_READ) if index in skipped else
+                 kept_value(read(index, ref, kind, origins[index]))
                  for index, (ref, kind) in enumerate(zip(refs, kinds, strict=True)))
 
 
@@ -1808,11 +1832,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
         return ((family.as_row(start), family.as_row(end)),), None
 
     def _entry(self, ref, index, *, row):
-        """A block map's entry `ref[row, index]` as the family reads a launch's scalar (`Family.scalar_of`: a
-        GPU thread's load, a TPU core's copy into its scalar memory, whose operands stay in HBM, where a load
-        lowers on no core: a v5e's documents call refused to lower, "ANY memory space can only be accessed
-        using async_copy")."""
-        return self.family.scalar_of(ref.at[row, pl.ds(index, 1)])
+        """Read the document table's indexed entry using the family's scalar-access layout."""
+        return self.family.entry_of(ref.at[row], index)
 
     def _sliced(self, lo, hi) -> tuple[jax.Array, jax.Array]:
         """`[lo, hi)` key tiles, this program's slice of them (`split`, `slice_of`); all of one slice's."""

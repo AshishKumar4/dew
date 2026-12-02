@@ -1375,8 +1375,8 @@ def backward_unfitted(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
     dout = launch_cotangent(dout, query.dtype, hooks, residuals[1])
-    arrays, params, _ = launch_arguments(query, key, value, spans, hooks, dout, residuals, block=BLOCK,
-                                         scale=scale)
+    call = padded_call(query, key, value, spans, hooks, BLOCK)
+    arrays, params, _ = launch_arguments(query, key, value, call, hooks, dout, residuals, scale=scale)
     op = _backward_op(**params, split=True, natural=natural, accurate=accurate,
                       initial=hooks.initial is not None)
     return _holding(op, op.bind(*arrays, interpret=False), "backward", certified=certified)
