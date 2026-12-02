@@ -712,7 +712,7 @@ def test_large_swiglu_cotangent_is_scaled_by_up_before_the_silu_pull(packed):
         _, pull = jax.vjp(fused_swiglu(), gate, up)
         dg, _ = pull(dy)
     # Independent reference: evaluate the written product's derivative in FP64 before BF16 rounding.
-    with jax.enable_x64(True):
+    with jax.enable_x64(new_val=True):
         _, reference = jax.vjp(lambda x: jax.nn.silu(x) * up.astype(jnp.float64), gate.astype(jnp.float64))
         (expected,) = reference(dy.astype(jnp.float64))
     np.testing.assert_array_equal(dg, expected.astype(jnp.bfloat16))
