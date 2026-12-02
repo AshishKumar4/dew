@@ -105,6 +105,29 @@ def test_read_before_routes_to_the_template_while_unsupported_forms_hand_off(lab
     assert kernels == {expected}, f"{hooks} forked={forked}: {kernels}"
 
 
+@pytest.mark.parametrize(('query_value', 'seed', 'cotangent', 'scale'), [
+    (2.0 ** 65, 2.0 ** 64, 2.0 ** 64, 0.25),
+    (2.0 ** -120, 2.0 ** 120, 2.0 ** -120, 2.0 ** -16),
+])
+def test_before_read_scales_the_contraction_in_range(query_value, seed, cotangent, scale):
+    """The first output reads only the entering state; its read and transpose stay in range."""
+    q = jnp.zeros((1, 1, 1, 64), jnp.bfloat16).at[0, 0, 0, 0].set(query_value)
+    k = jnp.zeros_like(q)
+    state = jnp.zeros((1, 1, 64, 64), jnp.float32).at[0, 0, 0, 0].set(seed)
+    g = jnp.zeros((1, 1, 1), jnp.float32)
+    hooks = recurrence.Hooks(decay='scalar', delta=True, reads='before', scale=scale)
+
+    def forward(q, h):
+        return chunk_on('mosaic_gpu', hooks, Chunk(q, k, k, state=h, log_decay=g, beta=g))[0]
+
+    y, pull = jax.vjp(forward, q, state)
+    dy = jnp.zeros_like(y).at[0, 0, 0, 0].set(cotangent)
+    dq, dh = pull(dy)
+    np.testing.assert_array_equal(y[0, 0, 0, 0], np.float32((query_value * scale) * seed))
+    np.testing.assert_array_equal(dq[0, 0, 0, 0], np.float32((cotangent * scale) * seed))
+    np.testing.assert_array_equal(dh[0, 0, 0, 0], np.float32((query_value * scale) * cotangent))
+
+
 def test_read_before_does_not_hit_port_cell_on_sm100():
     """A `reads='before'` delta-rule call at a timed B200 port-cell geometry (`recurrence_chunk.PORT_CELLS`)
     bypasses the port receipt (`PortCase.cell`), never routes to `fla` even when `port_kernel` is called

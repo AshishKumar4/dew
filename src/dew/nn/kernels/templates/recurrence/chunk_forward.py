@@ -6,6 +6,7 @@ reads kept (`kept_forward`)."""
 import contextlib
 import contextvars
 import dataclasses
+import math
 from collections.abc import Callable, Iterator
 
 import jax
@@ -175,6 +176,59 @@ def tabled(forked: ForkedTable, width: int, columns: int) -> Table:
                  forked.held, None if forked.adds is None else forked.adds.reshape(-1).astype(jnp.int32),
                  turning)
 
+def reader_factors(scale: float, dtype, terms: int) -> tuple[float, ...]:
+    """Exact shrinking powers for a scaled read, each next band safe from FP32 dot overflow.
+
+    A normal operand below tiny/factor cannot be shrunk by factor without losing bits. Give those
+    components a smaller shift instead. Once their largest possible magnitude times the reduction
+    length is at most one, even a largest-finite FP32 partner is safe without a shift.
+    """
+    if not 0 < abs(scale) < 1:
+        return (1.,)
+    shift = math.frexp(abs(scale))[1] - 1
+    minimum = int(jnp.finfo(dtype).minexp)
+    # The tensor-core accumulator is FP32. FP16 times FP16 always fits for these matrix widths.
+    if 2 * int(jnp.finfo(dtype).maxexp) + (terms - 1).bit_length() < 128:
+        return (1.,)
+    factors = []
+    while shift < 0:
+        factors.append(math.ldexp(1., shift))
+        shift = min(0, shift - minimum - (terms - 1).bit_length())
+    return (*factors, 1.)
+
+
+def scaled_read(x, scale, factors, apply):
+    """Apply a linear read to each nonempty exponent band, with the full precision scale outside casts.
+
+    `apply(operand, residual, first)` takes independent contributions (such as a final-state
+    cotangent) only on its first invocation. A homogeneous operand needs just one read.
+    """
+    def read(x, factors, first):
+        factor = factors[0]
+        if len(factors) == 1:
+            return apply(x, scale, first)
+        threshold = float(jnp.finfo(x.dtype).tiny) / factor
+        tiny = (jnp.abs(x.astype(jnp.float32)) < threshold) & (x != 0)
+
+        def larger(x, first):
+            # Keep both multipliers normal even for a subnormal FP32 scale.
+            half = math.ldexp(1., (math.frexp(factor)[1] - 1) // 2)
+            wide = x.astype(jnp.float32) * half
+            return apply((wide * (factor / half)).astype(x.dtype), scale / factor, first)
+
+        def with_small(x):
+            def mixed(x):
+                high = larger(jnp.where(tiny, 0, x), first)
+                low = read(jnp.where(tiny, x, 0), factors[1:], False)
+                return jax.tree.map(jnp.add, high, low)
+
+            return jax.lax.cond(jnp.any((x != 0) & ~tiny), mixed, lambda x: read(x, factors[1:], first), x)
+
+        return jax.lax.cond(jnp.any(tiny), with_small, lambda x: larger(x, first), x)
+
+    return read(x, factors, True)
+
+
 def exclusive_prefix(prefix: tuple, chunks: int, chunk: int) -> tuple:
     """Shift a scalar chunk prefix `(hi, lo)` `[HV, R]` right by one token within each chunk (zero at
     token 0) for a `reads='before'` readout of the state entering each token."""
@@ -272,11 +326,13 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                    reads=reads)
     call, tiles, out_dtype = run.call, run.tiles, run.landed
     # The skip in the launch that holds the values as given (`Call.gated_keys`); where they hold them gated,
-    fused = skip if call.gated_keys else None
+    factors = reader_factors(run.scale, run.dtype, max(call.width, call.chunk)) if before else (1.,)
+    split_read = len(factors) > 1
+    fused = skip if call.gated_keys and not split_read else None
     epilogue, sides = None, ()
     # The epilogue normalizes a row whole across its value blocks; a chunk walked a block of rows at a time
     # (`Call.pair`) stores its rows a block at a time, so there the layers' norm follows the launch.
-    after = normed if normed is not None and call.pair_blocks > 1 else None
+    after = normed if call.pair_blocks > 1 or split_read else None
     if normed is not None and after is None:
         # The norm a row hook over the head's real values (`norms.norm_row_hook`): its gate laid as the
         # output's rows and heads are, its weight every head's, each padded to the launch's value width.
@@ -293,9 +349,22 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     # the launch's fp32 sums.
     landed = jnp.dtype(after.read_in or jnp.float32) if after is not None else out_dtype
     read_prefix = readout_prefix(run.prefix, call)
-    o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
-                      scale=run.scale, out_dtype=landed, scores=run.scores, skip=fused, normed=epilogue,
-                      sides=sides, turn_loads=turn_loads, read_prefix=read_prefix)
+    def emit(reader, factor):
+        return output_launch(reader, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
+                             scale=factor, out_dtype=jnp.float32 if split_read else landed, scores=run.scores,
+                             skip=fused, normed=epilogue, sides=sides, turn_loads=turn_loads,
+                             read_prefix=read_prefix)
+
+    if split_read:
+        def projected(q, factor, first):
+            del first
+            reader = call.read_given.split(run.read_laid(zero_padded(q, 3, call.width)).reshape(call.rows, -1))
+            return emit(reader, factor)
+
+        o = (projected(q, run.scale, True) if PLANNED.get() is not None
+             else scaled_read(q, run.scale, factors, projected))
+    else:
+        o = emit(run.q, run.scale)
     final = run.final
 
     def unlaid(o):
@@ -304,13 +373,14 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
         assert fused is not None or skip is None, "the epilogue follows the skip"
         return unlaid(o), final, (run.a, (run.w, run.h, run.corrected, run.stored,
                                           run.prefix if call.per_key else None))
-    if after is not None:
-        read = unlaid(o).astype(after.read_in or jnp.float32)
-        return norms.output_normed(after, read, gate, weight, out_dtype, jnp.float32), final, (
-            run.a, (run.w, run.h, run.corrected, run.stored, None))
     o = unlaid(o)
     if fused is None and skip is not None:
-        o = recurrence.skip_added(o, skip, v, jnp.float32).astype(jnp.float32 if wide else run.dtype)
+        o = recurrence.skip_added(o, skip, v, jnp.float32)
+    if after is not None:
+        read = o.astype(after.read_in or jnp.float32)
+        return norms.output_normed(after, read, gate, weight, out_dtype, jnp.float32), final, (
+            run.a, (run.w, run.h, run.corrected, run.stored, None))
+    o = o.astype(jnp.float32 if wide else run.dtype)
     assert final is not None, "a forward runs its states launch"
     prefix = run.prefix if call.per_key else None
     return o, final, (run.a, (run.w, run.h, run.corrected, run.stored, prefix))
