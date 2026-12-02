@@ -1135,6 +1135,16 @@ def test_an_amd_gpu_reads_indexed_keys_without_a_cuda_work_list(choice, fallback
     # Read the rest on a CUDA target. Reporting the gfx call must not trace a CUDA tile plan.
     with generation.assumed("sm90"), jax.no_tracing():
         assert [reason.code for reason in refused.value.refusals] == ["capability"]
+    if choice == "sparse_attention":
+        # Conversely, an otherwise CUDA-capable call refused for its dtype does not plan on the CPU that
+        # reads its remaining reasons, or acquire the CPU's capability refusal.
+        mixed = (args[0].astype(jnp.float32), *args[1:])
+        with (generation.assumed("sm80"), generation.chosen(sparse_attention="template"),
+              pytest.raises(KernelRefused) as refused):
+            step.trace(*mixed)
+        with jax.default_device(jax.devices("cpu")[0]), jax.no_tracing():
+            reasons = {reason.code for reason in refused.value.refusals}
+        assert "dtype" in reasons and not reasons.intersection({"capability", "tiles"})
 
 
 @pytest.mark.parametrize("named", ["portable", "mosaic", "triton"])
