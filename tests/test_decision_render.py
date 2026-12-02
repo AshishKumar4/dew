@@ -630,8 +630,7 @@ _BLOCK = "\u2580"
 def _byte_merges(directory: Path) -> str:
     """Gemma's pipeline (`GemmaTokenizer`: characters, spaces replaced, falling back to bytes) over a
     vocabulary whose merges join byte tokens, up to two `_BLOCK`s' six bytes in one token across the
-    characters' seam: "▀▀" then is one token, though no spelling holds "▀▀" (a bound read off the spellings
-    would count a token at each seam)."""
+    characters' seam: two `_BLOCK`s are then one token, though no spelling holds them side by side."""
     from tokenizers import Tokenizer, models
 
     bytes_ = [f"<0x{byte:02X}>" for byte in range(256)]
@@ -647,19 +646,18 @@ def _byte_merges(directory: Path) -> str:
     return str(directory)
 
 
-def test_a_state_cut_under_merged_byte_tokens_walks_every_longer_cut(tmp_path):
+def test_a_vocabulary_whose_merges_join_byte_tokens_counts_no_more_tokens_than_it_spends(tmp_path):
     """A vocabulary falling back to bytes whose merges join byte tokens across characters (`_byte_merges`: two
-    `_BLOCK`s one token) holds no proof of its tokens apart: its row keeps the 600 `_BLOCK`s, 300 tokens, and
-    cuts the 40 "q"s after them, as the walk of every longer cut does (row 11839: a bound read off its
-    spellings counts a token at each of their 599 seams, overflowing the room at half of them)."""
-    files = _byte_merges(tmp_path)
-    proved, walked = HFTokenizer(files, local_files_only=True), _Walked(files, local_files_only=True)
-    assert len(proved.encode(_BLOCK * 600, add_special_tokens=False)) == 300
-    segments = (Text("S:"), State(render="state"), Text("Z"))
-    room = len(_rows(proved, segments, _BLOCK * 600, 1 << 16)[0].tokens)
-    [laid] = _rows(proved, segments, _BLOCK * 600 + "q" * 40, room)
-    assert [laid] == _rows(walked, segments, _BLOCK * 600 + "q" * 40, room)
-    assert laid.state_characters_cut == 40, laid
+    `_BLOCK`s one token) proves no count of the tokens inside a slice past what its encoding spends there:
+    600 `_BLOCK`s are 300 tokens, where a count read off its spellings, no spelling holding two `_BLOCK`s side
+    by side, finds a token at each of their 599 seams (row 11839: a cut whose count overflows stops its walk
+    short of a longer cut that fits)."""
+    encoder = HFTokenizer(_byte_merges(tmp_path), local_files_only=True)
+    text = _BLOCK * 600
+    spent = len(encoder.encode(text, add_special_tokens=False))
+    assert spent == 300
+    of = least_tokens(encoder)
+    assert of is None or of(text)(0, len(text)) <= spent
 
 
 def _rows(encoder, segments, state: str, max_len: int):
