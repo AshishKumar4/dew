@@ -92,13 +92,13 @@ def state_orders(state):
     a training step and a second-order method take."""
     def orders(padded, stacked, along_padded, along_stacked, cotangent):
         def loss(padded, stacked):
-            merged_state = state(padded, stacked)
-            return jnp.vdot(cotangent, merged_state[0]), merged_state
+            return jnp.vdot(cotangent, state(padded, stacked)[0])
 
-        gradient = jax.grad(loss, argnums=(0, 1), has_aux=True)
-        gradients, changes, merged_state = jax.jvp(gradient, (padded, stacked), (along_padded, along_stacked),
-                                                   has_aux=True)
-        return *merged_state, *gradients, *changes
+        # A differentiated merge gets even its primal from the law's JVP. Take the two state leaves
+        # from an ordinary call, so the test still judges the forward kernel it actually launches.
+        gradient = jax.grad(loss, argnums=(0, 1))
+        gradients, changes = jax.jvp(gradient, (padded, stacked), (along_padded, along_stacked))
+        return *state(padded, stacked), *gradients, *changes
     return orders
 
 
