@@ -1192,8 +1192,8 @@ def update_parts(update_fn, operands, readout_fn=gated_readout) -> linear_scan.P
     shapes = {name: jax.ShapeDtypeStruct((CHUNK, *(widths[axis] for axis in axes[1:])), jnp.float32)
               for name, axes in operands.items()}
     names = tuple(declaration.operands)
-    return linear_scan.parts(scan._traced(declaration, update_fn, names, shapes),
-                             scan._traced(declaration, readout_fn, names, shapes), SATURATION)
+    tokens = scan._token_types(declaration, names, shapes)
+    return linear_scan.parts(*scan._traces(declaration, names, tokens), SATURATION)
 
 
 @pytest.mark.parametrize(("update_fn", "operands", "before"), [

@@ -28,8 +28,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from algebra_support import one_tile
 from jax import lax
-from test_algebra_derive import one_tile
 
 from dew.algebra import derive, terms
 
