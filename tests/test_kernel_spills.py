@@ -1218,9 +1218,9 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
     `recurrence_weighted`) is two names, each kernel's form apart (`report.forming`: the half call's shape),
     so a start certifying it on a compile-only H100 reads each kernel's evidence on its own
     (`report.certified`, whose read of one, the names alike, missed the other's 8-byte spill) and a step-down
-    compiles each alone (`report.compiled_alone`)."""
+    compiles each alone (`lowered.compiled_alone`)."""
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import compiled_alone, kernel_calls
 
     op = TwoKernels()
     devices, lowered = _paired_step(op)
@@ -1229,7 +1229,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own():
             program = lowered()
         names = [assembled.launch_name(call.name, call.launch) for call in kernel_calls(program, unrun=True)
                  if call.kind == "mosaic_gpu"]
-        alone = report.compiled_alone(program, None, lambda call: True)
+        alone = compiled_alone(program, None, lambda call: True)
     # Certification lowers the launch in a program of its own, whose launch it names by its own placement.
     [certified] = [each for each in report.certifications() if each.op == type(op).__name__]
     assert len(set(names)) == len(names) == len(certified.kernels) == 2, (names, certified.kernels)
@@ -1358,16 +1358,16 @@ def test_a_launch_certified_aside_reads_its_own_refusals_alone():
 def test_two_kernels_of_one_name_and_launch_are_refused_not_read_as_one():
     """Two Mosaic GPU calls of one name and launch whose kernels differ (a kernel whose body reads what its
     name holds not, neither its launch's config nor its form) are refused wherever a kernel's evidence is
-    read by its name (`report.kernel_bodies`), as each record would hold one kernel's evidence for both; one
+    read by its name (`lowered.kernel_bodies`), as each record would hold one kernel's evidence for both; one
     kernel called twice is one."""
-    from dew.nn.kernels.lowered import KernelCall
+    from dew.nn.kernels.lowered import KernelCall, KernelsOfOneName, kernel_bodies
 
     def call(kernel_hash: str) -> KernelCall:
         return KernelCall("mosaic_gpu", "dew_gmm", b"", kernel_hash, None, launch="0123456789")
 
-    assert set(report.kernel_bodies([call("a"), call("a")])) == {"dew_gmm__l0123456789"}
-    with pytest.raises(report.KernelsOfOneName):
-        report.kernel_bodies([call("a"), call("b")])
+    assert set(kernel_bodies([call("a"), call("a")])) == {"dew_gmm__l0123456789"}
+    with pytest.raises(KernelsOfOneName):
+        kernel_bodies([call("a"), call("b")])
 
 
 @COMPILE_ONLY
@@ -1375,13 +1375,14 @@ def test_two_kernels_of_one_name_and_launch_are_refused_not_read_as_one():
 def test_one_kernel_called_from_two_places_compiles_alone_once():
     """A Mosaic GPU kernel and a Pallas-Triton kernel each called from two places under two name scopes, its
     calls located apart, are each one kernel of its name: a step-down compiles each alone once
-    (`report.compiled_alone`), refusing neither."""
+    (`lowered.compiled_alone`), refusing neither."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as pltriton
     from jax.sharding import NamedSharding, PartitionSpec
     from kernel_compile import staged_copy
 
     from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import compiled_alone
 
     def added(x_ref, y_ref, o_ref):
         o_ref[...] = x_ref[...] + y_ref[...]
@@ -1403,7 +1404,7 @@ def test_one_kernel_called_from_two_places_compiles_alone_once():
     spec = jax.ShapeDtypeStruct((128, 128), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
         lowered = jax.jit(program).trace(spec, spec).lower()
-        alone = report.compiled_alone(lowered, None, lambda call: True)
+        alone = compiled_alone(lowered, None, lambda call: True)
     assert alone is not None and len(alone) == 2 and all(found.error is None for found in alone.values())
 
 
