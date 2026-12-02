@@ -71,20 +71,13 @@ def packable(hooks: Hooks | None) -> bool:
     return merged.output_hook_refusal(hooks.output) is None
 
 
-def _packed_output_params(params: tuple[Side, ...], *, heads: int, kv_heads: int) -> tuple[Side, ...]:
+def _packed_output_params(params: tuple[Side, ...], *, kv_heads: int) -> tuple[Side, ...]:
     """Pack `output_params` (`Kind.OUTPUT`, or ungrouped `Kind.HEAD`) onto grouped decode rows
     `[B, T·G, KV, ...]` for in-kernel single-slice forward fusion (`Kind.QUERY` and grouped `Kind.HEAD` defer
-    to `merged_finished` to preserve `[Q_tile, 1]` and scalar `()` shapes, row 5385)."""
-    group = heads // kv_heads
-    packed_list: list[Side] = []
-    for param in params:
-        if param.axes == Kind.HEAD:
-            assert group == 1, "grouped single-slice calls defer Kind.HEAD hooks to preserve scalar shape"
-            packed_list.append(param)
-        else:
-            assert param.axes == Kind.OUTPUT, "single-slice forward packs Kind.OUTPUT and ungrouped Kind.HEAD"
-            packed_list.append(Side(grouped_rows(param.value, kv_heads), Kind.OUTPUT))
-    return tuple(packed_list)
+    to `merged_finished` to preserve `[Q_tile, 1]` and scalar `()` shapes, row 5385: `planned`'s
+    `defer_merge`)."""
+    return tuple(param if param.axes == Kind.HEAD else Side(grouped_rows(param.value, kv_heads), Kind.OUTPUT)
+                 for param in params)
 
 
 def serves(query: jax.Array, key: jax.Array, hooks: Hooks | None, *, natural: bool,
@@ -545,7 +538,7 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     if defer_merge:
         whole = dataclasses.replace(hooks, initial=initial, output=NO_HOOK)
     else:
-        packed_out = _packed_output_params(hooks.output.sides, heads=query.shape[2], kv_heads=kv_heads)
+        packed_out = _packed_output_params(hooks.output.sides, kv_heads=kv_heads)
         whole = dataclasses.replace(hooks, initial=initial,
                                     output=dataclasses.replace(hooks.output, sides=packed_out))
     if hooks.score.fn is not None and group > 1:
