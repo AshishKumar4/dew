@@ -36,7 +36,7 @@ from jax.core import ShapedArray, Tracer
 from jax.experimental.pallas import pallas_call_p
 from jax.extend.backend import backends
 
-from dew._devices import _compute_capability
+from dew._devices import lowering_target
 
 
 def holes[Tree, Leaf](tree: Tree, selected: Callable[[Leaf], bool] | Sequence[bool],
@@ -81,23 +81,10 @@ jax/_src/pallas/mpmd.py)."""
 def lowering_platform(device) -> str | None:
     """The platform JAX lowers a program on `device` for, its lowering rules' name: a GPU's `rocm`,
     `oneapi` or `cuda` as its client's platform version names it (`PjRtClient::platform_version`), else
-    `cuda` where it states an NVIDIA compute capability (a compile-only target's, whose version is its
-    device kind; an abstract one's, a compile-only mesh's, which holds no client), else None; any other
-    device's own platform."""
-    if device.platform != "gpu":
-        return device.platform
-    version = _platform_version(device)
-    for platform, names in (("rocm", ("rocm",)), ("oneapi", ("oneapi", "sycl")), ("cuda", ("cuda",))):
-        if any(name in version for name in names):
-            return platform
-    return "cuda" if _compute_capability(device) is not None else None
+    its architecture (a numeric CUDA capability or ROCm gfx), including on an abstract device without a
+    client, else None; any other device's own platform."""
+    return lowering_target(device)[0]
 
-
-def _platform_version(device) -> str:
-    """`device`'s client's platform version, lowercased (`PjRtClient::platform_version`), read at this
-    boundary: jax's devices declare no client, a concrete one holds it and an abstract one (a compile-only
-    mesh's) none, which gives ''."""
-    return str(getattr(getattr(device, "client", None), "platform_version", "")).lower()
 
 def opaque(equation: jcore.JaxprEqn) -> bool:
     """Whether XLA sees nothing of `equation`'s body: a native Pallas kernel's (`NATIVE_KERNELS`), one

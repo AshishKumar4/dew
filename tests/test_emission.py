@@ -1587,7 +1587,7 @@ def test_a_rocm_gfx_architecture_is_not_a_cuda_generation():
     mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=device)
     with jax.sharding.use_abstract_mesh(mesh):
         target = generation.device_target(device)
-        assert target.generation == generation.device_generation() == 'gpu'
+        assert target.generation == generation.device_generation() == 'rocm'
         assert generation.lowering_capability() is None and generation.family(target.generation) is None
 
 
