@@ -224,7 +224,7 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
     doc_loads, doc_stores, doc_adds = ((0, 2),), ((1, 0),), ((0, 2),)
     docs = (jnp.asarray(doc_firsts, jnp.int32), jnp.asarray(doc_loads, jnp.int32),
             jnp.asarray(doc_stores, jnp.int32), jnp.asarray(doc_adds, jnp.int32))
-    unit_turned = dataclasses.replace(TURNED, scale=1.0, turns=2)
+    unit_turned = dataclasses.replace(TURNED, scale=1.0, turns=2, skip=False)
     log_decay = jnp.zeros((1, 3, 1), jnp.float32)
     beta = jnp.asarray([[[1.0], [1.0], [0.0]]], jnp.float32)
     given_state = jnp.zeros((1, 1, 1, 4, 2), jnp.float32)
