@@ -235,6 +235,11 @@ def _band_constants(dtype) -> tuple:
             dt.type(2.0 ** -24), dt.type(2.0 ** 24))
 
 
+def _stack_alike(*values):
+    """Stack independent CPU work after giving corresponding operands one placement and VMA."""
+    return jnp.stack(sharding.placed_alike(sharding.varied_alike(values)))
+
+
 def _match_anchor(leaf: jax.Array, anchor: jax.Array) -> jax.Array:
     """Broadcast `leaf` to `anchor`'s shape, Explicit placement and manual VMA without arithmetic."""
     return sharding.varying_like(sharding.placed_like(jnp.broadcast_to(leaf, anchor.shape), anchor), anchor)
@@ -490,12 +495,9 @@ def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
             x, y = carried
             (a, b, c), dx, dy = token
             a, b, c = (gate.reshape(*gate.shape, *suffix) for gate in (a, b, c))
-            def stack(*parts):
-                return jnp.stack(sharding.placed_alike(sharding.varied_alike(parts)))
-
             # One compiled product body for the three edges of the lower triangular map.
             scaled = jax.lax.map(lambda operands: _scale_bands(*operands),
-                                 (stack(a, b, c), jax.tree.map(stack, x, x, y)))
+                                 (_stack_alike(a, b, c), jax.tree.map(_stack_alike, x, x, y)))
             ax, bx, cy = (jax.tree.map(lambda leaf: leaf[i], scaled) for i in range(3))
             next_x = _add_bands(ax, dx)
             next_y = _add_bands(_add_bands(bx, cy), dy)
@@ -519,6 +521,9 @@ def _lower_tri_walk_value(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
     `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + sum u1_t` in two-band double-float coordinates (rows 14199,
     14200): `spec` pairs `(target, paired)` for each drive term in `terms` (`vec` or `(gate, vec)`)."""
     x_b, y_b = _lower_tri_walk_bands(spec, m00, m10, m11, init0, init1, *terms)
+    if generation.backend() == 'cpu':
+        states = jax.lax.map(_recombine_bands, jax.tree.map(_stack_alike, x_b, y_b))
+        return states[0], states[1]
     return _recombine_bands(x_b), _recombine_bands(y_b)
 
 
@@ -596,9 +601,22 @@ def _pullback_slots(spec: tuple[tuple[int, bool], ...], live: tuple[int, ...], r
     lx_0 = jax.tree.map(lambda leaf: jnp.take(leaf, 0, axis=axis), lam_x)
     ly_0 = jax.tree.map(lambda leaf: jnp.take(leaf, 0, axis=axis), lam_y)
     slot_info = _slot_table(spec, r_terms)
+    gate_grad = {}
+    if banded and generation.backend() == 'cpu':
+        contracted = [(slot, xp if slot in (0, 1) else yp, lam_x if slot == 0 else lam_y)
+                      for slot in live if slot < 3]
+        contracted += [(slot, mate, lam_x if target == 0 else lam_y)
+                       for slot, (kind, target, mate) in slot_info.items() if slot in live and kind == 'gate']
+        if len(contracted) > 1:
+            slots, factors, targets = zip(*contracted, strict=True)
+            parts = jax.lax.map(lambda pair: reduce_tail(scale(*pair)),
+                                (_stack_alike(*factors), jax.tree.map(_stack_alike, *targets)))
+            gate_grad = dict(zip(slots, parts, strict=True))
     found = []
     for slot in live:
-        if slot == 0:
+        if slot in gate_grad:
+            raw = gate_grad[slot]
+        elif slot == 0:
             raw = reduce_tail(scale(xp, lam_x))
         elif slot == 1:
             raw = reduce_tail(scale(xp, lam_y))
