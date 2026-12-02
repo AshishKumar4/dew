@@ -164,6 +164,31 @@ def test_before_read_rounds_the_score_once_before_its_value_product():
     np.testing.assert_array_equal(y[0, 2, 0, 0], .75)
 
 
+def test_before_read_keeps_large_and_small_key_rows_in_one_score_tile():
+    """The same query reads a subnormal raw score and an overflowing one; both values are finite."""
+    def draw(entries):
+        x = jnp.zeros((1, 3, 1, 64), jnp.bfloat16)
+        for (t, i), value in entries.items():
+            x = x.at[0, t, 0, i].set(jnp.asarray(value, x.dtype))
+        return x
+
+    q = draw({(2, 0): 2., (2, 1): 2. ** -125})
+    k = draw({(0, 0): 2. ** -126, (1, 0): 2. ** 127})
+    v = draw({(0, 0): 2. ** 120, (1, 1): 2. ** -64})
+    h = jnp.zeros((1, 1, 64, 64), jnp.float32).at[0, 0, 0, 2].set(2. ** 60).at[0, 0, 1, 3].set(2. ** 125)
+    g = jnp.zeros(q.shape[:-1], jnp.float32)
+    hooks = recurrence.Hooks(decay='scalar', scale=.25, reads='before', delta=False, write_gate=True)
+
+    def run(v):
+        return chunk_on('mosaic_gpu', hooks, Chunk(q, k, v, state=h, log_decay=g, beta=jnp.ones_like(g)))
+
+    (y, end), pull = jax.vjp(run, v)
+    dy = draw({(2, 1): 1., (2, 2): 1., (2, 3): 1.})
+    dv, = pull((dy, jnp.zeros_like(end).at[0, 0, 0, 0].set(2. ** -64)))
+    np.testing.assert_array_equal(y[0, 2, 0, :4], [2. ** -7, 2. ** 62, 2. ** 59, .25])
+    np.testing.assert_array_equal(dv[0, 1, 0, :4], [2. ** 63, 2. ** 126, 2. ** 126, 2. ** 126])
+
+
 def test_before_read_recovers_a_score_and_its_cotangent_below_binary32():
     base = jnp.zeros((1, 3, 1, 64), jnp.bfloat16)
     q = base.at[0, 2, 0, :2].set(jnp.array([2. ** -60, 1.], jnp.bfloat16))
