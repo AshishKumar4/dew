@@ -223,6 +223,19 @@ def test_packed_strided_readout_keeps_global_update_phase(length, reset, bound):
     np.testing.assert_array_equal(dbeta[0, :, 0], ((begins <= t) & (t <= ends)).sum(axis=1))
 
 
+def test_off_grid_document_peels_its_last_real_write():
+    """Peeling the middle write instead overflows the two positive terms before they cancel."""
+    k = jnp.zeros((1, 4, 1, 64), jnp.bfloat16).at[..., 0].set(1)
+    big = np.float32(2.0 ** 127)
+    v = jnp.zeros_like(k).at[0, :, 0, 0].set(jnp.array([0, big, -big, big], jnp.bfloat16))
+    g = jnp.zeros(k.shape[:-1], jnp.float32)
+    _, final = template.mosaic_rule(
+        jnp.zeros_like(k[:, 1::2]), k, v, g, jnp.ones_like(g), starts=jnp.array([[False, True, False, False]]),
+        max_segments=1, tiles=mainloop.Tiles(block_v=32, stages=1, chunk=64), readout_stride=2,
+        delta=False, scale=1.)
+    np.testing.assert_array_equal(final[0, 0, 0, 0], big)
+
+
 def test_readout_stride_structural_shapes_flops_and_selector():
     """Verify structural `readout_stride` keeps `query`/`out`/`dq` at length `S` (not `m * S`), scales
     `recurrence_output` FLOPs by `1/m`, bypasses `m=1` `PortCase.cell`, and rejects `before + apart`."""
