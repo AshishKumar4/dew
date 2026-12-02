@@ -123,8 +123,11 @@ A head may instead read the backbone's own answer. A question layout given `labe
 
 <!-- not run: a fragment; the release is the reader's own, a directory or a Hub repo id -->
 ```python
-objective = DecisionObjective(Decide.from_pretrained(release), layout=SegmentLayout.joint_row(max_len=2048))
+objective = DecisionObjective(Decide.from_pretrained(release, param_dtype="float32"),
+                              layout=SegmentLayout.joint_row(max_len=2048))
 ```
+
+A task loads its weights in the dtype its release stores them, a bfloat16 release's in bfloat16, as it serves them; a run trains the weights it is given as they are, so a run from a release loads them as float32 masters (`param_dtype="float32"`).
 
 Training and validation pack rows first-fit into windows of the layout's `max_len` tokens, each row a segment the backbone and the head read apart from the others, so a step pays for its rows' tokens rather than `max_len` per row and every batch has one shape: a run compiles one step. A window holds as many rows, questions and options as the layout's token costs let `max_len` tokens hold (`Layout.bounds`), and at most the objective's `segments` rows, 16 by default, which the backbone's attention kernel works on a window whether or not they come; the packer closes a window at whichever comes first. A mix of rows shorter than `max_len / 16` tokens fills its windows better with a larger `segments`. The loss is the mean over the batch's scored questions: every scored question in a batch weighs the same, however many tokens its row spends, where a token budget's loss once weighed a question by its batch's budget. `tests/test_decision_packing.py` holds each row of a window to what it decides alone, through Qwen 3.5's Gated DeltaNet and attention.
 
@@ -134,7 +137,7 @@ Other backbones are one line each:
 
 <!-- not run: loads Qwen3-8B, beyond a CI container's memory -->
 ```python
-DecisionObjective(Decide.from_pretrained("convaiinnovations/laya"))           # Laya, fully fine-tuned
+DecisionObjective(Decide.from_pretrained("convaiinnovations/laya", param_dtype="float32"))  # Laya, fully fine-tuned
 DecisionObjective(CausalTransformer(vocab_size=50368, num_layers=12, causal=False),
                   tokenizer=HFTokenizer("answerdotai/ModernBERT-base"))       # from scratch
 DecisionObjective(Pretrained.load("Qwen/Qwen3-8B").adapt(LoRA(rank=256, modules=("q_proj", "v_proj")), key=0))
