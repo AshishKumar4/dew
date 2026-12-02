@@ -3,6 +3,7 @@ read past each buffer's whole (its L2 traffic), the bytes a launch stating none 
 walks' trips its place, its parity, its roles' steps, its cluster's CTAs and its programs decide."""
 
 import functools
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -14,7 +15,7 @@ from test_emission import _ROW
 
 from dew.nn import programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, mosaic, mosaic_sm80, persistent, rings
+from dew.nn.kernels.templates import cost, emission, emitted, mosaic, mosaic_sm80, persistent, rings
 from dew.nn.kernels.templates.cost import Stated
 
 
@@ -24,9 +25,9 @@ def _row_kernel(body, dtype=jnp.float32, elements: int = 128):
     row = jax.ShapeDtypeStruct((elements,), dtype)
     launch = plgpu.kernel(body, out_type=row, num_threads=1, thread_name="wg",
                           scratch_types=[plgpu.SMEM((elements,), dtype), plgpu.Barrier()])
-    (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
-                 if equation.primitive.name in ("mpmd_map", "pallas_call")]
-    return kernel
+    # A warp_map is another mpmd_map nested inside the launch whose traffic is counted.
+    return next(equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
+                if equation.primitive in programs.NATIVE_KERNELS)
 
 
 def _read(source, staged, barrier, times: int = 1):
@@ -57,6 +58,69 @@ def _l2_bytes(body, dtype=jnp.float32, elements: int = 128, stated: int = 0) -> 
     """`_row_kernel`'s launch's L2 bytes (`launch_work`), `stated` its compulsory bytes."""
     kernel = _row_kernel(body, dtype, elements)
     return emission.launch_work(kernel, Stated(steps=0, bytes_accessed=stated)).l2_bytes
+
+
+@pytest.mark.parametrize(("stores_per_group", "implicit"), [(1, True), (2, False), (4, False)])
+def test_four_stores_pay_for_the_groups_they_commit(stores_per_group, implicit):
+    """Four disjoint chunks of one staged row, committed individually or in batches, with a single
+    drain after all four. Batching reduces flushes, not transfer commands, bytes, or waits."""
+    def body(row, out, staged, barrier):
+        del barrier
+        staged[...] = row[...]
+        plgpu.commit_smem()
+        for chunk in range(4):
+            part = pl.ds(32 * chunk, 32)
+            plgpu.copy_smem_to_gmem(staged.at[part], out.at[part], commit_group=implicit)
+            if not implicit and (chunk + 1) % stores_per_group == 0:
+                plgpu.commit_smem_to_gmem_group()
+        plgpu.wait_smem_to_gmem(0)
+
+    with generation.assumed("sm90"):
+        work = emission.launch_work(_row_kernel(body), Stated(steps=0))
+    # The shared-memory fence costs two instructions, followed by four transfers, one flush per
+    # committed group, then the wait_group and its role rendezvous.
+    assert work.control == 128 * (2 + 4 + 4 // stores_per_group + 2)
+
+
+@pytest.mark.parametrize(("mode", "coordinate_ops"), [(None, 5), (plgpu.OOBFillMode.PROMISE_IN_BOUNDS, 0)])
+def test_only_the_tensor_load_forms_opaque_coordinates(mode, coordinate_ops):
+    """With default zero-fill, loading the full contiguous row uses the tensor map; an in-bounds bulk
+    copy needs just the pointer and byte count. Both make their own arrival and wait on each turn."""
+    def body(row, out, staged, barrier):
+        for phase in range(2):
+            plgpu.copy_gmem_to_smem(row, staged, barrier, oob_mode=mode)
+            plgpu.barrier_wait(barrier, phase=phase)
+        out[...] = staged[...]
+
+    with generation.assumed("sm90"):
+        work = emission.launch_work(_row_kernel(body), Stated(steps=0))
+    assert work.control == 128 * 2 * (1 + 1 + coordinate_ops + 2)
+
+
+def test_a_user_predicate_does_not_branch_around_tensor_coordinate_setup():
+    """Both roles reach a predicated load, but only the producer transfers the row and arrives.
+    Branching around the load instead skips the coordinate workaround on the other role too."""
+    def work(*, branched):
+        def body(row, out, staged, ready):
+            producer = lax.axis_index("wg") == 0
+            if branched:
+                pl.when(producer)(lambda: plgpu.copy_gmem_to_smem(row, staged, ready))
+            else:
+                plgpu.copy_gmem_to_smem(row, staged, ready, predicate=producer)
+            plgpu.barrier_wait(ready)
+            pl.when(~producer)(lambda: out.__setitem__(..., staged[...]))
+
+        launch = plgpu.kernel(body, out_type=_ROW, num_threads=2, thread_name="wg",
+                              scratch_types=[plgpu.SMEM(_ROW.shape, _ROW.dtype), plgpu.Barrier()])
+        (kernel,) = [eq for eq in programs.equations(jax.make_jaxpr(launch)(_ROW).jaxpr)
+                     if eq.primitive in programs.NATIVE_KERNELS]
+        return emission.launch_work(kernel, Stated(steps=0))
+
+    with generation.assumed("sm90"):
+        marked, branched = work(branched=False), work(branched=True)
+    assert marked.control - branched.control == 5 * 128
+    assert marked.shared_bytes == branched.shared_bytes == 512
+    assert marked.chains == branched.chains
 
 
 def test_a_tiles_reads_count_where_the_launch_states_its_tiles_and_an_end_trips_source_hides_none():
@@ -469,6 +533,107 @@ def test_a_buffer_its_roles_read_is_reread_as_far_as_their_proven_steps_entail(t
     (kernel,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row, counted).jaxpr)
                  if equation.primitive.name in ("mpmd_map", "pallas_call")]
     assert emission.launch_work(kernel, Stated(steps=4)).l2_bytes == reread
+
+
+def test_a_split_between_two_data_dependent_walks_cannot_force_a_reread():
+    """The first role walks one nonreading step. The second reads one row n times, then walks
+    3-n nonreading steps. At n=1 the row is read exactly once, though the total trip count is four."""
+    row = jax.ShapeDtypeStruct((128,), jnp.float32)
+    counts = jax.ShapeDtypeStruct((4,), jnp.int32)
+
+    def body(source, sizes, out, staged, held, barrier, ready):
+        role = lax.axis_index("wg")
+        pl.when(role == 0)(lambda: plgpu.copy_gmem_to_smem(sizes, held, ready))
+        plgpu.barrier_wait(ready)
+        n = held[0]
+
+        def reading(i, carry):
+            mosaic.step_index(i)
+            pl.when(role == 1)(lambda: _read(source, staged, barrier))
+            return carry
+
+        def other(i, carry):
+            mosaic.step_index(i)
+            return carry
+
+        lax.fori_loop(0, lax.cond(role == 0, lambda: 1, lambda: n), reading, 0)
+        lax.fori_loop(0, lax.cond(role == 0, lambda: 0, lambda: 3 - n), other, 0)
+        pl.when(role == 1)(lambda: _stored(staged, out))
+
+    scratch = [plgpu.SMEM(row.shape, row.dtype), plgpu.SMEM(counts.shape, counts.dtype),
+               plgpu.Barrier(), plgpu.Barrier()]
+    launch = plgpu.kernel(body, out_type=row, num_threads=2, thread_name="wg", scratch_types=scratch)
+    (kernel,) = [eq for eq in programs.equations(jax.make_jaxpr(launch)(row, counts).jaxpr)
+                 if eq.primitive in programs.NATIVE_KERNELS]
+    assert emission.launch_work(kernel, Stated(steps=4)).l2_bytes == 0
+
+
+@pytest.mark.parametrize("programs_per_grid", [1, 2])
+@pytest.mark.parametrize("proofs", [((2, None, None, 0), (None, None, 1, 2)),
+                                    ((0, None, None, None), (None, None, 0, None))])
+def test_walked_reads_match_the_minimum_over_feasible_loop_counts(programs_per_grid, proofs):
+    """A known read need not have a known neighbouring loop. Enumerate all small allocations of
+    the remaining trips across two roles: unequal weights estimate issue, but only actual segment
+    totals constrain which loops must read. A total upper bound cannot force even one extra read."""
+    rates = ((3, 1, 2, 5), (2, 0, 4, 1))
+    walks = [tuple(cost.Work(device_reads=(rate,)) for rate in row) for row in rates]
+    roles = tuple(emitted.Role(cost.Work(), row, proven=known)
+                  for row, known in zip(walks, proofs, strict=True))
+    measured = emitted.Emitted(roles, segments=(0.25, 0.75))
+    unknown = [(r, i) for r, role in enumerate(proofs) for i, count in enumerate(role) if count is None]
+    by_segment, by_total = {}, {}
+    for allocation in itertools.product(range(4), repeat=len(unknown)):
+        if sum(allocation) > 3:
+            continue
+        counts = [[(count or 0) * programs_per_grid for count in role] for role in proofs]
+        for (r, i), count in zip(unknown, allocation, strict=True):
+            counts[r][i] = count
+        totals = tuple(sum(sum(row[i:i + 2]) for row in counts) for i in (0, 2))
+        reads = sum(sum(c * r for c, r in zip(row, rate, strict=True))
+                    for row, rate in zip(counts, rates, strict=True))
+        by_segment[totals] = min(reads, by_segment.get(totals, reads))
+        by_total[sum(totals)] = min(reads, by_total.get(sum(totals), reads))
+
+    for totals, least in by_segment.items():
+        stated = Stated(steps=sum(totals), segments=cost.SegmentSteps(totals))
+        assert measured.read(0, stated, programs_per_grid) == least
+    for steps, least in by_total.items():
+        assert measured.read(0, Stated(steps, segments=(0.25, 0.75)), programs_per_grid) == least
+    assert measured.read(0, Stated(max(by_total), bounded=True), programs_per_grid) == min(by_total.values())
+
+
+def test_merged_warps_and_branches_charge_only_reads_shared_by_their_possible_walks():
+    """A warp splits four trips between two loops that both read the same row. Its enclosing
+    warpgroup must read the row four times irrespective of the split. In a data-dependent branch
+    an arm with no reading loops instead makes the guaranteed repeated traffic zero."""
+    def split(row, out, staged, barrier, *, branched):
+        _read(row, staged, barrier)
+        count = staged[0].astype(jnp.int32)
+
+        def work(trips, *, reads):
+            def step(index, carry):
+                mosaic.step_index(index)
+                if reads:
+                    _read(row, staged, barrier)
+                return carry
+            lax.fori_loop(0, trips, step, 0)
+
+        def both():
+            work(count, reads=True)
+            work(4 - count, reads=not branched)
+
+        if branched:
+            work(jnp.int32(1), reads=False)
+            lax.cond(staged[1] > 0, both, lambda: work(4, reads=False))
+        else:
+            @plgpu.warp_map
+            def _(warp):
+                pl.when(warp == 0)(both)
+        _stored(staged, out)
+
+    for branched, steps, repeated_bytes in ((False, 4, 2048), (True, 5, 0)):
+        kernel = _row_kernel(functools.partial(split, branched=branched))
+        assert emission.launch_work(kernel, Stated(steps=steps)).l2_bytes == repeated_bytes
 
 
 def test_a_launch_stating_no_bytes_moves_its_blocked_buffers_whole_and_an_aliased_one_once():

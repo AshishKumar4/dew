@@ -1580,6 +1580,17 @@ def test_a_compile_only_gpu_mesh_lowers_for_cuda_unassumed():
     assert fixed.operations == 0, fixed
 
 
+def test_a_rocm_gfx_architecture_is_not_a_cuda_generation():
+    # PJRT uses compute_capability for gfx architecture too. Neither a marketing name nor
+    # the vendor-neutral GPU alias qualifies a CUDA resource model.
+    device = jax.sharding.AbstractDevice('gfx942', None, 'gpu', 'gfx942')
+    mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+        target = generation.device_target(device)
+        assert target.generation == generation.device_generation() == 'rocm'
+        assert generation.lowering_capability() is None and generation.family(target.generation) is None
+
+
 def test_a_devices_lowering_platform_is_one_rule_for_concrete_and_abstract_gpus():
     """The platform JAX lowers for on a GPU device, one rule (`programs.lowering_platform`) the count reads
     too (`generation.lowering_platform`): a client's ROCm, oneAPI or CUDA build's by its version, else `cuda`
@@ -1595,7 +1606,7 @@ def test_a_devices_lowering_platform_is_one_rule_for_concrete_and_abstract_gpus(
 
     def device(version: str, capability: str | None = None):
         return SimpleNamespace(platform="gpu", client=SimpleNamespace(platform_version=version),
-                               compute_capability=capability)
+                               device_kind="GPU", compute_capability=capability)
 
     assert programs.lowering_platform(device("rocm 6.4.1", "gfx942")) == "rocm"
     assert programs.lowering_platform(device("oneapi 2025.1")) == "oneapi"
@@ -2231,7 +2242,8 @@ def test_a_loop_carry_from_zeros_holds_the_layout_its_trips_yield():
     body = (loop.params["jaxpr"] if loop.primitive is lax.scan_p else loop.params["body_jaxpr"]).jaxpr
     *_, entered, entered_other = body.invars
     # Its trials' carries noted nowhere: the body's own at the carries its trips agree on.
-    assert laid[entered] == plgpu.Layout.WGMMA.to_mgpu() and laid.get(entered_other) is None
+    inside = laid.regions[id(loop)]
+    assert inside[entered] == plgpu.Layout.WGMMA.to_mgpu() and inside.get(entered_other) is None
 
 
 def test_a_scan_unrolled_whole_carries_each_trips_layouts_in_turn():
@@ -2254,6 +2266,59 @@ def test_a_scan_unrolled_whole_carries_each_trips_layouts_in_turn():
     laid = emission.layouts(traced)
     assert [laid.get(each) for each in traced.outvars] == [
         plgpu.Layout.WG_STRIDED((256,), vec_size=2).to_mgpu(), narrow.to_mgpu(), narrow.to_mgpu()]
+
+
+def _scan_requests(body, row, *inputs):
+    launch = plgpu.kernel(body, out_type=row, compiler_params=plgpu.CompilerParams(
+        lowering_semantics=plgpu.LoweringSemantics.Lane))
+    lowered_for(launch, inputs, "sm90")
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(*inputs)
+    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                 if "cost_estimate" in equation.params]
+    with generation.assumed("sm90"):
+        return emission.work_of(kernel).global_reductions
+
+
+def test_an_unrolled_scan_prices_each_atomic_add_in_its_own_layout():
+    """Two copies of one scan body add the same row, first at two words a lane and then one:
+    eight scalar warp stores a trip touch eight sectors each on the first trip, four on the second."""
+    row = jax.ShapeDtypeStruct((256,), jnp.float32)
+    wide = plgpu.Layout.WG_STRIDED(row.shape, vec_size=2)
+    narrow = plgpu.Layout.WG_STRIDED(row.shape, vec_size=1)
+
+    def body(x_ref, y_ref, o_ref):
+        following = plgpu.layout_cast(y_ref[...], narrow)
+
+        def add(value, _):
+            plgpu.atomic_add(o_ref, value)
+            return following, None
+
+        lax.scan(add, plgpu.layout_cast(x_ref[...], wide), None, length=2, unroll=True)
+
+    assert _scan_requests(body, row, row, row) == 64 + 32
+
+
+def test_two_calls_of_an_unrolled_scan_keep_their_operand_layouts():
+    """Each call adds a row and a splat. Swapping them preserves the row layout at the store;
+    neither parameter has a single layout across both calls."""
+    row = jax.ShapeDtypeStruct((256,), jnp.float32)
+    narrow = plgpu.Layout.WG_STRIDED(row.shape, vec_size=1)
+
+    @jax.jit
+    def added(ref, left, right):
+        def trip(value, _):
+            plgpu.atomic_add(ref, value + right)
+            return value, None
+
+        lax.scan(trip, left, None, length=2, unroll=True)
+
+    def body(x_ref, o_ref):
+        value = plgpu.layout_cast(x_ref[...], narrow)
+        ones = jnp.ones(row.shape, row.dtype)
+        added(o_ref, value, ones)
+        added(o_ref, ones, value)
+
+    assert _scan_requests(body, row, row) == 4 * 32
 
 
 @pytest.mark.parametrize(("start", "requests"), [(0, 64), (2, 72), (None, 72)])
@@ -2291,11 +2356,12 @@ def test_a_load_an_inlined_body_takes_holds_the_layout_its_arguments_state():
 
     launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 128), jnp.float32), grid=(1,),
                           grid_names=("programs",), compiler_params=plgpu.CompilerParams())
-    traced = jax.make_jaxpr(launch)(tile).jaxpr
-    loads = [equation.outvars[0] for equation in programs.equations(traced)
-             if equation.primitive.name == "get"]
-    laid = emission.layouts(traced)
-    assert loads and all(laid[each] == plgpu.Layout.WGMMA.to_mgpu() for each in loads)
+    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
+    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                 if "cost_estimate" in equation.params]
+    # WGMMA's lanes span eight sectors per scalar warp store; the bf16 load's default spans sixteen.
+    with generation.assumed("sm90"):
+        assert emission.work_of(kernel).global_reductions == 256 * 8
 
 
 def test_an_inlined_bodys_results_hold_the_layouts_its_return_types_state():

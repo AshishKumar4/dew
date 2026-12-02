@@ -31,7 +31,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._facts import Held
-from dew.algebra import cost, extract, fusion, rules, terms
+from dew.algebra import _bind, cost, extract, fusion, rules, terms
 from dew.algebra.extract import Linear
 from dew.nn.derivatives import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
 from dew.nn.kernels import generation
@@ -233,7 +233,7 @@ def _scope_for(accurate: bool, saturation: Saturation, kernels: bool) -> _Scope:
     from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS
     from dew._devices import deterministic_ops_requested
 
-    base = fusion.base_context()
+    base = fusion.choice_context()
     # Whether a reverse-only kernel may take a recognized call (`recognize._traced_taken`) is a kernel choice:
     # a body rewritten at the compile point or under forward-mode attention is no as-traced body's.
     kernels_key = (base[0], generation.backend(), generation.assumption(), KERNEL_CHOICES.value,
@@ -918,9 +918,11 @@ def graphed(region: terms.Region, graph: EGraph) -> tuple[terms.Term, list[terms
     term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along one axis, which
     literals are powers of two or one, the primitives a stable rule writes): its roots bundled and the roots,
     the facts saturated."""
-    roots = region.roots()
-    bundle = terms.Term.bundle(Vec[terms.Term](*roots))
-    stated(graph, region, bundle)
+    roots: list[terms.Term] = region.roots()
+    bound = stated(graph, region)
+    bound_roots = [bound[named] if (named := terms.key(root)) in bound else root for root in roots]
+    bundle = terms.Term.bundle(Vec[terms.Term](*bound_roots) if bound_roots else Vec[terms.Term].empty())
+    graph.register(bundle)
     graph.run(rules.FACTS.saturate())
     return bundle, roots
 
@@ -942,67 +944,76 @@ def dtype_parameter(region: terms.Region, index: int, primitive, params):
     return set_(rules.param_dtype(i64(index))).to(String(np.dtype(dtype).name))
 
 
-def stated(graph: EGraph, region: terms.Region, *registered) -> None:
-    """The facts `region`'s parameters and literals state, registered in `graph` (`graphed`'s) beside
-    `registered` in one call (egglog's every call its own program: 200 facts took 98 ms one at a time, 53 at
-    once): each term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along one
-    axis, which literals are powers of two or one, the primitives a stable rule writes, each term's number
-    bound (`rules.log2_bound`) and floor away from zero (`rules.log2_floor`, `rules.positive`), the conversion
-    back of each value of a narrow float (`rules.narrowed`), the program's reach (`rules.reach`), which a
-    reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
+def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, terms.Term]:
+    """The facts `region`'s parameters and literals state, registered in `graph` (`graphed`'s) after any
+    caller `registered` actions (so explicit caller declarations and first-wins facts take precedence before
+    region terms are bound, and region facts batch into one call: 200 facts took 98 ms one at a time, 53 at
+    once): each term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along
+    one axis, which literals are powers of two or one, the primitives a stable rule writes, each term's
+    number bound (`rules.log2_bound`) and floor away from zero (`rules.log2_floor`, `rules.positive`), the
+    conversion back of each value of a narrow float (`rules.narrowed`), the program's reach (`rules.reach`),
+    which a reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
     (`rules.least`), each extent's power of two (`rules.log2_of`) and each reduction's length's
-    (`rules.sum_length`)."""
-    facts: list = [*registered]
-    facts += [set_(rules.shape(term)).to(Vec[i64](*(i64(size) for size in extent)))
-              for term, extent in region.shapes]
+    (`rules.sum_length`). Returns a map from each bound term's key to its depth-0 let handle."""
+    if registered:
+        graph.register(*registered)
+    binder = _bind.Binder(graph)
+    bound = binder.bind
+    int_, text_, shape_vec = _bind.int_lit, _bind.str_lit, _bind.shape_vec
+    facts: list = []
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
+        parameter = int_(index)
         if primitive in arithmetic and params.get("out_dtype") is None:
-            facts.append(rules.plain(i64(index)))
+            facts.append(rules.plain(parameter))
         if (fact := dtype_parameter(region, index, primitive, params)) is not None:
             facts.append(fact)
         if primitive is jax.lax.broadcast_in_dim_p:
             rank, laid = len(params["shape"]), tuple(params["broadcast_dimensions"])
             missing = [axis for axis in range(rank) if axis not in laid]
             if len(missing) == 1 and laid == tuple(axis for axis in range(rank) if axis != missing[0]):
-                facts.append(rules.along(i64(index), i64(missing[0])))
-    facts += [set_(rules.stock(String(name))).to(i64(index)) for name, index in region.stock.items()]
-    facts += _products(region)
+                facts.append(rules.along(parameter, int_(missing[0])))
+    facts += [set_(rules.stock(text_(name))).to(int_(index)) for name, index in region.stock.items()]
+    facts += _products(region, bound)
     sizes = {size for _, extent in region.shapes for size in extent}
-    facts += [set_(rules.log2_of(i64(size))).to(i64(max(size - 1, 0).bit_length())) for size in sorted(sizes)]
-    facts += [rules.exact_roundtrip(narrow, original) for narrow, original in region.exact_roundtrips]
+    facts += [set_(rules.log2_of(int_(size))).to(int_(max(size - 1, 0).bit_length()))
+              for size in sorted(sizes)]
+    facts += [rules.exact_roundtrip(bound(narrow), bound(original))
+              for narrow, original in region.exact_roundtrips]
     widened = {np.dtype(narrow): f"convert_{np.dtype(narrow).name}" for narrow in terms.WIDENED}
     seen_terms: set[Hashable] = set()
-    for term, _ in region.shapes:
+    for term, extent in region.shapes:
         named = terms.key(term)
         if named in seen_terms:
             continue
         seen_terms.add(named)
-        bound = region.magnitudes.get(named)
+        handle = bound(term)
+        facts.append(set_(rules.shape(handle)).to(shape_vec(tuple(extent))))
+        magnitude = region.magnitudes.get(named)
         dtype = region.dtypes.get(named)
         cast = terms.args_of(term, terms.Term.convert) if dtype == jnp.float32 else None
         if cast is not None and region.dtypes.get(terms.key(cast[0])) in (jnp.int8, jnp.uint8):
-            facts.append(rules.int8_values(term))
-            bound = 8 if bound is None else min(8, bound)
-        if bound is not None:
-            facts += rules.made(term, i64(bound))
+            facts.append(rules.int8_values(handle))
+            magnitude = 8 if magnitude is None else min(8, magnitude)
+        if magnitude is not None:
+            facts += rules.made(handle, int_(magnitude))
         held = region.floors.get(named)
         if held is not None and held.floor is not None:
-            facts.append(set_(rules.log2_floor(term)).to(i64(held.floor)))
+            facts.append(set_(rules.log2_floor(handle)).to(int_(held.floor)))
             if held.positive:
-                facts.append(rules.positive(term))
+                facts.append(rules.positive(handle))
             if held.dyadic_scale:
-                facts.append(rules.dyadic_scale(term))
+                facts.append(rules.dyadic_scale(handle))
         if dtype is not None:
             if terms._extended_dtype(dtype) is None and dtype != jax.dtypes.float0:
-                facts.append(set_(rules.dtype(term)).to(String(np.dtype(dtype).name)))
+                facts.append(set_(rules.dtype(handle)).to(text_(np.dtype(dtype).name)))
             if (back := widened.get(dtype)) is not None:
-                facts.append(set_(rules.narrowed(term)).to(i64(region.stock[back])))
+                facts.append(set_(rules.narrowed(handle)).to(int_(region.stock[back])))
         if (summed := reduced(region, term)) is not None:
             power, counting = summed
-            facts.append(set_(rules.sum_length(term)).to(i64(power)))
+            facts.append(set_(rules.sum_length(handle)).to(int_(power)))
             if counting:
-                facts.append(rules.counting_sum(term))
+                facts.append(rules.counting_sum(handle))
     # holds where the program's values are: a new intermediate under the narrowest float's largest power of
     # two is finite wherever the program is. A bound over an unbounded operand would bound nothing: the
     # program's value may sit far below it while a new intermediate overflows (0.5 x + 0.5 y at 3e38
@@ -1011,12 +1022,13 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> None:
     if floats:
         # The largest power of two under the float's largest, exactly (float64's log2 rounds to 1024); the
         # least normal power of the narrowest float, its smallest normal's.
-        facts.append(set_(rules.reach()).to(i64(math.frexp(float(min(floats)))[1] - 1)))
+        facts.append(set_(rules.reach()).to(int_(math.frexp(float(min(floats)))[1] - 1)))
         narrowest = max((dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)),
                         key=lambda dtype: jnp.finfo(dtype).minexp)
-        facts.append(set_(rules.least()).to(i64(int(jnp.finfo(narrowest).minexp))))
+        facts.append(set_(rules.least()).to(int_(int(jnp.finfo(narrowest).minexp))))
     if facts:
         graph.register(*facts)
+    return binder.handles
 
 
 def reduced(region: terms.Region, term: terms.Term) -> tuple[int, bool] | None:
@@ -1057,18 +1069,20 @@ def counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int
             and 2 * length <= 2 ** min(limits.nmant + 1, limits.maxexp - 1))
 
 
-def _products(region: terms.Region) -> list:
+def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -> list:
     """The facts a region's products state, each of a mode whose rounding is stated
     (`terms.contraction_slack`): which compute in their operands' dtype (`rules.plain`: no
     accumulation wider than their operands they round back from), which of those are matrix products
     (`rules.matrix_product`), which values are matrices (`rules.matrix`), and the broadcasts of a vector to
     each matrix's extent along either axis (`rules.lifted`), their parameters added to the region's table."""
+    int_, shape_vec = _bind.int_lit, _bind.shape_vec
     facts: list = []
     for term, extent in region.shapes:
         if len(extent) == 2:
-            facts.append(rules.matrix(term))
+            facts.append(rules.matrix(bound(term)))
         if (args := terms.args_of(term, terms.Term.dot)) is None:
             continue
+        handle = bound(term)
         index = terms.integer(args[2])
         _, params = region.params[index]
         left, right = (region.dtypes.get(terms.key(operand)) for operand in args[:2])
@@ -1077,38 +1091,39 @@ def _products(region: terms.Region) -> list:
         slack = terms.product_slack(region, index)
         if slack is None:
             continue
-        facts.append(set_(rules.mode_power(i64(index))).to(i64(slack)))
+        parameter = int_(index)
+        facts.append(set_(rules.mode_power(parameter)).to(int_(slack)))
         # Its contracted length's power, the elements each output sums, and its mode's beside it
         # (`rules.contracted_length`): what a product a rule makes in its place, in its mode, adds to its
         # operands' bounds (a split-precision product's one power more, as its own traced bound takes).
         power, small = contracted(region, term) or (0, False)
-        facts.append(set_(rules.contracted_length(term)).to(i64(power + slack)))
+        facts.append(set_(rules.contracted_length(handle)).to(int_(power + slack)))
         wanted = params.get("preferred_element_type")
         operands = {left, right}
         # Plain only of one dtype: a product of two makes neither's (`terms.Product.made`), no plain one a
         # rule may move (base review 3232beb7c).
         if len(operands) == 1 and (wanted is None or operands == {jnp.dtype(wanted)}):
-            facts.append(rules.plain(i64(index)))
+            facts.append(rules.plain(parameter))
             if len(extent) == 2 and len(region.shape(args[0])) == len(region.shape(args[1])) == 2:
                 (left_axes, right_axes), batches = jax.tree.map(int, params["dimension_numbers"])
                 if left_axes == (1,) and right_axes in ((0,), (1,)) and batches == ((), ()):
-                    facts.append(set_(rules.matrix_product(i64(index))).to(i64(1 - right_axes[0])))
+                    facts.append(set_(rules.matrix_product(parameter)).to(int_(1 - right_axes[0])))
                     # Each |byte| < 256: K <= 256 keeps arbitrary integer partial sums below 2**24.
                     if (right_axes == (1,) and small and operands == {np.dtype(jnp.float32)}
                             and terms.key(term) in region.unplaced_full_fp32):
-                        facts.append(rules.exact_int8_product(term))
-    matrices = {extent for _, extent in region.shapes if len(extent) == 2}
+                        facts.append(rules.exact_int8_product(handle))
+    matrices = {tuple(extent) for _, extent in region.shapes if len(extent) == 2}
     for extent in sorted(matrices):
+        lifted_shape = shape_vec(extent)
         for axis in (0, 1):
             region.params.append((jax.lax.broadcast_in_dim_p, {
                 "shape": extent, "broadcast_dimensions": (axis,), "sharding": None}))
-            facts.append(set_(rules.lifted(Vec[i64](*(i64(size) for size in extent)), i64(axis))).to(
-                i64(len(region.params) - 1)))
+            facts.append(set_(rules.lifted(lifted_shape, int_(axis))).to(int_(len(region.params) - 1)))
     for index, value in enumerate(region.literals):
         # A typed key's literal (a key a selection or a layout moves) states no number.
         if terms.typed_key(value):
             continue
-        literal = terms.Term.literal(i64(index))
+        literal = bound(terms.Term.literal(int_(index)))
         # A finite positive real alone: an infinite scale keeps no order (a zero times it is NaN, where the
         # maximum taken first is finite), so an extremum takes it out of none (spec alignment, 8992).
         if (np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value > 0
@@ -1568,7 +1583,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels
         body_digest = terms.body_key(closed)
         if body_digest is None:
             return rewrite()
-        context_key = fusion.choice_context_of(scope.fusion_base) if kernels else None
+        context_key = fusion.choice_context(scope.fusion_base) if kernels else None
         struct_key = (body_digest, key, context_key, bool(_cleaned))
         hit = _cache.holding(_STRUCTURAL_CLOSED, struct_key, rewrite, STRUCTURAL_HELD)
         if hit.made is None:

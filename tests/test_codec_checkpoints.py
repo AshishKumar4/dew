@@ -227,12 +227,7 @@ def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_dec
     def draw(seed: int):
         return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
 
-    wide = ModelConfig.from_model(packed.model).with_dtype("float64").build()
-
-    def truth(tokens):
-        variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64) if jnp.issubdtype(
-            jnp.asarray(leaf).dtype, jnp.floating) else leaf, dense)
-        return wide.apply(variables, tokens)
+    truth = _decoded_truth(packed.model, dense)
 
     assert_as_exact(jax.jit(lambda tokens: packed.model.apply(packed.variables, tokens)),
                     jax.jit(lambda tokens: packed.model.apply(dense, tokens)), draw,
@@ -243,6 +238,142 @@ def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_dec
         parts = (stem, stem + "_scale", stem + "_scale_2")
         assert_same_stored_tensors({part: np.asarray(exported[part]) for part in parts},
                                    {part: stored[part] for part in parts})
+
+
+def _decoded_truth(model, dense):
+    """`model`'s float64 twin over the `dense` variables (a packed load's banks decoded), widened: the truth a
+    packed model and its decoded twin are judged against."""
+    wide = ModelConfig.from_model(model).with_dtype("float64").build()
+
+    def truth(tokens):
+        # Widened where the truth runs, under its float64.
+        variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64) if jnp.issubdtype(
+            jnp.asarray(leaf).dtype, jnp.floating) else leaf, dense)
+        return wide.apply(variables, tokens)
+
+    return truth
+
+
+EXPERTS = 4
+"""The routed experts of `_w4a16_qwen3_moe`'s one sparse layer."""
+
+
+def _w4a16_qwen3_moe(directory: Path) -> Path:
+    """A one-layer Qwen3-MoE whose routed experts ModelOpt stores as W4A16_NVFP4, one Linear a member
+    (`mlp.experts.<k>.<projection>.weight`): U8 pairs of drawn codes, drawn E4M3 block scales and a float32
+    global scale each member's own, every depth one NVFP4 stage (256); its router, attention, norms and
+    embedding bf16, the embedding its tied head."""
+    import ml_dtypes
+    from safetensors.numpy import save_file
+
+    width, inner, heads, kv, head = 256, 256, 4, 2, 64
+    rng = np.random.default_rng(0x11674)
+    bf16 = ml_dtypes.bfloat16
+
+    def dense(*shape):
+        return (rng.standard_normal(shape) * 0.05).astype(bf16)
+
+    layer = "model.layers.0."
+    tensors = {"model.embed_tokens.weight": dense(96, width), "model.norm.weight": np.ones(width, bf16),
+               layer + "input_layernorm.weight": np.ones(width, bf16),
+               layer + "post_attention_layernorm.weight": np.ones(width, bf16),
+               layer + "self_attn.q_norm.weight": np.ones(head, bf16),
+               layer + "self_attn.k_norm.weight": np.ones(head, bf16),
+               layer + "self_attn.q_proj.weight": dense(heads * head, width),
+               layer + "self_attn.k_proj.weight": dense(kv * head, width),
+               layer + "self_attn.v_proj.weight": dense(kv * head, width),
+               layer + "self_attn.o_proj.weight": dense(width, heads * head),
+               layer + "mlp.gate.weight": dense(EXPERTS, width)}
+    for expert in range(EXPERTS):
+        for name, (outputs, inputs) in zip(PACKED_MLP, ((inner, width), (inner, width), (width, inner)),
+                                           strict=True):
+            stem = f"{layer}mlp.experts.{expert}.{name}.weight"
+            tensors[stem] = rng.integers(0, 256, (outputs, inputs // 2)).astype(np.uint8)
+            tensors[stem + "_scale"] = rng.uniform(0.25, 4, (outputs, inputs // 16)).astype(
+                ml_dtypes.float8_e4m3fn)
+            tensors[stem + "_scale_2"] = np.asarray(rng.uniform(0.002, 0.02), np.float32)
+    config = {"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "hidden_size": width,
+              "intermediate_size": inner, "moe_intermediate_size": inner, "num_hidden_layers": 1,
+              "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": head, "hidden_act": "silu",
+              "vocab_size": 96, "max_position_embeddings": 64, "rms_norm_eps": 1e-6,
+              "tie_word_embeddings": True,
+              "attention_bias": False, "num_experts": EXPERTS, "num_local_experts": EXPERTS,
+              "num_experts_per_tok": 2, "decoder_sparse_step": 1, "mlp_only_layers": [],
+              "norm_topk_prob": True, "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+              "dtype": "bfloat16",
+              "quantization_config": {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4",
+                                      "producer": {"name": "modelopt", "version": "0.47.0"}}}
+    directory.mkdir(parents=True)
+    (directory / "config.json").write_text(json.dumps(config))
+    save_file(tensors, str(directory / "model.safetensors"), metadata={"format": "pt"})
+    return directory
+
+
+@attending("reference")
+def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tensor_scale(tmp_path):
+    """A ModelOpt source's W4A16_NVFP4 routed experts, one Linear a member each under its own tensor scale,
+    loaded packed (`packed_weights`, row 11674): each projection's members stacked in their experts' order
+    into one bank `[experts, in, out]` in the `QUANTIZATION` collection, no parameter beside it, its tensor
+    scale `[experts]` each member's own (the gate's and the up projection's of one expert apart), its values
+    exactly the ones each member's codes, block scales and tensor scale state (decoded, bitwise, against the
+    stored tensors read here); the packed model's logits on par with the same model over those values
+    decoded (check 1 in bf16, the truth the decoded model in float64); a load without its values holding the
+    tree a load of them holds; and its export each member's own bytes."""
+    from flax.traverse_util import flatten_dict
+    from reference_error import assert_as_exact
+
+    from dew.nn.kernels.formats import NvFp4
+    from dew.quantization import QUANTIZATION, decoded_packed
+
+    source = _w4a16_qwen3_moe(tmp_path / "source")
+    packed, shaped = (Pretrained.load(source, dtype="bfloat16", packed_weights=True, weights=read)
+                      for read in (True, False))
+    banks = {path: bank for path, bank in flatten_dict(
+        dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()
+        if isinstance(bank, NvFp4)}
+    assert sorted(path[-2] for path in banks) == sorted(PACKED_MLP)
+    assert not set(banks) & set(flatten_dict(dict(packed.variables["params"])))
+    assert jax.tree.structure(shaped.variables) == jax.tree.structure(packed.variables)
+    for held, shape in zip(jax.tree.leaves(packed.variables), jax.tree.leaves(shaped.variables), strict=True):
+        assert (np.shape(held), np.dtype(held.dtype)) == (tuple(shape.shape), np.dtype(shape.dtype))
+    stored = {name: np.asarray(value) for name, value in read_weights(source).items()}
+    held = flatten_dict(dict(decoded_packed(packed.variables)["params"]))
+    for path, bank in banks.items():
+        stems = [f"model.layers.0.mlp.experts.{expert}.{path[-2]}.weight" for expert in range(EXPERTS)]
+        np.testing.assert_array_equal(np.asarray(bank.scale), [stored[stem + "_scale_2"] for stem in stems])
+        expected = []
+        for stem in stems:
+            codes = stored[stem]
+            values = E2M1_VALUES[np.stack([codes & 15, codes >> 4], axis=-1).reshape(codes.shape[0], -1)]
+            scales = np.repeat(stored[stem + "_scale"].astype(np.float32), 16, axis=-1)
+            expected.append((values * scales * stored[stem + "_scale_2"]).T)
+        np.testing.assert_array_equal(np.asarray(held[path], np.float32).view(np.uint32),
+                                      np.stack(expected).view(np.uint32), err_msg="/".join(path))
+    # Each expert's gate and up projections under tensor scales of their own.
+    gate, up = (next(bank.scale for path, bank in banks.items() if path[-2] == name)
+                for name in ("gate_proj", "up_proj"))
+    assert not np.any(np.asarray(gate) == np.asarray(up))
+
+    def draw(seed: int):
+        return (jax.random.randint(jax.random.key(seed), (2, 8), 0, 96),)
+
+    dense = decoded_packed(packed.variables)
+    truth = _decoded_truth(packed.model, dense)
+
+    assert_as_exact(jax.jit(lambda tokens: packed.model.apply(packed.variables, tokens)),
+                    jax.jit(lambda tokens: packed.model.apply(dense, tokens)), draw,
+                    "a ModelOpt W4A16 mixture of experts served packed", seeds=EXPERT_SEEDS, truth_fn=truth)
+    exported = packed.export()
+    for expert in range(EXPERTS):
+        for name in PACKED_MLP:
+            stem = f"model.layers.0.mlp.experts.{expert}.{name}.weight"
+            parts = (stem, stem + "_scale", stem + "_scale_2")
+            assert_same_stored_tensors({part: np.asarray(exported[part]) for part in parts},
+                                       {part: stored[part] for part in parts})
+
+
+EXPERT_SEEDS = 8
+"""The draws check 1 declares for the packed mixture's logits (`seeds_for`'s, sized on armada)."""
 
 
 @attending("reference")

@@ -244,10 +244,34 @@ def _read_in_fp32(out_dtype) -> None:
 def _activated(acc: jax.Array, sides: tuple, activation, out_dtype) -> tuple[jax.Array, jax.Array]:
     """A quantizing epilogue's product rounded to `out_dtype`, and its next product's rows in fp32:
     `activation` of the side tiles and the rounded product, rounded to `out_dtype` again (the rounded product
-    itself where none), as a separate pass forms them from the stored products."""
+    itself where none), as a separate pass forms them from the stored products, its traced arithmetic rounded
+    step by step (`_rounding_as_traced`)."""
     rounded = acc.astype(out_dtype)
-    next_rows = rounded if activation is None else activation(*sides, rounded).astype(out_dtype)
+    if activation is None:
+        return rounded, rounded.astype(jnp.float32)
+    with _rounding_as_traced():
+        next_rows = activation(*sides, rounded).astype(out_dtype)
     return rounded, next_rows.astype(jnp.float32)
+
+
+def _rounding_as_traced():
+    """In a compiled GPU epilogue, a block whose traced float adds, subtracts and multiplies each round on
+    their own, as the traced program rounds them: the no-contract mark
+    (`jax.extend.backend.no_contract_attribute`, `set_xla_metadata`, a jitted call's key holding it), under
+    which Mosaic GPU lowers them without its `contract` flag, so neither LLVM nor ptxas fuses a product into
+    the add that reads it. Its arithmetic otherwise contracts, and gelu's `x + 0.044715 * x ** 3` ran as one
+    `fma.rn.bf16x2`, a rounding fewer: an NVFP4 chain's codes left the projections apart's (row 15029: c23's
+    28 codes, on an emulated B200). A power's own multiplies (`square`, `integer_pow`) are Mosaic's lowering
+    of it, unmarked, its parenthesization its own past a cube; the add reading it rounds on its own all the
+    same. Interpreted, or out of a kernel, nothing marked. The epilogue's forward alone, which no derivative
+    reads (a chain's is declared, `projections._recipe_chain`)."""
+    from jax.experimental.xla_metadata import set_xla_metadata
+    from jax.extend.backend import no_contract_attribute
+
+    name = no_contract_attribute()
+    if launches.interpreting() is not False or name is None:
+        return contextlib.nullcontext()
+    return set_xla_metadata(**{name: True})
 
 
 class Form(NamedTuple):

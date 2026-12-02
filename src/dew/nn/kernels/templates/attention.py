@@ -73,11 +73,8 @@ BLOCK = WARPS * ROWS
 
 
 def on_gpu() -> bool:
-    """Whether calls are chosen for a GPU of sm80 or later, where the GPU mainloops run (`bf16_dot_runs`):
-    the target's backend (`generation.backend`), which an assumed GPU answers for, so a step a Trainer or an
-    AOT lowering traces under `generation.assumed` compiles the mainloop the GPU runs, not the host's (audit
-    K5: the host's placement, `gpu_placed`, sent such a step to the plain-JAX mainloop)."""
-    return generation.backend() == 'gpu' and generation.bf16_dot_runs()
+    """Whether the template can use its NVIDIA mainloops on the assumed or placed lowering target."""
+    return generation.cuda_at_least(8, 0)
 
 
 DROPS_NOT = ("the template's GPU mainloops draw probability dropout over 16-bit operands alone (the Mosaic "
@@ -1572,11 +1569,11 @@ def _scaled_mean(logits: jax.Array, value: jax.Array, m0: jax.Array, total0: jax
     and mass `total0`, `[B, H, Q]`, and its sums `acc0`, `[B, H, Q, Dv]`, a valueless state's zero), `[B, H,
     Q, Dv]`, as the reference forms it (`valued`): each key's mass at the row's maximum, held out of the graph
     (`m`'s, any shift's derivative cancels), weighing the values narrowed to their dtype, the narrowing a
-    stop-gradient operand of its own and the weights' cotangent from them rounded there (`Form. narrowed`, as
-    JAX's transpose of the narrowing rounds it); their total unnarrowed beside the state's mass. One quotient
-    formed apart from its binades (`scaled_contraction`, its divisor its own sum of its operands): every order
-    is that quotient again, so a cotangent's part through the values and through the total (each 2^130 at
-    values near the format's largest) cancel within one sum; zero over a total of none."""
+    stop-gradient operand of its own. Unlike a convex mean of finished states, the numerator includes
+    signed values and raw carried sums. Only the weights' pull through those values rounds at their dtype
+    (`Form.narrowed`); the pull through the mass does not. Keep the value contraction factored across
+    keys and channels in its transpose: broadcasting one ratio domain over both would form [B,H,Q,K,D].
+    An unrounded pull's terms cancel before landing even if each would overflow on its own."""
     batch, heads, queries, keys = logits.shape
     kv_heads, width = value.shape[2], value.shape[3]
     wide = at_least_fp32(value.dtype)
@@ -1746,7 +1743,7 @@ def head_width(width: int) -> int:
     return power_of_two(width) if width <= WIDEST_POWER else whole(width, 64)
 
 
-def _padded(param: Side, queries: int, keys: int, value_width: int, *, widened: bool = True) -> jax.Array:
+def padded_side(param: Side, queries: int, keys: int, value_width: int, *, widened: bool = True) -> jax.Array:
     """A hook parameter at the padded call's shape, in fp32 as the kernels compute a score hook (its gradient
     returns in its own dtype, `kept_value`), in its own where not `widened` (a prologue's, which takes it as
     the reference gives it, `prologued`; an output hook's, which `attention_algebra.finish` widens as it
@@ -1818,13 +1815,14 @@ class PaddedCall:
 
 def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
                 block: int, table: jax.Array | None = None, *, query_block: int | None = None,
-                by_position: bool = False, widths: Callable[[int], int] = power_of_two) -> PaddedCall:
+                by_position: bool = False, widths: Callable[[int], int] = power_of_two,
+                pad_score: Callable = padded_side) -> PaddedCall:
     """The operands shared by a mainloop's launches. Keys and values fill whole `block`s; queries fill
-    `query_block`s where given and the same blocks as the keys otherwise. Head widths round up under
-    `widths` (a TMA family's `head_width`), the spans an interval a query unless the caller's programs
-    read them `by_position` (`KeySpans.per_span`). A paged call's (`table`, its page table) `key` and
-    `value` are its pools `[KV, P, page, D]`, flattened, padded in their widths alone: its keys are its
-    table's slots, whole blocks where its page is."""
+    `query_block`s where given and the same blocks as the keys otherwise; score sides by `pad_score` (a
+    backend's layout). Head widths round up under `widths` (a TMA family's `head_width`), the spans an
+    interval a query unless the caller's programs read them `by_position` (`KeySpans.per_span`). A paged
+    call's (`table`, its page table) `key` and `value` are its pools `[KV, P, page, D]`, flattened, padded
+    in their widths alone: its keys are its table's slots, whole blocks where its page is."""
     queries, width = query.shape[1], query.shape[3]
     page = None if table is None else key.shape[2]
     keys, value_width = (key.shape[1] if table is None else table.shape[1] * key.shape[2]), value.shape[-1]
@@ -1862,11 +1860,11 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                   else (pad_rows(spans.start, padded_q), pad_rows(spans.end, padded_q)))
     return PaddedCall(pad(query, padded_q, padded_d), padded_key, padded_value, start, end,
                    pad_ids(spans.query_ids, padded_q), pad_ids(spans.key_ids, padded_k),
-                   tuple(_padded(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
-                   tuple(_padded(param, padded_q, padded_k, padded_dv, widened=False)
+                   tuple(pad_score(param, padded_q, padded_k, padded_dv) for param in hooks.score.sides),
+                   tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),
                    queries, keys, table, page, spans.per_span,
-                   tuple(_padded(param, padded_q, padded_k, padded_d, widened=False)
+                   tuple(padded_side(param, padded_q, padded_k, padded_d, widened=False)
                          for param in hooks.query.sides))
 
 
@@ -1996,13 +1994,13 @@ def launch_cotangent(dout: jax.Array, dtype: DTypeLike, hooks: Hooks, totals: ja
     return jnp.where(jnp.swapaxes(totals, 1, 2)[..., None] > 0, dout, jnp.zeros((), dout.dtype))
 
 
-def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-                     dout: jax.Array, residuals: tuple[jax.Array, jax.Array, jax.Array, Split], *, block: int,
+def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: PaddedCall, hooks: Hooks,
+                     dout: jax.Array, residuals: tuple[jax.Array, jax.Array, jax.Array, Split], *,
                      scale: float | None) -> tuple[tuple, dict, tuple]:
     """The arrays and parameters `gradients` hands a mainloop's backward launch for this call (padded to
     whole `block`s), `dout` the launch's cotangent (`launch_cotangent`), and what it finishes the gradients
-    from (the padded call, the initial state's terms and the cotangent `[B, H, Q, Dv]` fp32): a launch's own
-    fitting reads them before any launch runs (`attention_triton.backward_unfitted`)."""
+    from (the initial state's terms and cotangent `[B, H, Q, Dv]` fp32): a launch's own fitting reads
+    them before any launch runs (`attention_triton.backward_unfitted`)."""
     batch, queries, heads, width = query.shape
     group, value_width = heads // key.shape[2], value.shape[-1]
     # The logits taken as the forward took them (`prescale`): every launch recomputes them from the query
@@ -2022,7 +2020,6 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, spans: 
         over = jnp.where(total0 > 0, 1.0 / jnp.where(total0 > 0, total0, 1.0), 0.0)
         mean0 = state.acc.astype(jnp.float32) * over[..., None]
         starts = state.m.astype(jnp.float32), total0, jnp.sum(mean0 * cotangent, axis=-1)
-    call = padded_call(query, key, value, spans, hooks, block)
     padded_dout = jnp.pad(dout, ((0, 0), (0, call.query.shape[1] - queries), (0, 0),
                                  (0, call.value.shape[-1] - value_width)))
     operands = (call.query, call.key, call.value, padded_dout)
@@ -2045,7 +2042,7 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, spans: 
               others, own, others_total, call.rows(totals.astype(jnp.float32)), *rows)
     params = {"score_mod": hooks.score.fn, "score_kinds": kinds, "score_dtypes": dtypes, "scale": scale,
               "prescale": power}
-    return arrays, params, (call, starts, cotangent)
+    return arrays, params, (starts, cotangent)
 
 
 def value_shift(dout: jax.Array, value: jax.Array, hooks: Hooks) -> jax.Array:
@@ -2236,10 +2233,37 @@ def _initial_gradients(state: Initial, starts: tuple[jax.Array, jax.Array, jax.A
         acc=((cotangent * inverse[..., None]) * factor[..., None]).astype(state.acc.dtype))
 
 
+def _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare):
+    """Prepare backward operands once. Both the query-only and full result restore the same
+    per-head powers, query scale, dtype and unpadded boundaries."""
+    walked_initial(hooks.initial)
+    if hooks.output.fn is not None:
+        raise ValueError("the backward takes the output before the output hook (`backward`'s docstring)")
+    dout = launch_cotangent(dout, query.dtype, hooks, residuals[1])
+    shift, value, residuals, hooks = beneath_shift(dout, value, residuals, hooks)
+    call = prepare(query, key, value, spans, hooks, block)
+    arrays, params, (starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout,
+                                                           residuals, scale=scale)
+    return launch(*arrays, **params), shift, hooks, call, params["score_kinds"], starts, cotangent
+
+
+def _restored_qk(grad, shift):
+    heads = shift if grad.shape[2] == shift.shape[1] else shift[:, ::shift.shape[1] // grad.shape[2]]
+    return shifted(grad, heads[:, None, :, None])
+
+
+def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare):
+    out, shift, *_ = _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals,
+                                        block=block, scale=scale, prepare=prepare)
+    return _restored_qk(out[0], shift)[:, :query.shape[1], :, :query.shape[-1]].astype(query.dtype)
+
+
+
 @overload
 def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
               hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
-              scale: float | None = None, rounded: bool = True, certify: Literal[False] = False) -> Gradients:
+              scale: float | None = None, rounded: bool = True, prepare: Callable = padded_call,
+              certify: Literal[False] = False) -> Gradients:
     ...
 
 
@@ -2247,7 +2271,7 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
 def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
               hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
               scale: float | None = None, rounded: bool = True,
-              certify: Literal[True]) -> tuple[Gradients, BackwardRows]:
+              prepare: Callable = padded_call, certify: Literal[True]) -> tuple[Gradients, BackwardRows]:
     ...
 
 
@@ -2255,7 +2279,8 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
               hooks: Hooks | None, dout: jax.Array,
               residuals: tuple[jax.Array, jax.Array, jax.Array, Split], *, block: int,
               scale: float | None = None, rounded: bool = True,
-              certify: bool = False) -> Gradients | tuple[Gradients, BackwardRows]:
+              prepare: Callable = padded_call, certify: bool = False
+              ) -> Gradients | tuple[Gradients, BackwardRows]:
     """The template's backward of its forward under the output's cotangent `dout` `[B, Q, H, Dv]`, from the
     forward's `residuals` (each query's maximum and denominator `[B, H, Q]`, its anchor key, the first holding
     the keys' maximum, `[B, H, Q]` int32, and its split sums, `Split`), through a mainloop's `launch` (the
@@ -2281,31 +2306,15 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     launch returns last the D `split_delta` took, and the gradients come with the rows of D the launches
     took (`BackwardRows`)."""
     hooks = Hooks() if hooks is None else hooks
-    walked_initial(hooks.initial)
-    if hooks.output.fn is not None:
-        raise ValueError("the backward takes the output before the output hook (`backward`'s docstring)")
-    # Each gradient linear in the values (dQ, dK, the hooks' and the state's maximum and denominator)
-    # restored last by the power of two they were taken beneath (`beneath_shift`), from the launch's own
-    # cotangent (`launch_cotangent`); dV and the state's sums' read none.
-    dout = launch_cotangent(dout, query.dtype, hooks, residuals[1])
-    shift, value, residuals, hooks = beneath_shift(dout, value, residuals, hooks)
-
-    def restored(grad: jax.Array) -> jax.Array:
-        # dQ's or dK's, its batch rows on axis 0 and its query or key heads on axis 2.
-        heads = shift if grad.shape[2] == shift.shape[1] else shift[:, ::shift.shape[1] // grad.shape[2]]
-        return shifted(grad, heads[:, None, :, None])
-
+    outputs, shift, hooks, call, kinds, starts, cotangent = _launched_gradients(
+        launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare)
+    state = hooks.initial
     batch, queries, heads, width = query.shape
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     group = heads // kv_heads
-    arrays, params, (call, starts, cotangent) = launch_arguments(query, key, value, spans, hooks, dout,
-                                                                 residuals, block=block, scale=scale)
-    state = hooks.initial
-    kinds = params["score_kinds"]
-    outputs = launch(*arrays, **params)
     # A certify form's launch returns last the D `split_delta` took (`BackwardRows.prior`).
     outputs, prior = (outputs[:-1], outputs[-1]) if certify else (outputs, None)
-    dq, softmax = restored(outputs[0]), outputs[1:7]
+    dq, softmax = _restored_qk(outputs[0], shift), outputs[1:7]
     grads_out = list(outputs[8:])
     dq_grads = [grads_out.pop(0) for kind in kinds if kind in DQ_GRADS]
     dk, dv, *key_grads = grads_out
@@ -2321,7 +2330,7 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
         # returns them summed.
         dk = dk.reshape(batch, padded_k, kv_heads, group, padded_d).sum(axis=3)
         dv = dv.reshape(batch, padded_k, kv_heads, group, padded_dv).sum(axis=3)
-    dk = restored(dk)
+    dk = _restored_qk(dk, shift)
     grads = []
     for param in hooks.score.sides:
         match kind_of(param):

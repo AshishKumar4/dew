@@ -17,10 +17,11 @@ nothing else reads them (q, k and v projections of one normalized row each repla
 then goes unread). A
 region is substituted where its launch is the template's, its selector's choice (`grouped_matmul.DECLARED`,
 or a call's, `generation.chosen`), and where it has an epilogue, where the template takes it and its price
-says fused wins (`_takes`): its equations replaced by one nested program of `fused_gemm.fused` over the
-region as the program wrote it, its product the template's (`_product`: `fused_gemm.product` at the dot's
-own precision and result dtype, so the fused region computes what the region did; a kernel gradient's
-`gemm.gemm_t`, its consumers after it in XLA), written where its first reader stood (`_spliced`). Every
+says fused wins (`_takes`): its equations replaced by one nested program of its replay (`_replayed`, written
+where its first reader stood, `_spliced`). Only regions with a prologue or epilogue to fuse go through
+`fused_gemm.fused`, with their product lowered as `fused_gemm.product`; bare products (`gemm.gemm`) and
+kernel gradients (`gemm.gemm_t`, with any consumers after them in XLA) call their replay directly (`_fusing`)
+and skip `fused_gemm.fused`. Every
 other region, and every body with none, is kept as traced: the body itself, so an unchanged body keeps its
 identity (`program._within`'s). A region's decision is held by its structure
 and the context it was weighed in (`_decided`), so every layer of a stack, and every retrace, weighs it once.
@@ -33,8 +34,8 @@ A region's written program is Dew's call traced over the region's inputs' types 
 step's own trace does not hold (the template's launch, Dew's attention or norm), which only a trace of that
 call makes. It is traced once a process for the region's identity (`Written.key`: its structure, the values
 of the constants its call reads, and which call writes it) in the context a kernel is chosen in
-(`choice_context`: the derivation's context and `options.held_context`), and written
-into every later lowering of a program holding it: a step's
+(`choice_context`: the derivation's context and `options.trace_context`, with per-launch refusals
+validated through `_cache.holding`), and written
 relowerings, its planner's candidates and every layer of a stack share one trace, which reports its kernels'
 routes and launches where each program is written as it did when it traced.
 """
@@ -81,12 +82,15 @@ class Region(NamedTuple):
     order: its prologue's equations nothing outside it reads, the product, its consumers), those of its
     prologue (`prologue`, each replayed in the region, the ones something else reads kept in the program
     too), the values they read from before them (`inputs`), the values read after them (`outputs`), and
-    the place of the first equation after them that reads one (where the fused region is written)."""
+    the place of the first equation after them that reads one (where the fused region is written), together
+    with the product equation's place (`product`) and template form (`form`)."""
 
     places: tuple[int, ...]
     inputs: tuple[jcore.Var, ...]
     outputs: tuple[jcore.Var, ...]
     at: int
+    product: int
+    form: Form
     prologue: tuple[int, ...] = ()
 
     @property
@@ -103,7 +107,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     from dew.nn.kernels import fused_gemm
 
     index = Index(jaxpr)
-    base = base_context() if _base is None else _base
+    base = choice_context(_base)
     front = _front(index, base)
     held = {place for region in front for place in region.places}
     identities = {}
@@ -118,7 +122,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     if not products and not written:
         return jaxpr
     written += [Written(region.places, region.inputs, region.outputs, region.at,
-                        _fusing(_replayed(jaxpr, region, fused_gemm), fused_gemm),
+                        _fusing(jaxpr, region, fused_gemm),
                         ("product", identities[region])) for region in products]
     return _spliced(jaxpr, written, _base=base)
 
@@ -127,7 +131,7 @@ def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
              ) -> tuple[tuple[Region, ...], list[Written]]:
     """The products `fused_program` weighs, and the attention/recurrence calls that claim the others.
     Layer planning uses the same claims for its report rather than recognizing those calls twice."""
-    front = _front(index, base_context() if _base is None else _base)
+    front = _front(index, choice_context(_base))
     return tuple(_outside(index, {place for region in front for place in region.places})), front
 
 
@@ -181,18 +185,20 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
     the template's or undecided (`RegionDecision.launched`: an epilogue keys no launch's cell). Each where the
     region has the stage it drops."""
     jaxpr = index.jaxpr
-    (product,) = (place for place in region.places if product_form(jaxpr.eqns[place]) is not None)
+    product = region.product
     fewer = []
     if region.prologue and decision.launchable:
         places = tuple(place for place in region.places if place not in region.prologue)
-        fewer.append(Region(places, region_inputs(jaxpr, places), region.outputs, region.at))
+        fewer.append(Region(places, region_inputs(jaxpr, places), region.outputs, region.at, product,
+                            region.form))
     if decision.launched and any(place > product for place in region.places):
         made = tuple(jaxpr.eqns[product].outvars)
         # The prologue's equations it replaces read again: one a consumer it leaves reads stays.
         computed = {*region.prologue, product}
         places = tuple(sorted({*_alone(index, region.prologue, computed), product}))
         first = min(place for var in made for place in index.readers[var])
-        fewer.append(Region(places, region_inputs(jaxpr, sorted(computed)), made, first, region.prologue))
+        fewer.append(Region(places, region_inputs(jaxpr, sorted(computed)), made, first, product, region.form,
+                            region.prologue))
     return fewer
 
 
@@ -203,9 +209,18 @@ def region_inputs(jaxpr: jcore.Jaxpr, places: Sequence[int]) -> tuple[jcore.Var,
                                if isinstance(var, jcore.Var) and var not in made))
 
 
-def _fusing(replay: Callable, fused_gemm) -> Callable:
-    """A product region's call: `fused_gemm.fused` over the region as the program wrote it (`_replayed`)."""
-    return lambda *inputs: fused_gemm.fused(replay, *inputs)
+def _is_direct(region: Region) -> bool:
+    """Whether `region` needs no `pallas.fuser.fuse` pass: a bare product (one equation and no prologue,
+    which lowers straight to `gemm.gemm`) or a kernel gradient (`Form.transpose_lhs`, which calls
+    `gemm.gemm_t` directly and runs any consumers in XLA)."""
+    return (len(region.places) == 1 and not region.prologue) or region.form.transpose_lhs
+
+
+def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm) -> Callable:
+    """A product region's call: `_replayed` directly where it needs no fuser pass (`_is_direct`), else
+    `fused_gemm.fused` over the region as the program wrote it (`_replayed`)."""
+    replay = _replayed(jaxpr, region, fused_gemm)
+    return replay if _is_direct(region) else (lambda *inputs: fused_gemm.fused(replay, *inputs))
 
 
 class _Graph(NamedTuple):
@@ -461,15 +476,14 @@ def _captured(index: Index, scanned: Sequence[int], members: set[int], claimed: 
     return found
 
 
-def _prologue(index: Index, start: int, claimed: set[int]) -> tuple[int, ...]:
+def _prologue(index: Index, start: int, claimed: set[int], form: Form) -> tuple[int, ...]:
     """The product's entrywise producers, including a marked gated activation, before the first
     equation of another shape or kind or one another region holds (claimed); include their captured
     layout equations when nothing else reads them (a row statistic broadcast over the depth, a scale over
     the rows). A product whose left operand is not its rows (Xᵀ @ dY) has no prologue."""
     jaxpr, producer = index.jaxpr, index.producer
-    equation = jaxpr.eqns[start]
-    form, lhs = product_form(equation), equation.invars[0]
-    if form is None or form.transpose_lhs or not isinstance(lhs, jcore.Var):
+    lhs = jaxpr.eqns[start].invars[0]
+    if form.transpose_lhs or not isinstance(lhs, jcore.Var):
         return ()
     shape, members, frontier = _shape(lhs), set(), [lhs]
     while frontier:
@@ -504,16 +518,18 @@ def fewer(index: Index, region: Region) -> tuple[Region, ...]:
 
 
 def analyzed(index: Index, region: Region):
-    """`region` of `index`'s body as `fused_program` weighs it (`_takes`): `fused_gemm.analysis` of the region
-    replayed (`_replayed`) over its inputs' shapes, its routes and both prices (`fused_gemm.Analysis`), a
-    region of a program staged under x64 (the CPU arithmetic's float64 sums) analyzed under it, its 64-bit
-    values as it states them."""
+    """`region` of `index`'s body as `fused_program` weighs it (`_takes`): `fused_gemm.analysis` of the
+    region replayed (`_replayed`, lowering bare products and kernel gradients directly so shared discovery
+    observes their unbuilt direct call without running the fuser) over its inputs' shapes, its routes and
+    both prices (`fused_gemm.Analysis`); a region of a program staged under x64 (the CPU arithmetic's
+    float64 sums) analyzed under it, its 64-bit values as it states them."""
     from dew.nn.kernels import fused_gemm
 
     inputs = _shapes(region.inputs)
     wide = any(shape.dtype.itemsize == 8 for shape in (*inputs, *_shapes(region.outputs)))
+    replay = _replayed(index.jaxpr, region, fused_gemm)
     with jax.enable_x64(new_val=wide):
-        return fused_gemm.analysis(_replayed(index.jaxpr, region, fused_gemm), *inputs)
+        return fused_gemm.analysis(replay, *inputs)
 
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None
@@ -522,7 +538,7 @@ def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | 
     context, lasting across processes where its key and fact reads are portable (`fusion_prices`).
     Its variants are weighed by the same rule, without copying the selection policy."""
     identity = index.structure(region.inputs, region.replayed, region.outputs)
-    context = choice_context_of(_base)
+    context = choice_context(_base)
     prologue = tuple(place in region.prologue for place in region.replayed)
 
     def weighed() -> RegionDecision:
@@ -542,7 +558,7 @@ def taken(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | No
     a written region: `fused_program` sets aside first a region an attention or recurrence region
     `recognize` writes holds an equation of (`regions`), and writes no selected region whose call's traced
     types differ from the program's (`_traced`, `_unwritten`)."""
-    base = base_context() if _base is None else _base
+    base = choice_context(_base)
     return _taken(index, region, lambda found: decided(index, found, _base=base))
 
 
@@ -557,9 +573,9 @@ def _regions(index: Index) -> list[Region]:
     found: list[Region] = []
     claimed: set[int] = set()
     for start, equation in enumerate(jaxpr.eqns):
-        if product_form(equation) is None or start in claimed:
+        if (form := product_form(equation)) is None or start in claimed:
             continue
-        prologue = _prologue(index, start, claimed)
+        prologue = _prologue(index, start, claimed, form)
         shape = _shape(equation.outvars[0])
         places, made, at = [start], set(equation.outvars), len(jaxpr.eqns)
         for place in range(start + 1, len(jaxpr.eqns)):
@@ -591,7 +607,7 @@ def _regions(index: Index) -> list[Region]:
         alone = _alone(index, prologue, computed)
         if outputs:
             replaced = tuple(sorted({*places, *alone}))
-            found.append(Region(replaced, inputs, outputs, min(at, places[-1] + 1), prologue))
+            found.append(Region(replaced, inputs, outputs, min(at, places[-1] + 1), start, form, prologue))
             claimed.update(replaced)
     return found
 
@@ -615,7 +631,10 @@ def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[i
 
 def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
     """The region as the program wrote it, a function of its inputs returning its outputs, its product
-    `fused_gemm.product` declared as its dot (its precision, its result's dtype)."""
+    `fused_gemm.product` where stages may fuse, or `gemm.gemm` / `gemm.gemm_t` directly for direct regions
+    (`_is_direct`), declared at its dot's precision and result dtype."""
+    direct = _is_direct(region)
+
     def replay(*inputs):
         values = dict(zip(region.inputs, inputs, strict=True))
 
@@ -625,11 +644,11 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
         for place in region.replayed:
             equation = jaxpr.eqns[place]
             operands = [read(atom) for atom in equation.invars]
-            form = product_form(equation)
-            if form is not None:
+            if place == region.product:
                 # At its traced result's dtype, the dot's own (JAX's rule, not a promotion of its operands').
                 (traced,) = _shapes(equation.outvars)
-                made = [_product(form, operands, equation.params["precision"], traced.dtype, fused_gemm)]
+                made = [_product(region.form, operands, equation.params["precision"], traced.dtype,
+                                 fused_gemm, direct=direct)]
             elif (activation := activation_name(equation)) is not None:
                 # A gated product's arithmetic as an epilogue traces it, whatever route its span's body took.
                 from dew.nn import activations
@@ -647,11 +666,13 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
     return replay
 
 
-def _product(form: Form, operands: list, precision, out_dtype, fused_gemm) -> jax.Array:
+def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
+             direct: bool = False) -> jax.Array:
     """A product of `form` over its equation's `operands` as the template computes it, at the dot's own
     precision and result dtype: `fused_gemm.product` where its consumers may be the launch's epilogue (x @
-    W and dy @ Wᵀ, each group's rows times its matrix where grouped), `gemm.gemm_t` for a kernel gradient
-    (its consumers after it in XLA), whose dense product is its one group's."""
+    W and dy @ Wᵀ, each group's rows times its matrix where grouped), `gemm.gemm` directly when `direct`
+    (a bare product with no prologue or epilogue), and `gemm.gemm_t` for a kernel gradient (its consumers
+    after it in XLA), whose dense product is its one group's."""
     from dew.nn.kernels import gemm
 
     assumed = generation.assumption()
@@ -661,6 +682,9 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm) -> ja
         made = gemm.gemm_t(lhs, rhs, sizes[0] if form.grouped else None, out_dtype=out_dtype,
                            precision=precision, interpret_on_cpu=interpret_on_cpu)
         return made if form.grouped else made[0]
+    if direct:
+        return gemm.gemm(lhs, rhs, sizes[0] if form.grouped else None, transpose_rhs=form.transpose_rhs,
+                         out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu)
     return fused_gemm.product(lhs, rhs, *sizes, transpose_rhs=form.transpose_rhs, precision=precision,
                               out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
 
@@ -707,15 +731,6 @@ class RegionDecision(NamedTuple):
 _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.OrderedDict()
 
 
-def base_context() -> tuple[Hashable, Hashable]:
-    """The trace-stable prefix of `choice_context()` (`derive.context()`, `options.trace_context()`),
-    computed once per pass or body while `choice_context_of` appends the live `report.refusal_snapshot()`."""
-    from dew.algebra import derive
-    from dew.nn.kernels.options import trace_context
-
-    return derive.context(), trace_context()
-
-
 LOWERED_AS_REWRITTEN: contextvars.ContextVar[bool] = contextvars.ContextVar("lowered_as_rewritten",
                                                                             default=False)
 """Whether the program the pass rewrites lowers as rewritten, no transformation applied past it: the compile
@@ -728,26 +743,20 @@ written takes (train 1515's P8-F1). Set, it is a context variable every held dec
 (`options.trace_context`)."""
 
 
-def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> tuple:
-    """`choice_context()` reusing a precomputed `base_context()` while reading live `refusal_snapshot()`."""
-    if base is None:
-        return choice_context()
-    from dew.nn.kernels.templates import report
-
-    derive_ctx, trace_ctx = base
-    return derive_ctx, (trace_ctx, report.refusal_snapshot())
-
-
-def choice_context() -> tuple:
+def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
     the derivation's (`derive.context`: the mesh, the target priced for, the numerics and precision) beside
-    the key a trace kept outside the compile point is held by (`options.held_context`: what a trace reads of
-    this thread's context, XLA's deterministic-ops flag among it, and the compiles' refused launches)."""
+    the thread's trace context (`options.trace_context`), reusing a precomputed `base` where given. Individual
+    launch refusals are recorded and validated per entry by `_cache.holding` through `report.refusals_of`
+    (`_facts.traced_fact`), so a refusal on one launch invalidates only entries that read that launch's
+    refusals."""
+    if base is not None:
+        return base
     from dew.algebra import derive
-    from dew.nn.kernels.options import held_context
+    from dew.nn.kernels.options import trace_context
 
-    return derive.context(), held_context()
+    return derive.context(), trace_context()
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
@@ -846,7 +855,7 @@ def _traced(region: Written, *, _base: tuple[Hashable, Hashable] | None = None) 
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    held = _cache.holding(_traces, (region.key, choice_context_of(_base)), traced_once, DECISIONS_HELD)
+    held = _cache.holding(_traces, (region.key, choice_context(_base)), traced_once, DECISIONS_HELD)
     # Its outputs the very types the region made (`jax_core.typematch`: shape, dtype, sharding, the manual
     # axes they vary over), else it is not written, a value of another type in its place a program JAX
     # refuses, and its routes reported refused (`_unwritten`).

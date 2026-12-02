@@ -223,7 +223,7 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
     """An SSD shape's inputs, template, hand kernels, refusals and cotangents (`jax_parts`)."""
     import jax.numpy as jnp
 
-    from dew.nn.kernels import generation, mamba_ssd
+    from dew.nn.kernels import mamba_ssd
     from dew.nn.kernels.recurrence_chunk import SCAN, Chunk, chunk, scan_case
     from dew.nn.mixers.mamba2 import SSD
 
@@ -238,9 +238,10 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
         return out, jnp.swapaxes(final, -1, -2)
 
     def hand(x, dt, A, B, C, D):
-        # The port's fp32 output rounded to x's dtype, the layer's boundary on its route.
-        out, final = mamba_ssd.ssd_scan(x, dt, A, B, C, D, state, None, shape.chunk,
-                                        not generation.triton_runs())
+        # The port's fp32 output rounded to x's dtype, the layer's boundary on its route (`SCAN` skips
+        # non-CUDA targets through `refusals` below).
+        interpret = False
+        out, final = mamba_ssd.ssd_scan(x, dt, A, B, C, D, state, None, shape.chunk, interpret)
         return out.astype(x.dtype), final
 
     # What the kernels take, whatever this GPU's row prefers.
@@ -293,16 +294,19 @@ def _loglinear_parts(shape: Shape, given: dict) -> tuple:
 
 def _lightning_parts(shape: Shape, given: dict) -> tuple:
     """A lightning shape's (`_ssd_parts`'s): no kernel of its own beside the template's, fla's port taking no
-    form without the delta rule."""
+    form without the delta rule. Its decay a constant of the call, as the layer's slopes are
+    (`dew.nn.mixers.lightning`) and fla's `g_gamma`: no gradient reaches it (differentiated, the template's
+    arm formed a decay gradient fla's never does)."""
     import jax.numpy as jnp
 
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
     from dew.nn.mixers.lightning import LIGHTNING
 
-    inputs = (*(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v')), given['g'])
+    inputs = tuple(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v'))
+    decay = given['g']
 
-    def template(q, k, v, g):
-        return chunk(LIGHTNING, Chunk(q, k, v, log_decay=g), chunk_size=shape.chunk)
+    def template(q, k, v):
+        return chunk(LIGHTNING, Chunk(q, k, v, log_decay=decay), chunk_size=shape.chunk)
 
     return inputs, template, {}, {}, (given['do'].astype(jnp.bfloat16), given['dfinal'])
 

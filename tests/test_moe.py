@@ -902,3 +902,77 @@ def test_a_gated_expert_layer_whose_hook_no_epilogue_lowers_runs_its_projections
     bound = [next(iter(call.bound.values()))[1].arguments for call, _ in calls]
     assert not any(arguments.get("paired") is not None and arguments["hooks"].epilogue is not None
                    for arguments in bound), bound
+
+
+def test_checkpointed_expert_dispatch_reuses_only_the_requested_hidden():
+    """After the routed forward, the down-bank VJP needs the expert-sorted hidden, not the gate or up
+    products themselves. Saving that hidden avoids projecting input through both banks again; the
+    recomputing rung must rebuild it. Inspect the executable pullback with its residuals as arguments,
+    not a particular representation of those residuals."""
+    from kernel_compile import _device, compiling_for, lowered_for
+
+    from dew.nn.backbones.decoder_block import RematPolicy, recomputed_inside
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import assembled
+    from dew.nn.residuals import Residual, recomputing
+    from dew.telemetry.instrumentation import custom_call_kind, hlo_instructions
+
+    e, rows, depth, hidden = 4, 129, 128, 64
+    model = ExpertMLP(e, hidden, depth, dtype=jnp.bfloat16)
+    rng = np.random.default_rng(1959)
+    x = rng.integers(1, 3, size=(rows, depth)).astype(jnp.bfloat16)
+    g = np.zeros((e, depth, hidden), np.float32)
+    for i in range(hidden):
+        g[:, i, i] = np.arange(1,e+1) * 64
+    u = rng.integers(-1, 2, size=g.shape).astype(np.float32)
+    d = rng.normal(size=(e, hidden, depth)).astype(np.float32)
+    weights = np.tile(np.array([0.25, 0.75], np.float32), (rows, 1))
+    ids = (np.arange(rows)[:, None] + np.array([0,1])) % (e-1)
+    dy = rng.integers(-1, 2, size=x.shape).astype(jnp.bfloat16)
+    args = (x, g, u, d, weights, ids.astype(np.int32))
+    inputs = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args)
+    truth = np.zeros_like(d, dtype=np.float64)
+    for expert in range(e):
+        tokens, slots = np.where(ids == expert)
+        hs = x[tokens].astype(np.float64)
+        gate = hs @ g[expert].astype(np.float64)
+        up = hs @ u[expert].astype(np.float64)
+        # All positive gates >=64: sigmoid rounds to 1 in float64. The hidden is stored in bf16.
+        stored = (gate * up).astype(jnp.bfloat16).astype(np.float64)
+        truth[expert] = stored.T @ (dy[tokens].astype(np.float64) * weights[tokens, slots, None])
+
+    def replayed(keep):
+        name = Residual.GATED_PRODUCT
+        policy = RematPolicy(save=(name,) if keep else ())
+        # An enclosing caller's opposite rung must not replace the one the layer requested.
+        ambient = RematPolicy(save=() if keep else (Residual.GATED_PRODUCT,))
+
+        def after(x, gate, up, down, weights, ids):
+            def called(kernel):
+                params = {slot: {'kernel': bank} for slot, bank in (
+                    ('gate_proj', gate), ('up_proj', up), ('down_proj', kernel))}
+                with recomputing(recomputed_inside(policy), retained=policy.save):
+                    return model.apply({'params': params}, x, weights, ids)
+            _, pull = jax.vjp(jax.checkpoint(called, policy=policy.checkpoint_policy()), down)
+            return pull
+
+        with (compiling_for('sm120', _device('sm120')),
+              recomputing(recomputed_inside(ambient), retained=ambient.save)):
+            residuals, form = jax.tree.flatten(jax.eval_shape(after, *inputs))
+        def down_gradient(cotangent, *held):
+            return jax.tree.unflatten(form, held)(cotangent)[0]
+        program = lowered_for(down_gradient, (inputs[0], *residuals), 'sm120').compile()
+        kernels = [binary.kernel for binary in assembled.binaries(program)]
+        assert 'dew_tgmm' in kernels, kernels
+        replay = [k for k in kernels if k != 'dew_tgmm']
+        dots = {'dot', 'ragged-dot'}
+        replay += [name for name, ins in hlo_instructions(program).items() if ins.op in dots
+                   or ins.fused & dots or custom_call_kind(ins.target) in ('gemm', 'grouped_gemm')]
+        with generation.assumed('sm120', interpreted=True):
+            (dw,) = after(*map(jnp.asarray, args))(jnp.asarray(dy))
+        assert dw.dtype == jnp.float32
+        np.testing.assert_array_equal(np.asarray(dw), truth.astype(np.float32))
+        return len(replay)
+
+    counts = {keep: replayed(keep) for keep in (False, True)}
+    assert counts[False] > 0 and counts[True] == 0, counts

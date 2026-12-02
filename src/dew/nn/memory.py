@@ -99,7 +99,7 @@ from dew.nn.activations import logistic
 from dew.nn.dense import Dense
 from dew.nn.documents import within_documents
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, recurrence_inner, selection
-from dew.nn.kv_cache import ROUNDING_KEYS, Opened, cache_variables, kept, stated
+from dew.nn.kv_cache import ROUNDING_KEYS, AdmittedRows, Opened, admitted_rows, cache_variables, kept, stated
 from dew.nn.precision import softplus
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, memory_chunks
 from dew.nn.scatter import gather_positions
@@ -304,7 +304,8 @@ class InContextMemory(LinearProducts):
     dtype: Dtype | None = None
     precision: PrecisionLike = None
 
-    reads: ClassVar[frozenset[str]] = frozenset({"forks"})
+    # A call over forks, and a server's mixed call, each row's state its own (`dew.nn.kv_cache.AdmittedRows`).
+    reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """A call's forks: its shared recurrence carries each document's state and share over them
     (`_recurrent`), and off it each document's chain is a row of its own (`_unfolded`)."""
 
@@ -456,10 +457,14 @@ class InContextMemory(LinearProducts):
                 hooks is not None or call.decode or tokens.forks is not None or segments > 1):
             raise _form_refused("a call its mini-batched form takes none of: a linear memory's on the "
                                 "shared recurrence, a cached call, one over forks or over packed documents")
+        # A server's mixed call runs its rows apart, each from its own state (`_admitted_read`).
+        admitted = admitted_rows(self, call.metadata, length, COUNT) if call.decode else None
         # A cached call's tokens at their places in the row's document, which the cache counts, and its
         # rounding stream from the row's key where the call brings none (`_cached`).
-        cached, counted = self._cached(steps, tokens) if call.decode else (None, None)
-        if tokens.forks is not None and hooks is None:
+        cached, counted = self._cached(steps, tokens) if call.decode and admitted is None else (None, None)
+        if admitted is not None:
+            read = self._admitted_read(admitted, hooks, heads, steps, log_kept)
+        elif tokens.forks is not None and hooks is None:
             read = self._unfolded(heads, steps if cached is None else cached, tokens, log_kept,
                                   decoded=cached is not None)
         elif cached is not None and self._recurrence() is not None:
@@ -1041,20 +1046,80 @@ class InContextMemory(LinearProducts):
         rows = steps.real.shape[0]
         cache = cache_variables(self, self._counts(rows))
         seen = cache[COUNT]
-        held = rows_like(seen.value, steps.real)
-        forks = coordinates.forks
-        if forks is not None:
-            places = forks.positions(coordinates.segments, base=held, valid=steps.real)
-        else:
-            places = steps.places + jnp.where(_documents(steps)[1], held[:, None], 0)
-        keys = dict(steps.keys or {})
-        if ROUNDING_KEYS in cache and not any(name == "stochastic_rounding" for name, _ in keys):
-            keys.update(_rounding_keys(rows_like(cache[ROUNDING_KEYS].value, steps.real), places, self.heads))
+        placed = self._placed(steps, coordinates, rows_like(seen.value, steps.real),
+                              rows_like(cache[ROUNDING_KEYS].value, steps.real) if ROUNDING_KEYS in cache
+                              else None)
 
         def counted() -> None:
-            kept(seen, _at_last(places + 1, steps.real, rows_like(seen.value, steps.real)), COUNT)
+            kept(seen, _at_last(placed.places + 1, steps.real, rows_like(seen.value, steps.real)), COUNT)
 
-        return steps._replace(places=places, keys=keys), counted
+        return placed, counted
+
+    def _placed(self, steps: _Steps, coordinates: Coordinates | None, count: jax.Array,
+                rounding: jax.Array | None) -> _Steps:
+        """`steps` at their places in each row's document, counted from the real tokens of it the row has
+        seen (`count` `[B]`): the call's first document continues the row's, one that starts in the call
+        counts from 0, and in a call over forks each token at its place along its chain (`_cached`'s); its
+        rounding stream from each row's key (`rounding` `[B, words]`) where the call brings none."""
+        if coordinates is not None and coordinates.forks is not None:
+            places = coordinates.forks.positions(coordinates.segments, base=count, valid=steps.real)
+        else:
+            places = steps.places + jnp.where(_documents(steps)[1], count[:, None], 0)
+        keys = dict(steps.keys or {})
+        if rounding is not None and not any(name == "stochastic_rounding" for name, _ in keys):
+            keys.update(_rounding_keys(rounding, places, self.heads))
+        return steps._replace(places=places, keys=keys)
+
+    def _admitted_read(self, admitted: AdmittedRows, hooks: recurrence.Hooks | None, heads: tuple[_Head, ...],
+                       steps: _Steps, log_kept: jax.Array) -> jax.Array:
+        """A server's mixed call (`dew.nn.kv_cache.AdmittedRows`): its decoding rows and its admitted pieces
+        apart, each a cached call of its own over the state its row holds or a fresh row's (a count of 0,
+        zero weights or state read from W_0 as a document starts, its request's rounding key:
+        `Admitted.keys`), its tokens placed from that count (`_placed`), read on the route a cached call
+        takes (`_recurrent_decoded`'s, `_decoded`'s), each row's state written as the one policy writes
+        it. The readouts `[1, rows + A * W, H, F]` in the call's order."""
+        recurrent = self._recurrence() is not None
+        spec = self.cache_spec(admitted.rows, heads)
+        names = (*self._counts(admitted.rows), *((STATE, KEPT) if recurrent else (START, STATE, MOMENTUM)))
+        cache = cache_variables(self, {name: spec[name] for name in names})
+        opened: dict[str, object] = {name: spec[name] for name in names}
+        if ROUNDING_KEYS in opened:
+            if admitted.admitted.keys is None:
+                raise ValueError(f"{self.name} rounds by each request's key, which this mixed call does not "
+                                 "carry (`Admitted.keys`)")
+            opened[ROUNDING_KEYS] = admitted.admitted.keys
+
+        def run(operands, valid, state):
+            side, side_kept = operands
+            real = jnp.asarray(valid, bool)
+            # Each side's tokens ranked along its rows as its own call ranks them (`__call__`'s places), their
+            # documents' places counted from its rows' counts.
+            ranks = counted_places(None, real)
+            assert ranks is not None, "a side's tokens state their reality"
+            placed = self._placed(side._replace(real=real, places=ranks.astype(jnp.int32)), None,
+                                  state[COUNT], state.get(ROUNDING_KEYS))
+            left = dict(state)
+            if recurrent:
+                if hooks is None:
+                    reads, memory, share = self._stepped_from_recurrence(
+                        heads, placed, side_kept, state[STATE], state[KEPT])
+                else:
+                    reads, memory, share = self._recurrent(hooks, heads, placed, side_kept, max_segments=1,
+                                                           held=state[STATE], kept=state[KEPT],
+                                                           coordinates=None)
+                left.update({STATE: memory, KEPT: _at_last(share, real, state[KEPT])})
+            else:
+                reads, carry = self._stepped(heads, placed, tuple(state[name] for name in (START, STATE,
+                                                                                         MOMENTUM)))
+                left.update(zip((START, STATE, MOMENTUM), carry, strict=True))
+            left[COUNT] = _at_last(placed.places + 1, real, state[COUNT])
+            return reads, left
+
+        held = {name: cache[name].value for name in names}
+        reads, written = admitted.held(run, (steps, log_kept), steps.real, held, opened)
+        for name in names:
+            kept(cache[name], written[name], name)
+        return reads
 
 
 def _rounding_keys(rows: jax.Array, places: jax.Array, heads: int) -> dict[tuple, jax.Array]:

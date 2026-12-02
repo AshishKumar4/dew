@@ -1935,7 +1935,7 @@ class Checkpoints:
             MeshSpec as DefaultMesh,
             device_mesh as resolve_mesh,
         )
-        from dew.inference.banks import banked_placement, placed_rows, shape_rows, spread
+        from dew.inference.banks import banked_placement, placed_rows, spread
 
         step = self.pinned(step)
         if MODEL not in self._roles_held(step):
@@ -1961,14 +1961,10 @@ class Checkpoints:
         device_mesh = resolve_mesh(DefaultMesh().build(_host_devices()) if on_host
                                    else DefaultMesh() if mesh is None else mesh)
         chosen_layout = DefaultLayout() if layout is None else layout
-        # A CPU-owned run stores its frozen collection banked; the layout places
-        # its layers, and each bank reads onto its first layer's placement.
+        placement = self._read_placement(step, template, device_mesh, chosen_layout)
+        # A CPU-owned run stores its frozen collection banked: each bank reads onto its first layer's
+        # placement.
         frozen = template["variables"].get(FROZEN)
-        rows = template if frozen is None else {
-            **template, "variables": {**template["variables"], FROZEN: spread(frozen, shape_rows)}}
-        with sharding.boxed(self._boxed(step)):
-            placement = {name: chosen_layout.shardings(device_mesh, tree) for name, tree in rows.items()}
-            chosen_layout.check(rows["variables"], placement["variables"], device_mesh)
         if frozen is not None:
             placement["variables"] = {**placement["variables"], FROZEN: banked_placement(
                 frozen, placement["variables"][FROZEN])}
@@ -1977,6 +1973,31 @@ class Checkpoints:
         if frozen is not None:
             params = {**params, FROZEN: spread(params[FROZEN], placed_rows)}
         return jax.device_get(params) if on_host else params
+
+    def _read_placement(self, step: int, template: Mapping[str, Variables], mesh, layout,
+                        kept: Variables | None = None) -> dict[str, Variables]:
+        """Each tree of a read's `template` (`variables`') placed onto `layout` over `mesh` under the axes the
+        step's modules boxed (`_boxed`), at the step's own paths and collections, its frozen collection a
+        layer's row at a time, as the layout places a CPU-owned run's banked one (`spread`), each row of a
+        bank where its first layer's places the bank (`banked_placement`) and a restored bank's rows land
+        (`placed_rows`), the variables' placement checked (`Layout.check`) over the leaves of them `kept`
+        names where given (a host tree a caller places, `placed`), else over all: the one placement a read of
+        the step restores onto (`variables`) and a host read of it is placed by (`placement`)."""
+        from dew.batch import FROZEN
+        from dew.inference.banks import banked_placement, narrowed, row_sharding, shape_rows, spread
+
+        frozen = template["variables"].get(FROZEN)
+        rows = template if frozen is None else {
+            **template, "variables": {**template["variables"], FROZEN: spread(frozen, shape_rows)}}
+        checked = rows["variables"] if kept is None else narrowed(rows["variables"], kept)
+        with sharding.boxed(self._boxed(step)):
+            placement = {name: layout.shardings(mesh, tree) for name, tree in rows.items()}
+            layout.check(checked, narrowed(placement["variables"], checked), mesh)
+        if frozen is not None:
+            banks = banked_placement(frozen, placement["variables"][FROZEN])
+            placement["variables"] = {**placement["variables"], FROZEN: spread(
+                banks, lambda bank, count: [row_sharding(bank)] * count)}
+        return placement
 
     def placed(self, step: int | str | None, tree: Variables, *, mesh=None, layout=None,
                param_dtype: jax.typing.DTypeLike | Storage | None = None,
@@ -1987,10 +2008,14 @@ class Checkpoints:
         return _host.placed(self, step, tree, mesh=mesh, layout=layout, param_dtype=param_dtype,
                             parameter_roots=parameter_roots)
 
-    def placement(self, step: int | str | None, *, mesh=None, layout=None) -> HostPlacement:
-        """Where `placed` places `step`'s variables, read off the step once (`_host.placement`): a load
-        that holds its weights on the host places them again by it after the step is gone."""
-        return _host.placement(self, step, mesh=mesh, layout=layout)
+    def placement(self, step: int | str | None, *, mesh=None, layout=None,
+                  unread: tuple[tuple[str, ...], ...] = ()) -> HostPlacement:
+        """Where `placed` places `step`'s variables, the subtrees at `unread`'s paths left out, read off the
+        step once and resolved at its own paths and collections as `variables` places a read of it
+        (`_host.placement`): a load that holds its weights on the host places them again by it after the
+        step is gone, and one that holds a part of them (a run's model part) projects it with that part
+        (`HostPlacement.projected`)."""
+        return _host.placement(self, step, mesh=mesh, layout=layout, unread=unread)
 
     def materialized(self, template: Mapping[str, Variables], placement: Mapping[str, Variables], *,
                      step: int, param_dtype: jax.typing.DTypeLike | Storage | None = None,
