@@ -130,14 +130,25 @@ def fused(region, *inputs):
     them tile by tile (`fuser.fuse`): the one entry a call site or a pass fuses a region through, so each
     stage is its selector's decision and report (`EPILOGUE`, `PROLOGUE`). A region whose products are all
     XLA's own (integer ones) has nothing to fuse and runs as written."""
+    made, _ = _discover(region, inputs)
+    return _fuse(region, inputs) if made else region(*inputs)
+
+
+def _discover(region, inputs):
+    """Discover declarations without emitting a discarded GEMM or reporting one to the caller. A
+    direct region's routes are its analysis; a fusible declaration is just a dot in this trace."""
     made: list = []
     token = _FUSIBLES.set(made)
     try:
-        jax.eval_shape(region, *inputs)
+        with (gemm.unbuilt(), generation.routes(alone=True) as routes, _cache.KERNEL_SEEN(None),
+              grouped_matmul.weighed()):
+            jax.eval_shape(region, *inputs)
     finally:
         _FUSIBLES.reset(token)
-    if not made:
-        return region(*inputs)
+    return made, routes
+
+
+def _fuse(region, inputs):
     fusing = _FUSING.set(True)
     try:
         return fuser.fuse(region)(*inputs)
@@ -187,8 +198,13 @@ def analysis(region, *inputs) -> Analysis:
         # Its routes are its own, no caller's report's: what a pass only weighs is no decision a call took.
         # Weighed, not built (`gemm.unbuilt`): what the analysis reads is the routes and the shapes, never a
         # launch's kernel, which the region's splice traces once it is taken.
-        with _cache.KERNEL_ROUTES(()), generation.routes() as found, gemm.unbuilt():
-            jax.eval_shape(functools.partial(fused, region), *inputs)
+        with (generation.routes(alone=True) as found, _cache.KERNEL_SEEN(None), grouped_matmul.weighed(),
+              gemm.unbuilt()):
+            made, direct = _discover(region, inputs)
+            if made:
+                jax.eval_shape(functools.partial(_fuse, region), inputs)
+            else:
+                found = direct
     except KernelRefused as refusal:
         return Analysis(None, None, None, refused=str(refusal))
     finally:
