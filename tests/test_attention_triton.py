@@ -906,8 +906,10 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
     pins = {attention_triton.TritonForward: config, attention_triton.TritonBackward: backward}
     record: dict = {}
     with tempfile.TemporaryDirectory(prefix="dew-staged-") as directory, tuning.pinned(pins):
-        found = _compiled(KernelCase("staged", lambda: (call, operands)), generation_name, record, directory)
-    assert found is not None, record
+        _compiled(KernelCase("staged", lambda: (call, operands)), generation_name, record, directory)
+    # A run given a directory returns nothing (`_compiled`): its compile's evidence is its binaries, a
+    # refusal its error or the shared bytes XLA refused.
+    assert "error" not in record and "shared" not in record, record
     staged = {}
     # Each template launch's kernel and the shared bytes it launches with, as its executable carries them
     # (`assembled.binaries`): the launch it names gives its config.
@@ -924,6 +926,10 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
                        else attention_triton._dkv_staging)
             staging = counted(tokamax.BoundArguments(op, arrays), launch.config, target, score_kinds)
         staged[kernel] = (binary["shared"], staging)
+    # Each launch the call takes is among them: an executable missing one holds nothing of its staging.
+    launched = {"attention_forward" if name.startswith("attention_forward") else name for name in staged}
+    wanted = {"attention_forward", *(("attention_dq", "attention_dkv") if step else ())}
+    assert wanted <= launched, (sorted(wanted), [binary["kernel"] for binary in record["binaries"]])
     return staged
 
 
@@ -1279,9 +1285,15 @@ def test_a_float32_call_compiles_spill_free_for_an_h100(width, packed):
 
     record: dict = {}
     with tempfile.TemporaryDirectory(prefix="dew-fp32-") as directory:
-        found = _compiled(KernelCase("forward", lambda: (forward, (query, key, key))), "sm90", record,
-                          directory)
-    assert found is not None, record
+        _compiled(KernelCase("forward", lambda: (forward, (query, key, key))), "sm90", record, directory)
+    # A run given a directory returns nothing (`_compiled`): its evidence is its binaries, a refusal its
+    # error or the shared bytes XLA refused.
+    assert "error" not in record and "shared" not in record, record
+    # The template's launches are the binaries it carries, or, the Triton forward holding no tile, none: the
+    # plain-JAX mainloop compiled as XLA's own kernels (its thunks). No other launch passes for either.
+    kernels = [binary["kernel"] for binary in record["binaries"]]
+    assert all(kernel.startswith("attention_forward") for kernel in kernels), kernels
+    assert kernels or record["thunks"], record
     spilled = [(binary["kernel"], binary["registers"], binary["frame"]) for binary in record["binaries"]
                if binary["frame"]]
     assert not spilled, spilled
