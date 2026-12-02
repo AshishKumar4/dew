@@ -215,6 +215,8 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     each run's parameters and the whole run's last saved position of its phases reported."""
     from recording import RecordingTracker
 
+    from dew._coordination import broadcast_from_process_zero
+
     def trainer(name: str, tracked=None) -> Trainer:
         return Trainer(Committing(), optax.sgd(RATE), key=jax.random.key(0), tracker=tracked,
                        accumulation=accumulation, checkpoints=Checkpoints(str(directory / name), keep=16))
@@ -225,8 +227,10 @@ def token_runs(directory: Path, accumulation: int = 1, tracker=None) -> dict:
     measured = RecordingTracker()
     reach = 2 * accumulation
     trainer("measured", measured).fit(data(10**9, 10**9 + 1), steps=reach, log_every=1, checkpoint_every=None)
-    committed = list(itertools.accumulate(scalars["train/committed_tokens"] for _, scalars in measured.scalars
-                                          if "train/committed_tokens" in scalars))
+    # Logged on the pool's first process alone, which every process reads.
+    committed = broadcast_from_process_zero(list(itertools.accumulate(
+        scalars["train/committed_tokens"] for _, scalars in measured.scalars
+        if "train/committed_tokens" in scalars)))
     end = int(committed[reach - 1])
     scheduled = data(end - 1, end)
     steps = reach + 3 * accumulation
