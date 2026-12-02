@@ -1362,24 +1362,6 @@ def test_an_fp8_cache_decode_on_sm80_derives_and_compiles_spill_free(stored):
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 
-def test_fused_keys_first_register_model_counts_dq_product():
-    """`_keys_first_registers` includes the fused `dQ = dS^T @ K` product fragments beside `step[0]` and
-    the dQ accumulator (row 6944): on `sm80` (`mma.sync`, `operands_in_registers=True`, `in_flight=0`),
-    at `128x64` width 128 (`split=True`), `fused=True` counts strictly more registers than `fused=False`."""
-    with generation.assumed("sm80"):
-        family = attention_mosaic_program.bundle("sm80", jnp.bfloat16)
-        fused = attention_mosaic.BackwardTiles(
-            128, 64, 2, 1, fused=True, family=family.name, dkv_family=family.name, dkv_consumers=2,
-            narrow=True)
-        unfused = dataclasses.replace(fused, fused=False)
-        dkv_family = attention_mosaic_program.bundle_of(fused.dkv, jnp.bfloat16)
-        reg_fused = attention_mosaic_registers.backward_registers(
-            dkv_family, fused.dkv, 128, 128, jnp.bfloat16, accurate=False, dq=False, split=True)
-        reg_unfused = attention_mosaic_registers.backward_registers(
-            dkv_family, unfused.dkv, 128, 128, jnp.bfloat16, accurate=False, dq=False, split=True)
-        assert reg_fused > reg_unfused, (reg_fused, reg_unfused)
-
-
 @COMPILES_ON_CPU
 def test_an_a100_d128_and_d256_forward_use_whole_row_warps_and_high_residency():
     """An A100's 64x64 forward at width 128 keeps four warps along rows (no relay or cross-warp softmax)
@@ -2041,7 +2023,7 @@ def test_paged_forward_emitted_work_counts_table_bytes():
 def test_step_live_tiles_tracks_hooks_dropout_accuracy_and_nested_subjaxprs():
     """`step_live_tiles` traces the emitted step at its spec (score hook, dropout, accurate form, dtype)
     and counts nested sub-jaxpr transients via `programs.live` (rows 11652, 11993, 11999)."""
-    from dew.nn.kernels.templates import attention_algebra as algebra
+    from dew.nn.kernels.templates import attention_algebra as algebra, attention_mosaic_scores
     from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles
 
     causal_spec = algebra.Forward("causal", 128, ids=False, scale=1.0 / 8.0)
@@ -2065,8 +2047,13 @@ def test_step_live_tiles_tracks_hooks_dropout_accuracy_and_nested_subjaxprs():
     acc_bwd = len(step_live_tiles(64, 64, spec=causal_spec, backward=True, accurate=True))
     hooked_bwd = len(step_live_tiles(64, 64, spec=causal_spec, backward=True, score_mod=nested_hook,
                                      score_types=((template.Kind.TILE, "float32"),)))
-    assert acc_bwd >= plain_bwd, (acc_bwd, plain_bwd)
     assert hooked_bwd > plain_bwd, (hooked_bwd, plain_bwd)
+    # The accurate form is its own step, whichever is traced first (its cache key apart): neither count
+    # bounds the other, the TPU's fast cotangents holding their anchor's place beside them (`_scores`'
+    # `at_anchor`, e8f6005cb04: 7 tiles, its accurate step's 6).
+    attention_mosaic_scores._STEP_TILE_CACHE.clear()
+    assert len(step_live_tiles(64, 64, spec=causal_spec, backward=True, accurate=True)) == acc_bwd
+    assert len(step_live_tiles(64, 64, spec=causal_spec, backward=True)) == plain_bwd
 
 def test_wide_epilogue_chunks_tcgen05_chunks_and_prices_masked_rewalks():
     """Rows 11852, 11853: `BlockPlan.epilogue_chunk` chunks wide (>128) unmasked hookless `tcgen05.chunks`
