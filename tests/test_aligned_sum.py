@@ -1050,13 +1050,15 @@ def test_a_compensated_sums_levels_merge_where_the_near_one_cancels_to_a_small_r
     np.testing.assert_array_equal(found, np.float32(-(2.0 ** -119) + 2.0 ** -126))
 
 
-def test_a_compensated_sum_rounds_a_subnormal_result_by_what_its_first_rounding_left():
-    """`aligned_sum(compensated=True)` of the fp32 product `(1 + 2^-23)(1 - 2^-24)` under a power of -150,
-    just past half of the least subnormal, is the least subnormal, as the exact sum is: the residual its
-    product's first rounding left breaks the tie its subnormal rounding meets, where it was dropped and the
-    tie went to zero (row 14380's review)."""
-    term = (jnp.float32(1 + 2.0 ** -23), jnp.float32(1 - 2.0 ** -24))
-    power = [jnp.int32(-150)]
-    found = np.asarray(aligned_sum([term], powers=power, compensated=True))
-    np.testing.assert_array_equal(found, np.asarray(aligned_sum([term], powers=power)))
-    np.testing.assert_array_equal(found, np.float32(2.0 ** -149))
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_a_compensated_sum_rounds_a_subnormal_result_by_what_its_first_rounding_left(dtype):
+    """The product (1 + 2^-m)(1 - 2^-(m+1)) rounds to 1 with a positive residual. Scaling it
+    to half a subnormal must round its magnitude up, not to zero, including on the negative side."""
+    limits = np.finfo(dtype)
+    with jax.enable_x64(new_val=dtype == np.float64):
+        term = (jnp.asarray([1, -1], dtype) * dtype(1 + 2.0 ** -limits.nmant),
+                jnp.asarray(1 - 2.0 ** -(limits.nmant + 1), dtype))
+        power = [jnp.int32(limits.minexp - limits.nmant - 1)]
+        found = np.asarray(aligned_sum([term], powers=power, compensated=True))
+    word = np.dtype(f"uint{limits.bits}")
+    np.testing.assert_array_equal(found.view(word), np.array([1, (1 << (limits.bits - 1)) | 1], word))
