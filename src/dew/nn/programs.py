@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 import enum
 import functools
-import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import ModuleType
 from typing import NamedTuple, TypeGuard
@@ -91,8 +90,7 @@ def lowering_platform(device) -> str | None:
     for platform, names in (("rocm", ("rocm",)), ("oneapi", ("oneapi", "sycl")), ("cuda", ("cuda",))):
         if any(name in version for name in names):
             return platform
-    capability = _compute_capability(device)
-    return "cuda" if capability and re.fullmatch(r"\d+\.\d+", str(capability)) else None
+    return "cuda" if _compute_capability(device) is not None else None
 
 
 def _platform_version(device) -> str:

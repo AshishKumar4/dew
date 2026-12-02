@@ -1299,8 +1299,8 @@ def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
 
 
 TRITON_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
-    Requirement('capability', lambda case: generation.triton_runs(),
-                "the paged decode kernel needs a GPU of sm80 or later", row=INHERENT),
+    Requirement('capability', lambda case: generation.cuda_at_least(8, 0),
+                "the paged decode kernel needs a CUDA GPU of sm80 or later", row=INHERENT),
     *_paged_layout('GPU'),
     decode_attention.PAGED_GEOMETRY,
 )

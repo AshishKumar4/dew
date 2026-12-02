@@ -14,6 +14,7 @@ import dataclasses
 import importlib.util
 import logging
 import os
+import re
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -131,7 +132,9 @@ def _compute_capability(device) -> str | None:
     """`device`'s compute capability, '9.0' for an H100's, read at this boundary: jax's Device declares no
     such field, a CUDA device and an abstract one (a compile-only mesh's) carry it; None without one. The one
     reading of it platform detection (`dew.nn.programs`) and generation selection take."""
-    return getattr(device, "compute_capability", None)
+    # ROCm uses this same PJRT property for its gfx architecture, not a CUDA CC.
+    cc = getattr(device, "compute_capability", None)
+    return cc if isinstance(cc, str) and re.fullmatch(r"[0-9]+\.[0-9]+", cc) else None
 
 
 def xla_flag(name: str) -> str | None:
