@@ -168,17 +168,27 @@ its 12 copies a thread among its 128 products, where a fill issued whole at a st
 
 
 def _pieces(pipeline: "Pipeline") -> int:
-    """The pieces a fill of `pipeline`'s blocks spreads over (`PIECES`): each of its blocks 2-D, staged
-    swizzled, and each consumer's share of its rows whole 8-row tiles in every piece; else 1, the fill whole.
-    A gathered walk's rows are its own copier's (`_Gathered`)."""
+    """The pieces a fill of `pipeline`'s blocks spreads over (`PIECES`) where each block splits into some
+    (`_block_pieces`); else 1, the fill whole. A gathered walk's rows are its own copier's (`_Gathered`)."""
     if pipeline.gathered or pipeline.consumers > 2:
         return 1
-    for name, (shape, dtype) in pipeline.blocks.items():
-        if len(shape) != 2 or pipeline.swizzles.get(name) == swizzling.UNSWIZZLED:
-            return 1
-        if shape[0] % (pipeline.consumers * 8 * PIECES):
-            return 1
-    return PIECES
+    split = all(_block_pieces(pipeline, name) for name in pipeline.blocks)
+    return PIECES if split else 1
+
+
+def _block_pieces(pipeline: "Pipeline", name: str) -> int:
+    """The most pieces, of `PIECES` or a power of two under it, a consumer's share of block `name`'s rows
+    splits into: each piece whole 8-row tiles, a multiple of a warpgroup's four warps' of them at the widest
+    swizzle (`tiled_copy_smem_gmem_layout`'s); 0 where none (a vector, a plain block)."""
+    shape, dtype = pipeline.blocks[name]
+    if len(shape) != 2 or pipeline.swizzles.get(name) == swizzling.UNSWIZZLED:
+        return 0
+    across = max(1, shape[1] // swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES))
+    share = shape[0] // pipeline.consumers
+    count = PIECES
+    while count and (share % (8 * count) or (share // count // 8 * across) % 4):
+        count //= 2
+    return count
 
 
 def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool, *,
@@ -210,13 +220,18 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
                 pl.when(lax.axis_index("wg") == 0)(copied)
             continue
         if piece is not None:
-            # Each consumer's share of the rows, and its piece of them: whole 8-row tiles (`_pieces`).
-            part = shape[0] // pipeline.consumers // PIECES
-            start = lax.axis_index("wg") * (part * PIECES) + piece * part if pipeline.consumers > 1 else \
-                piece * part
+            # Each consumer's share of the rows, and its piece of them (`_block_pieces`), issued at every
+            # `PIECES // count`-th piece of the fill.
+            count = _block_pieces(pipeline, name)
+            if piece % (PIECES // count):
+                continue
+            share = shape[0] // pipeline.consumers
+            part = share // count
+            start = piece // (PIECES // count) * part
+            if pipeline.consumers > 1:
+                start = lax.axis_index("wg") * share + start
             taken = pl.ds(pl.multiple_of(start, part), part)
-            _copied(source.at[taken], destination.at[taken], guarded,
-                    committed=piece == PIECES - 1 and name == last)
+            _copied(source.at[taken], destination.at[taken], guarded, committed=False)
             continue
         # A fill in pieces is one group however it is issued (`_Contiguous.groups`): its last copy commits it.
         committed = _pieces(pipeline) == 1 or name == last
@@ -245,6 +260,11 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
         taken = pl.ds(pl.multiple_of(lax.axis_index("wg") * part, part), part)
         at = (slice(None), taken) if by_columns else (taken,)
         _copied(source.at[at], destination.at[at], guarded, committed=committed)
+    if piece == PIECES - 1 and not interpret:
+        # A spread fill's one group, committed with its last piece.
+        from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
+
+        plgpu.inline_mgpu()(gathered_rows.CommitGroup())()
 
 
 def _copied(source, destination, guarded: bool, *, committed: bool = True) -> None:
