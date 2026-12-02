@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     held_params,
     holders,
     issued_into,
+    keys_first_sides,
     modelled,
     param_types,
     placed_scratch,
@@ -749,8 +750,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                       query_first=query_first)
     # Match the physical score operand layout that _param reads on this family.
     scaled_in = None if program.tiles.staged_logits else head_layout(family, scaled)
-    transpose_kinds = (Kind.BAND,) if family.copies_tiled_rows else TILED
-    stored = _keys_last(score_params, kinds, transpose_kinds=transpose_kinds)
+    stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
     leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in))
     tiled = any(kind in TILED for kind in graded)
 
