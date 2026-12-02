@@ -2424,11 +2424,9 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     it: a differentiated call applies `output_mod` past the kernel, where its own derivative runs, and passes
     `dout` before it. `interpret` runs it on the CPU, as a GPU of the family `generation.assumed` names. Its
     query's and key's gradients are under their prologues (`attention_route._pulled` takes them back)."""
-    # The prologues taken as XLA's program before the launch (`prologues_taken`).
-    query, key, hooks = prologues_taken(query, key, hooks)
-    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, scale=scale, natural=natural,
-                              accurate=accurate, rounded=rounded)
-    return op(*args, interpret=interpret)
+    op, ba = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale,
+                           natural=natural, accurate=accurate, rounded=rounded, interpret=interpret)
+    return op.run_bound(ba)
 
 
 def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -2442,9 +2440,10 @@ def backward_declined(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     return (op.uncertified if certified else op.declined)(ba, generation.gpu_target())
 
 
-def bind_backward(query, key, value, spans, hooks, dout, *, residuals, **form):
+def bind_backward(query, key, value, spans, hooks, dout, *, residuals, interpret=False, **form):
+    query, key, hooks = prologues_taken(query, key, hooks)
     op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, **form)
-    return op, op.bind(*args, interpret=False)
+    return op, op.bind(*args, interpret=interpret)
 
 
 class CertifiedBackward(MosaicBackward):

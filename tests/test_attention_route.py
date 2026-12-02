@@ -985,8 +985,9 @@ def test_a_portable_h100_call_never_prepares_native_attention(monkeypatch):
     def unselected(*args, **kwargs):
         pytest.fail("prepared an unselected attention mainloop")
 
-    for module, names in ((attention_mosaic, ("_forward_call", "_backward_call")), (attention_decode, ("serves",)),
-                          (attention_triton, ("unfitted", "backward_unfitted"))):
+    candidates = ((attention_mosaic, ("_forward_call", "_backward_call")), (attention_decode, ("serves",)),
+                  (attention_triton, ("unfitted", "backward_unfitted")))
+    for module, names in candidates:
         for name in names:
             monkeypatch.setattr(module, name, unselected)
     q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.float32)
@@ -1001,6 +1002,45 @@ def test_a_portable_h100_call_never_prepares_native_attention(monkeypatch):
         jax.jit(call).trace(q, k, k)
         jax.jit(jax.grad(call, argnums=(0, 1, 2))).trace(q, k, k)
     assert [r.kernel for r in seen if r.choice == "attention_mainloop"] == ["portable"] * 3
+
+def test_mosaic_runs_the_bound_calls_it_certified_under_the_requested_pin(monkeypatch):
+    """Preparing an fp32 projection or tracing a hooked launch a second time is not just a config lookup.
+    The ordinary, non-decode forward and pullback dispatch their already-inspected arguments under the
+    normal launch observer, including the user's pin."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import attention_mosaic
+
+    certified = []
+    launched = []
+    original = attention_mosaic._Mainloop.uncertified
+    execute = tuning.KernelOp.run_bound
+
+    def launch(op, ba):
+        launched.append(ba)
+        return execute(op, ba)
+
+    def inspect(op, ba, target):
+        certified.append((op, ba))
+        return original(op, ba, target)
+
+    monkeypatch.setattr(attention_mosaic._Mainloop, "uncertified", inspect)
+    monkeypatch.setattr(attention_mosaic._Mainloop, "run_bound", launch)
+    q = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 128, 1, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, causal=True)
+    pin = attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma")
+
+    def loss(q, k, v):
+        return attention_route.attend(q, k, v, spans).astype(jnp.float32).sum()
+
+    with (generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"),
+          tuning.pinned({attention_mosaic.MosaicForward: pin}), tuning.seen() as observed):
+        jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(q, k, k)
+    assert len(certified) == len(observed) == len(launched) == 2
+    for (_, before), ran in zip(certified, launched, strict=True):
+        assert before is ran
+    assert observed[0].config == certified[0][0].completed(launched[0], pin)
+
 
 
 def test_the_template_reports_the_mainloop_each_pass_runs():
@@ -1321,14 +1361,12 @@ def test_an_rtx_pro_6000_call_emits_its_qualified_forward_and_pullback(rows, tok
 
     def call(query, key, value):
         return scaled_dot_product_attention(query, key, value, causal=causal)
-
-    with generation.assumed("sm120"):
-        receipt = attention_kernels.RECEIPTS[attention.attention_case(query, key, causal=causal).cell]
-        kernel = receipt.kernel.name
-        # These arms encode forward-only qualification; they do not certify their vendor's pullback.
-        if receipt.kernel in (attention_kernels.FLASH_INFERENCE, attention_kernels.CUDNN_INFERENCE):
-            primal, differentiated = kernel.removesuffix("_inference"), "template"
-        else:
+        # The receipt qualifies either a whole implementation or a vendor forward alone. In the latter
+        # case the template must compute all gradients; a reported split is not proof that it did.
+        primal = kernel.removesuffix("_inference")
+        differentiated = "template" if primal != kernel else kernel
+        grad = jax.grad(lambda *args: call(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
+        for fn, qualified in ((call, primal), (grad, differentiated)):
             primal, differentiated = (attention_kernels.primal_alone(kernel, query.dtype, width, causal)
                                       or (kernel, kernel))
         grad = jax.grad(lambda *args: call(*args).astype(jnp.float32).sum(), argnums=(0, 1, 2))
