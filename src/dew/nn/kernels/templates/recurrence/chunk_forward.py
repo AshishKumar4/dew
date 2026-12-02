@@ -256,6 +256,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
                       scale=run.scale, out_dtype=out_dtype, scores=run.scores, skip=fused, normed=epilogue,
                       sides=sides, turn_loads=turn_loads)
+    final = run.final
 
     def unlaid(o):
         return run.unlaid(o.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
