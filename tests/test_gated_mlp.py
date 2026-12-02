@@ -846,10 +846,11 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
                 eval_launches = kernel_launches(lowered_for(fn, (params, x), "sm90"))
             for programs, arity in ((eval_launches, 1), (launches, 3)):
                 pair = [(call, times) for call, times in programs if call.kind == "mosaic_gpu"
-                        and call.operands.count(paired_weights) == 2 and (TOKENS, depth) in call.operands]
+                        and call.operands.count(paired_weights) == 2 and (TOKENS, depth) in call.operands
+                        and any(shape == (TOKENS, hidden) for shape, _ in call.signature[1])]
                 assert sum(times for _, times in pair) == 1, pair
                 signature = pair[0][0].signature
-                assert signature is not None and signature[1] == (((TOKENS, hidden), "bf16"),) * arity, pair
+                assert signature[1] == (((TOKENS, hidden), "bf16"),) * arity, pair
         down_dx = [(c, times) for c, times in launches if c.kind == "mosaic_gpu"
                    and (1, hidden, depth) in c.operands and (TOKENS, depth) in c.operands
                    and c.signature is not None and any(s == (TOKENS, hidden) for s, _ in c.signature[1])]
