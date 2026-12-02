@@ -78,9 +78,10 @@ class _Contiguous:
 
     def fill(self, walk: "_Walk", slot, trip, ordinal) -> None:
         """Trip `trip`'s blocks into `slot`, the walk's `ordinal`-th fill, which the walk issues only within
-        its trips (`_Walk.fetched`, `prologue`)."""
+        its trips (`_Walk.fetched`, `prologue`): unguarded where the walk fetches past its step's meeting
+        (`_Walk.lead`), which orders every consumer's reads of the slot before its refill."""
         del ordinal
-        _filled(walk.pipeline, self.sources, walk.slots, slot, trip, walk.interpret)
+        _filled(walk.pipeline, self.sources, walk.slots, slot, trip, walk.interpret, guarded=not walk.lead)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -156,7 +157,8 @@ def _ring(pipeline: "Pipeline", steps: int | None, *, interpret: bool = False) -
     return (*slots, plgpu.CtaBarrier(num_arrivals=pipeline.consumers))
 
 
-def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool) -> None:
+def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool, *,
+            guarded: bool = True) -> None:
     """Each stream's block of the walk's `trip` (`sources[name]`: its `[S, D]` operand and its block indices
     at a trip) copied into its `slot`: by cp.async, each copy a group of its own, every consumer its share of
     the block's rows (whole 8-row tiles of each of a warpgroup's four warps; a vector's whole 16-byte
@@ -164,7 +166,10 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
     (the calling one's read where it copies, held live no longer); interpreted, loaded and stored by one
     consumer alone, so no two write one row. Each
     read inside its operand: the launch extends every operand its rows read past (`bounded_loads`,
-    `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked."""
+    `mosaic_gpu._walked_rows`), so each copy is promised in bounds, unchecked. `guarded`, each copy behind
+    the native lowering's warpgroup barrier (a slot another thread may still read); unguarded where the walk's
+    own meeting orders those reads first: an A100's two-consumer GEMM met at three barriers a step, two of
+    them its copies', where cuBLAS meets at one (M-NG-104)."""
     for name, (shape, _) in pipeline.blocks.items():
         ref, index_map = sources[name]
         source = axes.blocked(ref, shape, index_map(trip))
@@ -180,7 +185,8 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
                 pl.when(lax.axis_index("wg") == 0)(copied)
             continue
         if pipeline.consumers == 1:
-            plgpu.copy_gmem_to_smem(source, destination, None, oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+            plgpu.copy_gmem_to_smem(source, destination, None, unsafe_no_auto_barrier=not guarded,
+                                    oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
             continue
         rows, threads = shape[0], pipeline.consumers
         granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
@@ -203,7 +209,7 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
         # (M-NG-97, row 14427).
         taken = pl.ds(pl.multiple_of(lax.axis_index("wg") * part, part), part)
         at = (slice(None), taken) if by_columns else (taken,)
-        plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None,
+        plgpu.copy_gmem_to_smem(source.at[at], destination.at[at], None, unsafe_no_auto_barrier=not guarded,
                                 oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
 
 
@@ -301,9 +307,17 @@ class _Walk:
             plgpu.barrier_wait(barrier)
 
     def landed(self, count: int) -> None:
-        """This step's copies landed, each consumer's share of them, the later steps' `count` in flight."""
-        if not self.interpret:
-            plgpu.wait_gmem_to_smem(count)
+        """This step's copies landed, each consumer's share of them, the later steps' `count` in flight: one
+        barrier past the wait, the warpgroup's (`plgpu.wait_gmem_to_smem`'s) or, several consumers meeting,
+        theirs alone (`gathered.WaitGroup`: no warpgroup's before it)."""
+        if self.interpret or self.meets is None:
+            if not self.interpret:
+                plgpu.wait_gmem_to_smem(count)
+            self.meet()
+            return
+        from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
+
+        plgpu.inline_mgpu()(gathered_rows.WaitGroup(count))()
         self.meet()
 
     def at(self, slot) -> dict:
