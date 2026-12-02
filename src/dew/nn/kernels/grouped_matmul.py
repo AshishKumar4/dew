@@ -2250,29 +2250,43 @@ def _rows_of(launches, arguments) -> int:
     return (arguments[7] if len(arguments) > 7 and arguments[7] is not None else arguments[0]).shape[0]
 
 
+def _pinned_epilogue(implementation, arguments, options, pin):
+    """Transfer a validated original pin to just the issued key; ordinary launch validation and
+    tuning observers must still see the restricted binding and its actual config."""
+    from . import tuning
+
+    key = tuning._launch_key(implementation.keyed(implementation.bind(*arguments, **options)))
+    with tuning.pinned({key: pin}):
+        return implementation(*arguments, **options)
+
+
 def _output_launch(call, route, arguments, options):
     """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
     Use the chosen binding's prepared epilogue. All prologue arguments and route previews are intact."""
     from .templates.gemm import grouped_epilogue
 
     implementation, ba = call.bound[route.kernel]
+    pin = implementation.pinned(ba)
+    if pin is not None:
+        pin = implementation.taken(ba)
     checked = grouped_epilogue.restriction(ba)
     if checked is None:
-        # Pins take precedence over a domain handoff, exactly as they do in KernelOp.__call__.
-        if implementation.pinned(ba) is not None:
-            implementation.taken(ba)
         why = selection.Refusal('epilogue domain', 'the epilogue needs the whole grouped output',
                                 'ledger 13734', 'handoff')
-        return dataclasses.replace(route, kernel='xla', refusal=why), None
+        return dataclasses.replace(route, kernel='xla', refusal=why), XLA
     # Both emitters already store the epilogue of a zero accumulator past the groups.
     hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
-    return route, functools.partial(implementation, *arguments, **{**options, 'hooks': hooks})
+    options = {**options, 'hooks': hooks}
+    if pin is not None:
+        return route, functools.partial(_pinned_epilogue, implementation, arguments, options, pin)
+    return route, functools.partial(implementation, *arguments, **options)
 
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, visible_epilogue: bool = False):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it,
-    ready to call, `APART` where a paired call's products run apart, or None where XLA's program takes it:
+    ready to call, `APART` where a paired call runs apart, `XLA` where the hook needs the complete call
+    with its original row tables, or None where the usual transport retry or XLA program takes it:
     on the call's target, a CPU process's own (whose
     kernels run nowhere, so XLA's program takes every call and a kernel `generation.chosen` names raises)
     or the GPU it states (`generation.assumed`). Every branch insists on a named kernel. `selected`, the

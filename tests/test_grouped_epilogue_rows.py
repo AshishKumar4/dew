@@ -149,6 +149,7 @@ def test_a_nonlocal_output_does_not_hide_a_rejected_grouped_launch_pin():
 @pytest.mark.parametrize('legal', [False, True], ids=['invalid exact pin', 'valid exact pin'])
 def test_a_local_epilogue_keeps_its_original_exact_launch_pin(legal):
     import dataclasses
+
     from dew.nn.kernels import grouped_matmul, tuning
 
     x = jnp.ones((128,128),jnp.bfloat16)
@@ -197,7 +198,8 @@ def test_table_transport_is_retried_only_for_a_transport_handoff(nonlocal_read):
         hook=Hook(lambda a:a+a[-1:]) if nonlocal_read else Hook(lambda a:a+1)
         return gemm.gemm(x,w,jnp.asarray([7,65]),gather=g,scatter=s,epilogue=hook,
                          out_dtype=jnp.float32,interpret_on_cpu=True)
-    with generation.assumed(tone),generation.chosen(grouped_matmul='mosaic'),grouped_matmul.weighed() as calls:
+    with (generation.assumed(tone), generation.chosen(grouped_matmul='mosaic'),
+          grouped_matmul.weighed() as calls):
         y=jax.jit(run)(x,w,gather,scatter)
     acc=np.asarray(x[np.asarray(gather)],np.float32)*np.where(np.arange(72)[:,None]<7,1,2)
     plain=acc+(acc[-1:] if nonlocal_read else 1)
