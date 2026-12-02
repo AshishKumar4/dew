@@ -34,6 +34,7 @@ from dew.distributed.batches import DevicePrefetchIterator
 from dew.inputs import Field, InputSpec
 from dew.interop.hf_decoders import translate_config
 from dew.lora import LoRA
+from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture, NormSpec, RematPolicy
 from dew.nn.backbones.decoder_stack import Loop
@@ -432,6 +433,23 @@ def test_s5_real_maps_complex_recurrence_and_bidirectional_output():
     one = S5Layer(8, 4)
     assert one.model_flops(LENGTHS) == 8 * 8 * 4 * 7
     assert BidirectionalS5Layer(8, 4).model_flops(LENGTHS) == 2 * one.model_flops(LENGTHS) + 4 * 8 * 8 * 7
+
+
+def test_a_dits_depth_reads_count_the_products_its_forward_adds():
+    """A DiT under DeepCrossAttention's residual (`SimpleDiT.attention_residuals`) counts beside the plain
+    DiT's work each block's query, key and value reads' scores and the last read's: as many products as
+    its forward traces beside the plain DiT's."""
+    images, times = jnp.ones((2, 8, 8, 3)), jnp.ones((2,))
+    lengths = np.array([16, 16], np.int64)
+
+    def counted_and_traced(model):
+        variables = model.init(jax.random.key(3), images, times)
+        return model.image_flops(lengths, 3), forward_products(model.apply, variables, images, times)
+
+    plain = SimpleDiT(emb_features=8, num_heads=2, num_layers=3, patch_size=2)
+    crossed = counted_and_traced(plain.clone(attention_residuals=AttentionResiduals.deep_cross(window=2)))
+    plain_counts = counted_and_traced(plain)
+    assert crossed[0] - plain_counts[0] == crossed[1] - plain_counts[1] > 0
 
 
 def test_dit_counts_routed_tokens_modulation_and_output_but_not_remat():
@@ -955,6 +973,17 @@ def _counted_and_traced(model):
     operands = (jnp.ones((2, 4), jnp.int32),)
     variables = model.init(jax.random.key(201), *operands)
     return model.model_flops(lengths), forward_products(model.apply, variables, *operands)
+
+
+@attending("reference")
+def test_a_deep_cross_decoders_site_norms_count_each_gated_run():
+    """Under DeepCrossAttention's residual (`AttentionResiduals.deep_cross`) each layer's key and value sites
+    norm their own reads as its input norm does, its gate among it: each gated norm counts its gate's two
+    maps each time a call runs it, as many products as the forward traces beside the ungated decoder's."""
+    base = {"causal": False, "attention_residuals": AttentionResiduals.deep_cross(window=2)}
+    plain = _counted_and_traced(decoder(**base))
+    gated = _counted_and_traced(decoder(**base, norms=dict.fromkeys(GATED_NORM_SITES, NormSpec(gate_rank=2))))
+    assert gated[0] - plain[0] == gated[1] - plain[1] > 0
 
 
 @attending("reference")

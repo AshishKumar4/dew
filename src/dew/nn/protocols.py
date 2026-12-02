@@ -1070,20 +1070,6 @@ class ProjectionGroup:
         """Whether `params`, the parameters at `path`, hold the group packed or every member."""
         return self.packed in params or all(member in params for member in self.members)
 
-    def apart(self, projection: Callable[[jax.Array], jax.Array],
-              inputs: Sequence[jax.Array]) -> tuple[jax.Array, ...]:
-        """Each member's output of its own input, `inputs` in member order, through the packed
-        `projection`: the projection run once on each distinct input, keeping that member's columns of it
-        (`split`). Exact under whatever wraps the projection (a bias, an adapter, a quantization), as one
-        product's columns are the members' own products, where slicing its kernel would read the wrapper's
-        parameters by hand."""
-        outputs: list[tuple[jax.Array, ...]] = []
-        for index, each in enumerate(inputs):
-            # An input an earlier member reads too is projected once.
-            same = next((at for at, before in enumerate(inputs[:index]) if before is each), None)
-            outputs.append(self.split(projection(each)) if same is None else outputs[same])
-        return tuple(output[index] for index, output in enumerate(outputs))
-
 
 type Routes = tuple[jax.Array, jax.Array | None]
 """A routing replay for one layer: `[..., top_k]` expert ids the rollout
