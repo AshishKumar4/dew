@@ -42,7 +42,7 @@ from .derivatives import KernelGlue, contracted, declared_tangent, with_tangents
 from .kernels import projections
 from .kernels.formats import PACKED_FORMATS, Bf16Window, NvFp4, TernaryWeights
 from .precision import accumulated, biased, exact_products, float32_dot_general, refuse_recipe
-from .sharding import contracted_alike, declared, on_shards
+from .sharding import contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
 """Whether Qwix is installed (`dew.quantization`'s extra), whose rules a layer's product may fall under."""
@@ -202,44 +202,24 @@ def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, di
     template reads no policy from a callable, and the bias is added past it. `tensor_scale`, the rows' under
     a delayed-scaling NVFP4 recipe that takes the product (`history_scale`), which the template's product
     hands its recipe (`projections.recipe_general`). `columns`, where given, takes the columns the product
-    keeps of the whole `kernel`, a plain product's (`_column_product`)."""
+    keeps of the whole `kernel` (`column_product`), the template's product placing the whole kernel first
+    (`projections.dot_general`'s `columns`): a plain product's alone, refused under any other."""
     extents = projections.extents(inputs.shape, kernel.shape, dimensions)
     product = layer.dot_general if layer.dot_general is not None else _accumulated_dot_general
-    if columns is not None:
-        return _column_product(layer, product, inputs, kernel, dimensions, bias, columns)
+    if columns is not None and (layer.dot_general_cls is not None or intercepted()
+                                or layer.dot_general not in (None, float32_dot_general)):
+        raise ValueError(f"{layer.name}'s product is a wrapper's or its own, which no column selection "
+                         "stands in for")
     if layer.dot_general_cls is not None:
         refuse_recipe("a quantizer's product class", *extents)
         product = layer.dot_general_cls()
     elif intercepted():
         refuse_recipe("a wrapper's product (an adapter's, a quantizer's)", *extents)
     elif layer.dot_general in (None, float32_dot_general):
-        return projections.dot_general(product, projections.kernel_path(layer))(
+        return projections.dot_general(product, projections.kernel_path(layer), columns)(
             inputs, kernel, dimensions, precision=layer.precision, bias=bias, tensor_scale=tensor_scale)
     out = product(inputs, kernel, dimensions, precision=layer.precision)
     return out if bias is None else biased(out, bias)
-
-
-def _column_product(layer: nn.Dense | nn.DenseGeneral, product: Callable, inputs: Array, kernel: Array,
-                    dimensions, bias: Array | None, columns: Callable[[Array], Array]) -> jax.Array:
-    """A plain layer's product of `inputs` by the `columns` it keeps of its whole `kernel`, plus `bias` (those
-    columns' already), the kernel placed as its whole product places it: where a launch takes a device's rows
-    of the whole product (`projections.mapped_shards` at the kernel's path), each device's rows its own call,
-    the whole kernel gathered there and its columns taken in the map (`on_shards`); elsewhere the whole kernel
-    as the partitioner's product reads it (`projections.held_whole`), then its columns. The product of the
-    columns is the template's own over them (`projections.dot_general`), as a projection of that width runs,
-    its placement the whole kernel's rather than read again at a narrower shape."""
-    path = projections.kernel_path(layer)
-    plain = projections.dot_general(product)
-    shards = projections.mapped_shards(inputs, (kernel,), (path,), inputs.dtype, layer.precision)
-    if shards is not None:
-        split, gathered = shards
-        def kept(rows, whole):
-            return plain(rows, columns(whole), dimensions, precision=layer.precision)
-
-        out = on_shards(kept, split, (inputs, kernel), gathered=gathered)
-        return out if bias is None else biased(out, bias)
-    (kernel,) = projections.held_whole(inputs, (kernel,), (path,))
-    return plain(inputs, columns(kernel), dimensions, precision=layer.precision, bias=bias)
 
 
 def plain_product(path: tuple | None = None):
@@ -276,7 +256,7 @@ def _biased(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dim
     given, takes the product, `taken(product)` of `product(inputs, kernel)`, as its caller forms it (a
     joined projection's kernels joined on each device's rows, `dew.nn.joined.joined_dense`; `kernel` then
     one of them, its dtype the product's), the bias added past it as here. `tensor_scale`, `_product`'s.
-    `columns`, where given, takes the columns the product keeps of the whole `kernel` (`Dense.column_product`:
+    `columns`, where given, takes the columns the product keeps of the whole `kernel` (`column_product`:
     `bias` and `stored` given as those columns already), the kernel's placement read whole (`_product`)."""
     select = columns or (lambda leaf: leaf)
     take = taken or (lambda product: product(inputs, kernel))
@@ -586,9 +566,9 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
     (`watched_or_owned`, asked before any method of it is called; `Dense.product_owned`: a quantizer's rule
     over its path), no low-precision recipe taking its whole width or the columns' (`projections.
     recipe_takes`), and inputs to multiply. Its operands are promoted whole, its kernel placed as its whole
-    product places it (`_column_product`), its product the template's over the columns. None elsewhere:
-    its caller then takes its whole call. What a packed group's member reads of its own input
-    (`dew.nn.joined.members_apart`)."""
+    product places it (`projections.dot_general`'s `columns`), its product the template's over the
+    columns. None elsewhere: its caller then takes its whole call. What a packed group's member reads of
+    its own input (`dew.nn.joined.members_apart`)."""
     if type(layer) is not Dense or watched_or_owned(layer) or jnp.size(inputs) == 0 or layer.product_owned():
         return None
     depth = jnp.shape(inputs)[-1]

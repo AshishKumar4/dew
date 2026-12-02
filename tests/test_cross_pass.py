@@ -512,20 +512,22 @@ def _watched(apply):
 def test_a_packed_attention_a_wrapper_intercepts_runs_its_packed_call_on_each_site():
     """Where a wrapper intercepts the packed projection's own call (a Flax method interceptor doubling its
     output), no product of its columns stands in for that call: each later pass runs the packed layer's own
-    call, intercepted, on each site's input (`joined.members_apart`'s fallback), more products than its own
-    three projections trace, its logits theirs under the same wrapper, each doubled (check 1 against them
-    in float64)."""
-    from test_model_flops import forward_products
-
+    call, intercepted, on each site's input (`joined.members_apart`'s fallback), its logits its own three
+    projections' under the same wrapper, each doubled (check 1 against them in float64). The products its
+    compiled program runs (`hlo_flops`' hardware count) exceed its own projections', which the model's
+    analytic counts take."""
     from dew.nn.projections import pack_projections
+    from dew.telemetry.instrumentation import hlo_flops
 
     looped = decoder("attention", steps=3)
     draw, groups = _packed_for_the_plain_decoder(looped)
     variables, ids = draw(0)
     packed_tree = pack_projections(variables, groups)
     watched = _watched(looped.apply)
-    assert forward_products(watched, packed_tree, ids) > forward_products(watched, variables, ids)
     apply = jax.jit(watched)
+    executed = [hlo_flops(apply.lower(tree, ids).compile()) for tree in (packed_tree, variables)]
+    assert all(found.unsized == found.bounded == 0 for found in executed)  # each a count, no bound
+    assert executed[0].hardware > executed[1].hardware
 
     @as_given
     def packed(variables, ids):
