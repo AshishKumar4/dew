@@ -2266,11 +2266,13 @@ def _output_launch(call, route, arguments, options):
     from .templates.gemm import grouped_epilogue
 
     implementation, ba = call.bound[route.kernel]
-    pin = implementation.pinned(ba)
+    pin = implementation.pinned(ba, exact=True)
     if pin is not None:
-        pin = implementation.taken(ba)
+        implementation.taken(ba)
     checked = grouped_epilogue.restriction(ba)
     if checked is None:
+        if pin is None and implementation.pinned(ba) is not None:
+            implementation.taken(ba)
         why = selection.Refusal('epilogue domain', 'the epilogue needs the whole grouped output',
                                 'ledger 13734', 'handoff')
         return dataclasses.replace(route, kernel='xla', refusal=why), XLA
