@@ -477,8 +477,12 @@ class PlanRefused(RuntimeError):
 
     def __init__(self, probes: Sequence[Probe], allocators: Sequence[Mapping[str, int]] = (),
                  candidates: Sequence[int] = (), variants: bool = True,
-                 asked: Sequence[Mapping[str, JSON]] = (), jump: Mapping[str, JSON] | None = None):
+                 asked: Sequence[Mapping[str, JSON]] = (), jump: Mapping[str, JSON] | None = None, *,
+                 least: Probe | None = None):
         self.probes, self.allocators = tuple(probes), tuple(allocators)
+        # The miss of the place that needs least at the finest split, where the search refused by it
+        # (`FitSearch.settled_least`): every candidate a search on more room could reach misses by as much.
+        self.least = least
         # Each rung the search asked past its start, in order, with what it found there (`FitSearch.said`).
         self.asked = tuple(asked)
         # What its jump read off the start's schedule, or why it read none (`FitSearch.jump`).
@@ -1166,6 +1170,9 @@ class FitSearch[LossT, EffectsT]:
     """Whether the search is the offline frontier's (`dew.training.ahead.compile_ahead`), which reads the
     weights each compile gathers (`Probe.weight_gathers`): a module's text read for each, which a run's own
     search spares its start."""
+    least: Probe | None = None
+    """The miss of the place that needs least at the finest split (`settled_least`), where the search refused
+    by it, which no place of its ladder needs less than (`PlanRefused.least`)."""
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline
     asks none of again (`below`)."""
@@ -1262,7 +1269,8 @@ class FitSearch[LossT, EffectsT]:
         if split is None:
             allocators = [device_memory(device) for device in local_devices(self.mesh)]
             raise PlanRefused(self.probes, allocators, candidates, self.unmeasured_lighter(),
-                              self.outcomes, self.jump) from (self.refusals[-1] if self.refusals else None)
+                              self.outcomes, self.jump, least=self.least) from (
+                                  self.refusals[-1] if self.refusals else None)
         return self.found(split), tuple(self.probes)
 
     def above(self, candidates: Sequence[int], split: int) -> tuple[Probe, ...]:
@@ -1621,8 +1629,12 @@ class FitSearch[LossT, EffectsT]:
         where its miss was within what they hold by count, else, past every rung asked joined, in the
         climb's order before the search gives up (`Parting`). The place the start's schedule reads as fitting
         is asked second (`jumped`): where the start's first miss computes no split that fits, before the
-        start's finer splits (`start_walked`), else past them. No rung is asked twice; every process asks the
-        same."""
+        start's finer splits (`start_walked`), else past them. Where every process's start prices no place of
+        the ladder as fitting (`jumped`'s `none_fits`), the second compile is the place that needs least at
+        the finest split (`least_place`), which settles the search: its plan where it fits, the pricing read
+        short, else the search's refusal (`least`), no place needing more asked (owner, BIBLE §6: at most two
+        compiles; row 8411: a fit whose devices held the streamed step alone climbed 12 to 14 compiles to its
+        refusal). No rung is asked twice; every process asks the same."""
         start = self.rung_now()
         after = functools.partial(self.after, candidates)
         split, resumed = self.start_walked(candidates, first)
@@ -1667,6 +1679,8 @@ class FitSearch[LossT, EffectsT]:
         if split is not None:
             self.said(named)
             return split
+        if self.jump.get("none_fits"):
+            return self.settled_least(start, 1 if parting.estimate else group, candidates, named)
         if resumed is not None:
             # On from where the start's walk stopped: its next split, down past a fit to the one after its
             # miss, as its walk would have gone on.
@@ -1716,6 +1730,40 @@ class FitSearch[LossT, EffectsT]:
         split = self.untried(candidates, jumped, self.fits_here)
         self.said(named)
         return split
+
+    def settled_least(self, start: Rung, ns_group: int | None, candidates: Sequence[int],
+                      named: list[str]) -> int | None:
+        """The finest of `candidates`, where the place that needs least (`least_place`, joining the stacks
+        `ns_group` at a time) fits there, the search left at it; else None, the search refused by that
+        place's miss (`least`): no place of the ladder needs less, so every one misses by at least as much.
+        Asked once, `named` naming it (`asked`), its outcome said with the rest (`said`)."""
+        least, finest = self.least_place(start, ns_group), candidates[-1]
+        self.at(least)
+        if least not in self.asked:
+            self.asked.append(least)
+            named.append(self.rung())
+        _log.warning("the start's schedule reads no place of the ladder as fitting; compiling the place that "
+                     "needs least at %d microbatches (%s)", finest,
+                     json.dumps(self.current(), sort_keys=True))
+        asked = next((probe for probe in self.probes if probe.split == finest
+                      and json.dumps(probe.rung, sort_keys=True) == self.rung()), None)
+        fits = self.fits_here(finest) if asked is None else asked.fits
+        self.said(named)
+        if fits:
+            return finest
+        self.least = self.probes[-1] if asked is None else asked
+        return None
+
+    def least_place(self, start: Rung, ns_group: int | None) -> Rung:
+        """The ladder's place past `start` that needs least (`ladder`): its last remat rung at its last head
+        rung, under XLA's defaults where those are another program (`own_defaults`), reading no narrow copies,
+        joining its Newton-Schulz stacks `ns_group` at a time and keeping no gathered weights; `start`'s
+        modules and head so where the ladder holds no place past it."""
+        defaults = self.own_defaults()
+        ladder = self.ladder(start, narrow=False, ns_group=ns_group, remat_set=self.remat_set,
+                             defaults=defaults)
+        place = ladder[-1][-1] if ladder else dataclasses.replace(start, xla_defaults=defaults[-1])
+        return dataclasses.replace(place, narrow=False, ns_group=ns_group, gathered=False)
 
     def jumps(self, start: Rung, narrow: bool, group: int | None, candidates: Sequence[int], named: list[str],
               ask: Callable[[Rung, str, int], int | None], parted: Callable[[Rung], int | None]
@@ -2041,7 +2089,11 @@ class FitSearch[LossT, EffectsT]:
             return None
         common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
         if not common:
-            self.jump = {"jumped": False, "why": "no place every process reads as fitting", **missed}
+            # Where every process priced its start's measured shortfall and read no place as fitting, the
+            # ladder's least is the search's one compile more (`settled_least`).
+            shorts = all(self.gather(any(self.shortfall_at(begun, split) is not None for split in profiles)))
+            self.jump = {"jumped": False, "why": "no place every process reads as fitting",
+                         "none_fits": shorts and not any(read), **missed}
             return None
         if start.tile is None:
             # A head's route the run left to the search: among the places of one recomputation (the same
