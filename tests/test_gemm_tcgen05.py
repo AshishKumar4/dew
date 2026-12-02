@@ -106,7 +106,7 @@ def the_shared_mainloop_runs_exactly_on_blackwell():
 @pytest.mark.parametrize("depth", [576, 1088], ids=["nine steps", "seventeen steps"])
 def test_a_blackwell_tiles_sum_holds_every_step_however_its_rotations_fall(depth):
     """A dense product on tcgen05's bundle at a depth whose steps (64 deep, a ring of four stages) no tile's
-    rotations divide: its walk takes a rotation of the ring a trip (`mosaic.stepping`), so a tile past the
+    rotations divide: its walk takes a rotation of the ring a trip (`rings.stepping`), so a tile past the
     first starts within a rotation, and each step's products add onto the tile's sum but at its first step
     (the tensor-memory accumulator's `accumulate`), over integers from -1 to 1 bitwise numpy's at every
     tile; interpreted as an sm100."""
