@@ -2166,20 +2166,8 @@ def cotangent_product(cotangents: jax.Array, operand: jax.Array,
     """A tile's score cotangents `[bq, bk]` (fp32, scaled) times the call's queries or keys `operand` by the
     mainloop's `dot` (dQ's `dS K`, `dot(a, b) = a @ b`; dK's `dSᵀ Q`, its transposed product
     `dot(a, b) = aᵀ @ b`, which a mainloop issues from where the tile lies), fp32: its parts' products
-    (`cotangent_parts`), each taken back by its power of two, summed in order. The accurate form's bf16
-    cotangents below `2^-110`, whose later parts fall under bf16's least subnormal, take three products of
-    their own, raised by `2^64` and taken back (`product.ranged`), only where the tile holds one (row 6639:
-    an ordinary tile's three products as before, its compare and its vote beside them)."""
-    if not (accurate and jnp.dtype(operand.dtype) == jnp.dtype(jnp.bfloat16)):
-        return summed_products(cotangent_parts(cotangents, operand.dtype, accurate=accurate), operand, dot)
-    large, raised = product.ranged(cotangents)
-    total = summed_products(cotangent_parts(large, operand.dtype, accurate=True), operand, dot)
-
-    def small() -> jax.Array:
-        return total + taken_back(summed_products(cotangent_parts(raised, operand.dtype, accurate=True),
-                                                  operand, dot), float(-product.RAISED))
-
-    return jax.lax.cond(jnp.any(raised != 0), small, lambda: total)
+    (`cotangent_parts`), each taken back by its power of two, summed in order."""
+    return summed_products(cotangent_parts(cotangents, operand.dtype, accurate=accurate), operand, dot)
 
 
 def summed_products(parts: Parts, operand: jax.Array,
