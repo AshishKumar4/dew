@@ -711,7 +711,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     def reindex(state: DecoderState, rows: jax.Array) -> DecoderState:
         return _reindexed(state, rows)
 
-    regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None)
+    regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None,
+                                  looped=getattr(model, "loop", None) is not None)
 
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
@@ -738,17 +739,20 @@ def _reindexed(state: DecoderState, rows: jax.Array,
 
 
 def _regrouped(advance: strategies.Advance, state: DecoderState, rows: jax.Array, token: jax.Array,
-               active: jax.Array, *, rebuilding: bool) -> DecoderState:
+               active: jax.Array, *, rebuilding: bool, looped: bool) -> DecoderState:
     """`DecodeOps.regrouped`: `advance(reindex(state, rows), token, active)`, a scanned run's bank gathered by
     its layers as they step (`RegroupedCall`), every other leaf before, where the call's one trace shows each
     such bank gathered so, once, by its run: that trace's staged program is the call, its primitives bound
     where the call runs as the trace bound them, so the model is traced once. Elsewhere the two run apart:
     where the rows change their count (a bank's shape the scan carries), a bank lies in host memory, a row
     may rebuild its caches from its history (`rebuilding`, which reads the gathered cache), or the stack
-    reads its banks otherwise (its layers unrolled; a loop's passes, which read their banks under other
-    runs' names or the step's entered cache again), its staged program left unread."""
+    reads its banks otherwise (its layers unrolled), its staged program left unread; a loop's passes
+    (`looped`), which read their banks under other runs' names or the step's entered cache again, run apart
+    untraced under the regroup, so every model is traced once a step but a stack that reads its banks
+    otherwise, whose first trace shows it."""
     deferred = deferred_runs(state.cache)
-    if not deferred or rows.shape[0] != state.logits.shape[0] or (rebuilding and state.tokens is not None):
+    if (looped or not deferred or rows.shape[0] != state.logits.shape[0]
+            or (rebuilding and state.tokens is not None)):
         return advance(_reindexed(state, rows), token, active)
     gathered = _reindexed(state, rows, deferred)
     with RegroupedCall(rows) as regroup:
