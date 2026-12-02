@@ -112,7 +112,8 @@ def test_turned_forked_adds_cancelling_given_slots_do_not_overflow_on_template()
     assert operands.state is not None and operands.turn is not None
     assert operands.log_decay is not None and operands.beta is not None
     magnitude = np.float32(3.0 * 2.0 ** 126)
-    state = (jnp.zeros_like(operands.state)
+    shape = (operands.state.shape[0], 2, *operands.state.shape[2:])
+    state = (jnp.zeros(shape, operands.state.dtype)
              .at[:, 0, :, :2, :].set(magnitude)
              .at[:, 1, :, :2, :].set(-magnitude))
     turn = jnp.zeros_like(operands.turn)
@@ -217,37 +218,47 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
                                                                 & (np.abs(exact_np) <= huge)))
         assert np.all(np.isfinite(got_np[normal])), (got_np.shape, np.sum(~np.isfinite(got_np[normal])))
 
-    # One-token consumer loading and adding stored slot 1 with readout cotangent 3 * 2^126 and zero decay:
-    # the unscaled sum (6 * 2^126) overflows fp32 unless `_gather_slot` doubles the slot's scale.
+    # One-token consumer loading and adding stored slot 1 with readout cotangent ~3 * 2^126 and zero decay:
+    # the unscaled sum (~6 * 2^126) overflows fp32 unless `_gather_slot` doubles the slot's scale.
     doc_firsts = ((0, 2),)
     doc_loads, doc_stores, doc_adds = ((0, 2),), ((1, 0),), ((0, 2),)
-    query = jnp.zeros((1, 3, 1, 4), jnp.float32).at[0, 2, 0, :2].set(jnp.asarray([1.0, 1.0], jnp.float32))
-    key = (jnp.zeros((1, 3, 1, 4), jnp.float32)
-           .at[0, 0, 0, :2].set(jnp.asarray([1.0, -0.5], jnp.float32))
-           .at[0, 1, 0, :2].set(jnp.asarray([-0.25, 0.75], jnp.float32)))
-    value = jnp.zeros((1, 3, 1, 2), jnp.float32).at[0, :2, 0, 0].set(jnp.float32(2.0 ** -120))
-    d_out = jnp.zeros((1, 3, 1, 2), jnp.float32).at[0, 2, 0, 0].set(jnp.float32(3.0 * 2.0 ** 126))
-    log_decay = jnp.zeros((1, 3, 1), jnp.float32)
-    beta = jnp.asarray([[[1.0], [1.0], [0.0]]], jnp.float32)
-    turn = jnp.zeros((1, 3, 1, 2), jnp.float32).at[0, 0, 0, 0].set(0.3).at[0, 1, 0, 0].set(0.5)
-    given_state = jnp.zeros((1, 1, 1, 4, 2), jnp.float32)
-    d_final = jnp.zeros((1, 1, 4, 2), jnp.float32)
     docs = (jnp.asarray(doc_firsts, jnp.int32), jnp.asarray(doc_loads, jnp.int32),
             jnp.asarray(doc_stores, jnp.int32), jnp.asarray(doc_adds, jnp.int32))
-    unit_turned = dataclasses.replace(TURNED, scale=1.0)
-    d_turn = jax.jit(lambda: turned.turn_gradient(
-        query, key, value, d_out, log_decay, beta, given_state, d_final, turn, None, scale=1.0, group=1,
-        pairs=unit_turned.turns, documents=docs, held=1, chunk=4))()
-    assert np.all(np.isfinite(np.asarray(d_turn)))
-    with jax.enable_x64():
-        small_chunk = Chunk(query.astype(jnp.float64), key.astype(jnp.float64), value.astype(jnp.float64),
-                            log_decay=log_decay.astype(jnp.float64), beta=beta.astype(jnp.float64),
-                            turn=turn.astype(jnp.float64), state=given_state.astype(jnp.float64))
-        exact_turn = jax.jit(lambda op, cot: with_gradients(
+    unit_turned = dataclasses.replace(TURNED, scale=1.0, turns=2)
+    log_decay = jnp.zeros((1, 3, 1), jnp.float32)
+    beta = jnp.asarray([[[1.0], [1.0], [0.0]]], jnp.float32)
+    given_state = jnp.zeros((1, 1, 1, 4, 2), jnp.float32)
+    d_final = jnp.zeros((1, 1, 4, 2), jnp.float32)
+
+    def draw_gather(seed: int):
+        rng = np.random.default_rng([8284, seed])
+        q = np.zeros((1, 3, 1, 4), np.float32)
+        q[0, 2, 0, :2] = rng.standard_normal(2)
+        k = np.zeros((1, 3, 1, 4), np.float32)
+        k[0, :2, 0, :2] = rng.standard_normal((2, 2))
+        v = np.zeros((1, 3, 1, 2), np.float32)
+        v[0, :2, 0, 0] = rng.standard_normal(2) * (2.0 ** -120)
+        do = np.zeros((1, 3, 1, 2), np.float32)
+        do[0, 2, 0, 0] = rng.choice([-1.0, 1.0]) * rng.uniform(2.5, 3.0) * (2.0 ** 126)
+        t = np.zeros((1, 3, 1, 2), np.float32)
+        t[0, :2, 0, 0] = rng.uniform(-1.0, 1.0, 2)
+        return tuple(jnp.asarray(x) for x in (q, k, v, do, t))
+
+    def ours_gather(q, k, v, do, t):
+        return turned.turn_gradient(
+            q, k, v, do, log_decay, beta, given_state, d_final, t, None, scale=1.0, group=1,
+            pairs=unit_turned.turns, documents=docs, held=1)[:, :2]
+
+    def ref_gather(q, k, v, do, t):
+        dtype = q.dtype
+        scaled_v = v * jnp.asarray(2.0 ** 64, dtype)
+        scaled_do = do * jnp.asarray(2.0 ** -64, dtype)
+        small = Chunk(q, k, scaled_v, log_decay=log_decay.astype(dtype), beta=beta.astype(dtype),
+                      turn=t, state=given_state.astype(dtype))
+        return with_gradients(
             lambda given: document_by_document(
                 unit_turned, given, documents=doc_firsts, loads=doc_loads, stores=doc_stores,
-                adds=doc_adds))(op, cot)[1].turn)(
-            small_chunk, (d_out.astype(jnp.float64), d_final.astype(jnp.float64)))
-    storing_got, storing_exact = np.asarray(d_turn[:, :2]), np.asarray(exact_turn[:, :2])
-    assert np.any(np.abs(storing_exact) > 1.0), storing_exact
-    np.testing.assert_allclose(storing_got, storing_exact, rtol=1e-5, atol=1e-6)
+                adds=doc_adds))(small, (scaled_do, d_final.astype(dtype)))[1].turn[:, :2]
+
+    assert_as_exact(ours_gather, ref_gather, draw_gather, "turned forked adds large gather scale",
+                    seeds=8, truth_fn=ref_gather)
