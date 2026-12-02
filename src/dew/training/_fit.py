@@ -511,9 +511,10 @@ class FitRun:
     step too: bounded by their device code as the compiler's executables are (`CodeBounded`), each charged
     the most any process's code for it holds, so every process lets the same steps go and compiles a shape
     it met again together; the step being run is held by its caller."""
-    passes: set[int | None] = dataclasses.field(default_factory=set)
-    """The pass count of each step it compiled (`PhasePasses.current`, None for the objective's own), which a
-    step of a phase no step ran begins afresh by (`PhasePasses.begins`), whatever steps `compiled` let go."""
+    programs: set[Hashable] = dataclasses.field(default_factory=set)
+    """What each step it compiled runs beside its batch (`PhasePasses.program`: its pass count and device
+    steps), which a step of a phase no step ran begins afresh by (`PhasePasses.begins`), whatever steps
+    `compiled` let go."""
     cooling: Mapping[str, object] | None = None
     """The cooldown branch the run is to run at its current step before it reads on, resolved
     (`dew.training.cooldown.Pending`): one its checkpoints kept unfinished, as the pool agreed it, or
@@ -621,12 +622,12 @@ class FitRun:
                      "'exact' refuses it)", ", ".join(differs))
 
     def hold_step(self, signature: Hashable, step: tuple, executable: jax.stages.Compiled | None,
-                  planned: Planned | None, passes: int | None) -> None:
-        """Hold `step`, compiled for `signature` at `passes` (`PhasePasses.current`), charged the device code
-        of its `executable` and its `planned` sampled step's as every process charges it (`compiled`)."""
+                  planned: Planned | None, program: Hashable) -> None:
+        """Hold `step`, compiled for `signature` running `program` (`PhasePasses.program`), charged the device
+        code of its `executable` and its `planned` sampled step's as every process charges it (`compiled`)."""
         sampled = None if planned is None or planned.sampled is None else planned.sampled.executable
         self.compiled.hold(signature, step, max(from_every_process(code_bytes(executable, sampled))))
-        self.passes.add(passes)
+        self.programs.add(program)
 
     def placing(self, phases: PhasePasses) -> Reads:
         """What placement reads a batch's mask by (`shard_batch`'s `reads`): the mask of the step of the batch
