@@ -237,8 +237,13 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     dx = _mm((gram * decay).T, dy) + _mm(b * leaving[:, None], dnext.T)
     db = _mm(dgram.T, c) + written * leaving[:, None]
     dc = _mm(dgram, b) + entered[:, None] * _mm(dy, state)
-    # Sum decaying chunk terms smallest-first (reverse time) so dstate stays on par with reverse tokenwise.
-    dstate = _mm(jnp.flip(dy * entered[:, None], axis=0).T, jnp.flip(c, axis=0)) + alpha * dnext
+    # Sum decaying chunk terms smallest-first in 8-row TPU-aligned tiles so dstate matches reverse tokenwise
+    # without `lax.rev` (unimplemented in Mosaic TPU lowering).
+    wdy = dy * entered[:, None]
+    step = 8 if wdy.shape[0] % 8 == 0 else wdy.shape[0]
+    dstate = alpha * dnext
+    for k in range(wdy.shape[0] - step, -1, -step):
+        dstate = dstate + _mm(wdy[k:k + step].T, c[k:k + step])
 
     dleaving = jnp.sum(written * b, axis=1) * leaving
     dsegments = (jnp.where(mask, outer * gram * decay, 0.0)
