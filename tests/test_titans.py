@@ -1024,3 +1024,111 @@ def test_titans_momentum_walk_keeps_cancelling_entering_pair_finite():
                                        theta, alpha, eta, state=(mem_in, mom_in), chunk=4, eps=1.0)
     np.testing.assert_array_equal(np.asarray(final_mem[0, 0, 0]), [3.0 * a, -a])
     np.testing.assert_array_equal(np.asarray(final_mom[0, 0, 0]), [a, 0.0])
+
+
+def test_inner_memory_preserves_mixed_binades_cancellations_jvp_and_subnormals():
+    """Pass-1 regression witnesses for `recurrence_inner` (row 14200):
+    1. Mixed-binade prefix `[2^126, -2^126, 2^-30]` (and reverse transpose) keeps `2^-30`, and an absent
+       momentum token with `S = 2^-30`, `W = 2^126` preserves `S = 2^-30`.
+    2. One live token with `mu = a = 1`, `S = 2^25`, `W = -2^25`, `u = 1` (and fp64 `2^54`) returns `W' = 1`.
+    3. Single-token JVP with `mu = 1`, `S = 2^127`, `dmu = 1`, `dS = -2^127`, `du = 2^127` stays `2^127`.
+    4. `_scaled_ratio` normalizes stored subnormals from bits (`2^-140 / 2^-100 = 2^-40` and derivatives)."""
+    # 1a. Mixed-binade forward and reverse-prefix transpose.
+    steps = jnp.asarray([2.0 ** 126, -(2.0 ** 126), 2.0 ** -30], jnp.float32)
+    zero = jnp.zeros((), jnp.float32)
+    out, pull = jax.vjp(lambda e, s: recurrence_inner._prefix_added(0, e, s), zero, steps)
+    assert float(out[-1]) == np.float32(2.0 ** -30), out
+    de, ds = pull(steps)
+    assert float(de) == np.float32(2.0 ** -30), de
+    assert float(ds[0]) == np.float32(2.0 ** -30), ds
+
+    # 1b. Absent momentum token identity with mixed binades across S and W.
+    mu0, a0 = jnp.zeros((1, 1), jnp.float32), jnp.zeros((1, 1), jnp.float32)
+    absent = jnp.zeros((1, 1), bool)
+    s_small = jnp.asarray([[2.0 ** -30]], jnp.float32)
+    w_large = jnp.asarray([[2.0 ** 126]], jnp.float32)
+    m_abs, w_abs = recurrence_inner.momentum_walk(mu0, a0, absent, jnp.zeros((1, 1, 1), jnp.float32),
+                                                  s_small, w_large)
+    assert float(m_abs[0, 0, 0]) == np.float32(2.0 ** -30), m_abs
+    assert float(w_abs[0, 0, 0]) == np.float32(2.0 ** 126), w_abs
+
+    # 2. Entering-state cancellation in momentum_walk (fp32 and fp64).
+    one_g = jnp.ones((1, 1), jnp.float32)
+    live1 = jnp.ones((1, 1), bool)
+    _, w_f32 = recurrence_inner.momentum_walk(
+        one_g, one_g, live1, jnp.ones((1, 1, 1), jnp.float32),
+        jnp.asarray([[2.0 ** 25]], jnp.float32), jnp.asarray([[-(2.0 ** 25)]], jnp.float32))
+    assert float(w_f32[0, 0, 0]) == 1.0, w_f32
+    with jax.enable_x64(new_val=True):
+        one_64 = jnp.ones((1, 1), jnp.float64)
+        _, w_f64 = recurrence_inner.momentum_walk(
+            one_64, one_64, live1, jnp.ones((1, 1, 1), jnp.float64),
+            jnp.asarray([[2.0 ** 54]], jnp.float64), jnp.asarray([[-(2.0 ** 54)]], jnp.float64))
+        assert float(w_f64[0, 0, 0]) == 1.0, w_f64
+
+    # 3. Single-token JVP with cancelling tangent terms near FLT_MAX.
+    big = np.float32(2.0 ** 127)
+    primals = (one_g, one_g, jnp.zeros((1, 1, 1), jnp.float32),
+               jnp.asarray([[big]], jnp.float32), jnp.zeros((1, 1), jnp.float32))
+    tangents = (one_g, jnp.zeros_like(one_g), jnp.full((1, 1, 1), big, jnp.float32),
+                jnp.asarray([[-big]], jnp.float32), jnp.zeros((1, 1), jnp.float32))
+    _, (ds_t, dw_t) = jax.jvp(
+        lambda m_, a_, u_, s_, w_: recurrence_inner.momentum_walk(m_, a_, live1, u_, s_, w_),
+        primals, tangents)
+    assert float(ds_t[0, 0, 0]) == big, ds_t
+    assert float(dw_t[0, 0, 0]) == big, dw_t
+
+    # 4. Stored subnormal inputs in _scaled_ratio whose quotient and derivatives are normal.
+    sub = jax.lax.bitcast_convert_type(jnp.uint32(1 << 9), jnp.float32)  # 2^-140
+    norm_root = jnp.asarray(np.float32(2.0 ** -100))
+    ratio, pull_r = jax.vjp(lambda r, f: recurrence_inner._scaled_ratio(1, r, f), norm_root, sub)
+    assert float(ratio) == np.float32(2.0 ** -40), ratio
+    dr, df = pull_r(jnp.asarray(np.float32(2.0 ** -40)))
+    assert float(dr) == np.float32(-(2.0 ** 20)), dr
+    assert float(df) == np.float32(2.0 ** 60), df
+    with jax.enable_x64(new_val=True):
+        sub64 = jax.lax.bitcast_convert_type(jnp.uint64(1 << 24), jnp.float64)  # 2^-1050
+        r64 = recurrence_inner._scaled_ratio(1, jnp.asarray(2.0 ** -1010, jnp.float64), sub64)
+        assert float(r64) == 2.0 ** -40, r64
+
+
+@pytest.mark.mesh(devices=2)
+def test_inner_memory_pullbacks_under_shadowed_vmap_in_checked_shard_map():
+    """Differentiating `layer_normed`, `_prefix_added`, and `momentum_walk` under a local
+    `vmap(axis_name='data')` inside a checked `shard_map` over `'data'` leaves manual-axis sums to
+    `linear_map`'s transpose instead of running an internal `psum` (row 14200, `lanes.batched_pullback`)."""
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ('data',))
+    x = jnp.arange(1, 25, dtype=jnp.float32).reshape(2, 3, 4)
+    w = jnp.ones((4,), jnp.float32)
+    b = jnp.zeros((4,), jnp.float32)
+    mu = jnp.full((2, 3, 2), 0.5, jnp.float32)
+    a_g = jnp.full((2, 3, 2), 0.75, jnp.float32)
+    real = jnp.ones((2, 3, 2), bool)
+    upd = jnp.arange(1, 49, dtype=jnp.float32).reshape(2, 3, 2, 4)
+    init_s = jnp.ones((4,), jnp.float32)
+    init_w = jnp.full((4,), 2.0, jnp.float32)
+
+    def body(weight, s0, w0, xl, mul, al, reall, updl):
+        ln = recurrence_inner.layer_normed(xl, weight, b, 1e-5)
+        pref = recurrence_inner._prefix_added(0, s0, updl)
+        ms, ws = recurrence_inner.momentum_walk(mul, al, reall, updl, s0, w0)
+        return jnp.sum(ln) + jnp.sum(pref) + jnp.sum(ms) + jnp.sum(ws)
+
+    def sharded_loss(weight, s0, w0):
+        def per_device(x_d, mu_d, a_d, real_d, upd_d):
+            lanes = jax.vmap(functools.partial(body, weight, s0, w0), axis_name='data')(
+                x_d[0], mu_d[0], a_d[0], real_d[0], upd_d[0])
+            return jax.lax.psum(jnp.sum(lanes), 'data')
+
+        return jax.shard_map(per_device, mesh=mesh, in_specs=(P('data'),) * 5, out_specs=P(),
+                             check_vma=True)(x, mu, a_g, real, upd)
+
+    def plain_loss(weight, s0, w0):
+        lanes = jax.vmap(functools.partial(body, weight, s0, w0))(
+            x.reshape(6, 4), mu.reshape(6, 2), a_g.reshape(6, 2), real.reshape(6, 2), upd.reshape(6, 2, 4))
+        return jnp.sum(lanes)
+
+    got = jax.jit(jax.grad(sharded_loss, argnums=(0, 1, 2)))(w, init_s, init_w)
+    want = jax.jit(jax.grad(plain_loss, argnums=(0, 1, 2)))(w, init_s, init_w)
+    for g, ref in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(ref))
