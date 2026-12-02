@@ -1017,13 +1017,11 @@ def test_a_ramped_last_phase_of_a_short_order_ends_with_its_records():
 
 def assert_trained_by_their_phases(report: dict) -> None:
     """Each run of `phase_device_worker.runs` landed where plain SGD in NumPy lands over the batches its
-    phases read, each through its own phase's device step (`phase_device_worker.expected`), and each run
-    stopped and resumed where the run nobody stopped did."""
+    phases read, each through its own phase's device step (`phase_device_worker.expected`: exact, every sum
+    the run takes exact in float32), and each run stopped and resumed where the run nobody stopped did."""
     whole = {name: np.asarray(value) for name, value in report["whole"].items()}
-    initial = {name: np.asarray(value) for name, value in report["initial"].items()}
-    for name, value in phase_device_worker.expected(initial).items():
-        # The run's float32 steps against float64 ones: seven updates, each a sum over eight rows.
-        np.testing.assert_allclose(whole[name], value, rtol=1e-5, atol=1e-6, err_msg=name)
+    expected = phase_device_worker.expected(list(whole))
+    assert_same(whole, {name: value.astype(np.float32) for name, value in expected.items()}, "NumPy's steps")
     for run in (name for name in report if name.startswith("resumed")):
         assert_same({name: np.asarray(value) for name, value in report[run].items()}, whole, run)
 
@@ -1069,8 +1067,9 @@ def test_a_run_resumed_inside_a_later_phase_checks_its_start_through_that_phases
     host step fixing no field): a run stopped inside the second phase and resumed checks its state against
     the batch it reads through the second phase's device step, not the first's, and lands where the run
     nobody stopped lands."""
-    first = Memory(phase_device_worker.columns(0), identity="first").repeat().batch(8)
-    second = Memory({name: column for name, column in phase_device_worker.columns(1).items() if name != "a"},
+    first = Memory({name: phase_device_worker.columns(0)[name] for name in ("x", "a")},
+                   identity="first").repeat().batch(8)
+    second = Memory({name: phase_device_worker.columns(1)[name] for name in ("x", "b")},
                     identity="second").repeat().batch(8)
     data = compile(phases(DataPhase(first.map(_handed).map(phase_device_worker.Scaled()), Steps(2)),
                           DataPhase(second.map(_handed).map(phase_device_worker.Shifted()))),
@@ -1100,7 +1099,7 @@ def test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in():
 
     mesh = MeshSpec().build()
     rows = jax.device_count()
-    held = {name: column[:rows] for name, column in phase_device_worker.columns(0).items()}
+    held = {name: phase_device_worker.columns(0)[name][:rows] for name in ("x", "a", "b")}
     first, second = {**held, PHASE: Phase(0)}, {**held, PHASE: Phase(1)}
     selected = PhasePasses(phase_device_worker.Pooled())
     selected.read([(phase_device_worker.Scaled(),), (phase_device_worker.Shifted(),)])
