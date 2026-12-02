@@ -193,6 +193,23 @@ def test_a_prologued_forward_compiles_spill_free_at_its_derived_config(kept, pro
     compiled_spill_free("sm90", (4096, 32, 8, 128), kept, prologue)
 
 
+def test_a_prologue_states_its_registers_alike_inline_or_inside_a_call():
+    """A query prologue's register statement (`attention_mosaic_registers.prologue_registers`) of the
+    'rounded' prologue as written and the same prologue inside a `jax.jit` call: one statement, the call's
+    fp32 intermediate tile counted as the inline one is (train 1592's review: an inventory of a program's
+    own outputs alone priced the nested call's tiles as nothing)."""
+    from dew.nn.kernels.templates import attention_mosaic_program, attention_mosaic_registers
+
+    width, dtypes = 128, ("bfloat16", "float32")
+    kinds = (template.Kind.WIDTH, template.Kind.WIDTH)
+    with generation.assumed("sm90"):
+        family = attention_mosaic_program.bundle("sm90", jnp.bfloat16)
+        inline, nested = (attention_mosaic_registers.prologue_registers(family, 64, width, jnp.bfloat16, hook,
+                                                                        kinds, dtypes)
+                          for hook in (PROLOGUES["rounded"], jax.jit(PROLOGUES["rounded"])))
+    assert nested == inline, (nested, inline)
+
+
 @COMPILES_ON_CPU
 def test_a_prologue_reading_no_positions_lowers_where_its_consumers_take_it():
     """A query prologue that reads its rows' positions not at all (each entry times its width's weight),
