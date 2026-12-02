@@ -653,20 +653,32 @@ def test_an_entry_writes_gradient_lowers_for_a_tpu():
         assert {"ssd_forward", "ssd_backward"} <= names, (x64, names)
 
 
+def _narrowed_entries(hooks, seed: int):
+    """`entered_draw(..., entries=True)` narrowed to bf16 on query, key, value and beta."""
+    import dataclasses
+
+    from test_recurrence_chunk import entered_draw
+
+    operands, seeded = entered_draw(hooks, seed, entries=True)
+    narrow = {name: getattr(operands, name).astype(jnp.bfloat16)
+              for name in ("query", "key", "value", "beta") if getattr(operands, name) is not None}
+    return dataclasses.replace(operands, **narrow), seeded
+
+
 @pytest.mark.parametrize("case", ["siso", "mimo", "packed", "forked"])
 def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
     """Row 7940: turned scalar-decay calls (Mamba-3 SISO `apart=1`, MIMO `apart=2`, packed, and forked with
     entry writes and load rotations) route to `'tpu'` under `GATED_DELTA` on an assumed v5e and lower both
     forward and backward to Mosaic TPU `ssd_forward` and `ssd_backward` kernels."""
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
-    from test_recurrence_chunk import TURNED, entering_documents, narrowed_draw
+    from test_recurrence_chunk import TURNED, entering_documents
 
     from dew.nn.kernels.generation import TARGETS, assumed
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 
     if case == "forked":
-        base_op, seeded = narrowed_draw(TURNED, 0, entries=True)
+        base_op, seeded = _narrowed_entries(TURNED, 0)
         operands = entering_documents(base_op)
         seeded = (seeded[0].astype(operands.value.dtype), seeded[1])
         hooks = TURNED
@@ -762,7 +774,6 @@ def test_turned_calls_through_tpu_route_match_reference_check1(mode):
         chunk_on,
         document_by_document,
         entering_documents,
-        narrowed_draw,
         token_by_token,
     )
 
@@ -770,7 +781,7 @@ def test_turned_calls_through_tpu_route_match_reference_check1(mode):
         hooks = dataclasses.replace(TURNED, skip=False)
 
         def draw(seed: int):
-            op, cot = narrowed_draw(hooks, seed, entries=True)
+            op, cot = _narrowed_entries(hooks, seed)
             return op, (cot[0].astype(op.value.dtype), cot[1])
 
         def ours(op, cot):
