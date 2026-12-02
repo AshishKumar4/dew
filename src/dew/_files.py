@@ -26,18 +26,23 @@ import contextlib
 import contextvars
 import ctypes
 import errno
-import fcntl
 import functools
 import hashlib
+import io
 import logging
 import operator
 import os
 import secrets
+import shutil
 import stat
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 from etils import epath
+
+if sys.platform != "win32":
+    import fcntl
 
 
 def is_uri(path: str) -> bool:
@@ -155,7 +160,11 @@ _AT_FDCWD = -100
 
 def exchange_directories(staging: Path, directory: Path) -> None:
     """Exchange the directories `staging` and `directory` in one call, `staging` then holding the earlier
-    one; refused, both as they were, where the kernel or the filesystem has no such exchange."""
+    one; refused, both as they were, where the kernel or the filesystem has no such exchange (Windows has
+    none: no C library to ask for renameat2)."""
+    if sys.platform == "win32":
+        raise OSError(errno.ENOSYS, f"this system exchanges no directories in one call: {directory} is "
+                                    "replaced only so; export into a directory not yet made")
     libc = ctypes.CDLL(None, use_errno=True)
     try:
         exchange = libc.renameat2
@@ -316,10 +325,6 @@ def swapped(directory: Path, foreign: Callable[[Entries, Entries, Path], set[Pat
         os.close(lock)
 
 
-_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-"""How `_removed` opens a folder of a discarded tree: to read, a folder alone, a link not followed."""
-
-
 def _removed(tree: Path) -> None:
     """Remove `tree`, a tree of a save's own (a staging, the earlier tree an exchange put there, or a build
     another writer published before), as far as this process may: a folder whose read-only mode keeps an
@@ -337,6 +342,9 @@ def _removed(tree: Path) -> None:
     if not os.path.lexists(tree) or os.path.islink(tree):
         return
     log = logging.getLogger(__name__)
+    if sys.platform == "win32":
+        _removed_by_path(tree, log)
+        return
     try:
         named = os.lstat(tree)
     except OSError as gone:
@@ -361,6 +369,26 @@ def _removed(tree: Path) -> None:
         log.warning("could not remove a save's discarded tree %s: %s", tree, left)
     finally:
         os.close(root)
+
+
+def _removed_by_path(tree: Path, log: logging.Logger) -> None:
+    """`_removed` on Windows, which has no descriptor-relative calls (`dir_fd`) to walk a tree by: `tree`
+    removed by its paths (`shutil.rmtree`), which removes a junction or link in it without entering it
+    (CPython 3.8: "On Windows, will no longer delete the contents of a directory junction before removing the
+    junction"), so nothing outside the tree is touched; an entry whose read-only attribute keeps it made
+    writable to remove it, and one that still is not removed logged, not raised. A folder put in the tree's
+    place while it is removed is not told apart from it, as the descriptor walk tells it apart on POSIX."""
+    def left(function: Callable[..., object], path: str, failure: BaseException) -> None:
+        if isinstance(failure, PermissionError):
+            try:
+                os.chmod(path, stat.S_IWRITE)
+                function(path)
+                return
+            except OSError as again:
+                failure = again
+        log.warning("could not remove %s of a save's discarded tree: %s", path, failure)
+
+    shutil.rmtree(tree, onexc=left)
 
 
 def _emptied(root: int, log: logging.Logger) -> None:
@@ -667,14 +695,71 @@ def _lock_path(directory: Path) -> Path:
 
 @contextlib.contextmanager
 def _publishing(lock: int) -> Iterator[None]:
-    """Hold Dew's lock of a release's publication, an exclusive `flock` of its lock file (`lock`, its
-    descriptor, `_publication_lock`), so its publishers validate and replace it one at a time; released on
-    exit, the descriptor its caller's to close."""
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    """Hold Dew's lock of a release's publication, an exclusive lock of its lock file (`lock`, its
+    descriptor, `_publication_lock`; `locked`), so its publishers validate and replace it one at a time;
+    released on exit, the descriptor its caller's to close."""
+    locked(lock)
     try:
         yield
     finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
+        unlocked(lock)
+
+
+Lockable = int | io.IOBase
+"""What `locked` locks: an open file, or its descriptor."""
+
+
+def locked(file: Lockable, *, shared: bool = False, wait: bool = True) -> None:
+    """Lock the open `file` for this process: shared with other shared holders, or exclusive; waited for, or,
+    where `wait` is false, BlockingIOError raised while another holds it otherwise. On POSIX it is `flock`'s
+    lock of the file, held until `unlocked` or until every descriptor of it is closed. On Windows it is
+    LockFileEx's lock of the file's bytes from its first (portalocker's `Win32Locker`, a fresh OVERLAPPED a
+    call), held until `unlocked`: a close releases it only eventually, so its holder unlocks before it closes
+    (`unlocking`). A Windows lock is mandatory, so no other process reads the locked bytes while it is held
+    exclusively: only a file whose bytes carry nothing is locked so (a pin, a publication's lock file, a
+    rank's lock)."""
+    if sys.platform == "win32":
+        from portalocker import exceptions
+        from portalocker.constants import LockFlags
+        from portalocker.portalocker import Win32Locker
+
+        flags = (LockFlags.SHARED if shared else LockFlags.EXCLUSIVE) | (
+            LockFlags(0) if wait else LockFlags.NON_BLOCKING)
+        try:
+            Win32Locker().lock(file, flags)
+        except exceptions.AlreadyLocked as held:
+            raise BlockingIOError(errno.EAGAIN, f"{file!r} is locked by another holder") from held
+        except exceptions.LockException as failed:
+            raise OSError(f"{file!r} could not be locked: {failed}") from failed
+        return
+    fcntl.flock(file.fileno() if isinstance(file, io.IOBase) else file,
+                (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (0 if wait else fcntl.LOCK_NB))
+
+
+def unlocked(file: Lockable) -> None:
+    """Release this process's lock of the open `file` (`locked`); one not held is left as it is."""
+    if sys.platform == "win32":
+        from portalocker import exceptions
+        from portalocker.portalocker import Win32Locker
+
+        try:
+            Win32Locker().unlock(file)
+        except exceptions.LockException as failed:
+            raise OSError(f"{file!r} could not be unlocked: {failed}") from failed
+        return
+    fcntl.flock(file.fileno() if isinstance(file, io.IOBase) else file, fcntl.LOCK_UN)
+
+
+class Unlocking(io.FileIO):
+    """An open file whose close releases this process's lock of it first (`unlocked`), so another holder
+    finds it free at once, Windows' among them, whose close releases a lock only eventually (`locked`)."""
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                unlocked(self)
+            finally:
+                super().close()
 
 
 def _lock_file(path: Path) -> int:
@@ -682,14 +767,15 @@ def _lock_file(path: Path) -> int:
     with write permission alone (under the umask), so only who may write beside the release locks it; else
     the one an earlier publication made, which is never removed, opened as it is, never created over (a
     sticky folder refuses that of another user's file)."""
-    flags = os.O_WRONLY | os.O_NOFOLLOW
+    # Windows has no O_NOFOLLOW, nor FIFOs on its filesystems to open without blocking for.
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         return os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o222)
     except FileExistsError:
         # Opened without blocking and taken only as a regular file: a FIFO another made there, which an
         # open for writing would wait on a reader for, is refused (train 1406's review).
         try:
-            lock = os.open(path, flags | os.O_NONBLOCK)
+            lock = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
         except OSError as refused:
             if refused.errno != errno.ENXIO:
                 raise
