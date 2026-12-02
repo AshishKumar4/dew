@@ -636,3 +636,31 @@ def test_a_logistic_turned_back_into_code_is_dews_one_logistic():
     gradient = jax.grad(lambda value: jnp.sum(evaluated(value)))(jnp.linspace(-1000.0, 30.0, 64,
                                                                              dtype=jnp.float32))
     assert np.all(np.isfinite(np.asarray(gradient)))
+
+
+def test_term_clamp_preserves_explicit_sharding():
+    """`Term.clamp` under `AxisType.Explicit` matches JAX's native `clamp` placement rather than copying a
+    split bound's sharding onto a replicated middle operand."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.algebra import forms, terms
+    from dew.nn.sharding import explicit_spec
+
+    lo_v = jnp.asarray([[0.0, 0.0], [0.0, 0.0]], jnp.float32)
+    mid_v = jnp.asarray([[-1.0, 2.0], [0.5, 4.0]], jnp.float32)
+    hi_v = jnp.asarray([[1.0, 1.0], [1.0, 1.0]], jnp.float32)
+    region = terms.region(jax.make_jaxpr(jax.lax.clamp)(lo_v, mid_v, hi_v))
+    out_term = region.outputs[0]
+    assert out_term is not None
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:1])
+    split = NamedSharding(mesh, P("data", None))
+    replicated = NamedSharding(mesh, P(None, None))
+    with jax.set_mesh(mesh):
+        lo_s = jax.device_put(lo_v, split)
+        mid_r = jax.device_put(mid_v, replicated)
+        hi_r = jax.device_put(hi_v, replicated)
+        ref_out = jax.jit(jax.lax.clamp)(lo_s, mid_r, hi_r)
+        got_out = jax.jit(lambda a, b, c: forms.evaluated(region, out_term, [a, b, c], {}))(
+            lo_s, mid_r, hi_r)
+        np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
+        assert explicit_spec(got_out) == explicit_spec(ref_out)
