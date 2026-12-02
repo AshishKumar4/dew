@@ -282,8 +282,9 @@ def test_dews_file_locks_hold_across_processes_and_tree_removal_stays_inside_its
     """Dew's locks (`dew._files.locked`, `Unlocking`, retention's pins) and its removal of a discarded tree,
     proved across processes by tools/locking_proof.py, the program check-install runs on Windows too: pins
     share, an exclusive lock refuses both kinds at once and frees on its holder's close, a waited lock comes
-    only after its holder's release, records written under the lock stay whole, and a link out of a removed
-    tree keeps its target's file."""
+    only after its holder's release, a release's publication lock excludes another process's and concurrent
+    publishers leave one's release whole, records written under the lock stay whole, and a link out of a
+    removed tree keeps its target's file."""
     root = Path(__file__).resolve().parents[1]
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join(
         filter(None, (str(root / "src"), os.environ.get("PYTHONPATH"))))}
@@ -292,7 +293,7 @@ def test_dews_file_locks_hold_across_processes_and_tree_removal_stays_inside_its
                           text=True, env=environment, timeout=600, check=False)
     assert done.returncode == 0, done.stdout + done.stderr
     said = [line for line in done.stdout.splitlines() if line.startswith("LOCKPROOF ")]
-    steps = ("shared", "exclusive", "waits", "integrity", "tree")
+    steps = ("shared", "exclusive", "waits", "publication", "integrity", "tree")
     assert said == [*(f"LOCKPROOF {step} ok" for step in steps), "LOCKPROOF all ok"], done.stdout
 
 

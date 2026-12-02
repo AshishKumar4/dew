@@ -12,6 +12,8 @@ lock and `_removed` removes a tree by its paths:
 - exclusive: a lock another process holds exclusively refuses this one's shared and exclusive locks at once,
   and is free the moment its holder closes the file (`Unlocking`), Windows' eventual release on close aside;
 - waits: a lock waited for is taken only once its holder releases it, and then at once;
+- publication: a release's publication lock, on its descriptor, refuses another process's while held, and
+  publishers of one release at once leave it one publisher's whole;
 - integrity: writers that append records in pieces, each record under the exclusive lock of a separate file
   (a Windows lock is mandatory, so the data is never the locked file), leave every record whole;
 - tree: a tree removed with a link to a folder outside it (a junction on Windows) leaves that folder's file.
@@ -19,6 +21,7 @@ lock and `_removed` removes a tree by its paths:
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
@@ -27,6 +30,8 @@ from pathlib import Path
 
 RECORDS, PIECES, WRITERS = 200, 4, 4
 """Each integrity writer's records, the pieces each is written in, and the writers at once."""
+PARTS, PUBLISHERS = 8, 4
+"""Each publisher's files of one release, and the publishers of it at once."""
 
 
 def waited(path: Path, seconds: float = 60.0) -> None:
@@ -56,6 +61,29 @@ def child(role: str, directory: Path) -> None:
             waited(directory / "release")
             (directory / "releasing").write_text(repr(time.monotonic()))
         (directory / "released").touch()
+    elif role == "publication":
+        from dew._files import _publication_lock, _publishing
+
+        lock = _publication_lock(directory / "release")
+        with _publishing(lock):
+            (directory / "held").touch()
+            waited(directory / "release-lock")
+        os.close(lock)
+        (directory / "released").touch()
+    elif role.startswith("publisher"):
+        from dew._files import swapped
+
+        index = int(role.removeprefix("publisher"))
+        waited(directory / "go")
+        try:
+            with swapped(directory / "release", lambda written, held, release: set()) as staging:
+                for part in range(PARTS):
+                    (staging / f"part{part}").write_text(f"{index}:{part}\n" * 512)
+        except OSError as refused:
+            # A release another publisher made is replaced only by an exchange, which Windows has none of.
+            if refused.errno != errno.ENOSYS:
+                raise
+            (directory / f"refused{index}").touch()
     elif role.startswith("writer"):
         index = int(role.removeprefix("writer"))
         with Unlocking(directory / "data.lock", "a+") as guard, \
@@ -144,6 +172,46 @@ def waits(root: Path) -> None:
     assert holder.wait(60) == 0
 
 
+def publication(root: Path) -> None:
+    """A release's publication lock (`dew._files._publishing`, taken on the descriptor `_publication_lock`
+    opens) that another process holds refuses this process's at once and is free once released; publishers of
+    one release at once leave it one publisher's whole, never a mix, each other publisher's refused only where
+    the system has no exchange to replace a release with."""
+    from dew._files import _publication_lock, locked, unlocked
+
+    directory = root / "publication"
+    directory.mkdir(parents=True)
+    holder = started("publication", directory)
+    waited(directory / "held")
+    lock = _publication_lock(directory / "release")
+    try:
+        try:
+            locked(lock, wait=False)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("a release's publication lock was taken beside another process's")
+        (directory / "release-lock").touch()
+        waited(directory / "released")
+        locked(lock, wait=False)
+        unlocked(lock)
+    finally:
+        os.close(lock)
+    assert holder.wait(60) == 0
+    publishers = [started(f"publisher{index}", directory) for index in range(PUBLISHERS)]
+    (directory / "go").touch()
+    assert all(publisher.wait(300) == 0 for publisher in publishers)
+    release = directory / "release"
+    parts = sorted(path.name for path in release.iterdir())
+    assert parts == sorted(f"part{part}" for part in range(PARTS)), parts
+    owners = {(release / name).read_text().split(":")[0] for name in parts}
+    assert len(owners) == 1, f"a release mixed publishers' files: {owners}"
+    for name in parts:
+        assert (release / name).read_text() == f"{next(iter(owners))}:{name.removeprefix('part')}\n" * 512
+    refused = sorted(path.name for path in directory.glob("refused*"))
+    assert not refused or sys.platform == "win32", refused
+
+
 def integrity(root: Path) -> None:
     """Writers appending records in pieces, each record under the exclusive lock of a separate file, leave
     every record whole."""
@@ -182,7 +250,7 @@ def tree(root: Path) -> None:
     assert (outside / "keep.txt").read_text() == "kept", "a folder linked from the tree lost its file"
 
 
-STEPS = (shared, exclusive, waits, integrity, tree)
+STEPS = (shared, exclusive, waits, publication, integrity, tree)
 """Every step, in order."""
 
 
