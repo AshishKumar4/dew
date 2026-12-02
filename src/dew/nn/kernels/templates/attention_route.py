@@ -376,23 +376,36 @@ def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     return _forward(query, key, value, spans, hooks, config, residuals=True)[0]
 
 
-def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: jax.Array) -> tuple:
+def _attend_backward(config: _Config, saved: Residuals, operands: tuple, dout: jax.Array, live: tuple) -> tuple:
     """The cotangents of the query, key, value, spans and hooks, from the residuals, each in its primal's
     tangent dtype (`float0` along non-floating leaves)."""
     query, key, value, spans, hooks = operands
-    grads = backward(*config.narrowed(query, key, value), spans, hooks, dout, residuals=saved,
-                     scale=config.scale, natural=config.natural, accurate=config.accurate,
-                     rounded=config.operand_dtypes is None)
+    narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
+    query_only = live == (0,)
+    grads = _backward(narrow_query, narrow_key, narrow_value, spans, hooks, dout, residuals=saved,
+                      scale=config.scale, natural=config.natural, accurate=config.accurate,
+                      rounded=config.operand_dtypes is None, query_only=query_only, interpret=False)
+    if query_only:
+        dq = grads.query if isinstance(grads, Gradients) else grads
+        # Only q is live: no parameter gradient (including key prologue or initial state) may depend
+        # on the omitted dK/dV walk. Differentiate the query prologue in its original units.
+        if hooks.query.fn is not None:
+            applied = lambda q: prologued(q, hooks.query.fn, hooks.query.sides)
+            transformed, pull = jax.vjp(applied, narrow_query)
+            dq, = pull(dq.astype(transformed.dtype))
+        return (dq.astype(query.dtype),)
     # The mainloops' gradients are of the query and key under their prologues, which each takes where it
     # loads them, of the operands as the forward took them (`narrowed`); the prologues' own pullbacks run
     # here, in XLA, beside their neighbours, at those operands.
-    narrow_query, narrow_key, _ = config.narrowed(query, key, value)
+    if not isinstance(grads, Gradients):
+        raise TypeError("a full attention pullback must return its parameter gradients")
     dquery, query_params = _pulled(narrow_query, hooks.query.fn, hooks.query.sides, grads.query)
     dkey, key_params = _pulled(narrow_key, hooks.key.fn, hooks.key.sides, grads.key)
     inputs, hooked = with_gradients_formed(
         (dquery.astype(query.dtype), dkey.astype(key.dtype), grads.value.astype(value.dtype)),
         _hooks_cotangent(hooks, grads, query_params, key_params))
-    return (*inputs, zero_from_primal(spans), hooked)
+    leaves = jax.tree.leaves((*inputs, zero_from_primal(spans), hooked))
+    return tuple(leaves[index] for index in live)
 
 
 def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Array
@@ -430,9 +443,9 @@ def _route(config: _Config) -> Callable:
         with configured_precision(config.precision):
             return _attend_forward(config, query, key, value, spans, hooks)
 
-    def backward_rule(saved, operands, dout):
+    def backward_rule(saved, operands, dout, live):
         with configured_precision(config.precision):
-            return _attend_backward(config, saved, operands, dout)
+            return _attend_backward(config, saved, operands, dout, live)
 
     def portable(query, key, value, spans, hooks):
         with configured_precision(config.precision):
@@ -449,7 +462,8 @@ def _route(config: _Config) -> Callable:
             return reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to)
 
     return contracted("test_a_fused_attention_kernel_holds_every_order")(
-        generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal))
+        generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal,
+                                  live_cotangents=True))
 
 
 def _attend(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -465,6 +479,15 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     resources, else the plain-JAX one's; its key's and value's gradients unrounded where the call narrowed
     them (`rounded` False, `_Config.operand_dtypes`). `interpret` runs the GPU mainloops on the CPU, as the
     device in effect's (`generation.assumed`'s `interpreted`), where an interpreted call is chosen for."""
+    found = _backward(query, key, value, spans, hooks, dout, residuals=residuals, scale=scale, natural=natural,
+                      accurate=accurate, rounded=rounded, interpret=interpret, query_only=False)
+    if not isinstance(found, Gradients):
+        raise TypeError("a full attention backward must return its parameter gradients")
+    return found
+
+
+def _backward(query, key, value, spans, hooks, dout, *, residuals, scale, natural, accurate, rounded,
+              interpret, query_only):
     walked_initial(hooks.initial)
     call = (query, key, value, spans, hooks, dout)
     form = {"scale": scale, "natural": natural, "accurate": accurate}
@@ -474,12 +497,23 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         from dew.nn.kernels.templates import attention_mosaic
 
         return attention_mosaic.bind_backward(*call, residuals=residuals, rounded=rounded,
-                                              interpret=interpret, **form)
+                                              interpret=interpret, query_only=query_only, **form)
 
-    def mosaic():
+    @functools.cache
+    def admitted():
         op, ba = binding()
         target = generation.gpu_target()
-        return op.declined(ba, target) or op.uncertified(ba, target)
+        refusal = op.declined(ba, target) or op.uncertified(ba, target)
+        if refusal is not None and op.query_only:
+            # The full launch may still fit (e.g. a family with only a fused backward). Do not turn
+            # an optional output elision into an admission change for an otherwise supported call.
+            op = op.replace(query_only=False)
+            ba = type(ba)(op, ba.arguments)
+            refusal = op.declined(ba, target) or op.uncertified(ba, target)
+        return op, ba, refusal
+
+    def mosaic():
+        return admitted()[2]
 
     def unfitted(**check):
         from dew.nn.kernels.templates import attention_triton
@@ -488,7 +522,7 @@ def backward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
 
     mainloop = _mainloop(mosaic, spans, hooks, unfitted, interpret=interpret)
     if mainloop == 'mosaic':
-        op, ba = binding()
+        op, ba, _ = admitted()
         return op.run_bound(ba)
     if mainloop == 'triton':
         from dew.nn.kernels.templates import attention_triton
