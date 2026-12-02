@@ -21,6 +21,7 @@ class Adjoint(NamedTuple):
     write: jax.Array
     memory: jax.Array
     decay: jax.Array
+    gate: jax.Array | None
 
 
 def needed(run, cotangent=None):
@@ -37,7 +38,10 @@ def needed(run, cotangent=None):
     limits = jnp.finfo(call.held.stored)
     headroom = max(1, (min(-limits.minexp, limits.maxexp - 1) - 2 * bits) // 7)
     low, high = math.ldexp(1., -headroom), math.ldexp(1., headroom)
-    if not low <= abs(run.scale) <= high:
+    # Scale is applied to an accumulator, not stored as an FP16 input. An ordinary 1/sqrt(K)
+    # does not exhaust seven input binades by itself. Split its exponent over its own factor.
+    scale_exponent = math.frexp(abs(run.scale))[1] - 1
+    if abs(scale_exponent) > max(-limits.minexp, limits.maxexp):
         return jnp.asarray(True)
     def extreme(x):
         magnitude = jnp.abs(x.astype(jnp.float32))
@@ -123,7 +127,16 @@ def _read(run, do=None):
         earlier = jnp.pad(jnp.cumsum(pair[:, :-1], axis=1), ((0, 0), (1, 0)))
         memory = jnp.sum(dq_memory * query, axis=1)
         dg = jnp.sum(jnp.where(kept, earlier + memory[:, None], 0.), axis=0)
-        return Adjoint(dq, dk, du, dstate, dg)
+        dbeta = None
+        if not c.delta:
+            # Here U is a plain gated write. Its derivative need not fit FP32 until beta has read
+            # it. The independent gate cotangent uses the original, ungated value, not U.
+            start = n * c.chunk
+            initial = jax.lax.dynamic_slice_in_dim(c.given.joined(run.v), start, c.chunk, axis=0)
+            originals = wide(initial.reshape(c.chunk, c.heads, c.value_width)[:, head])
+            dbeta = aligned_sum([[du, originals]], axis=1).reshape(c.chunk)
+            du = du * wide(beta[n, head])[:, None]
+        return Adjoint(dq, dk, du, dstate, dg, dbeta)
 
     with jax.enable_x64():
         tiles = jax.lax.map(one, jnp.arange(c.chunks * c.heads, dtype=jnp.int32))
@@ -136,7 +149,8 @@ def _read(run, do=None):
             return laid(reduced, c.heads // c.group).astype(jnp.float32)
         return Adjoint(keyed(tiles.query), keyed(tiles.key), laid(tiles.write, c.heads).astype(jnp.float32),
                        tiles.memory.reshape(-1, c.value_width).astype(jnp.float32),
-                       laid(tiles.decay, c.heads).astype(jnp.float32))
+                       laid(tiles.decay, c.heads).astype(jnp.float32),
+                       None if tiles.gate is None else laid(tiles.gate, c.heads).astype(jnp.float32))
 
 
 def output(run):
@@ -149,5 +163,6 @@ def adjoint(run, do):
         keyed = jnp.zeros((c.rows, c.heads // c.group * c.width), jnp.float32)
         return Adjoint(keyed, keyed, jnp.zeros((c.rows, c.heads * c.value_width), jnp.float32),
                        jnp.zeros((c.chunks * c.heads * c.width, c.value_width), jnp.float32),
-                       jnp.zeros((c.rows, c.heads), jnp.float32))
+                       jnp.zeros((c.rows, c.heads), jnp.float32),
+                       None if c.delta else jnp.zeros((c.rows, c.heads), jnp.float32))
     return _read(run, do)

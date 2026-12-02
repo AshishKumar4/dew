@@ -205,6 +205,21 @@ def test_before_read_recovers_a_score_and_its_cotangent_below_binary32():
     np.testing.assert_array_equal(dq[0, 2, 0, 1], 2. ** -96)
 
 
+def test_before_read_gates_the_value_adjoint_before_landing_it():
+    # q*k*scale overflows FP32, but the write gate makes both the read and its value adjoint finite.
+    vector = jnp.zeros((1, 2, 1, 64), jnp.bfloat16)
+    q, k = vector.at[0, 1, 0, 0].set(2. ** 65), vector.at[0, 0, 0, 0].set(2. ** 66)
+    g = jnp.zeros(q.shape[:-1], jnp.float32)
+    hooks = recurrence.Hooks(decay='scalar', reads='before', scale=.25, delta=False, write_gate=True)
+    def read(v):
+        return chunk_on('mosaic_gpu', hooks, Chunk(q, k, v, log_decay=g, beta=jnp.full_like(g, .25)))[0]
+
+    y, pull = jax.vjp(read, vector.at[0, 0, 0, 0].set(1.))
+    dv, = pull(vector.at[0, 1, 0, 0].set(1.))
+    np.testing.assert_array_equal(y[0, 1, 0, 0], 2. ** 127)
+    np.testing.assert_array_equal(dv[0, 0, 0, 0], 2. ** 127)
+
+
 def test_before_read_keeps_the_scale_across_local_write_products():
     """A small score regains range through its value; a large score must not overflow the transpose."""
     def run(q0, k0, v0, scale, *, delta):

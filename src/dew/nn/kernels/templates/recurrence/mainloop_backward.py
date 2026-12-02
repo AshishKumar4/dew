@@ -224,20 +224,24 @@ def _finish_backward(run, q, k, v, g, beta, h0, do, laid_do, dht, *, starts, rea
     # XLA's took 0.119; unpadded, 0.038 against XLA's 0.137 (30B; window-h100-c70aaa8-b8109ee).
     gates = not delta and run.value_width == columns and not extended
     rp = {"read_prefix": read_prefix}
+    # Both arms share one legality envelope. Under planning, account for the extra tile loaded
+    # after the native step when an exceptional read sends its memory gradient into this walk.
+    read_tile = extra is not None or (PLANNED.get() is not None and call.before and abs(run.scale) < 1)
     if call.walks_values:
         local = (_local_back(queries, run.k, read_do, *run.prefix, run.taken, call, scale=run.scale, **rp)
                  if extra is None else _value_grads(call).split(extra.write))
         dh, dv2, dh0, *gated = _reverse(queries, run.k, run.w, read_do, local, run.prefix, dht, run.sequences,
                                         call, tiles, scale=run.scale, table=run.table,
-                                        read_memory=None if extra is None else extra.memory, **rp)
+                                        read_memory=None if extra is None else extra.memory,
+                                        read_tile=read_tile, **rp)
     else:
         dh, dh0, *walked = _reverse(queries, run.k, run.w, read_do, None, run.prefix, dht, run.sequences,
                                     call, tiles, scale=run.scale, table=run.table,
-                                    read_memory=None if extra is None else extra.memory, **rp)
+                                    read_memory=None if extra is None else extra.memory,
+                                    read_tile=read_tile, **rp)
         dv2, *gated = _local_back(queries, run.k, read_do, *run.prefix, run.taken, call, scale=run.scale,
-                                  dh=dh, **rp, **({"v": run.v, "beta": run.beta, "skip": skip} if gates else {}))
-        if extra is not None:
-            dv2 = dv2 + extra.write
+                                  dh=dh, **rp,
+                                  **({"v": run.v, "beta": run.beta, "skip": skip} if gates else {}))
         local, gated = None, [*gated, *walked]
     taken = gated.pop() if run.table is not None else None
     if extra is None:
@@ -279,6 +283,8 @@ def _finish_backward(run, q, k, v, g, beta, h0, do, laid_do, dht, *, starts, rea
             after_w, decay_w = after_w.sum(0).reshape(heads, chunks, call.chunk), decay_w.sum(0)
     else:
         dv, dbeta, dskip = _gate_back(run, call, dv2, gated, laid_do, skip)
+        if extra is not None and extra.gate is not None:
+            dv, dbeta = dv + extra.write, dbeta + extra.gate
         dk_w, after_w, decay_w = None, 0.0, 0.0
     # Each token's decay's gradient from the launches' terms (`algebra.decay_gradient`, linear in them): the
     # query/key launch's ranges, `after` from each token to the chunk's end and `leaving` from its start to
@@ -289,7 +295,7 @@ def _finish_backward(run, q, k, v, g, beta, h0, do, laid_do, dht, *, starts, rea
         ending = (run.prefix[0] + run.prefix[1]).reshape(heads, chunks, call.chunk)[..., -1]
         after = _scatter_after(after.sum(0).reshape(heads, chunks, call.read_chunk), call)
         leaving = leaving.sum(0).reshape(heads, chunks, call.chunk)
-        assert after_w is not None and decay_w is not None
+        assert decay_pairs is not None and after_w is not None and decay_w is not None
         dg = algebra.decay_gradient((decay_pairs + decay_w).reshape(heads, chunks, call.chunk),
                                     after + after_w, leaving, memory, ending).reshape(heads, rows).T
     dbeta = dbeta.T if delta else dbeta
@@ -749,7 +755,7 @@ def _reverse_keyed(call: Call, h) -> tuple[Operand, object]:
 
 
 def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: int, *,
-                      table: Table | None, walks: int):
+                      table: Table | None, walks: int, read_tile: bool = False):
     """`_reverse`'s `program` launched (`launch_kernel`): its outputs, its walked streams and its final
     memories' streams, a program walking `tiles.walkers` value blocks; the corrected values' gradient where
     it forms them (`Call.walks_values`), under a decay a key dimension the memory decay's sums, and a forked
@@ -787,13 +793,16 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     read_staged = ((plgpu.SMEM((call.pair, bv), held.stored),) if call.read_pair == call.pair
                    else tuple(plgpu.SMEM((call.read_pair, bv), held.stored)
                               for _ in range(max(2, held.parts))))
+    held_regs = _reverse_held(call, bv)
+    if read_tile:
+        held_regs = dataclasses.replace(held_regs, phases=(*held_regs.phases, [f32(call.block, bv)]))
     return launch_kernel(program, call, out_type=out_type, grid=(value_width // walked_width, sequences,
                                                                  call.heads),
                          grid_names=("blocks", "sequences", "heads"), blocks=blocks, stages=(1, 2),
                          steps=steps,
                          model=2 * ((call.walks_values + call.delta) * chunk + read_chunk) * width
                          * walked_width * steps,
-                         held=table_held(_reverse_held(call, bv), call, table, bv),
+                         held=table_held(held_regs, call, table, bv),
                          consumers=walkers,
                          live=sequence_live(walks),
                          staging=(*staging_tiles(held, *dict.fromkeys(((call.block, bv), (call.pair, bv)))),
@@ -809,7 +818,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
 @lowered_once
 def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tiles: Tiles, *,
              scale: float, memory=None, table: Table | None = None,
-             read_prefix: tuple | None = None, read_memory=None):
+             read_prefix: tuple | None = None, read_memory=None, read_tile: bool = False):
     """`(dh [chunks * HV * Dk, Dv], dv [R, HV * Dv], dh0 [B * HV * Dk, Dv])`: the gradient of the memory each
     chunk leaves as `call.memories`, the corrected values' gradient in `_value_grads`' form (their own
     output's, `local`, `_local_back`'s, and the memory's, `algebra.reverse_carried`) and each row's initial
@@ -920,7 +929,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
     operands, walks = _reverse_inputs(q, k, w, do, local, prefix, dht, sequences, memory, table,
                                       read_prefix=read_prefix, read_memory=read_memory)
     launched = _reverse_launched(program, call, tiles, batch, sequences.shape[0], table=table,
-                                 walks=walks)(*operands)
+                                 walks=walks, read_tile=read_tile)(*operands)
     # A forked call's stored slots' gathered gradients the walk alone reads.
     return launched[:-1] if returns == 2 else launched
 
