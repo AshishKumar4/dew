@@ -23,9 +23,9 @@ This page is generated from the maintainers' findings ledger as each change land
 - Convolution repairs above their owner. [5665]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
-- Every consumer runs the template's program. [13741]
 - The recurrence suite's wall: every case within CI's group target. [14410, 14446]
 - Attention tests to the bible's §6 and §7 test rules. [14628]
+- Carried upstream fixes, deleted with their releases. [15044, 15062]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
@@ -84,6 +84,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 ## RL and serving
 
+- Released checkpoints judged on GPUs. [1703, 11674, 15050]
 - DeepCrossAttention (DCA, arXiv:2502.06785v2) composable depth-residual capability. [12440]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - Serving and RL measured where users run them. [5315, 5321]
@@ -93,7 +94,6 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235]
 - 3.12:tests/test_algebra_laws.py#test_every_structure_of_the_backward_is_certified took 620 s (a check-1 site: its longest draws task 581 s (6 draws), then its…. [14463]
-- Released checkpoints judged on GPUs. [1703, 11674]
 - Dew's CI, test cache and compile-ahead tests. [5670, 14356]
 - VLLM engine's last_loop cache diverges from its own model code past the sliding window. [638]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]
