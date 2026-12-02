@@ -324,10 +324,9 @@ def _prefix_added_rev(axis: int, zero_aval, cotangent: jax.Array) -> jax.Array:
         zero_e = _zeros_as(zero_aval, ct)
         return jnp.flip(_prefix_added(axis, zero_e, jnp.flip(ct, axis)), axis)
 
-    def pulled(_, dct):
-        zero_e = _zeros_as(zero_aval, dct)
-        return _prefix_added(axis, zero_e, dct)
-
+    def pulled(_, direction):
+        zero_e = _zeros_as(zero_aval, direction)
+        return _prefix_added(axis, zero_e, direction)
     return generation.linear_map(applied, pulled, (), cotangent, traced_tangent=True)
 
 
@@ -643,14 +642,14 @@ def _scaled_ratio_tangent(power: int, primals: tuple, tangents: tuple) -> tuple:
             others = tuple(fs) if negate else (*fs[:slot - 1], *fs[slot:])
             exp = power + (1 if negate else 0)
 
-            def ratio_apply(res, c, *, exp=exp, negate=negate):
-                root_r, *rest = res
-                args = (jnp.asarray(-power, root_r.dtype), c, *rest) if negate else (c, *rest)
+            def ratio_apply(operands, scale_ct, *, exp=exp, negate=negate):
+                root_r, *rest = operands
+                args = (jnp.asarray(-power, root_r.dtype), scale_ct, *rest) if negate else (scale_ct, *rest)
                 return _scaled_ratio(exp, root_r, *args)
 
-            def ratio_pull(res, dc, *, exp=exp, negate=negate):
-                root_r, *rest = res
-                args = (jnp.asarray(-power, root_r.dtype), dc, *rest) if negate else (dc, *rest)
+            def ratio_pull(operands, direction, *, exp=exp, negate=negate):
+                root_r, *rest = operands
+                args = (jnp.asarray(-power, root_r.dtype), direction, *rest) if negate else (direction, *rest)
                 return _match_like(_scaled_ratio(exp, root_r, *args), ct_aval)
 
             raw = generation.linear_map(ratio_apply, ratio_pull, (r, *others), cotangent,
