@@ -1057,3 +1057,63 @@ def test_phases_ending_in_their_own_device_steps_each_train_through_their_own_in
     for report in run_pool("phase_device_fit", tmp_path / "pool", 2,
                            script=Path(phase_device_worker.__file__)):
         assert_trained_by_their_phases(report)
+
+
+def _handed(batch):
+    """A host step that says nothing of what it makes, so its chain fixes no field its batches are held to."""
+    return batch
+
+
+def test_a_run_resumed_inside_a_later_phase_checks_its_start_through_that_phases_device_step(tmp_path):
+    """Two phases whose second reads no `a`, the field the first one's device step reads (each chain's
+    host step fixing no field): a run stopped inside the second phase and resumed checks its state against
+    the batch it reads through the second phase's device step, not the first's, and lands where the run
+    nobody stopped lands."""
+    first = Memory(phase_device_worker.columns(0), identity="first").repeat().batch(8)
+    second = Memory({name: column for name, column in phase_device_worker.columns(1).items() if name != "a"},
+                    identity="second").repeat().batch(8)
+    data = compile(phases(DataPhase(first.map(_handed).map(phase_device_worker.Scaled()), Steps(2)),
+                          DataPhase(second.map(_handed).map(phase_device_worker.Shifted()))),
+                   read="indexed", loading=READ)
+
+    def run(name: str) -> Trainer:
+        return checkpointed_trainer(phase_device_worker.Pooled(), 0.1, tmp_path / name)
+
+    whole = run("whole").fit(data, steps=5, log_every=100, checkpoint_every=None)
+    run("resumed").fit(data, steps=3, log_every=100, checkpoint_every=1)
+    resumed = run("resumed").fit(data, steps=5, log_every=100, checkpoint_every=None)
+    assert int(resumed.step) == 5
+    assert_same(parameters(whole), parameters(resumed), "resumed inside the second phase")
+
+
+def test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in():
+    """Two phases' batches of one placed shape, a step compiled for the first phase's alone, which reads `a`
+    and not `b`: placement finds that step's mask by the phase a batch says it was read in, before it sets
+    the batch's host fields apart, so the first phase's batch leaves `b` on the host and the second's,
+    whose step has not compiled, is placed whole (`FitRun.placing`), whatever phase the loop stands in."""
+    from dew.distributed.batches import batch_signature, shard_batch, split_fields
+    from dew.training import MeshSpec
+    from dew.training._fit import FitRun
+    from dew.training.distributed import step_reads
+    from dew.training.phase_passes import PhasePasses
+    from dew.training.startup import Startup
+
+    mesh = MeshSpec().build()
+    rows = jax.device_count()
+    held = {name: column[:rows] for name, column in phase_device_worker.columns(0).items()}
+    first, second = {**held, PHASE: Phase(0)}, {**held, PHASE: Phase(1)}
+    selected = PhasePasses(phase_device_worker.Pooled())
+    selected.read([(phase_device_worker.Scaled(),), (phase_device_worker.Shifted(),)])
+    device, _ = split_fields(shard_batch(mesh, first))
+    # A step's arguments as the trainer's: the moving state, the frozen tree, then the batch.
+    step = jax.jit(lambda state, frozen, batch, part: state + frozen + part + jnp.sum(
+        batch["x"][:, :2] * batch["a"][:, None, None]))
+    compiled = step.lower(jnp.zeros(()), jnp.zeros(()), device, jnp.int32(0)).compile()
+    # Published as the trainer publishes it, under the key of the step the loop selected for its batch.
+    run, signature = FitRun(0.0, Startup()), batch_signature(device)
+    selected.at(first)
+    run.reads[selected.key(signature)] = step_reads(compiled, signature)
+    kept, whole = (shard_batch(mesh, batch, run.placing(selected)) for batch in (first, second))
+    assert isinstance(kept["b"], np.ndarray) and isinstance(kept["a"], jax.Array)
+    assert all(isinstance(whole[name], jax.Array) for name in held)
+    assert kept[PHASE] == Phase(0) and whole[PHASE] == Phase(1)
