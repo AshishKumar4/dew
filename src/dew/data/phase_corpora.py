@@ -149,18 +149,19 @@ class _OrderKeys:
         return self._placed[id(chain)][1]
 
 
-def _bound(chain: Pipeline) -> tuple[int, int] | None:
-    """The bound `chain` cuts its view (`_view`) to before it places its records (`_placing`), the takes and
-    slices from its start there: the stage of its first, before which its view is whole, and the fewest
-    records any keeps a pass, which a pass of the chain reads; None where it cuts none."""
+def _bound(chain: Pipeline) -> tuple[int, tuple[int, ...]] | None:
+    """The bounds `chain` cuts its view (`_view`) to before it places its records (`_placing`), the takes and
+    slices from its start there: the stage of its first, before which its view is whole, and the records each
+    keeps of what reaches it, in order, a negative one all but that many (`_Coordinates.limit`); None where it
+    cuts none. A take of passes (`Limit.passes`) bounds no prefix."""
     bounds = []
     for at in range(len(_view(chain)), _placing(chain)):
         match chain.stages[at]:
-            case Limit(count=count):
+            case Limit(count=count, passes=None):
                 bounds.append((at, count))
-            case Slice(selection=selection) if selection.stop is not None and selection.stop >= 0:
+            case Slice(selection=selection) if selection.stop is not None:
                 bounds.append((at, selection.stop))
-    return (bounds[0][0], min(kept for _, kept in bounds)) if bounds else None
+    return (bounds[0][0], tuple(kept for _, kept in bounds)) if bounds else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -174,17 +175,30 @@ class _Coordinates:
     the whole no phase read (row 15073: two passes of a take of two, four places, continued a whole of eight
     at its fifth record). Its whole's own places where it bounds none, or its bound holds its whole."""
 
-    limit: int | None = None
+    bounds: tuple[int, ...] = ()
     length: Callable[[], int | None] = dataclasses.field(default=lambda: None, compare=False)
     name: str = ""
+
+    @functools.cached_property
+    def limit(self) -> int | None:
+        """The records a pass of the chain reads (`bounds`, each of what reaches it in turn, a negative one
+        all but that many: the whole's records a pass counted where the first is); None where it bounds
+        none."""
+        kept = None
+        for bound in self.bounds:
+            if bound < 0:
+                kept = max((self._whole() if kept is None else kept) + bound, 0)
+            else:
+                kept = bound if kept is None else min(kept, bound)
+        return kept
 
     def _whole(self) -> int:
         """The whole's records a pass, refused where its read counts none."""
         length = self.length()
         if length is None:
-            raise ValueError(f"a phase reads {self.name} through its first {self.limit} records a pass and "
-                             "past them, placing its rows by its whole's records a pass, which its read "
-                             "counts none of: read it by index, or within its first pass")
+            raise ValueError(f"a phase reads {self.name} through bounds of {list(self.bounds)} records a "
+                             "pass and past them, placing its rows by its whole's records a pass, which its "
+                             "read counts none of: read it by index, or within its first pass")
         return length
 
     def whole(self, place: int) -> int:
@@ -215,9 +229,10 @@ class _Coordinates:
         where they leave it (`_Trained.drawn`), as places of the whole."""
         mine = self.chain(before)
         after = mine.drawn(count)
-        if self.limit is None or (mine is before and after.low <= self.limit):
-            # Places of the whole read in order within the bound's first pass, which `drawn` counts on alone.
-            return before.drawn(count)
+        limit = self.limit
+        if mine is before and (limit is None or after.low <= limit or self._whole() <= limit):
+            # The whole's own places, read in order within the bound's first pass or a bound holding it all.
+            return after
         drew = (place for place in range(mine.low, after.low) if place not in mine.past)
         return before.joined(map(self.whole, drew))
 
