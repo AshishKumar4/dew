@@ -583,14 +583,15 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
         opened = entry_write(jnp.moveaxis(key[..., :turned], 2, 3), jnp.moveaxis(value, 2, 3),
                              weight[..., None, None])
     entries = jnp.moveaxis(gather_positions(opened, head), 1, 2)
-    slots = 1 + given.shape[1] + held
+    given_slots = given.shape[1]
+    slots = 1 + given_slots + held
     table = jnp.concatenate([jnp.zeros((batch, 1, *shape[1:]), work),
                              jnp.asarray(given, work)[..., :turned, :],
                              jnp.zeros((batch, held, *shape[1:]), work)], axis=1)
     into = jnp.maximum(aligned.loads, 0)
     lines = jnp.arange(batch)[:, None]
     added = jnp.zeros_like(into) if adds is None else jnp.where(first, adds[lines, head], 0)
-    out = jnp.where(aligned.stores > 0, given.shape[1] + aligned.stores, 0)
+    out = jnp.where(aligned.stores > 0, given_slots + aligned.stores, 0)
     flags = tuple(x[:, None] for x in (first, last, final, into, added, out))
     empty = jnp.zeros(shape, work)
     unit = jnp.ones((batch, heads, 1, 1), work)
@@ -598,9 +599,16 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     memories = _walk(functools.partial(_entering, slots=slots), (empty, unit, table, table_unit), *flags,
                      passes, written, entries, *chunk_rot)
     d_held = jnp.asarray(d_final, work)[:, :, :turned]
-    leaving = _walk(functools.partial(_leaving, slots=slots, d_final=d_held),
-                    (empty, unit, jnp.zeros_like(table), table_unit), *flags, passes, read, *chunk_rot,
-                    reverse=True)
+    into_stored = jnp.where(into > given_slots, into - given_slots, 0)
+    leaving_flags = [first, last, final, into_stored]
+    if adds is not None:
+        leaving_flags.append(jnp.where(added > given_slots, added - given_slots, 0))
+    leaving_flags.append(aligned.stores)
+    d_table = jnp.zeros((batch, held, *shape[1:]), work)
+    dt_unit = jnp.ones((batch, held, heads, 1, 1), work)
+    leaving = _walk(functools.partial(_leaving, held=held, has_adds=adds is not None, d_final=d_held),
+                    (empty, unit, d_table, dt_unit), *(x[:, None] for x in leaving_flags), passes, read,
+                    *chunk_rot, reverse=True)
 
     def unlaid(total):
         return aligned.unlaid(jnp.reshape(jnp.moveaxis(total, 1, 3),
@@ -658,41 +666,53 @@ def _entering(carry, chunk, *, slots: int):
             jnp.where(stores, next_scale[:, None], t_scale)), (memory, m_scale)
 
 
-def _gather_slot(d_table, dt_scale, at, begins, entering, next_scale, slots: int):
-    """Accumulate `entering` (scaled by `next_scale`) into table slot `at` where `begins & (at > 0)`,
-    doubling the slot's power-of-two scale before adding whenever either term exceeds 2^125."""
-    enter_mask = ((begins & (at > 0))[..., None, None, None]
-                  & (_slot(at, slots, d_table.dtype) > 0)[..., None, None, None])
-    merged = jnp.where(enter_mask, jnp.maximum(dt_scale, next_scale[:, None]), dt_scale)
-    lhs = d_table * (dt_scale / merged)
-    rhs = jnp.where(enter_mask, entering[:, None] * (next_scale[:, None] / merged), 0.0)
+def _gather_slot(d_table, dt_scale, at, begins, entering, next_scale):
+    """Accumulate `entering` (scaled by `next_scale`) into stored slot `at` (1-based) where
+    `begins & (at > 0)`, doubling that slot's power-of-two scale whenever either term exceeds 2^125."""
+    active = (begins & (at > 0))[..., None, None]
+    rows = jnp.arange(d_table.shape[0])
+    slot = jnp.maximum(at[:, 0] - 1, 0)
+    cur, cur_scale = d_table[rows, slot], dt_scale[rows, slot]
+    merged = jnp.where(active, jnp.maximum(cur_scale, next_scale), cur_scale)
+    lhs = cur * (cur_scale / merged)
+    rhs = jnp.where(active, entering * (next_scale / merged), 0.0)
     limit = np.float32(2.0 ** 125)
     one = jnp.asarray(1.0, d_table.dtype)
     peak = jax.lax.stop_gradient(jnp.maximum(
         jnp.max(jnp.abs(lhs), axis=(-2, -1), keepdims=True),
         jnp.max(jnp.abs(rhs), axis=(-2, -1), keepdims=True)))
-    factor = jnp.where(enter_mask & (peak > limit), jnp.asarray(2.0, d_table.dtype), one)
+    factor = jnp.where(active & (peak > limit), jnp.asarray(2.0, d_table.dtype), one)
     inv_factor = one / factor
-    return lhs * inv_factor + rhs * inv_factor, merged * factor
+    return (d_table.at[rows, slot].set(lhs * inv_factor + rhs * inv_factor),
+            dt_scale.at[rows, slot].set(merged * factor))
 
 
-def _leaving(carry, chunk, *, slots: int, d_final):
+def _leaving(carry, chunk, *, held: int, has_adds: bool, d_final):
     """A forked walk's chunk backward (`_laid_documents`): the scaled cotangent of the memory leaving it (its
     document's last chunk's its stored slot's and, the row's last, the final memory's), the memory entering
-    it's (rotated into the chunk's opening frame) summed into both its loaded and added slots where its
-    document's first chunk enters them."""
+    it's (rotated into the chunk's opening frame) summed into the referenced stored slots only."""
     cotangent, c_scale, d_table, dt_scale = carry
-    begins, ends, final, into, added, out, kept, reader, cos_c, sin_c = chunk
-    slot_mask = ((out > 0)[..., None, None, None]
-                 & (_slot(out, slots, d_table.dtype) > 0)[..., None, None, None])
+    if has_adds:
+        begins, ends, final, into, added, out, kept, reader, cos_c, sin_c = chunk
+    else:
+        begins, ends, final, into, out, kept, reader, cos_c, sin_c = chunk
+        added = None
     one = jnp.asarray(1.0, d_table.dtype)
-    from_scale = jnp.where((out > 0)[..., None, None],
-                           jnp.sum(jnp.where(slot_mask, dt_scale, 0.0), axis=1), one)
-    from_slot = jnp.sum(jnp.where(slot_mask, d_table, 0.0), axis=1)
+    if held:
+        rows = jnp.arange(d_table.shape[0])
+        out_slot = jnp.maximum(out[:, 0] - 1, 0)
+        stores = (out > 0)[..., None, None]
+        from_scale = jnp.where(stores, dt_scale[rows, out_slot], one)
+        from_slot = jnp.where(stores, d_table[rows, out_slot], 0.0)
+    else:
+        from_scale = jnp.ones_like(c_scale)
+        from_slot = jnp.zeros_like(cotangent)
     ending = from_slot + jnp.where(final[..., None, None], d_final * (one / from_scale), 0.0)
     cotangent = jnp.where(ends[..., None, None], ending, cotangent)
     c_scale = jnp.where(ends[..., None, None], from_scale, c_scale)
     entering, next_scale = _transfer((cotangent, c_scale), kept, reader, cos_c, sin_c)
-    d_table, dt_scale = _gather_slot(d_table, dt_scale, into, begins, entering, next_scale, slots)
-    d_table, dt_scale = _gather_slot(d_table, dt_scale, added, begins, entering, next_scale, slots)
+    if held:
+        d_table, dt_scale = _gather_slot(d_table, dt_scale, into, begins, entering, next_scale)
+        if added is not None:
+            d_table, dt_scale = _gather_slot(d_table, dt_scale, added, begins, entering, next_scale)
     return (entering, next_scale, d_table, dt_scale), (cotangent, c_scale)

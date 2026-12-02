@@ -11,10 +11,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import GIVEN, HELD
 from generation_support import COMPILES_ON_CPU
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import CHUNK, DOCUMENTS, TURNED, chunk_on, token_by_token
+from test_recurrence_chunk import (
+    CHUNK,
+    DOCUMENTS,
+    TURNED,
+    chunk_on,
+    document_by_document,
+    entered_draw,
+    entering_documents,
+    narrowed_draw,
+)
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
@@ -26,8 +34,6 @@ def test_a_turned_forked_call_lowers_for_a_gpu_under_a_mesh():
     training runs every call (`jax.set_mesh`): each operand its shard spec (`_template_launch`), where the
     load rotation took none and the specs' zip with the operands refused the call under any mesh (row
     7973)."""
-    from test_recurrence_chunk import TURNED, entered_draw, entering_documents
-
     operands = entering_documents(entered_draw(TURNED, 0, entries=True)[0])
     mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
@@ -88,8 +94,6 @@ def test_a_turned_forked_call_adding_a_slot_lowers_with_gradient_under_a_mesh():
     """A turned forked call adding a second table slot (`Chunk.adds`, row 8284) with entry writes lowers both
     its forward and its gradient on the template for an H100 under a mesh (`_turned_launch`,
     `_template_launch`)."""
-    from test_recurrence_chunk import entered_draw, entering_documents
-
     operands, seeded = entered_draw(TURNED, 0, entries=True)
     operands = entering_documents(operands, added=True)
     mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
@@ -100,43 +104,38 @@ def test_a_turned_forked_call_adding_a_slot_lowers_with_gradient_under_a_mesh():
             operands, seeded).lower(lowering_platforms=("cuda",))
 
 
-def _turned_document_by_document(operands, loads, stores, adds):
-    """Each document of a turned forked call run alone through `token_by_token`, summing its `loads` and
-    `adds` slots from the row's table (`GIVEN` given slots then `HELD` stored slots)."""
-    named = ('query', 'key', 'value', 'log_decay', 'beta', 'turn')
-    bounds = [tuple(zip(begins, (*begins[1:], operands.query.shape[1]), strict=True)) for begins in DOCUMENTS]
-    zero_state = jnp.zeros_like(operands.state[0, 0])
-    tables = [list(operands.state[row]) + [zero_state] * HELD for row in range(len(DOCUMENTS))]
-    pieces = [[] for _ in DOCUMENTS]
-    finals = jnp.zeros_like(operands.state[:, 0])
-    for doc in range(len(DOCUMENTS[0])):
-        row_finals = []
-        for row in range(len(DOCUMENTS)):
-            begin, end = bounds[row][doc]
-            state = tables[row][loads[row][doc] - 1] if loads[row][doc] else zero_state
-            if adds[row][doc]:
-                state = state + tables[row][adds[row][doc] - 1]
-            piece = dataclasses.replace(
-                operands, **{name: getattr(operands, name)[row:row + 1, begin:end] for name in named},
-                state=state[None], starts=None, loads=None, stores=None, adds=None, held=0,
-                entry_key=None, entry_value=None, entry_weight=None)
-            out, final = token_by_token(TURNED, piece)
-            pieces[row].append(out[0])
-            row_finals.append(final[0])
-            if stores[row][doc]:
-                tables[row][GIVEN + stores[row][doc] - 1] = final[0]
-        finals = jnp.stack(row_finals)
-    return jnp.stack([jnp.concatenate(row) for row in pieces]), finals
-
-
-def _with_topology(operands, loads, stores, adds):
-    """`operands` laid as a forked call with `DOCUMENTS` starts and explicit `(loads, stores, adds)`."""
-    starts = jnp.zeros(operands.query.shape[:2], bool)
+def test_turned_forked_adds_cancelling_given_slots_do_not_overflow_on_template():
+    """Two given slots `[M, M]` and `[-M, -M]` (`M = 3 * 2^126`) summed under a `-pi/4` load rotation cancel
+    to exact zero on the interpreted Mosaic template (`table.Taking.before` sums both slots before rotating;
+    rotating each slot first overflowed to `inf + -inf = NaN`)."""
+    operands = narrowed_draw(TURNED, 0)[0]
+    assert operands.state is not None and operands.turn is not None
+    assert operands.log_decay is not None and operands.beta is not None
+    magnitude = np.float32(3.0 * 2.0 ** 126)
+    state = (jnp.zeros_like(operands.state)
+             .at[:, 0, :, :2, :].set(magnitude)
+             .at[:, 1, :, :2, :].set(-magnitude))
+    turn = jnp.zeros_like(operands.turn)
     for row, begins in enumerate(DOCUMENTS):
-        starts = starts.at[row, jnp.asarray(begins)].set(True)
-    return dataclasses.replace(
-        operands, starts=starts, loads=jnp.asarray(loads, jnp.int32),
-        stores=jnp.asarray(stores, jnp.int32), adds=jnp.asarray(adds, jnp.int32), held=HELD)
+        turn = turn.at[row, jnp.asarray(begins), :, 0].set(np.float32(math.pi / 4))
+    loads, stores, adds = ((1, 0, 0), (1, 0, 0)), ((0, 0, 0), (0, 0, 0)), ((2, 0, 0), (2, 0, 0))
+    cancelling = dataclasses.replace(
+        operands,
+        query=jnp.ones_like(operands.query),
+        key=jnp.zeros_like(operands.key),
+        value=jnp.zeros_like(operands.value),
+        log_decay=jnp.zeros_like(operands.log_decay),
+        beta=jnp.zeros_like(operands.beta),
+        state=state,
+        turn=turn,
+    )
+    out, final = jax.jit(
+        lambda op: chunk_on('mosaic_gpu', TURNED,
+                            entering_documents(op, loads=loads, stores=stores, adds=adds),
+                            chunk_size=CHUNK))(cancelling)
+    assert np.all(np.isfinite(np.asarray(out))) and np.all(np.isfinite(np.asarray(final)))
+    np.testing.assert_array_equal(np.asarray(out), 0.0)
+    np.testing.assert_array_equal(np.asarray(final), 0.0)
 
 
 @pytest.mark.parametrize("topology", [
@@ -149,8 +148,6 @@ def test_turned_forked_adds_edge_topologies_hold_first_and_second_order(topology
     """Turned forked calls where a document loads slot zero while adding a stored slot (`zero-load`) or loads
     and adds the same stored slot (`same-slot`, doubling its state and storing-document turn gradient): both
     first-order VJP and second-order JVP of the turn gradient hold check 1 against each document alone."""
-    from test_recurrence_chunk import entered_draw
-
     loads, stores, adds = topology
 
     def draw(seed):
@@ -172,18 +169,17 @@ def test_turned_forked_adds_edge_topologies_hold_first_and_second_order(topology
 
         return step
 
-    ours = evaluated(lambda op: chunk_on('xla', TURNED, _with_topology(op, loads, stores, adds),
-                                         chunk_size=CHUNK))
-    alone = evaluated(lambda op: _turned_document_by_document(op, loads, stores, adds))
+    ours = evaluated(lambda op: chunk_on(
+        'xla', TURNED, entering_documents(op, loads=loads, stores=stores, adds=adds), chunk_size=CHUNK))
+    alone = evaluated(lambda op: document_by_document(TURNED, op, loads=loads, stores=stores, adds=adds))
     assert_as_exact(ours, alone, draw, f"turned forked adds {topology}", seeds=32, truth_fn=alone)
 
 
 def test_turned_forked_adds_large_state_keeps_gradients_finite():
     """A turned forked call adding two `1.25 * 2^125` given slots (past `2^125`, triggering `_entering`'s
-    power-of-two scale guard) and a `turn_gradient` call with `1.25 * 2^125` final cotangent (triggering
-    `_gather_slot`'s scale guard): every output and gradient stays finite wherever float64 is normal."""
-    from test_recurrence_chunk import entered_draw
-
+    power-of-two scale guard) and a one-token consumer loading and adding the same stored slot with a
+    `3 * 2^126` readout cotangent (so adding it twice overflows fp32 without `_gather_slot`'s scale guard):
+    every output and gradient stays finite and the storing document's turn gradient matches float64."""
     from dew.nn.kernels.templates.recurrence import turned
 
     loads, stores, adds = ((1, 1, 2), (1, 1, 2)), ((1, 0, 0), (1, 0, 0)), ((1, 1, 1), (1, 1, 2))
@@ -198,11 +194,13 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
 
     def ours(op, cot):
         return with_gradients(
-            lambda given: chunk_on('xla', TURNED, _with_topology(given, loads, stores, adds),
-                                   chunk_size=CHUNK))(op, cot)
+            lambda given: chunk_on(
+                'xla', TURNED, entering_documents(given, loads=loads, stores=stores, adds=adds),
+                chunk_size=CHUNK))(op, cot)
 
     def reference(op, cot):
-        return with_gradients(lambda given: _turned_document_by_document(given, loads, stores, adds))(op, cot)
+        return with_gradients(
+            lambda given: document_by_document(TURNED, given, loads=loads, stores=stores, adds=adds))(op, cot)
 
     found = jax.jit(ours)(scaled, scaled_cot)
     with jax.enable_x64():
@@ -213,26 +211,43 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
     tiny, huge = float(np.finfo(np.float32).tiny), float(np.finfo(np.float32).max)
     for got, exact in zip(jax.tree.leaves(found), jax.tree.leaves(truth), strict=True):
         got_np, exact_np = np.asarray(got), np.asarray(exact)
-        if not np.issubdtype(got_np.dtype, np.floating):
+        if not np.issubdtype(got_np.dtype, jnp.floating):
             continue
         normal = np.isfinite(exact_np) & ((exact_np == 0.0) | ((np.abs(exact_np) >= tiny)
                                                                 & (np.abs(exact_np) <= huge)))
         assert np.all(np.isfinite(got_np[normal])), (got_np.shape, np.sum(~np.isfinite(got_np[normal])))
 
-    # Exercise `_gather_slot`'s 2^125 guard directly on two stored-slot cotangent merges while keeping
-    # `df * state` and `df * value` within fp32's range.
-    assert operands.beta is not None and operands.turn is not None
-    heads = operands.value.shape[2]
-    query_h = jnp.repeat(operands.query, heads // operands.query.shape[2], axis=2)
-    key_h = jnp.repeat(operands.key, heads // operands.key.shape[2], axis=2)
-    firsts = jnp.asarray(DOCUMENTS, jnp.int32)
-    docs = (firsts, jnp.asarray(loads, jnp.int32), jnp.asarray(stores, jnp.int32),
-            jnp.asarray(adds, jnp.int32))
-    small_state = operands.state * jnp.float32(2.0 ** -6)
-    small_value = operands.value * jnp.float32(2.0 ** -6)
-    small_dout = seeded[0] * jnp.float32(2.0 ** -6)
-    d_turn = jax.jit(lambda st, df: turned.turn_gradient(
-        query_h, key_h, small_value, small_dout, jnp.full_like(operands.log_decay, -2.0),
-        operands.beta, st, df, operands.turn, None, scale=1.0, group=1, pairs=TURNED.turns,
-        documents=docs, held=HELD))(small_state, jnp.full_like(seeded[1], 1.25 * 2.0 ** 125))
+    # One-token consumer loading and adding stored slot 1 with readout cotangent 3 * 2^126 and zero decay:
+    # the unscaled sum (6 * 2^126) overflows fp32 unless `_gather_slot` doubles the slot's scale.
+    doc_firsts = ((0, 2),)
+    doc_loads, doc_stores, doc_adds = ((0, 2),), ((1, 0),), ((0, 2),)
+    query = jnp.zeros((1, 3, 1, 4), jnp.float32).at[0, 2, 0, :2].set(jnp.asarray([1.0, 1.0], jnp.float32))
+    key = (jnp.zeros((1, 3, 1, 4), jnp.float32)
+           .at[0, 0, 0, :2].set(jnp.asarray([1.0, -0.5], jnp.float32))
+           .at[0, 1, 0, :2].set(jnp.asarray([-0.25, 0.75], jnp.float32)))
+    value = jnp.zeros((1, 3, 1, 2), jnp.float32).at[0, :2, 0, 0].set(jnp.float32(2.0 ** -120))
+    d_out = jnp.zeros((1, 3, 1, 2), jnp.float32).at[0, 2, 0, 0].set(jnp.float32(3.0 * 2.0 ** 126))
+    log_decay = jnp.zeros((1, 3, 1), jnp.float32)
+    beta = jnp.asarray([[[1.0], [1.0], [0.0]]], jnp.float32)
+    turn = jnp.zeros((1, 3, 1, 2), jnp.float32).at[0, 0, 0, 0].set(0.3).at[0, 1, 0, 0].set(0.5)
+    given_state = jnp.zeros((1, 1, 1, 4, 2), jnp.float32)
+    d_final = jnp.zeros((1, 1, 4, 2), jnp.float32)
+    docs = (jnp.asarray(doc_firsts, jnp.int32), jnp.asarray(doc_loads, jnp.int32),
+            jnp.asarray(doc_stores, jnp.int32), jnp.asarray(doc_adds, jnp.int32))
+    unit_turned = dataclasses.replace(TURNED, scale=1.0)
+    d_turn = jax.jit(lambda: turned.turn_gradient(
+        query, key, value, d_out, log_decay, beta, given_state, d_final, turn, None, scale=1.0, group=1,
+        pairs=unit_turned.turns, documents=docs, held=1, chunk=4))()
     assert np.all(np.isfinite(np.asarray(d_turn)))
+    with jax.enable_x64():
+        small_chunk = Chunk(query.astype(jnp.float64), key.astype(jnp.float64), value.astype(jnp.float64),
+                            log_decay=log_decay.astype(jnp.float64), beta=beta.astype(jnp.float64),
+                            turn=turn.astype(jnp.float64), state=given_state.astype(jnp.float64))
+        exact_turn = jax.jit(lambda op, cot: with_gradients(
+            lambda given: document_by_document(
+                unit_turned, given, documents=doc_firsts, loads=doc_loads, stores=doc_stores,
+                adds=doc_adds))(op, cot)[1].turn)(
+            small_chunk, (d_out.astype(jnp.float64), d_final.astype(jnp.float64)))
+    storing_got, storing_exact = np.asarray(d_turn[:, :2]), np.asarray(exact_turn[:, :2])
+    assert np.any(np.abs(storing_exact) > 1.0), storing_exact
+    np.testing.assert_allclose(storing_got, storing_exact, rtol=1e-5, atol=1e-6)
