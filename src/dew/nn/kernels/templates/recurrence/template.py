@@ -111,7 +111,7 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
             decay_bound: float | None = None, wide: bool = False, ranged: bool = False,
             skip=None, forked: chunk_forward.ForkedTable | None = None,
             reads=None, normed: norms.OutputNorm | None = None, gate=None,
-            weight=None) -> tuple[mainloop.Launch, ...]:
+            weight=None, decayed: bool = True) -> tuple[mainloop.Launch, ...]:
     """The launches a call over operands of these shapes (`jax.ShapeDtypeStruct`s, `chunk_forward.forward`'s)
     runs at `tiles` by `family`'s bundle on `target` (the device's, or the assumed one's, where None), in
     order, as planned (`mainloop.Launch`): its arrays abstract (`jax.eval_shape`), its kernels declared and
@@ -134,8 +134,7 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
             out, final, (inverse, kept) = chunk_forward.kept_forward(
                 q, k, v, g, beta, h0, tiles=tiles, starts=starts, max_segments=max_segments, delta=delta,
                 family=family, rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                decay_bound=decay_bound,
-                    wide=wide, ranged=ranged, skip=skip,
+                decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip,
                 keeps=backward or training_forward, forked=forked, reads=reads, normed=normed, gate=gate,
                 weight=weight)
             if backward:
@@ -143,8 +142,8 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
                                             max_segments=max_segments, family=family, inverse=inverse,
                                             kept=kept, delta=delta, rounded=rounded, apart=apart,
                                             values_gated=values_gated, unit_pairs=unit_pairs,
-                                            decay_bound=decay_bound,
-                                            ranged=ranged, skip=skip, forked=forked, reads=reads)
+                                            decay_bound=decay_bound, ranged=ranged, skip=skip, forked=forked,
+                                            reads=reads, decayed=decayed)
         finally:
             mainloop.PLANNED.reset(token)
 
@@ -216,10 +215,9 @@ def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target
              ranged: bool = False, skip: jax.ShapeDtypeStruct | None = None,
              forked: chunk_forward.ForkedTable | None = None, training_forward: bool = False,
              apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-             decay_bound: float | None = None,
-             reads: jax.ShapeDtypeStruct | None = None, normed: norms.OutputNorm | None = None,
-             gate: jax.ShapeDtypeStruct | None = None,
-             weight: jax.ShapeDtypeStruct | None = None) -> tuple[mainloop.Launch, ...]:
+             decay_bound: float | None = None, reads: jax.ShapeDtypeStruct | None = None,
+             normed: norms.OutputNorm | None = None, gate: jax.ShapeDtypeStruct | None = None,
+             weight: jax.ShapeDtypeStruct | None = None, decayed: bool = True) -> tuple[mainloop.Launch, ...]:
     """`planned` of a call over `shapes` (`jax.ShapeDtypeStruct`s or None) by `family`'s
     bundle on `target`, cached by the facts a plan reads of it (two targets of one family share no plan: an
     sm87's and an sm80's multiprocessors and shared memory differ), `PLANS_KEPT` of them. A ring's depth
@@ -234,8 +232,8 @@ def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target
     training_forward = training_forward and not backward
     traced = dataclasses.replace(tiles, stages=1)
     key = (shapes, traced, family, facts, max_segments, delta, backward, training_forward, rounded, apart,
-           values_gated, unit_pairs, decay_bound,
-           wide, ranged, skip, forked, reads, normed, gate, weight)
+           values_gated, unit_pairs, decay_bound, wide, ranged, skip, forked, reads, normed, gate, weight,
+           decayed)
     with _PLANNING:
         depths = _PLANS.get(key)
         if depths is not None:
@@ -247,9 +245,8 @@ def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target
         depths = {1: planned(*operands, tiles=traced, family=family, starts=starts, max_segments=max_segments,
                              delta=delta, backward=backward, training_forward=training_forward, target=target,
                              rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                             decay_bound=decay_bound,
-                                 wide=wide, ranged=ranged, skip=skip,
-                             forked=forked, reads=reads, normed=normed, gate=gate, weight=weight)}
+                             decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip, forked=forked,
+                             reads=reads, normed=normed, gate=gate, weight=weight, decayed=decayed)}
     found = tuple(launch.deepened(tiles.stages, target) for launch in depths[1])
     with _PLANNING:
         _PLANS[key] = {**_PLANS.get(key, depths), tiles.stages: found}
@@ -556,7 +553,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                         unit_pairs=arguments.get("unit_pairs", False),
                         decay_bound=arguments.get("decay_bound"),
                         reads=None if reads is None else jax.ShapeDtypeStruct(reads.shape, reads.dtype),
-                        normed=normed, **sides)
+                        normed=normed, decayed=arguments.get("decayed", True), **sides)
 
 
     def registers(self, ba: tokamax.BoundArguments, config: mainloop.Tiles) -> int | None:

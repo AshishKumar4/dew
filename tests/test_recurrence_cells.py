@@ -150,3 +150,17 @@ def test_paired_multiblock_output_prices_triangular_value_products():
     assert output_calls[0].model_flops == expected, (output_calls[0], expected, tiles)
     assert tiles.output_block == shape.value_width, tiles
     assert output_calls[0].flops == expected, (output_calls[0], expected, tiles)
+
+
+def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
+    """GPU prepare traces draw functions under `jax.eval_shape` to learn shapes; `_aligned` and
+    `fla_sites.Site.arrays` must not convert JAX tracers with `np.asarray` and fall back to concrete draws."""
+    import fla_sites
+    from test_recurrence_chunk import KEY_HEADS, KEY_WIDTH, LENGTH, ROWS, VALUE_WIDTH
+    from test_recurrence_stability import RATED_HEADS, SITES, stressed
+
+    (traced,) = jax.eval_shape(lambda: stressed(SITES['rated'], 'aligned keys', 0, value_heads=RATED_HEADS))
+    assert traced.key.shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
+    assert traced.value.shape == (ROWS, LENGTH, RATED_HEADS, VALUE_WIDTH)
+    site_traced = jax.eval_shape(lambda: fla_sites.sites()['lightning'].arrays(0))
+    assert site_traced['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)

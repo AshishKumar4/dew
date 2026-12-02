@@ -38,13 +38,10 @@ from reference_error import assert_as_exact, with_gradients
 from ssd_support import mamba_side
 from test_recurrence_chunk import (
     CHUNK,
-    KEY_HEADS,
     KEY_WIDTH,
     LENGTH,
-    ROWS,
     TURNED,
     VALUE_HEADS,
-    VALUE_WIDTH,
     chunk_on,
     cotangents as drawn_cotangents,
     draw,
@@ -631,15 +628,3 @@ def the_ssd_ports_gradient_is_as_exact_as_the_recurrences(regime):
             functools.partial(ssd_port, hooks, chunk_size=CHUNK, **bounded(regime)), regime)),
         with_gradients(restarting(functools.partial(token_by_token, hooks), regime)), drawn,
         f"the SSD port's gradient under {regime}", seeds=seeds, upstream=upstream)
-
-
-def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
-    """GPU prepare traces draw functions under `jax.eval_shape` to learn shapes; `_aligned` and
-    `fla_sites.Site.arrays` must not convert JAX tracers with `np.asarray` and fall back to concrete draws."""
-    import fla_sites
-
-    (traced,) = jax.eval_shape(lambda: stressed(SITES['rated'], 'aligned keys', 0, value_heads=RATED_HEADS))
-    assert traced.key.shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
-    assert traced.value.shape == (ROWS, LENGTH, RATED_HEADS, VALUE_WIDTH)
-    site_traced = jax.eval_shape(lambda: fla_sites.sites()['lightning'].arrays(0))
-    assert site_traced['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)

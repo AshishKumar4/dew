@@ -414,16 +414,17 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     forms = {"max_segments": max_segments, "scale": scale, "rounded": rounded, "values_gated": values_gated,
              "unit_pairs": unit_pairs, "decay_bound": decay_bound}
 
-    def product_kernel(product: str, **fused) -> str:
+    def product_kernel(product: str, *, decayed: bool = True, **fused) -> str:
         # A forward's or a training's epilogue in the template's output launch (`fused`: its norm, gate and
         # weight), asked unreported: the call's route is its own product's.
         return port_kernel(query, key, value, g, beta, state, starts, max_segments=max_segments, scale=scale,
                            wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
                            forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
-                           skip=None if hooks.delta else skip, rounded=rounded, firsts=firsts,
-                           readout=readout, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                           decay_bound=decay_bound, turns=hooks.turns, turn=given.get('turn'),
-                           transition=transition, reads=reads, report=not fused, **fused)
+                           decay_grad=decayed, skip=None if hooks.delta else skip, rounded=rounded,
+                           firsts=firsts, readout=readout, apart=apart, values_gated=values_gated,
+                           unit_pairs=unit_pairs, decay_bound=decay_bound, turns=hooks.turns,
+                           turn=given.get('turn'), transition=transition, reads=reads, report=not fused,
+                           **fused)
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
             erase_left, *walked, decayed: bool = True, **fused):
@@ -470,7 +471,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                    given['weight'], work=work, dtype=dtype, fuses=fuses)
 
 
-def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable[[str], str], run,
+def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable[..., str], run,
             product_kernel, operands: tuple, walked: tuple, gate, weight, *, work, dtype, fuses: bool):
     """`_on_kernels`' call whose output leaves through the epilogue's gated norm `norm` (`hooks.output`): the
     recurrence on its kernels (`_per_product`), its output named as the recurrence's
@@ -490,8 +491,8 @@ def _normed(hooks: recurrence.Hooks, norm: norms.OutputNorm, kernel_of: Callable
     # The forward's kernel chosen once, its route reported once, whichever rule traces it.
     forward = kernel_of('forward')
 
-    def chosen(product: str) -> str:
-        return forward if product == 'forward' else kernel_of(product)
+    def chosen(product: str, **held) -> str:
+        return forward if product == 'forward' else kernel_of(product, **held)
 
     def apart(operands, walked, gate, weight):
         # The skip's `D` (operand 5) is the call's parameter.
@@ -1335,30 +1336,17 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
 
 
 def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
-                scale: float | None = None, wide: bool = False,
-                bound: float | None = None, product: str = 'forward', report: bool = True, delta: bool = True,
-                decayed: bool = True, forked: Forked | None = None, skip=None, rounded: bool | None = None,
-                firsts=None, readout: bool = True, apart: int = 0, values_gated: bool = False,
-                unit_pairs: bool = False,
-                decay_bound: float | None = None, turns: int = 0, turn=None, transition: bool = False,
-                reads=None, normed: norms.OutputNorm | None = None, gate=None, weight=None) -> str:
-    """The kernel the delta rule's selector (`GATED_DELTA`) gives a call over these operands for `product`
-    ('forward', 'training'), of the form `delta` and `decayed` state and the chunk inverse's `bound` its form
-    proves (`recurrence.Hooks.inverse_bound`; `PortCase`), the template's
-    implementations bound to it, its `skip` among them where it takes one (`chunk`: a form without the delta
-    rule's), on the target (`generation`'s, an assumed one's within `assumed`), at the call's numbers
-    `rounded` (`chunk_rounding`'s where None, read here; a call passes its own, read once at it, so a
-    selection made later, a remat's pullback's under its caller's precision, reads the call's), its write
-    gated on the values where `values_gated` (fla's simple GLA, `mainloop.Call.values_gated`): reported as its
-    route, or not where not `report` (`selected`). A kernel a call names
-    (`generation.chosen`) insists on it (`selection.KernelRefused`: the port named over varying operands),
-    but for a form the rule's kernels do not run, which the portable math takes; `readout` whether the
-    call's readout reads the state after its token's update alone (`PortCase.readout`) or after it less its
-    own write (`apart`, which its call to the template carries), `turns` the key pairs its state turns
-    (`PortCase.turns`, `recurrence.Hooks.turns`) and `turn` its turns, through which a turned call's launch
-    binds its operands (`_turned_launch`); `reads` the reads its keys erase along where given
-    (`PortCase.reads`), which the template's call binds; an epilogue's gated norm (`normed`, its `gate` and
-    `weight`) the template's forward takes in its output launch (`template.mosaic_rule`), bound with it."""
+                scale: float | None = None, wide: bool = False, bound: float | None = None,
+                product: str = 'forward', report: bool = True, delta: bool = True, decayed: bool = True,
+                decay_grad: bool = True, forked: Forked | None = None, skip=None,
+                rounded: bool | None = None, firsts=None, readout: bool = True, apart: int = 0,
+                values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
+                turns: int = 0, turn=None, transition: bool = False, reads=None,
+                normed: norms.OutputNorm | None = None, gate=None, weight=None) -> str:
+    """The kernel `GATED_DELTA` gives a call for `product` ('forward', 'training'), of form `delta`/`decayed`
+    with `decay_grad` stating whether a gradient reaches the decay (`mainloop.Call.decayed`), bound to the
+    template's implementations (`template_bind`) on the target (`generation`'s), reported unless `not report`.
+    A named kernel insists on it except where the rule's kernels hand off the form to the portable math."""
     dtype = jnp.dtype(jnp.result_type(query, key, value))
     rounded = chunk_rounding(delta, dtype) if rounded is None else rounded
     call, shards = None, (None, key, value)
@@ -1372,7 +1360,8 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
             launched[0], launched[1], value, g, beta, state, starts, firsts, skip, launched[2],
             max_segments=max_segments, scale=scale, delta=delta, wide=wide, bound=bound, rounded=rounded,
             apart=apart, values_gated=values_gated, unit_pairs=unit_pairs, decay_bound=decay_bound,
-            reads=reads, gate=gate, weight=weight, **({} if normed is None else {"normed": normed}))
+            decayed=decay_grad, reads=reads, gate=gate, weight=weight,
+            **({} if normed is None else {"normed": normed}))
     _, shard_key, shard_value, *_ = shards
     if turns and call is not None:
         # The port's case reads the call's own key heads a shard, as an unturned call's are laid (a turned
@@ -1455,7 +1444,7 @@ def _read_once(value, work) -> tuple[jax.Array, jax.Array]:
     return wide, wide.astype(value.dtype)
 
 
-def _portable_training(kernel_of: Callable[[str], str]) -> bool:
+def _portable_training(kernel_of: Callable[..., str]) -> bool:
     """Whether a call's training product is the portable math, asked uncertified at the call (a template's
     eligibility certifies in reverse mode alone, `Template.holds`, and certification only narrows the
     portable math's): not where a kernel the call names refuses it, which refuses where a gradient selects
@@ -1466,7 +1455,7 @@ def _portable_training(kernel_of: Callable[[str], str]) -> bool:
         return False
 
 
-def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tuple[int, ...],
+def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tuple[int, ...],
                  decay: int | None = None):
     """`run(kernel, *operands)` on the kernel a selector gives each product (`kernel_of('forward')`,
     `kernel_of('training')`), differentiated at every order through the portable math (`run('xla', ...)`,
@@ -1497,7 +1486,7 @@ def _per_product(kernel_of: Callable[[str], str], run, *operands, parameters: tu
         # remat's pullback runs here under its caller's precision and choices. A kernel the call names that
         # refuses it refuses here, where a gradient is traced, not in a forward alone.
         with launch_report.pulled():
-            return run(kernel_of('training'), *operands, **held)
+            return run(kernel_of('training', **held), *operands, **held)
 
     primal = functools.partial(run, forward)
 
