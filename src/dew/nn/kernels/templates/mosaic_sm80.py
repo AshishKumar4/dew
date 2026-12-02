@@ -446,7 +446,7 @@ class _Walk:
         # a boundary awaits the next step's slots at the next step's count.
         steady = self.trips - (stages - 1 - lead) - (self.prefetch is not None)
         in_flight = max(0, stages - 1 - lead) * copies
-        if self.copier.empty_commits and self.rotates:
+        if self.copier.empty_commits and isinstance(self.trips, int) and self.rotates:
             # Every step's wait the same: the later stages' groups always committed, empty past the last.
             state = self.rotations(body, state, self.trips, wait=in_flight)
         elif self.copier.empty_commits:
@@ -454,7 +454,8 @@ class _Walk:
                                                                    next_wait=in_flight), state)
         elif isinstance(self.trips, int):
             if self.rotates:
-                state = self.rotations(body, state, max(0, steady), wait=in_flight)
+                state = self.rotations(body, state, max(0, self.trips - (stages - 1 - lead)
+                                                        - (self.prefetch is not None)), wait=in_flight)
             else:
                 state = lax.fori_loop(0, max(0, steady), functools.partial(self.step, body, wait=in_flight,
                                                                            next_wait=in_flight), state)
