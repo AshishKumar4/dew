@@ -152,8 +152,9 @@ def fp8_codes(values, *, transposed: bool = False):
     native cell of tests/test_gpu_gemm.py: every code, the midpoints between them and their neighbours, the
     subnormal codes' range, past 448); a NaN its canonical NaN there, its own payload elsewhere, which no
     stored code holds. Elsewhere, and at any other width (a float64 truth's), the rounding by arithmetic
-    (`_round_e4m3fn`). In a transposing pass the converter already stores coalesced output: hold
-    its FP8 bytes directly rather than materializing that entire output a second time to pack words."""
+    (`_round_e4m3fn`). `transposed` means the fusion producing `values` transposes them (a K-major
+    bank in `blocks_quantized`). Hold its bytes as codes: packing words after that fusion materialized
+    another bank of 3,758,096,384 bytes at 256 x 7168 x 2048 (row 14171)."""
     clipped = jnp.clip(values, -E4M3_MAX, E4M3_MAX)
     if clipped.dtype != jnp.float32:
         return _round_e4m3fn(clipped)
@@ -173,8 +174,8 @@ def _converted(clipped, *, transposed: bool = False):
 
 
 def _held_codes(codes):
-    """E4M3 `codes` through an optimization barrier (`fp8_codes`' CUDA branch), held four to a uint32 word,
-    a code's byte at its place's (little-endian, as a bitcast reads the word back), where the last axis holds
+    """The natural layout's E4M3 codes through an optimization barrier (`fp8_codes`' CUDA branch),
+    held four to a uint32 word, little-endian as a bitcast reads them back, where the last axis holds
     whole words, then read back by bitcasts: the fusion forming them writes words, which XLA's loop emitter
     takes four a thread as it takes codes, so each thread forms sixteen codes and stores sixteen bytes. Codes
     written as codes ran four a thread in 128-thread blocks: 7,340,032 blocks for a 256 x 7168 x 2048 bank's
