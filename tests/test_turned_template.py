@@ -99,7 +99,8 @@ def test_turned_halves_batches_levels_with_one_pair_score_pass(group):
               * jnp.exp(jnp.where(kept, lag, -jnp.inf))
               * jnp.where(kept, scale * b[..., None, :], 0.0))
         d_phi = p[..., :, None, :] - p[..., None, :, :]
-        q_rot = turned.scan.rotated(q[..., :, None, :], jnp.cos(d_phi), jnp.sin(d_phi))
+        q_exp = jnp.broadcast_to(q[..., :, None, :], (*q.shape[:-2], length, length, keys))
+        q_rot = turned.scan.rotated(q_exp, jnp.cos(d_phi), jnp.sin(d_phi))
         crossed = turned._crossed(q_rot, k[..., None, :, :]) * da[..., None]
         idx = jnp.arange(length)
         # Pair (s, u) crosses token t iff u < t <= s.
@@ -133,8 +134,19 @@ def test_turned_halves_batches_levels_with_one_pair_score_pass(group):
         return turned._halves(query, key, phi, value, d_out, log, beta, ids, teams,
                               scale=scale, group=group)
 
-    hlo = jax.jit(ours).lower(*draw(0)).as_text()
-    assert hlo.count("dot(") <= 5, (group, hlo.count("dot("))
+    def dot_count(jaxpr) -> int:
+        total = 0
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "dot_general":
+                total += 1
+            for param in eqn.params.values():
+                sub = getattr(param, "jaxpr", param)
+                if hasattr(sub, "eqns"):
+                    total += dot_count(sub)
+        return total
+
+    dots = dot_count(jax.make_jaxpr(ours)(*draw(0)).jaxpr)
+    assert 1 <= dots <= 5, (group, dots)
     assert_as_exact(jax.jit(ours), jax.jit(direct_crossing), draw,
                     f"turned _halves batched levels (group={group})", seeds=8,
                     truth_fn=jax.jit(direct_crossing))
