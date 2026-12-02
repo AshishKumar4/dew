@@ -1,9 +1,9 @@
 """The symmetric products' check-1 matrix (tests/kernel_matrix.py): Muon's Newton-Schulz Gram `X @ X^T` and
-`X^T @ X` and its polynomial `c0 I + c1 A + c2 A @ A` (`gemm.symmetric_gram`, `gemm.symmetric_polynomial`,
+`X^T @ X` and its polynomial `c0 I + c1 A + c2 A @ A` (`symmetric_gram`, `symmetric_polynomial`,
 row 11941) through the template's upper-triangle kernel and its mirror (`syrk.MOSAIC_SYRK`), forward and
 backward, on par with XLA's dot from float64.
 
-The kernel under test is the template, named where the cells run it (its selector, `gemm.SYRK`, admits it
+The kernel under test is the template, named where the cells run it (its selector, `symmetric.SYRK`, admits it
 unnamed only on the measured Gram cells): the cells' `CHOICES` are `syrk`, the symmetric products' own
 choice, which naming the grouped products' kernel leaves alone (row 12485). The cells run on the GPU tier
 (tests/test_gpu_gemm.py), each on a GPU of its generation; the CPU interprets the kernel in
@@ -26,7 +26,8 @@ from kernel_matrix import AXES
 from reference_error import assert_as_exact
 
 from dew import newton_schulz as ns
-from dew.nn.kernels import gemm, generation, selection
+from dew.nn.kernels import generation, selection
+from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 
 SIDE, DEPTH = 256, 512
 """The symmetric output's side and the Gram's contraction depth (the polynomial's is its side)."""
@@ -48,8 +49,8 @@ def _product(form: str):
     """The form's symmetric product of a bf16 operand, its polynomial's coefficients Newton-Schulz's."""
     def product(a):
         if form == "polynomial":
-            return gemm.symmetric_polynomial(a, jnp.asarray(ns.NEWTON_SCHULZ, jnp.float32))
-        return gemm.symmetric_gram(a, transpose=form == "gram-transposed")
+            return symmetric_polynomial(a, jnp.asarray(ns.NEWTON_SCHULZ, jnp.float32))
+        return symmetric_gram(a, transpose=form == "gram-transposed")
     return product
 
 
