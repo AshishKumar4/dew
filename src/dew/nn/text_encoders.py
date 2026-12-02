@@ -39,6 +39,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.batch import coordinates
+from dew.nn.attention_residuals import ResidualSite
 from dew.nn.backbones.decoder_block import BlockWiring, DecoderBlock
 from dew.nn.blocks import TokenEmbedding
 from dew.nn.dense import Dense
@@ -91,6 +92,7 @@ def clip_layer(width: int, heads: int, hidden: int, positions: int, *, causal: b
                branch_scale: float | None = None, attention_bias: bool = True, qk_norm: bool = False,
                wide_logits: bool = False, scale_after_cast: bool = False,
                mixer: Callable[..., nn.Module] | None = None,
+               residual_site: ResidualSite | None = None, depth_sites: bool = False,
                dtype: Dtype | None = None, precision: PrecisionLike = None,
                name: str | None = None) -> DecoderBlock:
     """One encoder layer of a text or vision tower as the decoder block runs it: CLIP's, SigLIP's,
@@ -137,7 +139,8 @@ def clip_layer(width: int, heads: int, hidden: int, positions: int, *, causal: b
     return DecoderBlock(attention if mixer is None else mixer, mlp, width,
                         BlockWiring(branch_scale=branch_scale),
                         norm_eps=eps, norm_type=norm_type, scale_after_cast=scale_after_cast,
-                        norm_bias=norm_bias, dtype=dtype, precision=precision, name=name)
+                        norm_bias=norm_bias, residual_site=residual_site, depth_sites=depth_sites,
+                        dtype=dtype, precision=precision, name=name)
 
 
 class CLIPTextTransformer(nn.Module):
