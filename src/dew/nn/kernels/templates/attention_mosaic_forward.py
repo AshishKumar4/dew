@@ -1273,7 +1273,7 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
     family.published()
 
 
-def _staged_prologue(mod: Callable, tile: jax.Array, params: tuple) -> tuple["jax_core.ClosedJaxpr", bool]:
+def _staged_prologue(mod: Callable, tile: jax.Array, params: tuple):
     """A query prologue `mod`'s program at `tile`'s and `params`' shapes, its dead equations dropped
     (`dce_jaxpr`), and whether it reads its rows' positions (its second operand)."""
     shaped = [jax.ShapeDtypeStruct(jnp.shape(value), jnp.result_type(value)) for value in (tile, *params)]
