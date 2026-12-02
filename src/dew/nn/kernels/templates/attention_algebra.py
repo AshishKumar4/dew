@@ -2135,21 +2135,16 @@ def cotangent_parts(cotangents: jax.Array, dtype, *, accurate: bool) -> Parts:
     row 3700x the reference's). A bf16 operand takes three bf16 products, the cotangents split exactly into
     three bf16 parts (each what the parts before it lost, rounded), 24 bits in all, with no scaling: bf16
     holds fp32's range, so no part leaves it (measured on the H100: 28% over one product, where a scaled
-    bf16-and-fp16 pair cost 3x); its cotangents below `2^-110`, whose later parts fall under bf16's least
-    subnormal, take three more raised by `2^64` and taken back (`formed_parts`' `ranged`, row 6639). An fp16
-    one takes two fp16 products at power-of-two scales that keep each part in its range: the cotangents'
-    largest at 2^14, and what their rounding lost likewise, 21 bits."""
-    return tuple(formed_parts(cotangents, dtype, accurate=accurate, ranged=accurate))
+    bf16-and-fp16 pair cost 3x). An fp16 one takes two fp16 products at power-of-two scales that keep each
+    part in its range: the cotangents' largest at 2^14, and what their rounding lost likewise, 21 bits."""
+    return tuple(formed_parts(cotangents, dtype, accurate=accurate))
 
 
-def formed_parts(cotangents: jax.Array, dtype, *, accurate: bool, rows: bool = False, ranged: bool = False
+def formed_parts(cotangents: jax.Array, dtype, *, accurate: bool, rows: bool = False
                  ) -> Iterator[jax.Array | product.Scaled]:
     """`cotangent_parts` a part at a time, each formed only as it is taken: a mainloop that retires each
     part's product before taking the next (`Family.register_products`' `retired`) holds one part's registers
-    beside the cotangents, not every part's; fp16's scaled a row at a time with `rows` (`_scaled`). With
-    `ranged`, bf16's accurate parts keep every cotangent's bits (`product.ranged_parts`): a mainloop issuing
-    them a scaled part's product into an accumulator of its own (Mosaic's launches issue the three unranged,
-    row 6639's open half)."""
+    beside the cotangents, not every part's; fp16's scaled a row at a time with `rows` (`_scaled`)."""
     if dtype == jnp.float32:
         yield cotangents
         return
@@ -2157,11 +2152,7 @@ def formed_parts(cotangents: jax.Array, dtype, *, accurate: bool, rows: bool = F
         # The leading part saturates at bf16's largest: an fp32 cotangent past it by more than half its ulp
         # rounds to infinity in bf16, an infinite product, or a NaN against a zero operand. The accurate
         # form's later parts take the difference whole, the fast form's one part is within 2^-8 of it.
-        count = product.bf16_part_count(accurate=accurate)
-        if ranged and accurate:
-            yield from product.ranged_parts(cotangents, count, saturating=1)
-        else:
-            yield from product.bf16_parts(cotangents, count, saturating=1)
+        yield from product.bf16_parts(cotangents, product.bf16_part_count(accurate=accurate), saturating=1)
         return
     scaled, high_exponent = _scaled(cotangents, rows)
     high = scaled.astype(dtype)
@@ -2175,8 +2166,20 @@ def cotangent_product(cotangents: jax.Array, operand: jax.Array,
     """A tile's score cotangents `[bq, bk]` (fp32, scaled) times the call's queries or keys `operand` by the
     mainloop's `dot` (dQ's `dS K`, `dot(a, b) = a @ b`; dK's `dSᵀ Q`, its transposed product
     `dot(a, b) = aᵀ @ b`, which a mainloop issues from where the tile lies), fp32: its parts' products
-    (`cotangent_parts`), each taken back by its power of two, summed in order."""
-    return summed_products(cotangent_parts(cotangents, operand.dtype, accurate=accurate), operand, dot)
+    (`cotangent_parts`), each taken back by its power of two, summed in order. The accurate form's bf16
+    cotangents below `2^-110`, whose later parts fall under bf16's least subnormal, take three products of
+    their own, raised by `2^64` and taken back (`product.ranged`), only where the tile holds one (row 6639:
+    an ordinary tile's three products as before, its compare and its vote beside them)."""
+    if not (accurate and jnp.dtype(operand.dtype) == jnp.dtype(jnp.bfloat16)):
+        return summed_products(cotangent_parts(cotangents, operand.dtype, accurate=accurate), operand, dot)
+    large, raised = product.ranged(cotangents)
+    total = summed_products(cotangent_parts(large, operand.dtype, accurate=True), operand, dot)
+
+    def small() -> jax.Array:
+        return total + taken_back(summed_products(cotangent_parts(raised, operand.dtype, accurate=True),
+                                                  operand, dot), float(-product.RAISED))
+
+    return jax.lax.cond(jnp.any(raised != 0), small, lambda: total)
 
 
 def summed_products(parts: Parts, operand: jax.Array,

@@ -2350,25 +2350,20 @@ def test_a_values_parts_sum_back_to_it_exactly_fp32s_largest_among_them():
 
 def test_a_values_ranged_parts_keep_every_fp32_binades_bits():
     """An fp32 value of every binade, fp32's least subnormal `2^-149` up, with its last significand bit set,
-    in its ranged parts (`product.ranged_parts`): their products with `2^60`, exact (a bf16 by bf16 product
-    fits fp32's), summed in float64 with the raised ones taken back by `2^-RAISED`, are the value's own
-    times `2^60`; three unranged parts (`product.formed`) lose the bits under bf16's least subnormal of the
-    32 binades below `2^-110` (row 6639)."""
+    split at `2^-110` (`product.ranged`) and each side in three bf16 parts (`product.formed`): their products
+    with `2^60`, exact (a bf16 by bf16 product fits fp32's), summed in float64 with the raised side's taken
+    back by `2^-RAISED`, are the value's own times `2^60`; three parts of the value unsplit lose the bits
+    under bf16's least subnormal of the 32 binades below `2^-110` (row 6639)."""
     x = np.float32(2.0) ** np.arange(-149, 1, dtype=np.float32) * np.float32(1 + 2.0**-23)
     x = np.concatenate([x[np.isfinite(x)], [np.float32(2.0**-149)]])
 
-    def summed(parts):
-        total = np.zeros(x.shape, np.float64)
-        for part in parts:
-            value, exponent = (part.value, part.exponent) if isinstance(part, product.Scaled) else (part, 0.0)
-            total += np.asarray(value, np.float64) * 2.0**60 * 2.0**exponent
-        return total
+    def summed(parts, exponent=0.0):
+        return sum(np.asarray(part, np.float64) * 2.0**60 * 2.0**exponent for part in parts)
 
-    ranged = summed(jax.jit(lambda v: tuple(product.ranged_parts(v, 3, saturating=3)))(x))
-    formed = summed(jax.jit(lambda v: product.formed(v, 3))(x))
+    large, raised = jax.jit(lambda v: tuple(product.formed(side, 3) for side in product.ranged(v)))(x)
     expected = x.astype(np.float64) * 2.0**60
-    np.testing.assert_array_equal(ranged, expected)
-    assert int(np.sum(formed != expected)) == 32
+    np.testing.assert_array_equal(summed(large) + summed(raised, -product.RAISED), expected)
+    assert int(np.sum(summed(jax.jit(lambda v: product.formed(v, 3))(x)) != expected)) == 32
 
 
 STAGED = (8, 32, 3)
