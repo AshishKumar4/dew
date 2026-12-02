@@ -324,7 +324,12 @@ def dense_hook_shape(hook, shape):
         if isinstance(rule.activation, DenseProgram) and rule.activation.row.cell is None:
             return rule.activation.row.inputs[0].shape
         return shape[0], math.lcm(shape[1], rule.unit)
-    return rule.row.inputs[0].shape if isinstance(rule, DenseProgram) and rule.row.cell is None else shape
+    if isinstance(rule, DenseProgram) and rule.row.cell is None:
+        return rule.row.inputs[0].shape
+    # A restriction runs on whole output-form units of columns (`RowProgram.unit`).
+    rule = rule.row if isinstance(rule, DenseProgram) else rule
+    unit = rule.unit if isinstance(rule, RowProgram) else 1
+    return shape[0], math.lcm(shape[1], unit)
 
 
 def dense_fits(hooks, before, after):
@@ -351,6 +356,16 @@ def _program(hook):
     if isinstance(hook, QuantizedRows):
         return hook if hook.activation is None or isinstance(hook.activation, DenseProgram) else None
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
+
+
+def _declared_local(hook) -> bool:
+    """Whether `hook`'s maker declares each row and column of its result its own (`ColumnLocal`'s
+    `rows_local`: Dew's gated products, `activations.gated_hook`, a wide split epilogue's), whose any
+    fragment computes that fragment of its whole program, bound as it is."""
+    from .hooks import ColumnLocal
+
+    source = hook.source if isinstance(hook, tuning.Prepared) else hook
+    return isinstance(source, ColumnLocal) and source.rows_local
 
 
 def admitted(hooks) -> bool:
@@ -525,7 +540,7 @@ def bound(hooks, ba):
     rows = next((a.shape[0] for a in tables if a is not None), ba['tokens'].shape[0])
     def bind(name, columns, dtype, accumulators, unit):
         hook = getattr(hooks, name)
-        if hook is None or _program(hook) is not None:
+        if hook is None or _program(hook) is not None or _declared_local(hook):
             return hook
         restored, named = getattr(hooks, name + '_broadcast'), getattr(hooks, name + '_axes')
         axes: list[tuple] = [(0, 1)] * accumulators
