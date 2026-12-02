@@ -199,39 +199,35 @@ def reader_factors(scale: float, dtype, terms: int) -> tuple[float, ...]:
     return (*factors, 1.)
 
 
-def scaled_read(x, scale, factors, apply):
-    """Apply a linear read to each nonempty exponent band, with the full precision scale outside casts.
+def reader_bands(x, factors, terms, apply):
+    """Apply a linear map to disjoint reader magnitudes. Return each band at its exact input power.
 
-    `apply(operand, residual, first)` takes independent contributions (such as a final-state
-    cotangent) only on its first invocation. A homogeneous operand needs just one read.
+    Do not shrink small readers just because they would still be normal: the *next* score may be
+    narrow before a large value restores it. A reader below 1/terms cannot overflow a dot with
+    a finite partner. The mask is also the transpose of selecting this band's reader coordinates.
     """
-    if scale == 0:
-        return apply(jnp.zeros_like(x), 1., True)
-
-    def read(x, factors, first):
+    def step(x, factors, first, selected):
         factor = factors[0]
-        if len(factors) == 1:
-            return apply(x, scale, first)
-        threshold = float(jnp.finfo(x.dtype).tiny) / factor
-        tiny = (jnp.abs(x.astype(jnp.float32)) < threshold) & (x != 0)
+        if factor in (0., 1.):
+            return apply(x if factor else jnp.zeros_like(x), factor, first, selected)
+        tiny = jnp.abs(x.astype(jnp.float32)) <= max(float(jnp.finfo(x.dtype).tiny) / factor, 1. / terms)
+        # Keep the multiplication normal even when the factor itself is a subnormal FP32 value.
+        half = math.ldexp(1., (math.frexp(factor)[1] - 1) // 2)
 
-        def larger(x, first):
-            # Keep both multipliers normal even for a subnormal FP32 scale.
-            half = math.ldexp(1., (math.frexp(factor)[1] - 1) // 2)
-            wide = x.astype(jnp.float32) * half
-            return apply((wide * (factor / half)).astype(x.dtype), scale / factor, first)
+        def larger(x, mask):
+            value = ((x.astype(jnp.float32) * half) * (factor / half)).astype(x.dtype)
+            return apply(value, factor, first, mask)
 
-        def with_small(x):
-            def mixed(x):
-                high = larger(jnp.where(tiny, 0, x), first)
-                low = read(jnp.where(tiny, x, 0), factors[1:], False)
-                return jax.tree.map(jnp.add, high, low)
+        def with_small(_):
+            def mixed(_):
+                big = larger(jnp.where(tiny, 0, x), selected & ~tiny)
+                small = step(jnp.where(tiny, x, 0), factors[1:], False, selected & tiny)
+                return jax.tree.map(jnp.add, big, small)
+            return jax.lax.cond(jnp.any(~tiny), mixed, lambda _: step(x, factors[1:], first, selected), None)
 
-            return jax.lax.cond(jnp.any((x != 0) & ~tiny), mixed, lambda x: read(x, factors[1:], first), x)
+        return jax.lax.cond(jnp.any(tiny & (x != 0)), with_small, lambda _: larger(x, selected), None)
 
-        return jax.lax.cond(jnp.any(tiny), with_small, lambda x: larger(x, first), x)
-
-    return read(x, factors, True)
+    return step(x, factors, True, True)
 
 
 def exclusive_prefix(prefix: tuple, chunks: int, chunk: int) -> tuple:
@@ -362,14 +358,14 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                              read_prefix=read_prefix)
 
     if split_read:
-        def projected(q, factor, first):
-            del first
+        def projected(q, factor, first, selected):
+            del first, selected
             laid = run.read_laid(zero_padded(q, 3, call.width)).reshape(call.rows, -1)
             reader = call.read_given.split(laid)
-            return emit(reader, factor)
+            return emit(reader, run.scale / factor if factor else 1.)
 
-        o = (projected(q, run.scale, True) if PLANNED.get() is not None
-             else scaled_read(q, run.scale, factors, projected))
+        o = (projected(q, 1., True, True) if PLANNED.get() is not None
+             else reader_bands(q, factors, max(call.width, call.chunk), projected))
     else:
         o = emit(run.q, run.scale)
     final = run.final

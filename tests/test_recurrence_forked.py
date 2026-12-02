@@ -152,6 +152,29 @@ def test_read_before_preserves_tiny_components_beside_an_overflowing_dot():
     np.testing.assert_array_equal(dh[0, 0], (1. + np.outer(q64, dy64 * 0.375)).astype(np.float32))
 
 
+def test_before_read_keeps_the_scale_across_local_write_products():
+    """A small score regains range through its value; a large score must not overflow the transpose."""
+    def run(q0, k0, v0, scale, *, delta):
+        def vector(values):
+            return jnp.zeros((1, 2, 1, 64), jnp.bfloat16).at[0, :, 0, 0].set(jnp.array(values, jnp.bfloat16))
+
+        q, k, v = vector([0, q0]), vector([k0, 0]), vector([v0, 0])
+        g = jnp.zeros((1, 2, 1), jnp.float32)
+        hooks = recurrence.Hooks(decay='scalar', reads='before', scale=scale, delta=delta,
+                                 write_gate=not delta)
+
+        def f(value):
+            return chunk_on('mosaic_gpu', hooks, Chunk(q, k, value, log_decay=g, beta=jnp.ones_like(g)))[0]
+
+        out, back = jax.vjp(f, v)
+        np.testing.assert_array_equal(out[0, 1, 0, 0], np.float32((q0 * k0 * scale) * v0))
+        (dv,) = back(vector([0, 1]))
+        np.testing.assert_array_equal(dv[0, 0, 0, 0], jnp.asarray(q0 * k0 * scale, jnp.bfloat16))
+
+    run(2. ** -60, 2. ** -60, 2. ** 120, 2. ** -16, delta=True)
+    run(2. ** 65, 2. ** 64, 1., .25, delta=False)
+
+
 def test_read_before_does_not_hit_port_cell_on_sm100():
     """A `reads='before'` delta-rule call at a timed B200 port-cell geometry (`recurrence_chunk.PORT_CELLS`)
     bypasses the port receipt (`PortCase.cell`), never routes to `fla` even when `port_kernel` is called
