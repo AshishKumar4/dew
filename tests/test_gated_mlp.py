@@ -282,6 +282,7 @@ def test_the_gated_mlp_retains_the_named_down_input(products):
 @pytest.mark.parametrize("decoder_scope", [False, True], ids=["plain", "decoder-without-local-remat"])
 def test_a_down_only_pull_keeps_named_projections_under_a_plain_checkpoint(decoder_scope):
     from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
 
     from dew.nn.residuals import recomputing
 
@@ -297,7 +298,8 @@ def test_a_down_only_pull_keeps_named_projections_under_a_plain_checkpoint(decod
     with generation.chosen(grouped_matmul="xla"):
         kept = saved_residuals(pinned, rows, gate, up, down)
     for label in names[:2]:
-        assert any(label in source and aval.shape == (rows.shape[0], gate.shape[-1]) for aval, source in kept)
+        assert any(label in source and isinstance(aval, ShapedArray) 
+                   and aval.shape == (rows.shape[0], gate.shape[-1]) for aval, source in kept)
 
 
 @pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
