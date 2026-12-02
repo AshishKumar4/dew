@@ -12,6 +12,7 @@ The fused MLP runs where its selector (`GATED_MLP`) takes it: named (`generation
 otherwise, as `GatedMLP` ran them.
 """
 
+import contextlib
 import dataclasses
 import math
 from collections.abc import Callable, Sequence
@@ -28,8 +29,8 @@ from dew.nn import activations
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
-from dew.nn.kernels.generation import INHERENT, Choice, device_generation, gpu_target
-from dew.nn.kernels.selection import Kernel, Op, Requirement, select
+from dew.nn.kernels.generation import INHERENT, Choice, chosen, device_generation, gpu_target
+from dew.nn.kernels.selection import Kernel, Op, Requirement, forced, select
 from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -110,7 +111,7 @@ class GatedCase:
         sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
         hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
         epilogue = _wide_epilogue(self.hook, self.dtype, _wide_labels(self.names))
-        with generation.routes(alone=True):
+        with generation.routes(alone=True), _wide_backend():
             try:
                 call, product = gemm._gemm_call(
                     self.rows, wide_kernel, sizes, None, (), (), epilogue, (), (),
@@ -126,6 +127,13 @@ class GatedCase:
                 return False
         tile = jax.ShapeDtypeStruct((128, 128), self.dtype)
         return hook_lowers(self.hook, (tile, tile), gpu_target())
+
+
+def _wide_backend():
+    """Wide composes Mosaic launches. A bare product's measured fallback does not price the whole MLP;
+    an explicit product choice still controls both admission and execution."""
+    return (chosen(grouped_matmul="mosaic") if forced(Choice.GROUPED_MATMUL) is None
+            else contextlib.nullcontext())
 
 
 def _recomputes_gate_up() -> bool:
@@ -456,10 +464,11 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
 
     # Each device reads its own rows and gathers the kernels, so gradients are reduce-scattered back.
     placement = case.placement
-    if placement is None:
-        return products(inputs, *kernels)
-    split, gathered, _ = placement
-    return on_shards(products, split, (inputs, *kernels), gathered=gathered)
+    with _wide_backend() if form == 'wide' else contextlib.nullcontext():
+        if placement is None:
+            return products(inputs, *kernels)
+        split, gathered, _ = placement
+        return on_shards(products, split, (inputs, *kernels), gathered=gathered)
 
 
 @dataclasses.dataclass(frozen=True)
