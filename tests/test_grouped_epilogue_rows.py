@@ -94,3 +94,35 @@ def test_a_proven_shape_dependent_epilogue_remains_in_its_grouped_kernel(route):
         y = jax.jit(run)(x, w, side)
     np.testing.assert_array_equal(y, 1 + np.asarray(side)[(np.arange(72) >= 7).astype(np.int32)])
     assert any(r.choice == "grouped_matmul" and r.kernel == route for r in routes), routes
+
+
+def test_a_scattered_tail_keeps_the_array_epilogue_and_its_own_group_side():
+    # The unclaimed last row lands in the first slot and reads the last group's side, as axes.at_rows
+    # specifies. Its gradient is the side's; no kernel/input cotangent comes from a zero accumulator.
+    m, k = 73, 64
+    x = jnp.ones((m,k), jnp.bfloat16)
+    w = jnp.stack([jnp.eye(k,dtype=x.dtype)]*2)
+    s = jnp.stack([jnp.ones(k),jnp.full((k,),3.)])
+    permutation = jnp.arange(m-1,-1,-1,dtype=jnp.int32)
+    def run(x,w,s):
+        return gemm.gemm(x,w,jnp.array([7,65]),scatter=permutation,
+                         epilogue=Hook(lambda a,b:a+b,(Side(s,('groups','columns')),)),
+                         out_dtype=jnp.float32,interpret_on_cpu=True)
+    with generation.assumed('sm90'),generation.chosen(grouped_matmul='mosaic'):
+        y,back=jax.vjp(run,x,w,s)
+        dx,dw,ds=back(jnp.zeros_like(y).at[0].set(2))
+    np.testing.assert_array_equal(y[0],s[1])
+    np.testing.assert_array_equal(dx,0)
+    np.testing.assert_array_equal(dw,0)
+    np.testing.assert_array_equal(ds,jnp.zeros_like(s).at[1].set(2))
+
+
+def test_a_float32_parts_product_checks_only_its_final_user_epilogue():
+    x = jnp.broadcast_to(jnp.arange(72,dtype=jnp.float32)[:,None]+1,(72,64))
+    w = jnp.stack([jnp.eye(64,dtype=x.dtype)]*2)
+    def run(x,w):
+        return gemm.gemm(x,w,jnp.asarray([7,65]),precision=jax.lax.Precision.HIGHEST,
+                         epilogue=Hook(lambda a:a+a[:1]),out_dtype=x.dtype,interpret_on_cpu=True)
+    with generation.assumed('sm90'),generation.chosen(grouped_matmul='mosaic'):
+        y = jax.jit(run)(x,w)
+    np.testing.assert_array_equal(y,x+x[:1])
