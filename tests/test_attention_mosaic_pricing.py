@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax._src.state import types as state_types
+from kernel_compile import lowered_for
 from test_attention_mosaic import FED, FORM_WIDTHS, WGMMA, _backward_call, _pinned
 
 from dew.nn import programs
@@ -298,3 +299,33 @@ def test_a_natural_rewalk_plans_the_shared_memory_its_lowering_asks_for_over_its
     shared = {("natural" if "natural" in binary["kernel"] else "plain"): binary["shared"]
               for binary in found["binaries"]}
     assert len(kernels) == len(planned) and shared == planned, (kernels, shared, planned)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("device, queries, keys, config, natural, bounded, dtype", [
+    ("sm90", 256, 256, attention_mosaic.Tiles(64, 128, 4, 3, family="wgmma"), False, True, jnp.bfloat16),
+    ("sm90", 128, 128, attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma", relaunch_k=96), True, True,
+     jnp.bfloat16),
+    ("sm100", 128, 64, attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows"), True, False,
+     jnp.float16),
+], ids=["three-consumers", "inactive-rewalk", "single-tile-issuer"])
+def test_a_forward_does_not_copy_aligned_keys_to_fill_a_query_group(device, queries, keys, config, natural,
+                                                                      bounded, dtype):
+    """The pin runs over the original K/V: neither extra query consumers, a dormant natural-rewalk tile,
+    nor the separate tcgen05 issuer's two ring slots require more input keys."""
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.telemetry.instrumentation import custom_call_kind
+
+    q = jax.ShapeDtypeStruct((2, queries, 4, 64), dtype)
+    kv = jax.ShapeDtypeStruct((2, keys, 2, 64), q.dtype)
+
+    def attend(q, k, v):
+        with _pinned(config):
+            return attention_mosaic.forward(q, k, v, template.spans(queries, keys, 2), natural=natural,
+                                            bounded=bounded)
+
+    calls = [call for call in custom_calls(lowered_for(attend, (q, kv, kv), device))
+             if custom_call_kind(call.target) == "mosaic_gpu"]
+    assert calls
+    for call in calls:
+        assert call.operands.count(kv.shape) == 2, call.operands

@@ -438,6 +438,7 @@ runs whether the route serves it as the work list (`_served`), so collecting the
 96 derivations took 59 of the module's 67 s import, every CI shard's)."""
 
 
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("generation_name", "width", "stored", "call"), DECODE_GATE,
                          ids=[f"{g}-{w}-{s}-{c}" for g, w, s, c in DECODE_GATE])
@@ -1139,36 +1140,6 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
 def _fullest(op, ba, target):
     """The fitting config of `op`'s launch of `ba` on `target` that stages the most shared memory."""
     return max(op.fitting(ba, target), key=lambda config: op.staged_bytes(ba, config, target))
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("device, queries, keys, config, natural, bounded, dtype", [
-    ("sm90", 256, 256, attention_mosaic.Tiles(64, 128, 4, 3, family="wgmma"), False, True, jnp.bfloat16),
-    ("sm90", 128, 128, attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma", relaunch_k=96), True, True,
-     jnp.bfloat16),
-    ("sm100", 128, 64, attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows"), True, False,
-     jnp.float16),
-], ids=["three-consumers", "inactive-rewalk", "single-tile-issuer"])
-def test_a_forward_does_not_copy_aligned_keys_to_fill_a_query_group(device, queries, keys, config, natural,
-                                                                      bounded, dtype):
-    """The pin runs over the original K/V: neither extra query consumers, a dormant natural-rewalk tile,
-    nor the separate tcgen05 issuer's two ring slots require more input keys."""
-    from dew.nn.kernels.lowered import custom_calls
-    from dew.telemetry.instrumentation import custom_call_kind
-
-    q = jax.ShapeDtypeStruct((2, queries, 4, 64), dtype)
-    kv = jax.ShapeDtypeStruct((2, keys, 2, 64), q.dtype)
-
-    def attend(q, k, v):
-        with _pinned(config):
-            return attention_mosaic.forward(q, k, v, template.spans(queries, keys, 2), natural=natural,
-                                            bounded=bounded)
-
-    calls = [call for call in custom_calls(lowered_for(attend, (q, kv, kv), device))
-             if custom_call_kind(call.target) == "mosaic_gpu"]
-    assert calls
-    for call in calls:
-        assert call.operands.count(kv.shape) == 2, call.operands
 
 
 @lowers("sm90")
