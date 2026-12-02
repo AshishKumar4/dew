@@ -527,12 +527,13 @@ class _Walk:
         elif self.copier.empty_commits:
             state = lax.fori_loop(0, self.trips, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
-        elif isinstance(self.trips, int) and self.rotates:
-            state = self.rotations(body, state, max(0, steady), wait=in_flight)
         elif isinstance(self.trips, int):
-            state = lax.fori_loop(0, max(0, steady), functools.partial(self.step, body, wait=in_flight,
-                                                                       next_wait=in_flight), state)
-            # A wait's count an immediate: the drain unrolled, each step's fewer.
+            if self.rotates:
+                state = self.rotations(body, state, max(0, steady), wait=in_flight)
+            else:
+                state = lax.fori_loop(0, max(0, steady), functools.partial(self.step, body, wait=in_flight,
+                                                                           next_wait=in_flight), state)
+            # A wait's count an immediate: the drain unrolled, each step's fewer, rotated or not.
             for index in range(max(0, steady), self.trips):
                 state = self.step(body, jnp.int32(index), state, wait=(self.trips - 1 - index) * copies,
                                   next_wait=max(0, self.trips - 2 - index) * copies)
