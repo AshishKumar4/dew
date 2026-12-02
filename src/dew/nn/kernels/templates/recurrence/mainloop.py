@@ -794,9 +794,15 @@ def summing_staging(call: Call, rows: int | None = None) -> tuple:
     chunk = call.pair
     r = chunk if rows is None else rows
     exact_parts = product.bf16_part_count(jnp.float32, accurate=True)
-    staged = (() if call.family.operands_in_registers
-              else staging_tiles(Operand(r, exact_parts, jnp.dtype(jnp.float32)), (r, chunk)))
+    if call.family.operands_in_registers:
+        # With column warps, the accumulator-to-left-operand cast crosses a warp. The relay is
+        # reused by every part; whole-row warps cast in registers.
+        staged = (swizzling.plain((r, chunk), jnp.bfloat16),) if call.family.relay_bytes(r, chunk) else ()
+    else:
+        staged = staging_tiles(Operand(r, exact_parts, jnp.dtype(jnp.float32)), (r, chunk))
     return (*staged, (plgpu.SMEM((chunk, chunk), jnp.bfloat16),), column_sums_scratch(call))
+
+
 def column_sums_scratch(call: Call) -> tuple:
     """The shared memory the family's column sums take (`Family.column_scratch` fp32 entries), none where
     its reductions take Mosaic GPU's implicit scratch."""
@@ -814,8 +820,12 @@ def summed_issuer(staging: tuple, call: Call) -> tuple:
     """`algebra.summed_pairs`' issuer and column sums on `summing_staging`'s staging: its fp32 operand's parts
     staged, or held in registers where the family's products read them there."""
     *staged, exact, scratch = staging
-    parts = (product.bf16_part_count(jnp.float32, accurate=True)
-             if call.family.operands_in_registers else staged[0])
+    if call.family.operands_in_registers:
+        if staged:
+            call = dataclasses.replace(call, family=call.family.relaying(staged[0]))
+        parts = product.bf16_part_count(jnp.float32, accurate=True)
+    else:
+        parts = staged[0]
     return Issuer(call, {"summed": parts, "summed.exact": exact}), column_sums(call, scratch)
 
 
@@ -2117,8 +2127,15 @@ def sequence_walk(call: Call, memory: Operand, name: str, entering: tuple, walke
             # A finite memory times zero where the sequence takes none (a select takes no scalar condition
             # over a tile in Mosaic GPU's warpgroup lowering).
             scale = jnp.where(kept > 0, 1.0, 0.0)
-            return [stream_tile(slots, f"{name}{i}", memory, columns=pl.ds(role * bv, bv)).value() * scale
-                    for i in range(slices)], accumulators
+            def loaded(i):
+                tile = stream_tile(slots, f"{name}{i}", memory, columns=pl.ds(role * bv, bv))
+                if memory.stored == jnp.float32 and not family.rows_whole:
+                    # A swizzled FP32 row and an accumulator split across column warps do not always
+                    # admit a vector load. Each lane reads its own elements.
+                    return plgpu.load(tile.refs[0], optimized=False)
+                return tile.value()
+
+            return [loaded(i) * scale for i in range(slices)], accumulators
 
         # The streams a producer loads, or on a layout without one the role's own feed of them.
         state = family.walk(family.fed(entered, entered_views, 0, 1, wg), ((taken, 0, 1),),

@@ -1223,8 +1223,8 @@ def _query_key_swizzles(call: Call, vq: int, vb: int) -> dict[str, int]:
     value block `vb` wide fills, as `_weighted_swizzles` stages a block's, so a block is whole swizzle rows:
     a 64-wide stream's 128-byte swizzle split into 32-wide blocks (`_query_key_blocks`) left each block half
     a swizzle row, which an sm80's register products load whole."""
-    return {part: resources.widest_swizzle(dtype, vb)
-            for part, (_, dtype) in stream_blocks(**_query_key_sliced(call, vq)).items()}
+    return {part: min(resources.widest_swizzle(dtype, vb), swizzling.copied_swizzle(shape, dtype))
+            for part, (shape, dtype) in stream_blocks(**_query_key_sliced(call, vq)).items()}
 
 
 def _query_key_streams(call: Call, vq: int) -> dict:
@@ -1331,7 +1331,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                         tile("queries", read_given, None)(0), sums=sums, landing=landing,
                         held_sums=block_sums, scored=scored))
                 if after_ref is not None and leaving_ref is not None:
-                    after_ref.at[split * key_blocks + c, h, read_span][...] = after
+                    after_row = after_ref.at[split * key_blocks + c, h, read_span]
+                    plgpu.store(after_row, after, optimized=call.read_pair * after.dtype.itemsize >= 128)
                     leaving_ref.at[split * key_blocks + c, h, span][...] = leaving
                 if block_sums is not None:
                     _sums_stored(call, block_sums, sums, landing, index == group - 1)
