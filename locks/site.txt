@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post4/e4b7f87a54c8a391/simple/
+--extra-index-url https://pypi.dewml.dev/staging/0.12.2.post4/5d244ae09b2d1380/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
