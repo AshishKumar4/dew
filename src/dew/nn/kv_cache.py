@@ -1419,8 +1419,9 @@ def _paged_preferred(case: PagedCase) -> str:
 PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
     Kernel('triton', TRITON_PAGED_SUPPORTS),
     decode_attention.IndexedKernel[PagedCase]('template', TEMPLATE_PAGED_SUPPORTS, tiles=Requirement(
-        'tiles', _template_tiles, lambda case: f"the attention template's decode derives no launch over pages "
-                                               f"of {case.page_size} keys on this GPU", row='ledger 3648')),
+        'tiles', _template_tiles,
+        lambda case: f"the attention template's decode derives no launch over pages of {case.page_size} keys "
+                     "on this GPU", row='ledger 3648')),
     Kernel('tpu', TPU_PAGED_SUPPORTS),
     Kernel('gathered', (), generic=True),
 ), _paged_preferred)
