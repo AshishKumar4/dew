@@ -476,15 +476,14 @@ def _captured(index: Index, scanned: Sequence[int], members: set[int], claimed: 
     return found
 
 
-def _prologue(index: Index, start: int, claimed: set[int]) -> tuple[int, ...]:
+def _prologue(index: Index, start: int, claimed: set[int], form: Form) -> tuple[int, ...]:
     """The product's entrywise producers, including a marked gated activation, before the first
     equation of another shape or kind or one another region holds (claimed); include their captured
     layout equations when nothing else reads them (a row statistic broadcast over the depth, a scale over
     the rows). A product whose left operand is not its rows (Xᵀ @ dY) has no prologue."""
     jaxpr, producer = index.jaxpr, index.producer
-    equation = jaxpr.eqns[start]
-    form, lhs = product_form(equation), equation.invars[0]
-    if form is None or form.transpose_lhs or not isinstance(lhs, jcore.Var):
+    lhs = jaxpr.eqns[start].invars[0]
+    if form.transpose_lhs or not isinstance(lhs, jcore.Var):
         return ()
     shape, members, frontier = _shape(lhs), set(), [lhs]
     while frontier:
@@ -576,7 +575,7 @@ def _regions(index: Index) -> list[Region]:
     for start, equation in enumerate(jaxpr.eqns):
         if (form := product_form(equation)) is None or start in claimed:
             continue
-        prologue = _prologue(index, start, claimed)
+        prologue = _prologue(index, start, claimed, form)
         shape = _shape(equation.outvars[0])
         places, made, at = [start], set(equation.outvars), len(jaxpr.eqns)
         for place in range(start + 1, len(jaxpr.eqns)):
