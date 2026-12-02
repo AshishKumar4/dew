@@ -2079,6 +2079,8 @@ class StepPhases(Forwarding):
         # past it the run trained; and the draws trained by mix read and member in the phase it stands in.
         self._carried: dict[str, list[Left]] = {}
         self._trained: dict[tuple[str, str], _Frontier] = {}
+        # The corpora whose carried draws a phase read per share left, which hold its share's alone.
+        self._apart: set[str] = set()
 
     def __iter__(self) -> Iterator[Batch]:
         return self
@@ -2100,7 +2102,7 @@ class StepPhases(Forwarding):
         if phase != self._current:
             if self._current is not None:
                 closing = self._readers.pop(self._current)
-                self._carry_from(self._current)
+                self._carry_from(self._current, closing)
                 if isinstance(closing, Closeable):
                     closing.close()
             self._source, self._current = self._reader(phase), phase
@@ -2130,14 +2132,20 @@ class StepPhases(Forwarding):
                 frontier.add(pull, position)
         return {**batch, PHASE: Phase(phase)}
 
-    def _carry_from(self, phase: int) -> None:
-        """Each corpus phase `phase` shares with a later phase, as the run left it (`_Frontier.left`), by mix
-        read in the order the phase's position named them, carried to the phase that reads it next
-        (`carried`)."""
+    def _carry_from(self, phase: int, reader: Iterator[Batch]) -> None:
+        """Each corpus phase `phase`, read by `reader`, shares with a later phase, as the run left it
+        (`_Frontier.left`), by mix read in the order the phase's position named them, carried to the phase
+        that reads it next (`carried`): held apart a share (`apart`) where the phase's reads are its
+        share's alone, its position no other process count's (`dew._position.translates`)."""
         members = self._shared[phase]
+        if members:
+            own = reader.get_state() if isinstance(reader, Checkpointable) else None
+            shared = own is not None and _position.translates(
+                own if isinstance(own, bytes) else json.dumps(own).encode())
         for member, corpus in members.items():
             self._carried[corpus] = [frontier.left() for (_, held), frontier in self._trained.items()
                                      if held == member]
+            (self._apart.discard if shared else self._apart.add)(corpus)
         self._trained.clear()
 
     def _started(self, phase: int, reader: Iterator[Batch]) -> None:
@@ -2191,7 +2199,10 @@ class StepPhases(Forwarding):
 
         carried = {corpus: [to_record(left, Left) for left in held] for corpus, held in self._carried.items()}
         trained = [[node, member, frontier.record()] for (node, member), frontier in self._trained.items()]
-        shared = ({"phases": self.CONTINUES, "carried": carried, "trained": trained}
+        # The corpora whose carried draws are its share's alone, which no other process count reads
+        # (`dew._position.translates`); none where every one is the pool's, as a position saved before.
+        apart = {"apart": sorted(self._apart)} if self._apart else {}
+        shared = ({"phases": self.CONTINUES, "carried": carried, "trained": trained, **apart}
                   if any(self._shared) else {})
         # The committed tokens the phases it finished on the token clock ended by, beside the steps they did.
         tokens = {} if self._tokens is None else {"tokens": list(self._tokens[:phase])}
@@ -2252,6 +2263,7 @@ class StepPhases(Forwarding):
             entries, f"carried corpus {corpus}", read=json_value, what="a list of mix reads")]
             for corpus, entries in record(saved.get("carried", {}), "carried corpora").items()}
         self._trained = {}
+        self._apart = set(strings(saved.get("apart", []), "corpora carried apart"))
         trained = listed(saved.get("trained", []), "trained draws", read=json_value, what="a list of draws")
         for entry in trained:
             match entry:
