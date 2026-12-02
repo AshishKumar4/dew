@@ -2272,8 +2272,11 @@ def test_public_binder_avoids_subsequent_shadowing_keeps_extraction_stable_and_h
     # the binder declares implicit `Term` constructors.
     probe = EGraph(save_egglog_string=True)
     probe.register(terms.Term.leaf(i64(0)))
-    leaf_decl = next(line for line in probe.as_egglog_string.splitlines() if line.startswith("(constructor "))
-    leaf_egg_name = leaf_decl.split()[1]
+    leaf_egg_name = next(
+        cmd.name
+        for cmd in egg_bindings.EGraph().parse_program(probe.as_egglog_string)
+        if isinstance(cmd, egg_bindings.Constructor)
+    )
 
     @function(egg_fn=leaf_egg_name, merge=lambda old, _new: old)
     def caller_explicit_leaf() -> i64: ...
