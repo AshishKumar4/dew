@@ -105,8 +105,9 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
     # Preserve the global readout phase when a document starts between two reads. Neutral rows
     # before its first update make tile row m-1 correspond to a true emitting update.
     place = jnp.arange(chunk)[None, :]
-    if stride > 1:
-        place = place - (table.start % stride)[:, None]
+    leading = table.start % stride if stride > 1 else None
+    if leading is not None:
+        place = place - leading[:, None]
     real = (place < taken[:, None]) & (place >= 0) if stride > 1 else place < taken[:, None]
     index = jnp.where(real, table.start[:, None] + place, tokens).reshape(-1)
 
@@ -126,7 +127,9 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
         return laid, unlaid
 
     update = maps(1)
-    return chunks, taken, sequences, *update, *(maps(stride) if stride != 1 else update)
+    # The state walk peels its last real write at end - 1; leading neutral rows are in its tile.
+    end = taken if leading is None else jnp.where(taken > 0, taken + leading, 0)
+    return chunks, end, sequences, *update, *(maps(stride) if stride != 1 else update)
 
 
 @jax.tree_util.register_dataclass

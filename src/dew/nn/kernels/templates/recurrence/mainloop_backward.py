@@ -654,11 +654,12 @@ def _reverse_views(call: Call, q_ref, k_ref, w_ref, do_ref, local_ref, h, walked
     read_keyed = keyed if call.per_key else read_given
     value_columns = h * value_width + walked
     held = dataclasses.replace(call.held, rows=call.rows)
-    valued = {"keys": keyed.views(k_ref, 0, call.rows, key_columns, width),
-              "local": _value_grads(call).views(local_ref, 0, call.rows, value_columns, walked_width)}
+    valued = ({"keys": keyed.views(k_ref, 0, call.rows, key_columns, width),
+               "local": _value_grads(call).views(local_ref, 0, call.rows, value_columns, walked_width)}
+              if call.walks_values else {})
     return stream_views(lambda f: (call.chunks - 1 - f, 0),
                         queries=read_keyed.views(q_ref, 0, call.read_rows, key_columns, width),
-                        **(valued if call.walks_values else {}),
+                        **valued,
                         **({"w": held.views(w_ref, 0, call.rows, h * width, width)} if call.delta else {}),
                         out=read_given.views(do_ref, 0, call.read_rows, value_columns, walked_width))
 
@@ -1330,7 +1331,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
                         _scores_summed, call, issue, ds, tile("keys", given, None)(0),
                         tile("queries", read_given, None)(0), sums=sums, landing=landing,
                         held_sums=block_sums, scored=scored))
-                if after is not None and leaving is not None:
+                if (after is not None and leaving is not None
+                        and after_ref is not None and leaving_ref is not None):
                     after_row = after_ref.at[split * key_blocks + c, h, read_span]
                     plgpu.store(after_row, after, optimized=call.read_pair * after.dtype.itemsize >= 128)
                     leaving_ref.at[split * key_blocks + c, h, span][...] = leaving
