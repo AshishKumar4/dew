@@ -110,7 +110,7 @@ def test_the_seeded_bf16_ssd_training_step_compiles_for_an_a100(target):
     from fla_gdn_support import KernelCase
     from ssd_support import mamba_ssd_draw, mamba_ssd_xla
 
-    arrays = mamba_ssd_draw(0, (2, 200, 24, 16, 8, 32), jnp.bfloat16, True)
+    arrays = mamba_ssd_draw(0, (2, 200, 24, 16, 8, 32), jnp.bfloat16, documents=True)
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), arrays)
 
     def step(inputs):

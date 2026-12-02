@@ -1204,13 +1204,12 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     dq, dk, *weights, after, leaving, memory = launch_kernel(
         program, call, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
         grid=(splits, width // call.block, call.chunks, call.heads // group), live=chunk_liveness(10),
-        grid_names=("values", "blocks", "chunks", "heads"), blocks=tiles, once=once or None,
-        steps=call.group, model=_query_key_model(call) / splits,
+        grid_names=("values", "blocks", "chunks", "heads"), blocks=tiles, once=once or None, steps=call.group,
+        model=_query_key_model(call) / splits, block=vb if family.operands_in_registers else None,
         held=_query_key_held(call, vq, vb, holds=holds), swizzles=_query_key_swizzles(call, vq, vb),
         landing=_query_key_landing(call, splits, summed), staging=_query_key_staging(call) if holds else (),
-        persistent=call.delta or not call.family.operands_in_registers, together=(call.block,) * (
-            2 + call.delta + 2 * (splits == 1)),
-        block=vb if call.family.operands_in_registers else None)(
+        persistent=call.delta or not family.operands_in_registers,
+        together=(call.block,) * (2 + call.delta + 2 * (splits == 1)))(
         q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta)
     # The splits' own sums added (one split's, as they are, where a program takes every value column).
     if splits > 1:
