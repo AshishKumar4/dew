@@ -954,7 +954,7 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
     reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
     (`rules.least`), each extent's power of two (`rules.log2_of`) and each reduction's length's
     (`rules.sum_length`). Returns a map from each bound term's key to its depth-0 let handle."""
-    binder = _bind.Binder(graph, pending=registered)
+    binder = _bind.Binder(graph)
     bound = binder.bind
     int_, text_, shape_vec = _bind.int_lit, _bind.str_lit, _bind.shape_vec
     facts: list = []
@@ -1023,8 +1023,8 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
         narrowest = max((dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)),
                         key=lambda dtype: jnp.finfo(dtype).minexp)
         facts.append(set_(rules.least()).to(int_(int(jnp.finfo(narrowest).minexp))))
-    if registered or binder.actions or facts:
-        graph.register(*registered, *binder.actions, *facts)
+    if registered or facts:
+        graph.register(*registered, *facts)
     return binder.handles
 
 
