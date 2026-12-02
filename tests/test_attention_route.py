@@ -1020,7 +1020,7 @@ def test_mosaic_applies_the_key_prologue_once_per_selected_pinned_pass():
         prepared.append(tuple(r.kernel for r in routes if r.choice == "attention_mainloop"))
         return -tile
 
-    hooks = template.Hooks(key=Hook(key_prologue))
+    config = attention_route._Config(scale=None, natural=False, accurate=False, operand_dtypes=None)
     config = attention_route._Config(None, False, False, None)
 
     def both(q, k, v):
