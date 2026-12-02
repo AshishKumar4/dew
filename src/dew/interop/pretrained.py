@@ -2242,8 +2242,12 @@ def _translated(config: Mapping[str, object],
             raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
                              "source states no quantization")
         tensors, banks = quantized_loads.packed_banks(tensors, codec)
-        if (quantized_inputs := sorted(name for name in banks if codec.input_kind(name) != 'none')
-                ) and np.dtype(dtype) != np.dtype(jax.numpy.bfloat16):
+        # A bank whose layer the source stores an input scale for (W4A4's), as the inputs' binding reads one
+        # (`quantized_loads.with_inputs`): a weight-only bank (an MXFP4 or W4A16 expert's) quantizes none.
+        quantized_inputs = sorted(
+            name for name in banks if codec.input_scale_dtype is not None and codec.input_kind(name) != 'none'
+            and name.removesuffix('.weight') + codec.input_suffix in given)
+        if quantized_inputs and np.dtype(dtype) != np.dtype(jax.numpy.bfloat16):
             # A packed product rounds its rows to bfloat16 (`dew.nn.dense.Dense._packed`): an input its
             # layer quantized and dequantized in another dtype (W4A4's) would round twice, which its
             # source's product does not.
