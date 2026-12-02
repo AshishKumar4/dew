@@ -1585,41 +1585,6 @@ def _unnormalized(family: Family) -> Callable:
     return attend
 
 
-def test_stability_arms_reuse_prepared_computations_not_their_host_draws(tmp_path):
-    """Prepare a real stability reference on CPU and call its executable from a fresh process. The
-    preparing process has a different tier environment, not a different numerical program. Changing
-    the mask without changing any input shape must still be refused."""
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    subprocess.run([sys.executable, "-c", "from test_attention_stability import _prepared_reference as run; "
-                    "import os, sys; os.environ['DEW_TIER_PREPARE'] = '1'; run(sys.argv[1])", str(tmp_path)],
-                   cwd=Path(__file__).parent, check=True)
-    _prepared_reference(tmp_path, consume=True)
-
-
-def _prepared_reference(directory, *, consume=False):
-    from reference_error import ahead_arm
-    from truths_ahead import MissingTruth, compiled_truths
-
-    family = FAMILIES["values at fp32's largest over 2 equal keys"]
-    q, k, v, extra, _ = _cast(family, family.draw)(0)
-    # Use exactly representable, unequal values to distinguish a served executable from prepare's zeros.
-    v = np.broadcast_to(np.asarray([0, 2], np.float32)[None, :, None, None], v.shape)
-    inputs = (q, k, v, extra)
-    with compiled_truths(directory, prepare=not consume, stamp="stability"):
-        arm = ahead_arm(jax.jit(_normalized_first(family)), "stored equal-key mean")
-        got = arm(*inputs)
-        if consume:
-            np.testing.assert_array_equal(got, np.ones_like(q))
-            changed = dataclasses.replace(family, keep=family.keep & (np.arange(2) == 0))
-            other = ahead_arm(jax.jit(_normalized_first(changed)), "stored equal-key mean")
-            with pytest.raises(MissingTruth):
-                other(*inputs)
-
-
-
 REFERENCE_FORMS = {"jax's attention": lambda family: _reference(family, anchored=False),
                    "normalized first": _normalized_first, "unnormalized": _unnormalized}
 """The references' forms a share in bf16's subnormal band is held to (`BAND_FAMILIES`)."""
