@@ -1904,18 +1904,22 @@ class CausalSelfAttention(nn.Module):
             real = prompt >= 0
             slots = jnp.where(real, jnp.arange(width, dtype=jnp.int32), -1)
             key_groups = {name: held[rows:].reshape(pieces, width) for name, held in groups.items()}
-        # Each query's keys up to its own slot, widened by the groups it reads whole as a prefill's are
-        # (`visibility_mask`: a block or an image holding its key runs on to its end).
-        keep = visibility_mask(width, keys.shape[1], causal=True, sliding_window=window, key_valid=real,
-                               query_slots=slots, block_groups=key_groups.get("block_groups"),
-                               image_groups=key_groups.get("image_groups"))
-        # A padding query reads one key, so its (unused) output stays finite.
-        keep = keep | ((prompt < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
-        prefilled = scaled_dot_product_attention(
-            queries, keys, values, dtype=self.ctx.dtype, precision=self.ctx.precision,
-            force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-            implementation=self._mask_kernel(queries, keys, decode=True), causal=False, mask=keep,
+        prefill = functools.partial(
+            scaled_dot_product_attention, queries, keys, values, dtype=self.ctx.dtype,
+            precision=self.ctx.precision, force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
             softcap=self.ctx.attn_logit_softcap, sinks=self.sinks)
+        blocks, images = key_groups.get("block_groups"), key_groups.get("image_groups")
+        if chosen_attention() == 'template':
+            # A negative query slot reads nothing, as in the work list. These are the piece's own
+            # coordinates; _mixed_attended refuses an additional arbitrary mask before writing the cache.
+            prefilled = prefill(implementation='template', causal=True, sliding_window=window,
+                                key_valid=real, query_slots=slots, block_groups=blocks, image_groups=images)
+        else:
+            keep = visibility_mask(width, keys.shape[1], causal=True, sliding_window=window, key_valid=real,
+                                   query_slots=slots, block_groups=blocks, image_groups=images)
+            # A padding query reads one key, so its (unused) output stays finite.
+            keep = keep | ((prompt < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
+            prefilled = prefill(implementation=self._mask_kernel(queries, keys, decode=True), mask=keep)
         return jnp.concatenate([decoded.reshape(1, rows, *decoded.shape[2:]),
                                 prefilled.reshape(1, -1, *prefilled.shape[2:])], axis=1)
 
