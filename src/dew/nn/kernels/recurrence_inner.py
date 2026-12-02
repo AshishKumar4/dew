@@ -475,6 +475,24 @@ def _lower_tri_walk_bands(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
         drives[target] = _add_bands(drives[target], part)
     u0_b = _align_bands(drives[0], m00, axis, extra)
     u1_b = _align_bands(drives[1], m00, axis, extra)
+    if generation.backend() == 'cpu':
+        # A CPU walks the token axis in one compiled loop. Unrolling a tree of compensated
+        # affine compositions duplicates the scale/renormalization graphs at each height.
+        gates = (m00, m10, m11)
+        inputs = jax.tree.map(lambda x: jnp.moveaxis(x, axis, 0), (gates, u0_b, u1_b))
+        initial = jax.tree.map(lambda x: sharding.varying_like(x, *jax.tree.leaves(inputs)),
+                               (_split_bands(init0), _split_bands(init1)))
+
+        def step(carried, token):
+            x, y = carried
+            (a, b, c), dx, dy = token
+            a, b, c = (gate.reshape(*gate.shape, *suffix) for gate in (a, b, c))
+            next_x = _add_bands(_scale_bands(a, x), dx)
+            next_y = _add_bands(_add_bands(_scale_bands(b, x), _scale_bands(c, y)), dy)
+            return (next_x, next_y), (next_x, next_y)
+
+        _, states = jax.lax.scan(step, initial, inputs)
+        return jax.tree.map(lambda x: jnp.moveaxis(x, 0, axis), states)
     p00, p10, p11, moved, offset = jax.lax.associative_scan(
         functools.partial(_compose_lower_tri, extra), (m00, m10, m11, u0_b, u1_b), axis=axis)
     i0_b = _split_bands(jnp.expand_dims(init0, axis))
