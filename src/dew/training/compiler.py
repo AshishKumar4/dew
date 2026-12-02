@@ -521,6 +521,29 @@ def _microbatch_of(opened: Callable, batch: Batch, part: int, split: int) -> tup
     return model_batch(micro), tokens, micro.get(CLOSES_WINDOW), consumed
 
 
+PROGRAM_MARK = " @ "
+"""What parts a shape's layout from what its step runs beside it (`PhasePasses.program`) in the name a
+checkpoint's rung records it by (`_rung_name`), which no layout holds (`batch_layout`)."""
+
+
+def _rung_name(layout: str, program: Hashable) -> str:
+    """The name a checkpoint's rung records the plan of a step of `layout` running `program` by
+    (`StepCompiler.checkpoint_rung`): its layout alone where its program tells no phases apart (None), so a
+    run of one program records as it always did; else beside it, so steps of one layout and other device
+    steps or pass counts each resume at their own rung (an A/B/A run's A at A's, not the last-saved B's)."""
+    return layout if program is None else f"{layout}{PROGRAM_MARK}{json.dumps(program)}"
+
+
+def _rung_key(name: str) -> tuple[str, Hashable]:
+    """The plan key (`StepCompiler._plan_key`) of a checkpoint's rung's `name` (`_rung_name`): a layout's
+    alone (None, any program's, where its run recorded none) or with its program."""
+    if PROGRAM_MARK not in name:
+        return name, None
+    layout, program = name.rsplit(PROGRAM_MARK, 1)
+    held = json.loads(program)
+    return layout, tuple(held) if isinstance(held, list) else held
+
+
 def planned_over(batch: Batch, shape: RunShape) -> Hashable:
     """What a step's plan is planned over beside the state: its batch's shapes and the run's shape (how its
     batches are cut and counted, which every compile of its step reads)."""
@@ -786,11 +809,12 @@ class StepCompiler[L, E]:
         """The rung a checkpoint records: the run's own, which every newly met
         shape starts from (`rung`'s fields as the first compile found them),
         and under `shapes` the rung each shape compiled at, by its layout
-        (`batch_layout`). The split is the state's (`window_size`), and its
-        link figures by placement (`link_figures`), a resume's own there."""
+        (`batch_layout`) and what its step runs beside it where that tells phases apart (`_rung_name`). The
+        split is the state's (`window_size`), and its link figures by placement (`link_figures`), a resume's
+        own there."""
         base = self.rung() if self._base_rung is None else self._base_rung[3]
         links = link_figures(self._bandwidths)
-        shapes: dict[str, JSON] = {layout: plan.rung for (layout, _), plan in self._plans.items()}
+        shapes: dict[str, JSON] = {_rung_name(*key): plan.rung for key, plan in self._plans.items()}
         return {**base, 'shapes': shapes, **({'links': links} if links else {})}
 
     def resume_rung(self, rung: JSON) -> None:
@@ -812,7 +836,7 @@ class StepCompiler[L, E]:
                          "those shapes search their own", sorted(set(shapes) - set(admitted)), self.remat)
         self.climb_to(rung)
         self._resumed_links = {} if rung is None else resumed_link_figures(rung)
-        self._plans.update({(name, None): Plan(shape, None, resumed=True)
+        self._plans.update({_rung_key(name): Plan(shape, None, resumed=True)
                             for name, shape in admitted.items()})
 
     def at_base_rung(self, batch: Batch) -> JSON:

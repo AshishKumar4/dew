@@ -2361,16 +2361,37 @@ def test_a_phased_runs_statistics_count_each_phase_it_reached(tmp_path):
 
 
 @pytest.mark.parametrize("read", ["indexed", "streamed"])
-def test_a_phase_on_the_token_clock_of_a_mix_weighed_by_tokens_streamed_is_refused_as_one(read):
-    """Phases on the token clock continue each corpus past what the phases before read of it, by their
-    order's shares: a phase whose mix weighs its members' rows by their targets as they stream in (rows
-    a step rejects), which has no shares to continue by, is refused for that, as any phase of no global
-    order on that clock is (on the step clock, each such phase reads its own stream, `StepPhases`)."""
+def test_a_token_mixture_recurring_in_a_phase_the_token_clock_opens_continues_each_member_where_it_stopped(
+        read):
+    """A mix weighing its members' rows by their targets as they stream in, which cuts its order per share,
+    recurring in a phase on the committed-token clock: each phase reads its own stream (`StepPhases`), and
+    the phase the run's commits open at its tenth step, from the position that step's batch left, after four
+    batches read past it, reads each member on from the rows the first phase trained, so no row repeats and
+    none is skipped, as on the step clock
+    (`test_a_token_mixture_recurring_in_a_later_phase_continues_each_member_where_it_stopped`)."""
+    from dew.batch import PHASE
     from dew.data import phases
 
-    chain = phases(Phase(_short_and_long(), Tokens(40)), Phase(_short_and_long())).batch(1)
-    with pytest.raises(ValueError):
-        compile(chain, read=read, loading=READ)
+    data = compile(phases(Phase(_short_and_long(), Tokens(40)), Phase(_short_and_long())).batch(1), read=read,
+                   loading=READ)
+    first = data.train(DataPartition())
+    try:
+        before = list(itertools.islice(first, 10))
+        place = first.get_state()
+        list(itertools.islice(first, 4))  # read past the step the run's commit ends the phase at
+    finally:
+        first.close()
+    then = data.train(DataPartition())
+    try:
+        then.set_state(then.ending(place))
+        after = list(itertools.islice(then, 30))
+    finally:
+        then.close()
+    assert {batch[PHASE].index for batch in before} == {0} and {batch[PHASE].index for batch in after} == {1}
+    read = [int(batch["id"][0]) for batch in before + after]
+    for tag in (1, 2):
+        member = [value % 1000 for value in read if value // 1000 == tag]
+        assert member == list(range(len(member)))
 
 
 @pytest.mark.parametrize("read", ["memory", "indexed", "streamed"])

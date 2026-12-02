@@ -19,7 +19,7 @@ import itertools
 import os
 import threading
 import typing
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -88,7 +88,7 @@ from dew.data.dataset import (
     StepPhases,
     phase_stages,
 )
-from dew.data.epochs import epoch_records, order_records, tail
+from dew.data.epochs import epoch_records, held_records, order_records, tail
 from dew.data.explained import Chooser, TrainingRead
 from dew.data.facts import laid_out, merge_facts, row_lengths
 from dew.data.handed import Handed, native_loader
@@ -113,6 +113,7 @@ from dew.data.phase_corpora import (
     _continued,
     _delivered,
     _order_keys,
+    _OrderKeys,
     _placed,
     _shared,
     _Trained,
@@ -1459,7 +1460,7 @@ def _phase_batches(source: Phases, index: int, phase: _Staged, *, steps: int | N
 
 
 def _consumed_by(phases: Sequence[_Staged], pipelines: Sequence[Pipeline], ends: Sequence[int],
-                 key: Callable[[Pipeline], str]) -> dict[str, _Trained]:
+                 key: _OrderKeys) -> dict[str, _Trained]:
     """What `phases`, each staged from its chain among `pipelines` as the run wrote it, trained of each
     corpus, by its key among the run's phases (`key`, `_order_keys`: two unnamed stores alike in every
     stated field two corpora; train 1504's F5), each ending at its record end of `ends`: where its order
@@ -1482,8 +1483,8 @@ def _consumed_by(phases: Sequence[_Staged], pipelines: Sequence[Pipeline], ends:
                     case drawn:
                         raise TypeError(f"a twin of draws holds a corpus and its place, not {drawn!r}")
             for corpus, held in places.items():
-                trained = key(written[corpus])
-                consumed[trained] = consumed.get(trained, _Trained()).joined(held)
+                trained, placing = key(written[corpus]), key.coordinates(written[corpus])
+                consumed[trained] = consumed.get(trained, _Trained()).joined(map(placing.whole, held))
         else:
             _delivered(phase.train, pipeline, end - start, dict(consumed), consumed, key)
     return consumed
@@ -1612,8 +1613,10 @@ def _compile_phases(
     """`train`'s phases (`source`, its source), each compiled on its own, every phase and the validation
     binding the run's `widths` (`run_widths`), measured over every phase and held chain, one program for them
     all, a phase binding its measure among `measured` where it may (`_measured_phase`)."""
-    # In one global order, each corpus by the key it continues by (`_order_keys`).
-    ordered = _order_keys(source)
+    # In one global order, each corpus by the key it continues by (`_order_keys`), its whole's records a pass
+    # counted by index where a chain bounding it is read past its bound.
+    ordered = _order_keys(source, lambda chain: held_records(chain, _build(chain, read, loading, batch=1,
+                                                                             training=True)))
 
     _tokenizer_contract((train,) if validation is None else (train, validation))
 
@@ -1680,18 +1683,20 @@ def _compile_phases(
         return staged_at(index, consumed)
 
     batches = tuple(phase.build.batch for phase, _ in staged)
+    # Each phase's device steps by their objects, a stage where they change as where its batch does.
+    steps = tuple(tuple(map(id, loaded.device)) for loaded, _ in built)
     stages = () if tokens or per_share else phase_stages(
-        batches, (0, *(end for _, end in staged[:-1] if end is not None)))
+        batches, (0, *(end for _, end in staged[:-1] if end is not None)), steps)
     # A read of phases each on its own stream states its own (`StepPhases.stages`).
 
     def training(partition: DataPartition) -> Iterator[Batch]:
         if not tokens:
-            _updates_aligned(source.ends, batches, partition.window, [loaded.device for loaded, _ in built])
+            _updates_aligned(source.ends, batches, partition.window, steps)
         if per_share:
             readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
                               opened=lambda index: counted(built[index][0]) and None, shared=shared,
-                              tokens=source.ends if tokens else None)
+                              tokens=source.ends if tokens else None, steps=steps)
 
         def global_reader(index: int, ends: tuple[int, ...]) -> GlobalReader:
             return _global_reader(opened(index, ends), partition)
@@ -1793,12 +1798,12 @@ def _stamped(staged: _Staged, members: Mapping[str, str]) -> _Staged:
 
 
 def _updates_aligned(ends: Sequence[int | None], batches: Sequence[int], window: int = 1,
-                     devices: Sequence[tuple[DeviceStep, ...]] = ()) -> None:
-    """Refuse phases on the step clock where one whose batch or device steps (`devices`, each phase's,
-    told apart by their objects) differ from the one before it begins inside an update of `window` steps
+                     steps: Sequence[Hashable] = ()) -> None:
+    """Refuse phases on the step clock where one whose batch or device steps (`steps`, each phase's by their
+    objects) differ from the one before it begins inside an update of `window` steps
     (`DataPartition.window`): an update pools one batch's microbatches, through one program's steps, so
     the run would drop the part of the update read in the batch before it (`Trainer._staged`)."""
-    steps = [tuple(map(id, held)) for held in devices] or [()] * len(batches)
+    steps = tuple(steps) or (None,) * len(batches)
     for index, (until, batch, after) in enumerate(zip(ends, batches, batches[1:], strict=False)):
         if (after != batch or steps[index + 1] != steps[index]) and until is not None and until % window:
             raise ValueError(f"phase {index + 1} begins at step {until}, inside an update of {window} steps, "
@@ -1807,15 +1812,17 @@ def _updates_aligned(ends: Sequence[int | None], batches: Sequence[int], window:
                              f"program's steps: end phase {index} at a multiple of {window} steps")
 
 
-def _skipping(staged: _Staged, consumed: Mapping[str, _Trained], pipeline: Pipeline,
-              key: Callable[[Pipeline], str]) -> _Staged:
+def _skipping(staged: _Staged, consumed: Mapping[str, _Trained], pipeline: Pipeline, key: _OrderKeys
+              ) -> _Staged:
     """`staged`, the phase `pipeline` continued past `consumed` (`_continued`), drawing past the places of its
     corpora the run trained already (`_Build.skipped`, each by its place among the phase's mixes,
-    `_placed`); a corpus it does not read it records nothing of."""
+    `_placed`, its chain's places, `_OrderKeys.coordinates`); a corpus it does not read it records nothing
+    of."""
     if not consumed:
         return staged
     skipped = {place: held.skipped() for place, chain in _placed(pipeline)
-               if (held := consumed.get(key(chain))) is not None and held.past}
+               if (trained := consumed.get(key(chain))) is not None
+               and (held := key.coordinates(chain).chain(trained)).past}
     if not skipped:
         return staged
     return dataclasses.replace(staged, build=dataclasses.replace(staged.build, skipped=skipped))
