@@ -59,7 +59,7 @@ from dew.nn.float_bits import float_bits, two_factor_reach
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
 from dew.nn.norms import row_shift
-from dew.nn.precision import at_least_fp32, compensated_add, power2
+from dew.nn.precision import at_least_fp32, power2, renormalized_sum, rounding_alone, uncontracted
 from dew.nn.residuals import memory_chunks
 
 
@@ -236,16 +236,23 @@ def _band_constants(dtype) -> tuple:
             dt.type(2.0 ** -24), dt.type(2.0 ** 24))
 
 
+def _match_anchor(leaf: jax.Array, anchor: jax.Array) -> jax.Array:
+    """Broadcast `leaf` to `anchor`'s shape, Explicit placement and manual VMA without arithmetic."""
+    return sharding.varying_like(sharding.placed_like(jnp.broadcast_to(leaf, anchor.shape), anchor), anchor)
+
+
 def _safe_renorm(left: tuple[jax.Array, jax.Array],
                  right: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-    """Overflow-safe renormalized addition of two double-float pairs via `precision.compensated_add`."""
+    """Overflow-safe renormalized addition via `precision.renormalized_sum` and `uncontracted`."""
     (lh, ll), (rh, rl) = left, right
     total = lh + rh
     finite = jnp.isfinite(total)
     zeros = jnp.zeros_like(total)
-    hi, lo = compensated_add(
-        (jnp.where(finite, lh, zeros), jnp.where(finite, ll, zeros)),
-        (jnp.where(finite, rh, zeros), jnp.where(finite, rl, zeros)))
+    lh_a, ll_a, rh_a, rl_a = (_match_anchor(leaf, zeros) for leaf in (lh, ll, rh, rl))
+    with rounding_alone():
+        lh_u, rh_u = uncontracted(jnp.where(finite, lh_a, zeros), jnp.where(finite, rh_a, zeros))
+        hi, lo = renormalized_sum((lh_u, jnp.where(finite, ll_a, zeros)),
+                                  (rh_u, jnp.where(finite, rl_a, zeros)))
     return jnp.where(finite, hi, total), jnp.where(finite & jnp.isfinite(hi), lo, zeros)
 
 
@@ -270,6 +277,8 @@ def _scale_bands(gate: jax.Array, bands: tuple) -> tuple:
     split_t, recombine_t, down, up = _band_constants(s_hi.dtype)
     factor = gate.astype(s_hi.dtype)
     zeros = jnp.zeros_like(factor) + jnp.zeros_like(s_hi)
+    factor = _match_anchor(factor, zeros)
+    s_hi, s_lo, b_hi, b_lo = (_match_anchor(leaf, zeros) for leaf in (s_hi, s_lo, b_hi, b_lo))
     all_finite = (jnp.isfinite(factor) & jnp.isfinite(s_hi) & jnp.isfinite(s_lo)
                   & jnp.isfinite(b_hi) & jnp.isfinite(b_lo))
     g = jnp.where(all_finite, factor, zeros)
@@ -296,7 +305,7 @@ def _scale_bands(gate: jax.Array, bands: tuple) -> tuple:
     big_from_b_lo = jnp.where((~to_small) & jnp.isfinite(big_from_b_hi), g * bl, zeros)
     small_f = _safe_renorm((s_out_hi, s_out_lo), (small_from_b_hi, small_from_b_lo))
     big_f = _safe_renorm((big_from_b_hi, big_from_b_lo), (big_from_s_hi, big_from_s_lo))
-    special = factor * _recombine_bands(bands)
+    special = factor * _recombine_bands(((s_hi, s_lo), (b_hi, b_lo)))
     return ((jnp.where(all_finite, small_f[0], special), jnp.where(all_finite, small_f[1], zeros)),
             (jnp.where(all_finite, big_f[0], zeros), jnp.where(all_finite, big_f[1], zeros)))
 
@@ -608,19 +617,18 @@ def _lower_tri_adjoint_tangent(spec: tuple[tuple[int, bool], ...], live: tuple[i
     """Exact tangent of `_lower_tri_adjoint` for second-order and higher derivatives."""
     from jax.custom_derivatives import SymbolicZero
 
-    out = _lower_tri_adjoint(spec, live, axis, extra, shape_axes, *primals)
     active = tuple(i for i, tangent in enumerate(tangents) if not isinstance(tangent, SymbolicZero))
     if not active:
-        return out, tuple(jnp.zeros_like(val) for val in out)
+        out = _lower_tri_adjoint(spec, live, axis, extra, shape_axes, *primals)
+        return out, tuple(jnp.zeros_like(part) for part in out)
 
     def active_plain(*values):
         full = list(primals)
-        for index, val in zip(active, values, strict=True):
-            full[index] = val
+        for index, operand in zip(active, values, strict=True):
+            full[index] = operand
         return _plain_lower_tri_adjoint(spec, live, axis, extra, shape_axes, *full)
 
-    _, d_out = jax.jvp(active_plain, tuple(primals[i] for i in active), tuple(tangents[i] for i in active))
-    return out, d_out
+    return jax.jvp(active_plain, tuple(primals[i] for i in active), tuple(tangents[i] for i in active))
 
 
 _lower_tri_adjoint = contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")(
@@ -669,7 +677,7 @@ def _lower_tri_walk_tangent(spec: tuple[tuple[int, bool], ...], primals: tuple, 
             cx, cy = adjoint_cotangents
             raw = _lower_tri_adjoint(spec, live, axis, extra, shape_axes, s00, s10, s11, sxp, syp, cx, cy,
                                      *s_terms)
-            return [_match_like(val, primal_avals[slot]) for val, slot in zip(raw, live, strict=True)]
+            return [_match_like(part, primal_avals[slot]) for part, slot in zip(raw, live, strict=True)]
 
         def adj_pull(saved_in, directions):
             dx, dy = applied(saved_in, directions)
