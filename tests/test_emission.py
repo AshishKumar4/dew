@@ -1580,6 +1580,17 @@ def test_a_compile_only_gpu_mesh_lowers_for_cuda_unassumed():
     assert fixed.operations == 0, fixed
 
 
+def test_a_rocm_gfx_architecture_is_not_a_cuda_generation():
+    # PJRT uses compute_capability for gfx architecture too. Neither a marketing name nor
+    # the vendor-neutral GPU alias qualifies a CUDA resource model.
+    device = jax.sharding.AbstractDevice('gfx942', None, 'gpu', 'gfx942')
+    mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+        target = generation.device_target(device)
+        assert target.generation == generation.device_generation() == 'gpu'
+        assert generation.lowering_capability() is None and generation.family(target.generation) is None
+
+
 def test_a_devices_lowering_platform_is_one_rule_for_concrete_and_abstract_gpus():
     """The platform JAX lowers for on a GPU device, one rule (`programs.lowering_platform`) the count reads
     too (`generation.lowering_platform`): a client's ROCm, oneAPI or CUDA build's by its version, else `cuda`

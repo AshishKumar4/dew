@@ -52,6 +52,47 @@ from dew.nn.kernels.templates import attention as template, attention_route
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import Numerics
 
+@pytest.mark.parametrize(("device", "dense_route", "decode_route"), [
+    (("gfx942", "rocm", "gfx942"), 'template', 'xla'),
+    (("gfx942", "gpu", "gfx942"), 'template', 'xla'),
+    (("Intel GPU Max", "oneapi", None), 'xla', 'xla'),
+    (("unidentified GPU", "gpu", None), 'template', 'xla'),
+    (("NVIDIA T4", "gpu", "7.5"), 'template', 'template'),
+    (("NVIDIA H100", "gpu", "9.0"), 'template', 'decode'),
+])
+def test_cuda_attention_pins_require_the_placed_cuda_architecture(device, dense_route, decode_route):
+    from dew.nn.attention_kernels import DECODE
+    from dew.nn.kernels.selection import KernelRefused, select
+
+    kind, platform, cc = device
+    mesh = jax.sharding.AbstractMesh((1,), ('x',), abstract_device=jax.sharding.AbstractDevice(
+        kind, None, platform, cc))
+    dense = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+    query = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
+    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
+    with jax.sharding.use_abstract_mesh(mesh):
+        assert attention.resolve_implementation('auto', dense, dense).kernel == dense_route
+        assert attention.resolve_implementation('auto', query, dense, key_value_seq_lengths=lengths
+                                                ).kernel == decode_route
+        case = attention.attention_case(query, dense, key_value_seq_lengths=lengths)
+        for name in ('cudnn', 'triton'):
+            if decode_route == 'decode':
+                assert attention.resolve_implementation(name, dense, dense).kernel == name
+            else:
+                with pytest.raises(KernelRefused) as exc:
+                    attention.resolve_implementation(name, dense, dense)
+                assert exc.value.first.code in ('backend', 'capability')
+        # The context's decode pin only applies to the DECODE op. Check that op itself,
+        # even on oneAPI where the public attention call already chose ordinary XLA.
+        with generation.chosen(decode='decode'):
+            if decode_route == 'decode':
+                assert select(DECODE, case).kernel == 'decode'
+            else:
+                with pytest.raises(KernelRefused) as exc:
+                    select(DECODE, case)
+                assert exc.value.first.code == 'capability'
+
+
 HEADS, KV_HEADS, WIDTH = 4, 2, 32
 MESH_TENSOR, MESH_HEADS = 4, 8
 """The tensor shards of the per-shard test's mesh, beside its `ROWS` data shards, and its query heads: two on
