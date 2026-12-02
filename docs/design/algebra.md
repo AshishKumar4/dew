@@ -1384,6 +1384,8 @@ class Scan:                          # a recurrence
     reads: Literal["after", "before", "apart"] = "after"   # the state after the token, entering it (RWKV-6),
                                      # or after its decay less its group's writes (Mamba-3's ranks)
     group: int = 1                   # the tokens a readout "apart" reads none of the writes of
+    readout_stride: int = 1          # every m-th update row emits an output (readout-only operands of length
+                                     # T // m along walked; DeltaProduct substeps, untied erase, row 9715)
     turn: str | None = None          # an operand neither reads, [..., A]: each token turns the state's first
                                      # A key pairs by e^{-i turn} before its decay (Mamba-3's rotating
                                      # basis); the chunk forms read each token in its chunk's frame, a
