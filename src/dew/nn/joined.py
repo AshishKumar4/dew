@@ -335,11 +335,12 @@ def members_apart(packed: nn.Module, group: ProjectionGroup,
     group's packed projection, `group.packed`). One input every member reads is the packed layer's own call,
     split (`ProjectionGroup.split`); each other distinct input is projected once, by the columns of the
     members that read it alone (`dense.column_product`: the packed layer's own arithmetic over those
-    columns, its kernel placed whole), so its product is those members' width, as their own projections'
-    and as the counts take them. Where the layer's own call is not its plain arithmetic over those columns
-    (a quantizer's rule, an interceptor or a capture, a recipe taking a width, a packed matrix:
-    `column_product` gives none), that input runs the packed layer's own call, each member keeping its own
-    columns: correct, and wider than the counts take. The model's counts (`model_flops`) are analytic, each
+    columns, its kernel placed whole, a packed matrix's columns' codes and scales, a recipe's quantization
+    of the whole kernel where its blocks hold the columns), so its product is those members' width, as their
+    own projections' and as the counts take them. Where no product of the columns is the layer's own call (a
+    quantizer's rule, an interceptor or a capture, a recipe whose blocks a span cuts: `column_product` gives
+    none), that input runs the packed layer's own call, each member keeping its own columns: correct, and
+    wider than the counts take (row 15047). The model's counts (`model_flops`) are analytic, each
     member's product once; that execution's products, which what a wrapper does with the call decides and
     no static count infers, are its compiled program's (`dew.telemetry.instrumentation.hlo_flops`'
     hardware count)."""

@@ -7,7 +7,7 @@ launch takes any of its products, else XLA's own program."""
 import collections
 import functools
 import math
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Sequence
 from typing import NamedTuple
 
 import jax
@@ -99,20 +99,57 @@ def recipe_takes(depth: int, width: int) -> bool:
     return recipe_refusal(depth, width) is None
 
 
+def recipe_keeps(depth: int, width: int, spans: Sequence[tuple[int, int]]) -> bool:
+    """Whether a `depth` x `width` projection's output columns in `spans` (`[start, end)` each, side by side)
+    multiplied alone are those columns of its whole product, forward and backward, under the run's
+    low-precision recipe (`dew.nn.dense.column_product`, row 15047): where the recipe takes neither the whole
+    nor the columns, each is the plain product; where it takes the whole, each span's edges on the recipe's
+    blocks along the width (`Recipe.block`: blockwise FP8's 128-column weight blocks, MXFP8's and NVFP4's
+    cotangent blocks of 32 and 16 the input's gradient quantizes along the width), NVFP4's weight tensor scale
+    the whole matrix's (`kept_columns`). False where it takes one and not the other, or a span cuts its
+    blocks."""
+    from dew.nn.precision import recipe_role
+
+    whole = recipe_takes(depth, width)
+    part = recipe_takes(depth, sum(end - start for start, end in spans))
+    if not whole:
+        return not part
+    block = RECIPES[recipe_role()[0].recipe].block
+    return part and all(start % block == 0 and end % block == 0 for start, end in spans)
+
+
+def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | None
+                 ) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """`columns(matrix)`, the columns a product keeps (`recipe_keeps`), and what the run's recipe takes of the
+    whole `matrix` to quantize those columns as it quantizes them in it (`recipe_projection`'s keywords): an
+    NVFP4 recipe's weight tensor scale, the whole matrix's largest magnitude's (`NvFp4Block.quantized`), a
+    constant of the step; none for a recipe whose scales are its blocks' alone, nor without `columns`."""
+    from dew.nn.precision import recipe_role
+
+    if columns is None:
+        return matrix, {}
+    held = recipe_role()
+    if held is None or held[0].recipe != "nvfp4" or not recipe_takes(*matrix.shape[-2:]):
+        return columns(matrix), {}
+    whole = NvFp4Block.quantized(jnp.swapaxes(as_groups(matrix), 1, 2)).scale
+    return columns(matrix), {"weight_scale": jax.lax.stop_gradient(whole)}
+
+
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
-                      out_dtype, bias: jax.Array | None = None,
-                      tensor_scale: jax.Array | None = None) -> jax.Array | None:
+                      out_dtype, bias: jax.Array | None = None, tensor_scale: jax.Array | None = None,
+                      weight_scale: jax.Array | None = None) -> jax.Array | None:
     """`rows @ matrix` in the run's low-precision recipe (`dew.nn.precision.recipe_role`), where the
     projection's role takes it: a dense projection's (`matrix` `[in, out]`, every row its one group's) or
     experts' (`[groups, in, out]`, `group_sizes` counting each group's leading rows, any past their sum
-    outside every group), each group's rows padded with zero rows to whole 128-row blocks, multiplied by
-    the recipe's projection (`RECIPES`) and the padding dropped, a row outside every group zero; `bias`, each
+    outside every group), each group's rows padded with zero rows to whole 128-row blocks, multiplied by the
+    recipe's projection (`RECIPES`) and the padding dropped, a row outside every group zero; `bias`, each
     group's `[groups, out]`, added to its rows' fp32 sums, the output rounded once after. None where the run
     trains in no recipe or the recipe does not take the projection: its role keeps the run's dtypes (a
     router's, a head's) or its widths hold no whole blocks of the recipe's, each such projection's route
     reported with the reason. `tensor_scale`, the rows' NVFP4 tensor scale under the run's delayed scaling
-    (`LowPrecision.tensor_scaling`, `delayed_tensor_scale` of the run's amax history), which it requires
-    and no other recipe takes (row 12721)."""
+    (`LowPrecision.tensor_scaling`, `delayed_tensor_scale` of the run's amax history), which it requires and
+    no other recipe takes (row 12721). `weight_scale`, the matrix's NVFP4 tensor scale in place of its own,
+    where it is columns of a matrix the recipe scales whole (`kept_columns`); no other recipe takes one."""
     from dew.nn.precision import recipe_role
 
     held, refusal = recipe_role(), recipe_refusal(*matrix.shape[-2:])
@@ -133,9 +170,11 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
         along = placed.spec[0]
     else:
         along = None if (split := rows_split(rows)) is None else split[0]
+    if weight_scale is not None and recipe.recipe != "nvfp4":
+        raise ValueError("a weight tensor scale is NVFP4's, and only its recipe takes one (`kept_columns`)")
     if along is not None:
         return _projected_apart(rows, matrix, group_sizes, out_dtype=out_dtype, bias=bias, along=along,
-                                tensor_scale=tensor_scale)
+                                tensor_scale=tensor_scale, weight_scale=weight_scale)
     groups, count = (1 if matrix.ndim == 2 else matrix.shape[0]), rows.shape[0]
     sizes = (jnp.full((1,), count, jnp.int32) if group_sizes is None
              else jnp.asarray(group_sizes, jnp.int32))
@@ -153,7 +192,9 @@ def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array
     # A biased product's sums stay fp32 through the bias, as the template's epilogue adds it (moe's
     # `_biased`): one rounding of the whole.
     summed_dtype = out_dtype if bias is None else jnp.float32
-    scaled = {} if tensor_scale is None else {"tensor_scale": jnp.asarray(tensor_scale, jnp.float32)}
+    scaled = {name: jnp.asarray(scale, jnp.float32) for name, scale in (("tensor_scale", tensor_scale),
+                                                                        ("weight_scale", weight_scale))
+              if scale is not None}
     # The matrix as held, grouped inside the recipe's derivative (`as_groups`, row 14192).
     product = taken.projection(laid, matrix, group_blocks, out_dtype=summed_dtype, **scaled)
     out = product.at[place].get(mode="fill", fill_value=0)
@@ -221,26 +262,28 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
                     interpret=False, tensor_scales=tensor_scales, names=names)[:count]
 
 
-def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, along, tensor_scale=None) -> jax.Array:
+def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, along, tensor_scale=None,
+                     weight_scale=None) -> jax.Array:
     """`recipe_projection` of rows the mesh's axes `along` split, Explicit (rows 4854, 4859) or automatic
     alone (row 6719): each device's rows its own projection (`on_shards`, whose map is unchecked as a Pallas
     launch's must be), laid in whole 128-row blocks of its own as a data-parallel recipe quantizes them, the
     matrix, the groups' sizes and the bias whole on every device and the matrix's and bias's gradients
     summed over the devices (the map's transpose). Experts' sizes count every device's rows together, each
     group's after the last's: a device's groups are its share of each (`_local_sizes`). A delayed recipe's
-    `tensor_scale` whole on every device too: the run's one scale, every device's rows quantized under it."""
+    `tensor_scale` whole on every device too: the run's one scale, every device's rows quantized under it; and
+    the matrix's `weight_scale` (`kept_columns`) whole as the matrix is."""
 
     names = mesh_axes(along)
 
-    def projected(rows, matrix, group_sizes, bias, tensor_scale):
+    def projected(rows, matrix, group_sizes, bias, tensor_scale, weight_scale):
         sizes = None if group_sizes is None else _local_sizes(group_sizes, rows.shape[0], names)
         out = recipe_projection(rows, matrix, sizes, out_dtype=out_dtype, bias=bias,
-                                tensor_scale=tensor_scale)
+                                tensor_scale=tensor_scale, weight_scale=weight_scale)
         assert out is not None, "the recipe takes the projection on every device as on the whole"
         return out
 
     return on_shards(projected, jax.sharding.PartitionSpec(along, None),
-                     (rows, matrix, group_sizes, bias, tensor_scale), whole=(1, 2, 3, 4))
+                     (rows, matrix, group_sizes, bias, tensor_scale, weight_scale), whole=(1, 2, 3, 4, 5))
 
 
 def _local_sizes(group_sizes: jax.Array, count: int, names: tuple) -> jax.Array:
@@ -532,7 +575,8 @@ _mx_projection = contracted("test_an_mxfp8_projection_holds_every_reverse_order"
 
 
 def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
-                     tensor_scale: jax.Array | None = None, interpret_on_cpu: bool = False) -> jax.Array:
+                     tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None,
+                     interpret_on_cpu: bool = False) -> jax.Array:
     """Each group's rows of `x` (`[rows, depth]`) times its matrix of `w` (`[groups, depth, width]`, or one
     group's `[depth, width]`, `as_groups`) in the NVFP4 recipe (row 2513: E2M1 every tensor, an E4M3 scale
     every 16 of each product's contraction under a tensor scale): `x` and `w` quantized along the depth, their
@@ -541,13 +585,15 @@ def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
     cotangent and `w` quantized along the width; the matrices' each group's rows and cotangent quantized along
     its tokens, their decoded values contracted over the group's rows in fp32 (`gemm_t`). Group `g` holds
     `group_blocks[g]` whole 128-row blocks. `tensor_scale`, `x`'s tensor scale in place of its own (a
-    delayed-scaling recipe's, row 12721); the matrices' and the gradients' operands their own, each exactly as
-    known when it is quantized."""
-    return _nvfp4_projection(x, w, group_blocks, tensor_scale, jnp.dtype(out_dtype), interpret_on_cpu)
+    delayed-scaling recipe's, row 12721); `weight_scale`, the matrices' in place of their own, where `w` is
+    columns of a matrix the recipe scales whole (`kept_columns`, row 15047); the gradients' operands their
+    own, each exactly as known when it is quantized."""
+    return _nvfp4_projection(x, w, group_blocks, tensor_scale, weight_scale, jnp.dtype(out_dtype),
+                             interpret_on_cpu)
 
 
-def _nvfp4_value(x, w, group_blocks, tensor_scale, out_dtype, interpret):
-    return _nvfp4_forward(x, w, group_blocks, tensor_scale, out_dtype, interpret)[0]
+def _nvfp4_value(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret):
+    return _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret)[0]
 
 
 def nvfp4_amax(x: jax.Array) -> jax.Array:
@@ -592,13 +638,13 @@ requantized operands. DeepSeek-V3's blockwise FP8, its operands E4M3 by 1 x 128 
 each product's contraction; NVFP4, E2M1 under an E4M3 scale every 16 of it and a tensor scale."""
 
 
-def _nvfp4_forward(x, w, group_blocks, tensor_scale, out_dtype, interpret):
+def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret):
     """The NVFP4 projection's value and its residuals: the operands and the tensor scales its quantization
-    took of their own (`x`'s where no delayed scale was given, `w`'s), which its backward quantizes the
-    same tensors at again, each scale one reduction of its tensor a step, not one a quantization (row
-    14083)."""
+    took (`x`'s own where no delayed scale was given, `w`'s own where no whole matrix's was), which its
+    backward quantizes the same tensors at again, each scale one reduction of its tensor a step, not one a
+    quantization (row 14083)."""
     rows = NvFp4Block.quantized(x, tensor_scale)
-    matrices = NvFp4Block.quantized(jnp.swapaxes(as_groups(w), 1, 2))
+    matrices = NvFp4Block.quantized(jnp.swapaxes(as_groups(w), 1, 2), weight_scale)
     value = nvfp4_block_product(rows, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
     return value, (x, w, group_blocks, (rows.scale if tensor_scale is None else None, matrices.scale))
 
@@ -621,12 +667,13 @@ def _nvfp4_backward(out_dtype, interpret, residuals, cotangent):
     d_w = gemm_t((rows.decoded() * rows.scale).T.astype(jnp.float32),
                  (cotangents.decoded() * cotangents.scale).T.astype(jnp.float32), sizes, out_dtype=w.dtype,
                  precision=EXACT_FLOAT32, interpret_on_cpu=interpret)
-    return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None)
+    return (*with_gradients_formed(d_x, as_given(d_w, w)), None, None, None)
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor
-# scale a constant of the step (a delayed recipe's, its history's), no gradient through it.
+# scales constants of the step (a delayed recipe's, its history's; a whole matrix's), no gradient through
+# them.
 _nvfp4_projection = contracted("test_an_nvfp4_projection_holds_every_reverse_order")(
-    declared_derivative(Surrogate(), _nvfp4_value, _nvfp4_forward, _nvfp4_backward, nondiff_argnums=(4, 5)))
+    declared_derivative(Surrogate(), _nvfp4_value, _nvfp4_forward, _nvfp4_backward, nondiff_argnums=(5, 6)))
 
 
 def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret):
@@ -719,10 +766,11 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         if columns is not None and (jnp.ndim(rhs) != 2 or tuple(map(tuple, batch)) != ((), ())):
             raise ValueError("a product keeps columns of a matrix, and this one batches")
 
-        def recipe(matrix):
-            # The run's low-precision recipe takes the product where the projection's role takes it.
+        def recipe(matrix, **whole):
+            # The run's low-precision recipe takes the product where the projection's role takes it; kept
+            # columns at the whole matrix's scales (`kept_columns`).
             return None if kwargs else recipe_general(lhs, matrix, dimension_numbers, out_dtype,
-                                                      tensor_scale=tensor_scale)
+                                                      tensor_scale=tensor_scale, **whole)
 
         # Kept columns are asked once, of the matrix they keep (below, inside the map where one maps it).
         if columns is None and (taken := recipe(rhs)) is not None:
@@ -739,9 +787,10 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
         if plain and path is not None:
             (rhs,) = held_whole(lhs, (rhs,), (path,))
         if columns is not None:
-            # Placed and gathered whole above, the columns the product keeps taken now.
-            rhs = columns(rhs)
-            if (taken := recipe(rhs)) is not None:
+            # Placed and gathered whole above, the columns the product keeps taken now, the recipe's scales of
+            # the whole matrix beside them (`kept_columns`).
+            rhs, whole = kept_columns(rhs, columns)
+            if (taken := recipe(rhs, **whole)) is not None:
                 return added(taken)
         if plain and rhs.size != 0:  # no launch takes no columns
             rows = lhs.reshape(-1, lhs.shape[-1])
@@ -876,7 +925,8 @@ def extents(lhs_shape: tuple[int, ...], rhs_shape: tuple[int, ...], dimension_nu
 
 
 def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype, *,
-                   tensor_scale: jax.Array | None = None) -> jax.Array | None:
+                   tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None
+                   ) -> jax.Array | None:
     """A layer's product (`jax.lax.dot_general`'s `dimension_numbers`) in the run's low-precision recipe
     (`recipe_projection`), as matrices (`grouped_rows`): a dense projection's free rows against its kernel's
     contracted axes, a batched one's (a grouped output projection's, DeepSeek V4's `o_a_proj`) each batch
@@ -885,7 +935,7 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
     out as matrices: an operand an explicit mesh axis splits takes no reshape that does not state where its
     rows lie. `tensor_scale`, the rows' tensor scale under the run's delayed scaling, an operand of the
     product as `recipe_projection` takes it (a traced value: a scale held in no trace's key would serve a
-    later scale's call the first one's program)."""
+    later scale's call the first one's program). `weight_scale`, `recipe_projection`'s (`kept_columns`)."""
     from dew.nn.precision import recipe_role
 
     # An empty product is its layer's plain dot, whatever the recipe: no quantizer takes zero work, and no
@@ -895,7 +945,8 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
     rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
     batched = bool(dimension_numbers[1][0])
     sizes = jnp.full((matrices.shape[0],), count, jnp.int32) if batched else None
-    out = recipe_projection(rows, matrices, sizes, out_dtype=out_dtype, tensor_scale=tensor_scale)
+    out = recipe_projection(rows, matrices, sizes, out_dtype=out_dtype, tensor_scale=tensor_scale,
+                            weight_scale=weight_scale)
     return None if out is None else out.reshape(shape)
 
 
