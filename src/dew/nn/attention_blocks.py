@@ -208,14 +208,14 @@ class NormalAttention(nn.Module):
             precision=self.precision, across_heads=normed is not None and normed.across_heads, norm=rms)
         return constrain(projected, KV_HEADS if keyed and self.kv_heads is not None else HEADS)
 
-    def _keys_values(self, context):
-        """The context's keys and values, its positions split over a sequence axis where its link
-        pays for it (`split_positions`)."""
+    def _keys_values(self, context, values=None):
+        """The context's keys and values, the values of `values` where given (a value site's own input), its
+        positions split over a sequence axis where its link pays for it (`split_positions`)."""
         _, k_name, v_name, _ = self.names
         k_norm = self.qk_norm.names[1] if self.qk_norm is not None else None
         return split_positions(context, (self.key_heads, self.dim_head),
-                               lambda tokens: (self._heads(k_name, tokens, k_norm, keyed=True),
-                                               self._heads(v_name, tokens, keyed=True)))
+                               lambda keyed, valued: (self._heads(k_name, keyed, k_norm, keyed=True),
+                                                      self._heads(v_name, valued, keyed=True)), values)
 
     @nn.nowrap
     def context_spec(self, rows: int, dtype: jax.typing.DTypeLike) -> dict[str, Opened]:
@@ -236,18 +236,27 @@ class NormalAttention(nn.Module):
     @nn.compact
     def __call__(self, x, context=None, freqs_cis=None, mask=None, key_value_seq_lengths=None,
                  segment_ids=None, key_segment_ids=None, max_segments=None, *, cached: bool = False,
-                 cache_dtype=None):
+                 cache_dtype=None, values=None):
         """`cached` reads and keeps the context's keys and values in the cache (`_cached`), in
         `cache_dtype` (the module's dtype by default); the context is then None on a step that reads
-        the keys and values its prefill kept."""
+        the keys and values its prefill kept. `values`, where given, is the values' own input, the keys
+        the context's (a self-attention's value site read apart, DeepCrossAttention's); an uncached call's."""
+        if values is not None and cached:
+            raise ValueError("a cached call keeps one context's keys and values; values read apart are an "
+                             "uncached call's")
         orig_x_shape = x.shape
         if len(x.shape) == 4:
             x = x.reshape((x.shape[0], x.shape[1] * x.shape[2], x.shape[3]))
         if not cached:
             context = x if context is None else context
-        if context is not None and len(context.shape) == 4:
-            context = context.reshape(
-                (context.shape[0], context.shape[1] * context.shape[2], context.shape[3]))
+        # A spatial context or values `[B, H, W, C]` as its tokens, as `x` is.
+        context, values = (
+            tokens.reshape((tokens.shape[0], tokens.shape[1] * tokens.shape[2], tokens.shape[3]))
+            if tokens is not None and len(tokens.shape) == 4 else tokens for tokens in (context, values))
+        if values is not None and (context is None or values.shape[:2] != context.shape[:2]):
+            raise ValueError(f"values read apart pair with the context's keys row by row and token by token: "
+                             f"their batch and token axes are the context's "
+                             f"{None if context is None else context.shape[:2]}, got {values.shape[:2]}")
         # [B, S, heads, head_dim], column-parallel under a tensor axis.
         q_name, _, _, out_name = self.names
         q_norm = self.qk_norm.names[0] if self.qk_norm is not None else None
@@ -256,7 +265,7 @@ class NormalAttention(nn.Module):
             dtype = cache_dtype or self.dtype or x.dtype
             key, value = self._cached(x.shape[0], dtype, context)
         else:
-            key, value = self._keys_values(context)
+            key, value = self._keys_values(context, values)
         if freqs_cis is not None:
             query, key = (rotate(part, *freqs_cis, pairs=self.rotary_pairs) for part in (query, key))
 
