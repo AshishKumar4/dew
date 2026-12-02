@@ -521,14 +521,17 @@ class _Walk:
         # a boundary awaits the next step's slots at the next step's count.
         steady = self.trips - (stages - 1 - lead) - (self.prefetch is not None)
         in_flight = max(0, stages - 1 - lead) * copies
-        if self.copier.empty_commits and self.known:
+        if self.copier.empty_commits and self.rotates:
             # Every step's wait the same: the later stages' groups always committed, empty past the last.
             state = self.rotations(body, state, self.trips, wait=in_flight)
         elif self.copier.empty_commits:
             state = lax.fori_loop(0, self.trips, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
-        elif isinstance(self.trips, int):
+        elif isinstance(self.trips, int) and self.rotates:
             state = self.rotations(body, state, max(0, steady), wait=in_flight)
+        elif isinstance(self.trips, int):
+            state = lax.fori_loop(0, max(0, steady), functools.partial(self.step, body, wait=in_flight,
+                                                                       next_wait=in_flight), state)
             # A wait's count an immediate: the drain unrolled, each step's fewer.
             for index in range(max(0, steady), self.trips):
                 state = self.step(body, jnp.int32(index), state, wait=(self.trips - 1 - index) * copies,
@@ -550,6 +553,14 @@ class _Walk:
         if self.lead and not self.own:
             self.meet()
         return state[2]
+
+    @property
+    def rotates(self) -> bool:
+        """Whether the walk's steady steps take a rotation of its ring a trip (`rotations`): its trips known,
+        two consumers walking a ring of at most three slots, where it measured a gain (q32 gate_up dX at 256 x
+        128 x 64, 3 stages: 24.79 to 21.60 ms on an A100, FS-GEMM-ROT); one consumer's five-slot walk (128 x
+        128 x 32, two programs) took 27.48 to 36.92 ms rotated, its code five steps a trip."""
+        return self.known and self.pipeline.consumers == 2 and self.stages <= 3
 
     def rotations(self, body: Callable, state, steps: int, *, wait: int):
         """The walk's first `steps` steps from `state` (`run`'s, at its first step), each waiting at `wait`: a
