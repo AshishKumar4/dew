@@ -5,7 +5,6 @@ by ci.py by its path, as its neighbours are; it loads the neighbours these read 
 the rest), which ci.py takes from it: one module of each serves both files, so a test that patches one
 patches every caller's."""
 
-import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -14,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Collection, Container, Mapping, Sequence
 from pathlib import Path
@@ -628,8 +628,9 @@ def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
         if found is not None:
             digests.seeded(json.loads(found))
             held = set(digests.UNITS)
-    except (OSError, ValueError, records.r2.R2Error):
-        pass
+    except (OSError, ValueError, records.r2.R2Error) as failure:
+        print(f"run_keys: commit {commit[:12]}'s digest table not read, its units digested again: "
+              f"{failure!r}", file=sys.stderr)
 
     def kept() -> None:
         if set(digests.UNITS) <= held:
@@ -637,8 +638,10 @@ def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
         body = json.dumps(digests.table(), separators=(",", ":")).encode()
         if len(body) > records.r2.MAX_BYTES:
             return
-        with contextlib.suppress(OSError, ValueError, records.r2.R2Error):
+        try:
             store(token).put(digest_key(commit), body, until=until)
+        except (OSError, ValueError, records.r2.R2Error) as failure:
+            print(f"run_keys: commit {commit[:12]}'s digest table not kept: {failure!r}", file=sys.stderr)
 
     return kept
 
