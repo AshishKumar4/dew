@@ -1390,8 +1390,8 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_d
     """Two phases of one batch under a batch ramp, the second cropping no positions where the first crops
     to two, beginning at step 2 while the ramp still reads eight rows: a rejected step 0 leaves step 1
     alone in its window, which the second phase's first step drops as a stage of its own begins there
-    (`RampedStream.stages`, `PhasedStream.staged_at`), so steps 2 and 3 make an update and 4 and 5,
-    of sixteen rows, the next, no update pooling two programs' microbatches."""
+    (`RampedStream.stages`, `PhasedStream.staged_at`), so no update is made through step 2, steps 2 and 3
+    make one and 4 and 5, of sixteen rows, the next, no update pooling two programs' microbatches."""
     columns = {name: phase_device_worker.columns(0, 64)[name] for name in ("x", "a", "b", "id")}
 
     def chain(name: str, step: DeviceStep) -> Pipeline:
@@ -1407,10 +1407,14 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_d
         first = next(stream)
     finally:
         stream.close()
-    trainer = Trainer(_RejectedOn(int(first["id"][0])), optax.sgd(0.125), key=jax.random.key(0),
-                      accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True,
-                                                               layout=Layout(min_shard=1, tolerance=1.0)))
-    state = trainer.fit(data(), steps=6, log_every=100)
+    def trainer() -> Trainer:
+        return Trainer(_RejectedOn(int(first["id"][0])), optax.sgd(0.125), key=jax.random.key(0),
+                       accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True,
+                                                                layout=Layout(min_shard=1, tolerance=1.0)))
+
+    # Through step 2, no update: step 1's window was dropped where the second phase began.
+    assert int(trainer().fit(data(), steps=3, log_every=100).updates) == 0
+    state = trainer().fit(data(), steps=6, log_every=100)
     assert (int(state.step), int(state.updates)) == (6, 2)
 
 
