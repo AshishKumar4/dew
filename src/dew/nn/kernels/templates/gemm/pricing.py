@@ -700,8 +700,9 @@ class SplitWalk:
         last wave's stores after them, or, the longer, its operands' reads and its stores at the memory's
         one rate (row 14189), its last wave's tiles' share of the stores drained (150 tiles over 148
         multiprocessors drain 2 of them). One wave stores after its products as one turn does, and a split's
-        partials and their sum pass after its walk."""
-        added = 2 * splits * self.passes + self.launch if splits > 1 else 0.0
+        partials and their sum pass after its walk, then its replay's launch, idle but for a tile a run
+        flagged (`mosaic_gpu._split_merged`)."""
+        added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waves = unit_cost.spread(self.output * splits, self.wave)
         if self.turns < 2 or waves < 2 or splits > 1:
             return (self.walk(splits) + self.stored + added) * self.step_seconds
