@@ -4,6 +4,7 @@ it instead of digesting again; a table is read only for the very text each entry
 of the digest code reads none made before."""
 
 import json
+import shutil
 from pathlib import Path
 
 from armada_support import cached
@@ -27,8 +28,8 @@ def test_a_commits_second_task_reads_its_units_from_the_first_tasks_table(tmp_pa
     first = digests.units(str(module))
     keep()
     key = run_keys.digest_key("c" * 40)
-    assert digests.VERSION in key and key in stored
-    assert json.loads(stored[key]) == digests.table()
+    assert digests.VERSION in key and "/" + key in stored
+    assert json.loads(stored["/" + key]) == digests.table()
 
     # The commit's next task, in a process of its own: it reads the table and digests nothing.
     monkeypatch.setattr(digests, "UNITS", {})
@@ -57,8 +58,10 @@ def test_an_entry_is_read_only_for_its_own_text_and_another_digest_code_reads_no
     assert digests.seeded(forged) == 1
     assert digests.units(str(module)) == made and bytes.fromhex(text) in digests.UNITS
     assert digests.seeded(["not", "a", "table"]) == 0
-    # The version is the digest code's own: another loading of other code is another version.
-    other = tmp_path / "digests.py"
-    other.write_bytes(Path(digests.__file__).read_bytes() + b"\n# other digest code\n")
-    (tmp_path / "followed.py").write_bytes(Path(digests.__file__).with_name("followed.py").read_bytes())
-    assert load("digests", str(tmp_path)).VERSION != digests.VERSION
+    # The version is the digest code's own: the same tools with other digest code are another version.
+    tools = tmp_path / "copy" / "tools"
+    shutil.copytree(Path(digests.__file__).parents[1], tools, ignore=shutil.ignore_patterns("__pycache__"))
+    assert load("digests", str(tools / "armada")).VERSION == digests.VERSION
+    with open(tools / "armada" / "digests.py", "a") as other:
+        other.write("\n# other digest code\n")
+    assert load("digests", str(tools / "armada")).VERSION != digests.VERSION
