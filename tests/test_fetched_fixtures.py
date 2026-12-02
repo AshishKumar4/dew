@@ -188,7 +188,7 @@ def test_a_new_pin_a_changed_test_reads_on_an_older_image_is_absent_until_fetche
     """An image built before a pin was added holds no file of it: `absent` (and its bytes) names the pin, a
     task's `--absent` fetch takes it, so a changed test that reads it finds it, and the pins' epoch
     (tools/armada/fixtures.epoch's) moves with the pin, as rebuilding the image would take it in."""
-    root, stored, hub, asked = _on_the_hub(store, tmp_path, monkeypatch)
+    root, _, hub, asked = _on_the_hub(store, tmp_path, monkeypatch)
     before = store.epoch(root)
     assert store.absent_bytes(root) == {"pins": 0, "bytes": 0, "names": []}
     # The image's store has every pin it was built at; a new pin, as a changed test's commit adds it.
