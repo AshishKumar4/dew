@@ -16,7 +16,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
-from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, kept, stated
 from dew.nn.linear import DepthwiseConv1d, forked_conv, held_conv1d
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.precision import at_least_fp32, float32_dot_general
@@ -38,7 +38,8 @@ class GatedShortConv(nn.Module):
     bias product, its code zeroing a padded slot's input before them alone. Parameter names are the
     checkpoint's (`conv/weight` the `[D, 1, K]` taps)."""
 
-    reads: ClassVar[frozenset[str]] = frozenset({"forks"})
+    # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
+    reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
     (`dew.batch.Forks`): a convolution reads the K-1 tokens before each token of its document, then of its
     chain of ancestors (`dew.nn.linear.forked_conv`)."""
@@ -88,7 +89,10 @@ class GatedShortConv(nn.Module):
         valid = tokens.valid
         started = None
         biased_padding = self.use_bias and self.padding_holds_bias
-        spec = self.cache_spec(batch) if call.decode else {}
+        # A server's mixed call runs its rows' convolutions apart, its projections on its one row.
+        admitted = admitted_rows(self, call.metadata, length, "conv_state") if call.decode else None
+        rows = batch if admitted is None else admitted.rows
+        spec = self.cache_spec(rows) if call.decode else {}
         holding = cache_variables(self, spec)
         if call.decode and biased_padding:
             started = holding["conv_started"]
@@ -97,19 +101,28 @@ class GatedShortConv(nn.Module):
             # consumed none (not a paused slot, a row's trailing slots or a continuation's): the source
             # zeroes its input before the projections (LFM2's `apply_mask_to_padding_states`), so a
             # biased layer's slots there hold the projections' bias product, which the real tokens
-            # after them convolve (ledger 3165).
-            held_valid = jnp.asarray(valid, bool)
-            fresh = jnp.ones((batch, 1), bool) if started is None else ~started.value[:, None]
-            leading = (~held_valid & (jnp.cumsum(held_valid, axis=1) == 0)
-                       & held_valid.any(axis=1, keepdims=True) & fresh)
+            # after them convolve (ledger 3165). A mixed call's rows each by its own count.
+            def lead(_, valid, consumed):
+                held_valid = jnp.asarray(valid, bool)
+                fresh = jnp.ones((valid.shape[0], 1), bool) if consumed is None else ~consumed[:, None]
+                leading = (~held_valid & (jnp.cumsum(held_valid, axis=1) == 0)
+                           & held_valid.any(axis=1, keepdims=True) & fresh)
+                return leading, None if consumed is None else consumed | (held_valid | leading).any(axis=1)
+
+            if admitted is not None and started is not None:
+                leading, consumed = admitted.held(lead, (), valid, started.value, spec["conv_started"])
+                kept(started, consumed, "conv_started")
+                started = None
+            else:
+                leading, _ = lead((), valid, None if started is None else started.value)
             x = jnp.where(leading[..., None], jnp.zeros_like(x), x)
-            valid = held_valid | leading
+            valid = jnp.asarray(valid, bool) | leading
         gate_in, gate_out, value = jnp.split(self.in_proj(x), 3, axis=-1)
         mixed = gate_in * value
         taps, bias = self.conv()
         held = None
         if call.decode:
-            stated(spec, "conv_state", (batch, self.kernel - 1, width), mixed.dtype)
+            stated(spec, "conv_state", (rows, self.kernel - 1, width), mixed.dtype)
             held = holding["conv_state"]
         if tokens.forks is not None:
             # Each document after its chain's last tokens, a root after the held history; a cached call's
@@ -120,10 +133,17 @@ class GatedShortConv(nn.Module):
         if started is not None:
             kept(started, started.value | (jnp.ones((batch,), bool) if valid is None
                                            else jnp.asarray(valid, bool).any(axis=1)), "conv_started")
-        convolved, history = held_conv1d(mixed, taps, valid, None if held is None else held.value,
-                                         bias=bias, segments=tokens.segments,
-                                         right_padded=tokens.right_padded, dtype=mixed.dtype,
-                                         activation=False)
+
+        def convolved_after(x, valid, history):
+            return held_conv1d(x, taps, valid, history, bias=bias,
+                               segments=None if admitted else tokens.segments,
+                               right_padded=False if admitted else tokens.right_padded, dtype=mixed.dtype,
+                               activation=False)
+
+        if admitted is not None and held is not None:
+            convolved, history = admitted.held(convolved_after, mixed, valid, held.value, spec["conv_state"])
+        else:
+            convolved, history = convolved_after(mixed, valid, None if held is None else held.value)
         if held is not None:
             # The history kept in the cache's dtype, as it always was.
             kept(held, history.astype(held.value.dtype), "conv_state")
@@ -228,6 +248,9 @@ class ShortConvMixer(MixerBase):
     reads_forks = True
     # Its cached prefill resets its state at each packed document's start (`dew.nn.linear`).
     packed_cache = True
+    # A server's mixed call: its rows' recurrences apart (`dew.nn.kv_cache.AdmittedRows`), its projections
+    # on the call's one row.
+    mixed_step = True
 
     conv_L_cache: int = 3
     conv_bias: bool = False
