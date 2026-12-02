@@ -1993,9 +1993,11 @@ class GroupedCase:
             tile = op.pinned(ba)
             if tile is None:
                 return self.call.eligible(name)
-            # A pin's own legality is the pin's (`tuning.taken` refuses it); the hook's span alone here.
+            # A pin the hook's span refuses hands the call off; one refused for another reason is the
+            # pin's own refusal (`tuning.taken` raises it).
             geometry = getattr(op, '_dense_hook_geometry', None)
-            return geometry is None or geometry(ba, tile, self.call.target)
+            return (op.legal(ba, tile, self.call.target) or geometry is None
+                    or geometry(ba, tile, self.call.target))
         return True
 
     @property
