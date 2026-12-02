@@ -1016,9 +1016,9 @@ def _typed(backward, parameters: int = 0):
 
 
 class _Norm(NamedTuple):
-    """One fused norm's static arithmetic: everything but its operands. The
-    weight reaches the kernels in fp32, `stored` its own dtype, in which the
-    offset adds; the activation gates only a norm called with a gate."""
+    """One fused norm's static arithmetic: `_weight` widens its load in registers and adds any offset
+    in the original `stored` dtype, including when the map supplied it widened for its transpose. The
+    activation gates only a norm called with a gate."""
     epsilon: float
     dtype: str
     offset: bool
