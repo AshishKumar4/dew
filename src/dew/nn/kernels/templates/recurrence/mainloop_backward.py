@@ -23,9 +23,9 @@ from dew.nn.kernels.templates.recurrence import key_backward
 from dew.nn.kernels.templates.recurrence.chunk_forward import (
     ForkedTable,
     prepared,
+    reader_bands,
     reader_factors,
     readout_prefix,
-    scaled_read,
 )
 from dew.nn.kernels.templates.recurrence.mainloop import (
     PLANNED,
@@ -162,25 +162,43 @@ def _scatter_after(after: jax.Array, call: Call) -> jax.Array:
 
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
-    """The fast backward's gradients (`kept_backward`'s first)."""
+    """The fast backward, placing the scale before both its reader contractions when needed."""
     scale = options.get('scale')
     scale = k.shape[-1] ** -.5 if scale is None else scale
-    factors = reader_factors(scale, do.dtype, max(q.shape[1], v.shape[-1], q.shape[-1])) if options.get(
-        'before') else (1.,)
+    terms = max(q.shape[1], v.shape[-1], q.shape[-1])
+    factors = reader_factors(scale, do.dtype, terms) if options.get('before') else (1.,)
     if len(factors) == 1:
         return kept_backward(q, k, v, g, beta, h0, do, dfinal, **options)[0]
 
-    def pull(reader, factor, first):
-        # Only the output read is scaled. The final state and the skip have their own cotangents.
-        skip_do = (do if first else jnp.zeros_like(do)) if options.get('skip') is not None else None
-        return kept_backward(q, k, v, g, beta, h0, reader, dfinal if first else jnp.zeros_like(dfinal),
-                             **{**options, 'scale': factor}, skip_do=skip_do, wide_grads=True)[0]
+    def pull(qi, di, residual, *, final):
+        skip_do = (do if final else jnp.zeros_like(do)) if options.get('skip') is not None else None
+        return kept_backward(qi, k, v, g, beta, h0, di, dfinal if final else jnp.zeros_like(dfinal),
+                             **{**options, 'scale': residual}, skip_do=skip_do, wide_grads=True)[0]
 
-    cotangents = (pull(do, scale, True) if PLANNED.get() is not None
-                  else scaled_read(do, scale, factors, pull))
+    def given_query(qi, a, first_q, selected):
+        def given_grad(di, b, first_d, _mask):
+            first = first_q and first_d
+            if not a or not b:
+                return pull(jnp.zeros_like(q), jnp.zeros_like(do), 1., final=True)
+            # The readout is bilinear in query and output cotangent. Moving a power into
+            # *both* keeps Q K^T and dO V^T in range. Restore their common power only after the
+            # contractions, and only one copy of the final-state and skip contributions.
+            common = max(a, b)
+            dq, *rest = pull(qi, di, scale / min(a, b), final=first and common == 1.)
+            dq = jnp.where(selected, dq * (a / common), 0.)
+            grads = (dq, *jax.tree.map(lambda x: x / common, rest))
+            if first and common != 1.:
+                terminal = pull(jnp.zeros_like(q), jnp.zeros_like(do), 1., final=True)
+                grads = jax.tree.map(jnp.add, grads, terminal)
+            return grads
+
+        return reader_bands(do, factors, terms, given_grad)
+
+    cotangents = (pull(q, do, scale, final=True) if PLANNED.get() is not None
+                  else reader_bands(q, factors, terms, given_query))
     return tuple(x.astype(source.dtype) if x is not None and source is not None else x
                  for x, source in zip(cotangents, (q, k, v, g, beta, h0, options.get('skip'), None,
-                                               options.get('reads')), strict=True))
+                                                   options.get('reads')), strict=True))
 
 
 def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None, firsts=None,
