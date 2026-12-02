@@ -339,7 +339,10 @@ def members_apart(packed: nn.Module, group: ProjectionGroup,
     and as the counts take them. Where the layer's own call is not its plain arithmetic over those columns
     (a quantizer's rule, an interceptor or a capture, a recipe taking a width, a packed matrix:
     `column_product` gives none), that input runs the packed layer's own call, each member keeping its own
-    columns: correct, and wider than the counts take."""
+    columns: correct, and wider than the counts take. The model's counts (`model_flops`) are analytic, each
+    member's product once; that execution's products, which what a wrapper does with the call decides and
+    no static count infers, are its compiled program's (`dew.telemetry.instrumentation.hlo_flops`'
+    hardware count)."""
     edges = [0, *itertools.accumulate(group.widths)]
     outputs: list[jax.Array | None] = [None] * len(inputs)
     for index, each in enumerate(inputs):
