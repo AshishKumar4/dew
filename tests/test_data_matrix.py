@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pytest
 from matrix_support import published_matrix
-from process_support import run_pool
+from process_support import run_pools
 from test_multiprocess import assert_identical_parameters, assert_same_parameters, dumped_params
 
 from dew.data.dataset import DataPartition
@@ -89,13 +89,20 @@ def prepared(tmp_path_factory):
 def trained(tmp_path_factory, prepared):
     """A pool of `processes` that trains `cell` for six steps, saving at the third and the sixth, and
     nobody stops: its reports, where it wrote them and the run directory it saved to, run once a cell
-    and count."""
-    @functools.cache
-    def run(cell: str, processes: int):
-        directory = tmp_path_factory.mktemp("trained")
-        reports = run_pool("matrix", directory / "out", processes, run_dir=directory / "run", cell=cell,
-                           name="matrix", steps=2 * STEPS, save_every=STEPS, **prepared(cell))
-        return reports, directory / "out", directory / "run"
+    and count; where `beside`, another pool reading nothing of it (`run_pools`' `(mode, directory,
+    processes, flags)`), run at the same time, and its reports too, so a resumed pool and the pool it is
+    compared with take the longer one's time, not the sum."""
+    held: dict[tuple[str, int], tuple[list[dict], Path, Path]] = {}
+
+    def run(cell: str, processes: int, beside: tuple | None = None):
+        directory = None if (cell, processes) in held else tmp_path_factory.mktemp("trained")
+        pools = [] if directory is None else [("matrix", directory / "out", processes, {
+            "run_dir": directory / "run", "cell": cell, "name": "matrix", "steps": 2 * STEPS,
+            "save_every": STEPS, **prepared(cell)})]
+        reports = run_pools(*pools, *([] if beside is None else [beside]))
+        if directory is not None:
+            held[cell, processes] = reports.pop(0), directory / "out", directory / "run"
+        return held[cell, processes] if beside is None else (held[cell, processes], reports[0])
 
     return run
 
@@ -132,18 +139,18 @@ def test_a_saved_position_resumes_where_an_uninterrupted_pool_lands(tmp_path, tr
         checkpoints.restore(share=DataPartition(0, saved_by))
         with pytest.raises(PlanChanged):
             checkpoints.restore(share=DataPartition(0, processes))
-        restarted = run_pool("matrix", tmp_path / f"resumed{processes}-out", processes, run_dir=directory,
-                             cell=cell, name="matrix", steps=2 * STEPS, **prepared(cell))
-        fresh, _, _ = trained(cell, processes)
+        (fresh, _, _), restarted = trained(cell, processes, beside=(
+            "matrix", tmp_path / f"resumed{processes}-out", processes,
+            {"run_dir": directory, "cell": cell, "name": "matrix", "steps": 2 * STEPS, **prepared(cell)}))
         # The run's records, which process 0 writes, name what differed.
         assert restarted[0]["restarted"] == ["topology"], restarted[0]["restarted"]
         for report, whole in zip(restarted, fresh, strict=True):
             assert report["step"] == 2 * STEPS
             assert report["batches"] == whole["batches"][:len(report["batches"])]
         return
-    resumed = run_pool("matrix", tmp_path / f"resumed{processes}-out", processes, run_dir=directory,
-                       cell=cell, name="matrix", steps=2 * STEPS, **prepared(cell))
-    whole, written, _ = trained(cell, processes)
+    (whole, written, _), resumed = trained(cell, processes, beside=(
+        "matrix", tmp_path / f"resumed{processes}-out", processes,
+        {"run_dir": directory, "cell": cell, "name": "matrix", "steps": 2 * STEPS, **prepared(cell)}))
     # On the count that saved it a resume reduces in the order the run it continues did, so it lands
     # on that run's parameters bit for bit; on another count it reduces otherwise.
     same = assert_identical_parameters if processes == saved_by else assert_same_parameters
