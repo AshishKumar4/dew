@@ -19,18 +19,17 @@ from dew.nn.kernels.templates import after_walk, handoffs, persistent, resources
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.mosaic import (
     Family,
-    Loop,
     Product,
     ahead_stages,
     ahead_streams,
     commits,
     kernel,
     stepped,
-    stepping,
     sure_commits,
 )
 from dew.nn.kernels.templates.rings import (
     JOINED,
+    Loop,
     Ring,
     Slots,
     Turn,
@@ -40,6 +39,7 @@ from dew.nn.kernels.templates.rings import (
     passed,
     released,
     released_once,
+    stepping,
     streamed,
 )
 from dew.nn.kernels.templates.stores import (

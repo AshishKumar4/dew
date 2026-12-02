@@ -14,7 +14,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import launches
-from dew.nn.kernels.templates import fed, mosaic, resources, ring_family, swizzling
+from dew.nn.kernels.templates import fed, mosaic, resources, ring_family, rings, swizzling
 
 WAIT_MOST = 7
 """The most product groups a warpgroup's wait leaves in flight: `wgmma.wait_group`'s immediate, 0 to 7 (PTX
@@ -290,7 +290,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
             for acc, value in zip(accumulators, initial, strict=True):
                 if value is not None:
                     acc[...] = value
-            carry = mosaic.looped(segments, start, accumulators)
+            carry = rings.looped(segments, start, accumulators)
             plgpu.wgmma_wait(0)
             return carry, tuple(acc[...] for acc in accumulators)
 
