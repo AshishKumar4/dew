@@ -2025,7 +2025,7 @@ def test_paged_forward_emitted_work_counts_table_bytes():
 def test_step_live_tiles_tracks_hooks_dropout_accuracy_and_nested_subjaxprs():
     """`step_live_tiles` traces the emitted step at its spec (score hook, dropout, accurate form, dtype)
     and counts nested sub-jaxpr transients via `programs.live` (rows 11652, 11993, 11999)."""
-    from dew.nn.kernels.templates import attention_algebra as algebra
+    from dew.nn.kernels.templates import attention_algebra as algebra, attention_mosaic_scores
     from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles
 
     causal_spec = algebra.Forward("causal", 128, ids=False, scale=1.0 / 8.0)
@@ -2049,8 +2049,13 @@ def test_step_live_tiles_tracks_hooks_dropout_accuracy_and_nested_subjaxprs():
     acc_bwd = len(step_live_tiles(64, 64, spec=causal_spec, backward=True, accurate=True))
     hooked_bwd = len(step_live_tiles(64, 64, spec=causal_spec, backward=True, score_mod=nested_hook,
                                      score_types=((template.Kind.TILE, "float32"),)))
-    assert acc_bwd >= plain_bwd, (acc_bwd, plain_bwd)
     assert hooked_bwd > plain_bwd, (hooked_bwd, plain_bwd)
+    # The accurate form is its own step, whichever is traced first (its cache key apart): neither count
+    # bounds the other, the TPU's fast cotangents holding their anchor's place beside them (`_scores`'
+    # `at_anchor`, e8f6005cb04: 7 tiles, its accurate step's 6).
+    attention_mosaic_scores._STEP_TILE_CACHE.clear()
+    assert len(step_live_tiles(64, 64, spec=causal_spec, backward=True, accurate=True)) == acc_bwd
+    assert len(step_live_tiles(64, 64, spec=causal_spec, backward=True)) == plain_bwd
 
 def test_wide_epilogue_chunks_tcgen05_chunks_and_prices_masked_rewalks():
     """Rows 11852, 11853: `BlockPlan.epilogue_chunk` chunks wide (>128) unmasked hookless `tcgen05.chunks`
