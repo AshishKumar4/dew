@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, lowers
 from jax.sharding import Mesh
-from reference_error import assert_as_exact, with_gradients
+from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 from test_recurrence_chunk import (
     CHUNK,
     LENGTH,
@@ -31,7 +31,7 @@ from test_recurrence_chunk import (
 from dew.nn import norms
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.lowered import kernel_launches
-from dew.nn.kernels.templates.recurrence import template
+from dew.nn.kernels.templates.recurrence import mainloop, template
 
 pytestmark = pytest.mark.kernel
 
@@ -88,6 +88,7 @@ def _substep_draw(hooks: recurrence.Hooks, *, length: int, bf16: bool = False, f
 
 @pytest.mark.parametrize("substeps", [2, 4])
 @pytest.mark.parametrize("mode", ["unforked", "ragged", "packed", "forked", "normed_fwd", "normed_bwd"])
+@pytest.mark.check1_shards(seeds=8, per_task=2)
 def test_structural_readout_stride_holds_check1_fp32(substeps, mode):
     """Accurate fp32 `Hooks(substeps=2|4)` routes structurally onto `mosaic_gpu` across unforked, ragged,
     packed, forked, and `OutputNorm` (fused forward + training backward) calls, holding check 1 against
@@ -106,7 +107,7 @@ def test_structural_readout_stride_holds_check1_fp32(substeps, mode):
         assert_as_exact(jax.jit(with_gradients(ours)),
                         jax.jit(with_gradients(functools.partial(document_by_document, hooks))),
                         _substep_draw(hooks, length=LENGTH, forked=True),
-                        f"readout_stride={substeps} forked", seeds=4)
+                        f"readout_stride={substeps} forked", seeds=FEWEST_SEEDS)
         return
 
     def run_mosaic(operands):
@@ -121,15 +122,16 @@ def test_structural_readout_stride_holds_check1_fp32(substeps, mode):
             return (_substep_draw(hooks, length=length)(seed)[0],)
 
         assert_as_exact(jax.jit(run_mosaic), jax.jit(run_ref), draw_fwd,
-                        f"readout_stride={substeps} normed_fwd", seeds=4)
+                        f"readout_stride={substeps} normed_fwd", seeds=FEWEST_SEEDS)
         return
 
     assert_as_exact(_differentiated(run_mosaic), _differentiated(run_ref),
                     _substep_draw(hooks, length=length),
-                    f"readout_stride={substeps} {mode}", seeds=4)
+                    f"readout_stride={substeps} {mode}", seeds=FEWEST_SEEDS)
 
 
 @pytest.mark.parametrize("substeps", [2, 4])
+@pytest.mark.check1_shards(seeds=8, per_task=2)
 def test_structural_readout_stride_bf16_matches_fla(substeps):
     """BF16 `Hooks(substeps=2|4)` on structural `mosaic_gpu` holds check 1 against upstream `fla`
     (with float64 `token_by_token` truth) for forward and backward (row 9715)."""
@@ -139,11 +141,12 @@ def test_structural_readout_stride_bf16_matches_fla(substeps):
         _differentiated(functools.partial(chunk_on, "mosaic_gpu", hooks, chunk_size=CHUNK)),
         _differentiated(functools.partial(chunk_on, "fla", hooks, chunk_size=CHUNK)),
         _substep_draw(hooks, length=length, bf16=True),
-        f"readout_stride={substeps} bf16 vs fla", seeds=4,
+        f"readout_stride={substeps} bf16 vs fla", seeds=FEWEST_SEEDS,
         truth_fn=_differentiated(functools.partial(token_by_token, hooks)),
     )
 
 
+@pytest.mark.check1_shards(seeds=8, per_task=2)
 def test_non_power_of_two_substeps_stays_exact():
     """`Hooks(substeps=3)` falls cleanly through padded substeps without regressing (row 9715)."""
     hooks = _hooks(3)
@@ -156,7 +159,7 @@ def test_non_power_of_two_substeps_stays_exact():
     assert_as_exact(_differentiated(run_mosaic),
                     _differentiated(functools.partial(token_by_token, hooks)),
                     _substep_draw(hooks, length=24),
-                    "substeps=3 padded control", seeds=2)
+                    "substeps=3 padded control", seeds=FEWEST_SEEDS)
 
 
 def test_readout_stride_structural_shapes_flops_and_selector():
@@ -176,7 +179,8 @@ def test_readout_stride_structural_shapes_flops_and_selector():
         beta = jax.ShapeDtypeStruct((batch, s * stride, hv), jnp.bfloat16)
 
         def fn(q_, k_, v_, g_, beta_):
-            return template.mosaic_rule(q_, k_, v_, g_, beta_, readout_stride=r_stride)[0]
+            tiles = mainloop.Tiles(block_v=32, stages=1, chunk=64)
+            return template.mosaic_rule(q_, k_, v_, g_, beta_, tiles=tiles, readout_stride=r_stride)[0]
 
         with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
             lowered = jax.jit(fn).trace(q, k, v, g, beta).lower(lowering_platforms=("cuda",))

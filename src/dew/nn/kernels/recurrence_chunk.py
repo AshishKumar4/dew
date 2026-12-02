@@ -448,6 +448,9 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         carried = None if forked is None else forked.carrying(*walked)
         wide, own = _read_once(value, work)
         on_template = kernel == 'mosaic_gpu' and not hooks.delta
+        padded = kernel in ('fla', 'tpu') and readout_stride > 1
+        if padded:
+            query = _spread_substeps(query, readout_stride, -1)
         if kernel == 'mosaic_gpu':
             out, final = _on_template(hooks, query, key, own, g, beta, state, skip if on_template else None,
                                       turn, starts=starts, firsts=firsts, forked=carried,
@@ -457,21 +460,18 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             if fused:
                 return out, final
         elif kernel == 'fla':
-            q_in = _spread_substeps(query, readout_stride, -1) if readout_stride > 1 else query
-            out, final = fla_rule(q_in, key, own, g, beta, state, starts=starts, max_segments=max_segments,
+            out, final = fla_rule(query, key, own, g, beta, state, starts=starts, max_segments=max_segments,
                                   scale=scale, wide=wide_out, firsts=firsts)
         elif kernel == 'tpu':
-            q_in = _spread_substeps(query, readout_stride, -1) if readout_stride > 1 else query
-            out, final = _on_tpu(hooks, q_in, key, wide, g, beta, state, turn, starts=starts,
+            out, final = _on_tpu(hooks, query, key, wide, g, beta, state, turn, starts=starts,
                                  firsts=firsts, forked=carried, scale=scale, chunk_size=chunk_size,
                                  work=work, apart=apart)
         else:
-            q_in = _spread_substeps(query, readout_stride, -1) if readout_stride > 1 else query
-            out, final = _on_portable(hooks, q_in, key, wide, g, beta, state, turn, starts=starts,
+            out, final = _on_portable(hooks, query, key, wide, g, beta, state, turn, starts=starts,
                                       firsts=firsts, forked=carried, scale=scale, dtype=work,
                                       own=given['own'] if hooks.own_weight else None, chunk_size=chunk_size,
                                       correction=correction, across=across, erase_left=erase_left)
-        if kernel != 'mosaic_gpu' and readout_stride > 1:
+        if padded:
             out = out[:, readout_stride - 1::readout_stride]
         return out if on_template else recurrence.skipped(hooks, out, wide, {'skip': skip}, work), final
 
@@ -984,21 +984,22 @@ def _grouped(query, key, value, dtype):
     return dtype, work, query, key
 
 
-def _chunked(named: dict, starts, chunk_size: int, work) -> dict:
+def _chunked(named: dict, starts, chunk_size: int, work, *, readout_stride: int = 1) -> dict:
     """A derived walk's operands (`_walk`): each of `named`'s `[B, S, H, ...]` in `work`, padded with tokens
     that leave the memory as it was and laid out `[B, H, chunks, C, ...]`; where `starts` `[B, S]` is
     given, each head's tokens' resets (`RESET`) where their row's document starts, a padded token starting
     none."""
-    rows, length, heads = next(iter(named.values())).shape[:3]
+    rows, length, heads = named['v'].shape[:3]
     chunks = -(-length // chunk_size)
-    padded = chunks * chunk_size - length
 
-    def laid(x):
+    def laid(x, width=chunk_size):
+        padded = chunks * width - x.shape[1]
         x = jnp.pad(x, [(0, 0), (0, padded)] + [(0, 0)] * (x.ndim - 2))
         x = jnp.moveaxis(x, 2, 1)
-        return x.reshape(rows, heads, chunks, chunk_size, *x.shape[3:])
+        return x.reshape(rows, heads, chunks, width, *x.shape[3:])
 
-    operands = {name: laid(x.astype(work)) for name, x in named.items()}
+    operands = {name: laid(x.astype(work), chunk_size // readout_stride if name == 'q' else chunk_size)
+                for name, x in named.items()}
     if starts is not None:
         operands[RESET] = laid(jnp.broadcast_to(starts[:, :, None], (rows, length, heads)))
     return operands
@@ -1039,6 +1040,10 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
     pair `[B, Hv, 2, Dk, Dv]` (`_delta_forms`' `coupled`)."""
     dtype, work, query, key = _grouped(query, key, value, dtype)
     rows, length, heads, columns = value.shape
+    readouts = query.shape[1]
+    stride = 1 if length == readouts else length // readouts
+    # Keep each token's updates together, including in the last padded chunk.
+    chunk = max(stride, config.chunk // stride * stride)
     tokens = None
     if forked is not None:
         # Each document's first token a reset of the chunk's own forms, its memory taken up there.
@@ -1049,7 +1054,7 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
     facts = _walk_facts(delta=delta, scale=scale, per_key=g.ndim == 4, width=width, columns=columns,
                         work=work, reset=starts is not None, bound=bound, reads=reads, own=own is not None,
                         group=group, corrected_by=corrected_by, across=across is not None,
-                        values_read=values_read, coupled=coupled is not None)
+                        values_read=values_read, coupled=coupled is not None, readout_stride=stride)
     held = 0 if forked is None else forked.held
     # Each token's read's width: the memory's values', or its keys' read along its values (`values_read`).
     read = width if values_read else columns
@@ -1063,7 +1068,7 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
         given["e"] = across
     if coupled is not None:
         given["p"], given["mu"] = coupled
-    operands = _chunked(given, starts, config.chunk, work)
+    operands = _chunked(given, starts, chunk, work, readout_stride=stride)
     if own is not None:
         # Each head's weight every chunk, as the walk maps a row's and head's chunks.
         chunks = operands["q"].shape[2]
@@ -1081,8 +1086,7 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
         adds = () if forked.adds is None else (
             jnp.broadcast_to(forked.adds[:, None], (rows, heads, forked.adds.shape[1])),)
         walked = (varying_like(jnp.moveaxis(state.astype(work), 1, 2), *varying),
-                  *(_headed_tokens(x, fill, heads, config.chunk) for x, fill in zip(tokens, (-1, 0, 0),
-                                                                                  strict=True)),
+                  *(_headed_tokens(x, fill, heads, chunk) for x, fill in zip(tokens, (-1, 0, 0), strict=True)),
                   *adds,
                   *(() if forked.entry is None else _headed_entry(forked.entry, heads, work, *varying)),
                   *(() if forked.turning is None else
@@ -1093,7 +1097,7 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
                           turned=forked.turning is not None, context=derive.context())
         outputs, final = _rows_local(walk, value)(operands, walked)
         out = jnp.moveaxis(outputs.reshape(*outputs.shape[:2], -1, read), 1, 2)
-        return out[:, :length].astype(dtype), final
+        return out[:, :readouts].astype(dtype), final
     # A coupled momentum's pair `[2, Dk, Dv]` a head's, the memory then the momentum.
     paired = (2,) if coupled is not None else ()
     entering = varying_like(rows_like(jnp.zeros((rows, heads, *paired, width, columns), work), value)
@@ -1102,14 +1106,14 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
     outputs, final = _walk_once(facts, width=width, recomputed=recomputed_memory(), held=0,
                                 context=derive.context())(operands, entering)
     out = outputs.reshape(*outputs.shape[:2], -1, read)
-    return jnp.moveaxis(out[:, :, :length], 1, 2).astype(dtype), final
+    return jnp.moveaxis(out[:, :, :readouts], 1, 2).astype(dtype), final
 
 
 @functools.lru_cache(maxsize=FORMS_HELD)
 def _delta_forms(*, delta: bool, scale: float, per_key: bool, width: int, columns: int, work: jnp.dtype,
                  reset: bool, bound: float | None, reads: Reads = 'after', own: bool = False, group: int = 1,
                  corrected_by: str | None = None, across: bool = False, values_read: bool = False,
-                 coupled: bool = False):
+                 coupled: bool = False, readout_stride: int = 1):
     """The delta rule's (or a plain linear recurrence's, without `delta`) chunk forms (`scan.derive_scan`) for
     these facts, every one its declaration reads: the update `h = D h - beta k (k^T D h) + beta k v^T` (`D h
     + beta k v^T` without the delta rule; `D h + beta k (v + c^T D h)^T` with a correction reader `c` of its
@@ -1163,7 +1167,8 @@ def _delta_forms(*, delta: bool, scale: float, per_key: bool, width: int, column
     ranges = {"g": (-math.inf, 0.0), **({"e": (-math.inf, 0.0)} if across else {}),
               **({} if bound is None else {"k": 1.0, "beta": bound, "overlap": bound})}
     declaration = scan.Scan(update, readout, declared, walked="time", state=((width, columns), work),
-                            reset=RESET if reset else None, ranges=ranges, reads=reads, group=group)
+                            reset=RESET if reset else None, ranges=ranges, reads=reads, group=group,
+                            readout_stride=readout_stride)
     return scan.derive_scan(declaration, saturation=SATURATION)
 
 
@@ -1623,12 +1628,13 @@ def transferred(query, key, value, g, beta, starts=None, *,
 def _walk_facts(*, delta: bool, scale: float, per_key: bool, width: int, columns: int, work, reset: bool,
                 bound: float | None = None, reads: Reads = 'after', own: bool = False, group: int = 1,
                 corrected_by: str | None = None, across: bool = False, values_read: bool = False,
-                coupled: bool = False) -> tuple:
+                coupled: bool = False, readout_stride: int = 1) -> tuple:
     """Canonical `_walk_once` / `_delta_forms` cache key shared by `xla_mainloop` and `transferred`."""
     return (("delta", delta), ("scale", scale), ("per_key", per_key), ("width", width),
             ("columns", columns), ("work", jnp.dtype(work)), ("reset", reset), ("bound", bound),
             ("reads", reads), ("own", own), ("group", group), ("corrected_by", corrected_by),
-            ("across", across), ("values_read", values_read), ("coupled", coupled))
+            ("across", across), ("values_read", values_read), ("coupled", coupled),
+            ("readout_stride", readout_stride))
 
 
 def _unit_pairs(hooks: recurrence.Hooks) -> bool:
