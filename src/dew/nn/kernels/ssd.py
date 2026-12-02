@@ -237,7 +237,8 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     dx = _mm((gram * decay).T, dy) + _mm(b * leaving[:, None], dnext.T)
     db = _mm(dgram.T, c) + written * leaving[:, None]
     dc = _mm(dgram, b) + entered[:, None] * _mm(dy, state)
-    dstate = _mm((dy * entered[:, None]).T, c) + alpha * dnext
+    # Sum decaying chunk terms smallest-first (reverse time) so dstate stays on par with reverse tokenwise.
+    dstate = _mm(jnp.flip(dy * entered[:, None], axis=0).T, jnp.flip(c, axis=0)) + alpha * dnext
 
     dleaving = jnp.sum(written * b, axis=1) * leaving
     dsegments = (jnp.where(mask, outer * gram * decay, 0.0)
