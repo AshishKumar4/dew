@@ -41,13 +41,16 @@ INDEXES=$(sed -n 's/^--extra-index-url //p' constraints.txt)
 UNDATED=$(for index in $INDEXES; do curl -fsS "${index%/}/" | sed -n 's|.*<a href="\([^/"]*\)/">.*|\1|p'; done |
   sort -u)
 [ -n "$UNDATED" ] || { echo "Dew's package index ($INDEXES) lists no package" >&2; exit 1; }
-# Each package of a dated list the index does not serve (`UNDATED`), with its date: `--exclude-newer-package
-# NAME=DATE -P NAME`.
+# Each package of a dated list read again (`-P NAME`), and dated where the index does not serve it (`UNDATED`):
+# `--exclude-newer-package NAME=DATE`. One the index serves is read again too, though undated: each is pinned exactly,
+# so no version moves, and its entry takes every file the index has for it now, where a lock kept the files of its
+# last one (2026-12-02: 0.12.2.post4's jaxlib kept its Linux wheels' hashes alone, its macOS and Windows wheels
+# attached since).
 dated() {
   date=$1
   shift
   for package in "$@"; do
-    case " $(echo $UNDATED) " in *" $package "*) ;; *) echo --exclude-newer-package "$package=$date" -P "$package" ;; esac
+    case " $(echo $UNDATED) " in *" $package "*) echo -P "$package" ;; *) echo --exclude-newer-package "$package=$date" -P "$package" ;; esac
   done
 }
 # resolve <python> <output> <uv arguments>: pyproject.toml under constraints.txt, as the locks resolve it.
