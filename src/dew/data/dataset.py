@@ -875,6 +875,10 @@ class Loader:
     batch: int
     ramp: Ramp | None = None
     held_out: int = 0
+    stored: bool = False
+    """Whether every source its training read draws from holds its records by place, in memory or a store
+    (`Dataset.supports('indexed')`), however the read was chosen: a reader of it reads records a store holds,
+    as a reader of an iterator's or a network's stream, whose next record waits on what it hands, does not."""
     counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     validation_counts: Mapping[str, CorpusCounts] = dataclasses.field(default_factory=dict)
     plan: Plan | None = None
