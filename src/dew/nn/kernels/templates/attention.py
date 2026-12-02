@@ -2237,6 +2237,32 @@ def _initial_gradients(state: Initial, starts: tuple[jax.Array, jax.Array, jax.A
         acc=((cotangent * inverse[..., None]) * factor[..., None]).astype(state.acc.dtype))
 
 
+def _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare):
+    """Prepare backward operands once. Both the query-only and full result restore the same
+    per-head powers, query scale, dtype and unpadded boundaries."""
+    walked_initial(hooks.initial)
+    if hooks.output.fn is not None:
+        raise ValueError("the backward takes the output before the output hook (`backward`'s docstring)")
+    dout = launch_cotangent(dout, query.dtype, hooks, residuals[1])
+    shift, value, residuals, hooks = beneath_shift(dout, value, residuals, hooks)
+    call = prepare(query, key, value, spans, hooks, block)
+    arrays, params, (starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout,
+                                                           residuals, scale=scale)
+    return launch(*arrays, **params), shift, hooks, call, params["score_kinds"], starts, cotangent
+
+
+def _restored_qk(grad, shift):
+    heads = shift if grad.shape[2] == shift.shape[1] else shift[:, ::shift.shape[1] // grad.shape[2]]
+    return shifted(grad, heads[:, None, :, None])
+
+
+def query_gradient(launch, query, key, value, spans, hooks, dout, residuals, *, block, scale, prepare):
+    out, shift, *_ = _launched_gradients(launch, query, key, value, spans, hooks, dout, residuals,
+                                        block=block, scale=scale, prepare=prepare)
+    return _restored_qk(out[0], shift)[:, :query.shape[1], :, :query.shape[-1]].astype(query.dtype)
+
+
+
 @overload
 def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
               hooks: Hooks | None, dout: jax.Array, residuals: tuple, *, block: int,
@@ -2284,32 +2310,15 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     launch returns last the D `split_delta` took, and the gradients come with the rows of D the launches
     took (`BackwardRows`)."""
     hooks = Hooks() if hooks is None else hooks
-    walked_initial(hooks.initial)
-    if hooks.output.fn is not None:
-        raise ValueError("the backward takes the output before the output hook (`backward`'s docstring)")
-    # Each gradient linear in the values (dQ, dK, the hooks' and the state's maximum and denominator)
-    # restored last by the power of two they were taken beneath (`beneath_shift`), from the launch's own
-    # cotangent (`launch_cotangent`); dV and the state's sums' read none.
-    dout = launch_cotangent(dout, query.dtype, hooks, residuals[1])
-    shift, value, residuals, hooks = beneath_shift(dout, value, residuals, hooks)
-
-    def restored(grad: jax.Array) -> jax.Array:
-        # dQ's or dK's, its batch rows on axis 0 and its query or key heads on axis 2.
-        heads = shift if grad.shape[2] == shift.shape[1] else shift[:, ::shift.shape[1] // grad.shape[2]]
-        return shifted(grad, heads[:, None, :, None])
-
+    outputs, shift, hooks, call, kinds, starts, cotangent = _launched_gradients(
+        launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare)
+    state = hooks.initial
     batch, queries, heads, width = query.shape
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     group = heads // kv_heads
-    call = prepare(query, key, value, spans, hooks, block)
-    arrays, params, (starts, cotangent) = launch_arguments(query, key, value, call, hooks, dout,
-                                                           residuals, scale=scale)
-    state = hooks.initial
-    kinds = params["score_kinds"]
-    outputs = launch(*arrays, **params)
     # A certify form's launch returns last the D `split_delta` took (`BackwardRows.prior`).
     outputs, prior = (outputs[:-1], outputs[-1]) if certify else (outputs, None)
-    dq, softmax = restored(outputs[0]), outputs[1:7]
+    dq, softmax = _restored_qk(outputs[0], shift), outputs[1:7]
     grads_out = list(outputs[8:])
     dq_grads = [grads_out.pop(0) for kind in kinds if kind in DQ_GRADS]
     dk, dv, *key_grads = grads_out
@@ -2325,7 +2334,7 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
         # returns them summed.
         dk = dk.reshape(batch, padded_k, kv_heads, group, padded_d).sum(axis=3)
         dv = dv.reshape(batch, padded_k, kv_heads, group, padded_dv).sum(axis=3)
-    dk = restored(dk)
+    dk = _restored_qk(dk, shift)
     grads = []
     for param in hooks.score.sides:
         match kind_of(param):

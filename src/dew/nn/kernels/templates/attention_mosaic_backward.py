@@ -5,6 +5,7 @@ program adding each tile's dQ (`_launch_backward`). Each launch's programs walk 
 forward's do (`attention_mosaic_program`), the algebra's steps between its products."""
 
 import dataclasses
+import functools
 
 import jax.numpy as jnp
 
@@ -22,9 +23,11 @@ from dew.nn.kernels.templates.attention import (
     Kind,
     PaddedCall,
     anchor_multipliers,
+    gradients,
     by_power,
     interpreted_rows,
     kept,
+    query_gradient,
 )
 from dew.nn.kernels.templates.attention_mosaic_coop import _coop_launch
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_launch
@@ -32,12 +35,18 @@ from dew.nn.kernels.templates.attention_mosaic_dq import _dq_launch, dq_sums
 from dew.nn.kernels.templates.attention_mosaic_fused import _fused_launch
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
+    _block,
+    _padded,
     _columns,
     _Program,
     _spans_of,
     approximate,
     backward_family,
+    bundle_of,
     hook_reduces,
+    padding_for,
+    placed_draws,
+    refused,
     score_places,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
@@ -50,7 +59,7 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                      score_params, *, score_mod, score_kinds, score_dtypes, scale: float, prescale: float,
                      spec: algebra.Forward, accurate: bool, tiles: BackwardTiles, family: mosaic.Family,
                      interpret: bool, drop: Dropout | None = None, rounded: bool = True,
-                     registered: BackwardRegisters | None = None, certify: bool = False):
+                     registered: BackwardRegisters | None = None, certify: bool = False, query_only: bool = False):
     """`gradients`' launch on this mainloop: D from the forward's split sums, each query's anchor key as the
     first pass chose it. Two launches: the dQ program's sums, their finish (`gradient.dq_finish`) and the
     dK/dV program under its refined D, whose cotangents sum to 0 where the first pass's do not (a small weight
@@ -142,6 +151,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     dq, refined, lost, denominator, mass, dq_grads = gradient.dq_finish(
         sums, forward_total, state_total, peak0, (total0, initial_term), maximum, anchor, delta,
         accurate=accurate)
+    if query_only:
+        return (jnp.swapaxes(dq, 1, 2)[..., :width],)
     dk, dv, *key_tile = _dkv_launch(query, key, value, dout, maximum, denominator, anchor, refined, chosen,
                                     dkv_spans, score_params, drop, scaled, walk=dkv_walk)
     summed_kinds = [kind for kind in score_kinds if kind in DQ_GRADS]
@@ -149,3 +160,31 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
                        for grad, kind in zip(dq_grads, summed_kinds, strict=True))
     return (jnp.swapaxes(dq, 1, 2)[..., :width], refined, anchor, maximum, denominator, mass, lost, chosen,
             *head_query, dk[..., :width], dv[..., :value_width], *key_tile, *((delta,) if certify else ()))
+
+
+def launch_gradients(op, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial,
+                 residuals, drop=None, *, interpret: bool, config: BackwardTiles, certify: bool = False):
+    """The call's gradients at `config` (`template.gradients` over `_launch_backward`), `_fwd`'s and its
+    certify form's (`backward_certified`) alike: under `certify` its launch returns last the D
+    `split_delta` took, and the rows of D its launches took come beside the gradients."""
+    family = bundle_of(config, query.dtype)
+    spans = op.spans(start, end, query_ids, key_ids)
+    hooks = Hooks(score=Hook(op.score_mod, tuple(map(Side, score_params, op.score_kinds))),
+                  initial=initial, drop=drop)
+    if reason := refused(query.dtype, query.shape[3], value.shape[3], hooks, backward=True,
+                         family=family):
+        raise NotImplementedError(reason)
+    queries = start.shape[1]
+    padded_queries, padded_keys = _padded(queries, key.shape[1], config)
+    spec = op._spec(queries, key.shape[1], ids=query_ids is not None,
+                      initial=initial is not None, config=config)
+    launch = functools.partial(_launch_backward, spec=spec, accurate=op.accurate, tiles=config,
+                               family=family, interpret=interpret,
+                               drop=placed_draws(drop, padded_queries, padded_keys), rounded=op.rounded,
+                               registered=op.registered(query, value, score_params, drop, config),
+                               query_only=op.query_only, certify=certify)
+    if op.query_only:
+        return query_gradient(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
+                              scale=op.scale, prepare=padding_for(family))
+    return gradients(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
+                     scale=op.scale, rounded=op.rounded, prepare=padding_for(family), certify=certify)
