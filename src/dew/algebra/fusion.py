@@ -17,10 +17,11 @@ nothing else reads them (q, k and v projections of one normalized row each repla
 then goes unread). A
 region is substituted where its launch is the template's, its selector's choice (`grouped_matmul.DECLARED`,
 or a call's, `generation.chosen`), and where it has an epilogue, where the template takes it and its price
-says fused wins (`_takes`): its equations replaced by one nested program of `fused_gemm.fused` over the
-region as the program wrote it, its product the template's (`_product`: `fused_gemm.product` at the dot's
-own precision and result dtype, so the fused region computes what the region did; a kernel gradient's
-`gemm.gemm_t`, its consumers after it in XLA), written where its first reader stood (`_spliced`). Every
+says fused wins (`_takes`): its equations replaced by one nested program of its replay (`_replayed`, written
+where its first reader stood, `_spliced`). Only regions with a prologue or epilogue to fuse go through
+`fused_gemm.fused`, with their product lowered as `fused_gemm.product`; bare products (`gemm.gemm`) and
+kernel gradients (`gemm.gemm_t`, with any consumers after them in XLA) call their replay directly (`_fusing`)
+and skip `fused_gemm.fused`. Every
 other region, and every body with none, is kept as traced: the body itself, so an unchanged body keeps its
 identity (`program._within`'s). A region's decision is held by its structure
 and the context it was weighed in (`_decided`), so every layer of a stack, and every retrace, weighs it once.
@@ -81,12 +82,15 @@ class Region(NamedTuple):
     order: its prologue's equations nothing outside it reads, the product, its consumers), those of its
     prologue (`prologue`, each replayed in the region, the ones something else reads kept in the program
     too), the values they read from before them (`inputs`), the values read after them (`outputs`), and
-    the place of the first equation after them that reads one (where the fused region is written)."""
+    the place of the first equation after them that reads one (where the fused region is written), together
+    with the product equation's place (`product`) and template form (`form`)."""
 
     places: tuple[int, ...]
     inputs: tuple[jcore.Var, ...]
     outputs: tuple[jcore.Var, ...]
     at: int
+    product: int
+    form: Form
     prologue: tuple[int, ...] = ()
 
     @property
@@ -118,7 +122,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     if not products and not written:
         return jaxpr
     written += [Written(region.places, region.inputs, region.outputs, region.at,
-                        _fusing(_replayed(jaxpr, region, fused_gemm), fused_gemm),
+                        _fusing(jaxpr, region, fused_gemm),
                         ("product", identities[region])) for region in products]
     return _spliced(jaxpr, written, _base=base)
 
@@ -181,18 +185,20 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
     the template's or undecided (`RegionDecision.launched`: an epilogue keys no launch's cell). Each where the
     region has the stage it drops."""
     jaxpr = index.jaxpr
-    (product,) = (place for place in region.places if product_form(jaxpr.eqns[place]) is not None)
+    product = region.product
     fewer = []
     if region.prologue and decision.launchable:
         places = tuple(place for place in region.places if place not in region.prologue)
-        fewer.append(Region(places, region_inputs(jaxpr, places), region.outputs, region.at))
+        fewer.append(Region(places, region_inputs(jaxpr, places), region.outputs, region.at, product,
+                            region.form))
     if decision.launched and any(place > product for place in region.places):
         made = tuple(jaxpr.eqns[product].outvars)
         # The prologue's equations it replaces read again: one a consumer it leaves reads stays.
         computed = {*region.prologue, product}
         places = tuple(sorted({*_alone(index, region.prologue, computed), product}))
         first = min(place for var in made for place in index.readers[var])
-        fewer.append(Region(places, region_inputs(jaxpr, sorted(computed)), made, first, region.prologue))
+        fewer.append(Region(places, region_inputs(jaxpr, sorted(computed)), made, first, product, region.form,
+                            region.prologue))
     return fewer
 
 
@@ -203,9 +209,18 @@ def region_inputs(jaxpr: jcore.Jaxpr, places: Sequence[int]) -> tuple[jcore.Var,
                                if isinstance(var, jcore.Var) and var not in made))
 
 
-def _fusing(replay: Callable, fused_gemm) -> Callable:
-    """A product region's call: `fused_gemm.fused` over the region as the program wrote it (`_replayed`)."""
-    return lambda *inputs: fused_gemm.fused(replay, *inputs)
+def _is_direct(region: Region) -> bool:
+    """Whether `region` needs no `pallas.fuser.fuse` pass: a bare product (one equation and no prologue,
+    which lowers straight to `gemm.gemm`) or a kernel gradient (`Form.transpose_lhs`, which calls
+    `gemm.gemm_t` directly and runs any consumers in XLA)."""
+    return (len(region.places) == 1 and not region.prologue) or region.form.transpose_lhs
+
+
+def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm) -> Callable:
+    """A product region's call: `_replayed` directly where it needs no fuser pass (`_is_direct`), else
+    `fused_gemm.fused` over the region as the program wrote it (`_replayed`)."""
+    replay = _replayed(jaxpr, region, fused_gemm)
+    return replay if _is_direct(region) else (lambda *inputs: fused_gemm.fused(replay, *inputs))
 
 
 class _Graph(NamedTuple):
@@ -461,15 +476,14 @@ def _captured(index: Index, scanned: Sequence[int], members: set[int], claimed: 
     return found
 
 
-def _prologue(index: Index, start: int, claimed: set[int]) -> tuple[int, ...]:
+def _prologue(index: Index, start: int, claimed: set[int], form: Form) -> tuple[int, ...]:
     """The product's entrywise producers, including a marked gated activation, before the first
     equation of another shape or kind or one another region holds (claimed); include their captured
     layout equations when nothing else reads them (a row statistic broadcast over the depth, a scale over
     the rows). A product whose left operand is not its rows (Xᵀ @ dY) has no prologue."""
     jaxpr, producer = index.jaxpr, index.producer
-    equation = jaxpr.eqns[start]
-    form, lhs = product_form(equation), equation.invars[0]
-    if form is None or form.transpose_lhs or not isinstance(lhs, jcore.Var):
+    lhs = jaxpr.eqns[start].invars[0]
+    if form.transpose_lhs or not isinstance(lhs, jcore.Var):
         return ()
     shape, members, frontier = _shape(lhs), set(), [lhs]
     while frontier:
@@ -504,16 +518,18 @@ def fewer(index: Index, region: Region) -> tuple[Region, ...]:
 
 
 def analyzed(index: Index, region: Region):
-    """`region` of `index`'s body as `fused_program` weighs it (`_takes`): `fused_gemm.analysis` of the region
-    replayed (`_replayed`) over its inputs' shapes, its routes and both prices (`fused_gemm.Analysis`), a
-    region of a program staged under x64 (the CPU arithmetic's float64 sums) analyzed under it, its 64-bit
-    values as it states them."""
+    """`region` of `index`'s body as `fused_program` weighs it (`_takes`): `fused_gemm.analysis` of the
+    region replayed (`_replayed`, lowering bare products and kernel gradients directly so shared discovery
+    observes their unbuilt direct call without running the fuser) over its inputs' shapes, its routes and
+    both prices (`fused_gemm.Analysis`); a region of a program staged under x64 (the CPU arithmetic's
+    float64 sums) analyzed under it, its 64-bit values as it states them."""
     from dew.nn.kernels import fused_gemm
 
     inputs = _shapes(region.inputs)
     wide = any(shape.dtype.itemsize == 8 for shape in (*inputs, *_shapes(region.outputs)))
+    replay = _replayed(index.jaxpr, region, fused_gemm)
     with jax.enable_x64(new_val=wide):
-        return fused_gemm.analysis(_replayed(index.jaxpr, region, fused_gemm), *inputs)
+        return fused_gemm.analysis(replay, *inputs)
 
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None
@@ -557,9 +573,9 @@ def _regions(index: Index) -> list[Region]:
     found: list[Region] = []
     claimed: set[int] = set()
     for start, equation in enumerate(jaxpr.eqns):
-        if product_form(equation) is None or start in claimed:
+        if (form := product_form(equation)) is None or start in claimed:
             continue
-        prologue = _prologue(index, start, claimed)
+        prologue = _prologue(index, start, claimed, form)
         shape = _shape(equation.outvars[0])
         places, made, at = [start], set(equation.outvars), len(jaxpr.eqns)
         for place in range(start + 1, len(jaxpr.eqns)):
@@ -591,7 +607,7 @@ def _regions(index: Index) -> list[Region]:
         alone = _alone(index, prologue, computed)
         if outputs:
             replaced = tuple(sorted({*places, *alone}))
-            found.append(Region(replaced, inputs, outputs, min(at, places[-1] + 1), prologue))
+            found.append(Region(replaced, inputs, outputs, min(at, places[-1] + 1), start, form, prologue))
             claimed.update(replaced)
     return found
 
@@ -615,7 +631,10 @@ def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[i
 
 def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
     """The region as the program wrote it, a function of its inputs returning its outputs, its product
-    `fused_gemm.product` declared as its dot (its precision, its result's dtype)."""
+    `fused_gemm.product` where stages may fuse, or `gemm.gemm` / `gemm.gemm_t` directly for direct regions
+    (`_is_direct`), declared at its dot's precision and result dtype."""
+    direct = _is_direct(region)
+
     def replay(*inputs):
         values = dict(zip(region.inputs, inputs, strict=True))
 
@@ -625,11 +644,11 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
         for place in region.replayed:
             equation = jaxpr.eqns[place]
             operands = [read(atom) for atom in equation.invars]
-            form = product_form(equation)
-            if form is not None:
+            if place == region.product:
                 # At its traced result's dtype, the dot's own (JAX's rule, not a promotion of its operands').
                 (traced,) = _shapes(equation.outvars)
-                made = [_product(form, operands, equation.params["precision"], traced.dtype, fused_gemm)]
+                made = [_product(region.form, operands, equation.params["precision"], traced.dtype,
+                                 fused_gemm, direct=direct)]
             elif (activation := activation_name(equation)) is not None:
                 # A gated product's arithmetic as an epilogue traces it, whatever route its span's body took.
                 from dew.nn import activations
@@ -647,11 +666,13 @@ def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm):
     return replay
 
 
-def _product(form: Form, operands: list, precision, out_dtype, fused_gemm) -> jax.Array:
+def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
+             direct: bool = False) -> jax.Array:
     """A product of `form` over its equation's `operands` as the template computes it, at the dot's own
     precision and result dtype: `fused_gemm.product` where its consumers may be the launch's epilogue (x @
-    W and dy @ Wᵀ, each group's rows times its matrix where grouped), `gemm.gemm_t` for a kernel gradient
-    (its consumers after it in XLA), whose dense product is its one group's."""
+    W and dy @ Wᵀ, each group's rows times its matrix where grouped), `gemm.gemm` directly when `direct`
+    (a bare product with no prologue or epilogue), and `gemm.gemm_t` for a kernel gradient (its consumers
+    after it in XLA), whose dense product is its one group's."""
     from dew.nn.kernels import gemm
 
     assumed = generation.assumption()
@@ -661,6 +682,9 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm) -> ja
         made = gemm.gemm_t(lhs, rhs, sizes[0] if form.grouped else None, out_dtype=out_dtype,
                            precision=precision, interpret_on_cpu=interpret_on_cpu)
         return made if form.grouped else made[0]
+    if direct:
+        return gemm.gemm(lhs, rhs, sizes[0] if form.grouped else None, transpose_rhs=form.transpose_rhs,
+                         out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu)
     return fused_gemm.product(lhs, rhs, *sizes, transpose_rhs=form.transpose_rhs, precision=precision,
                               out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
 
