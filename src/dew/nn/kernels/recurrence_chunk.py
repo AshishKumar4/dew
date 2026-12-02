@@ -207,13 +207,13 @@ def _erases_laid(hooks: recurrence.Hooks, query, key, value, g, beta, given: dic
         # heads; the portable math repeats them, `_on_portable`), the keys in their dtype: a 16-bit call's a
         # 16-bit call on the template (`port_kernel`'s `reads`).
         return query, key, value, g, beta, (None, -given['erase_read'].astype(g.dtype)), starts, firsts
-    b, a = (jnp.repeat(given[name], heads // given[name].shape[2], axis=2).astype(g.dtype)
+    b, a = (jnp.repeat(given[name].astype(g.dtype), heads // given[name].shape[2], axis=2)
             for name in ('erase_read', 'erase_key'))
     if hooks.erase == 'additive':
         return query, key, value, g, beta, (a, -b), starts, firsts
     group = heads // key.shape[2]
-    keys = jnp.repeat(key, group, axis=2).astype(g.dtype)
-    queries = jnp.repeat(query, group, axis=2)
+    keys = jnp.repeat(key.astype(g.dtype), group, axis=2)
+    queries = jnp.repeat(query.astype(g.dtype), group, axis=2)
 
     def laid(first, second):
         return jnp.stack([first, second], axis=2).reshape(first.shape[0], -1, *first.shape[2:])
@@ -936,12 +936,14 @@ class Tiles:
 
 def _grouped(query, key, value, dtype):
     """A derived walk's output dtype (the operands' where `dtype` is None), its working dtype (at least
-    fp32), and `query` and `key` repeated over the value heads each key head serves."""
+    fp32), and `query` and `key` in `work`, repeated over the value heads each key head serves: widened
+    before repeating so reverse mode sums a key head's value-head gradients in `work` and rounds once to the
+    input dtype (row 14093)."""
     dtype = jnp.result_type(query, key, value) if dtype is None else jnp.dtype(dtype)
     work = at_least_fp32(jnp.result_type(query, key, value))
     group = value.shape[2] // key.shape[2]
     if group > 1:
-        query, key = (jnp.repeat(x, group, axis=2) for x in (query, key))
+        query, key = (jnp.repeat(x.astype(work), group, axis=2) for x in (query, key))
     return dtype, work, query, key
 
 
@@ -1045,7 +1047,8 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
         walked = (varying_like(jnp.moveaxis(state.astype(work), 1, 2), *varying),
                   *(_headed_tokens(x, fill, heads, config.chunk) for x, fill in zip(tokens, (-1, 0, 0),
                                                                                   strict=True)),
-                  *adds, *(() if forked.entry is None else _headed_entry(forked.entry, heads, *varying)),
+                  *adds,
+                  *(() if forked.entry is None else _headed_entry(forked.entry, heads, work, *varying)),
                   *(() if forked.turning is None else
                     (varying_like(jnp.moveaxis(part, 2, 1).astype(work), *varying)
                      for part in forked.turning)))
@@ -1188,12 +1191,13 @@ def _headed_tokens(x, fill: int, heads: int, chunk: int):
     return jnp.broadcast_to(x.reshape(rows, 1, chunks, chunk), (rows, heads, chunks, chunk))
 
 
-def _headed_entry(entry, heads: int, *varying) -> tuple:
+def _headed_entry(entry, heads: int, work, *varying) -> tuple:
     """A forked call's entry write's operands (`Forked.entry`: `key [B, D, R, Hk, Dk]`, `value [B, D, R, Hv,
     Dv]`, `weight [B, D, Hv]`) each value head's, as a walk forms one document's (`_opened`): `[B, Hv, D, R,
-    Dk]`, `[B, Hv, D, R, Dv]`, `[B, Hv, D]`, the key heads each serving its value heads."""
+    Dk]`, `[B, Hv, D, R, Dv]`, `[B, Hv, D]`, the key heads widened to `work` before repeating over their value
+    heads so reverse mode sums across value heads before rounding."""
     key, value, weight = entry
-    key = jnp.repeat(key, heads // key.shape[3], axis=3)
+    key = jnp.repeat(key.astype(work), heads // key.shape[3], axis=3)
     return tuple(varying_like(x, *varying) for x in (jnp.moveaxis(key, 3, 1), jnp.moveaxis(value, 3, 1),
                                                      jnp.moveaxis(weight, 2, 1)))
 
@@ -1227,8 +1231,8 @@ def recurrent_gated_oja_rule(query, key, value, gv, beta, state=None, *, starts=
     dtype = jnp.result_type(query, key, value)
     work = at_least_fp32(dtype)
     group = value.shape[2] // key.shape[2]
-    query, key = (jnp.repeat(x, group, axis=2) for x in (query, key))
     query, key, value, gv, beta = (x.astype(work) for x in (query, key, value, gv, beta))
+    query, key = (jnp.repeat(x, group, axis=2) for x in (query, key))
     query = query * (key.shape[-1] ** -0.5 if scale is None else scale)
 
     def one_token(h, step):
@@ -1434,11 +1438,11 @@ def _portable(hooks: recurrence.Hooks, tiles: Tiles, query, key, value, g, beta,
     if hooks.erase == 'values':
         # Oja's rule: on the transposed memory the delta rule of keys `v`, values `k` and a decay along its
         # keys, read along its values (`_delta_forms`' `values_read`), each key head's over its value heads.
-        _, _, query, key = _grouped(query, key, value, dtype)
+        dtype, work, query, key = _grouped(query, key, value, dtype)
         if forked is not None and forked.entry is not None:
             # A document's entry write `w sum_r k_r v_r^T` on the transposed memory, `w sum_r v_r k_r^T`.
             entry_key, entry_value, weight = forked.entry
-            entry_key = jnp.repeat(entry_key, value.shape[2] // entry_key.shape[3], axis=3)
+            entry_key = jnp.repeat(entry_key.astype(work), value.shape[2] // entry_key.shape[3], axis=3)
             forked = dataclasses.replace(forked, entry=(entry_value, entry_key, weight))
         out, final = xla_mainloop(tiles, query, value, key, g, beta,
                                   None if state is None else jnp.swapaxes(state, -1, -2), starts, firsts,
