@@ -10,7 +10,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5623, 5634, 5666, 13557, 13562, 13588, 13734, 13740, 13743, 13751, 14208]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14326, 14370, 14462, 14493]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14370, 14462, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - XLA:CPU's YNNPACK fusion drops an explicit bfloat16 rounding. [14606]
 - Cached and block visibility on the template's spans. [245]
@@ -23,9 +23,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Convolution repairs above their owner. [5665]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
 - The recurrence template refuses the gated delta net's training on sm120. [13064]
-- The recurrence suite's wall: every case within CI's group target. [14410, 14446]
-- Attention tests to the bible's §6 and §7 test rules. [14628]
-- Carried upstream fixes, deleted with their releases. [15044, 15062]
+- The recurrence suite's wall: every case within CI's group target. [14410]
 - Model consumers fused through the template's hooks. [1376, 3422, 3428, 822, 14084]
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
@@ -33,6 +31,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - A forked chunked call whose readout reads the memory entering its token or weighs its own write (recurrence.Hooks.reads 'before', Hooks.own_weight: RWKV6's)…. [6267]
 - Block-selected attention's other selections as mixers. [6301]
+- Pallas's interpreter compiles a thread map's body once per leased CPU client. [7087]
 - CuDNN's response to a non-finite K or V at a key a query does not see is unknown. [7190]
 - A gathered gemm call through a narrow prologue rounds each route's operand cotangent at the prologue's dtype before the token's wide sum. [13508]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093, 14095]
@@ -46,14 +45,15 @@ This page is generated from the maintainers' findings ledger as each change land
 - Exact on every path, every edge and every derivative order. [2656]
 - MoE transport, role-aware low precision and observability. [4515]
 - A 4B decision start's cold fit spends 152.8 s (template) and 162.2 s (vendor) in 12 traces of templates/report.py's certification program pulled_back…. [6593]
-- Pallas's interpreter compiles a thread map's body once per leased CPU client. [7087]
 - Log-linear attention 6.6x fla's forward on a GH200. [10525]
 - TPU GEMM VMEM follow-ups from theme 40's review. [14327]
+- Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
 
 ## Models and interop
 
 - Every recurrence transition and state family. [1300, 1448, 1450, 1451, 1452, 1454, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 14449, 14506]
+- Every decoder scans: one stacked program from training to serving. [15084]
 - Dew's per-destination publication lock (dew._files._publishing, theme 63c) is keyed by the destination's name as given. [13744]
 - The remaining releases' media towers. [851, 879]
 - Formats read and written. [871, 2548]
@@ -66,7 +66,6 @@ This page is generated from the maintainers' findings ledger as each change land
 - Time to first step: the compile path's re-derivations. [5556]
 - A single process driving two H100s (Mesh fsdp=2, CUDA 12, driver 570.148.08, NCCL_RUNTIME_CONNECT=0, Dew's default XLA_FLAGS) deadlocks at the first execution…. [12714]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
-- CI time: every test within 120 seconds. [14444, 14445]
 - Distributed and memory training modes. [156, 873, 1306, 617]
 - A fact and a question for the step's owner. [6646]
 - Gradients held to an update placed after the backward are parameter-sized temporaries. [6698]
@@ -84,16 +83,14 @@ This page is generated from the maintainers' findings ledger as each change land
 
 ## RL and serving
 
-- Released checkpoints judged on GPUs. [1703, 11674, 15050]
-- DeepCrossAttention (DCA, arXiv:2502.06785v2) composable depth-residual capability. [12440]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
-- Serving and RL measured where users run them. [5315, 5321]
+- Serving and RL measured where users run them. [5315]
 - H-Net general composable recursive dynamic-chunking architecture. [12389]
 
 ## Algebra
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235]
-- 3.12:tests/test_algebra_laws.py#test_every_structure_of_the_backward_is_certified took 620 s (a check-1 site: its longest draws task 581 s (6 draws), then its…. [14463]
+- Released checkpoints judged on GPUs. [1703, 11674]
 - Dew's CI, test cache and compile-ahead tests. [5670, 14356]
 - VLLM engine's last_loop cache diverges from its own model code past the sliding window. [638]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]
