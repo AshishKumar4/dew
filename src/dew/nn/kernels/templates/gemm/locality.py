@@ -54,6 +54,15 @@ def _same_block(spec, axes, shape) -> bool:
     return True
 
 
+def _restored(tile, axes: tuple, rows: int, columns: int):
+    """A side tile as its hook's whole program takes it: the singleton dimensions the launch squeezed
+    (`axes`' None) given back, each real one its fragment's `rows` or `columns`."""
+    if None not in axes:
+        return tile
+    shape = tuple(1 if a is None else (rows, columns)[a] for a in axes)
+    return jax.lax.broadcast_in_dim(tile, shape, tuple(i for i, a in enumerate(axes) if a is not None))
+
+
 @dataclasses.dataclass(frozen=True)
 class RowProgram(FieldHook):
     """The logical domain belongs to the callable, including across rebinding and serialization.
@@ -138,10 +147,7 @@ class RowProgram(FieldHook):
         # The launch squeezed the singleton dimensions recorded in axes, keeping each real vector in
         # its layout. Broadcast its block to the shape the whole function accepted, not to a full tile.
         def restored(tile, axes):
-            if None not in axes:
-                return tile
-            shape = tuple(1 if a is None else (rows, columns)[a] for a in axes)
-            return jax.lax.broadcast_in_dim(tile, shape, tuple(i for i,a in enumerate(axes) if a is not None))
+            return _restored(tile, axes, rows, columns)
         tiled = self._pull(rows, columns)
         if tiled is not None:
             return tiled((0, 0), (), *(restored(x, dims) for x, dims in zip(tiles, self.axes, strict=True)))
@@ -272,13 +278,7 @@ class DenseProgram(FieldHook):
 
     def _row_block(self, *tiles):
         rows, columns = tiles[0].shape
-        def restore(tile, axes):
-            if None not in axes:
-                return tile
-            shape = tuple(1 if a is None else (rows, columns)[a] for a in axes)
-            dims = tuple(i for i, a in enumerate(axes) if a is not None)
-            return jax.lax.broadcast_in_dim(tile, shape, dims)
-        actual = tuple(restore(t, ds) for t, ds in zip(tiles, self.row.axes, strict=True))
+        actual = tuple(_restored(t, ds, rows, columns) for t, ds in zip(tiles, self.row.axes, strict=True))
         if rows == self.row.inputs[0].shape[0]:
             return self.row.function(*actual)
         # Evaluate the whole-shape branch; only an independent row extent in a broadcast changes.
@@ -296,7 +296,10 @@ class DenseProgram(FieldHook):
                 dynamic = shapes[eq.outvars[0]]
                 params = {**params, 'shape': tuple(rows if i in dynamic else size
                                                    for i,size in enumerate(params['shape']))}
-            out = eq.primitive.bind(*map(get, eq.invars), **params)
+            # Rebound as the jaxpr's evaluator rebinds it: in its context (a no-contract mark among it).
+            subfuns, bind_params = eq.primitive.get_bind_params(params)
+            with eq.ctx.manager:
+                out = eq.primitive.bind(*subfuns, *map(get, eq.invars), **bind_params)
             env.update(zip(eq.outvars, out if eq.primitive.multiple_results else (out,), strict=True))
         return jax.tree.unflatten(jax.tree.structure(outputs), list(map(get, flat.outvars)))
 
@@ -358,6 +361,41 @@ def _program(hook):
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
 
 
+_VIEWS = (jax.lax.convert_element_type_p, jax.lax.bitcast_convert_type_p, jax.lax.broadcast_in_dim_p,
+          jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.expand_dims_p, jax.lax.select_n_p,
+          jax.lax.stop_gradient_p)
+"""Moves of a value's entries that keep each entry where its tile has it, or repeat it there."""
+
+
+def _fragment_local(hook, inputs: tuple) -> bool:
+    """Whether a dense call's `hook`, traced at its whole `inputs`, computes each entry of its outputs from
+    its fragment's own entries alone, so its program at any whole-block fragment is that fragment of its
+    whole program (row 15063): entrywise operations, views and repeats, and reductions over no whole axis
+    of the call's (a codec's 32-column block's, not the rows' nor the columns'), positions read nowhere
+    whole-axis long (an iota). Any other primitive, a nested program among them, is not proven so."""
+    rows, columns = inputs[0].shape
+    try:
+        closed = jax.make_jaxpr(hook)(*inputs)
+    except (TypeError, ValueError):
+        return False
+    flat = programs.flattened(closed.jaxpr)[0]
+    if flat.effects:
+        return False
+    whole = {rows, columns}
+    for eq in flat.eqns:
+        if programs.entrywise(eq.primitive) or eq.primitive in _VIEWS:
+            continue
+        if programs.reduction(eq.primitive):
+            operand = eq.invars[0].aval.shape
+            if any(operand[axis] in whole for axis in eq.params['axes']):
+                return False
+            continue
+        if eq.primitive is jax.lax.iota_p and eq.params['shape'][eq.params['dimension']] not in whole:
+            continue
+        return False
+    return True
+
+
 def _declared_local(hook) -> bool:
     """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
     `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s), whose any fragment
@@ -386,12 +424,27 @@ def _same_rows(jaxpr, axes):
     if flat.effects:
         return False
     cotangent = flat.invars[-1]
+    rows = cotangent.aval.shape[0]
     tracks = dict(zip(flat.invars, (*axes, 0), strict=True))
     zeros = {cotangent}
+    # Values varying with a row's position, not its inputs (an iota over the rows, a captured array of
+    # them): a row substituted for another keeps its own position's, so none may meet a row's values.
+    positional = {v for v in flat.constvars if isinstance(v.aval, ShapedArray) and rows in v.aval.shape}
     for eq in programs.live(flat.eqns, flat.outvars):
         inputs = [(v, tracks.get(v)) for v in eq.invars if isinstance(v, core.Var)]
         marked = [(v, axis) for v, axis in inputs if axis is not None]
+        if any(v in positional for v, _ in inputs):
+            if marked:
+                return False
+            positional.update(eq.outvars)
+            continue
         if not marked:
+            if eq.primitive is jax.lax.iota_p and eq.params['shape'][eq.params['dimension']] == rows:
+                positional.update(eq.outvars)
+            elif eq.primitive in (jax.lax.broadcast_in_dim_p, jax.lax.convert_element_type_p,
+                                  jax.lax.reshape_p) and all(_zero_literal(v) or v in zeros
+                                                             for v in eq.invars):
+                zeros.update(eq.outvars)  # a row-invariant zero (a padding column's)
             continue
         if any(axis == _SUMMED_ROWS for _, axis in marked):
             # Only an already formed shared gradient can be combined or converted after its sum.
@@ -484,7 +537,8 @@ def _zero_literal(value) -> bool:
 def _feature_view(eq, marked) -> int | None:
     """The row axis of `eq`'s outputs where it moves only its row-varying operands' other axes (each
     `marked` with its row axis, one axis for all), else None: the row axis whole in every slice, pad,
-    concatenated operand and dynamic start; a concatenation's every operand row-varying."""
+    concatenated operand and dynamic start (an operand no row varies, `_same_rows`'s unmarked and not
+    positional, each row's alike)."""
     axes = {axis for _, axis in marked}
     if len(axes) != 1:
         return None
@@ -496,8 +550,8 @@ def _feature_view(eq, marked) -> int | None:
     if eq.primitive is jax.lax.pad_p:
         return row if tuple(p['padding_config'][row]) == (0, 0, 0) else None
     if eq.primitive is jax.lax.concatenate_p:
-        every = all(isinstance(v, core.Var) and any(v is m for m, _ in marked) for v in eq.invars)
-        return row if every and p['dimension'] != row else None
+        # An operand varying with no row (a broadcast zero column) is each row's alike.
+        return row if p['dimension'] != row else None
     if eq.primitive is jax.lax.split_p:
         return row if p['axis'] != row else None
     moved = eq.invars[1] if eq.primitive is jax.lax.dynamic_update_slice_p else operand
@@ -558,6 +612,9 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 extents.insert(position, 1)
             axes.append(tuple(dims))
             inputs.append(jax.ShapeDtypeStruct(tuple(extents), side.dtype))
+        if ba.get('dense') and name == 'epilogue' and tuning.once_a_call(
+                hook, ('fragment local', tuple(inputs)), lambda: _fragment_local(hook, tuple(inputs))):
+            return hook
         def make():
             from .quantized import QuantizedRows
             source = hook.source if isinstance(hook, tuning.Prepared) else hook
@@ -586,8 +643,25 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
 
 def epilogue_restriction(ba):
     """A grouped launch's epilogue as its launch runs it (`bound`'s restriction of the whole program to a
-    fragment), None where no fragment restricts it (`grouped_matmul._output_launch` then hands the call
+    fragment; a hook its maker declares local as it is; a quantizer's block reader where its activation
+    restricts), None where no fragment computes it (`grouped_matmul._output_launch` then hands the call
     to XLA's whole-output program)."""
+    from .quantized import QuantizedRows
+
     epilogue = bound(ba.arguments['hooks'], ba.arguments, epilogue=True).epilogue
     rule = _program(epilogue)
-    return None if rule is None or rule.cell is None else epilogue
+    if isinstance(rule, QuantizedRows):
+        rule = rule.activation
+    return epilogue if not isinstance(rule, RowProgram) or rule.cell is not None else None
+
+
+def effective_hooks(ba):
+    """`ba`'s hooks as its launch checks, prices and emits them: a grouped call's epilogue its restriction
+    (`epilogue_restriction`) where one exists, the call's own otherwise (handed off whole)."""
+    hooks = ba.arguments['hooks']
+    if ba.arguments.get('dense') or hooks.epilogue is None:
+        return hooks
+    restricted = epilogue_restriction(ba)
+    if restricted is None or restricted is hooks.epilogue:
+        return hooks
+    return dataclasses.replace(hooks, epilogue=restricted, epilogue_broadcast=())

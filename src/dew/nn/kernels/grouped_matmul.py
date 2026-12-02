@@ -966,8 +966,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         it runs (`_ran`): what `launch_of` plans and `staged_bytes` counts, without the register model."""
 
         from .templates.gemm.hooks import epilogue_scratch
+        from .templates.gemm.locality import effective_hooks
 
-        scratch = epilogue_scratch(ba.arguments['hooks'], family, config, _stored_dtypes(ba), target)
+        scratch = epilogue_scratch(effective_hooks(ba), family, config, _stored_dtypes(ba), target)
         def scope(stages: int) -> resources.Scope:
             staged = dataclasses.replace(config, stages=stages)
             # An exactly summed walk carries its running sums as values (`mosaic_gpu._walked_products`).
@@ -1990,7 +1991,11 @@ class GroupedCase:
         from .templates.gemm.locality import dense_needs
         if self.kind.dense and dense_needs(ba.arguments['hooks']):
             tile = op.pinned(ba)
-            return op.legal(ba, tile, self.call.target) if tile is not None else self.call.eligible(name)
+            if tile is None:
+                return self.call.eligible(name)
+            # A pin's own legality is the pin's (`tuning.taken` refuses it); the hook's span alone here.
+            geometry = getattr(op, '_dense_hook_geometry', None)
+            return geometry is None or geometry(ba, tile, self.call.target)
         return True
 
     @property
@@ -2329,7 +2334,10 @@ def _output_launch(call, route, arguments, options):
                                 'ledger 13734', 'handoff')
         return dataclasses.replace(route, kernel='xla', refusal=why), XLA
     # Both emitters already store the epilogue of a zero accumulator past the groups.
-    hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
+    hooks = options['hooks']
+    if checked is not hooks.epilogue:
+        # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`).
+        hooks = dataclasses.replace(hooks, epilogue=checked, epilogue_broadcast=())
     options = {**options, 'hooks': hooks}
     if pin is not None:
         return route, functools.partial(_pinned_epilogue, implementation, arguments, options, pin)
