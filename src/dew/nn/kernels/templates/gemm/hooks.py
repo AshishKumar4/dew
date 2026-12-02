@@ -284,6 +284,46 @@ def read_out(family, part: tuple[int, int], dtypes: tuple, forms: tuple, staging
                                                 local=column_local(epilogue)))
 
 
+def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
+    """Mosaic's shared scratch for the epilogue in this consumer's finish. Trace its actual chunk,
+    not the square tile used to check admission. The fork's estimator handles nested programs and
+    takes the peak of sequential operations, not one allocation per reduction or per consumer.
+    """
+    if hooks.epilogue is None or not family.reduction_scratch:
+        return 0
+    from jax._src.pallas.mosaic_gpu import lowering
+
+    from dew.nn.kernels import launches, tuning
+    from dew.nn.kernels.templates.gemm import pricing, quantized
+
+    rows, width = tile.share, pricing.tile_columns(tile, family)
+    forms = quantized.forms_of(hooks.out_forms, dtypes)
+    epilogue = hooks.after()
+    if not callable(epilogue):
+        raise TypeError("pricing a GEMM epilogue requires its live callable")
+    columns = read_out(family, (rows, width), dtypes, forms, tile.staging, epilogue).columns
+    shape = (rows, columns or family.chunk_columns(width))
+    extents = {"rows": rows, "groups": rows, "columns": shape[1]}
+    acc = jax.ShapeDtypeStruct(shape, jnp.float32)
+    sides = tuple(jax.ShapeDtypeStruct(tuple(extents[axis] for axis in axes), dtype)
+                  for axes, dtype in zip(hooks.epilogue_axes, hooks.epilogue_dtypes[1:], strict=True))
+    arguments = (acc,) * hooks.accumulators + sides
+    layout = family.layout
+    params = family.compiled_with(approx_math=False)
+    def scratch() -> int:
+        with (launches.tracing_body(interpret=False), quantized.epilogue_layout(layout)):
+            program = jax.make_jaxpr(epilogue)(*arguments)
+        ctx = lowering.ResourceEstimatorContext(reduction_scratch_bytes=family.reduction_scratch,
+                                               lowering_semantics=params.lowering_semantics,
+                                               axis_names=lowering._AxisNames(("programs",), wg="wg"))
+        return lowering._estimate_resources(ctx, program.jaxpr).smem_scratch_bytes
+
+    with generation.assumed(target):
+        key = ("epilogue_scratch", arguments, hooks.epilogue_broadcast, layout,
+               params.lowering_semantics, family.reduction_scratch)
+        return tuning.once_a_call(hooks.epilogue, key, scratch)
+
+
 def hook_lowers(hook, tiles: tuple, target) -> bool:
     """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `hooks.lowers`): a caller's
     hook asked before it is bound to a launch (`dew.nn.gated_mlp`'s gated product)."""
