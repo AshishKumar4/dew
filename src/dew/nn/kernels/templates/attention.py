@@ -2257,7 +2257,8 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
               hooks: Hooks | None, dout: jax.Array,
               residuals: tuple[jax.Array, jax.Array, jax.Array, Split], *, block: int,
               scale: float | None = None, rounded: bool = True,
-              prepare: Callable = padded_call, certify: bool = False) -> Gradients | tuple[Gradients, BackwardRows]:
+              prepare: Callable = padded_call, certify: bool = False
+              ) -> Gradients | tuple[Gradients, BackwardRows]:
     """The template's backward of its forward under the output's cotangent `dout` `[B, Q, H, Dv]`, from the
     forward's `residuals` (each query's maximum and denominator `[B, H, Q]`, its anchor key, the first holding
     the keys' maximum, `[B, H, Q]` int32, and its split sums, `Split`), through a mainloop's `launch` (the
