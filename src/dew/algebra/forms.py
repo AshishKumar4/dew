@@ -7,6 +7,8 @@ the one switch the templates take their derived forms behind (`derived`)."""
 from __future__ import annotations
 
 import dataclasses
+import inspect
+import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple, Protocol
 
@@ -251,6 +253,74 @@ def _platform_default(equation: jcore.JaxprEqn,
     return programs.branches(equation)[platforms.index(None)] if None in platforms else None
 
 
+def softmax_primal(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+    """The primal of `jax.nn.softmax`'s call, where `equation` is it: from JAX 0.12.1 (its
+    `jax_softmax_custom_jvp` the default) every softmax JAX binds is a custom JVP of its own, `_softmax`,
+    whose primal subtracts its rows' maximum unstopped and whose rule is the softmax's derivative. None for
+    any other equation, another custom JVP named alike among them (its source JAX's own module)."""
+    if equation.primitive is not jcore.primitives.custom_jvp_call_p:
+        return None
+    primal = equation.params["call_jaxpr"].jaxpr
+    traced_from = primal.debug_info
+    if (traced_from is None or traced_from.func_name != "_softmax"
+            or traced_from.func_filename != _JAX_NN_SOURCE):
+        return None
+    return primal
+
+
+_JAX_NN_SOURCE = inspect.getsourcefile(jax.nn.softmax) or ""
+"""The file `jax.nn.softmax` is defined in (`jax._src.nn.functions`), which its custom JVP's primal is traced
+from (`softmax_primal`)."""
+
+
+def softmax_stopped(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+    """Where `equation` is `jax.nn.softmax`'s call (`softmax_primal`), its primal with its rows' maximum
+    stopped (`jax.lax.stop_gradient`, past the layouts that shape it to the logits) as JAX computed it before
+    its custom derivative (`exp(x - stop_gradient(max(x)))`, as programs write the safe softmax and Dew's
+    reference path reads it), its stop an equation of its own: evaluated inline in its place
+    (`evaluated_inline`, `normal_form.canonical`), the call, a program's written-out softmax and a
+    declaration's are one normal form. The stop is none of the softmax's derivative (shifting every logit of a
+    row alike leaves the row's softmax as it is). None for any other equation."""
+    primal = softmax_primal(equation)
+    if primal is None:
+        return None
+    closed = equation.params["call_jaxpr"]
+    if (held := _STOPPED.get(closed)) is not None:
+        return held
+    exponentiated = {each.invars[0] for each in primal.eqns if each.primitive is jax.lax.exp_p}
+    producer = {var: each for each in primal.eqns for var in each.outvars}
+    shifts = set()
+    for each in primal.eqns:
+        if each.primitive is not jax.lax.sub_p or each.outvars[0] not in exponentiated:
+            continue
+        shift = each.invars[1]
+        while (isinstance(shift, jcore.Var) and (made := producer.get(shift)) is not None
+               and made.primitive in _LAYOUTS and len(made.invars) == 1):
+            shift = made.invars[0]
+        shifts.add(shift)
+
+    def stopped(*values):
+        env = dict(zip(primal.constvars, closed.consts, strict=True))
+        env.update(zip(primal.invars, values, strict=True))
+        for each in primal.eqns:
+            made = each.primitive.bind(*(atom.val if isinstance(atom, jcore.Literal) else env[atom]
+                                          for atom in each.invars), **each.params)
+            made = made if each.primitive.multiple_results else [made]
+            env.update((var, jax.lax.stop_gradient(value) if var in shifts else value)
+                       for var, value in zip(each.outvars, made, strict=True))
+        return [atom.val if isinstance(atom, jcore.Literal) else env[atom] for atom in primal.outvars]
+
+    held = _STOPPED[closed] = jax.make_jaxpr(stopped)(*(var.aval for var in primal.invars))
+    return held
+
+
+_STOPPED: weakref.WeakKeyDictionary[jcore.Jaxpr, jcore.Jaxpr] = weakref.WeakKeyDictionary()
+"""Each `jax.nn.softmax` primal stopped (`softmax_stopped`), traced once while its call's program lives."""
+
+_LAYOUTS = (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p, jax.lax.squeeze_p)
+"""The layouts between `jax.nn.softmax`'s maximum and the shift it subtracts (`softmax_stopped`)."""
+
+
 def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
     """`jaxpr`'s outputs over `values`, each platform choice its default branch's (`inlined`) and each
     placement its operand (`PLACEMENTS`)."""
@@ -292,8 +362,9 @@ def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
             # A span stating the operation it computes, bound as itself: its values Dew's arithmetic, which
             # the normal form reads as that operation (`normal_form.canonical`).
             outs = bound(equation, [read(atom) for atom in equation.invars])
-        elif (called := programs.called(equation)) is not None:
-            # A call's program (`dew.nn.programs.called`), its constants with it.
+        elif (called := softmax_stopped(equation) or programs.called(equation)) is not None:
+            # A call's program (`dew.nn.programs.called`), its constants with it; JAX's softmax's as JAX
+            # computed it before its custom derivative (`softmax_stopped`).
             outs = call(called, equation.invars)
         elif equation.primitive in PLACEMENTS:
             # Its values its operands': a tile a walk reads is placed already.

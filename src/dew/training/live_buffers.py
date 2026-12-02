@@ -31,8 +31,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
-from collections.abc import Callable, Mapping
-from typing import Any, NamedTuple
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, NamedTuple, Protocol
 
 import jax
 
@@ -133,25 +133,27 @@ class LiveInterval(LiveBuffer):
 
 def _stated(executable: jax.stages.Compiled) -> tuple[bytes | None, Callable[[int], int | None] | None]:
     """`executable`'s serialized buffer assignment, None where the backend states none, and the call's
-    argument each of its module's entry parameters holds (`Assignment`'s `argument`).
-
-    JAX 0.12.0.1.post142's surface, its memory analysis's field and its compiled stage's own map; 0.12.2.post1
-    states them as `Compiled.buffer_assignment()` and `Compiled.entry_arguments()`, and this reads those in
-    the head that moves the pin."""
-    analysis = executable.memory_analysis()
-    assignment = None if analysis is None else analysis.serialized_buffer_assignment_proto or None
-    return assignment, executable._parameter_arguments()
+    argument each of its module's entry parameters holds (`Assignment`'s `argument`), None where it states
+    no such map: JAX 0.12.1.post1's `Compiled.buffer_assignment()` and `Compiled.entry_arguments()`."""
+    arguments = executable.entry_arguments()
+    if arguments is None:
+        return executable.buffer_assignment(), None
+    return executable.buffer_assignment(), lambda number: (
+        arguments[number] if number < len(arguments) else None)
 
 
 def assignment_of(executable: jax.stages.Compiled) -> Assignment | None:
     """`executable`'s buffer assignment read beside its compiled module, each decoded once; None where the
-    backend states no assignment (a plugin serving no executable metadata)."""
+    backend states no assignment (a plugin serving no executable metadata), or one of no buffer: a compile
+    XLA stopped before optimizing, its entry arguments alone over its memory limit (`memory.LIMIT_EXIT`),
+    whose allocations are its arguments' sizes and nothing it assigned."""
     assignment, argument = _stated(executable)
     runtime = executable.runtime_executable()
     if assignment is None or runtime is None:
         return None
     (module,) = runtime.hlo_modules()
-    return Assignment(assignment, module.as_serialized_hlo_module_proto(), argument)
+    read = Assignment(assignment, module.as_serialized_hlo_module_proto(), argument)
+    return read if read.buffers else None
 
 
 def peak_live(executable: jax.stages.Compiled) -> tuple[LiveBuffer, ...] | None:
@@ -188,9 +190,6 @@ class Assignment:
         # Where each instruction runs in a trace (`scheduled`), built for the trace last read and kept.
         self.placing: tuple[Mapping[tuple[str, str], int], dict[int, int]] | None = None
         self.descended = provenance(compiled, argument)
-        # Each logical buffer's other positions, as XLA's must-alias analysis states them: a loop state's
-        # buffer's among them, at the while's output.
-        self.aliases: dict[int, list[Any]] = {}
         # Each instruction's users with the operand slot each reads it in (`readers`), built where an interval
         # or a loop's stack is read.
         self.uses: dict[int, list[tuple[Any, int]]] | None = None
@@ -198,10 +197,11 @@ class Assignment:
         self.bound: dict[tuple[int, int], int] | None = None
         # Each loop element's reading (`_Loops`), built where a buffer is described and kept.
         self.loops: _Loops | None = None
-        for alias in self.proto.buffer_aliases:
-            self.aliases.setdefault(alias.source_buffer_id, []).append(alias.location)
         self.types = hlo.pool().FindEnumTypeByName("xla.PrimitiveType")
         self.buffers = {buffer.id: buffer for buffer in self.proto.logical_buffers}
+        # Each logical buffer's other positions, as XLA's must-alias analysis states them: a loop state's
+        # buffer's among them, at the while's output (`_alias_sets`).
+        self.aliases = _alias_sets(self.proto)
         self.kinds = {allocation.index: _kind(allocation) for allocation in self.proto.buffer_allocations}
         self.parameters = {allocation.index: allocation.parameter_number
                            for allocation in self.proto.buffer_allocations
@@ -481,7 +481,12 @@ class Assignment:
         # stack it is where the loop writes it alone (`_Loops.row`).
         if self.loops is None:
             self.loops = _Loops(_Module(self.instructions, self.computations, self.readers()))
-        row = self.loops.row(instruction, index, self.aliases.get(buffer.id, ()))
+        # The positions the buffer must alias beside its own (`_alias_sets` holds its own among them): its
+        # own is the state element `row` reads already, which read again as aliased skipped its loop's trip
+        # check (train 1533's review).
+        aliased = tuple(position for position in self.aliases.get(buffer.id, ())
+                        if (position.instruction_id, tuple(position.shape_index)) != (instruction.id, index))
+        row = self.loops.row(instruction, index, aliased)
         named = own or (None if row is None else row.name)
         scoped = None if own else row
         made, within, getter = _maker(instruction, index, self.instructions, self.computations)
@@ -505,6 +510,45 @@ class Assignment:
                 "dims": tuple(None for _ in shape.dimensions) if dims is None else tuple(dims),
                 "stack": None if row is None else row.stack,
                 "filling": row is not None and row.filling}
+
+
+class _Position(Protocol):
+    """A position a `BufferAssignmentProto` states a buffer at (`LogicalBufferProto.Location`): the
+    instruction defining it and the index in its output."""
+
+    instruction_id: int
+    shape_index: Sequence[int]
+
+
+def _alias_sets(proto) -> dict[int, tuple[_Position, ...]]:
+    """Each logical buffer of a `BufferAssignmentProto`'s positions its must-alias set holds, by its id: the
+    positions XLA states with a buffer (`buffer_aliases`) and the buffer's own, read by every buffer of the
+    set, each defined at one of them, one tuple the set's every member shares (XLA states a set's positions
+    once, under one source, rather than each pair of its members). XLA states a set under one of its buffers
+    alone (JAX 0.12.1.post3's: a scan's stack listed under its step's write, none under the zeros before the
+    loop or the loop's state, which then read no loop and no stack; row 14091's sm80 and sm90 twins)."""
+    stated: dict[int, list[_Position]] = {}
+    for alias in proto.buffer_aliases:
+        stated.setdefault(alias.source_buffer_id, []).append(alias.location)
+    buffers = {buffer.id: buffer for buffer in proto.logical_buffers}
+
+    def at(location: _Position) -> tuple[int, tuple[int, ...]]:
+        return location.instruction_id, tuple(location.shape_index)
+
+    defined = {at(buffer.defined_at): buffer.id for buffer in proto.logical_buffers}
+    sets: dict[int, tuple[_Position, ...]] = {}
+    for source, locations in stated.items():
+        held = [buffers[source].defined_at, *locations] if source in buffers else locations
+        positions: dict[tuple[int, tuple[int, ...]], _Position] = {}
+        for location in held:
+            positions.setdefault(at(location), location)
+        shared = tuple(positions.values())
+        for member in {source, *(defined[key] for key in positions if key in defined)}:
+            # A member another source's statement named too holds both sets' positions, its earlier first.
+            earlier = sets.get(member, ())
+            sets[member] = shared if not earlier else tuple(
+                {at(location): location for location in (*earlier, *shared)}.values())
+    return sets
 
 
 def _charged(events, assigned: dict[int, int], kinds: dict[str, int]) -> set[int]:
@@ -708,8 +752,9 @@ def _annotation(loop) -> _Trips | None:
 
 def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _Written | None:
     """What while `loop`'s body writes into the whole of its state's `element`: the body's element where it
-    is named (the state element is that value); else the row a scan writes into its stacked output each step
-    (`_stacked`); None for any other element, a write into part of a buffer naming none of it. With `ran`,
+    is named (the state element is that value, filled through the values `_stacked` finds where it is a
+    scan's stack); else the row a scan writes into its stacked output each step (`_stacked`); None for any
+    other element, a write into part of a buffer naming none of it. With `ran`,
     for the loop's own result, the body's value where its annotation states it runs a step (`_Trips`): a
     loop of no step holds its initial value (review of row 12463)."""
     trips = _annotation(loop)
@@ -720,9 +765,13 @@ def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _W
     if root.opcode != "tuple" or element >= len(root.operand_ids):
         return None
     written = module.instructions[root.operand_ids[element]]
+    stacked = None if trips is None else _stacked(loop, element, written, trips, module)
     if written.frontend_attributes.map.get("checkpoint_name"):
-        return _Written(written)
-    return None if trips is None else _stacked(loop, element, written, trips, module)
+        # A named write is the element's value, its name the row's; the stack it fills, where it is a scan's,
+        # still filled through its loop's values (JAX 0.12.1.post3 names an anchored residual's producer, the
+        # scan's own write into its stack: a stack's buffers read no stack, row 14091).
+        return _Written(written, frozenset() if stacked is None else stacked.filling)
+    return stacked
 
 
 def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Written | None:

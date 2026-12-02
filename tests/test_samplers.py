@@ -1434,8 +1434,7 @@ def test_a_cpu_walks_step_marks_its_own_arithmetic_and_not_the_model_it_calls():
     jaxlib's no-contract mark), and the model it calls inside its step (KDPM2's midpoint) traces unmarked,
     as the walk's own call of it does: lowered for a CPU, the step's float arithmetic is marked and no
     float add or multiply of the model's scope is (review of train 1492's fold: the step's marks reached
-    the model's midpoint call). A stock jaxlib states no mark (`pyproject.toml`'s platforms off Linux's
-    x86-64 and aarch64), so its walk marks nothing (train 1509's review)."""
+    the model's midpoint call)."""
     from jax.extend.backend import no_contract_attribute
     from jax.extend.mlir import ir
 

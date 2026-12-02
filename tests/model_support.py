@@ -306,6 +306,23 @@ def float64_twin(model: nn.Module) -> nn.Module:
     return model.clone(**held, **({"dtype": jnp.float64} if "dtype" in fields else {}))
 
 
+def assert_forwards_alike(forward: Callable, reference: tuple[nn.Module, dict], draw: Callable, label: str, *,
+                          seeds: int, read: Callable = lambda output: output) -> None:
+    """`forward`, one of Dew's paths to `reference`'s function (a loop of one pass, an adapter at zero, a
+    row of an adapter set naming none), on par with `reference`, a model and its variables, over each
+    draw's inputs: check 1 from `reference`'s float64 twin over its widened variables. Two programs of one
+    function share no promised bits (docs/design/testing.md: XLA's, and JAX 0.12.1's CPU fusions round
+    two programs of one sum apart by an ulp), so they are held as two programs are, not bit for bit;
+    `forward` takes the draw's inputs, and `read` takes what each arm compared of an output (a row)."""
+    from reference_error import assert_as_exact, dew_path, widened
+
+    model, variables = reference
+    wide, held = float64_twin(model), widened(variables)
+    assert_as_exact(jax.jit(lambda *inputs: read(forward(*inputs))),
+                    dew_path(jax.jit(lambda *inputs: read(model.apply(variables, *inputs)))), draw, label,
+                    seeds=seeds, truth_fn=jax.jit(lambda *inputs: read(wide.apply(held, *inputs))))
+
+
 def largest_difference(left, right) -> float:
     """The largest absolute difference between two trees of the same structure, over every leaf; trees
     of another structure raise, as `jax.tree.map` pairs them."""

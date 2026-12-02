@@ -40,10 +40,13 @@ def delayed_lm(split: int, checkpoints: Checkpoints | None = None, ema_decay: fl
                    key=0, split=split, checkpoints=checkpoints)
 
 
-def data(rows: int = 16) -> Pipeline:
-    """Batches of `rows`, sixteen by default, each step's its own: every microbatch of a split in two whole
-    rows on each of a CPU mesh's eight data shards."""
-    text = (np.arange(128 * (SEQ + 1)).reshape(128, SEQ + 1) * 7 % 64).astype(np.int32)
+TEXT = (np.arange(128 * (SEQ + 1)).reshape(128, SEQ + 1) * 7 % 64).astype(np.int32)
+"""The rows the runs read (`data`), each step's batch the next of them."""
+
+
+def data(rows: int = 16, text: np.ndarray = TEXT) -> Pipeline:
+    """Batches of `rows` of `text`, sixteen by default, each step's its own: every microbatch of a split in
+    two whole rows on each of a CPU mesh's eight data shards."""
     return Pipeline(Memory({"text": text})).batch(rows)
 
 
