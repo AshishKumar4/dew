@@ -321,7 +321,7 @@ def laid_start(trainer, run, dataset, resume) -> Start:
     run, keeps its layout, said by name."""
     stated = trainer._layout_stated
     # The step it resumes and its position, read once for the start (`Trainer._resumed`).
-    known = trainer._resumed(run, resume)
+    known = trainer._resumed(run, resume, dataset)
     resumed = None if stated else resumed_layout(trainer, known.step)
     if resumed is not None:
         trainer._laid_out(resumed)

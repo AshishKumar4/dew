@@ -120,6 +120,7 @@ from dew.training._fit import (
     afresh,
     check_inputs,
     clocked,
+    committed_place,
     consumption_counted,
     counted_step,
     declarations,
@@ -166,7 +167,7 @@ from dew.training.distributed import (
 )
 from dew.training.evaluation import EvalSuite, Evaluator, episodic
 from dew.training.inspection import Inspection
-from dew.training.interval import Interval, TokenClock, copied, leaf_paths
+from dew.training.interval import Interval, TokenClock, committed_tokens, copied, leaf_paths
 from dew.training.memory import (
     CodeBounded,
     first_run,
@@ -1587,7 +1588,7 @@ class Trainer(Generic[Loss, Effects]):
         checkpoints = self.checkpoints
         # The phases its state was trained in, as its start places it (`PhasePasses.read`).
         self.phase_passes.began(handed=initial is not None)
-        resumed = None if initial is not None else self._resumed(run, resume)
+        resumed = None if initial is not None else self._resumed(run, resume, dataset)
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))
         if resume == "require" and (checkpoints is None or initial is not None):
@@ -1628,7 +1629,7 @@ class Trainer(Generic[Loss, Effects]):
             return 0, None, placed, start.abstract, start
         # Its saved position, read once (`_resumed`), which the stream the run opens restores, or starts
         # again where its plan changed (`_prefetched`).
-        resumed = self._resumed(run, resume)
+        resumed = self._resumed(run, resume, dataset)
         if resumed.differs:
             run.restarting(resumed.differs)
         return (start.resume, resumed.position, lambda begun=None: self._placed(start, positioned=False)[:2],
@@ -1669,28 +1670,33 @@ class Trainer(Generic[Loss, Effects]):
         state, the newest its directory holds."""
         return run.resumed.step if run.resumed is not None else checkpoints.latest
 
-    def _resumed(self, run: FitRun, resume: Resume) -> Resumed:
+    def _resumed(self, run: FitRun, resume: Resume, dataset: Loader) -> Resumed:
         """What this fit resumes (`Resumed`), read once for its start and kept on `run`: the step every
         process agrees (`resumed_step`) and, where it continues one, this share's saved data position
         (`Checkpoints.position`), none where its plan changed and the run resumes relaxed (what changed its
-        `differs`); a position saved for other shares is none of this run's to read."""
-        seeded = run.resumed
-        if seeded is not None and seeded.read:
-            return seeded
-        # The step a configured run admitted (`_fit`), its position read here where it read none.
-        checkpoints = self.checkpoints
-        step = resumed_step(self, resume) if seeded is None else seeded.step
-        position, differs = None, ()
-        if checkpoints is not None and step is not None:
-            try:
-                position = checkpoints.position(step, DataPartition.of(self.device_mesh))
-            except PlanChanged as changed:
-                if self.data_resume == "exact":
-                    raise
-                differs = tuple(changed.differs)
-        resumed = Resumed(step, position, differs,
-                          numerics_admitted=seeded is not None and seeded.numerics_admitted,
-                          training=None if seeded is None else seeded.training)
+        `differs`); a position saved for other shares is none of this run's to read. Its position has the
+        phases of `dataset` its checkpoint's committed tokens reached ended there (`committed_place`), as
+        the loop would before its next read, so the batch its start reads first is of the phase it reads on
+        in."""
+        resumed, checkpoints = run.resumed, self.checkpoints
+        if resumed is None or not resumed.read:
+            # The step a configured run admitted (`_fit`), its position read here where it read none.
+            step = resumed_step(self, resume) if resumed is None else resumed.step
+            position, differs = None, ()
+            if checkpoints is not None and step is not None:
+                try:
+                    position = checkpoints.position(step, DataPartition.of(self.device_mesh))
+                except PlanChanged as changed:
+                    if self.data_resume == "exact":
+                        raise
+                    differs = tuple(changed.differs)
+            resumed = Resumed(step, position, differs,
+                              numerics_admitted=resumed is not None and resumed.numerics_admitted,
+                              training=None if resumed is None else resumed.training)
+        if resumed.position is not None and checkpoints is not None and resumed.step is not None:
+            resumed = dataclasses.replace(resumed, position=committed_place(
+                dataset, self._stream_partition(), resumed.position,
+                committed_tokens(checkpoints.control(resumed.step))))
         run.resumed = resumed
         return resumed
 

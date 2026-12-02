@@ -1631,9 +1631,9 @@ def _compile_phases(
 
     tokens = source.clock == "tokens"
     first = staged_at(0, {})
-    # Phases on the step clock whose first reads per share (its order cut where each share reads it: a
-    # stream batched by its tokens after steps that drop rows) read each its own stream (`StepPhases`).
-    per_share = not tokens and not first.build.global_order
+    # Phases whose first reads per share (its order cut where each share reads it: a stream batched by its
+    # tokens after steps that drop rows) read each its own stream (`StepPhases`), on either clock.
+    per_share = not first.build.global_order
     source = _alone_mixed(source) if per_share else source
     shared = _shared(source) if per_share else tuple({} for _ in source.pipelines)
     staged = (_own_streams(source, first, shared, staged_at) if per_share
@@ -1689,8 +1689,9 @@ def _compile_phases(
             _updates_aligned(source.ends, batches, partition.window, [loaded.device for loaded, _ in built])
         if per_share:
             readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
-            return StepPhases(readers, source.ends, batches=batches,
-                              opened=lambda index: counted(built[index][0]) and None, shared=shared)
+            return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
+                              opened=lambda index: counted(built[index][0]) and None, shared=shared,
+                              tokens=source.ends if tokens else None)
 
         def global_reader(index: int, ends: tuple[int, ...]) -> GlobalReader:
             return _global_reader(opened(index, ends), partition)
@@ -1757,12 +1758,12 @@ def _in_one_order(source: Phases, first: _Staged, staged_at: Callable[[int, Mapp
 def _ordered(index: int, phase: _Staged) -> _Staged:
     """Phase `index` of phases read in one global order, refused where it reads in none: a phase after it
     continues each corpus past the records it read by its order's shares (`consumed_by`), which a read
-    streamed, rejecting or packed online has none of; on the step clock, a run whose first phase reads per
-    share reads each phase on its own stream (`StepPhases`), its phases' too."""
+    streamed, rejecting or packed online has none of; a run whose first phase reads per share reads each
+    phase on its own stream (`StepPhases`), its phases' too, on either clock."""
     if not phase.build.global_order:
         raise ValueError(f"phase {index} needs a global order, as the phases before it read in one; "
-                         "streamed, rejecting and online-packed phases are read each on its own stream on "
-                         "the step clock where the first phase is one too, and refused on the token clock")
+                         "streamed, rejecting and online-packed phases are read each on its own stream "
+                         "where the first phase is one too")
     return phase
 
 

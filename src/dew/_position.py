@@ -257,6 +257,14 @@ def phase_position(position: bytes) -> bytes | None:
     return base64.b64decode(text(held["position"], "the saved phase's position"))
 
 
+def phase_of(place: bytes | Cursor) -> int:
+    """The phase a read of phases' `place` stands in: the saved phase of phases each on its own stream
+    (`STEP_PHASES`), else the phases a global place completed (`global_of`)."""
+    if not isinstance(place, (Global, Ramped)) and (held := _enveloped(place, STEP_PHASES)) is not None:
+        return integer(held["phase"], "the saved phase")
+    return len(global_of(place).completed)
+
+
 def unplaced(order: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> JSON:
     """`order` without its sources' descriptions, which name where a host
     mounted them, its corpora's and phases' included."""

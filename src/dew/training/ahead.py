@@ -1313,7 +1313,8 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     from flax import linen as nn
 
     from dew.data.dataset import DataPartition
-    from dew.training._fit import data_resumed, first_batch
+    from dew.training._fit import committed_place, data_resumed, first_batch
+    from dew.training.interval import committed_tokens
     from dew.training.startup import resumed_step
 
     trainer._reading(loader, examples=examples, steps=steps)
@@ -1332,6 +1333,9 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
             saved = DataPartition.of(trainer.device_mesh)
             position, _ = data_resumed(loader, partition, lambda: checkpoints.position(resumed, saved),
                                        resume=trainer.data_resume, step=resumed)
+            # Its phases its checkpoint's commits reached ended, as the run's resume ends them.
+            position = committed_place(loader, partition, position,
+                                       committed_tokens(checkpoints.control(resumed)))
             batch = first_batch(loader, partition, position)
     trainer._declare_input(lambda: batch)
     trainer.validate(steps=steps)
