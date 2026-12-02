@@ -89,45 +89,55 @@ def _substep_draw(hooks: recurrence.Hooks, *, length: int, bf16: bool = False, f
 @pytest.mark.parametrize("substeps", [2, 4])
 @pytest.mark.parametrize("mode", ["unforked", "ragged", "packed", "forked", "normed_fwd", "normed_bwd"])
 @pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_structural_readout_stride_holds_check1_fp32(substeps, mode):
-    """Accurate fp32 `Hooks(substeps=2|4)` routes structurally onto `mosaic_gpu` across unforked, ragged,
-    packed, forked, and `OutputNorm` (fused forward + training backward) calls, holding check 1 against
-    `token_by_token` / `document_by_document` (row 9715)."""
-    norm = norms.OutputNorm(1e-6) if mode.startswith("normed") else None
+@pytest.mark.parametrize('precision', ['fp32', 'bf16'])
+def test_structural_readout_stride_matches_the_token_recurrence(substeps, mode, precision):
+    """Check the public structural path's output, final state and adjoint against independent token steps.
+
+    Accurate fp32 runs the actual selector: the exact delta solve exceeds the register budget of a
+    Mosaic CTA. BF16 names Mosaic; its oracle is the FLA port, each forked document run on its own,
+    with the individual fp64 token updates as truth.
+    """
+    narrow = precision == 'bf16'
+    norm = (norms.OutputNorm(1e-6, read_in='bfloat16' if narrow else None)
+            if mode.startswith('normed') else None)
     hooks = _hooks(substeps, output=norm)
-    length = 45 if mode == "ragged" else 64
-    starts = jnp.asarray(marked(PACKED_DOCUMENTS, length)) if mode == "packed" else None
-    accurate = dataclasses.replace(generation.numerics(), forms="accurate")
-    if mode == "forked":
-        def ours(operands):
-            with generation.run_precision(accurate):
-                return chunk_on("mosaic_gpu", hooks, entering_documents(operands, by_firsts=False),
-                                chunk_size=CHUNK)
+    exact = dataclasses.replace(hooks, output=dataclasses.replace(norm, read_in=None)) if norm else hooks
+    length = LENGTH if mode == 'forked' else 45 if mode == 'ragged' else 64
+    starts = jnp.asarray(marked(PACKED_DOCUMENTS, length)) if mode == 'packed' else None
+    policy = generation.numerics()
+    if not narrow:
+        policy = dataclasses.replace(policy, forms='accurate')
 
-        assert_as_exact(jax.jit(with_gradients(ours)),
-                        jax.jit(with_gradients(functools.partial(document_by_document, hooks))),
-                        _substep_draw(hooks, length=LENGTH, forked=True),
-                        f"readout_stride={substeps} forked", seeds=FEWEST_SEEDS)
-        return
+    def arguments(operands):
+        if mode == 'forked':
+            return entering_documents(operands, by_firsts=False)
+        return dataclasses.replace(operands, starts=starts)
 
-    def run_mosaic(operands):
-        with generation.run_precision(accurate):
-            return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts),
-                            chunk_size=CHUNK)
+    def ours(operands):
+        with generation.run_precision(policy):
+            if narrow:
+                return chunk_on('mosaic_gpu', hooks, arguments(operands), chunk_size=CHUNK)
+            return recurrence_chunk.chunk(hooks, arguments(operands), chunk_size=CHUNK)
 
-    def run_ref(operands):
-        return token_by_token(hooks, dataclasses.replace(operands, starts=starts))
-    if mode == "normed_fwd":
-        def draw_fwd(seed: int):
-            return (_substep_draw(hooks, length=length)(seed)[0],)
+    def tokens(hooks, operands):
+        if mode == 'forked':
+            return document_by_document(hooks, operands)
+        return token_by_token(hooks, arguments(operands))
 
-        assert_as_exact(jax.jit(run_mosaic), jax.jit(run_ref), draw_fwd,
-                        f"readout_stride={substeps} normed_fwd", seeds=FEWEST_SEEDS)
-        return
+    def reference(operands):
+        if narrow:
+            port = functools.partial(chunk_on, 'fla', chunk_size=CHUNK)
+            if mode == 'forked':
+                return document_by_document(hooks, operands, run=port)
+            return port(hooks, arguments(operands))
+        return tokens(hooks, operands)
 
-    assert_as_exact(_differentiated(run_mosaic), _differentiated(run_ref),
-                    _substep_draw(hooks, length=length),
-                    f"readout_stride={substeps} {mode}", seeds=FEWEST_SEEDS)
+    transform = jax.jit if mode == 'normed_fwd' else _differentiated
+    sample = _substep_draw(hooks, length=length, bf16=narrow, forked=mode == 'forked')
+    drawing = (lambda seed: (sample(seed)[0],)) if mode == 'normed_fwd' else sample
+    truth = transform(functools.partial(tokens, exact)) if narrow else None
+    assert_as_exact(transform(ours), transform(reference), drawing, f'stride {substeps} {precision} {mode}',
+                    truth_fn=truth, seeds=FEWEST_SEEDS)
 
 
 @pytest.mark.parametrize("substeps", [2, 4])
@@ -152,11 +162,11 @@ def test_non_power_of_two_substeps_stays_exact():
     hooks = _hooks(3)
     accurate = dataclasses.replace(generation.numerics(), forms="accurate")
 
-    def run_mosaic(operands):
+    def selected(operands):
         with generation.run_precision(accurate):
-            return chunk_on("mosaic_gpu", hooks, operands, chunk_size=CHUNK)
+            return recurrence_chunk.chunk(hooks, operands, chunk_size=CHUNK)
 
-    assert_as_exact(_differentiated(run_mosaic),
+    assert_as_exact(_differentiated(selected),
                     _differentiated(functools.partial(token_by_token, hooks)),
                     _substep_draw(hooks, length=24),
                     "substeps=3 padded control", seeds=FEWEST_SEEDS)
