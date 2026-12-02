@@ -102,7 +102,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     ROUNDED,
     BackwardTiles,
     Tiles,
-    _block,
     _padded,
     _width,
     backward_bundle,
@@ -1672,10 +1671,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial, residuals,
              drop=None, *, interpret: bool, config: BackwardTiles, return_residuals: bool = False):
         finish = query_gradient if self.query_only else functools.partial(gradients, rounded=self.rounded)
-        result = self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
-                                     score_params, initial, residuals, drop,
-                                     interpret=interpret, config=config)
-        return result, None
+        cotangents = self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
+                                         score_params, initial, residuals, drop,
+                                         interpret=interpret, config=config)
+        return cotangents, None
 
     def _gradient_call[Result](self, finish: Callable[..., Result], query, key, value, dout, start, end,
                                query_ids, key_ids, score_params, initial, residuals, drop=None, *,
