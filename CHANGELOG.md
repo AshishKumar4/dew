@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Fusion discovery no longer builds discarded grouped products or reports their launches to callers;
+  analysis of a direct region reuses its shape trace.
 - Grouped GEMM epilogues see every logical output row, including zero-product rows past the last expert.
   A hook that reads other rows runs whole; proven local epilogues still run in the kernel.
 - A memory learned at test time a mini-batch at a time is its own chunked form,

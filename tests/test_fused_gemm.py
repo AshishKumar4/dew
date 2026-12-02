@@ -56,6 +56,35 @@ def test_probing_a_direct_region_does_not_build_or_publish_a_discarded_launch(tr
         assert result.epilogue is result.prologue is result.fused_seconds is result.unfused_seconds is None
 
 
+def test_a_mixed_regions_analysis_and_derivative_come_from_its_fused_program():
+    """A declaration and a direct weight gradient in one region: discovery must not become the
+    analysis or the executable. Its result has one priced epilogue; its VJP includes both products."""
+    from dew.nn.kernels import tuning
+
+    a, b, w = (jnp.asarray(np.random.default_rng(seed).integers(-2, 3, (128,128)), jnp.bfloat16)
+               for seed in (1,2,3))
+    def region(a,b,w):
+        direct = gemm.gemm_t(a,b,None,out_dtype=jnp.float32,interpret_on_cpu=True)
+        staged = fused_gemm.product(a,w,out_dtype=jnp.float32,interpret_on_cpu=True)
+        return direct, staged + jnp.float32(1)
+    def plain(a,b,w):
+        x, y, z = (v.astype(jnp.float32) for v in (a,b,w))
+        return x.T @ y, x @ z + 1
+    def differentiate(call):
+        value,pull = jax.vjp(call,a,b,w)
+        return value,pull(tuple(jnp.ones_like(x) for x in value))
+    with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
+        with generation.routes() as leaked, tuning.seen() as built:
+            finding = fused_gemm.analysis(region,a,b,w)
+        assert finding.epilogue is not None and finding.epilogue.kernel == 'fused', finding
+        assert finding.launch is not None and finding.refused is None, finding
+        assert finding.fused_seconds is not None and finding.unfused_seconds is not None, finding
+        assert not leaked and not built
+        got = differentiate(functools.partial(fused_gemm.fused,region))
+    for actual, expected in zip(jax.tree.leaves(got),jax.tree.leaves(differentiate(plain)),strict=True):
+        np.testing.assert_array_equal(actual,expected)
+
+
 def test_a_whole_depth_producer_derivative_is_not_spliced_into_a_partial_tile():
     """A pointwise primal can have a custom tangent whose depth cannot be tiled."""
     @jax.custom_jvp
