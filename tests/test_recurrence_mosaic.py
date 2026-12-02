@@ -68,7 +68,7 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import assembled, bundles, mosaic, product, report, resources, sass
+from dew.nn.kernels.templates import assembled, bundles, mosaic, product, report, resources, sass, verdicts
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -1757,9 +1757,9 @@ def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_ord
     """A recurrence launch traced as its call runs it and as a gradient's product (`report.pulled`), in either
     order in one process: each its own launch (`report.launch_digest`, its calls' caller), read back in its
     own mode (`report.traced`, which a program's refusal's verdict keys on, `_held`), the two verdict keys
-    apart (`_verdict_key`). One digest for both, the registry kept the first mode, and a training program's
-    refusal was stored as the forward's verdict, a later start meeting it again by a whole-program compile
-    (the evening audit's KPM-01)."""
+    apart (`verdicts.launch_key`). One digest for both, the registry kept the first mode, and a training
+    program's refusal was stored as the forward's verdict, a later start meeting it again by a whole-program
+    compile (the evening audit's KPM-01)."""
     name, dtype = 'kimi-linear-kda', jnp.bfloat16
     # A length of its own a parametrization: a launch identity neither order traced before.
     length = 256 if first else 512
@@ -1779,7 +1779,7 @@ def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_ord
     assert digests[False] != digests[True]
     launches = {reverse: report.traced(found) for reverse, found in digests.items()}
     assert {reverse: launch.reverse for reverse, launch in launches.items()} == {False: False, True: True}
-    keys = {report._verdict_key(launch.identity, launch.config, launch.reverse, launch.provenance,
+    keys = {verdicts.launch_key(launch.identity, launch.config, launch.reverse, launch.provenance,
                                 generation.gpu_target().generation) for launch in launches.values()}
     assert len(keys) == 2 or keys == {None}, keys
 
@@ -2160,7 +2160,7 @@ from kernel_compile import _device, lowered_for
 
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import assembled, report
+from dew.nn.kernels.templates import assembled, report, verdicts
 from dew.nn.kernels.templates.recurrence import template
 
 target = "sm90"
@@ -2189,11 +2189,11 @@ with report.refusals(), generation.assumed(facts), report.certifying(device):
     found = report._misses_of([dataclasses.replace(binary, spilled=8)])
     report._held(found, programs[1])
     (identity, _), _, refused = found[0]
-    where = report.verdict_target(device)
-    keys = [report._verdict_key(identity, rung, refused.reverse, refused.provenance, where) for rung in rungs]
-    verdicts = [tuning.stored_verdict(where, key) for key in keys]
-print(json.dumps({"stored": [v is not None for v in verdicts],
-                  "refused": [v is not None and any(b.refused for _, b in v.values()) for v in verdicts]}))
+    where = verdicts.verdict_target(device)
+    keys = [verdicts.launch_key(identity, rung, refused.reverse, refused.provenance, where) for rung in rungs]
+    held = [tuning.stored_verdict(where, key) for key in keys]
+print(json.dumps({"stored": [v is not None for v in held],
+                  "refused": [v is not None and any(b.refused for _, b in v.values()) for v in held]}))
 """
 """Two rungs of one launch's producer ladder lowered for a compile-only H100 with certification on, the
 second's program refusing a kernel whose name (its body's) the first rung's program shares (ptxas's measure

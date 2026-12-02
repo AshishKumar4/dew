@@ -18,7 +18,7 @@ import jax
 from dew import _cache, _code, _facts
 from dew.algebra import terms
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import report, verdicts
 
 _log = logging.getLogger(__name__)
 
@@ -67,7 +67,7 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
 
     try:
         # This is evaluated lazily by the store only when the installation is sealed.
-        return report._sealed_key(stated)
+        return verdicts.sealed_key(stated)
     except _Unstated as rejected:
         _log.debug("fusion price not keyed: %s", rejected)
         return None
