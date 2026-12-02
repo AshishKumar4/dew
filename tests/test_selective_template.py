@@ -259,7 +259,8 @@ def the_template_is_as_exact_as_its_reference(case: str, packed: bool, dtype=jnp
     device's plan), on par from float64 with its reference's (`held_to`: mamba_ssm's on a GPU, the portable
     scan's interpreted), over check 1's fewest draws."""
     shape = SHAPES[case]
-    planned = {} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident)}
+    planned = ({} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident),
+                                         "blocked": tiles.blocked})
     template = taken_scan(dtype, **planned)
 
     def draws(seed):
@@ -795,6 +796,14 @@ def test_a_forked_calls_training_step_compiles(target):
     assert [name for name in names if 'selective_scan' in name and 'backward' not in name], names
 
 
+def _blocked_plan():
+    from dew.nn.kernels import tuning
+
+    target = generation.gpu_target() if generation.backend() == 'gpu' else generation.interpreted_target()
+    tiles = selective.Tiles(selective.CHUNK, *selective.backward_plan(target), blocked=True)
+    return tuning.pinned({selective.Selective: tiles})
+
+
 def _routed_selective_case(operands, *, forked=None):
     """Build a routed `recurrence_chunk.selective_scan` VJP case for `compile_mosaic_kernels`."""
     from dew.nn.mixers import mamba
@@ -806,7 +815,8 @@ def _routed_selective_case(operands, *, forked=None):
         def scanned(*args):
             with generation.chosen(selective_scan="mosaic_gpu"):
                 if forked is None:
-                    return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
+                    with _blocked_plan():
+                        return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
                 return recurrence_chunk.selective_scan(*args, forked.firsts, portable=portable,
                                                        loads=forked.loads, stores=forked.stores,
                                                        held=forked.held)[0]
@@ -908,10 +918,10 @@ def test_a_configs_shared_memory_covers_its_backward_launchs():
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_spill_steps_the_kernel_that_spilled():
-    """`Selective.derived` past a compile's spill (`report.refuse`, a refusals scope): an unforked spill of
-    either `selective_scan_backward` or `selective_scan` (`blocked_forward`, row 7878) steps to the next
-    legal plan, under which its output and every input's gradient hold check 1; a forked `selective_scan`
-    spill (chunked rolled loop, whose registers no tile sets) leaves no config (rows 3851, 3861)."""
+    """`Selective.derived` past a compile's spill (`report.refuse`, a refusals scope): a backward kernel that
+    spilled gives the call another config, legal and not the one refused, under which its output and every
+    input's gradient are on par from float64 with the portable scan's (check 1); a forward kernel's spill,
+    whose registers no tile sets, leaves the call no config (rows 3851, 3861)."""
     bound = _bound(SHAPES["interpreted"][1])
     target = generation.gpu_target('sm90')
     with generation.assumed(target):
@@ -922,23 +932,9 @@ def test_a_spill_steps_the_kernel_that_spilled():
             stepped = selective.SELECTIVE.derived(bound, target)
         with report.refusals():
             report.refuse([(identity, derived, {'selective_scan'})])
-            fwd_stepped = selective.SELECTIVE.derived(bound, target)
+            assert selective.SELECTIVE.derived(bound, target) is None
         assert stepped is not None and stepped != derived
-        assert fwd_stepped == stepped
         assert selective.SELECTIVE.legal(bound, stepped, target)
-        forked = _forked("shared and chained")
-        forked_bound = selective.SELECTIVE.bind(
-            *(jax.ShapeDtypeStruct((2, 512, 256), jnp.bfloat16),) * 2,
-            jax.ShapeDtypeStruct((256, 16), jnp.float32),
-            *(jax.ShapeDtypeStruct((2, 512, 16), jnp.bfloat16),) * 2,
-            jax.ShapeDtypeStruct((256,), jnp.float32),
-            jax.ShapeDtypeStruct((2, 1, 256, 16), jnp.float32),
-            forked=forked, interpret=True)
-        forked_derived = selective.SELECTIVE.derived(forked_bound, target)
-        forked_id = report._identity(selective.SELECTIVE, forked_bound, generation.gpu_target())
-        with report.refusals():
-            report.refuse([(forked_id, forked_derived, {'selective_scan'})])
-            assert selective.SELECTIVE.derived(forked_bound, target) is None
     the_template_is_as_exact_as_its_reference("interpreted", packed=False, tiles=stepped)
 
 
@@ -998,13 +994,15 @@ def _planned_variants() -> list[selective.Tiles]:
         jax.ShapeDtypeStruct((channels,), jnp.float32))
     found = {}
     for tiles in selective.SELECTIVE.variants(selective.SELECTIVE.bind(*operands, interpret=True)):
-        planned = (selective.block_positions(length, tiles.positions), tiles.resident, tiles.chunk)
+        planned = (selective.block_positions(length, tiles.positions), tiles.resident,
+                   tiles.chunk, tiles.blocked)
         found.setdefault(planned, tiles)
     return list(found.values())
 
 
-PLANNED_VARIANTS = (selective.Tiles(32, 8, 3), selective.Tiles(32, 1, 7), selective.Tiles(32, 2, 6),
-                    selective.Tiles(32, 4, 4), selective.Tiles(32, 16, 2))
+PLANNED_VARIANTS = (selective.Tiles(128, 8, 3), selective.Tiles(128, 1, 7), selective.Tiles(128, 2, 6),
+                    selective.Tiles(128, 4, 4), selective.Tiles(128, 16, 2), selective.Tiles(64, 8, 3),
+                    selective.Tiles(128, 8, 3, blocked=True))
 """The every-variant test's check-1 sites (below), one a config the tuner may pick that the scan runs apart,
 `test_kernel_matrix.py`'s 13 s collection) and a TPU host's raised, its device no multiprocessor (rows 12453,
 12461, 12467). `test_every_variant_the_tuner_derives_is_a_gated_site` holds every derived one among them."""
@@ -1121,7 +1119,6 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
     target = generation.gpu_target('sm90')
     with generation.assumed(target):
         chunk = selective.SELECTIVE.derived(selective.SELECTIVE.bind(*operands), target).chunk
-    assert chunk == selective.CHUNK
     with _dumped(str(tmp_path)):
         lowered = lowered_for(lambda *given: selective.SELECTIVE(*given)[0], operands, 'sm90')
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == 'mosaic_gpu']
@@ -1129,11 +1126,11 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
     (estimate,) = [found for name, found in estimates.items() if name.startswith('selective_scan__')
                    or name == 'selective_scan']
     dtypes = (jnp.bfloat16,) * 2
-    scope = selective.forward_scope(mosaic_sm90.WGMMA, chunk, states, dtypes)
+    scope = selective.forward_scope(mosaic_sm90.WGMMA, chunk, states, dtypes, packed)
     counted = resources.scratch_bytes(mosaic_sm90.WGMMA, scope)
     assert counted == int(SHARED.search(estimate).group(1)), (counted, estimate)
     ampere = bundles.of('sm80', jnp.bfloat16)
-    assert resources.shared_bytes(ampere, selective.forward_scope(ampere, chunk, states, dtypes)) > 0
+    assert resources.shared_bytes(ampere, selective.forward_scope(ampere, chunk, states, dtypes, packed)) > 0
 
 
 @COMPILES_ON_CPU
@@ -1172,7 +1169,7 @@ def test_unforked_blocked_forward_compiles_spill_free(target, dtype):
 
 def _routed_selective(*operands):
     """Public `recurrence_chunk.selective_scan` route choosing `mosaic_gpu`."""
-    with generation.chosen(selective_scan="mosaic_gpu"):
+    with generation.chosen(selective_scan="mosaic_gpu"), _blocked_plan():
         return recurrence_chunk.selective_scan(*operands, None, portable=portable)
 
 
@@ -1328,7 +1325,8 @@ def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
     assert np.isfinite(float(np.asarray(grads[4])[0, -1, 0])) and float(np.asarray(grads[4])[0, -1, 0]) > 0.0
 
     def direct_chunk48(x_, dt_, a_, b_, c_, d_, h0_):
-        return selective.selective_scan(x_, dt_, a_, b_, c_, d_, h0_, family=family, chunk=48, interpret=True)
+        return selective.selective_scan(x_, dt_, a_, b_, c_, d_, h0_, family=family, chunk=48,
+                                        interpret=True, blocked=True)
 
     def draw(seed: int):
         rng = np.random.default_rng([7878, seed])
