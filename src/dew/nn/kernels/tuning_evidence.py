@@ -138,6 +138,14 @@ def replay(digest: str):
     return None if recipes is None else recipes.graphs.get(digest)
 
 
+def bound_replays(admission: Admission | None):
+    """Bind runnable candidates on the owner thread; compiler workers inherit no graph registry."""
+    if admission is None:
+        return {}
+    return {config: jax_core.jaxpr_as_fun(graph) for config, digest in admission.programs.items()
+            if (graph := replay(digest)) is not None}
+
+
 def candidate(op, bucket, config):
     configured = op.replace(config=config)
     specs, fill = programs.holes((bucket.args, bucket.kwargs), lambda x: isinstance(x, jax.ShapeDtypeStruct))

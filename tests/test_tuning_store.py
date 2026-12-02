@@ -260,8 +260,6 @@ def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_til
 
 
 def test_a_nested_record_keeps_only_evidence_but_its_measuring_run_can_replay():
-    from jax.extend import core as jcore
-
     from dew.algebra import fusion
     from dew.nn.kernels import tuning_evidence
     from dew.nn.kernels.templates import attention_mosaic
@@ -287,11 +285,10 @@ def test_a_nested_record_keeps_only_evidence_but_its_measuring_run_can_replay():
             record.replay()
         call = next(c for c in found if isinstance(c.op, attention_mosaic.MosaicForward) and not c.op.scaled)
         digest = call.admission.programs[call.config]
-        graphs = {config: tuning_evidence.replay(digest)
-                  for config, digest in call.admission.programs.items()}
+        replays = tuning_evidence.bound_replays(call.admission)
         with jax.threefry_partitionable(new_val=False):
             def executed(config):
-                return jax.jit(jcore.jaxpr_as_fun(graphs[config]))(q, k, v, spans.start, spans.end, gate)[0]
+                return jax.jit(replays[config])(q, k, v, spans.start, spans.end, gate)[0]
             compiled = tuning._candidate_compiles(call.op, call.keyed, [call], executed)
             value = compiled[call.config].result()
         np.testing.assert_array_equal(np.asarray(value), np.full(q.shape, 0.5))

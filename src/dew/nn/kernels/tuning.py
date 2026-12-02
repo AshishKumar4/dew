@@ -1452,8 +1452,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     arrays, fill = materialized(op, ba)
     flush = eviction()
     admission = calls[0].admission if calls else None
-    graphs = ({} if admission is None else
-              {config: tuning_evidence.replay(digest) for config, digest in admission.programs.items()})
+    replays = tuning_evidence.bound_replays(admission)
 
     def compiled(config):
         configured = op.replace(config=config)
@@ -1468,10 +1467,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         # none of).
         timed = report.reversed_run(run) if op.pulled else run
         if admission is not None:
-            graph = graphs[config]
-            if graph is None:
-                raise RuntimeError("a candidate measurement needs its captured program")
-            timed = jax_core.jaxpr_as_fun(graph)
+            timed = replays[config]
 
         def launched(arrays):
             return timed(*arrays)
