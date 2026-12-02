@@ -61,8 +61,9 @@ def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(route, operan
     want, grad = jax.vjp(reference, x, weights, factor)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul=route):
         out, back = jax.vjp(routed, x, weights, factor)
+        gradients = back(cot)
     np.testing.assert_array_equal(out, want)
-    for o, w in zip(back(cot), grad(cot), strict=True):
+    for o, w in zip(gradients, grad(cot), strict=True):
         np.testing.assert_array_equal(o, w)
 
 
