@@ -128,18 +128,11 @@ def grouped_table(group_sizes: jax.Array, m: int, row_tile: int, first: jax.Arra
                   unit: int = TMA_ROWS) -> jax.Array:
     """A grouped call's tile table (`TileGroup`'s columns, int32 `[cdiv(m, row_tile) + groups, 5]`) over its
     `m` padded rows at `row_tile`-row tiles. A group's tiles start at its first row (rounded down to the
-    `unit` rows its family's copies start at, `row_unit`), whole tiles after it, as CUTLASS's grouped GEMM
-    tiles each group: a group of up to a tile's rows reads its matrix once, where tiles on the product's own
-    projection's). When every row lies in one tile, each group's slot is fixed: the start and end
-    come from a single running sum of the sizes (`_one_tile`). Otherwise its tiles are packed in
-    group order, the slots starting at a prefix sum of the tiles before it (`_packed`). Upstream's
-    `GroupInfo.create` walked every group's length in every
-    tiles before it, three (`_packed`). Upstream's `GroupInfo.create` walked every group's length in every
-    tile, unrolled: at 129 groups (Qwen3's 128 experts and the unrouted rows) two thirds of a down
-    projection's instructions, and its global loads a third of its stalls (NCU-full); XLA's table with an
-    argmax, gathers and a stack took six kernels a call (row 14177: a third of an MoE decode layer's
-    launches). The rows past the routed ones, a last group of the packed table's, whose tiles walk nothing
-    (`GroupInfo`'s group is the call's own)."""
+    `unit` rows its family's copies start at, `row_unit`), whole tiles after it, so that a group fitting
+    one tile reads its matrix once. When every routed row fits one tile, each group's slot is fixed:
+    its bounds come from a single running sum of the sizes (`_one_tile`). Otherwise the tiles are
+    packed in group order, the slots starting at a prefix sum of the tiles before them (`_packed`).
+    The last group's interval covers any remaining rows to `m`: these tiles multiply nothing."""
     sizes = group_sizes.astype(jnp.int32)
     matrix = jnp.int32(0) if first is None else jnp.asarray(first, jnp.int32)
     if m <= row_tile and sizes.shape[0]:
