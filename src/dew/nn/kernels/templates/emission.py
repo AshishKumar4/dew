@@ -1122,6 +1122,9 @@ class _Counting:
             return self.expansion(*expanded, values, given)
         elif primitive in _CONTROLS:
             self.add(self.controlled(equation))
+        elif primitive is gpu.load_p and (read := transfer_work.fragments_read(
+                equation, self.scope.get(equation.outvars[0]))):
+            self.add(Work(shared_bytes=read))
         elif primitive not in _FREE:
             raise Unpriced(f"no rule prices {primitive} in a kernel's body")
         # An access of the launch's buffers (each of its own operations above, a region's run within it): a
