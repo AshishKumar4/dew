@@ -30,7 +30,8 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import typing
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, ClassVar
 
 import jax
@@ -58,12 +59,10 @@ from .grouped_launch import INTERPRETED, _GroupedLaunch
 from .grouped_triton import Gmm, Tgmm, _gradient_sides, _product_sides
 from .templates import base, copies
 from .templates.gemm import tiling
-from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, hook_forms
+from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue
 from .templates.product import Product, eight
 
 if TYPE_CHECKING:
-    import tokamax
-
     from .templates import mosaic, resources
     from .templates.gemm import allocations, pricing
 
@@ -1987,6 +1986,7 @@ class GroupedCase:
         if bound is None:
             return True
         op, ba = bound
+        op = typing.cast(_GroupedLaunch, op)  # a grouped call's every launch
         if not op.tiled_hooks(ba):
             return False
         from .templates.gemm.locality import dense_needs
@@ -2318,7 +2318,7 @@ def _pinned_epilogue(implementation, arguments, options, pin):
         return implementation(*arguments, **options)
 
 
-def _output_launch(call, route, arguments, options):
+def _output_launch(call, route, arguments, options) -> tuple[generation.Route, Callable | object]:
     """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
     Use the chosen binding's prepared epilogue. All prologue arguments and route previews are intact."""
     from .templates.gemm.locality import epilogue_restriction
@@ -2394,66 +2394,6 @@ def weighed() -> Iterator[list[tuple[base.Call, str]]]:
         yield found
     finally:
         _WEIGHED.reset(token)
-
-
-def resident(hooked: Sequence[tuple[base.Call, str]],
-             unhooked: Callable[[], Sequence[tuple[base.Call, str]]]) -> bool:
-    """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
-    them, each the last call `weighed` collected, `unhooked`'s weighed only where `hooked`'s is a Mosaic
-    launch (kernel-templates §4: a neighbour joins the kernel where the kernel with it still holds its
-    residency and stays spill-free; KERNEL-TEMPLATES-13, row 9032): the programs a multiprocessor of the
-    tile it derives (`Template.derived`, its plan's: the residency `mosaic.Family.kernel` launches at, its
-    registers within the family's budget) at least those of the tile it derives for the product unhooked,
-    whatever launch that call selects. A hooked launch that derives no tile holds none; any other launch,
-    or no product unhooked, is not judged. On an A100 an epilogue reading four float32 arrays of the
-    product's shape derived 64 x 64 at one program a multiprocessor, where the product alone takes two
-    (FS-HOOKED-RES)."""
-    launched = _mosaic_launch(hooked)
-    if launched is None:
-        return True
-    kernel, template, ba = launched
-    target = generation.gpu_target()
-    config = template.derived(ba, target)
-    if config is None:
-        return False
-    bare = unhooked()
-    if not bare:
-        return True
-    plain_template, plain_ba = bare[-1][0].bound[kernel]
-    plain = plain_template.derived(plain_ba, target)
-    return plain is None or config.programs >= plain.programs
-
-
-def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
-    """The special functions' forms the last launch `weighed` collected compiles its hooks' in, where it is a
-    Mosaic template's at a tile it derives: its family's (`hook_forms`); None for any other launch, or
-    none (one MUFU an element, `emission.operation_work`)."""
-    from .templates.gemm import pricing
-
-    launched = _mosaic_launch(hooked)
-    if launched is None:
-        return None
-    _, template, ba = launched
-    target = generation.gpu_target()
-    config = template.derived(ba, target)
-    if config is None:
-        return None
-    return hook_forms(pricing.family_of(config, ba.arguments['tokens'].dtype, target))
-
-
-def _mosaic_launch(hooked: Sequence[tuple[base.Call, str]]
-                   ) -> tuple[str, _Mosaic, tokamax.BoundArguments] | None:
-    """The last launch `weighed` collected where it is a Mosaic template's (`_Mosaic`): its kernel's name, its
-    template and its call's bindings; None for any other launch, or none."""
-    if not hooked:
-        return None
-    call, kernel = hooked[-1]
-    if kernel not in call.bound:
-        return None
-    template, ba = call.bound[kernel]
-    if not isinstance(template, _Mosaic):
-        return None
-    return kernel, template, ba
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),
