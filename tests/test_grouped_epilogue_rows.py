@@ -11,12 +11,12 @@ from dew.nn.kernels.templates.hooks import Hook, Side
 
 @pytest.mark.parametrize("route", ["mosaic", "triton"])
 @pytest.mark.parametrize(
-    "operand", ["accumulator", "expanded group side", "shared side", "unrouted tail"]
+    "operand", ["accumulator", "expanded group side", "shared side", "unrouted tail", "tail reads first"]
 )
 def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(route, operand):
     # Group 1 starts within the first row tile; the 73rd row is outside both groups, not padding in
     # a compiler tile. Its product is zero but the epilogue and its side's derivative still exist.
-    m = 73 if operand == "unrouted tail" else 72
+    m = 73 if operand in ("unrouted tail", "tail reads first") else 72
     x = (1 + jnp.arange(m)[:, None] % 3 + jnp.arange(64)[None, :] % 3).astype(jnp.bfloat16)
     weights = jnp.stack([jnp.eye(64, dtype=x.dtype), 2 * jnp.eye(64, dtype=x.dtype)])
     sizes = jnp.array([7, 65], jnp.int32)
@@ -30,6 +30,8 @@ def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(route, operan
             return v * s[:1]
         if operand == "shared side":
             return v + v[-1:] * s
+        if operand == "tail reads first":
+            return v + v[:1] * s
         return v + s
 
     axes = ("groups", "columns") if operand == "expanded group side" else ("columns",)
@@ -126,3 +128,19 @@ def test_a_float32_parts_product_checks_only_its_final_user_epilogue():
     with generation.assumed('sm90'),generation.chosen(grouped_matmul='mosaic'):
         y = jax.jit(run)(x,w)
     np.testing.assert_array_equal(y,x+x[:1])
+
+
+def test_a_nonlocal_output_does_not_hide_a_rejected_grouped_launch_pin():
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm.tiling import Tiles
+
+    x = jnp.ones((128, 128), jnp.bfloat16)
+    matrix = jnp.ones((2, 128, 128), x.dtype)
+    forbidden = Tiles(64, 128, 64, 3, 8, warpgroups=1, splits=2, family='wgmma')
+    def run(x, matrix):
+        return gemm.gemm(x, matrix, jnp.array([64, 64]), epilogue=Hook(lambda a:a+a[:1]),
+                         out_dtype=jnp.float32, interpret_on_cpu=True)
+    with (generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'),
+          tuning.pinned({grouped_matmul.MosaicGmm: forbidden}), pytest.raises(tuning.Unpinnable)):
+        jax.jit(run)(x, matrix)
+
