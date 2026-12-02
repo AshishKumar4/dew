@@ -1048,7 +1048,8 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
         walked = (varying_like(jnp.moveaxis(state.astype(work), 1, 2), *varying),
                   *(_headed_tokens(x, fill, heads, config.chunk) for x, fill in zip(tokens, (-1, 0, 0),
                                                                                   strict=True)),
-                  *adds, *(() if forked.entry is None else _headed_entry(forked.entry, heads, work, *varying)),
+                  *adds,
+                  *(() if forked.entry is None else _headed_entry(forked.entry, heads, work, *varying)),
                   *(() if forked.turning is None else
                     (varying_like(jnp.moveaxis(part, 2, 1).astype(work), *varying)
                      for part in forked.turning)))
