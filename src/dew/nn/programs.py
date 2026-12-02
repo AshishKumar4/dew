@@ -13,7 +13,7 @@ import enum
 import functools
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import ModuleType
-from typing import NamedTuple, TypeGuard
+from typing import TYPE_CHECKING, NamedTuple, TypeGuard
 
 import jax
 import jax.extend.core as jcore
@@ -35,8 +35,13 @@ from jax._src.pallas.mpmd import mpmd_map_p
 from jax.core import ShapedArray, Tracer
 from jax.experimental.pallas import pallas_call_p
 from jax.extend.backend import backends
+from jax.extend.mlir import ir
+from jax.extend.mlir.dialects import stablehlo
 
 from dew._devices import _lowering_target
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.generation import GpuTarget
 
 
 def holes[Tree, Leaf](tree: Tree, selected: Callable[[Leaf], bool] | Sequence[bool],
@@ -402,7 +407,7 @@ def _format(side) -> tuple[int, float]:
     if isinstance(side, ir.FloatTF32Type):
         return 11, float(np.ldexp(2 - 2.0 ** -10, jnp.finfo(jnp.float32).maxexp - 1))
     # In the type's own context: a compile's checks read a program's dots outside any of theirs
-    # (`report.triton_wrong`, a GPU target's compile).
+    # (`triton_wrong`, a GPU target's compile).
     with side.context:
         for dtype in map(np.dtype, dtypes._float_types):
             if mlir.dtype_to_ir_type(dtype) == side:
@@ -1066,3 +1071,59 @@ def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> l
         outputs = made if equation.primitive.multiple_results else [made]
         values.update(zip(equation.outvars, outputs, strict=True))
     return [read(atom) for atom in jaxpr.outvars]
+
+
+def any_op(lowered: jax.stages.Lowered, holds: Callable[[ir.Operation], bool]) -> bool:
+    """Whether an operation of `lowered`'s StableHLO `holds`, its walk stopped at the first."""
+    found = False
+
+    def visit(op: ir.Operation) -> ir.WalkResult:
+        nonlocal found
+        found = holds(op)
+        return ir.WalkResult.INTERRUPT if found else ir.WalkResult.ADVANCE
+
+    module = lowered.compiler_ir("stablehlo")
+    assert module is not None, "a lowered program states its StableHLO module"
+    module.operation.walk(visit)
+    return found
+
+
+def triton_wrong(lowered: jax.stages.Lowered, target: GpuTarget) -> bool:
+    """Whether XLA's Triton GEMM computes one of `lowered`'s own dots (a kernel's products are its custom
+    call's) wrong on `target`, as the program states each dot, whatever stated it:
+    a product of an int8 operand, which it computes as two or four times the product (openxla/xla#51016)
+    on every GPU measured (`GpuTarget.int8_triton_gemm`); with CUDA 13 cuBLAS refuses some int8 shapes
+    (on an A100 a contraction of 16 or 48), and then the program does not compile rather than compute
+    wrong;
+    or fp32 operands at IEEE fp32 products (a precision of `HIGHEST` on either operand, XLA's GPU taking the
+    higher of a pair, or an algorithm of fp32 operands one product a term, the F32_F32_F32 preset), which it
+    sums farther from float64 than cuBLAS, whose sum a float32 reference is
+    (`dew.nn.precision.FP32_PRODUCTS`), as JAX lowers each dot at the precision it resolved: the run's
+    default, a model's, an operation's own."""
+    from dew.nn.precision import FP32_PRODUCTS, declares_fp32_products
+
+    def wrong(op: ir.Operation) -> bool:
+        if op.name != "stablehlo.dot_general":
+            return False
+        types = [ir.RankedTensorType(operand.type).element_type for operand in list(op.operands)[:2]]
+        if any(isinstance(each, ir.IntegerType) and ir.IntegerType(each).width == 8 for each in types):
+            return not target.int8_triton_gemm
+        if not all(isinstance(each, ir.F32Type) for each in types):
+            return False
+        attributes = op.attributes
+        if "precision_config" in attributes:
+            # Each operand's precision as JAX's enum names it, the pair read as a run's precision is.
+            lhs, rhs = (jax.lax.Precision[stablehlo.PrecisionAttr(each).value]
+                        for each in ir.ArrayAttr(attributes["precision_config"]))
+            if declares_fp32_products((lhs, rhs)):
+                return True
+        if "algorithm" in attributes:
+            # The names that are a preset's, the ones stating an algorithm to compare ('HIGHEST' names a
+            # `Precision`, which JAX's conversion reads by no such name).
+            stated = algorithm_arithmetic(stablehlo.DotAlgorithm(attributes["algorithm"]))
+            presets = jax.lax.DotAlgorithmPreset.__members__
+            return any(stated == dot_arithmetic(presets[name], jnp.float32, jnp.float32)
+                       for name in FP32_PRODUCTS if name in presets)
+        return False
+
+    return any_op(lowered, wrong)
