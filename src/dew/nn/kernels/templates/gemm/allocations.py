@@ -84,7 +84,7 @@ class Allocations:
 
     def scope(self, family: mosaic.Family, tiles: "Tiles", steps: int | None = None,
               rewritten: bool = False, *, reduces: bool = False,
-              reducing_warpgroups: int = 0) -> resources.Scope:
+              reducing_warpgroups: int = 0, epilogue_scratch: int = 0) -> resources.Scope:
         """Its allocations by lifetime (`resources.shared_bytes`): its streams where its family places them
         (`mosaic.Family.lifetimes`, in no more slots than a walk's `steps` where they are known), and each
         output staged as its family stages it (`mosaic.Family.output_staging`, the allocations `persist`
@@ -107,12 +107,17 @@ class Allocations:
                                       self.accumulators if self.carried else (),
                                       summed=(*(self.outputs if self.summed else ()), *stepped),
                                       held=() if self.carried else self.accumulators)
+        finish = (jax.ShapeDtypeStruct((epilogue_scratch,), jnp.uint8),) if epilogue_scratch else ()
         if walks:
+            # CpAsync.persist finishes after its walk: one consumer scopes each store after the hook;
+            # multiple consumers enter one collective output scope before running the hook.
+            if finish:
+                walks = (*walks, (*staging, *finish) if consumers > 1 else finish)
             return resources.Scope(program=(*held, self.staged, persisted, values), walks=walks,
                                    after=tuple((buffer.shape, buffer.dtype) for buffer in staging),
                                    addresses=addresses, reduces=reduces,
                                    reducing_warpgroups=reducing_warpgroups)
-        return resources.Scope(program=(*held, self.staged, persisted, staging, values),
+        return resources.Scope(program=(*held, self.staged, persisted, staging, values, *finish),
                                addresses=addresses, reduces=reduces,
                                reducing_warpgroups=reducing_warpgroups)
 

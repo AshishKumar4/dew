@@ -1744,7 +1744,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     output (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient, `_input_cotangents`); `selected`,
     the route a caller's selection of the call found (`_one_launch`'s), run and reported as it is
     (`grouped_matmul.launched`'s)."""
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -1817,8 +1817,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                          scatter, joined, beside, chained, direct_bf16=False)
     from .templates.gemm import batched
 
+    scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm(
-        lambda *a: xla_products.dispatched(kernel, portable, interpret_on_cpu, *a),
+        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
         lambda lf, ri, s, pa, px, ea, ex, *, dense: _gemm(
             lf, ri, s, prologue, pa, px, epilogue, ea, ex, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
