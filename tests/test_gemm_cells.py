@@ -197,6 +197,38 @@ def test_a_balanced_tails_partials_are_budgeted_by_the_output_it_stores(out_dtyp
         assert bool(tgmm.balanced(ba, tile, target)) == admitted
 
 
+def test_two_accumulators_do_not_let_an_output_store_precede_its_products():
+    """A short, wide dense projection is store-bound. Its first tile has to complete before the
+    epilogue can use the output bandwidth. An early, even empty group of a routed weight gradient
+    does not have the dense call's fill dependency, despite the same estimated steps per tile."""
+    from dew.nn.kernels.templates.gemm import tiling
+
+    target = generation.gpu_target("sm100")
+    paired = tiling.Tiles(128, 128, 64, 6, 8, warpgroups=1, cluster=2, family="tcgen05.pair")
+    single = tiling.Tiles(128, 128, 64, 3, 8, warpgroups=1, family="tcgen05")
+    spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    op = grouped_matmul.MosaicTgmm()
+    with generation.assumed(target):
+        def priced(tile, rows, width, groups, *, dense):
+            args = (spec((rows, width)), spec((rows, 4096)), jax.ShapeDtypeStruct((groups,), jnp.int32))
+            bound = op.bind(*args, out_dtype="float32", interpret=False, dense=dense)
+            assert op.legal(bound, tile, target)
+            return op._priced(bound, tile, target)
+
+        dense = priced(paired, 256, 4096, 1, dense=True)
+        routed = priced(single, 512, 2048, 2, dense=False)
+    # Equal-sized outputs and four estimated MMA steps. Only the dense case must run all four
+    # before any store. Neither one pays for a whole extra wave of product or operand traffic.
+    assert dense is not None and routed is not None
+    assert dense.steps == routed.steps == 4
+    first_and_stores = (dense.steps + dense.stored) * dense.step_seconds
+    assert dense.seconds(1) == first_and_stores
+    # The memory-bound routed walk retains its operand+epilogue price without a mean-depth fill.
+    programs = routed.busiest(1) // routed.steps
+    reads = programs * (routed.operand_bytes / routed.output) * routed.multiprocessors / routed.bandwidth
+    assert routed.seconds(1) == (reads / routed.step_seconds + routed.stored) * routed.step_seconds
+
+
 def test_a_two_turn_walk_stores_its_tiles_under_the_next_tiles_products():
     """A B200's tcgen05 walk, whose tiles take two accumulator turns (`Tcgen05Rings.turns`: a tile's epilogue
     stores it while the next tile's products fill the other turn), priced against the same walk at one turn
@@ -215,7 +247,8 @@ def test_a_two_turn_walk_stores_its_tiles_under_the_next_tiles_products():
         family = pricing.family_of(tiles, jnp.bfloat16, b200)
         walk = pricing.gmm_walk(tiles, family, rows=extent, called=extent, width=extent, depth=rows,
                                 groups=None).priced(
-            operand_bytes=rows * extent * 4, held=extent, width=extent, stored=stored, itemsizes=(2, 2),
+            operand_bytes=rows * extent * 4, held=extent, width=extent, stored=stored,
+            uniform_depth=True, itemsizes=(2, 2),
             multiprocessors=b200.multiprocessors,
             step_seconds=pricing.step_seconds(tiles, b200, (2, 2), issued=jnp.bfloat16),
             bandwidth=b200.memory_rate, launch_seconds=b200.launch_seconds, target=b200)
