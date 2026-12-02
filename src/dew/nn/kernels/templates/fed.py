@@ -78,6 +78,8 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
     takes_pingpong = False  # its first consumer issues every ring's loads, its partner's tiles' too
     cluster = 1
     stages_over_rings = True  # its rings the program's, its consumers their only readers
+    # A walk reading no step ahead (`walk`), whatever its issuer issues ahead (`Issuer.issues_ahead`).
+    issues_ahead = False
     feeds_itself = True
     gathers_rows = True  # the loading consumer, a whole warpgroup, gathers a step's rows (`gathered.Ring`)
     walks_streamed = True  # every consumer walks each streamed step over its own feed (`walk_own`)

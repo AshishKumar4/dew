@@ -1085,9 +1085,11 @@ def _scored(program: _Program, spec: algebra.Forward, q, index, slots, first, sp
     if product is not None:
         s = product()
     elif program.ahead:
-        # The product it issues ahead, the logits (`declared`).
+        # The product it issues ahead, the logits (`declared`): no group of the step before in flight as it
+        # reads them (`pending`), its walk's step-end wait retiring them all (`RingFamily._walked`); 1, the
+        # step's weighted values, once a ring gives its values' slot back a step late.
         s = family.scored(next(product for product in program.products if product.ahead), q, index, slots,
-                          shape)
+                          shape, pending=0)
     elif program.parts > 1:
         # An fp32 call's logits its parts' products (`product.terms`), smallest first, into one fresh
         # accumulator in place (`Family.issued`: a term's own accumulator read before the next serializes
@@ -1371,8 +1373,9 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
         def walked(streams, lo, hi, counted):
             if not training:
                 run = whole_run if (segmented and not program.ahead and certified is None) else None
+                ahead = (program.tiles.block_q, program.tiles.block_k) if program.ahead else None
                 return inference(_walk_of(family, streams, lo, hi, counted, interpret=interpret,
-                                          products=program.products,
+                                          products=program.products, ahead=ahead,
                                           segment=lambda step, lo, hi: program.segmented(step, run, lo, hi)))
             assert anchors is not None
             known = algebra.Argmax(family.rows_of(anchors[0].at[state_rows]),
@@ -1698,15 +1701,21 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
 
 
 def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool,
-             products: Sequence[mosaic.Product] = (), segment: Callable | None = None) -> Callable:
+             products: Sequence[mosaic.Product] = (), segment: Callable | None = None,
+             ahead: tuple[int, int] | None = None) -> Callable:
     """A consumer's walk of its key tiles `lo` to `hi` over its program's `streams` from the program's
     `counted`-th step (`Family.walk`, which places its declared `products`), as `walk(step, start, shapes,
     initial=)` takes it. Where `segment` is given (`_Program.segmented`), delegates masked/unmasked segment
-    construction to it (row 10790)."""
+    construction to it (row 10790). A walk issuing its logits `ahead` (their tile's shape) runs within its
+    issuer's accumulators of them (`Issuer.ahead_scoped`: a register family's two, FlashAttention 3's)."""
     def walk(step, start, shapes, initial=None):
         segments = ((step, lo, hi),) if segment is None else segment(step, lo, hi)
-        return family.walk(streams, segments, start, shapes, interpret, first=counted,
-                           initial=initial, products=products)
+
+        def walked():
+            return family.walk(streams, segments, start, shapes, interpret, first=counted,
+                               initial=initial, products=products)
+
+        return walked() if ahead is None else family.ahead_scoped(ahead, walked)
 
     return walk
 

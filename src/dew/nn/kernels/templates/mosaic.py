@@ -1079,17 +1079,28 @@ class Issuer[Accumulator](abc.ABC):
         return False
 
     issues_ahead: bool = False
-    """Whether a role issues a product into memory of the issuer's own a step before it reads it
-    (`issued_ahead`, `taken`): tcgen05's chunks, its accumulators tensor memory, where a walk's next
-    logits run while its softmax does (row 5368)."""
+    """Whether a role issues a product into an accumulator of its own a step before it reads it
+    (`issued_ahead`, `taken`), the walk's next logits running while its softmax does: tcgen05's chunks, its
+    accumulators tensor memory (row 5368); wgmma's, two register accumulators across the walk
+    (FlashAttention 3's intra-warpgroup overlap, `ahead_scoped`)."""
+
+    def ahead_scoped[T](self, shape: tuple[int, int], walk: Callable[[], T]) -> T:
+        """`walk()`, the role's two accumulators of `shape` for its products `issued_ahead` scoped across it:
+        none here where the program's product scratch holds them (tcgen05's, `product_scratch`'s `ahead`)."""
+        del shape
+        return walk()
 
     def issued_ahead(self, lhs, rhs, shape: tuple[int, int], buffer) -> None:
         """`lhs @ rhs` of `shape` issued into the building role's accumulator `buffer` (0 or 1, traced) of
-        the products it reads a step later (`product_scratch`'s `ahead`), not awaited (`taken`)."""
+        the products it reads a step later (`product_scratch`'s `ahead`, `ahead_scoped`), not awaited
+        (`taken`)."""
         raise NotImplementedError(f"{self.name} issues no product ahead of its read")
 
-    def taken(self, shape: tuple[int, int], buffer) -> jax.Array:
-        """The product of `shape` `issued_ahead` into accumulator `buffer`, awaited, its value."""
+    def taken(self, shape: tuple[int, int], buffer, *, pending: int, first) -> jax.Array:
+        """The product of `shape` `issued_ahead` into accumulator `buffer`, awaited, its value: an issuer
+        awaiting its products by their count in flight (wgmma's groups, retired in order) leaves `pending`
+        of the groups committed after it in flight, none where `first` (its walk's first step issued it, no
+        group after it)."""
         raise NotImplementedError(f"{self.name} issues no product ahead of its read")
 
     places_on_role: bool = False
@@ -1107,20 +1118,22 @@ class Issuer[Accumulator](abc.ABC):
     `in_place`, its outputs' rows written where a flag keeps them); else the rewalk runs on the device's
     register family (`Tiles.relaunch_family`)."""
 
-    def scored(self, declared: Product, lhs, index, slots, shape: tuple[int, int]) -> jax.Array:
+    def scored(self, declared: Product, lhs, index, slots, shape: tuple[int, int], *, pending: int
+               ) -> jax.Array:
         """Step `index`'s value of the fresh product `declared` (`left @ right`, issued `ahead`: the logits)
         of `shape`, its left `lhs`: issued into one of the consumer's two accumulators by the step before it,
-        or by itself where it is its range's first (`Slots.opened`), awaited and read; then the next step's
-        issued into the other (`Slots.following`), which runs under this one's softmax (`issued_ahead`,
-        `taken`, tcgen05's chunks). A family placing its products on a role reads the result its issuer
-        signals (`places_on_role`)."""
+        or by itself where it is its range's first (`Slots.opened`), awaited and read, `pending` of the
+        products the step before committed after it left in flight (`taken`); then the next step's issued
+        into the other (`Slots.following`), which runs under this one's softmax (`issued_ahead`, tcgen05's
+        chunks, wgmma's). A family placing its products on a role reads the result its issuer signals
+        (`places_on_role`)."""
         buffer = lax.rem(index, 2)
 
         def issue(right, at) -> None:
             self.issued_ahead(lhs, right.transpose((1, 0)) if declared.transposed else right, shape, at)
 
         pl.when(slots.first)(lambda: issue(slots.opened(declared.right), buffer))
-        value = self.taken(shape, buffer)
+        value = self.taken(shape, buffer, pending=pending, first=slots.first)
         pl.when(slots.more)(lambda: issue(slots.following(declared.right), 1 - buffer))
         return value
 
