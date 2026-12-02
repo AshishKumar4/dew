@@ -15,30 +15,19 @@ from collections.abc import Hashable
 
 from egglog import BaseExpr, EGraph, String, Vec, expr_parts, get_callable_args, get_callable_fn, i64
 
+from dew.algebra import terms
 from dew.algebra.terms import Term
 
-_TERM_CONSTRUCTORS = frozenset(
-    getattr(Term, name)
-    for name in (
-        "leaf",
-        "literal",
-        "bundle",
-        "binary",
-        "compare",
-        "unary",
-        "select",
-        "clamp",
-        "convert",
-        "shaped",
-        "reduce",
-        "dot",
-        "state",
-        "held",
-        "stepped",
-        "merged",
-        "finished",
-    )
-)
+_TERM_CONSTRUCTORS = frozenset(terms.LANGUAGE) | {
+    Term.leaf,
+    Term.literal,
+    Term.bundle,
+    Term.state,
+    Term.held,
+    Term.stepped,
+    Term.merged,
+    Term.finished,
+}
 
 
 @functools.lru_cache(maxsize=4096)
@@ -84,24 +73,26 @@ class Binder:
         if (held := self.handles.get(root_key)) is not None:
             return held
         rebuilt: dict[Hashable, BaseExpr] = {}
-        stack: list[tuple[BaseExpr, bool]] = [(term, False)]
+        stack: list[tuple[BaseExpr, Hashable, tuple[BaseExpr, ...] | None]] = [(term, root_key, None)]
         while stack:
-            node, expanded = stack.pop()
-            key = expr_parts(node)
+            node, key, args = stack.pop()
             if key in self.handles or key in rebuilt:
                 continue
-            args = get_callable_args(node)
             if args is None:
-                rebuilt[key] = node
-                continue
-            if not expanded:
-                stack.append((node, True))
-                for arg in reversed(args):
-                    arg_key = expr_parts(arg)
-                    if (arg_key not in self.handles and arg_key not in rebuilt
-                            and get_callable_args(arg) is not None):
-                        stack.append((arg, False))
-                continue
+                found_args = get_callable_args(node)
+                if found_args is None:
+                    rebuilt[key] = node
+                    continue
+                pending: list[tuple[BaseExpr, Hashable, tuple[BaseExpr, ...] | None]] = [
+                    (arg, arg_key, None)
+                    for arg in reversed(found_args)
+                    if (arg_key := expr_parts(arg)) not in self.handles and arg_key not in rebuilt
+                ]
+                if pending:
+                    stack.append((node, key, found_args))
+                    stack.extend(pending)
+                    continue
+                args = found_args
             fn = get_callable_fn(node)
             new_args = tuple(
                 self.handles[ak] if (ak := expr_parts(arg)) in self.handles else rebuilt.get(ak, arg)

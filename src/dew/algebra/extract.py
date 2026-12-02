@@ -141,12 +141,17 @@ def recorded[Price: Linear, Root: BaseExpr](graph: EGraph, root: Root, model: Da
     # The root first, so its constructors' tables are among those read: on a graph that does not hold it
     # yet, its rows are made by the extraction, after the tables were listed.
     graph.register(root)
-    tables = {function for function, _ in graph.all_function_sizes()}
+    tables = {
+        table
+        for function, _ in graph.all_function_sizes()
+        if (table := get_callable_fn(function) if isinstance(function, BaseExpr) else function) is not None
+    }
     nodes: dict[Hashable, Node[Price]] = {}
 
     def marginal(egraph: EGraph, node: BaseExpr) -> Price:
         price = model.marginal_cost(egraph, node)
-        found = egraph.lookup_function_value(node) if get_callable_fn(node) in tables else None
+        found = (egraph.lookup_function_value(node)
+                 if (fn := get_callable_fn(node)) is not None and fn in tables else None)
         key = terms.key(node)
         nodes[key] = Node(key, key if found is None else terms.key(found),
                           tuple(terms.key(argument) for argument in terms.arguments(node)), price)

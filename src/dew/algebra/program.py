@@ -233,7 +233,7 @@ def _scope_for(accurate: bool, saturation: Saturation, kernels: bool) -> _Scope:
     from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS
     from dew._devices import deterministic_ops_requested
 
-    base = fusion.base_context()
+    base = fusion.choice_context()
     # Whether a reverse-only kernel may take a recognized call (`recognize._traced_taken`) is a kernel choice:
     # a body rewritten at the compile point or under forward-mode attention is no as-traced body's.
     kernels_key = (base[0], generation.backend(), generation.assumption(), KERNEL_CHOICES.value,
@@ -945,15 +945,18 @@ def dtype_parameter(region: terms.Region, index: int, primitive, params):
 
 
 def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, terms.Term]:
-    """The facts `region`'s parameters and literals state, registered in `graph` (`graphed`'s) beside
-    `registered` in one call (egglog's every call its own program: 200 facts took 98 ms one at a time, 53 at
-    once): each term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along one
-    axis, which literals are powers of two or one, the primitives a stable rule writes, each term's number
-    bound (`rules.log2_bound`) and floor away from zero (`rules.log2_floor`, `rules.positive`), the conversion
-    back of each value of a narrow float (`rules.narrowed`), the program's reach (`rules.reach`), which a
-    reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
+    """The facts `region`'s parameters and literals state, registered in `graph` (`graphed`'s) after any
+    caller `registered` actions (so explicit caller declarations and first-wins facts take precedence before
+    region terms are bound, and region facts batch into one call: 200 facts took 98 ms one at a time, 53 at
+    once): each term's shape, which arithmetic computes in its operands' dtype, which broadcasts lay along
+    one axis, which literals are powers of two or one, the primitives a stable rule writes, each term's
+    number bound (`rules.log2_bound`) and floor away from zero (`rules.log2_floor`, `rules.positive`), the
+    conversion back of each value of a narrow float (`rules.narrowed`), the program's reach (`rules.reach`),
+    which a reordering's new intermediates are held under (§6.3), and its narrowest float's least normal power
     (`rules.least`), each extent's power of two (`rules.log2_of`) and each reduction's length's
     (`rules.sum_length`). Returns a map from each bound term's key to its depth-0 let handle."""
+    if registered:
+        graph.register(*registered)
     binder = _bind.Binder(graph)
     bound = binder.bind
     int_, text_, shape_vec = _bind.int_lit, _bind.str_lit, _bind.shape_vec
@@ -1023,8 +1026,8 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
         narrowest = max((dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)),
                         key=lambda dtype: jnp.finfo(dtype).minexp)
         facts.append(set_(rules.least()).to(int_(int(jnp.finfo(narrowest).minexp))))
-    if registered or facts:
-        graph.register(*registered, *facts)
+    if facts:
+        graph.register(*facts)
     return binder.handles
 
 
@@ -1580,7 +1583,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: Saturation, kernels
         body_digest = terms.body_key(closed)
         if body_digest is None:
             return rewrite()
-        context_key = fusion.choice_context_of(scope.fusion_base) if kernels else None
+        context_key = fusion.choice_context(scope.fusion_base) if kernels else None
         struct_key = (body_digest, key, context_key, bool(_cleaned))
         hit = _cache.holding(_STRUCTURAL_CLOSED, struct_key, rewrite, STRUCTURAL_HELD)
         if hit.made is None:
