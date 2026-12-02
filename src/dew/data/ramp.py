@@ -114,7 +114,8 @@ class RampedStream(Forwarding, Cursored):
     def __next__(self) -> Batch:
         stage = self._stage()
         rows = self._partition.rows(stage.batch)
-        left = None if self._order_records is None else self._order_records - self._records
+        end = self._order_records if self._phases is None else self._phases.order_end()
+        left = None if end is None else end - self._records
         if left is not None and (left <= 0 or (left < stage.batch and self._tail == "dropped")):
             raise StopIteration
         while self._held is None or rows_of(self._held) < rows:
@@ -130,9 +131,9 @@ class RampedStream(Forwarding, Cursored):
             if self._skip:
                 read = take_batch(read, slice(self._skip // self._partition.count, None))
                 self._skip = 0
-            # An emptied buffer holds no rows to keep and no step's fields: a phase's, which the next read
-            # may change, is the read's.
-            self._held = read if self._held is None or not rows_of(self._held) else _joined(self._held, read)
+            # Over phases, an emptied buffer keeps no step's fields: the phase the next read is of is its own.
+            emptied = self._phases is not None and self._held is not None and not rows_of(self._held)
+            self._held = read if self._held is None or emptied else _joined(self._held, read)
         if self._held is None or not rows_of(self._held):
             raise StopIteration
         if left is not None and left < stage.batch:
@@ -187,14 +188,13 @@ class RampedStream(Forwarding, Cursored):
             self._records, self._skip = place.records, place.skip
         elif self._phases is not None:
             # The phases read their orders in whole batches from each phase's start, and a ramp's step can
-            # end inside one: the phases resume at its start, and the records before the position are skipped.
-            place = _position.read(state)
-            skip = self._phases.inside(place)
+            # end inside one: checked at the ramp's count, the phases resume at that batch's start, the
+            # records before the count skipped.
+            skip = self._phases.resumed(state)
             if skip % self._partition.count:
                 raise ValueError(f"the saved ramp's position is {skip} records into a batch of its phase, "
                                  f"which {self._partition.count} readers cannot share evenly")
-            self._phases.set_state(_position.encode(dataclasses.replace(place, records=place.records - skip)))
-            self._records, self._skip = place.records, skip
+            self._records, self._skip = _position.read(state).records, skip
         else:
             place = _position.read(state)
             self._source.set_state(_position.encode(dataclasses.replace(
