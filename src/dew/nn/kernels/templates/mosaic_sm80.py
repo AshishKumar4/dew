@@ -465,7 +465,7 @@ class _Walk:
     def spread(self) -> bool:
         """Whether a step spreads its fetch among its products (`Spread`): a walk with a prefetch fetching
         past its meeting, its copier's fill in pieces (`_pieces`)."""
-        return (self.prefetch is not None and self.lead and not self.own and not self.interpret
+        return (self.prefetch is not None and bool(self.lead) and not self.own and not self.interpret
                 and isinstance(self.copier, _Contiguous) and _pieces(self.pipeline) > 1)
 
     def step(self, body: Callable, index, state, *, wait: int, next_wait: int):
