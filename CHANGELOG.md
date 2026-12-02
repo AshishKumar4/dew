@@ -24,6 +24,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - Compensated sums use the same ties-to-even result rounding for float32 and float64, including
   at the boundary between subnormal and normal values.
 
+- Split-attention merge pricing distinguishes the first read of each touched sector from repeated
+  slice reads when the working set fits L2 and the device has a measured L2 rate.
+
 - A memory learned at test time a mini-batch at a time is its own chunked form,
   `recurrence_inner.chunk(form, recurrence_inner.MiniBatch(...))`, its form TTT-Linear's (`recurrence_inner.TTT`)
   or Titans' linear memory's (`recurrence_inner.Titans`), each state's two leaves apart; `recurrence.Hooks.inner`,
