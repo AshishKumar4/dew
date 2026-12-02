@@ -360,6 +360,20 @@ class Loop:
     gathered: bool = False
     exit_at: Literal["coda", "block"] = "coda"
     exit_by: Literal["token", "row"] = "token"
+    blocks: tuple[tuple[int, int], ...] | None = None
+    """Several blocks in place of `layers`, each [first, end) and in order, each run `steps` times
+    before the layers after it run once, the next block's first pass reading the last pass's state of the
+    one before (`schedule`): fastino GLiDE's `midloop` blocks. One block is `layers`'s; the two together
+    are refused. Its passes keep no decode cache (`looping.pass_entries` keeps one block's) and exit at the
+    last pass alone, and its blocks take no message bank, implicit step, cut or gathered copy, each of
+    which is one block's."""
+    euler: bool = False
+    """Damped Euler passes: every pass, the first among them, moves the block's state toward its output by
+    a pass's share, `x + (block(x) - x) / steps` in at least fp32 and cast back to the state's dtype
+    (`looping.damped`, fastino GLiDE's recurrence, glide/recurrent.py `_lerp`); a loop of one pass is
+    the plain traversal. Each pass reads the state as it is: no step norm, reinjection, implicit step or
+    messages, and it exits at its last pass alone (which state an earlier pass would exit with, its
+    block's output or its moved state, is none's)."""
 
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
                                          "exits", "gathered")
@@ -370,10 +384,57 @@ class Loop:
     (`dew.training.startup.computation_differs`)."""
 
     @property
+    def counted_per_call(self) -> bool:
+        """Whether a count of passes given per call runs it (`looping.run_loop`'s `passes`): not where it
+        chooses its passes itself (a shared cache, an exit threshold), moves its state by a share of its
+        steps (`euler`) or repeats several blocks (`blocks`)."""
+        return not (self.shared_cache or self.exit_threshold is not None or self.euler
+                    or self.blocks is not None)
+
+    def schedule(self, num_layers: int) -> tuple[tuple[int, int], ...]:
+        """The blocks the loop repeats over a stack of `num_layers` layers, in order: its `blocks`, or its
+        one block (`layers`, the whole stack where None)."""
+        return self.blocks if self.blocks is not None else (self.layers or (0, num_layers),)
+
+    def span(self, num_layers: int) -> tuple[int, int]:
+        """The loop's one block over a stack of `num_layers` layers (`layers`, the whole stack where None),
+        refused where it repeats several (`blocks`): what reads a loop as one block reads none of them."""
+        if self.blocks is not None:
+            raise ValueError(f"this reads a loop's one block, and the loop repeats {len(self.blocks)} "
+                             f"({self.blocks})")
+        return self.layers or (0, num_layers)
+
+    @property
     def exiting(self) -> bool:
         """Whether every pass leaves through the coda and the final norm as the last does: under an exit
         gate, which weighs each, or `exits`."""
         return self.exit_gate or self.exits
+
+    def _check_blocks(self) -> None:
+        """Normalize `blocks` (a single block is `layers`'s) and refuse what several cannot hold."""
+        if self.layers is not None:
+            raise ValueError("a loop's block is `layers` or its blocks are `blocks`, not both")
+        blocks = tuple((int(first), int(end)) for first, end in self.blocks or ())
+        if not blocks:
+            raise ValueError("a loop's blocks hold at least one; a loop of none is no loop")
+        following = 0
+        for first, end in blocks:
+            if not following <= first < end:
+                raise ValueError(f"a loop's blocks each hold a layer and follow one another in order, got "
+                                 f"{blocks}")
+            following = end
+        if len(blocks) == 1:
+            object.__setattr__(self, "blocks", None)
+            object.__setattr__(self, "layers", blocks[0])
+            return
+        object.__setattr__(self, "blocks", blocks)
+        held = {"exits": self.exiting, "messages": self.messages is not None, "implicit": self.implicit,
+                "backprop_steps": self.backprop_steps is not None, "shared_cache": self.shared_cache,
+                "gathered": self.gathered}
+        if any(held.values()):
+            raise ValueError(f"a loop over several blocks exits at its last pass, keeps no shared cache, "
+                             f"passes no messages and takes no implicit step, cut or gathered copy, each of "
+                             f"them one block's: got {sorted(name for name, on in held.items() if on)}")
 
     def __post_init__(self):
         if self.steps < 1:
@@ -404,6 +465,12 @@ class Loop:
         if self.messages is not None and self.layers is not None and self.layers[0] == self.layers[1]:
             raise ValueError(f"a loop passing messages banks its block's summaries, and the block "
                              f"{self.layers} holds no layer")
+        if self.blocks is not None:
+            self._check_blocks()
+        if self.euler and (self.step_norm or self.reinject or self.implicit or self.messages is not None
+                           or self.exiting):
+            raise ValueError("an Euler loop moves the state each pass reads as it is, and exits at its last "
+                             "pass alone: it takes no step_norm, reinject, implicit, messages or exits")
         if self.exit_threshold is not None and (not self.exit_gate or not 0 < self.exit_threshold <= 1):
             raise ValueError("an exit threshold is a cumulative probability in (0, 1] over the passes the "
                              f"exit gate weighs, got {self.exit_threshold} with exit_gate={self.exit_gate}")
