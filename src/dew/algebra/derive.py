@@ -33,7 +33,7 @@ import math
 import numbers
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -41,7 +41,6 @@ import numpy as np
 from egglog import (
     DagCostModel,
     EGraph,
-    Ruleset,
     Schedule,
     String,
     Unit,
@@ -64,28 +63,19 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, Held, recording, replay
-from dew.algebra import cost, derive_moments, extract, program, rules, stored, terms
+from dew.algebra import _bind, cost, derive_moments, extract, program, rules, stored, terms
 from dew.algebra.cost import Work
 from dew.algebra.derive_moments import (
     MOMENT_SSA,
     anchor_slot,
     anchored_first,
-    boolean,
-    filled,
     hi_slot,
-    identity_broadcast,
-    inserts_axis,
-    is_square,
     moment_anchor,
     moment_hi,
     moment_scale,
-    nonnegative,
     plain_local,
-    positive_guard,
     scale_slot,
     scaled_second,
-    unit_array,
-    unreduced,
 )
 from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused, evaluated, evaluator, inlined
 from dew.algebra.terms import Term
@@ -445,7 +435,6 @@ def _walking(scaled: bool = False):
              local(y), left_of(p, c, d)).then(summed(t), set_(anchored(t)).to(d)),
         rule(eq(t).to(x.dot(y, p)), eq(walked(y)).to(a), contracts_right(p, a), scales(y, k, name, e, s, c),
              local(x), right_of(p, c, d)).then(summed(t), set_(anchored(t)).to(d)),
-        *derive_moments.moment_walking(local, summed, walked, zero),
     ]
     return ruleset(*walking, name="walking scaled" if scaled else "walking")
 
@@ -465,18 +454,11 @@ def _shapes():
         rule(eq(extent).to(shape(x)), eq(y).to(x.stepped())).then(set_(shape(y)).to(extent)),
         rule(eq(extent).to(shape(x)), eq(y).to(x.merged())).then(set_(shape(y)).to(extent)),
         rule(eq(extent).to(shape(x)), eq(y).to(x.finished())).then(set_(shape(y)).to(extent)),
-        rule(eq(extent).to(shape(x)), eq(y).to(moment_anchor(x))).then(set_(shape(y)).to(extent)),
-        rule(eq(extent).to(shape(x)), eq(y).to(moment_hi(x))).then(set_(shape(y)).to(extent)),
-        rule(eq(extent).to(shape(x)), eq(y).to(moment_scale(x))).then(set_(shape(y)).to(extent)),
         rule(eq(w).to(x.compare(name, y, p)), eq(extent).to(shape(x)), eq(shape(y)).to(extent)).then(
             set_(shape(w)).to(extent)),
         rule(eq(extent).to(shape(y)), eq(w).to(x.select(y, z))).then(set_(shape(w)).to(extent)),
         rule(eq(extent).to(shape(y)), eq(w).to(x.clamp(y, z))).then(set_(shape(w)).to(extent)),
         rule(eq(y).to(x.shaped(String("broadcast_in_dim"), lifts(given, to, at)))).then(
-            set_(shape(y)).to(to)),
-        rule(eq(y).to(x.shaped(String("broadcast_in_dim"), filled(to)))).then(
-            set_(shape(y)).to(to)),
-        rule(eq(y).to(x.shaped(String("broadcast_in_dim"), unreduced(to, at)))).then(
             set_(shape(y)).to(to)),
         name="derived shapes")
 
@@ -499,11 +481,16 @@ def _floored():
 FLOORED = _floored()
 """A floored maximum's readings: its floor taken once, at its identity (`_floors`)."""
 
-WALKING = _walking()
-WALKING_SCALED = _walking(scaled=True)
+_WALKING_BASE = _walking()
+_WALKING_SCALED_BASE = _walking(scaled=True)
+_SHAPES_BASE = _shapes()
+_MOMENT_WALKING = ruleset(*derive_moments.moment_walking(local, summed, walked, zero), name="moment walking")
+_MOMENT_SHAPES = ruleset(*derive_moments.moment_shapes(), name="moment shapes")
+WALKING = _WALKING_BASE | _MOMENT_WALKING
+WALKING_SCALED = _WALKING_SCALED_BASE | _MOMENT_WALKING
 """`WALKING` for a declaration that states its own rescale (`Reduction.rescale`), which carries a scaled
 exponential's factor."""
-SHAPES = _shapes()
+SHAPES = _SHAPES_BASE | _MOMENT_SHAPES
 
 
 def _parts_of(value: Callable, accumulated, added) -> Accumulated | Added | None:
@@ -579,7 +566,6 @@ def _decoupled(rescaling: bool = False):
         rewrite(t.held(side)).to(Term.state(i, side), peaked(t), slotted),
         rewrite(t.held(side)).to(Term.state(i, side), summed(t), plain_local(t), slotted),
     ]
-    derived += derive_moments.moment_decoupled(slot)
 
     # A sum along the walked axis of values that scale with an anchor `k`: its carried value rescaled by
     # exp(k carried - k now), lifted to its shape, beside the tile's sum at the anchor now; the anchor now
@@ -640,23 +626,81 @@ def _plain():
         name="plain walked")
 
 
-DECOUPLED = rules.Rules("decoupled", "reorders", _decoupled(),
-                        receipt="docs/design/algebra.md §6.9; tests/test_algebra_derive.py; measured M-IE-1 "
-                                "(the derived attention forward against the hand forms it replaced, GH200: "
-                                "at parity, 0.986x to 1.008x, and bitwise)")
+_DECOUPLED_RECEIPT = ("docs/design/algebra.md §6.9; tests/test_algebra_derive.py; measured M-IE-1 "
+                      "(the derived attention forward against the hand forms it replaced, GH200: "
+                      "at parity, 0.986x to 1.008x, and bitwise)")
+_DECOUPLED_RESCALED_RECEIPT = ("docs/design/algebra.md §6.9; tests/test_algebra_derive.py; "
+                               "measured M-ET-80 (the accurate form's derived training step on the "
+                               "route, GH200) and M-ET-76 (its kernels at the stability entries, "
+                               "A100 and GH200)")
+_DECOUPLED_BASE = _decoupled()
+_DECOUPLED_RESCALED_BASE = _decoupled(rescaling=True)
+_MOMENT_DECOUPLED = ruleset(*derive_moments.moment_decoupled(slot), name="moment decoupled")
+_DECOUPLED_CORE = rules.Rules("decoupled", "reorders", _DECOUPLED_BASE, receipt=_DECOUPLED_RECEIPT)
+_DECOUPLED_RESCALED_CORE = rules.Rules("decoupled rescaled", "reorders", _DECOUPLED_RESCALED_BASE,
+                                       receipt=_DECOUPLED_RESCALED_RECEIPT)
+DECOUPLED = rules.Rules("decoupled", "reorders", _DECOUPLED_BASE | _MOMENT_DECOUPLED,
+                        receipt=_DECOUPLED_RECEIPT)
 """The derivation's rules, run beside the engine's sets (`rules.admitted`) and never among them."""
-DECOUPLED_RESCALED = rules.Rules("decoupled rescaled", "reorders", _decoupled(rescaling=True),
-                                 receipt="docs/design/algebra.md §6.9; tests/test_algebra_derive.py; "
-                                         "measured M-ET-80 (the accurate form's derived training step on the "
-                                         "route, GH200) and M-ET-76 (its kernels at the stability entries, "
-                                         "A100 and GH200)")
+DECOUPLED_RESCALED = rules.Rules("decoupled rescaled", "reorders",
+                                 _DECOUPLED_RESCALED_BASE | _MOMENT_DECOUPLED,
+                                 receipt=_DECOUPLED_RESCALED_RECEIPT)
 """`DECOUPLED` for a declaration that states its own rescale (`Reduction.rescale`)."""
 PLAIN = _plain()
 
 
+class _DerivationSchedule(NamedTuple):
+    """Coherent bundle of walking, shape, and decoupling schedules with whether moment facts/resources run."""
+
+    walking: Schedule
+    shapes: Schedule
+    decoupled: rules.Rules
+    moments: bool
+
+
+_CORE_PLAIN = _DerivationSchedule(_WALKING_BASE, _SHAPES_BASE, _DECOUPLED_CORE, moments=False)
+_CORE_RESCALED = _DerivationSchedule(
+    _WALKING_SCALED_BASE, _SHAPES_BASE, _DECOUPLED_RESCALED_CORE, moments=False)
+_FULL_PLAIN = _DerivationSchedule(WALKING, SHAPES, DECOUPLED, moments=True)
+_FULL_RESCALED = _DerivationSchedule(WALKING_SCALED, SHAPES, DECOUPLED_RESCALED, moments=True)
+
+
+def _schedule_for(region: terms.Region, *, rescaled: bool) -> _DerivationSchedule:
+    """Select base or moment-extended derivation schedules once from `derive_moments.may_have_moments`."""
+    if derive_moments.may_have_moments(region):
+        return _FULL_RESCALED if rescaled else _FULL_PLAIN
+    return _CORE_RESCALED if rescaled else _CORE_PLAIN
+
+
+_REDUCE = terms.ref(Term.reduce)
+_DOT = terms.ref(Term.dot)
 _READINGS = frozenset(map(terms.ref, (Term.stepped, Term.merged, Term.finished, Term.held, moment_anchor,
                                        moment_hi, moment_scale, *MOMENT_SSA)))
 """The derivation's readings by constructor (`terms.made_by`): a form that keeps one is no form."""
+
+
+def _walked_reductions(graph: EGraph, region: terms.Region, ref: Callable[[Term], Term]) -> tuple[Term, ...]:
+    """Walked `sum`/`max` reductions and walked-contracting products in `region`, in program order."""
+    found = []
+    seen: set[Hashable] = set()
+    for term, _ in region.shapes:
+        made = terms.made_by(term)
+        if made == _DOT:
+            named = terms.key(term)
+            if named not in seen and _holds(graph, summed(ref(term))):
+                seen.add(named)
+                found.append(term)
+        elif made == _REDUCE:
+            named = terms.key(term)
+            if named in seen:
+                continue
+            args = terms.args_of(term, Term.reduce)
+            monoid = None if args is None else terms.text(args[1])
+            if ((monoid == "sum" and _holds(graph, summed(ref(term))))
+                    or (monoid == "max" and _holds(graph, peaked(ref(term))))):
+                seen.add(named)
+                found.append(term)
+    return tuple(found)
 
 
 def _priced(region: terms.Region, schedule) -> DagCostModel[cost.Seconds]:
@@ -968,68 +1012,79 @@ def _derived_afresh(declaration: Reduction, names: tuple[str, ...], walked_axes:
     """The forms of `region`, `declaration` traced (`closed`) at one tile, derived by saturation and
     extraction (`_derived`'s, where no store holds them), on a fresh e-graph whose rule sets, the ones its
     saturations run, are declared once a thread (`program.fresh_graph`)."""
-    walking = WALKING if declaration.rescale is None else WALKING_SCALED
-    decoupled = DECOUPLED if declaration.rescale is None else DECOUPLED_RESCALED
-    with program.fresh_graph(walking, PLAIN, rules.FACTS, SHAPES, FLOORED, decoupled.ruleset,
-                             *(sets.ruleset for sets in admitted)) as graph:
+    derivation = _schedule_for(region, rescaled=declaration.rescale is not None)
+    with program.fresh_graph(derivation.walking, PLAIN, rules.FACTS, derivation.shapes, FLOORED,
+                             derivation.decoupled.ruleset, *(sets.ruleset for sets in admitted)) as graph:
         return _derived_on(graph, declaration, names, walked_axes, closed, region, admitted, saturation,
-                           began, walking, decoupled)
+                           began, derivation)
 
 
 def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
                 walked_axes: Mapping[str, int], closed, region: terms.Region,
                 admitted: tuple[rules.Rules, ...], saturation: program.Saturation, began: float,
-                walking: Ruleset, decoupled: rules.Rules) -> _Forms:
+                derivation: _DerivationSchedule) -> _Forms:
     """`_derived_afresh`'s forms, derived on `graph`."""
-    _register(graph, region, closed, names, walked_axes)
-    graph.run(walking.saturate())
-    _register_local_opaques(graph, region, walking)
+    bound = _register(graph, region, closed, names, walked_axes, moments=derivation.moments)
+
+    def ref(term: Term) -> Term:
+        return bound.get(terms.key(term), term)
+
+    graph.run(derivation.walking.saturate())
+    _register_local_opaques(graph, region, derivation.walking, bound)
     graph.run(PLAIN.saturate())
-    found = [term for term, _ in region.shapes if _holds(graph, summed(term)) or _holds(graph, peaked(term))]
-    reductions = tuple({terms.key(term): term for term in found}.values())
-    anchors = tuple(term for term in reductions if _holds(graph, anchored_first(term)))
-    scales = tuple(term for term in reductions if _holds(graph, scaled_second(term)))
-    _register_reduction_slots(graph, region, reductions, anchors, scales)
+    reductions = _walked_reductions(graph, region, ref)
+    if derivation.moments:
+        anchors = tuple(term for term in reductions if _holds(graph, anchored_first(ref(term))))
+        scales = tuple(term for term in reductions if _holds(graph, scaled_second(ref(term))))
+    else:
+        anchors = scales = ()
+    _register_reduction_slots(graph, region, reductions, anchors, scales, bound, moments=derivation.moments)
     outputs = list(region.outputs)
-    along = [term is not None and _walked(graph, term) for term in outputs]
+    along = [term is not None and _walked(graph, ref(term)) for term in outputs]
     for term, is_along in zip(outputs, along, strict=True):
-        if is_along and term is not None and not _holds(graph, local(term)):
+        if is_along and term is not None and not _holds(graph, local(ref(term))):
             raise Refused("an output along the walked axis reads a walked reduction: no tile holds it")
-    roots = ([reduction.stepped() for reduction in reductions]
-             + [moment_anchor(term).stepped() for term in anchors]
-             + [moment_hi(term).stepped() for term in scales]
-             + [moment_scale(term).stepped() for term in scales]
-             + [reduction.merged() for reduction in reductions]
-             + [moment_anchor(term).merged() for term in anchors]
-             + [moment_hi(term).merged() for term in scales]
-             + [moment_scale(term).merged() for term in scales]
-             + [term.finished() for term, is_along in zip(outputs, along, strict=True)
-                if term is not None and not is_along])
-    declared = Term.bundle(Vec[Term](*region.roots()))
+    def derivation_roots(sub: Callable[[Term], Term]) -> list[Term]:
+        return ([sub(reduction).stepped() for reduction in reductions]
+                + [moment_anchor(sub(term)).stepped() for term in anchors]
+                + [moment_hi(sub(term)).stepped() for term in scales]
+                + [moment_scale(sub(term)).stepped() for term in scales]
+                + [sub(reduction).merged() for reduction in reductions]
+                + [moment_anchor(sub(term)).merged() for term in anchors]
+                + [moment_hi(sub(term)).merged() for term in scales]
+                + [moment_scale(sub(term)).merged() for term in scales]
+                + [sub(term).finished() for term, is_along in zip(outputs, along, strict=True)
+                   if term is not None and not is_along])
+
+    roots = derivation_roots(ref)
+    declared_roots = [ref(root) for root in region.roots()]
+    declared = Term.bundle(Vec[Term](*declared_roots) if declared_roots else Vec[Term].empty())
     bundle = Term.bundle(Vec[Term](*roots) if roots else Vec[Term].empty())
     graph.register(declared, bundle)
     schedule = cost.walk(cost.target())
     _, before = extract.cheapest(graph, declared, cost.model(region, schedule))
     floors = _floors(graph, region, reductions)
-    facts = seq(rules.FACTS.saturate(), SHAPES.saturate(), walking.saturate(), FLOORED.saturate())
-    _decoupled_through(graph, region, facts, decoupled)
-    saturated = program.saturate(graph, region, (*admitted, decoupled),
+    facts = seq(rules.FACTS.saturate(), derivation.shapes.saturate(), derivation.walking.saturate(),
+                FLOORED.saturate())
+    _decoupled_through(graph, region, facts, derivation.decoupled)
+    saturated = program.saturate(graph, region, (*admitted, derivation.decoupled),
                                  saturation, facts)
     # Each step a rule wrote as a mainloop's accumulator or its own addition takes it, its parts extracted
     # with the forms.
     def stated(part, reduction: Term) -> bool:
-        return graph.lookup_function_value(part(reduction.stepped())) is not None
+        return graph.lookup_function_value(part(ref(reduction).stepped())) is not None
 
     accumulating = [index for index, reduction in enumerate(reductions) if stated(weighed, reduction)]
     adding = [index for index, reduction in enumerate(reductions) if stated(summand, reduction)]
     rescaling = [index for index, reduction in enumerate(reductions) if stated(rescaled_by, reduction)]
-    parts = [part(reductions[index].stepped()) for index in range(len(reductions))
+    parts = [part(ref(reductions[index]).stepped()) for index in range(len(reductions))
              for part in ((*((rescaled_by,) if index in rescaling else ()), weighed, weighted)
                           if index in accumulating
                           else (rescaled_by, summand, summed_terms) if index in adding else ())]
     merging = [index for index, reduction in enumerate(reductions)
-               if graph.lookup_function_value(merge_factors(reduction.merged())) is not None]
-    parts += [part(reductions[index].merged()) for index in merging for part in (merge_factors, merge_second)]
+               if graph.lookup_function_value(merge_factors(ref(reduction).merged())) is not None]
+    parts += [part(ref(reductions[index]).merged()) for index in merging
+              for part in (merge_factors, merge_second)]
     if parts:
         bundle = Term.bundle(Vec[Term](*roots, *parts))
         graph.register(bundle)
@@ -1044,7 +1099,8 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     merged = [(next(held), next(held)) if index in merging else None for index in range(len(reductions))]
     chosen = chosen[:len(roots)]
     if not math.isfinite(after.value):
-        unwritten = next(root for root, form in zip(roots, chosen, strict=True) if not _written(form))
+        unwritten = next(root for root, form in zip(derivation_roots(lambda term: term), chosen, strict=True)
+                         if not _written(form))
         raise Refused(f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
                       "monoid or a decoupled exponent")
     report = program.AlgebraReport(region.equations, tuple(saturated.fired), saturated.fired,
@@ -1368,74 +1424,72 @@ def _decoupled_through(graph: EGraph, region: terms.Region, facts: Schedule, dec
 
 
 def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: tuple[Term, ...],
-                              anchors: tuple[Term, ...], scales: tuple[Term, ...]) -> None:
+                              anchors: tuple[Term, ...], scales: tuple[Term, ...],
+                              bound: Mapping[Hashable, Term], *, moments: bool = True) -> None:
     """Assign state slots, companion anchor/scale slots, retypes, state shapes, and broadcast layouts."""
+    def ref(term: Term) -> Term:
+        return bound.get(terms.key(term), term)
+
     anchored_keys = {terms.key(term) for term in anchors}
+    facts: list = []
+    sides = (i64(0), i64(1))
     for index, reduction in enumerate(reductions):
-        graph.register(set_(slot(reduction)).to(i64(index)))
-        if _holds(graph, local_of(reduction)) and terms.key(reduction) not in anchored_keys:
-            graph.register(plain_local(reduction))
+        handle = ref(reduction)
+        slot_id = i64(index)
+        facts.append(set_(slot(handle)).to(slot_id))
+        if _holds(graph, local_of(handle)) and terms.key(reduction) not in anchored_keys:
+            facts.append(plain_local(handle))
         region.params.append((jax.lax.convert_element_type_p, {
             "new_dtype": region.dtypes[terms.key(reduction)], "weak_type": False, "sharding": None}))
-        graph.register(set_(retype(i64(index))).to(i64(len(region.params) - 1)))
-        for side in (0, 1):
-            graph.register(set_(rules.shape(Term.state(i64(index), i64(side)))).to(
-                Vec[i64](*(i64(size) for size in region.shape(reduction)))))
+        facts.append(set_(retype(slot_id)).to(i64(len(region.params) - 1)))
+        extent = Vec[i64](*(i64(size) for size in region.shape(reduction)))
+        facts.extend(set_(rules.shape(Term.state(slot_id, side))).to(extent) for side in sides)
     for offset, term in enumerate(anchors):
-        a_index = len(reductions) + offset
-        graph.register(set_(anchor_slot(term)).to(i64(a_index)))
-        for side in (0, 1):
-            graph.register(set_(rules.shape(Term.state(i64(a_index), i64(side)))).to(
-                Vec[i64](*(i64(size) for size in region.shape(term)))))
+        a_index = i64(len(reductions) + offset)
+        facts.append(set_(anchor_slot(ref(term))).to(a_index))
+        extent = Vec[i64](*(i64(size) for size in region.shape(term)))
+        facts.extend(set_(rules.shape(Term.state(a_index, side))).to(extent) for side in sides)
     for offset, term in enumerate(scales):
-        h_index = len(reductions) + len(anchors) + offset
-        s_index = h_index + len(scales)
-        graph.register(set_(hi_slot(term)).to(i64(h_index)), set_(scale_slot(term)).to(i64(s_index)))
-        for slot_index in (h_index, s_index):
-            for side in (0, 1):
-                graph.register(set_(rules.shape(Term.state(i64(slot_index), i64(side)))).to(
-                    Vec[i64](*(i64(size) for size in region.shape(term)))))
-    _lift(graph, region, reductions)
-    if anchors or scales or any(_holds(graph, summed(reduction)) and not _holds(graph, local_of(reduction))
-                                and graph.lookup_function_value(anchored(reduction)) is None
-                                for reduction in reductions):
-        derive_moments.register_moment_resources(graph, region, reductions, walked)
+        h_index = i64(len(reductions) + len(anchors) + offset)
+        s_index = i64(len(reductions) + len(anchors) + offset + len(scales))
+        handle = ref(term)
+        facts.extend((set_(hi_slot(handle)).to(h_index), set_(scale_slot(handle)).to(s_index)))
+        extent = Vec[i64](*(i64(size) for size in region.shape(term)))
+        facts.extend(set_(rules.shape(Term.state(slot_index, side))).to(extent)
+                     for slot_index in (h_index, s_index) for side in sides)
+    facts.extend(_lift_facts(graph, region, reductions, bound))
+    if facts:
+        graph.register(*facts)
+    if moments and (anchors or scales or any(_holds(graph, summed(ref(reduction)))
+                                             and not _holds(graph, local_of(ref(reduction)))
+                                             and graph.lookup_function_value(anchored(ref(reduction))) is None
+                                             for reduction in reductions)):
+        derive_moments.register_moment_resources(graph, region, reductions, walked, bound)
 
 
-def _register_param_moves(graph: EGraph, region: terms.Region) -> None:
-    """Batch how each parameter in `region.params` moves, inserts, reduces, or contracts axes."""
+def _param_move_facts(region: terms.Region) -> list:
+    """Build facts for how each parameter in `region.params` moves, reduces, or contracts axes."""
+    int_ = _bind.int_lit
     facts = []
     for index, (primitive, params) in enumerate(region.params):
-        parameter = i64(index)
+        parameter = int_(index)
         declared = terms.OPERATIONS.get(primitive)
         kind = None if declared is None else declared.kind
         if kind in ("binary", "unary", "comparison", "cast"):
             facts.append(keeps(parameter))
-            if primitive is jax.lax.integer_pow_p and params.get("y") == 2:
-                facts.append(is_square(parameter))
         elif primitive is jax.lax.broadcast_in_dim_p:
             dims = tuple(int(d) for d in params["broadcast_dimensions"])
-            after = tuple(int(s) for s in params["shape"])
-            facts.extend(lays(parameter, i64(axis), i64(to)) for axis, to in enumerate(dims))
-            if dims == tuple(range(len(after))):
-                facts.append(identity_broadcast(parameter))
-            elif len(dims) == len(after) - 1:
-                missing = [axis for axis in range(len(after)) if axis not in dims]
-                if len(missing) == 1 and dims == tuple(p for p in range(len(after)) if p != missing[0]):
-                    facts.append(inserts_axis(parameter, i64(missing[0])))
+            facts.extend(lays(parameter, int_(axis), int_(to)) for axis, to in enumerate(dims))
         elif primitive is jax.lax.transpose_p:
             permutation = list(params["permutation"])
-            facts.extend(lays(parameter, i64(axis), i64(permutation.index(axis)))
+            facts.extend(lays(parameter, int_(axis), int_(permutation.index(axis)))
                          for axis in range(len(permutation)))
         elif primitive in (jax.lax.squeeze_p, jax.lax.reshape_p):
-            facts.extend(lays(parameter, i64(axis), i64(to))
+            facts.extend(lays(parameter, int_(axis), int_(to))
                          for axis, to in _moved(primitive, params, region, index))
-            if primitive is jax.lax.reshape_p and params.get("dimensions") is None:
-                facts.extend(inserts_axis(parameter, i64(axis))
-                             for axis in _inserted_reshape_axes(region, index))
         elif kind == "reduction":
             reduced = {int(axis) for axis in params["axes"]}
-            facts.extend(reduces(parameter, i64(axis), i64(axis - sum(r < axis for r in reduced)))
+            facts.extend(reduces(parameter, int_(axis), int_(axis - sum(r < axis for r in reduced)))
                          for axis in range(_rank_before(region, index, reduced)) if axis not in reduced)
         elif kind == "product":
             (left_contracted, right_contracted), (left_batch, right_batch) = params["dimension_numbers"]
@@ -1445,100 +1499,84 @@ def _register_param_moves(graph: EGraph, region: terms.Region) -> None:
             right_free = [axis for axis in range(right_rank) if axis not in right_contracted and
                           axis not in right_batch]
             for position, (left, right) in enumerate(zip(left_batch, right_batch, strict=True)):
-                facts.append(left_of(parameter, i64(int(left)), i64(position)))
-                facts.append(right_of(parameter, i64(int(right)), i64(position)))
+                facts.append(left_of(parameter, int_(int(left)), int_(position)))
+                facts.append(right_of(parameter, int_(int(right)), int_(position)))
             left_at = len(left_batch)
             right_at = left_at + len(left_free)
-            facts.extend(left_of(parameter, i64(axis), i64(left_at + position))
+            facts.extend(left_of(parameter, int_(axis), int_(left_at + position))
                          for position, axis in enumerate(left_free))
-            facts.extend(right_of(parameter, i64(axis), i64(right_at + position))
+            facts.extend(right_of(parameter, int_(axis), int_(right_at + position))
                          for position, axis in enumerate(right_free))
-            facts.extend(contracts_left(parameter, i64(int(axis))) for axis in left_contracted)
-            facts.extend(contracts_right(parameter, i64(int(axis))) for axis in right_contracted)
-    if facts:
-        graph.register(*facts)
+            facts.extend(contracts_left(parameter, int_(int(axis))) for axis in left_contracted)
+            facts.extend(contracts_right(parameter, int_(int(axis))) for axis in right_contracted)
+    return facts
 
 
-def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes) -> None:
+def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *,
+              moments: bool = True) -> dict[Hashable, Term]:
     """The facts the rules read that each parameter's own values state (the engine's, `program.stated`, and
     the derivation's own), and each input's walked axis."""
-    program.stated(graph, region)
-    _least(graph, region)
-    _register_param_moves(graph, region)
-    facts: list = []
+    bound = program.stated(graph, region)
+    int_ = _bind.int_lit
+
+    def ref(term: Term) -> Term:
+        return bound.get(terms.key(term), term)
+
+    facts = _least_facts(region, bound)
+    facts.extend(_param_move_facts(region))
     # A scalar anchor's axis (`scales`' -1) is none, through every equation.
-    none = i64(-1)
+    none = int_(-1)
     for index in range(len(region.params)):
-        facts.extend((lays(i64(index), none, none), reduces(i64(index), none, none),
-                      left_of(i64(index), none, none), right_of(i64(index), none, none)))
+        parameter = int_(index)
+        facts.extend((lays(parameter, none, none), reduces(parameter, none, none),
+                      left_of(parameter, none, none), right_of(parameter, none, none)))
     for index in range(len(closed.jaxpr.constvars)):
-        leaf = Term.leaf(i64(index))
+        leaf = ref(Term.leaf(int_(index)))
         facts.extend((local(leaf), unwalked(leaf)))
     first = len(closed.jaxpr.constvars)
     for index, input_name in enumerate(names):
-        leaf = Term.leaf(i64(first + index))
+        leaf = ref(Term.leaf(int_(first + index)))
         facts.append(local(leaf))
         if input_name in walked_axes:
-            facts.append(set_(walked(leaf)).to(i64(walked_axes[input_name])))
+            facts.append(set_(walked(leaf)).to(int_(walked_axes[input_name])))
         else:
             facts.append(unwalked(leaf))
-    for term, _ in region.shapes:
-        named = terms.key(term)
-        if region.dtypes.get(named) == np.bool_:
-            facts.append(boolean(term))
-        if named in region.nonnegative:
-            facts.append(nonnegative(term))
     for index, value in enumerate(region.literals):
-        literal = Term.literal(i64(index))
+        literal = ref(Term.literal(int_(index)))
         facts.extend((local(literal), unwalked(literal)))
-        if not terms.typed_key(value):
-            literal_array = np.asarray(value)
-            if np.all(literal_array == 0):
-                facts.append(zero(literal))
-            elif np.all(literal_array == 1):
-                facts.extend((unit_array(literal), positive_guard(literal)))
-            elif (literal_array.dtype != np.bool_ and np.all(np.isfinite(literal_array))
-                  and np.all(literal_array > 0)):
-                facts.append(positive_guard(literal))
+        if not terms.typed_key(value) and np.all(np.asarray(value) == 0):
+            facts.append(zero(literal))
+    if moments:
+        facts.extend(derive_moments.moment_facts(region, bound))
     if facts:
         graph.register(*facts)
+    return bound
 
 
-def _least(graph: EGraph, region: terms.Region) -> None:
+def _least_facts(region: terms.Region, bound: Mapping[Hashable, Term]) -> list:
     """Each floating value's dtype's least finite value (`least`), stated of every value a walked maximum
     may anchor (its own, or one made from it: a broadcast, a difference), one literal a dtype: maxima of two
     dtypes are each corrected by their own, where one value for the whole program refused them."""
+    int_, empty = _bind.int_lit, _bind.shape_vec(())
     floors: dict[np.dtype, int] = {}
     facts = []
-    for term, _ in region.shapes:
-        dtype = region.dtypes.get(terms.key(term))
+    seen: set[Hashable] = set()
+    for term, _ in list(region.shapes):
+        named = terms.key(term)
+        if named in seen:
+            continue
+        seen.add(named)
+        dtype = region.dtypes.get(named)
         if dtype is None or not jnp.issubdtype(dtype, jnp.floating):
             continue
         if dtype not in floors:
             region.literals.append(np.asarray(jnp.finfo(dtype).min, dtype))
             floors[dtype] = len(region.literals) - 1
-            literal = Term.literal(i64(floors[dtype]))
+            literal = Term.literal(int_(floors[dtype]))
             region.shaped(literal, ())
-            facts.append(set_(rules.shape(literal)).to(Vec[i64]()))
-        facts.append(set_(least(term)).to(i64(floors[dtype])))
-    if facts:
-        graph.register(*facts)
-
-
-def _inserted_reshape_axes(region: terms.Region, index: int) -> list[int]:
-    """Every axis `a` that a `reshape` of parameters `index` inserts as size 1 across all terms using `index`,
-    keeping every other axis in order."""
-    pairs = []
-    for term, after in region.shapes:
-        if (args := terms.args_of(term, Term.shaped)) is not None and terms.integer(args[2]) == index:
-            pairs.append((region.shape(args[0]), tuple(after)))
-    if not pairs:
-        return []
-    after = pairs[0][1]
-    if any(len(after) != len(before) + 1 or end != after for before, end in pairs):
-        return []
-    return [axis for axis in range(len(after))
-            if after[axis] == 1 and all(before == (*after[:axis], *after[axis + 1:]) for before, _ in pairs)]
+            facts.append(set_(rules.shape(literal)).to(empty))
+        facts.append(set_(least(bound.get(named, term))).to(int_(floors[dtype])))
+    return facts
 
 
 def _moved(primitive, params, region: terms.Region, index: int) -> list[tuple[int, int]]:
@@ -1576,32 +1614,45 @@ def _dot_ranks(region: terms.Region, index: int) -> tuple[int, int]:
     return 0, 0
 
 
-def _register_local_opaques(graph: EGraph, region: terms.Region, walking: Ruleset) -> None:
+def _register_local_opaques(graph: EGraph, region: terms.Region, walking: Schedule,
+                            bound: Mapping[Hashable, Term]) -> None:
     """The outputs of equations outside the language (`terms.Opaque`), each over local, unwalked inputs alone:
     local themselves, in program order, so an equation over an earlier one's outputs reads them as local. An
     equation outside the language over a value the walk reads is refused: over a walked value its axis is
     unknown, and over one a walked reduction gave (a total's `log2`) no form computes it from the walk's
     state, where evaluating it from the operands would read them whole."""
     for opaque in region.opaque:
-        inputs = [term for term in opaque.inputs if term is not None]
+        inputs = [bound.get(terms.key(term), term) for term in opaque.inputs if term is not None]
         name = opaque.equation.primitive.name
         if any(_walked(graph, term) for term in inputs):
             raise Refused(f"{name}: an equation outside the language over a walked value")
         if not all(_holds(graph, local(term)) and _holds(graph, unwalked(term)) for term in inputs):
             raise Refused(f"{name}: an equation outside the language over a value a walked reduction gave")
-        facts = [fact(Term.leaf(i64(leaf))) for leaf in opaque.outputs for fact in (local, unwalked)]
+        facts = [fact(bound.get(terms.key(leaf), leaf))
+                 for index in opaque.outputs
+                 for leaf in (Term.leaf(i64(index)),)
+                 for fact in (local, unwalked)]
         if facts:
             graph.register(*facts)
             graph.run(walking.saturate())
 
 
-def _lift(graph: EGraph, region: terms.Region, reductions) -> None:
+def _lift_facts(graph: EGraph, region: terms.Region, reductions: Sequence[Term],
+                bound: Mapping[Hashable, Term]) -> list:
     """Each broadcast a rescaled sum may need (`lifts`), its parameters added to the region's table: a scalar
     anchor's to the sum's shape along no axis, a vector's along each of the sum's axes of its extent, of which
     the rules take the one its anchor's lies along (`anchored`). An anchor of more axes has none: its sum's
     correction is no broadcast of these, and the declaration is refused."""
+    if not any(_role(reduction) == "max" for reduction in reductions):
+        return []
     # In the region's order, which no size changes (a set's of their extents a hash's).
-    anchors = dict.fromkeys(extent for term, extent in region.shapes if _holds(graph, anchor(term)))
+    anchors: dict[tuple[int, ...], None] = {}
+    for term, extent in region.shapes:
+        if (len(extent) <= 1 and extent not in anchors
+                and _holds(graph, anchor(bound.get(terms.key(term), term)))):
+            anchors[extent] = None
+    if not anchors:
+        return []
     lifted = set()
     facts = []
     for reduction in reductions:
@@ -1609,8 +1660,6 @@ def _lift(graph: EGraph, region: terms.Region, reductions) -> None:
         if to is None:
             continue
         for given in anchors:
-            if len(given) > 1:
-                continue
             for at in ((-1,) if not given else tuple(axis for axis, extent in enumerate(to)
                                                       if extent == given[0])):
                 if (given, tuple(to), at) in lifted:
@@ -1622,8 +1671,7 @@ def _lift(graph: EGraph, region: terms.Region, reductions) -> None:
                 facts.append(set_(lifts(Vec[i64](*(i64(size) for size in given)),
                                         Vec[i64](*(i64(size) for size in to)), i64(at))).to(
                     i64(len(region.params) - 1)))
-    if facts:
-        graph.register(*facts)
+    return facts
 
 
 def _walked(graph: EGraph, term: Term) -> bool:
@@ -1647,6 +1695,8 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
     carries its maximum floored from the least finite value)."""
     places = {terms.key(reduction): index for index, reduction in enumerate(reductions)
               if _role(reduction) == "max"}
+    if not places:
+        return (None,) * len(reductions)
     floors: dict[int, float] = {}
     barred = {places[terms.key(term)] for term in region.outputs
               if term is not None and terms.key(term) in places}
@@ -1672,13 +1722,15 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
                 barred.add(index)
     held = {index: floor for index, floor in floors.items() if index not in barred}
     classes = {floor: number for number, floor in enumerate(dict.fromkeys(held.values()))}
+    facts = []
     for literal, value in enumerate(region.literals):
         value = np.asarray(value)
         if value.shape == () and value.item() in classes:
-            graph.register(set_(floor_of(Term.literal(i64(literal)))).to(i64(classes[value.item()])))
-    for index, floor in held.items():
-        for side in (0, 1):
-            graph.register(set_(at_least(Term.state(i64(index), i64(side)))).to(i64(classes[floor])))
+            facts.append(set_(floor_of(Term.literal(i64(literal)))).to(i64(classes[value.item()])))
+    facts.extend(set_(at_least(Term.state(i64(index), i64(side)))).to(i64(classes[floor]))
+                 for index, floor in held.items() for side in (0, 1))
+    if facts:
+        graph.register(*facts)
     return tuple(held.get(index) for index in range(len(reductions)))
 
 

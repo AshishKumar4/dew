@@ -56,7 +56,7 @@ def _key(index: Index, region: Region, identity: tuple, context: tuple,
     from dew.nn.kernels.options import price_context
 
     def stated() -> tuple:
-        derived, (trace, _) = context
+        derived, trace = context
         if (placed := price_context(_trace=trace)) is None:
             raise _Unstated
         abstract, priced_for, *numerics = derived

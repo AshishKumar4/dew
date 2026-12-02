@@ -1274,3 +1274,78 @@ def test_a_search_weighs_a_mapped_body_in_its_maps_context():
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         found = program.fused_bodies(traced, selected)
     assert found == [((), (), []), (("shard_map",), ("data",), [True])], found
+
+
+def test_unrelated_refusal_reuses_held_route_while_relevant_refusal_recomputes_through_outer_cache():
+    """Under an initially empty refusal set, refusing an unrelated launch leaves the rewritten nested bodies
+    reusable by object identity (while still replaying the launch's `refusals_of` reads and launch records),
+    whereas refusing the launch's own chosen config invalidates and recomputes the route even through an
+    outer cached body hit."""
+    from dew.nn.kernels import tuning
+
+    def make_outer():
+        def inner(x, w, b):
+            acc = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+            return acc.astype(jnp.bfloat16) + b + jnp.bfloat16(0.375)
+
+        jitted = jax.jit(inner)
+        outer = jax.jit(lambda x, w, b: jitted(x, w, b))
+        return jax.make_jaxpr(lambda x, w, b: outer(x, w, b))(
+            jax.ShapeDtypeStruct((256, 384), jnp.bfloat16),
+            jax.ShapeDtypeStruct((384, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((256,), jnp.bfloat16),
+        )
+
+    def nested_bodies(program_jaxpr):
+        outer_body = program_jaxpr.jaxpr.eqns[0].params["jaxpr"]
+        inner_body = outer_body.jaxpr.eqns[0].params["jaxpr"]
+        return outer_body, inner_body
+
+    def refusal_answers(reads):
+        return {key: answer for key, (_, answer) in _facts.of(report.refusals_of, reads).items()}
+
+    closed_1, closed_2, closed_3 = make_outer(), make_outer(), make_outer()
+
+    with report.refusals(), generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        assert report.refusal_snapshot() == ()
+        with _facts.recording() as cold_reads, tuning.seen() as cold_seen:
+            rewritten_1 = algebra.rewritten_program(closed_1)
+        outer_1, inner_1 = nested_bodies(rewritten_1)
+        cold_refusals = refusal_answers(cold_reads)
+        assert cold_seen and cold_refusals
+        assert all(answer == frozenset() for answer in cold_refusals.values())
+        chosen_obs = next(obs for obs in cold_seen if obs.config is not None)
+        chosen_config = chosen_obs.config
+        assert chosen_obs.digest is not None
+        refused_launch = (chosen_obs.digest, chosen_config)
+
+        # An unrelated refusal changes the global refusal snapshot without invalidating this route.
+        report.refuse([("unrelated_launch_for_isolation_witness", "unrelated_cfg", ("dew_gmm",))])
+        assert len(report.refusal_snapshot()) == 1
+        with _facts.recording() as warm_reads, tuning.seen() as warm_seen:
+            rewritten_2 = algebra.rewritten_program(closed_2)
+        outer_2, inner_2 = nested_bodies(rewritten_2)
+        assert outer_2 is outer_1 and inner_2 is inner_1
+        assert [obs.config for obs in warm_seen] == [obs.config for obs in cold_seen]
+        assert refusal_answers(warm_reads) == cold_refusals
+
+        def assert_recomputed(rewritten_after, post_seen) -> tuple:
+            outer_after, inner_after = nested_bodies(rewritten_after)
+            assert outer_after is not outer_1 and inner_after is not inner_1
+            assert all((obs.digest, obs.config) != refused_launch for obs in post_seen)
+            if not post_seen:
+                assert any(eqn.primitive is jax.lax.dot_general_p for eqn in inner_after.jaxpr.eqns)
+            return outer_after, inner_after
+
+        # Refusing the launch's own chosen config must invalidate and recompute even through the outer
+        # cached body hit (`closed_2` via `_REWRITTEN`, and `closed_3` via `_STRUCTURAL_CLOSED`).
+        report.refuse_launch(chosen_obs.op, chosen_obs.arguments, chosen_config, {"dew_gmm"})
+        with tuning.seen() as same_body_seen:
+            rewritten_same = algebra.rewritten_program(closed_2)
+        outer_after_same, inner_after_same = assert_recomputed(rewritten_same, same_body_seen)
+
+        with tuning.seen() as structural_seen:
+            rewritten_3 = algebra.rewritten_program(closed_3)
+        outer_after_3, inner_after_3 = assert_recomputed(rewritten_3, structural_seen)
+        if any(obs.config is not None for obs in same_body_seen):
+            assert outer_after_3 is outer_after_same and inner_after_3 is inner_after_same
