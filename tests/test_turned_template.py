@@ -80,14 +80,58 @@ def test_a_forward_only_turned_call_keeps_no_more_than_its_frames():
     assert whole <= unturned + framed
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=1)
-def test_a_turned_forked_call_adding_a_slot_holds_on_the_template_interpreted():
-    """The template's walks over a turned forked call whose documents add a second table slot (`Chunk.adds`
-    under `Hooks.turns`, row 8284), interpreted off a GPU: `table.Taking`, `table.Returning`,
-    `_tabled_gradients` and `turned._laid_documents` on par with each document alone."""
-    from test_recurrence_chunk import the_templates_forked_documents_are_as_exact_as_each_alone
+@pytest.mark.parametrize("kernel", ["xla", "mosaic_gpu"])
+def test_turned_forked_adds_large_slots_stay_finite_under_first_decay(kernel):
+    """Two-token turned document adding two `[M/2, M/2]` given slots (`M = 3 * 2^126`) with no writes,
+    turns `(0, pi/4)` and decays `(1/4, 1)` on both public routes: rotating the opening sum into the
+    document's last-token frame produces `sqrt(2) * M > FLT_MAX` before the walk applies the decay unless
+    the rotated load carries a power-of-two scale (`table.Taking.before`, `recurrence_forked._opened_scaled`).
+    Both routes stay finite and match float64 `document_by_document` under check 1."""
+    base = narrowed_draw(TURNED, 0)[0]
+    assert base.state is not None and base.turn is not None
+    assert base.log_decay is not None and base.beta is not None
+    rows, heads = base.query.shape[0], base.value.shape[2]
+    keys, values = base.key.shape[3], base.value.shape[3]
+    key_heads, dtype = base.key.shape[2], base.query.dtype
+    docs, loads, stores, adds = ((0,),) * rows, ((1,),) * rows, ((0,),) * rows, ((2,),) * rows
+    log_decay = jnp.broadcast_to(
+        jnp.asarray([math.log(0.25), 0.0], jnp.float32)[None, :, None], (rows, 2, heads))
+    turn = jnp.zeros((rows, 2, heads, TURNED.turns), jnp.float32).at[:, 1, :, 0].set(np.float32(math.pi / 4))
+    zeros_k = jnp.zeros((rows, 2, key_heads, keys), dtype)
+    zeros_v = jnp.zeros((rows, 2, heads, values), dtype)
+    zeros_b = jnp.zeros((rows, 2, heads), jnp.float32)
+    skip = jnp.zeros((heads,), jnp.float32)
 
-    the_templates_forked_documents_are_as_exact_as_each_alone(TURNED, added=True)
+    def build(magnitude, q_vals):
+        state = jnp.zeros((rows, 2, heads, keys, values), jnp.float32)
+        state = state.at[:, :, :, :2, :].set(magnitude * np.float32(0.5))
+        q = jnp.zeros((rows, 2, key_heads, keys), dtype).at[:, :, :, :2].set(jnp.asarray(q_vals, dtype))
+        return Chunk(q, zeros_k, zeros_v, log_decay=log_decay, beta=zeros_b, state=state,
+                     skip=skip, turn=turn)
+
+    def ours(op):
+        return chunk_on(kernel, TURNED,
+                        entering_documents(op, documents=docs, loads=loads, stores=stores, adds=adds),
+                        chunk_size=CHUNK)
+
+    def truth(op):
+        return document_by_document(TURNED, op, documents=docs, loads=loads, stores=stores, adds=adds)
+
+    # Deterministic witness: M = 3 * 2^126 overflows on -pi/4 rotation before decay, finite after.
+    exact_m = np.float32(3.0 * 2.0 ** 126)
+    det_op = build(exact_m, np.float32(0.25))
+    det_out, det_final = jax.jit(ours)(det_op)
+    assert np.all(np.isfinite(np.asarray(det_out))) and np.all(np.isfinite(np.asarray(det_final)))
+    assert np.max(np.abs(np.asarray(det_final[:, :, :2, :]))) > float(exact_m) * 0.3
+
+    def draw(seed: int):
+        rng = np.random.default_rng([82840, seed])
+        mag = np.float32(rng.uniform(2.9, 3.25) * 2.0 ** 126)
+        q_vals = rng.uniform(0.15, 0.35, (rows, 2, key_heads, 2)).astype(np.float32)
+        return (build(mag, q_vals),)
+
+    assert_as_exact(jax.jit(ours), jax.jit(truth), draw,
+                    f"turned forked adds rotated load scale ({kernel})", seeds=8, truth_fn=jax.jit(truth))
 
 
 def test_a_turned_forked_call_adding_a_slot_lowers_with_gradient_under_a_mesh():

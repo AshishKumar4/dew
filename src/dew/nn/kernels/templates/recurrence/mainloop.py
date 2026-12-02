@@ -74,6 +74,7 @@ from dew.nn.kernels.templates.recurrence.table import (
     table_landing,
     table_stored,
     taken_by,
+    turn_load_scale,
 )
 from dew.nn.kernels.templates.resources import largest_live_set
 
@@ -2158,7 +2159,7 @@ def _prefetched_ends(call: Call, prefix: tuple, head, n) -> tuple:
 
 
 def _keys_gated_write(call: Call, slots, keys: Operand, values: Operand, loaded, state, issue, role: int,
-                      bv: int) -> list:
+                      bv: int, *, load_scale=None) -> list:
     """`_states`' step's memory where the write's gate takes the keys' side (`Call.gated_keys`): each key
     row gated by its write gate and decay to the chunk's end, in their form for the product
     (`Call.write_keys`), the values as they are (`algebra.keys_gated_carried`), from `loaded` (`_states`'
@@ -2166,13 +2167,16 @@ def _keys_gated_write(call: Call, slots, keys: Operand, values: Operand, loaded,
     assert loaded is not None, "a decay a head's walk prefetches its prefix"
     (ending, ending_low), (gate, low), betas, memory = loaded
     ends = algebra.range_decay((ending, ending_low), (gate, low)) * betas
+    decays = algebra.raised(*memory)[:, None]
+    if load_scale is not None:
+        decays = decays * load_scale
     return algebra.keys_gated_carried(
         state, lambda i: stream_tile(slots, "keys", keys, columns=pl.ds(i * call.block, call.block)),
         stream_tile(slots, "values", values, columns=pl.ds(role * bv, bv)), ends,
-        [algebra.raised(*memory)[:, None]] * (call.width // call.block), call.write_keys.dtype, issue)
+        [decays] * (call.width // call.block), call.write_keys.dtype, issue)
 
 
-def _gated_write(call: Call, corrected, loaded) -> tuple:
+def _gated_write(call: Call, corrected, loaded, *, load_scale=None) -> tuple:
     """`_states`' step's write gated to its chunk's end and each key slice's decay `[block, 1]` across the
     chunk, from `loaded` (`_states`' prefetch, a step ahead): under a decay a key dimension the corrected
     values as they are and each slice's rows' decays at the chunk's last token (`_prefetched_ends`); under
@@ -2181,11 +2185,13 @@ def _gated_write(call: Call, corrected, loaded) -> tuple:
     slices = call.width // call.block
     assert loaded is not None, "a states walk prefetches its prefix"
     if call.per_key:
-        return corrected, [algebra.raised(*limbs)[:, None] for limbs in loaded]
+        decays = [algebra.raised(*limbs)[:, None] for limbs in loaded]
+        return corrected, decays if load_scale is None else [d * load_scale for d in decays]
     (ending, ending_low), (gate, low), _, memory = loaded
-    return (algebra.scalar_write(corrected, ending, gate, ending_low, low),
-            [algebra.raised(*memory)[:, None]] * slices)
-
+    decays = algebra.raised(*memory)[:, None]
+    if load_scale is not None:
+        decays = decays * load_scale
+    return algebra.scalar_write(corrected, ending, gate, ending_low, low), [decays] * slices
 
 def _last_write(call: Call, keys: Operand, k_ref, row, final_token, key_columns, columns, gated) -> tuple:
     """`algebra.carried`'s `last` for a chunk at `row` whose last real token is its `final_token`-th: that
@@ -2333,28 +2339,26 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
 
         def _states_step(lands, issue, scratch, column, role, n, slots, state, accumulators, loaded=None):
             span = pl.ds(n * chunk, chunk)
+            turned_loads = table_refs[1] if table is not None and table.turning is not None else None
+            load_scale = turn_load_scale(turned_loads, n)
             for i, part in enumerate(state):
                 memory_stored(call, h_ref, part, i, memory(n, i), column, bv, lands, before_store)
             if call.gated_keys:
-                # The values as they are the write's operand and their own corrected values: none formed.
-                state = _keys_gated_write(call, slots, keys, values, loaded, state, issue, role, bv)
-                return state, accumulators
+                return _keys_gated_write(call, slots, keys, values, loaded, state, issue, role, bv,
+                                         load_scale=load_scale), accumulators
             tile = stream_tile(slots, "values", values, columns=pl.ds(role * bv, bv)).value()
             if delta:
-                def weights(i):
-                    return stream_tile(slots, "w", held, columns=pl.ds(i * call.block, call.block))
-
-                corrected = algebra.corrected(tile, weights, state, held.dtype, issue)
+                corrected = algebra.corrected(
+                    tile, lambda i: stream_tile(slots, "w", held, columns=pl.ds(i * call.block, call.block)),
+                    state, held.dtype, issue, state_scale=load_scale)
             else:
-                # A decay a key dimension's prefetch its prefix's alone (`_prefetched_ends`).
                 betas = family.rows_of(beta_ref.at[h, span]) if call.per_key or loaded is None else loaded[2]
-                written = algebra.weighted("apply_u", None, tile, betas, issue)
-                corrected = algebra.corrected(written, None, state, held.dtype, issue)
+                corrected = algebra.corrected(algebra.weighted("apply_u", None, tile, betas, issue),
+                                              None, state, held.dtype, issue)
             before_store()
             held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
                        family=family, smem=lands["corrected"], wait=False)
-            gated, decay = _gated_write(call, corrected, loaded)
-            # An fp32 call's last real token's write outside the product; a 16-bit call's is fla's product.
+            gated, decay = _gated_write(call, corrected, loaded, load_scale=load_scale)
             separate = (_last_write(call, keys, k_ref, n * chunk, taken_ref[n] - 1, h // keyed * width,
                                     column_sums(call, scratch), gated) if held.parts > 1 else None)
             state = algebra.carried(
