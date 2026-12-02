@@ -1333,9 +1333,11 @@ def test_the_mosaic_forward_of_values_at_fp32s_largest_is_as_exact_as_the_refere
     if not interpreted and not ON_HOPPER:
         pytest.skip("compiled natively on Hopper (row 6881)")
     seeds, family = SEEDS[family], FAMILIES[family]
+    # A compiled arm owns its numerical span arguments, not the family's host-side draw or tier state.
+    spans_key = _spans_key(family.spans)
 
     def forward(query, key, value, extra):
-        spans = _spans(family, query, key)
+        spans = _spans_from_key(spans_key, query, key)
         # An fp32 call's Mosaic parts are the default precision's alone (`MosaicForward.refusal`); the suite
         # runs at HIGHEST.
         if interpreted:
@@ -1550,11 +1552,13 @@ def _normalized_first(family: Family) -> Callable:
     """A reference that rounds its logits to the call's dtype and normalizes its weights before narrowing
     them for their product with the values (torch's scaled dot-product attention's math path: its product
     of the query and keys in the inputs' dtype, the softmax over it, then the weights narrowed)."""
+    keep = family.keep
+
     def attend(query, key, value, extra):
         del extra
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key, preferred_element_type=jnp.float32)
         logits = (logits.astype(query.dtype).astype(jnp.float32) * query.shape[-1] ** -0.5)
-        weights = jax.nn.softmax(jnp.where(jnp.asarray(family.keep), logits, -jnp.inf), axis=-1)
+        weights = jax.nn.softmax(jnp.where(jnp.asarray(keep), logits, -jnp.inf), axis=-1)
         out = jnp.einsum("bhqk,bkhd->bqhd", weights.astype(value.dtype), value,
                          preferred_element_type=jnp.float32)
         return out.astype(query.dtype)
@@ -1566,17 +1570,54 @@ def _unnormalized(family: Family) -> Callable:
     """A reference that narrows its weights at the row's maximum unnormalized for their product with the
     values and divides the sums by the fp32 weights' sum after it (FlashAttention's: its `P` in the inputs'
     dtype, its row sums in fp32), so a small share keeps the bits its denominator would take."""
+    keep = family.keep
+
     def attend(query, key, value, extra):
         del extra
         logits = jnp.einsum("bqhd,bkhd->bhqk", query, key,
                             preferred_element_type=jnp.float32) * query.shape[-1] ** -0.5
-        logits = jnp.where(jnp.asarray(family.keep), logits, -jnp.inf)
+        logits = jnp.where(jnp.asarray(keep), logits, -jnp.inf)
         weights = jnp.exp(logits - jnp.max(logits, axis=-1, keepdims=True))
         sums = jnp.einsum("bhqk,bkhd->bqhd", weights.astype(value.dtype), value,
                           preferred_element_type=jnp.float32)
         return (sums / jnp.swapaxes(weights.sum(axis=-1), 1, 2)[..., None]).astype(query.dtype)
 
     return attend
+
+
+def test_stability_arms_reuse_prepared_computations_not_their_host_draws(tmp_path):
+    """Prepare a real stability reference on CPU and call its executable from a fresh process. The
+    preparing process has a different tier environment, not a different numerical program. Changing
+    the mask without changing any input shape must still be refused."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    subprocess.run([sys.executable, "-c", "from test_attention_stability import _prepared_reference as run; "
+                    "import os, sys; os.environ['DEW_TIER_PREPARE'] = '1'; run(sys.argv[1])", str(tmp_path)],
+                   cwd=Path(__file__).parent, check=True)
+    _prepared_reference(tmp_path, consume=True)
+
+
+def _prepared_reference(directory, *, consume=False):
+    from reference_error import ahead_arm
+    from truths_ahead import MissingTruth, compiled_truths
+
+    family = FAMILIES["values at fp32's largest over 2 equal keys"]
+    q, k, v, extra, _ = _cast(family, family.draw)(0)
+    # Use exactly representable, unequal values to distinguish a served executable from prepare's zeros.
+    v = np.broadcast_to(np.asarray([0, 2], np.float32)[None, :, None, None], v.shape)
+    inputs = (q, k, v, extra)
+    with compiled_truths(directory, prepare=not consume, stamp="stability"):
+        arm = ahead_arm(jax.jit(_normalized_first(family)), "stored equal-key mean")
+        got = arm(*inputs)
+        if consume:
+            np.testing.assert_array_equal(got, np.ones_like(q))
+            changed = dataclasses.replace(family, keep=family.keep & (np.arange(2) == 0))
+            other = ahead_arm(jax.jit(_normalized_first(changed)), "stored equal-key mean")
+            with pytest.raises(MissingTruth):
+                other(*inputs)
+
 
 
 REFERENCE_FORMS = {"jax's attention": lambda family: _reference(family, anchored=False),
@@ -1803,11 +1844,12 @@ def _decoded(family: Family, natural: bool | None) -> tuple[Callable, Callable]:
     family's slice count pinned, and the family's draw without its cotangent (a decode step has no
     backward)."""
     lengths = family.spans.get("lengths")
+    splits = family.splits
     form = {} if natural is None else {"natural": natural}
 
     def decoded(query, key, value, sinks):
         count = np.full(query.shape[0], key.shape[1]) if lengths is None else lengths
-        return _decode_attend(query, key, value, count, family.splits, sinks=sinks, **form)
+        return _decode_attend(query, key, value, count, splits, sinks=sinks, **form)
 
     def forward(seed):
         return _cast(family, family.draw)(seed)[:4]
