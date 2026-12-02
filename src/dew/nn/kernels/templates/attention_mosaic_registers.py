@@ -22,6 +22,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _width,
     bundle_of,
     dq_shared,
+    finishes_whole,
     forward_block_plan,
     peak_hook_tiles,
     powered_in_kernel,
@@ -138,18 +139,21 @@ def _converted(block_k: int, *widths: int) -> list[list[tuple]]:
 
 def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, value_width: int, dtype, *,
                         residuals: bool, plan: BlockPlan | None = None, masked: bool = False) -> int:
-    """Wide (>128) inference epilogue's live registers (chunked, or whole-width finish + masked preserve):
+    """A wide inference epilogue's live registers, past `finishes_whole` (chunked, or whole-width finish and
+    masked preserve):
     beside the sums carried, a chunk's quotient fp32 and, where its 16-bit output settles its overflow
     midpoint in registers unhooked (`algebra.settled_store`, `midpoint_settled`), the settle's compared
     operand, its select written over the quotient; its store narrowed to the output dtype; or the peak live
     tiles during a pointwise hook, including its quotient and sides, not in addition to them. A third fp32
     tile priced an A100's and an A10's one launch 256 wide 284 where ptxas held it spill-free at 255 under
     no hook, a causal mask and a softcap alike (probe oa6-epi, row 6216)."""
-    if residuals or not family.budgets_registers or family.places_on_role or value_width <= 128:
+    if (residuals or not family.budgets_registers or family.places_on_role
+            or finishes_whole(family, block_q, value_width)):
         return 0
     block = plan or BlockPlan(split=False, out_dtype=None, output_hook=False)
     ed = dtype if block.out_dtype is None else block.out_dtype
-    w = block.epilogue_chunk(family, value_width, dtype, training=residuals, masked=masked) or value_width
+    w = block.epilogue_chunk(family, value_width, dtype, rows=block_q, training=residuals,
+                             masked=masked) or value_width
     r, live = family.row_registers(block_q, jnp.float32), resources.live_registers
     hooked = peak_hook_tiles(block.program.jaxpr, (block_q, value_width), chunk=w) if block.pointwise else ()
     settles = jnp.dtype(ed).itemsize == 2 and not block.output_hook

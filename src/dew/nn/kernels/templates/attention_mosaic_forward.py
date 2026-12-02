@@ -1649,7 +1649,8 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
             kept = state.acc.scaled(ratio)
             out_stage(lambda stage: family.stored((kept,), (out_view,), smem=stage))
         elif program.block_plan is not None and (chunk := program.block_plan.epilogue_chunk(
-                family, state.acc.shape[-1], out_view.dtype, masked=keep is not None, kept=False)):
+                family, state.acc.shape[-1], out_view.dtype, rows=state.acc.shape[0], masked=keep is not None,
+                kept=False)):
             # The launch's one plan (`_launched`), its hook's program traced there alone.
             sliced = program.block_plan.sliced()
             # so `state.acc` and `output` fit without spilling (rows 5272, 10864); the output hook, its
