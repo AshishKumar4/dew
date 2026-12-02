@@ -769,8 +769,8 @@ def test_a_merges_three_passes_reuse_only_its_resident_slices(backend):
     def work(cache):
         part = dataclasses.replace(target, l2_bytes=cache)
         return merged._launch_for_block(algebra.units_of(SPECS["fold"]), padded, stacked, queries, width,
-                                        block, part, has_initial=True, out_dtype=jnp.bfloat16, out_heads=heads,
-                                        family="mma.sync" if backend == "mosaic" else None)[0]
+                                        block, part, has_initial=True, out_dtype=jnp.bfloat16,
+                                        out_heads=heads, family="mma.sync" if backend == "mosaic" else None)[0]
 
     fits, exceeds = work(capacity), work(capacity - 1)
     assert (fits.device_bytes, fits.l2_bytes) == (cold + other, issued - 4 * (v.size + s.size))

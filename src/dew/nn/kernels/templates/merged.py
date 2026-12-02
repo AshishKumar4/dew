@@ -342,14 +342,14 @@ def _chunks(slices: int, read: Callable[[jax.Array], tuple]) -> tuple[Callable, 
 
 
 
-def _sector_bytes(shape: tuple[int, ...], used: tuple[int, ...], item: int) -> int:
+def _sector_bytes(shape: tuple[int, ...], used: tuple[int, ...], element_bytes: int) -> int:
     """Distinct sector bytes in a dense array's origin-aligned rectangular slice. A gap in the
     query or channel extent need not span a whole sector. Count a sector shared by adjacent runs
     once. Only offsets modulo a sector differ, however many slices and heads the grid covers.
     """
     if not all(used):
         return 0
-    pitch = extent = payload = item
+    pitch = extent = payload = element_bytes
     stripes = []
     for full, take in zip(reversed(shape), reversed(used), strict=True):
         if take > 1 and pitch != payload:
@@ -486,8 +486,8 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
             unique = rows * slices * (cols * padded_item + 2 * stacked_item)
             rereads = 3 * pass_bytes - unique
             total_device_bytes = values + stats + initial_bytes + side_bytes + written
-    total = dataclasses.replace(emitted_total, device_bytes=total_device_bytes, l2_bytes=rereads,
-                                span=float(passes), kernels=1.0, chains=(*emitted_total.chains, waited, *slots))
+    total = dataclasses.replace(emitted_total, device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
+                                span=float(passes), chains=(*emitted_total.chains, waited, *slots))
     return total, launched
 
 
