@@ -29,7 +29,7 @@ def test_the_gated_mlp_matrix_holds_on_this_gpu(part):
 @pytest.mark.gpu(reason="the model-width wide and paired products must hold on their native launches")
 @pytest.mark.generations("sm80", "sm90", "sm100")
 @pytest.mark.parametrize(("target", "form", "keep"), [
-    ("sm80", "wide", False), ("sm90", "wide", False), ("sm100", "wide", False),
+    ("sm80", "wide", False), ("sm80", "wide", True), ("sm90", "wide", False), ("sm100", "wide", False),
     *((target, "fused", keep) for target in ("sm90", "sm100") for keep in (False, True)),
 ])
 def test_a_model_width_gated_mlp_holds_native_check_1(target, form, keep):
@@ -53,9 +53,10 @@ def test_a_model_width_gated_mlp_holds_native_check_1(target, form, keep):
 
     def under(route, call):
         def arm(*args):
-            choices = {} if route == "apart" else {"grouped_matmul": "mosaic"}
+            choices = {"grouped_matmul": "mosaic"} if route == "fused" else {}
             with (generation.chosen(gated_mlp=route, **choices), generation.routes() as routes,
-                  recomputing(() if keep else (Residual.GATED_PRODUCT,))):
+                  recomputing(() if keep else (Residual.GATED_PRODUCT,),
+                              retained=(Residual.GATED_PRODUCT,) if keep else ())):
                 result = call(*args)
             assert {entry.kernel for entry in routes if entry.choice == "gated_mlp"} == {route}
             return result
