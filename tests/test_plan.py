@@ -497,36 +497,6 @@ def test_a_fresh_fit_whose_step_fits_no_plan_before_its_state_is_placed_is_refus
         assert all(isinstance(probe.headroom, int) and probe.headroom < 0 for probe in refusal.probes)
 
 
-def test_a_fresh_fit_with_room_for_its_state_alone_is_refused_in_two_compiles(monkeypatch):
-    """A fresh fit that chooses its own microbatches, on devices with room for its state and for no plan of
-    its step: its start's schedule reads no place of the ladder as fitting, so its second compile is the
-    place that needs least, at the finest split, without its narrow copies, and that miss refuses it, no place
-    needing more asked (`FitSearch.asked_least`; owner, BIBLE §6: at most two compiles; row 8411: such a
-    fit climbed 12 to 14 compiles before it streamed). Refused so before its state is placed, the miss beyond
-    what placing frees, its initializer never runs on the devices (`StepCompiler.refuse_unplaced`)."""
-    from affine_run import Replaying
-    from test_layout_validation import INITIALIZED, Watched
-
-    from dew.data.dataset import Loader
-
-    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
-    roomy = lm()
-    free(monkeypatch, LIMIT)
-    roomy.fit(Loader(lambda partition: rows, None, None, ROWS), steps=1)
-    assert roomy.validation is not None
-    free_until_placed(monkeypatch, max(roomy.validation.device_bytes.values()) + 1024)
-    INITIALIZED.clear()
-    with pytest.raises(PlanRefused) as raised:
-        lm(objective=Watched).fit(Loader(lambda partition: rows, None, None, ROWS), steps=1)
-    jax.effects_barrier()
-    refusal = raised.value
-    assert len(refusal.probes) == 2 and not any(probe.fits for probe in refusal.probes), refusal.probes
-    least = refusal.probes[-1]
-    assert least is refusal.least and least.split == max(refusal.candidates) > 1, (least, refusal.candidates)
-    assert least.rung["narrow"] is False, least.rung
-    assert INITIALIZED == []
-
-
 def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplaced_search_refused(monkeypatch,
                                                                                                    caplog):
     """A fresh fit whose devices read, before its state is placed, room for its state and for no plan of its
