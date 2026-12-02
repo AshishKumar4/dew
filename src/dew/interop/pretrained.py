@@ -2242,6 +2242,13 @@ def _translated(config: Mapping[str, object],
             raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; this "
                              "source states no quantization")
         tensors, banks = quantized_loads.packed_banks(tensors, codec)
+        if (quantized_inputs := sorted(name for name in banks if codec.input_kind(name) != 'none')
+                ) and np.dtype(dtype) != np.dtype(jax.numpy.bfloat16):
+            # A packed product rounds its rows to bfloat16 (`dew.nn.dense.Dense._packed`): an input its
+            # layer quantized and dequantized in another dtype (W4A4's) would round twice, which its
+            # source's product does not.
+            raise ValueError(f"{quantized_inputs[0]} quantizes its input, which a packed product reads in "
+                             f"bfloat16 alone; load it at dtype='bfloat16' or without packed_weights")
         # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
         # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
         # load places none.
