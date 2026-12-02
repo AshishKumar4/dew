@@ -650,8 +650,8 @@ class Certification:
 
 
 _CERTIFIED: dict[tuple, Certification] = {}
-"""Each launch certified (`certified`), by its identity, config, device and product; a hooked one's accepted
-by its program too (`(key, program)`, `_captured_program`)."""
+"""Each launch certified (`certified`), by its identity, config, device and product; a hooked one's by its
+program too (`(key, program)`), a refusal of it by its identity as well (`_kept_certification`)."""
 
 _UNCERTIFIED: dict[tuple, str] = {}
 """Each launch certification could not compile alone (`certified`), by its identity, config, device and
@@ -705,9 +705,8 @@ class _AsideLaunch:
     """A launch certified aside (`certifying_aside`): what `certified` read of it, each reporting scope it
     was taken in (`_reporting`; the first its queueing's, another for each scope that took it again, which
     its one replay's verdict is recorded in too, row 12007), and its replay's kernels to come once its call
-    was reached (`capture`), from a lowering the block reserved (`owned`) or another caller's it reads. A
-    hooked launch's (`hooked`) is held by its captured program (`program`, its fingerprint) once its call was
-    reached, its verdict stored by that program's key too (`captured`)."""
+    was reached (`capture`), from a lowering the block reserved (`owned`) or another caller's it reads; a
+    hooked launch's (`hooked`) held by its call's program once its call was reached (`_captured_program`)."""
     op: "KernelOp"
     arguments: "tokamax.BoundArguments"
     config: Hashable
@@ -718,8 +717,6 @@ class _AsideLaunch:
     kernels: Future | None = None
     owned: bool = False
     hooked: bool = False
-    program: str | None = None
-    captured: str | None = None
 
 
 @dataclasses.dataclass
@@ -853,9 +850,9 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
                 _uncertified_launch(key, each.op, each.config, error)
                 continue
             # Its verdict stored by its tree's key and, compiled here, its kernels' (`verdicts.lowered_key`);
-            # a hooked launch's by its captured program's, its tree's key a refusal's alone.
+            # a hooked launch's tree's key a refusal's alone.
             tree = (each.stored,)
-            stored = (() if each.hooked else tree) + (() if read else (lowered,)) + (each.captured,)
+            stored = (() if each.hooked else tree) + (() if read else (lowered,))
             refusing = tree if each.hooked else ()
             spilling = _kept_certification(key, each.op, each.config, each.reverse, kernels, stored,
                                            each.device, read=read, refused=refusing).refused
@@ -1138,7 +1135,7 @@ def _certified_lowered(key: tuple, op, arguments: "tokamax.BoundArguments", conf
     try:
         kernels, lowered_key, read = reserved.future.result()
     except jax.errors.JaxRuntimeError as error:
-        _uncertified_launch(program, op, config, error)
+        _uncertified_launch(program, op, config, error, reserved.future)
         return None
     written = () if read else (lowered_key,)
     return _kept_certification(program, op, config, reverse, kernels, written, device, read=read,
@@ -1161,14 +1158,16 @@ def _traced_for(device) -> bool:
     return (arch.major, arch.minor) == capability
 
 
-def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception) -> None:
+def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception, future: Future | None = None
+                        ) -> None:
     """XLA refuses the launch alone (a collective's devices): its program's compile reads it as it did
-    before certification (`settled`), and the gate names it (`uncertified`)."""
+    before certification (`settled`), and the gate names it (`uncertified`); its lowering's reservation
+    (`future`'s, where given) retired with it."""
     _log.warning("launch %s at %s is not certified: XLA does not compile it alone (%s)",
                  type(op).__name__, config, str(error)[:200])
     with _GUARD:
         _UNCERTIFIED[key] = str(error)[:400]
-        lowerings.withdrawn(key)
+        lowerings.withdrawn(key, future)
 
 
 def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels: dict,
@@ -1191,6 +1190,9 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
     found = Certification(type(op).__name__, config, reverse, kernels, read, device)
     with _GUARD:
         found = _CERTIFIED.setdefault(key, found)
+        if found.refused and _launch_of(key) is not key:
+            # A hooked program's refusal its identity's too, which `certified` reads before a call is traced.
+            _CERTIFIED.setdefault(_launch_of(key), found)
         lowerings.withdrawn(key)
     if not found.refused:
         _progressed(_launch_of(key))
@@ -1209,9 +1211,9 @@ def _progressed(key: tuple) -> None:
 
 
 def certifications() -> tuple[Certification, ...]:
-    """Each launch certified in this process (`certified`)."""
+    """Each launch certified in this process (`certified`), once however many keys hold it."""
     with _GUARD:
-        return tuple(_CERTIFIED.values())
+        return tuple({id(found): found for found in _CERTIFIED.values()}.values())
 
 
 @contextlib.contextmanager
@@ -1426,36 +1428,25 @@ def capture(key: tuple, closed) -> None:
 
 def _captured_program(aside: Aside, key: tuple, each: _AsideLaunch, closed
                       ) -> tuple[tuple, _AsideLaunch | None]:
-    """A hooked launch's capture (`capture`) held by its call's program (`tuning_evidence.fingerprint` of
-    `closed`): its pending entry under `(key, program)`, which a call of another program of its identity
-    never shares, read from the program's stored verdict where one is (`verdicts.captured_key`); None where
-    a call of its program is already pending or certified, its reporting scopes joined to it."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.tuning_evidence import fingerprint
-
-    program = fingerprint(closed)
-    held = (key, program)
+    """A hooked launch's capture (`capture`) held by its call's program in this process (`(key, program)`,
+    the digest of `closed`'s text: every equation and parameter as it prints, no constant read off its
+    devices), which a call of another program of its identity never shares; a later process reads its
+    verdict by its replay's lowered kernels (`verdicts.lowered_key`). None where a call of its program is
+    already pending, certified or failed here, its reporting scopes joined to it."""
+    held = (key, hashlib.sha256(str(closed.jaxpr).encode()).hexdigest())
     with _GUARD:
         aside.pending.pop(key, None)
         if (known := aside.pending.get(held)) is not None:
-            known.reporting.extend(found for found in each.reporting if found not in known.reporting)
+            known.reporting.extend(found for found in each.reporting
+                                   if not any(had[0] is found[0] and had[1] is found[1]
+                                              for had in known.reporting))
             return held, None
         if held in _CERTIFIED:
             # Its verdict this block's to apply as a settle applies one (`_settled_captures`).
-            aside.pending[held] = dataclasses.replace(each, kernels=_settled_future(None), program=program)
+            aside.pending[held] = dataclasses.replace(each, kernels=_settled_future(None))
             return held, None
-    target = verdicts.verdict_target(each.device)
-    captured = verdicts.captured_key(program, each.config, each.reverse,
-                                     op_provenance(each.op, each.arguments.arguments), target)
-    each = dataclasses.replace(each, program=program, captured=captured)
-    verdict = None if captured is None else tuning.stored_verdict(target, captured)
-    if isinstance(verdict, dict):
-        # Read by its program's key, which it then writes again nowhere.
-        with _GUARD:
-            aside.pending[held] = dataclasses.replace(each, kernels=_settled_future((verdict, None, True)),
-                                                      captured=None)
-        return held, None
-    with _GUARD:
+        if held in _UNCERTIFIED:
+            return held, None
         aside.pending[held] = each
     return held, each
 
