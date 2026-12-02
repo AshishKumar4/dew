@@ -473,6 +473,12 @@ def dq_issued(sums: DqSums, weights: jax.Array, cotangents: jax.Array, slopes, s
             (before * over, weights_parts(coefficients * expand(over, coefficients), dtype, rows)))
 
 
+def dq_denominator(prior: jax.Array, state_total: jax.Array, key_mass: jax.Array):
+    """The step's denominator and ratio to the forward's, also the fast dQ-only finish."""
+    total = jnp.where(prior != prior, prior, state_total + key_mass)
+    return total, jnp.where(total > 0, prior / jnp.where(total > 0, total, 1.0), 0.0)
+
+
 def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax.Array,
               shares: tuple[jax.Array, jax.Array], peak: jax.Array, anchor: jax.Array, delta: jax.Array, *,
               accurate: bool):
@@ -489,8 +495,7 @@ def dq_finish(sums: DqSums, prior: jax.Array, state_total: jax.Array, peak0: jax
     denominator, the keys' share of the weights, and the hook gradients; a row the forward read NaN for its
     lack of mass (its `prior` NaN, `algebra.nan_massless`) keeps its NaN denominator, which the dK/dV launch's
     weights take."""
-    total = jnp.where(prior != prior, prior, state_total + sums.mass)
-    ratio = jnp.where(total > 0, prior / jnp.where(total > 0, total, 1.0), 0.0)
+    total, ratio = dq_denominator(prior, state_total, sums.mass)
     over = inverse(total)
     mass, residual = sums.mass * over, sums.residual * ratio
     refined = refinement(residual, mass, peak0, shares, peak, total, anchor, delta)
