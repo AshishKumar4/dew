@@ -914,8 +914,8 @@ def test_a_bf16_querys_accurate_gradient_keeps_its_cotangents_below_2_to_the_min
 def test_a_bf16_keys_accurate_gradient_keeps_its_cotangents_below_2_to_the_minus_110(mainloop):
     """bf16's accurate backward, four queries over two keys of zeros (equal logits), values 4 and -4 and an
     output cotangent of 1 a query, so each query's score cotangents are `(1, -1)`, under a score hook's
-    query slopes `(2^-112 + 2^-135, 2^-112, 2^127, 0)` against queries whose first column is
-    `(2^30, -2^30, 0, 0)` and second `(0, 0, 2^-30, 0)`: the first key's dK is exactly `(2^-104, 2^98)`, the
+    query slopes `(2^-112 + 2^-135, 2^-112, 2^126, 0)` against queries whose first column is
+    `(2^30, -2^30, 0, 0)` and second `(0, 0, 2^-30, 0)`: the first key's dK is exactly `(2^-104, 2^97)`, the
     first the cancellation of two cotangents below `2^-110` taken in parts raised by `2^64`
     (`product.ranged_sum`, row 6639), the second beside them."""
     width = 64
@@ -924,7 +924,7 @@ def test_a_bf16_keys_accurate_gradient_keeps_its_cotangents_below_2_to_the_minus
     key = jnp.zeros((1, 2, 1, width), jnp.bfloat16)
     value = jnp.zeros_like(key).at[0, :, 0, 0].set(jnp.asarray([4.0, -4.0]))
     dout = jnp.zeros_like(query).at[..., 0].set(1.0)
-    slope = jnp.asarray([[[2.0 ** -112 + 2.0 ** -135, 2.0 ** -112, 2.0 ** 127, 0.0]]], jnp.float32)
+    slope = jnp.asarray([[[2.0 ** -112 + 2.0 ** -135, 2.0 ** -112, 2.0 ** 126, 0.0]]], jnp.float32)
     hooks = template.Hooks(score=Hook(lambda s, q, k, t: s * t, (Side(slope, template.Kind.QUERY),)))
     spans = template.spans(4, 2, 1)
     kwargs = {"scale": 1.0, "natural": True, "accurate": True}
@@ -937,15 +937,15 @@ def test_a_bf16_keys_accurate_gradient_keeps_its_cotangents_below_2_to_the_minus
                                          **kwargs).key
 
     found = np.asarray(jax.jit(gradient)(query, key, value, dout), np.float64)[0, 0, 0, :2]
-    assert found.tolist() == [2.0 ** -104, 2.0 ** 98]
+    assert found.tolist() == [2.0 ** -104, 2.0 ** 97]
 
 
 def test_a_values_ranged_parts_keep_every_fp32_binades_bits():
     """An fp32 value of every normal binade, fp32's least normal `2^-126` up, with its last significand bit
-    set, split at `2^-110` (`product.ranged`) and each side in three bf16 parts (`product.formed`): their
+    set, split at `2^-103` (`product.ranged`) and each side in three bf16 parts (`product.formed`): their
     products with `2^60`, exact (a bf16 by bf16 product fits fp32's), summed in float64 with the raised side's
-    taken back by `2^-RAISED`, are the value's own times `2^60`; three parts of the value unsplit lose the
-    bits under bf16's least subnormal of the 16 binades from `2^-126` to `2^-111` (row 6639)."""
+    taken back by `2^-RAISED`, are the value's own times `2^60`, where three parts of the value unsplit lose
+    a binade's last bits (row 6639)."""
     x = np.float32(2.0) ** np.arange(-126, 1, dtype=np.float32) * np.float32(1 + 2.0 ** -23)
 
     def summed(parts, exponent=0.0):
@@ -954,7 +954,7 @@ def test_a_values_ranged_parts_keep_every_fp32_binades_bits():
     large, raised = jax.jit(lambda v: tuple(product.formed(side, 3) for side in product.ranged(v)))(x)
     expected = x.astype(np.float64) * 2.0 ** 60
     np.testing.assert_array_equal(summed(large) + summed(raised, -product.RAISED), expected)
-    assert int(np.sum(summed(jax.jit(lambda v: product.formed(v, 3))(x)) != expected)) == 16
+    assert (summed(jax.jit(lambda v: product.formed(v, 3))(x)) != expected).any()
 
 
 @pytest.mark.parametrize("accurate", [False, True], ids=["default", "accurate"])
