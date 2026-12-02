@@ -1505,6 +1505,28 @@ def resource_failures(cases: list, found: list, plans: dict, apart: dict) -> lis
     return failed + apart_failures([record for record in found if record['name'] in apart], apart)
 
 
+@pytest.mark.parametrize(('name', 'length'), [('kimi-linear-kda', 64), ('qwen3.5-27b-gdn', 65)])
+def test_a_short_states_walk_only_autotunes_slots_its_sequence_can_fill(name, length):
+    """Ordinary rows never share a states ring. A tail token counts as a chunk. A user can still
+    force a larger physical ring at the same legal geometry."""
+    dtype = jnp.bfloat16
+    op = template.MOSAIC
+    target = generation.gpu_target('NVIDIA GH200 480GB')
+    args = resource_operands(name, dtype, 2, length)
+    bound = op.bind(*args, None, bound=1.0, **_form(name, dtype))
+    with generation.assumed(target):
+        derived, *others = op.variants(bound)
+        for tiles in (derived, *others):
+            for actual in (tiles, tiles.forward or tiles):
+                assert actual.stages <= -(-length // actual.chunk), actual
+        actual = derived.forward or derived
+        states = op._states(bound, actual, target)
+        deeper = dataclasses.replace(actual, stages=actual.stages + 1)
+        assert op.pinnable(bound, deeper)
+        pinned = op._states(bound, deeper, target)
+    assert pinned.shared > states.shared and pinned.programs == states.programs
+
+
 def test_a_refusals_roles_travel_with_it_into_derivations_and_handed_plans():
     """A kernel's refusal keeps the roles its spill stood in (`report.Refused`): refusals of one config that
     differ in them alone are two derivations' inputs (`report.derivation_inputs`), whose ladders step
