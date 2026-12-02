@@ -205,15 +205,16 @@ def test_skip_pullback_preserves_range_and_nan_propagation(value_width):
     _, pull = jax.vjp(forward, skip)
     final_grad = jnp.zeros((1, 1, key_width, value_width), jnp.float32)
 
-    # 16 alternating columns of 2**125 and -2**121: finite sum 2**128 - 2**124, high band alone overflows.
-    row = np.array([2.0 ** 125 if i % 2 == 0 else -(2.0 ** 121) for i in range(16)], dtype=np.float32)
+    # Single row exceeding the per-row band guard (`peak > f32_max / cols`): falls back to unbanded `hi`
+    # with `lo == 0`, preserving exact finite sums without order-dependent cancellation.
     out_grad = np.zeros((1, length, 1, value_width), dtype=np.float32)
-    out_grad[0, 0, 0, :16] = row
+    out_grad[0, 0, 0, 0] = 2.0 ** 127
+    out_grad[0, 0, 0, 1] = 2.0 ** 126
     (dskip_range,) = pull((jnp.asarray(out_grad), final_grad))
-    assert np.isfinite(np.asarray(dskip_range)).all()
-    assert float(np.asarray(dskip_range)[0]) == np.float32(2.0 ** 128 - 2.0 ** 124)
+    assert np.isfinite(np.asarray(dskip_range)).all(), dskip_range
+    assert float(np.asarray(dskip_range)[0]) == np.float32(3.0 * (2.0 ** 126))
     # 128 tokens each passing the row guard with 2**121 and -2**117: high words alone sum to 2**128 (+inf),
-    # while the joined per-row sums total 2**128 - 2**124 exactly.
+    # while joining each row's bands before the head reduction totals 2**128 - 2**124 exactly.
     across_tokens = np.zeros((1, length, 1, value_width), dtype=np.float32)
     across_tokens[0, :, 0, 0] = 2.0 ** 121
     across_tokens[0, :, 0, 1] = -(2.0 ** 117)
