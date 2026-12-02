@@ -157,12 +157,10 @@ class Keys(resources.ByLaunch):
     halves its tiles or operand fragments."""
 
     def halved(self, blocks: Mapping[str, int], narrowest: int) -> "Keys | None":
-        """These with each of `blocks`' launches at half the block it walks now; None where one walks
-        `narrowest` already."""
-        if any(block // 2 < narrowest for block in blocks.values()):
-            return None
-        return self.held({name: block // 2 for name, block in blocks.items()})
-
+        """These with each of `blocks`' launches whose halved block still meets `narrowest` at half the
+        block it walks now; None where none can narrow further."""
+        narrowed = {name: block // 2 for name, block in blocks.items() if block // 2 >= narrowest}
+        return self.held(narrowed) if narrowed else None
 
 
 @dataclasses.dataclass(frozen=True)
