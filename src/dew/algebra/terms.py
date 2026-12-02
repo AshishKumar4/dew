@@ -33,6 +33,7 @@ from egglog import (
     Vec,
     expr_parts,
     f64,
+    f64Like,
     get_callable_args,
     get_literal_value,
     i64,

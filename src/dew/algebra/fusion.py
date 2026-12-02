@@ -103,7 +103,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     from dew.nn.kernels import fused_gemm
 
     index = Index(jaxpr)
-    base = base_context() if _base is None else _base
+    base = choice_context(_base)
     front = _front(index, base)
     held = {place for region in front for place in region.places}
     identities = {}
@@ -127,7 +127,7 @@ def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None
              ) -> tuple[tuple[Region, ...], list[Written]]:
     """The products `fused_program` weighs, and the attention/recurrence calls that claim the others.
     Layer planning uses the same claims for its report rather than recognizing those calls twice."""
-    front = _front(index, base_context() if _base is None else _base)
+    front = _front(index, choice_context(_base))
     return tuple(_outside(index, {place for region in front for place in region.places})), front
 
 
@@ -522,7 +522,7 @@ def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | 
     context, lasting across processes where its key and fact reads are portable (`fusion_prices`).
     Its variants are weighed by the same rule, without copying the selection policy."""
     identity = index.structure(region.inputs, region.replayed, region.outputs)
-    context = choice_context_of(_base)
+    context = choice_context(_base)
     prologue = tuple(place in region.prologue for place in region.replayed)
 
     def weighed() -> RegionDecision:
@@ -542,7 +542,7 @@ def taken(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | No
     a written region: `fused_program` sets aside first a region an attention or recurrence region
     `recognize` writes holds an equation of (`regions`), and writes no selected region whose call's traced
     types differ from the program's (`_traced`, `_unwritten`)."""
-    base = base_context() if _base is None else _base
+    base = choice_context(_base)
     return _taken(index, region, lambda found: decided(index, found, _base=base))
 
 
@@ -707,16 +707,6 @@ class RegionDecision(NamedTuple):
 _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.OrderedDict()
 
 
-def base_context() -> tuple[Hashable, Hashable]:
-    """The trace-stable kernel choice context (`derive.context()`, `options.trace_context()`), computed
-    once per pass or body. Per-launch compile refusals are tracked as `_facts.traced_fact` reads
-    (`report.refusals_of`) through `_cache.holding`, not keyed on the global refusal snapshot."""
-    from dew.algebra import derive
-    from dew.nn.kernels.options import trace_context
-
-    return derive.context(), trace_context()
-
-
 LOWERED_AS_REWRITTEN: contextvars.ContextVar[bool] = contextvars.ContextVar("lowered_as_rewritten",
                                                                             default=False)
 """Whether the program the pass rewrites lowers as rewritten, no transformation applied past it: the compile
@@ -729,19 +719,20 @@ written takes (train 1515's P8-F1). Set, it is a context variable every held dec
 (`options.trace_context`)."""
 
 
-def choice_context_of(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
-    """`choice_context()` reusing a precomputed `base_context()`."""
-    return base_context() if base is None else base
-
-
-def choice_context() -> tuple[Hashable, Hashable]:
+def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
     the derivation's (`derive.context`: the mesh, the target priced for, the numerics and precision) beside
-    the thread's trace context (`options.trace_context`). Individual launch refusals are recorded and
-    validated per entry by `_cache.holding` through `report.refusals_of` (`_facts.traced_fact`), so a
-    refusal on one launch invalidates only entries that read that launch's refusals."""
-    return base_context()
+    the thread's trace context (`options.trace_context`), reusing a precomputed `base` where given. Individual
+    launch refusals are recorded and validated per entry by `_cache.holding` through `report.refusals_of`
+    (`_facts.traced_fact`), so a refusal on one launch invalidates only entries that read that launch's
+    refusals."""
+    if base is not None:
+        return base
+    from dew.algebra import derive
+    from dew.nn.kernels.options import trace_context
+
+    return derive.context(), trace_context()
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
@@ -840,7 +831,7 @@ def _traced(region: Written, *, _base: tuple[Hashable, Hashable] | None = None) 
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    held = _cache.holding(_traces, (region.key, choice_context_of(_base)), traced_once, DECISIONS_HELD)
+    held = _cache.holding(_traces, (region.key, choice_context(_base)), traced_once, DECISIONS_HELD)
     # Its outputs the very types the region made (`jax_core.typematch`: shape, dtype, sharding, the manual
     # axes they vary over), else it is not written, a value of another type in its place a program JAX
     # refuses, and its routes reported refused (`_unwritten`).

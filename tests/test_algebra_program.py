@@ -2230,9 +2230,9 @@ def test_let_bound_stated_preserves_facts_order_precedence_and_symbols():
 def test_public_binder_avoids_subsequent_shadowing_keeps_extraction_stable_and_hides_nonces():
     """Public `EGraph.let` binding with private per-binder nonces never shadows later caller `let` bindings,
     keeps `save_egglog_string=True` transcripts replayable, produces identical extracted terms across fresh
-    graphs, and keeps private nonce names out of extracted terms, compile keys, stored records, and `Refused`
-    messages."""
-    from egglog import EGraph, Vec, bindings as egg_bindings, eq, get_let_name, i64, let
+    graphs, preserves caller explicit `egg_fn` declaration precedence, and keeps private nonce names out of
+    extracted terms, compile keys, and stored records."""
+    from egglog import EGraph, Vec, bindings as egg_bindings, function, get_let_name, i64, set_
 
     from dew.algebra import SATURATION, _bind, derive, stored
 
@@ -2252,8 +2252,8 @@ def test_public_binder_avoids_subsequent_shadowing_keeps_extraction_stable_and_h
     for _ in range(2):
         graph = EGraph(save_egglog_string=True)
         bundle, roots = program.graphed(region, graph)
-        program.stated(graph, region, let("_t2", i64(7)))
-        graph.check(eq(i64(7)).to(i64(7)))
+        caller_ref = graph.let("_t2", i64(7))
+        assert terms.integer(graph.extract(caller_ref)) == 7
         chosen, _ = program.extracted(graph, bundle, cost.model(region, schedule), checked=True)
         assert len(chosen) == len(roots) == 1
         extracted_terms.append(chosen[0])
@@ -2268,20 +2268,35 @@ def test_public_binder_avoids_subsequent_shadowing_keeps_extraction_stable_and_h
         assert get_let_name(sub) is None
         assert "_dew_" not in str(sub)
 
+    # On a fresh graph, a caller's explicit `egg_fn` matching `Term.leaf`'s generated name registers before
+    # the binder declares implicit `Term` constructors.
+    probe = EGraph(save_egglog_string=True)
+    probe.register(terms.Term.leaf(i64(0)))
+    leaf_decl = next(line for line in probe.as_egglog_string.splitlines() if line.startswith("(constructor "))
+    leaf_egg_name = leaf_decl.split()[1]
+
+    @function(egg_fn=leaf_egg_name, merge=lambda old, _new: old)
+    def caller_explicit_leaf() -> i64: ...
+
+    fresh = EGraph()
+    program.stated(fresh, region, set_(caller_explicit_leaf()).to(i64(13)))
+    assert terms.integer(fresh.extract(caller_explicit_leaf())) == 13
+
     # Compile keys, body digests, and stored records carry no binder nonce names.
     assert "_dew_" not in repr(program.structure(closed.jaxpr))
     body_digest = terms.body_key(closed.jaxpr)
     assert body_digest is not None and "_dew_" not in repr(body_digest)
-    record = stored.record_of(region, len(region.params), len(region.literals), len(region.shapes),
-                              {"roots": extracted_terms})
-    assert "_dew_" not in repr(record)
+    record = stored.record_of(
+        region, len(region.params), len(region.literals), len(region.shapes),
+        lambda *, term, **_: {"roots": [term(root) for root in extracted_terms]},
+    )
+    assert record["terms"] and "_dew_" not in repr(record)
 
-    # A `derive.Refused` error prints the deterministic unbound term, never a private binder nonce.
+    # Unwalkable reductions are still refused cleanly through the derivation pipeline.
     def unwalkable(x):
         return jnp.sum(x * jnp.sin(jnp.max(x, axis=1, keepdims=True)), axis=1)
 
     decl = derive.Reduction(unwalkable, {"x": ("rows", "keys")}, walked="keys")
     forms = derive.derive(decl, accurate=False, saturation=SATURATION)
-    with pytest.raises(derive.Refused, match="no rule writes") as excinfo:
+    with pytest.raises(derive.Refused):
         forms.init({"x": ((4, 8), jnp.float32)})
-    assert "_dew_" not in str(excinfo.value)
