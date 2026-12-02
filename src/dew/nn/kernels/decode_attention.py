@@ -41,6 +41,7 @@ A row reads at least one key: an idle slot reads its first.
 """
 
 import dataclasses
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import jax
@@ -50,7 +51,7 @@ from dew.nn.decode_geometry import grouped_query
 from dew.nn.precision import FP32_PRODUCTS, precision_names
 
 from .generation import INHERENT, cuda_at_least
-from .selection import Refusal, Requirement
+from .selection import Kernel, Refusal, Requirement
 
 if TYPE_CHECKING:
     from dew.nn.attention_kernels import AttentionCase
@@ -138,13 +139,21 @@ CUDA = Requirement[object]('capability', lambda case: cuda_at_least(8, 0),
 
 
 @dataclasses.dataclass(frozen=True)
-class IndexedTarget:
-    """An indexed decode case's CUDA decision, retained when a caller reads its later refusal reasons."""
+class IndexedKernel[C](Kernel[C]):
+    """A paged or selected attention kernel: only an otherwise admitted call derives its launch."""
 
-    cuda_refusal: Refusal | None = dataclasses.field(init=False, default_factory=lambda: CUDA.analysis(None))
+    tiles: Requirement[C] = dataclasses.field(kw_only=True)
 
-
-INDEXED_CUDA = Requirement[IndexedTarget](CUDA.code, analysis=lambda case: case.cuda_refusal, row=CUDA.row)
+    def refusals(self, case: C, forced: bool = False) -> Iterator[Refusal]:
+        facts = super().refusals(case, forced)
+        if (first := next(facts, None)) is not None:
+            # A named rejection can be inspected after its target or numerics scope has exited. Retain the
+            # cheap reasons under the original scope; a rejected call has no launch to plan or diagnose.
+            others = tuple(facts) if forced else facts
+            yield first
+            yield from others
+        elif (reason := self.tiles.check(case)) is not None:
+            yield reason
 
 
 SUPPORTS = (
