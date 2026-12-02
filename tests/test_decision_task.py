@@ -173,6 +173,17 @@ def test_images_decode_from_every_form_a_request_carries():
 
 
 @attending("xla")
+@pytest.mark.parametrize("criteria", [[f"level {index}" for index in range(11)], {"0": "low", "1": "high"}],
+                         ids=["eleven levels", "an object keyed by level"])
+def test_a_strict_answer_refuses_a_score_jev_does_not_take(decide, criteria):
+    """Jev's own endpoint (`strict`) takes a score's criteria as a list of 1 to 10 levels (its OpenAPI schema)
+    and refuses others, eleven levels or an object keyed by level, which Dew reads outside it."""
+    body = {"state": "x", "questions": {"q": {"type": "score", "instructions": "rate", "criteria": criteria}}}
+    with pytest.raises(ValueError):
+        decide.systemone(body, strict=True)
+
+
+@attending("xla")
 def test_strict_answers_drop_the_extensions_and_hold_jevs_fields(decide):
     """A text backbone refuses images it cannot read; a strict answer drops
     them, as Jev's endpoint knows no images, and holds Jev's fields alone."""

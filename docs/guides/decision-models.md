@@ -6,7 +6,9 @@ A decision model answers typed questions about a state in one forward pass. It g
 |---|---|---|
 | `Noul(instructions)` | false, true | `noul`, the probability of yes |
 | `Choice(instructions, criteria)` | 1 to 255 named options, each with an optional description | `choice`, the most likely option |
-| `Score(instructions, criteria)` | 2 to 10 ordered levels, lowest first | `score`, the expected level |
+| `Score(instructions, criteria)` | one or more ordered levels, lowest first (or an object keyed by numeric level) | `score`, the expected level, from 0 |
+
+How many options a model can answer is its layout's: as many as its labels or readout letter (a release's codes), or as many as its rows' room holds where it letters none. Jev's own endpoint takes a choice of 1 to 255 options and a score of 1 to 10 levels as a list, and `systemone(..., strict=True)` holds those bounds.
 
 ## Answer questions
 
