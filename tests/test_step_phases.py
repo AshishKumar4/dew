@@ -1403,6 +1403,7 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_d
                               read="indexed", loading=READ), Ramp(start=8, increment=8, samples=32))
 
     stream = data().train(DataPartition(window=2))
+    assert isinstance(stream, RampedStream)
     try:
         first = next(stream)
     finally:
