@@ -344,3 +344,29 @@ def test_a_prologue_dividing_by_a_value_of_no_rows_keeps_routed_gradients(diviso
     want_dx, want_ds = jax.vjp(scaled, reference, s)[1](dy.at[1:].set(0))
     np.testing.assert_array_equal(dx, want_dx)
     np.testing.assert_array_equal(ds, want_ds)
+
+
+def test_a_prologue_selecting_by_a_shared_sides_mask_keeps_its_whole_pullback():
+    """A prologue choosing each row's divisor by a mask its depth-indexed side holds (false on row 0 alone
+    of a four-row, four-deep call): a side no row tracks but whose entries vary along the rows, so a routed
+    row substituted for the others would take their mask (row 0's -1 plus 1, a 0 / 0 in the shared
+    scale's cotangent); its pullback is the whole program's, each gradient routed row 0's own (row 13734).
+    """
+    x = jnp.asarray([[-1.] * 4] + [[1.] * 4] * 3, jnp.float32)
+    s = jnp.asarray([1., 2., 4., 8.], jnp.float32)
+    mask = jnp.asarray([[0.], [1.], [1.], [1.]], jnp.float32)
+    w = jnp.eye(4, dtype=jnp.float32)[None]
+    dy = jnp.broadcast_to(jnp.array([1., -2., 3., -4.], jnp.float32), x.shape)
+
+    def scaled(a, scale, chosen):
+        return scale / jnp.where(chosen > 0, a + 1, a)
+
+    def step(a, scale):
+        sides = (Side(scale, ('depth',)), Side(mask, ('depth', None)))
+        return gemm.gemm(a, w, jnp.array([1]), prologue=Hook(scaled, sides), out_dtype=a.dtype)
+
+    with generation.chosen(grouped_matmul='xla'):
+        dx, ds = jax.vjp(step, x, s)[1](dy)
+    want_dx, want_ds = jax.vjp(lambda a, scale: scaled(a, scale, mask), x, s)[1](dy.at[1:].set(0))
+    np.testing.assert_array_equal(dx, want_dx)
+    np.testing.assert_array_equal(ds, want_ds)
