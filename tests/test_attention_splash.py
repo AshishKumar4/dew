@@ -276,8 +276,9 @@ def test_packed_tpu_bias_is_widened_on_the_tile_in_both_gradient_walks(shared, n
 
 
 @INTERPRETS
-@pytest.mark.parametrize("shared", [False, True], ids=["per-head", "shared"])
-def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(shared):
+@pytest.mark.parametrize("shared,banded", [(False, False), (True, False), (False, True)],
+                         ids=["per-head", "shared", "tile-and-band"])
+def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(shared, banded):
     """A unique writer owns one key block and query tile, even when its gradient is shared afterwards.
     Some dP exceed FP32, but each dBias is representable. The signed cotangent changes at every row."""
     from dew.nn.kernels import generation
@@ -300,10 +301,18 @@ def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(
 
     def pull(q, k, v, bias, dy):
         hooks = template.Hooks(score=Hook(template.Biased(None), (Side(bias, template.Kind.TILE),)))
+        if banded:
+            # Band column 256 is key zero; its first half must remain unwritten.
+            band = jnp.zeros((batch, heads, queries, 512), bias.dtype)
+            origins = jnp.full((batch, 1, queries), -256, jnp.int32)
+            sides = (Side(bias, template.Kind.TILE), Side(band, template.Kind.BAND),
+                     Side(origins, template.Kind.QUERY))
+            hooks = template.Hooks(score=Hook(lambda s, q, k, dense, stripe, origin: s + dense + 2 * stripe,
+                                              sides))
         _, *saved = attention_mosaic.forward(q, k, v, spans, hooks, interpret=True,
                                             residuals=template.Kept.SPLIT)
         grad = attention_mosaic.backward(q, k, v, spans, hooks, dy, residuals=tuple(saved), interpret=True)
-        return grad.score_params[0]
+        return grad.score_params[:2] if banded else grad.score_params[:1]
 
     with generation.assumed("v5e", interpreted=True):
         got = jax.jit(pull)(q, k, v, bias, dy)
@@ -311,7 +320,11 @@ def test_rectangular_tpu_score_gradients_keep_masks_head_scales_and_query_order(
     by_head = np.ldexp(cot[:, None] * pos[None, :], (v_exp + do_exp)[:, :, None, None])
     by_head *= (np.arange(keys) < lengths[:, None])[:, None, None, :] / lengths[:, None, None, None]
     expected = by_head.sum(axis=(0, 1), keepdims=True) if shared else by_head
-    np.testing.assert_array_equal(got, jnp.asarray(expected, q.dtype))
+    np.testing.assert_array_equal(got[0], jnp.asarray(expected, q.dtype))
+    if banded:
+        expected_band = np.zeros((batch, heads, queries, 512))
+        expected_band[..., 256:] = 2 * by_head[..., :256]
+        np.testing.assert_array_equal(got[1], jnp.asarray(expected_band, q.dtype))
 
 
 ORACLE_CASES = {
