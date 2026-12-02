@@ -29,9 +29,10 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax._src import core as jax_core
+from jax._src.interpreters import partial_eval
 from jax.experimental import pallas as pl
 
-from dew.nn import programs
 from dew.nn.float_bits import TWO_FACTOR_REACH
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.templates import (
@@ -1260,21 +1261,25 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
         return algebra.expand(family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
 
     params = tuple(param(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True))
-    # Its rows' positions where the prologue reads them: built and unread, Mosaic GPU infers no layout for
-    # their iota, and the kernel does not lower (a width-weighted prologue on an H100, row 15127).
-    positions = ((first + jnp.arange(rows, dtype=jnp.int32))[:, None] if _reads_positions(mod, tile, params)
+    # The prologue's program staged once and replayed (`_staged_prologue`): its rows' positions built only
+    # where it reads them, an unread iota leaving Mosaic GPU no layout to infer (row 15127).
+    program, reads_positions = _staged_prologue(mod, tile, params)
+    positions = ((first + jnp.arange(rows, dtype=jnp.int32))[:, None] if reads_positions
                  else jnp.zeros((rows, 1), jnp.int32))
-    taken = mod(tile, positions, *params).astype(q_smem.dtype)
+    (taken,) = jax_core.eval_jaxpr(program.jaxpr, program.consts, tile, positions, *params)
+    taken = taken.astype(q_smem.dtype)
     q_smem[...] = taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype)
     family.published()
 
 
-def _reads_positions(mod: Callable, tile: jax.Array, params: tuple) -> bool:
-    """Whether a query prologue `mod` reads its rows' positions (its second operand), traced at `tile`'s
-    and `params`' shapes."""
+def _staged_prologue(mod: Callable, tile: jax.Array, params: tuple) -> tuple[jax_core.ClosedJaxpr, bool]:
+    """A query prologue `mod`'s program at `tile`'s and `params`' shapes, its dead equations dropped
+    (`dce_jaxpr`), and whether it reads its rows' positions (its second operand)."""
     shaped = [jax.ShapeDtypeStruct(jnp.shape(value), jnp.result_type(value)) for value in (tile, *params)]
     closed = jax.make_jaxpr(mod)(shaped[0], jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *shaped[1:])
-    return closed.jaxpr.invars[1] in programs.read_by(closed.jaxpr, closed.jaxpr.outvars)
+    body, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True, instantiate=True)
+    _, used = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True)
+    return jax_core.ClosedJaxpr(body, closed.consts), used[1]
 
 
 def _stream_dtype(view: tuple):
