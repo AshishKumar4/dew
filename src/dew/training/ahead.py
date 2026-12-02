@@ -1271,8 +1271,8 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     if target.phases:
         if streamed := [phase for phase in target.phases if not readable_ahead(loader, phase)]:
             raise ValueError(f"data phases {streamed} are read as a stream, which no step compiled ahead "
-                             "reads before the run does: their steps compile at their boundaries; name phases "
-                             "read by index or from memory")
+                             "reads before the run does: their steps compile at their boundaries; name "
+                             "phases read by index or from memory")
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
                                                       for phase in target.phases)
     else:
