@@ -749,8 +749,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     graded, buffers, groups = _graded(kinds, shares, query.shape, key.shape[1], score_params,
                                       query_first=query_first)
     scaled_in = None if program.tiles.staged_logits else head_layout(family, scaled)
-    leaves, treedef = jax.tree.flatten((spans, _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family)),
-                                       drop, scaled_in))
+    stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
+    leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in))
     tiled = any(kind in TILED for kind in graded)
 
     def body(*refs, streams, after=None):
