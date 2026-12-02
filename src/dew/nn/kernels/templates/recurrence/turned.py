@@ -623,12 +623,15 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     return (q, k, phi, v, do, log, b, ids, teams, sides, memories, leaving, passes, chunk_rot), unlaid
 
 
-def _slot_pair(table, t_scale, at):
-    """The scaled memory `(matrix, scale)` at table slot `at` (`_entering`), slot zero zero with unit
-    scale."""
-    rows = jnp.arange(table.shape[0])
-    slot = at[:, 0]
-    return table[rows, slot], t_scale[rows, slot]
+def _slot_pair(table, scales, slots):
+    """Each row's memory and power of two from its own slot, with the row a batch dimension."""
+    return gather_positions(table, slots)[:, 0], gather_positions(scales, slots)[:, 0]
+
+
+def _store_slot(table, slots, value):
+    """Write one slot per batch row; the row index is never a scattered coordinate."""
+    return jax.vmap(lambda row, slot, x: jax.lax.dynamic_update_index_in_dim(row, x, slot, axis=0))(
+        table, slots[:, 0], value)
 
 
 def _entering(carry, chunk, *, has_adds: bool):
@@ -665,11 +668,10 @@ def _entering(carry, chunk, *, has_adds: bool):
     memory = jnp.where(begins[..., None, None], taken, memory)
     m_scale = jnp.where(begins[..., None, None], taken_scale, m_scale)
     leaving, next_scale = _transfer((memory, m_scale), kept, wrote, cos_c, -sin_c)
-    rows = jnp.arange(table.shape[0])
-    out_slot = out[:, 0]
+    old, old_scale = _slot_pair(table, t_scale, out)
     stores = (ends & (out > 0))[..., None, None]
-    table = table.at[rows, out_slot].set(jnp.where(stores, leaving, table[rows, out_slot]))
-    t_scale = t_scale.at[rows, out_slot].set(jnp.where(stores, next_scale, t_scale[rows, out_slot]))
+    table = _store_slot(table, out, jnp.where(stores, leaving, old))
+    t_scale = _store_slot(t_scale, out, jnp.where(stores, next_scale, old_scale))
     return (leaving, next_scale, table, t_scale), (memory, m_scale)
 
 
@@ -677,9 +679,8 @@ def _gather_slot(d_table, dt_scale, at, begins, entering, next_scale):
     """Accumulate `entering` (scaled by `next_scale`) into stored slot `at` (1-based) where
     `begins & (at > 0)`, doubling that slot's power-of-two scale whenever either term exceeds 2^125."""
     active = (begins & (at > 0))[..., None, None]
-    rows = jnp.arange(d_table.shape[0])
-    slot = jnp.maximum(at[:, 0] - 1, 0)
-    cur, cur_scale = d_table[rows, slot], dt_scale[rows, slot]
+    slot = jnp.maximum(at - 1, 0)
+    cur, cur_scale = _slot_pair(d_table, dt_scale, slot)
     merged = jnp.where(active, jnp.maximum(cur_scale, next_scale), cur_scale)
     lhs = cur * (cur_scale / merged)
     rhs = jnp.where(active, entering * (next_scale / merged), 0.0)
@@ -690,8 +691,8 @@ def _gather_slot(d_table, dt_scale, at, begins, entering, next_scale):
         jnp.max(jnp.abs(rhs), axis=(-2, -1), keepdims=True)))
     factor = jnp.where(active & (peak > limit), jnp.asarray(2.0, d_table.dtype), one)
     inv_factor = one / factor
-    return (d_table.at[rows, slot].set(lhs * inv_factor + rhs * inv_factor),
-            dt_scale.at[rows, slot].set(merged * factor))
+    return (_store_slot(d_table, slot, lhs * inv_factor + rhs * inv_factor),
+            _store_slot(dt_scale, slot, merged * factor))
 
 
 def _leaving(carry, chunk, *, held: int, has_adds: bool, d_final):
@@ -706,11 +707,10 @@ def _leaving(carry, chunk, *, held: int, has_adds: bool, d_final):
         added = None
     one = jnp.asarray(1.0, d_table.dtype)
     if held:
-        rows = jnp.arange(d_table.shape[0])
-        out_slot = jnp.maximum(out[:, 0] - 1, 0)
+        from_slot, from_scale = _slot_pair(d_table, dt_scale, jnp.maximum(out - 1, 0))
         stores = (out > 0)[..., None, None]
-        from_scale = jnp.where(stores, dt_scale[rows, out_slot], one)
-        from_slot = jnp.where(stores, d_table[rows, out_slot], 0.0)
+        from_scale = jnp.where(stores, from_scale, one)
+        from_slot = jnp.where(stores, from_slot, 0.0)
     else:
         from_scale = jnp.ones_like(c_scale)
         from_slot = jnp.zeros_like(cotangent)
