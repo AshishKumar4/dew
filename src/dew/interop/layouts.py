@@ -750,12 +750,13 @@ def _unheld(decoder: nn.Module) -> str | None:
 def unwritten_extension(model: nn.Module, family: DecoderFamily | None = None) -> str | None:
     """Why no family's format holds `model`, where it extends its source with what none does, read off the
     model alone: cross-attention (`CROSSING_UNWRITTEN`), a loop's cross-pass messages
-    (`dew.nn.cross_pass.MESSAGES_UNWRITTEN`), or attention residuals whose values it normalizes
-    (`dew.nn.attention_residuals.NORMALIZED_UNWRITTEN`); None where it extends it with none. `source_layout`
-    answers it as `Unwritable`, and an export refuses it before it converts a weight. `family`, the source's
-    own a save writes it back as, holds the messages and the normalized residuals where its format does
+    (`dew.nn.cross_pass.MESSAGES_UNWRITTEN`), attention residuals whose values it normalizes
+    (`dew.nn.attention_residuals.NORMALIZED_UNWRITTEN`), or DeepCrossAttention's residual, which no family
+    holds (`CROSSED_UNWRITTEN`); None where it extends it with none. `source_layout` answers it as
+    `Unwritable`, and an export refuses it before it converts a weight. `family`, the source's own a save
+    writes it back as, holds the messages and the normalized residuals where its format does
     (`DecoderFamily.holds_extensions`, Inkling 2's)."""
-    from dew.nn.attention_residuals import NORMALIZED_UNWRITTEN
+    from dew.nn.attention_residuals import CROSSED_UNWRITTEN, NORMALIZED_UNWRITTEN
     from dew.nn.cross_pass import MESSAGES_UNWRITTEN
     from dew.nn.protocols import CrossAttending, Looped, MediaWrapper, MixesDepth
 
@@ -765,11 +766,13 @@ def unwritten_extension(model: nn.Module, family: DecoderFamily | None = None) -
     if any(isinstance(each, CrossAttending) and each.cross_attention is not None
            for each in (model, decoder)):
         return CROSSING_UNWRITTEN
+    residuals = decoder.attention_residuals if isinstance(decoder, MixesDepth) else None
+    if residuals is not None and (residuals.rectified or residuals.window is not None or residuals.query_fed):
+        return CROSSED_UNWRITTEN
     if family is not None and family.holds_extensions:
         return None
     if isinstance(decoder, Looped) and decoder.loop is not None and decoder.loop.messages is not None:
         return MESSAGES_UNWRITTEN
-    residuals = decoder.attention_residuals if isinstance(decoder, MixesDepth) else None
     if residuals is not None and (residuals.normalize_values or residuals.scaled or not residuals.gained):
         return NORMALIZED_UNWRITTEN
     return None
