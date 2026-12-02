@@ -1026,6 +1026,17 @@ def test_titans_momentum_walk_keeps_cancelling_entering_pair_finite():
     np.testing.assert_array_equal(np.asarray(final_mom[0, 0, 0]), [a, 0.0])
 
 
+def test_momentum_keeps_both_low_words_while_large_terms_cancel():
+    """The small band's residual survives while the large band holds a separate value."""
+    large, middle, small = 2.0 ** 126, 2.0 ** 40, 2.0 ** -30
+    updates = jnp.array([[large, middle, small, -large, -middle]], jnp.float32)
+    gate = jnp.ones_like(updates)
+    initial = jnp.zeros((1, 1), jnp.float32)
+    _, weights = recurrence_inner.momentum_walk(jnp.zeros_like(gate), gate, gate.astype(bool),
+                                                updates[..., None], initial, initial)
+    np.testing.assert_array_equal(weights[0, -1, 0], small)
+
+
 def test_inner_memory_preserves_mixed_binades_cancellations_jvp_and_subnormals():
     """Regression witnesses for `recurrence_inner` (row 14200):
     1. Mixed-binade prefix `[2^126, -2^126, 2^-30]` (and reverse transpose) keeps `2^-30`, and an absent
