@@ -880,7 +880,8 @@ class Loader:
     batch_tokens: int | None = None
     device: tuple[DeviceStep, ...] = ()
     """The training batch's steps the compiled training step runs, on the
-    accelerator, after the reader delivers it (`DeviceStep`)."""
+    accelerator, after the reader delivers it (`DeviceStep`): the first
+    phase's, of a read of phases, each phase's in `phase_device`."""
     fields: Mapping[str, tuple[int | None, ...]] = dataclasses.field(default_factory=dict)
     """Each field's per-row shape its chain fixes (`Dataset.facts`' `fields`; None an axis it leaves free),
     which every training batch is held to on its host before its transfer
@@ -922,6 +923,9 @@ class Loader:
     batches: tuple[int, ...] = ()
     """Each phase's batch, of a read of phases (`dew.data.pipeline.Phases`), which every plan of the run's
     step cuts (`dew.training.planning.splits`); none for a read of one batch, `batch`'s."""
+    phase_device: tuple[tuple[DeviceStep, ...], ...] = ()
+    """Each phase's device steps, of a read of phases (`batches`), which the step of a batch read in that
+    phase runs (`dew.training.phase_passes.PhasePasses.read`); none for a read of one, `device`'s."""
     token_batches: tuple[int | None, ...] = ()
     """Each phase's token batch, of a read of phases (`batches`), which one update's tokens divide into one
     accumulation for every phase (`dew.training.UpdateBatch.of_tokens`); none for a read of one batch,
@@ -941,6 +945,11 @@ class Loader:
         read its sources could take, and its plan's order, steps, derived facts and caches. It renders what
         the compile recorded and reads nothing."""
         return explained(self, partition)
+
+    @property
+    def each_device(self) -> tuple[tuple[DeviceStep, ...], ...]:
+        """Each phase's device steps (`phase_device`), or the one read's (`device`)."""
+        return self.phase_device or (self.device,)
 
     @property
     def each_token_batch(self) -> tuple[int | None, ...]:

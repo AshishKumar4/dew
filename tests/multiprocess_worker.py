@@ -462,7 +462,8 @@ def mode_reads(args) -> dict:
     step = jax.jit(lambda state, frozen, batch: state + frozen + jnp.sum(batch["x"]))
     compiled = step.lower(jnp.zeros(()), jnp.zeros(()), first).compile()
     signature = batch_signature(first)
-    placed = shard_batch(mesh, batch, {signature: step_reads(compiled, signature)})
+    mask = step_reads(compiled, signature)
+    placed = shard_batch(mesh, batch, lambda host, placed: mask if placed == signature else None)
     return {"read_differs_from_placed": batch_signature(batch) != batch_signature(first),
             "unused_on_host": isinstance(placed["unused"], np.ndarray),
             "unused_shape": list(np.shape(placed["unused"])),

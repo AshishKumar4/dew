@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import phase_device_worker
 import pytest
 from affine_run import FEATURES, Affine
 from test_chain_compile import Tokens
@@ -1012,3 +1013,47 @@ def test_a_ramped_last_phase_of_a_short_order_ends_with_its_records():
         for share in shares:
             with pytest.raises(StopIteration):
                 next(share)
+
+
+def assert_trained_by_their_phases(report: dict) -> None:
+    """Each run of `phase_device_worker.runs` landed where plain SGD in NumPy lands over the batches its
+    phases read, each through its own phase's device step (`phase_device_worker.expected`), and each run
+    stopped and resumed where the run nobody stopped did."""
+    whole = {name: np.asarray(value) for name, value in report["whole"].items()}
+    initial = {name: np.asarray(value) for name, value in report["initial"].items()}
+    for name, value in phase_device_worker.expected(initial).items():
+        # The run's float32 steps against float64 ones: seven updates, each a sum over eight rows.
+        np.testing.assert_allclose(whole[name], value, rtol=1e-5, atol=1e-6, err_msg=name)
+    for run in (name for name in report if name.startswith("resumed")):
+        assert_same({name: np.asarray(value) for name, value in report[run].items()}, whole, run)
+
+
+@pytest.mark.parametrize("host", [False, True], ids=["devices", "host"])
+def test_phases_ending_in_their_own_device_steps_each_train_through_their_own(tmp_path, host):
+    """Three phases of batches of one shape, the first and the last ending in one device step that reads `a`
+    and crops `x`, the middle one in a step that reads `b` and keeps `x` whole: each phase's steps train
+    through its own device step, the step's variables on the devices or the host, as NumPy's steps over the
+    same batches do, two steps compiled for the three phases; stopped on either side of the first boundary,
+    the run resumes where the run nobody stopped lands (the pool's run, a field a phase's step reads placed
+    for it alone: `test_phases_ending_in_their_own_device_steps_each_train_through_their_own_in_a_pool`)."""
+    from recording import RecordingTracker
+
+    from dew.telemetry.records import StepCompiled
+
+    tracker = RecordingTracker()
+    report = phase_device_worker.runs(tmp_path, host=host, stops=() if host else phase_device_worker.STOPS,
+                                      tracker=tracker)
+    assert_trained_by_their_phases(report)
+    assert len([value for _, value in tracker.artifacts if isinstance(value, StepCompiled)]) == 2
+
+
+def test_phases_ending_in_their_own_device_steps_each_train_through_their_own_in_a_pool(tmp_path):
+    """The run of three phases ending in their own device steps on two processes, each placing its share of
+    each batch's rows, the next batches prefetched as each step runs: a batch of the next phase is placed
+    for its own phase's step, whose field the step before it never read, so each phase trains as NumPy's
+    steps do, the run nobody stopped and each run stopped on either side of the first boundary alike."""
+    from process_support import run_pool
+
+    for report in run_pool("phase_device_fit", tmp_path / "pool", 2,
+                           script=Path(phase_device_worker.__file__)):
+        assert_trained_by_their_phases(report)
