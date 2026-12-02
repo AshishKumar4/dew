@@ -784,6 +784,34 @@ def test_other_gates_keep_their_arithmetic(name):
 
 
 @pytest.mark.mesh(devices=2)
+def test_replicated_bf16_norm_scale_rounds_only_after_shard_gradients_cancel():
+    """Two shard partials, 257 and -256. Rounding either partial to the stored BF16 dtype before
+    summing would turn the true scale gradient of one into zero."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import norm_swiglu
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    rows = NamedSharding(mesh, PartitionSpec("data"))
+    whole = NamedSharding(mesh, PartitionSpec())
+    x = jax.device_put(jnp.ones((4, 16), jnp.bfloat16), rows)
+    dy = jax.device_put(jnp.broadcast_to(jnp.array([256, 1, -256, 0], jnp.bfloat16)[:, None], x.shape), rows)
+    weight = jax.device_put(jnp.ones((16,), jnp.bfloat16), whole)
+
+    def weight_gradient(x, w, dy):
+        def call(w):
+            return norm_swiglu.rms_norm(x, w, 0., x.dtype, offset=False, after_cast=False,
+                                       portable=lambda x, w: rms_normalized(x, w, 0., x.dtype, False, False,
+                                                                            True, implementation="xla"))
+        return jax.vjp(call, w)[1](dy)[0]
+
+    with jax.set_mesh(mesh):
+        result = jax.jit(weight_gradient)(x, weight, dy)
+    assert result.dtype == weight.dtype
+    np.testing.assert_array_equal(result, np.ones((16,), np.float32))
+
+
+@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("split", ["fsdp", "tensor"])
 def test_seam_and_product_run_per_shard_as_on_one_device(split):
     """Named logical axes place the kernels on a mesh: rows split, the norm's
