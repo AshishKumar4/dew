@@ -2164,10 +2164,10 @@ def formed_parts(cotangents: jax.Array, dtype, *, accurate: bool, rows: bool = F
 def cotangent_product(cotangents: jax.Array, operand: jax.Array,
                       dot: Callable[[jax.Array, jax.Array], jax.Array], *, accurate: bool) -> jax.Array:
     """A tile's score cotangents `[bq, bk]` (fp32, scaled) times the call's queries or keys `operand` by the
-    mainloop's `dot` (dQ's `dS K`, `dot(a, b) = a @ b`; dK's `dSᵀ Q`, its transposed product
-    `dot(a, b) = aᵀ @ b`, which a mainloop issues from where the tile lies), fp32: its parts' products
-    (`cotangent_parts`), each taken back by its power of two, summed in order."""
-    return summed_products(cotangent_parts(cotangents, operand.dtype, accurate=accurate), operand, dot)
+    mainloop's `dot` (dQ's `dS K`, `a @ b`; dK's `dSᵀ Q`, `aᵀ @ b`), fp32: its parts' products, each taken
+    back by its power of two, summed in order, and what bf16's parts lose (`product.kept_summed`)."""
+    parts = cotangent_parts(cotangents, operand.dtype, accurate=accurate)
+    return product.kept_summed(cotangents, parts, lambda each: summed_products(each, operand, dot))
 
 
 def summed_products(parts: Parts, operand: jax.Array,
