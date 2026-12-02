@@ -1504,11 +1504,11 @@ class _Gated:
 
 
 def test_a_run_ending_before_a_streamed_phase_reads_none_of_it_and_returns():
-    """Two phases read each on its own stream, the second ending in other device steps and fed by a stream
-    that sends no record until the test opens its gate, a phase the run of two steps never enters: the run
-    reads none of it, planning no step of it ahead (`readable_ahead`: its next record waits on its stream,
-    which no Dew reader stops), so it returns, every reader of it it made closed and no planning thread
-    left; a step planned for it ahead would have waited on the gate, holding the run's end."""
+    """Two phases read as streams, the second ending in other device steps and fed by an iterator that sends
+    no record until the test opens its gate, a phase the run of two steps never enters: the run reads none
+    of it, planning no step of it ahead (`readable_ahead`: its next record waits on its stream, which no Dew
+    reader stops), so it returns, every reader of it it made closed and no planning thread left; a step
+    planned for it ahead would have waited on the gate, holding the run's end."""
     from dew.data import from_iter
 
     first, second = _Gated(0, gated=False), _Gated(1, gated=True)
