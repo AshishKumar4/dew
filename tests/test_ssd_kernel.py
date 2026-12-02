@@ -386,7 +386,7 @@ def documents_draw(seed: int):
     return (x, b, c, a, given, *entry), seeded
 
 
-def documents_on_the_kernel(x, b, c, a, given, key, value, weight, added: bool = False):
+def documents_on_the_kernel(x, b, c, a, given, key, value, weight, added: bool = False, firsts=DOCUMENTS):
     """The kernel over a forked call, its documents walked in place, each taking its table slot's memory up
     at its first token, where `added` its `ADDS` slot's too (`Chunk.adds`), with its entry write added
     (`recurrence_chunk._tpu_documents`), launched per shard of rows and heads as the rated scan launches it
@@ -396,7 +396,7 @@ def documents_on_the_kernel(x, b, c, a, given, key, value, weight, added: bool =
     from dew.nn.sharding import manual_map
 
     loads, stores = (jnp.asarray([row[part] for row in FORKED], jnp.int32) for part in (0, 1))
-    forked = Forked(jnp.asarray(DOCUMENTS, jnp.int32), loads, stores, (key, value, weight), HELD,
+    forked = Forked(jnp.asarray(firsts, jnp.int32), loads, stores, (key, value, weight), HELD,
                     jnp.asarray(ADDS, jnp.int32) if added else None)
     length = x.shape[1]
     # The table's memories as a chunk's call holds them, `[N, P]`, the SSD's transposed.
@@ -761,7 +761,7 @@ def test_oversized_forked_entry_tables_route_off_tpu_ssd():
         )
 
         def probe(q, k, v, g, beta, state, firsts, loads, stores, e_key, e_val, e_weight):
-            forked = Forked(firsts, loads, stores, None, held, entry=(e_key, e_val, e_weight))
+            forked = Forked(firsts, loads, stores, (e_key, e_val, e_weight), held)
             for product in ("forward", "training"):
                 routed[product] = scan_kernel(q, k, v, g, beta, state, chunk_size=chunk_size,
                                               product=product, forked=forked)
@@ -779,20 +779,14 @@ def test_tpu_forked_padded_document_with_nonfinite_entry_has_zero_gradient():
     """A forked TPU scan with a padded document slot (`firsts == length`) carrying an infinite unused entry
     weight beside finite nonzero keys and values produces finite outputs and exact zero gradients on the
     padded slot (no `0 * inf` NaN from differentiating unmasked padded entry factors)."""
-    (x, b, c, _, given, key, value, weight), (dy, dfinal) = documents_draw(0)
-    rows, steps, heads, _ = x.shape
-    firsts = jnp.asarray([[0, 29, steps], [0, 64, steps]], jnp.int32)
-    loads, stores = (jnp.asarray([row[part] for row in FORKED], jnp.int32) for part in (0, 1))
+    (x, b, c, a, given, key, value, weight), (dy, dfinal) = documents_draw(0)
+    steps = x.shape[1]
+    firsts = ((0, 29, steps), (0, 64, steps))
     bad_weight = weight.at[:, 2, :].set(jnp.inf)
 
     def run(e_key, e_val, e_weight):
-        operands = recurrence_chunk.Chunk(
-            c, b, x, beta=jnp.full((rows, steps, heads), 0.1, x.dtype),
-            rate=-jnp.ones((heads,), x.dtype), state=jnp.swapaxes(given, -1, -2), firsts=firsts,
-            loads=loads, stores=stores, held=2, entry_key=e_key, entry_value=e_val, entry_weight=e_weight)
-        with generation.assumed("v5e", interpreted=True), generation.chosen(ssd="tpu"):
-            out, final = recurrence_chunk.chunk(LEVELS_HOOKS, operands, chunk_size=64)
-        return jnp.sum(out * dy) + jnp.sum(jnp.swapaxes(final, -1, -2) * dfinal)
+        out, final = documents_on_the_kernel(x, b, c, a, given, e_key, e_val, e_weight, firsts=firsts)
+        return jnp.sum(out * dy) + jnp.sum(final * dfinal)
 
     val, (dkey, dval, dweight) = jax.jit(jax.value_and_grad(run, argnums=(0, 1, 2)))(key, value, bad_weight)
     assert np.isfinite(float(val))
