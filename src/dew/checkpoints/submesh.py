@@ -160,7 +160,10 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
 
     def _written(self, values, infos, args, indexed: list[int]) -> future.Future:
         """The local tier's write of the arrays at `indexed`, each index this process holds once
-        (`held_slices`), with their shardings where the handler writes them, as Orbax's own write does."""
+        (`held_slices`), with their shardings where the handler writes them, as Orbax's own write does. The
+        commit owns what it writes alone, each array's host slices and metadata read here: none of the
+        arrays themselves, so a save's own copies of them (`dew.checkpoints.Checkpoints.save`'s staged rows)
+        leave the devices as the save returns, not as its write lands (row 12132)."""
         # A key as Orbax writes one: its words, its implementation in the array's metadata.
         typed = {index for index in indexed if jnp.issubdtype(values[index].dtype, jax.dtypes.prng_key)}
         physical = [jax.random.key_data(values[index]) if index in typed else values[index]
@@ -168,15 +171,14 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         keys = {infos[index].name: {array_metadata.RANDOM_KEY_IMPL: str(jax.random.key_impl(values[index]))}
                 for index in typed}
         slices = [held_slices(value) for value in physical]
+        shardings = [value.sharding for value in physical] if self._enable_write_sharding_file else None
+        named, saved = [infos[index] for index in indexed], [args[index] for index in indexed]
 
         async def written() -> None:
-            if self._enable_write_sharding_file:
-                await handlers._async_serialize_shardings(
-                    shardings=[value.sharding for value in physical],
-                    infos=[infos[index] for index in indexed], primary_host=None)
+            if shardings is not None:
+                await handlers._async_serialize_shardings(shardings=shardings, infos=named, primary_host=None)
             await handlers._async_serialize_replica_slices(
-                slices, [infos[index] for index in indexed], [args[index] for index in indexed],
-                primary_host=None, metadata_key=self._metadata_key,
+                slices, named, saved, primary_host=None, metadata_key=self._metadata_key,
                 array_metadata_store=self._array_metadata_store,
                 enable_replica_parallel_separate_folder=False, use_replica_parallel=False, ext_metadata=keys)
 
