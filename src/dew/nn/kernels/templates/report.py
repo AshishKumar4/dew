@@ -196,7 +196,8 @@ class _Registry:
     """Each stored derivation's lookup by its outcome (`record_stored`)."""
     kept: set[tuple[str, Hashable]] = dataclasses.field(default_factory=set)
     """Each refusal (`refused`'s key) its launch's derivation offers again past it (`keep_refusal`): a program
-    traced or lowered afresh launches it again, so none is asked for it (`refused_in`, `settled`)."""
+    traced or lowered afresh launches it again, so none is asked for it (`refused_in`, `settled`); dropped as
+    its launch is refused at another config (`_entered`), which may change what it offers."""
     by_launch: dict[str, frozenset] = dataclasses.field(default_factory=dict)
     """`refusals_of`'s answers by launch identity, each dropped as a refusal of its launch is recorded: read
     for every config a derivation weighs, each answer gathered from every launch's refusals took 426 of a
@@ -1703,6 +1704,9 @@ def _entered(refusal: tuple[str, Hashable] | None, miss: "Miss | None",
             if read is not None and read.frozen:
                 held = read.refused.get(refusal, frozenset())
                 refused_within = _joined(held | kernels) != held
+            # A launch refused at a config anew may offer otherwise: its refusals at others kept no longer.
+            if refusal not in registry.refused:
+                registry.kept -= {kept for kept in registry.kept if kept[0] == refusal[0] and kept != refusal}
             # Into the registry, and the reading a trace here reads, which reads its own (`reading`).
             for held in (registry, None if read is None or read.frozen else read):
                 if held is not None:
