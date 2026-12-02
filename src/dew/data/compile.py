@@ -1706,16 +1706,26 @@ def _compile_phases(
                             tokens=source.ends if tokens else None, steps=None if tokens else source.ends,
                             order_records=lambda ends: opened(len(built) - 1, ends).order_records)
 
-    # Only the last phase's order can end, so its batch decides what an epoch's short batch does.
+    return _phases_loader([loaded for loaded, _ in built], training, reading, batches, stages,
+                          token_ends=source.ends if tokens else None)
+
+
+def _phases_loader(built: Sequence[Loader], training: Reader, reading: Mapping[int, _Statistics],
+                   batches: tuple[int, ...], stages: tuple[Stage, ...], *,
+                   token_ends: tuple[int | None, ...] | None) -> Loader:
+    """The loader of phases `built`, each phase's compiled, read by `training`: its first's, its statistics
+    those of the phases' loaders the run's reads opened (`reading`, `statistics_of`), each phase's batch
+    (`batches`), device steps and token batch, its tail the last's, as only the last phase's order can end,
+    so its batch decides what an epoch's short batch does."""
     def statistics() -> Mapping[str, float]:
         return statistics_of(tuple(reading.values()))
 
-    return dataclasses.replace(built[0][0], train=training, statistics=statistics, tail=built[-1][0].tail,
-                               order_records=None, reading=_phases_read([loaded for loaded, _ in built]),
-                               token_ends=source.ends if tokens else None, batches=batches, stages=stages,
-                               phase_device=tuple(loaded.device for loaded, _ in built),
-                               token_batches=tuple(loaded.batch_tokens for loaded, _ in built),
-                               widths=merge_facts(loaded.widths for loaded, _ in built))
+    return dataclasses.replace(built[0], train=training, statistics=statistics, tail=built[-1].tail,
+                               order_records=None, reading=_phases_read(built), token_ends=token_ends,
+                               batches=batches, stages=stages,
+                               phase_device=tuple(loaded.device for loaded in built),
+                               token_batches=tuple(loaded.batch_tokens for loaded in built),
+                               widths=merge_facts(loaded.widths for loaded in built))
 
 
 def _global_reader(loader: Loader, partition: DataPartition) -> GlobalReader:

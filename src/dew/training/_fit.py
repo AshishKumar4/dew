@@ -1326,27 +1326,25 @@ def unrecorded_parts(objective: str, dataset: Dataset | Loader | Handed, *, opti
     return reasons
 
 
-def stage_reached(plan: FitPlan, run: FitRun, stepped: _position.Place
-                  ) -> tuple[PhasedStream | StepPhases, bytes, int] | None:
+def stage_reached(plan: FitPlan, run: FitRun) -> tuple[PhasedStream | StepPhases, bytes, int] | None:
     """Where the run's commits reached the tokens of the schedule's stage it stands in
     (`dew.data.phases` on `Tokens`), on every process alike, as the committed tokens are the pool's: its
-    stream opened again where the step that reached them left it (`phases_ended`), the stages that step's
-    commit passed ended there, reading nothing, and the stage it now reads; what the prefetch worker read
-    ahead of the end is dropped untrained, a batch the run read ahead of its step (`FitRun.ahead`) among it.
-    The step's place is the prefetcher's, its batch's, but where the run read ahead of its step, which moved
-    it past the batch: there `stepped`, the place the step's batch left. The last stage's tokens, where they
-    end the data, are the run's token budget (`dew.training.budget.run_tokens`). None before a stage's end,
-    which the run's clock reads off the devices where its steps may have reached it (`FitPlan.committed`),
-    as a token budget's."""
+    stream opened again where the step that reached them left it (`phases_ended`; the prefetcher's place,
+    the step's batch's, as nothing reads ahead of a step before its stage ends, `Trainer._between_steps`),
+    the stages that step's commit passed ended there, reading nothing, and the stage it now reads; what the
+    prefetch worker read ahead of the end is dropped untrained. The last stage's tokens, where they end the
+    data, are the run's token budget (`dew.training.budget.run_tokens`). None before a stage's end, which the
+    run's clock reads off the devices where its steps may have reached it (`FitPlan.committed`), as a token
+    budget's."""
     ends = plan.dataset.token_ends
-    place = None if run.train is None else stepped if run.ahead is not None else run.train.place
+    place = None if run.train is None else run.train.place
     if ends is None or place is None:
         return None
 
     def reopened() -> Iterator[Batch]:
         assert run.train is not None and run.partition is not None
         run.train.close()
-        run.train, run.ahead = None, None
+        run.train = None
         return plan.dataset.train(run.partition)
 
     reached = phases_ended(reopened, place, ends, run.clock.read)
@@ -1355,8 +1353,9 @@ def stage_reached(plan: FitPlan, run: FitRun, stepped: _position.Place
     return reached
 
 
-def phases_ended(opened: Callable[[], Iterator[Batch]], place: _position.Place, ends: Sequence[int | None],
-                 committed: int) -> tuple[PhasedStream | StepPhases, bytes, int] | None:
+def phases_ended(opened: Callable[[], Iterator[Batch]], place: bytes | _position.Cursor,
+                 ends: Sequence[int | None], committed: int
+                 ) -> tuple[PhasedStream | StepPhases, bytes, int] | None:
     """Where `committed` tokens reach the end of the phase a read of phases on the committed-token clock
     (`ends`, the tokens each phase ends at) stands in at `place`, the position the batch of the step that
     committed them left (`DevicePrefetchIterator.place`, a checkpoint's position): the read opened afresh
@@ -1401,14 +1400,17 @@ def committed_place(loader: Loader, partition: DataPartition, position: bytes, c
 
 def committed_resume(loader: Loader, partition: DataPartition, resumed: Resumed, committed: int, *,
                      exact: bool) -> Resumed:
-    """`resumed` reading on from the position `partition`'s stream of `loader` restores, or starts again at
-    where its plan changed (`restarted`, at the stage its step stands in; refused where it resumes `exact`),
-    with the phases `committed` tokens, its checkpoint's, reached ended (`committed_place`), as the loop ends
-    them before its next read: one transition, before the start reads, checks or compiles anything
-    (`Trainer._resumed`)."""
+    """`resumed` reading on from the position `partition`'s stream of `loader` restores (admitted as its
+    worker restores it, `restore_position`), or starts again at where its plan changed (`restarted`, at the
+    stage its step stands in, past the phases its saved position finished; refused where it resumes
+    `exact`), with the phases `committed` tokens, its checkpoint's, reached ended (`committed_place`), as the
+    loop ends them before its next read: one transition, before the start reads, checks or compiles
+    anything (`Trainer._resumed`)."""
     position, differs = resumed.position, resumed.differs
     if position is not None:
         try:
+            with _opened_stream(loader, partition) as stream:
+                restore_position(_positioned(stream), position)
             return dataclasses.replace(resumed,
                                        position=committed_place(loader, partition, position, committed))
         except PlanChanged as changed:
@@ -1417,14 +1419,21 @@ def committed_resume(loader: Loader, partition: DataPartition, resumed: Resumed,
             differs = tuple(changed.differs)
     if not differs:
         return resumed
+    with _opened_stream(loader, partition) as stream:
+        start = restarted(stream, None, position, resumed.step or 0, differs)
+    return dataclasses.replace(resumed, position=committed_place(loader, partition, start, committed),
+                               differs=differs)
+
+
+@contextlib.contextmanager
+def _opened_stream(loader: Loader, partition: DataPartition) -> Iterator[Iterator[Batch]]:
+    """`loader`'s training read of `partition`, closed after."""
     stream = loader.train(partition)
     try:
-        start = restarted(stream, None, None, resumed.step or 0, differs)
+        yield stream
     finally:
         if isinstance(stream, Closeable):
             stream.close()
-    return dataclasses.replace(resumed, position=committed_place(loader, partition, start, committed),
-                               differs=differs)
 
 
 @dataclasses.dataclass(frozen=True)

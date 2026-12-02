@@ -1335,8 +1335,9 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
             position, _ = data_resumed(loader, partition, lambda: checkpoints.position(resumed, saved),
                                        resume=trainer.data_resume, step=resumed)
             # Its phases its checkpoint's commits reached ended, as the run's resume ends them.
-            position = committed_place(loader, partition, position,
-                                       committed_tokens(checkpoints.control(resumed)))
+            if position is not None:
+                position = committed_place(loader, partition, position,
+                                           committed_tokens(checkpoints.control(resumed)))
             batch = first_batch(loader, partition, position)
     trainer._declare_input(lambda: batch)
     trainer.validate(steps=steps)

@@ -233,7 +233,6 @@ def signature_digest(signature: Hashable) -> str:
     return hashlib.sha256(repr(signature).encode()).hexdigest()[:16]
 
 
-
 def _refuse_two_remats[L, E](objective: Objective[L, E], fit: FitPolicy) -> None:
     """Refuse a run's remat (`FitPolicy.remat`) beside a model that states its own, as configured, before any
     climb: one states the step's recomputation, which a later phase's planner then takes as climbed."""
@@ -1435,8 +1434,8 @@ class Trainer(Generic[Loss, Effects]):
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
         while not plan.ended(run.current, run.clock.read, interval.consumed):
-            # A schedule's stage ends where the commits reach its tokens, where the last step's batch left.
-            self._scheduled(plan, run, position)
+            # A schedule's stage ends where the commits reach its tokens (a resume's start ended those).
+            self._scheduled(plan, run)
             run.open_window(profile, profiler, seen, bool(compiled))
             capturing = tracer is not None and tracer.running
             step_scope = (jax.profiler.StepTraceAnnotation("train", step_num=run.current)
@@ -1510,8 +1509,8 @@ class Trainer(Generic[Loss, Effects]):
                     run.tracing = False
                     assert profiler is not None
                     run.close_window(profiler)
-            stopped, state = self._between_steps(plan, run, interval, state, shardings, position, loss, aux,
-                                                 accepted)
+            stopped, state, position = self._between_steps(plan, run, interval, state, shardings, position,
+                                                           loss, aux, accepted)
             if stopped:
                 break
         return self._wind_down(plan, run, interval, state, shardings, position, profiler)
@@ -1963,12 +1962,12 @@ class Trainer(Generic[Loss, Effects]):
         return DevicePrefetchIterator(source, self.device_mesh, self._shape.prefetch, source_state=position,
                                       reads=reads, prepare=prepare, restore=restore, primed=primed)
 
-    def _scheduled(self, plan: FitPlan, run: FitRun, stepped: Position | None = None) -> None:
+    def _scheduled(self, plan: FitPlan, run: FitRun) -> bytes | None:
         """Open the next stage of a schedule where the run's commits reached the one it stands in, from the
-        step that ended the last (`stage_reached`; `stepped`, the place the last step's batch left)."""
-        reached = stage_reached(plan, run, stepped)
+        step that ended the last (`stage_reached`): its position, a save's then; None where none ends."""
+        reached = stage_reached(plan, run)
         if reached is None:
-            return
+            return None
         source, state, stage = reached
         self._display.note(f"Stage {stage} of the schedule begins at step {run.current}, after "
                            f"{run.clock.read} committed tokens")
@@ -1978,16 +1977,18 @@ class Trainer(Generic[Loss, Effects]):
         self._shape = dataclasses.replace(self._shape, stage_starts=self._shape.stage_starts | {run.current})
         run.train = self._prefetched(plan, run, source, state)
         run.source = None  # Lifetime transferred to the prefetch worker.
+        return state
 
     def _between_steps(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                        shardings: Placement[TrainState], position, loss: jax.Array,
-                       aux: dict[str, jax.Array], accepted: jax.Array) -> tuple[bool, TrainState]:
-        """The cadenced work after one step of `fit`: the log, the validation,
-        the checkpoints, and the preemption notice. Returns whether the
-        notice stops the run at this step, whose checkpoint is then written."""
+                       aux: dict[str, jax.Array], accepted: jax.Array) -> tuple[bool, TrainState, Position]:
+        """The cadenced work after one step of `fit`: a schedule's next stage where its commit reached it,
+        before anything reads ahead (`_scheduled`), the log, the validation, the checkpoints, the preemption
+        notice. Returns whether the notice stops the run here, its checkpoint written, and its position."""
         current, checkpoints = run.current, self.checkpoints
         before = run.clock.read
         real = plan.committed(interval, run.clock, state)
+        position = self._scheduled(plan, run) or position
         record, aux = taken_record(aux)
         if record is not None:
             self.records.append(record)
@@ -2059,7 +2060,7 @@ class Trainer(Generic[Loss, Effects]):
             with run.held():
                 plan.observe.at(current, state)
         if run.stopped:
-            return True, state
+            return True, state, position
         if stopping:
             self._take(plan, run, interval, state, unlogged=True)
             if checkpoints is not None and interval.resumable != current:
@@ -2071,8 +2072,8 @@ class Trainer(Generic[Loss, Effects]):
                 run.paused = current
             else:
                 run.preempted = current
-            return True, state
-        return False, state
+            return True, state, position
+        return False, state, position
 
     def _cooled(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                 shardings: Placement[TrainState], position: _position.Place,
