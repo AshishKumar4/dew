@@ -340,8 +340,10 @@ def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> frozenset[str] | None:
     class, which passes the raw text to its backend untruncated; a class of its own may rewrite it), a
     backend of no normalizer, a ByteLevel pre-tokenizer adding no space, a BPE without dropout, affixes or
     byte fallback holding every byte under one id each (ids two spellings share merge as either), added
-    tokens that strip or widen nothing, and a ByteLevel post-processor or none. Read once a tokenizer and
-    read again where any of those settings, its added tokens or its vocabulary's size change in place."""
+    tokens that strip or widen nothing, and a ByteLevel post-processor or none. Kept by tokenizer beside
+    what it was read of, its settings, its vocabulary's spellings and its added tokens, and read again where
+    any of them changed in place (a model or a component replaced, tokens added); merges, which choose
+    among the spellings, it does not read."""
     from tokenizers import models
     from transformers import GPT2Tokenizer, PreTrainedTokenizerFast
 
@@ -356,7 +358,7 @@ def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> frozenset[str] | None:
                model.unk_token),
               tuple(None if part is None else part.__getstate__()
                     for part in (backend.normalizer, backend.pre_tokenizer, backend.post_processor)),
-              backend.get_vocab_size(with_added_tokens=False), backend.get_vocab_size(with_added_tokens=True),
+              backend.get_vocab(with_added_tokens=False),
               tuple(sorted((at, token.content, token.lstrip, token.rstrip, token.single_word,
                             token.normalized, token.special)
                            for at, token in backend.get_added_tokens_decoder().items())))
@@ -364,14 +366,14 @@ def _pairs_held(tokenizer: PreTrainedTokenizerBase) -> frozenset[str] | None:
         known = _HELD.get(tokenizer)
     if known is not None and known[0] == stated:
         return known[1]
-    pairs = _pairs_of(backend)
+    pairs = _pairs_of(backend, stated[2])
     with _HELD_LOCK:
         _HELD[tokenizer] = (stated, pairs)
     return pairs
 
 
-def _pairs_of(backend: Backend) -> frozenset[str] | None:
-    """`_pairs_held`'s pairs, of the backend `tokenizers.Tokenizer` alone."""
+def _pairs_of(backend: Backend, vocabulary: Mapping[str, int]) -> frozenset[str] | None:
+    """`_pairs_held`'s pairs, of the backend `tokenizers.Tokenizer` and its vocabulary's spellings alone."""
     from tokenizers import models, pre_tokenizers, processors
 
     pre, model, post = backend.pre_tokenizer, backend.model, backend.post_processor
@@ -380,7 +382,6 @@ def _pairs_of(backend: Backend) -> frozenset[str] | None:
             or model.byte_fallback or model.continuing_subword_prefix or model.end_of_word_suffix
             or not (post is None or isinstance(post, processors.ByteLevel))):
         return None
-    vocabulary = backend.get_vocab(with_added_tokens=False)
     added = list(backend.get_added_tokens_decoder().values())
     if (not set(pre_tokenizers.ByteLevel.alphabet()) <= vocabulary.keys()
             or len(set(vocabulary.values())) != len(vocabulary)
