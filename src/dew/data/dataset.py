@@ -1806,19 +1806,26 @@ class PhasedStream(Cursored):
 
 
     def cursor(self) -> _position.Global:
+        return self.at(self._records)
+
+    def at(self, records: int) -> _position.Global:
+        """This run's place where it has read `records` records: their phase, the phases before it with their
+        ends, and its plans and origin. A batch ramp's count (`RampedStream.cursor`) stands apart from the
+        records these phases have read, ahead of them where a resume skips the start of a batch and behind
+        them where the ramp buffers its rest, and the place is its count's."""
         # The phase of the last record read: at a boundary nothing of the next
         # phase is read yet, so the finished one is still current and a
         # resume may change what follows it or extend it. A phase the token
         # clock ended is completed where it ended, as no list of phases
         # says where that is.
         if self._tokens is not None:
-            phase = phase_at(self._ends, self._records)
+            phase = phase_at(self._ends, records)
         else:
-            phase = phase_at(self._ends, self._records - 1) if self._records else 0
+            phase = phase_at(self._ends, records - 1) if records else 0
         plans = [_place(self._stream(index)).plan for index in range(phase + 1)]
         completed = tuple((self._stream(index).order, self._start(index + 1)) for index in range(phase))
         return _position.Global(
-            records=self._records,
+            records=records,
             order=self._stream(phase).order,
             completed=completed,
             plan={"phases": plans} if any(plan is not None for plan in plans) else None,
