@@ -1029,18 +1029,19 @@ def test_mosaic_runs_the_bound_calls_it_certified_under_the_requested_pin(monkey
     k = jax.ShapeDtypeStruct((1, 128, 1, 64), jnp.bfloat16)
     spans = template.spans(128, 128, 1, causal=True)
     pin = attention_mosaic.Tiles(64, 64, 2, 2, family="wgmma")
+    hooks = template.Hooks(key=Hook(lambda key, places: -key))
 
     def loss(q, k, v):
-        return attention_route.attend(q, k, v, spans).astype(jnp.float32).sum()
+        return attention_route.attend(q, k, v, spans, hooks).astype(jnp.float32).sum()
 
     with (generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"),
           tuning.pinned({attention_mosaic.MosaicForward: pin}), tuning.seen() as observed):
         jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(q, k, k)
+        expected_pin = certified[0][0].completed(launched[0], pin)
     assert len(certified) == len(observed) == len(launched) == 2
     for (_, before), ran in zip(certified, launched, strict=True):
         assert before is ran
-    assert observed[0].config == certified[0][0].completed(launched[0], pin)
-
+    assert observed[0].config == expected_pin
 
 
 def test_the_template_reports_the_mainloop_each_pass_runs():
