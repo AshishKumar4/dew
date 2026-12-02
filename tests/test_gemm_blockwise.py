@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
+from generation_support import COMPILES_ON_CPU
 from reference_error import assert_as_exact, equations, with_gradients
 
 from dew.nn.kernels import gemm, generation, grouped_cells, grouped_quantized, projections, tuning
@@ -766,6 +767,18 @@ def test_an_integer_bank_quantizes_as_its_widened_values(k_major):
         np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
 
+@COMPILES_ON_CPU
+def test_k_major_fp8_codes_do_not_require_a_second_full_bank():
+    """The forward's transposing quantizer stores codes in their consumer layout. A packetization
+    pass intended for the natural-order loop used to allocate another complete E4M3 bank here."""
+    from kernel_compile import lowered_for
+
+    shape = (256, 7168, 2048)
+    args = (jax.ShapeDtypeStruct(shape, jnp.bfloat16),)
+    code = lowered_for(functools.partial(projections.blocks_quantized, k_major=True), args, 'sm90').compile()
+    assert code.memory_analysis().temp_size_in_bytes < np.prod(shape), code.memory_analysis()
+
+
 def fp8_codes_convert_as_the_rounding_does():
     """On a GPU, `fake_quant.fp8_codes`' conversion (XLA's float32 to E4M3FN and back) is its rounding by
     arithmetic (`fake_quant._round_e4m3fn`) bit for bit, at every E4M3 code, each midpoint between two and
@@ -785,33 +798,37 @@ def fp8_codes_convert_as_the_rounding_does():
     every = np.concatenate([grid, midpoints, near, small, past, [0.0]])
     values = np.concatenate([every, -every, [np.nan]]).astype(np.float32)
     words = np.concatenate([values, np.zeros(-len(values) % bits.E4M3.codes_per_word, np.float32)])
-    # Both of the CUDA branch's forms: codes held four a word where the last axis holds whole words
-    # (`fake_quant._held_codes`, row 14171), and as codes where it does not.
-    for shaped in (words, np.concatenate([words, [np.float32(-448.0)]])):
-        shaped = jnp.asarray(shaped)
-        rounded = jax.jit(lambda x: fake_quant._round_e4m3fn(jnp.clip(x, -448, 448)))(shaped)
+    # Whole words, a natural short tail, and a non-square transpose inside the executable. The last
+    # case fuses the same transpose that forms the training bank into the clipped E4M3 conversion.
+    def encode(x, *, transposed):
+        return fake_quant.fp8_codes(x.T if transposed else x, transposed=transposed)
+    for source, transposed in ((words, False), (np.append(words, np.float32(-448)), False),
+                               (words.reshape(4, -1), True)):
+        shaped = jnp.asarray(source)
+        code = functools.partial(encode, transposed=transposed)
+        ordered = jnp.asarray(source.T) if transposed else shaped
+        rounded = jax.jit(lambda x: fake_quant._round_e4m3fn(jnp.clip(x, -448, 448)))(ordered)
         for excess in (False, True):
-            # Under XLA GPU's excess precision too, which deletes a bare f32 -> f8 -> f32 pair (its review).
-            converted = jax.jit(fake_quant.fp8_codes,
-                                compiler_options={"xla_allow_excess_precision": excess})(shaped)
+            converted = jax.jit(code, compiler_options={"xla_allow_excess_precision": excess})(shaped)
             _same_codes(converted, rounded)
-        # Its derivative the rounding's, zero, on a GPU as on a CPU (train 1495's review K-F1: the casts'
-        # own passed the tangent through, ones for zeros).
-        differentiated = jax.jit(lambda x, dx: jax.jvp(fake_quant.fp8_codes, (x,), (dx,)))
-        _, tangent = differentiated(shaped, jnp.ones_like(shaped))
-        np.testing.assert_array_equal(np.asarray(tangent), np.zeros(shaped.shape, np.float32))
+        # The casts' native JVP would pass a tangent through; the rounding's derivative is zero.
+        differentiated = jax.jit(functools.partial(jax.jvp, code))
+        _, tangent = differentiated((shaped,), (jnp.ones_like(shaped),))
+        np.testing.assert_array_equal(np.asarray(tangent), np.zeros(ordered.shape, np.float32))
 
 
-def test_the_converted_codes_derivative_is_the_roundings():
+@pytest.mark.parametrize('transposed', [False, True])
+def test_the_converted_codes_derivative_is_the_roundings(transposed):
     """`fake_quant.fp8_codes`' CUDA branch (`_converted`: XLA's convert to E4M3FN and back, held by a
     barrier), evaluated where it runs here, differentiates as the rounding does: zero at every order (train
     1495's review K-F1), its straight-through estimate its caller's (`fp8_rounded`)."""
     from dew.nn import fake_quant
 
     x = jnp.linspace(-500, 500, 64, dtype=jnp.float32)
-    _, tangent = jax.jvp(fake_quant._converted, (x,), (jnp.ones_like(x),))
+    encode = functools.partial(fake_quant._converted, transposed=transposed)
+    _, tangent = jax.jvp(encode, (x,), (jnp.ones_like(x),))
     np.testing.assert_array_equal(np.asarray(tangent), np.zeros(64, np.float32))
-    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: fake_quant._converted(x).sum())(x)),
+    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: encode(x).sum())(x)),
                                   np.zeros(64, np.float32))
 
 
