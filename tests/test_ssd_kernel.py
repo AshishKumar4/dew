@@ -652,6 +652,117 @@ def test_an_entry_writes_gradient_lowers_for_a_tpu():
         assert {"ssd_forward", "ssd_backward"} <= names, (x64, names)
 
 
+@pytest.mark.parametrize("case", ["siso", "mimo", "packed", "forked"])
+def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
+    """Row 7940: turned scalar-decay calls (Mamba-3 SISO `apart=1`, MIMO `apart=2`, packed, and forked with
+    entry writes and load rotations) route to `'tpu'` under `GATED_DELTA` on an assumed v5e and lower both
+    forward and backward to Mosaic TPU `ssd_forward` and `ssd_backward` kernels."""
+    from jax.sharding import AbstractDevice, AbstractMesh, AxisType
+    from test_recurrence_chunk import TURNED, entering_documents, narrowed_draw
+
+    from dew.nn.kernels.generation import TARGETS, assumed
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.recurrence_chunk import Chunk, chunk
+
+    if case == "forked":
+        base_op, seeded = narrowed_draw(TURNED, 0)
+        operands = entering_documents(base_op)
+        hooks = TURNED
+    else:
+        rows, length, heads, keys, values, pairs = 1, 128, 2, 16, 16, 4
+        apart = 2 if case == "mimo" else 1
+        hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0,
+                                 reads="apart", ranks=apart, turns=pairs)
+        starts = (jnp.zeros((rows, length), bool).at[:, 0].set(True).at[:, 64].set(True)
+                  if case == "packed" else None)
+        operands = Chunk(
+            jnp.ones((rows, length, heads, keys), jnp.bfloat16),
+            jnp.ones((rows, length, heads, keys), jnp.bfloat16),
+            jnp.ones((rows, length, heads, values), jnp.bfloat16),
+            log_decay=-jnp.ones((rows, length, heads), jnp.float32) * 0.1,
+            beta=jnp.ones((rows, length, heads), jnp.float32) * 0.5,
+            turn=jnp.ones((rows, length, heads, pairs), jnp.float32) * 0.2,
+            starts=starts)
+        seeded = (jnp.ones((rows, length, heads, values), jnp.float32),
+                  jnp.ones((rows, heads, keys, values), jnp.float32))
+
+    def gradient(op, cot):
+        return with_gradients(lambda given: chunk(hooks, given, chunk_size=64))(op, cot)
+
+    device = AbstractDevice(device_kind=TARGETS["v5e"].device_kind, num_cores=None, platform="tpu")
+    mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
+    with assumed("v5e"), jax.sharding.use_abstract_mesh(mesh), generation.routes() as found:
+        lowered = jax.jit(gradient).trace(operands, seeded).lower(lowering_platforms=("tpu",))
+    routed = {taken.kernel for taken in found if taken.choice == recurrence_chunk.GATED_DELTA.choice}
+    assert routed == {"tpu"}, (case, routed)
+    names = {call.name for call in kernel_calls(lowered)}
+    assert {"ssd_forward", "ssd_backward"} <= names, (case, names)
+
+
+@pytest.mark.parametrize("mode", ["after", "apart-1", "apart-2", "packed", "forked"])
+def test_turned_calls_through_tpu_route_match_reference_check1(mode):
+    """Row 7940: turned calls (after, Mamba-3 SISO `apart=1`, MIMO `apart=2`, packed, and forked with entry
+    writes and load rotations) through `recurrence_chunk.chunk` with `'tpu'` (interpreted off TPU) match
+    the portable reference and float64 token-by-token truth under check 1 across forward and backward."""
+    from test_recurrence_chunk import (
+        TURNED,
+        chunk_on,
+        document_by_document,
+        entering_documents,
+        narrowed_draw,
+    )
+
+    if mode == "forked":
+        def draw(seed: int):
+            op, cot = narrowed_draw(TURNED, seed)
+            return entering_documents(op), cot
+
+        def ours(op, cot):
+            return with_gradients(lambda given: chunk_on("tpu", TURNED, given, chunk_size=64))(op, cot)
+
+        def ref(op, cot):
+            return with_gradients(lambda given: chunk_on("xla", TURNED, given, chunk_size=64))(op, cot)
+
+        def truth(op, cot):
+            return with_gradients(lambda given: document_by_document(TURNED, given))(op, cot)
+    else:
+        mode_id = ("after", "apart-1", "apart-2", "packed").index(mode)
+        rows, length, heads, keys, values, pairs = 1, 128, 2, 16, 16, 4
+        reads = "after" if mode == "after" else "apart"
+        ranks = 2 if mode == "apart-2" else 1
+        hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, skip=True, scale=0.5,
+                                 reads=reads, ranks=ranks, turns=pairs)
+
+        def draw(seed: int):
+            rng = np.random.default_rng([7940, mode_id, seed])
+            q = jnp.asarray(rng.standard_normal((rows, length, heads, keys)).astype(np.float32))
+            k = jnp.asarray(rng.standard_normal((rows, length, heads, keys)).astype(np.float32))
+            v = jnp.asarray(rng.standard_normal((rows, length, heads, values)).astype(np.float32))
+            g = jnp.asarray(-rng.uniform(0.02, 0.3, (rows, length, heads)).astype(np.float32))
+            beta = jnp.asarray(rng.uniform(0.1, 0.8, (rows, length, heads)).astype(np.float32))
+            skip = jnp.asarray(rng.standard_normal((heads,)).astype(np.float32))
+            state = jnp.asarray(rng.standard_normal((rows, heads, keys, values)).astype(np.float32))
+            turn = jnp.asarray(rng.uniform(-0.5, 0.5, (rows, length, heads, pairs)).astype(np.float32))
+            starts = (jnp.zeros((rows, length), bool).at[:, 0].set(True)
+                      .at[:, 40].set(True).at[:, 90].set(True) if mode == "packed" else None)
+            op = recurrence_chunk.Chunk(q, k, v, log_decay=g, beta=beta, state=state, skip=skip,
+                                        turn=turn, starts=starts)
+            cot = (jnp.asarray(rng.standard_normal((rows, length, heads, values)).astype(np.float32)),
+                   jnp.asarray(rng.standard_normal((rows, heads, keys, values)).astype(np.float32)))
+            return op, cot
+
+        def ours(op, cot):
+            return with_gradients(lambda given: chunk_on("tpu", hooks, given, chunk_size=64))(op, cot)
+
+        def ref(op, cot):
+            return with_gradients(lambda given: chunk_on("xla", hooks, given, chunk_size=64))(op, cot)
+
+        truth = ref
+
+    assert_as_exact(without_ynn(ours), jax.jit(ref), draw,
+                    f"turned call through TPU Pallas route ({mode})", seeds=8, truth_fn=jax.jit(truth))
+
+
 @pytest.mark.tpu(reason="the recurrence matrix's TPU cells run on the TPU tier's own TPU")
 def test_the_recurrence_matrix_holds_on_this_tpu():
     """The recurrence's check-1 matrix (tests/kernel_matrix.py) on a TPU: the rated scan's TPU kernel's
