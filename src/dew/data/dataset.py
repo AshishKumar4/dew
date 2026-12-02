@@ -39,7 +39,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cgroups as cgroups, _position
-from dew._records import JSON, boolean, integer, integers, json_value, listed, record, strings, text
+from dew._records import boolean, integer, json_value, listed, record, strings, text
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.mesh import LayoutRefused, batch_axes
@@ -48,7 +48,7 @@ from dew.registry import from_record, to_record
 _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from dew.data.mixing import CorpusCounts, Left
+    from dew.data.mixing import CorpusCounts, Left, _Frontier
     from dew.data.pipeline import DeviceStep
     from dew.data.plan import DataResume, Plan
 
@@ -2086,6 +2086,8 @@ class StepPhases(Forwarding):
         self._trained: dict[tuple[str, str], _Frontier] = {}
         # The corpora whose carried draws a phase read per share left, which hold its share's alone.
         self._apart: set[str] = set()
+        # Whether the phase it read last, and left, kept a position any process count reads (`_left`).
+        self._translates = False
 
     def __iter__(self) -> Iterator[Batch]:
         return self
@@ -2121,6 +2123,11 @@ class StepPhases(Forwarding):
             closing = self._readers.pop(self._current)
             if carry:
                 self._carry_from(self._current, closing)
+            own = closing.get_state() if isinstance(closing, Checkpointable) else None
+            # Whether the phase it read last kept a position any process count reads, which a boundary save
+            # that holds no reader's says for it (`get_state`, `dew._position.translates`).
+            self._translates = own is not None and _position.translates(
+                own if isinstance(own, bytes) else json.dumps(own).encode())
             if isinstance(closing, Closeable):
                 closing.close()
         self._current, self._source = None, None
@@ -2177,6 +2184,8 @@ class StepPhases(Forwarding):
                             "continue from")
         own = reader.get_state()
         state = json_value(json.loads(own) if isinstance(own, bytes) else own, "a phase's position")
+        from dew.data.mixing import _Frontier
+
         self._trained = {(node, member): _Frontier.started(left)
                          for node, held in mix_reads(state, members).items() for member, left in held.items()}
 
@@ -2234,7 +2243,8 @@ class StepPhases(Forwarding):
             "identities": [self._identity(index) for index in range(phase + (not unread))],
             "position": None if own is None else base64.b64encode(
                 own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
-            "encoded": isinstance(own, bytes)}}).encode()
+            "encoded": isinstance(own, bytes),
+            **({"translates": self._translates} if unread else {})}}).encode()
 
     def restarted(self, steps: int) -> bytes:
         """This run's position where a resume starts its data again at step `steps`, the run's: the phase
@@ -2262,6 +2272,12 @@ class StepPhases(Forwarding):
         tokens = list(listed(saved.get("tokens", []), "saved phase tokens", read=integer,
                              what="a list of committed tokens"))
         held = self._held_ends(ends, steps, tokens)
+        if own is None and not (self._tokens is not None and phase and steps == held[phase - 1]
+                                and len(identities) == phase):
+            # No reader's position stands only for a phase on the committed-token clock the run had read
+            # nothing of, saved at the step that opened it (`get_state`).
+            raise _position.MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no "
+                                              "position of its reader: it was written by dew and is damaged")
         if (phase >= len(self._make) or ends != held[:phase]
                 or not self._read_alike(identities, phase, version)):
             raise _position.PlanChanged(
@@ -2288,6 +2304,8 @@ class StepPhases(Forwarding):
         self._carried = {corpus: [from_record(Left, entry) for entry in listed(
             entries, f"carried corpus {corpus}", read=json_value, what="a list of mix reads")]
             for corpus, entries in record(saved.get("carried", {}), "carried corpora").items()}
+        from dew.data.mixing import _Frontier
+
         self._trained = {}
         self._apart = set(strings(saved.get("apart", []), "corpora carried apart"))
         trained = listed(saved.get("trained", []), "trained draws", read=json_value, what="a list of draws")
@@ -2298,6 +2316,8 @@ class StepPhases(Forwarding):
                 case _:
                     raise ValueError(f"a phase's trained draws are a mix read, a member and its frontier, "
                                      f"got {entry!r}")
+        if own is None:
+            self._translates = boolean(saved.get("translates", False), "whether its position translates")
         if own is None or (self._current is not None and self._current != phase):
             # The phase it read until now, left without carrying: the saved position holds what it carries. A
             # phase the run read nothing of opens as this run writes it, where it next reads (`__next__`), the
@@ -2383,64 +2403,6 @@ class StepPhases(Forwarding):
                 reader.close()
         self._readers.clear()
         self._source, self._current = None, None
-
-
-@dataclasses.dataclass
-class _Frontier:
-    """Where the run stands on one member of one mix read in a phase (`StepPhases`): from `low`, the pull
-    after the last the run trained before one it did not, and the member's position there (`at`), the
-    pulls at or past it the run trained (`trained`: those an earlier phase did, or this one did out of
-    order behind a packer or a shuffle), and the member's position after each this phase trained
-    (`positions`), which moves `low` on as the run trains every pull before one."""
-
-    low: int
-    at: JSON
-    trained: set[int] = dataclasses.field(default_factory=set)
-    positions: dict[int, JSON] = dataclasses.field(default_factory=dict)
-
-    @classmethod
-    def started(cls, left: Left) -> _Frontier:
-        """The frontier of a member a phase starts at `left` (`dew.data.mixing.mix_reads`)."""
-        return cls(left.low, left.position, set(left.past))
-
-    def add(self, pull: int, position: JSON) -> None:
-        """A pull the run trained, the member's `position` after it."""
-        self.trained.add(pull)
-        self.positions[pull] = position
-        moved, at = self.low, self.low
-        while at in self.trained:
-            at += 1
-            if at - 1 in self.positions:
-                moved = at
-        if moved > self.low:
-            self.at = self.positions[moved - 1]
-            self.low = moved
-            self.trained = {held for held in self.trained if held >= moved}
-            self.positions = {held: where for held, where in self.positions.items() if held >= moved}
-
-    def left(self) -> Left:
-        """Where a phase continuing the member starts it (`dew.data.mixing.Left`)."""
-        from dew.data.mixing import Left
-
-        return Left(self.at, self.low, tuple(sorted(self.trained)))
-
-    def record(self) -> dict[str, JSON]:
-        trained: list[JSON] = [*sorted(self.trained)]
-        positions: list[JSON] = [[pull, where] for pull, where in sorted(self.positions.items())]
-        return {"low": self.low, "at": self.at, "trained": trained, "positions": positions}
-
-    @classmethod
-    def of(cls, saved: Mapping[str, JSON]) -> _Frontier:
-        positions = listed(saved["positions"], "trained positions", read=json_value, what="a list of pulls")
-        held: dict[int, JSON] = {}
-        for entry in positions:
-            match entry:
-                case [int(pull), where]:
-                    held[pull] = where
-                case _:
-                    raise ValueError(f"a trained pull's position is its pull and the position, got {entry!r}")
-        return cls(integer(saved["low"], "a frontier's low pull"), json_value(saved["at"], "its position"),
-                   set(integers(saved["trained"], "its trained pulls")), held)
 
 
 @runtime_checkable
