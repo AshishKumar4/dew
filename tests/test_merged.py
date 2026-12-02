@@ -106,15 +106,15 @@ def finished_state(merge, spec):
     """`merge`'s state as `_plain_state` gives it: its output finished, normalized, and its total read at the
     slices' largest maximum, the meaning of its maximum and total together, whichever anchor it lands at."""
     def state(padded, stacked):
+        partial = algebra.Partial(*merge(padded, stacked))
         output = _finished(spec, partial)
-        output = algebra.finish(spec, partial, initial=True, normalized=True)[0]
         return output, partial.total * jnp.exp((partial.m - _top(stacked)) * _rate(spec))
     return state
+
 
 def _finished(spec, partial):
     """The normalized output of an already merged state."""
     return algebra.finish(spec, partial, initial=True, normalized=True)[0]
-    return finished
 
 
 def _merges(form):

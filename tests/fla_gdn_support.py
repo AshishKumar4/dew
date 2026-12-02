@@ -42,7 +42,7 @@ class KernelCase(NamedTuple):
     """What its program shows compiled on a mesh of the GPUs where it is a public route's
     (`kernel_compile.Expected`: its launches, each one's shards, its collectives), else None."""
     trace_evidence: Callable[[jax.stages.Traced], object] | None = None
-    """Optional JSON-serializable facts from the trace actually lowered; read them on the accepted build record."""
+    """JSON-safe facts from the lowered trace, read on the accepted build record."""
 
 
 def _pinned(launch, entry: Callable, tiles, *args, compensated: bool = False, terms: bool = False, **kwargs):
