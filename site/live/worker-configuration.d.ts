@@ -13,7 +13,7 @@ interface __BaseEnv_Env {
 	IDLE_SECONDS: "300";
 	IP_WINDOW_SECONDS: "600";
 	IP_STARTS: "10" | "3";
-	MIN_HOSTS: "0" | "2";
+	MIN_HOSTS: "0";
 	COORDINATOR: DurableObjectNamespace<import("./src/index").Coordinator>;
 	SHARED: DurableObjectNamespace<import("./src/index").SharedHost>;
 	POOL: DurableObjectNamespace<import("./src/index").ModelPool>;

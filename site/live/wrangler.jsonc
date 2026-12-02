@@ -122,7 +122,7 @@
 		"IDLE_SECONDS": "300",
 		"IP_WINDOW_SECONDS": "600",
 		"IP_STARTS": "10",
-		"MIN_HOSTS": "2"
+		"MIN_HOSTS": "0"
 	},
 	"observability": {
 		"enabled": true
