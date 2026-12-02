@@ -181,6 +181,28 @@ def _abstractly(mesh: jax.sharding.AbstractMesh) -> tuning.Placement:
     return tuning.Placement(mesh, mesh_lib.empty_concrete_mesh)
 
 
+def test_a_measured_derived_forward_reports_no_spurious_tuning_win(tmp_path, monkeypatch):
+    """The measured knob has no machine-dependent emission mode; its timing still belongs to the
+    derived program on this GPU. A genuinely faster different tile remains a measurable gap."""
+    from dew.nn.kernels.templates import attention_mosaic
+
+    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
+    q = jax.ShapeDtypeStruct((1, 640, 4, 128), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 640, 2, 128), jnp.bfloat16)
+    spans = attention.spans(640, 640, 1, causal=True)
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    with generation.assumed(target):
+        op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None, natural=False)
+        ba = op.keyed(op.bind(*args, interpret=False, residuals=attention.Kept.NONE))
+        derived = op.tuning_config(ba.heuristics_config)
+        other = next(config for config in ba.autotuning_configs if config != derived)
+        _merged_pick(target.device_kind, ba, tuning.Timings({derived: _timed(1.0)}))
+        assert tuning.gaps(target.device_kind) == []
+        _merged_pick(target.device_kind, ba, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)}))
+        [gap] = tuning.gaps(target.device_kind)
+        assert gap.derived == derived and gap.picked == other and gap.gain == 2.0
+
+
 def test_persisted_hook_timings_belong_to_each_live_program_at_its_candidate_tile(tmp_path, monkeypatch):
     """Hooks that agree at the 16-row lookup probe can disagree in legality or work on a real 64-row
     tile. Only the measured program can use its timing, at every placement of the grouped launch."""

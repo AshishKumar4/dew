@@ -493,7 +493,9 @@ def _entry(ba: tokamax.BoundArguments, timings: Timings) -> dict[str, JSON]:
 def _described(ba: tokamax.BoundArguments) -> dict[str, JSON]:
     """A launch as its stored entry states it, its timings aside: the launch and its derived config, read at
     the placement its caller holds (`_placed_in`)."""
-    return {**_launch_json(ba), "derived": encoded(ba.heuristics_config)}
+    config = ba.heuristics_config
+    knobs = ba.op.tuning_config(config) if isinstance(ba.op, KernelOp) else config
+    return {**_launch_json(ba), "derived": encoded(knobs)}
 
 
 @dataclasses.dataclass(frozen=True)
