@@ -1030,6 +1030,33 @@ def test_the_template_reports_the_mainloop_each_pass_runs():
     assert len([route for route in found if route.choice == "attention_mainloop"]) == 2
 
 
+
+def test_an_amd_gpu_lowers_dense_attention_without_cuda_mainloops():
+    """The gfx target gets actual portable forward and backward products, not a CUDA custom call."""
+    from dew.nn.kernels.lowered import custom_calls, operations
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.telemetry.instrumentation import custom_call_kind
+
+    device = jax.sharding.AbstractDevice("gfx942", None, "gpu", "gfx942")
+    mesh = jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)
+    rows = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
+
+    def loss(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True).astype(jnp.float32).sum()
+
+    step = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))
+    with jax.sharding.use_abstract_mesh(mesh):
+        with generation.routes() as routes:
+            lowered = step.trace(rows, rows, rows).lower(lowering_platforms=("rocm",))
+        assert [r.kernel for r in routes if r.choice == "attention_mainloop"] == ["portable", "portable"]
+        assert "stablehlo.dot_general" in operations(lowered)
+        assert not any(custom_call_kind(c.target) in ("mosaic_gpu", "triton") for c in custom_calls(lowered))
+        for name in ("mosaic", "triton"):
+            with generation.chosen(attention_mainloop=name), pytest.raises(KernelRefused) as refused:
+                step.trace(rows, rows, rows)
+            assert refused.value.kernel == name
+
+
 @pytest.mark.parametrize("named", ["portable", "mosaic", "triton"])
 def test_a_named_mainloop_runs_or_is_refused(named):
     """`generation.chosen(attention_mainloop=...)` is honoured on every template pass (bible §6): on a CPU

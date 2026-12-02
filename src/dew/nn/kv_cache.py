@@ -1027,9 +1027,9 @@ class KVStore:
         or codes the template converts in its walk (`_converts`, ledger 3624), a paged pool's pages each
         whole tiles or tiles of whole pages (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is
         qualified on."""
-        from dew.nn.kernels.templates import attention_mosaic_program
+        from dew.nn.kernels.templates import attention as template, attention_mosaic_program
 
-        if backend() != "gpu" or query.dtype not in (jnp.bfloat16, jnp.float16):
+        if not template.on_gpu() or query.dtype not in (jnp.bfloat16, jnp.float16):
             return False
         pool = self._get(self.payloads[0][0])
         if (pool.dtype != query.dtype if self.layout.quantized is None
@@ -1316,7 +1316,7 @@ def _template_tiles(case: PagedCase) -> bool:
     pages an A100's copies join, which no tile of its holds at width 128, dd-q5p4)."""
     from dew.nn.kernels.templates import attention as template, attention_decode
 
-    if backend() != "gpu":
+    if not template.on_gpu():
         return False
     rows, keys, page = case.rows, case.keys, case.page_size
     query = jax.ShapeDtypeStruct((rows, case.queries, case.heads, case.head_dim), case.dtype)
