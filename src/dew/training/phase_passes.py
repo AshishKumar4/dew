@@ -41,11 +41,10 @@ def _looped(module: nn.Module) -> bool:
 
 
 def _chooses_passes(module: nn.Module) -> bool:
-    """Whether `module` loops choosing its passes itself: one cache shared across them (`Loop.shared_cache`)
-    or each token handed on at an exit threshold (`Loop.exit_threshold`), which `run_loop` runs at no count
-    given per call."""
+    """Whether `module` loops by passes no count given per call runs (`Loop.counted_per_call`): one cache
+    shared across them, each token handed on at an exit threshold, Euler passes or several blocks."""
     loop = module.loop if _looped(module) and isinstance(module, Looped) else None
-    return loop is not None and (loop.shared_cache or loop.exit_threshold is not None)
+    return loop is not None and not loop.counted_per_call
 
 
 def _takes_counts(module: nn.Module, method: str | None) -> bool:
@@ -149,11 +148,11 @@ class PhasePasses[L, E]:
                                  "a phase's count")
             if unrunnable := [type(entry.module).__name__ for entry in objective.program_key()
                               if _chooses_passes(entry.module)]:
-                raise ValueError(f"{', '.join(unrunnable)} loops sharing one cache across its passes "
-                                 "(`Loop.shared_cache`) or handing each token on at an exit threshold "
-                                 "(`Loop.exit_threshold`), which the one program at its cap does not run "
-                                 "at a count given per call (`run_loop`; row 12300): sampled_passes refuses "
-                                 "it; phase_passes runs it at a phase's count")
+                raise ValueError(f"{', '.join(unrunnable)} loops by passes no count given per call runs "
+                                 "(`Loop.counted_per_call`: a shared cache, an exit threshold, Euler passes "
+                                 "or "
+                                 "several blocks; `run_loop`, row 12300): sampled_passes refuses it; "
+                                 "phase_passes runs it at a phase's count")
             # No phase's count beside it.
             return replace(capped, counts=(), current=sampled.cap, sampled=sampled)
         if stated is None:

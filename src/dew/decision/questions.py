@@ -13,6 +13,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import ClassVar
 
 import numpy as np
@@ -181,12 +182,24 @@ class Choice(Question):
                                   for key, value in record(criteria, "criteria").items()})
 
 
+JEV_SCORE_LEVELS = (1, 10)
+"""The levels Jev's API takes of a score, at least and at most, as a list of their descriptions (its
+OpenAPI schema, api.typesafe.ai/openapi.json at version 0.2.0: `ScoreQuestion.criteria` an array of
+`minItems` 1 and `maxItems` 10), which its own endpoint refuses outside (`Decide.systemone` under
+`strict`)."""
+
+
 @dataclass(frozen=True)
 class Score(Question):
-    """A rating on ordered levels, 2 to 10 of them, lowest first.
+    """A rating on ordered levels, at least one, lowest first.
 
     `criteria` describes each level; the answer's score is the expected
-    level, so it can land between two.
+    level, from 0, so it can land between two. How many levels a model reads
+    is its layout's: as many as its labels or readout letter (`Labels`, fastino
+    GLiDE's 255 codes), or as its rows' room holds where it letters none (a
+    marker or joint layout); Jev's API takes 1 to 10 as a list
+    (`JEV_SCORE_LEVELS`), which its own endpoint holds (`Decide.systemone`
+    under `strict`).
     """
 
     instructions: JSON
@@ -198,8 +211,8 @@ class Score(Question):
         if isinstance(self.criteria, (str, Mapping)):
             raise ValueError("a score's criteria are a list of level descriptions, lowest first")
         levels = tuple(self.criteria)
-        if not 2 <= len(levels) <= 10:
-            raise ValueError(f"a score takes 2 to 10 levels, got {len(levels)}")
+        if not levels:
+            raise ValueError("a score takes at least one level")
         if any(level is None for level in levels):
             raise ValueError("every score level needs a description")
         object.__setattr__(self, "criteria", levels)
@@ -221,9 +234,30 @@ class Score(Question):
 
     @classmethod
     def from_criteria(cls, instructions: JSON, criteria: list[JSON] | dict[str, JSON] | None) -> "Score":
+        """The score of `criteria`: a list of level descriptions, lowest first, or an object keyed by numeric
+        level, its levels in the order of their numbers (`{"10": ..., "2": ...}` reads 2 before 10), equal
+        numbers in the object's order, as fastino GLiDE's engine reads one (glide/prompt.py `options_for`);
+        either way written back as the list (`wire_criteria`). A key is read as the finite number it
+        writes, exactly (`decimal.Decimal`): one not a number, or not finite (`NaN`, `Infinity`), is
+        refused where the engine's `float` would order it nowhere, and two integers past float's
+        precision keep their order where `float` would merge them."""
+        if isinstance(criteria, Mapping):
+            criteria = [criteria[level] for level in sorted(criteria, key=_level_number)]
         if not isinstance(criteria, (list, tuple)):
-            raise ValueError("a score's criteria are a list of level descriptions, lowest first")
+            raise ValueError("a score's criteria are a list of level descriptions, lowest first, or an "
+                             "object keyed by numeric level")
         return cls(instructions, [json_value(level, "criteria") for level in criteria])
+
+
+def _level_number(key: object) -> Decimal:
+    """A score criteria key's level, the finite number it writes, exactly."""
+    try:
+        number = Decimal(key) if isinstance(key, str) else None
+    except InvalidOperation:
+        number = None
+    if number is None or not number.is_finite():
+        raise ValueError(f"a score's criteria object is keyed by finite numeric levels, got {key!r}")
+    return number
 
 
 @dataclass(frozen=True)
@@ -303,20 +337,20 @@ class JevConfidence(Confidence):
     is the same average distance for an even spread measured from the middle
     level, floored at 0. Jev reports none for a Noul; this gives the Choice
     formula over its two options, |2 p - 1|, as Jev's page suggests. A choice
-    with one option is certain.
+    with one option, or a score of one level, is certain.
     """
 
     def __call__(self, question: Question, probabilities: np.ndarray) -> float:
         p = np.asarray(probabilities, np.float64)
         n = len(p)
+        if n == 1:
+            return 1.0
         if isinstance(question, Score):
             peak = int(np.argmax(p))
             levels = np.arange(n)
             spread = float(np.dot(p, np.abs(levels - peak)))
             even = float(np.mean(np.abs(levels - (n - 1) / 2)))
             return min(1.0, max(0.0, 1.0 - spread / even))
-        if n == 1:
-            return 1.0
         return min(1.0, max(0.0, (n * float(p.max()) - 1.0) / (n - 1)))
 
 
