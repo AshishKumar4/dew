@@ -73,7 +73,7 @@ any difference, and a source or step it cannot check."""
 @runtime_checkable
 class ReadsEarlier(Protocol):
     """A step whose class reads the descriptions an earlier Dew saved of steps like it as it describes them
-    now (`dew.decision.layout.ReadsEarlierLayouts`: a decision layout by a class it was before, row 6140),
+    now (`dew.decision.rows.ReadsEarlierLayouts`: a decision layout by a class it was before, row 6140),
     which a plan holding the step applies to a saved plan it compares (`Plan.earlier`)."""
 
     def earlier_described(self, saved: JSON) -> JSON: ...

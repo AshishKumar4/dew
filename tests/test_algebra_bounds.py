@@ -29,8 +29,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import lax
+from test_algebra_derive import one_tile
 
-from dew.algebra import terms
+from dew.algebra import derive, terms
 
 FLOATS = (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64)
 INTEGERS = (jnp.int8, jnp.uint8, jnp.int16, jnp.uint16, jnp.int32, jnp.uint32, jnp.int64, jnp.uint64)
@@ -463,3 +464,103 @@ def test_a_bound_over_the_reals_is_stated_of_operands_proven_finite_alone(fn, de
     if not declared:
         bounded = terms.region(jax.make_jaxpr(fn)(*operands), {0: (-1.0, 1.0), 1: (1.0, 2.0)})
         assert bounded.magnitudes.get(terms.key(bounded.outputs[0])) is not None
+
+
+ROW_ONES = np.ones((2,), np.float32)
+"""A declaration's constant, an array the derivation reads as a constant of its program."""
+
+
+def test_a_declarations_ranges_bound_the_operands_they_name_beside_its_constants():
+    """A declaration reading an array constant, its row scale's range declared (2^-10) and its walked
+    values unbounded, two of them near float32's largest: the scaled values' sum along the walk is finite
+    and the walk keeps the scale inside it, as nothing bounds the values (bible §6). Read past the constant's
+    place, the scale's range bounded the values, and the scale taken out of their sum overflowed it."""
+    tile = {"s": jnp.full((2,), 2.0 ** -10, jnp.float32),
+            "x": jnp.asarray([[3e38, 3e38, 0.0, 0.0]] * 2, jnp.float32)}
+
+    def scaled(s, x):
+        return jnp.sum((s * ROW_ONES)[:, None] * x, axis=1)
+
+    declaration = derive.Reduction(scaled, {"s": ("rows",), "x": ("rows", "keys")}, walked="keys",
+                                   exponent="e", ranges={"s": 2.0 ** -10})
+    assert np.all(np.isfinite(scaled(**tile))) and np.all(np.isfinite(one_tile(declaration, tile)))
+
+
+def test_a_complex_functions_bound_is_none_of_a_real_ones():
+    """`sin` of a complex value is unbounded (`sin(pi/2 + 88j)` is 8.3e37, finite in complex64): a walk's sum
+    of eight such sines, each scaled by its row's small float32 scale, is finite, and the walk keeps the scale
+    inside its sum (bible §6), where a real sine's bound of 1 would take it out, the eight sines' sum past
+    float32's largest."""
+    tile = {"s": jnp.full((2,), 2.0 ** -10, jnp.float32),
+            "z": jnp.full((2, 8), np.pi / 2 + 88j, jnp.complex64)}
+
+    def scaled(s, z):
+        return jnp.sum(s.astype(jnp.complex64)[:, None] * jnp.sin(z), axis=1)
+
+    declaration = derive.Reduction(scaled, {"s": ("rows",), "z": ("rows", "keys")}, walked="keys",
+                                   exponent="e")
+    assert np.all(np.isfinite(scaled(**tile))) and np.all(np.isfinite(one_tile(declaration, tile)))
+
+
+def test_a_rounded_values_bound_is_at_least_one():
+    """`ceil` of a value declared under 2^-126 is 1: a walk's sum of such ceilings times 3e38, each scaled by
+    its row's half, is finite, and the walk keeps the scale inside its sum (bible §6), where a bound of the
+    operand's would take it out, the two ceilings' sum past float32's largest."""
+    tile = {"s": jnp.full((2,), 0.5, jnp.float32), "x": jnp.full((2, 2), 2.0 ** -126, jnp.float32)}
+
+    def scaled(s, x):
+        return jnp.sum(s[:, None] * (jnp.ceil(x) * jnp.float32(3e38)), axis=1)
+
+    declaration = derive.Reduction(scaled, {"s": ("rows",), "x": ("rows", "keys")}, walked="keys",
+                                   exponent="e", ranges={"x": 2.0 ** -126})
+    assert np.all(np.isfinite(scaled(**tile))) and np.all(np.isfinite(one_tile(declaration, tile)))
+
+
+def test_an_integer_bitwise_values_bound_is_its_dtypes():
+    """int32's `not(-2^31)` is `2^31 - 1`, no boolean's 1: a walk's sum of four such, converted and times
+    2^95, each scaled by its row's quarter, is finite, and the walk keeps the scale inside its sum (bible
+    §6), where a bound of 1 would take it out, the four terms' sum past float32's largest."""
+    tile = {"s": jnp.full((2,), 0.25, jnp.float32), "x": jnp.full((2, 4), -(2 ** 31), jnp.int32)}
+
+    def scaled(s, x):
+        converted = jnp.bitwise_not(x).astype(jnp.float32)
+        return jnp.sum(s[:, None] * (converted * jnp.float32(2.0 ** 95)), axis=1)
+
+    declaration = derive.Reduction(scaled, {"s": ("rows",), "x": ("rows", "keys")}, walked="keys",
+                                   exponent="e")
+    assert np.all(np.isfinite(scaled(**tile))) and np.all(np.isfinite(one_tile(declaration, tile)))
+
+
+@pytest.mark.parametrize("wrapped", ["converted", "negated", "subtracted"])
+def test_an_unsigned_values_bound_is_its_dtypes_where_it_wraps(wrapped):
+    """int32's -1 converted to uint32, uint32's 1 negated, and uint32's 0 less 1 are each `2**32 - 1`, though
+    their operands are declared at 1: a walk's sum of four such, converted to float32 and times 2^94, each
+    scaled by its row's quarter, is finite, and the walk keeps the scale inside its sum (bible §6), where the
+    real arithmetic's bound would take it out, the four terms' sum past float32's largest."""
+    signed = wrapped == "converted"
+    tile = {"s": jnp.full((2,), 0.25, jnp.float32),
+            "x": jnp.full((2, 4), -1 if signed else 1, jnp.int32 if signed else jnp.uint32)}
+
+    def scaled(s, x):
+        wrap = {"converted": lambda: x.astype(jnp.uint32), "negated": lambda: -x,
+                "subtracted": lambda: jnp.uint32(0) - x}[wrapped]()
+        return jnp.sum(s[:, None] * (wrap.astype(jnp.float32) * jnp.float32(2.0 ** 94)), axis=1)
+
+    declaration = derive.Reduction(scaled, {"s": ("rows",), "x": ("rows", "keys")}, walked="keys",
+                                   exponent="e", ranges={"x": 1.0})
+    assert np.all(np.isfinite(scaled(**tile))) and np.all(np.isfinite(one_tile(declaration, tile)))
+
+
+def test_a_float64_programs_reach_is_its_largest_power_of_two():
+    """A float64 walk's sum of two values declared at 2^1023, each scaled by its row's half, is float64's
+    2^1023, finite, and the walk keeps the scale inside its sum (bible §6): float64's reach is 2^1023, not
+    the 2^1024 its largest's `log2` rounds to."""
+    with jax.enable_x64(new_val=True):
+        tile = {"s": jnp.full((2,), 0.5, jnp.float64), "x": jnp.full((2, 2), 2.0 ** 1023, jnp.float64)}
+
+        def scaled(s, x):
+            return jnp.sum(s[:, None] * x, axis=1)
+
+        declaration = derive.Reduction(scaled, {"s": ("rows",), "x": ("rows", "keys")}, walked="keys",
+                                       exponent="e", ranges={"x": 2.0 ** 1023})
+        assert np.all(np.isfinite(scaled(**tile))) and np.all(np.isfinite(one_tile(declaration, tile)))
