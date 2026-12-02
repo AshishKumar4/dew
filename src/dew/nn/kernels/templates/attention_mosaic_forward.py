@@ -27,12 +27,12 @@ from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import jax
+import jax.extend.core as jex_core
 import jax.numpy as jnp
 from jax import lax
 from jax._src import core as jax_core
 from jax._src.interpreters import partial_eval
 from jax.experimental import pallas as pl
-from jax.extend.core import ClosedJaxpr
 
 from dew.nn.float_bits import TWO_FACTOR_REACH
 from dew.nn.kernels import generation, launches, tuning
@@ -1274,7 +1274,7 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
     family.published()
 
 
-def _staged_prologue(mod: Callable, tile: jax.Array, params: tuple) -> tuple[ClosedJaxpr, bool]:
+def _staged_prologue(mod: Callable, tile: jax.Array, params: tuple) -> tuple[jex_core.ClosedJaxpr, bool]:
     """A query prologue `mod`'s program at `tile`'s and `params`' shapes, its dead equations dropped
     (`dce_jaxpr`), and whether it reads its rows' positions (its second operand)."""
     shaped = [jax.ShapeDtypeStruct(jnp.shape(value), jnp.result_type(value)) for value in (tile, *params)]
