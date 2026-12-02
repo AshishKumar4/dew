@@ -327,12 +327,9 @@ def _segment_parts(declaration: Scan, names: Sequence[str], affine, chunk: Mappi
 
 
 def _unreset(declaration: Scan) -> Scan:
-    """`declaration` with no reset, as a window takes it: drops the reset operand and marker so a strided
-    window or hooked replay never validates the suppressed reset mask as a readout."""
-    if declaration.reset is None:
-        return declaration
-    kept = {name: axes for name, axes in declaration.operands.items() if name != declaration.reset}
-    return dataclasses.replace(declaration, operands=kept, reset=None)
+    """`declaration` with no reset, as a window takes it: disables the reset effect while leaving any
+    walked reset operand in `operands` as an update-rate clock."""
+    return dataclasses.replace(declaration, reset=None)
 
 
 def _replay_backward(replay: Callable, names: Sequence[str], chunk, state, d_state, d_outputs, walked=None):
@@ -453,9 +450,8 @@ def _split_walked(declaration: Scan, names: Sequence[str], affine, chunk: Mappin
     update_live = read_by(affine.update.jaxpr, affine.update.jaxpr.outvars)
     readout_live = read_by(affine.readout.jaxpr, affine.readout.jaxpr.outvars)
     update_names = {names[i] for i, v in enumerate(affine.update.jaxpr.invars[1:]) if v in update_live}
+    update_names |= {name for name in along if name not in names}
     readout_names = {names[i] for i, v in enumerate(affine.readout.jaxpr.invars[1:]) if v in readout_live}
-    if declaration.reset is not None:
-        update_names.add(declaration.reset)
     update_along = {n: v for n, v in along.items() if n in update_names}
     readout_only = {n: v for n, v in along.items() if n in readout_names and n not in update_names}
     dead_along = {n: v for n, v in along.items() if n not in update_names and n not in readout_names}
@@ -480,7 +476,7 @@ def _token_parts(
     declaration: Scan, names: Sequence[str], affine, chunk: Mapping,
 ) -> tuple[tuple, np.floating | None]:
     """A chunk's parts and its held subnormal reader scale, if any."""
-    update_along, readout_only, dead_along, every, placeholders, readout_names, _ = _split_walked(
+    update_along, readout_only, dead_along, every, placeholders, readout_names, count = _split_walked(
         declaration, names, affine, chunk)
     stride = declaration.readout_stride
     if stride == 1:
@@ -494,7 +490,8 @@ def _token_parts(
         readout_pad = {n: jnp.zeros(v.shape[1:], v.dtype)
                        for n, v in (*update_along.items(), *dead_along.items()) if n not in readout_names}
         q, r = jax.vmap(
-            lambda tok: _readout_at_token(names, affine, {**tok, **every, **readout_pad}))(readout_along)
+            lambda tok: _readout_at_token(names, affine, {**tok, **every, **readout_pad}),
+            axis_size=count // stride)(readout_along)
         parts = (exponent, b, u, strength, c, q, r, across, erase)
     reader = parts[1 + TOKENS.index("Q")]
     held = subnormal_reader_scale(affine.reader_scale, jnp.result_type(affine.reader_scale, reader))
@@ -1578,54 +1575,56 @@ def _factored(left, right, between, joined, issue: Callable, role: str, *, back:
     if stride == 1:
         if pad_cols:
             left = jnp.pad(left, ((0, pad_cols), (0, 0)))
-        sub_rows, tile_counts = sub, [sub] * blocks
+        sub_rows, active, tile_counts = sub, list(range(blocks)), [sub] * blocks
         own_left = left.reshape(blocks, sub, left.shape[-1])
         row_positions: list = [slice(first * sub, (first + 1) * sub) for first in range(blocks)]
     else:
         sub_rows = -(-sub // stride)
-        tile_rows = [[r for r in range(rows_count)
-                      if first * sub <= r * stride + stride - 1 < (first + 1) * sub]
-                     for first in range(blocks)]
-        tile_counts = [len(rs) for rs in tile_rows]
-        row_positions = [[r * stride + stride - 1 for r in rs] for rs in tile_rows]
+        spans = [(f, rs) for f in range(blocks)
+                 if (rs := range((f * sub) // stride, min(rows_count, ((f + 1) * sub) // stride)))]
+        active, tile_counts = [f for f, _ in spans], [len(rs) for _, rs in spans]
+        row_positions = [[r * stride + stride - 1 for r in rs] for _, rs in spans]
         left_pad = jnp.concatenate([left, jnp.zeros((1, left.shape[-1]), left.dtype)], axis=0)
         own_left = jnp.stack([left_pad[jnp.asarray([*rs, *([rows_count] * (sub_rows - len(rs)))], jnp.int32)]
-                              for rs in tile_rows])
+                              for _, rs in spans])
     own_right = right.reshape(blocks, sub, right.shape[-1])
-    earlier = [(first, start) for first in range(blocks) for start in range(first)]
-    def row_slice(x, first):
-        pos = row_positions[first]
-        if isinstance(pos, slice):
-            return x[pos]
-        taken = x[jnp.asarray(pos, jnp.int32)] if pos else jnp.zeros((0, *x.shape[1:]), x.dtype)
-        return jnp.pad(taken, ((0, sub_rows - len(pos)), *((0, 0) for _ in range(x.ndim - 1))),
+    diag_right = own_right if len(active) == blocks else own_right[jnp.asarray(active, jnp.int32)]
+    earlier = [(pos, first, start) for pos, first in enumerate(active) for start in range(first)]
+
+    def row_slice(x, pos):
+        where = row_positions[pos]
+        if isinstance(where, slice):
+            return x[where]
+        taken = x[jnp.asarray(where, jnp.int32)]
+        return jnp.pad(taken, ((0, sub_rows - len(where)), *((0, 0) for _ in range(x.ndim - 1))),
                        constant_values=-0.0)
 
-    decay = jnp.stack([row_slice(joined, first)[:, first * sub:(first + 1) * sub] for first in range(blocks)])
+    decay = jnp.stack([row_slice(joined, pos)[:, first * sub:(first + 1) * sub]
+                       for pos, first in enumerate(active)])
     groups: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]] = [
-        (own_left, own_right, decay, None)]
+        (own_left, diag_right, decay, None)]
     if earlier:
-        rows = jnp.stack([own_left[first] for first, _ in earlier])
-        keys = jnp.stack([own_right[start] for _, start in earlier])
-        before = jnp.stack([row_slice(between, first)[:, first * sub - 1] for first, _ in earlier])
+        rows = jnp.stack([own_left[pos] for pos, _, _ in earlier])
+        keys = jnp.stack([own_right[start] for _, _, start in earlier])
+        before = jnp.stack([row_slice(between, pos)[:, first * sub - 1] for pos, first, _ in earlier])
         after = jnp.stack(
-            [between[first * sub - 1 + back, start * sub:(start + 1) * sub] for first, start in earlier])
+            [between[first * sub - 1 + back, start * sub:(start + 1) * sub] for _, first, start in earlier])
         groups.append((rows, keys, before, after))
     if issue is _issued:
         diagonal, *off = _portable_pairs(*(tuple(None if x is None else x.astype(work) for x in group)
                                            for group in groups))
         off = off[0] if earlier else []
     else:
-        diagonal = _portable_einsum("...ik,...ijk->...ij", own_left, own_right[:, None] * decay)
+        diagonal = _portable_einsum("...ik,...ijk->...ij", own_left, diag_right[:, None] * decay)
         off = [issue(role, rows[place] * before[place], (keys[place] * after[place]).T)
                for rows, keys, before, after in groups[1:] if after is not None
                for place in range(len(earlier))]
-    placed = {pair: place for place, pair in enumerate(earlier)}
+    placed = {(first, start): index for index, (_, first, start) in enumerate(earlier)}
     zeros = jnp.zeros((sub_rows, sub), work)
     blocks_out = [jnp.concatenate([off[placed[first, start]] if start < first else
-                                   diagonal[first] if start == first else zeros
-                                   for start in range(blocks)], axis=1)[:tile_counts[first]]
-                  for first in range(blocks)]
+                                   diagonal[pos] if start == first else zeros
+                                   for start in range(blocks)], axis=1)[:tile_counts[pos]]
+                  for pos, first in enumerate(active)]
     return jnp.concatenate(blocks_out, axis=0)[:rows_count, :cols_count]
 
 
