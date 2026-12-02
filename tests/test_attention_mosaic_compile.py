@@ -1142,6 +1142,28 @@ def _fullest(op, ba, target):
     return max(op.fitting(ba, target), key=lambda config: op.staged_bytes(ba, config, target))
 
 
+
+@lowers("sm90")
+def test_a_forward_does_not_copy_aligned_keys_to_fill_a_query_group():
+    """The three-consumer forward reads the caller's K and V without extending them from 256 to 384."""
+    from dew.nn.kernels.lowered import custom_calls
+    from dew.telemetry.instrumentation import custom_call_kind
+
+    q = jax.ShapeDtypeStruct((2, 256, 4, 64), jnp.float16)
+    kv = jax.ShapeDtypeStruct((2, 256, 2, 64), q.dtype)
+    config = attention_mosaic.Tiles(64, 128, 4, 3, family="wgmma")
+
+    def attend(q, k, v):
+        with _pinned(config):
+            return attention_mosaic.forward(q, k, v, template.spans(256, 256, 2))
+
+    calls = [call for call in custom_calls(lowered_for(attend, (q, kv, kv), "sm90"))
+             if custom_call_kind(call.target) == "mosaic_gpu"]
+    assert calls
+    for call in calls:
+        assert call.operands.count(kv.shape) == 2, call.operands
+
+
 @lowers("sm90")
 @pytest.mark.parametrize("launch", ["forward", "training", "default", "accurate"])
 def test_the_fullest_fitting_tiles_lower_within_a_hoppers_block(launch):

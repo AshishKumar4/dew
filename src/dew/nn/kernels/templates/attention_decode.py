@@ -38,7 +38,6 @@ from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_mosaic,
-    attention_mosaic_forward,
     axes,
     cost,
     emission,
@@ -438,7 +437,7 @@ def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config:
         # As the launch pads its call (`padded_call`: its queries at its consumers' tiles) and its columns
         # (`attention_mosaic._width`: `head_width`'s, then its family's column unit at the dtype it stages,
         # `_columns`; an fp32 step's bf16 parts pad 32 columns to 64, train 1407's K-F3 review).
-        rows = axes.whole(max(queries, 1), attention_mosaic_forward.inference_query_block(config))
+        rows = axes.whole(max(queries, 1), config.query_multiple)
         family = attention_mosaic.bundle_of(config, staged, target=target)
         width = attention_mosaic._width(value.shape[-1], family, staged)
     padded = jax.ShapeDtypeStruct((batch, slices, rows, heads, width), jnp.float32)
