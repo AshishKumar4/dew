@@ -1750,7 +1750,7 @@ def _phases_read(loaders: Sequence[Loader]) -> TrainingRead | None:
 
 
 def _in_one_order(source: Phases, first: _Staged, staged_at: Callable[[int, Mapping[str, _Trained]], _Staged],
-                  key: Callable[[Pipeline], str]) -> list[tuple[_Staged, int | None]]:
+                  key: _OrderKeys) -> list[tuple[_Staged, int | None]]:
     """Each phase of `source` read in one global order, staged beside its end in records: `first` for phase
     0, the rest by `staged_at` past what the phases before them trained of each corpus, by its key among the
     phases (`key`, `_consumed_by`). A phase on the token clock ends where the run reaches it, so it is staged
