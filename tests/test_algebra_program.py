@@ -2165,3 +2165,141 @@ def test_shared_divisor_fanout_stays_bounded_and_proven_matches_region_on_chaine
     p_held, p_apart = terms.proven(closed_b.jaxpr)
     assert p_held == reg.held
     assert p_apart == reg.apart
+
+
+def test_let_bound_stated_preserves_facts_order_precedence_and_symbols():
+    """`program.stated` and `program.graphed` bind shared `Term` DAGs without changing extracted terms,
+    reordering caller actions, overriding caller first-wins facts, or colliding with committed or pending
+    graph symbols."""
+    from egglog import Vec, eq, function, i64, let, set_
+
+    @function(merge=lambda old, _new: old)
+    def held_slot() -> terms.Term: ...
+
+    @function(egg_fn="$_t0", merge=lambda old, _new: old)
+    def reserved_slot() -> terms.Term: ...
+
+    @function(egg_fn="$_t1", merge=lambda old, _new: old)
+    def committed_unary(index: i64) -> terms.Term: ...
+
+    def diamond(x):
+        a = x
+        for _ in range(18):
+            a = (a + a) * jnp.float32(0.5)
+        return a
+
+    closed = jax.make_jaxpr(diamond)(jax.ShapeDtypeStruct((4, 8), jnp.float32))
+    region = terms.region(closed, ranges={0: 16.0})
+    schedule = cost.fused(cost.target())
+    with program.fresh_graph(algebra.rules.FACTS) as graph:
+        pre = graph.let("_t0", terms.Term.leaf(i64(99)))
+        bundle, roots = program.graphed(region, graph)
+        chosen, price = program.extracted(graph, bundle, cost.model(region, schedule), checked=True)
+        assert len(chosen) == len(roots) == 1
+        assert terms.key(chosen[0]) == terms.key(roots[0])
+        assert price.value > 0.0
+        assert terms.key(graph.extract(pre)) == terms.key(terms.Term.leaf(i64(99)))
+        # Caller actions run before region facts (setting a bodyless Term function before reading it),
+        # and a second `stated` call on the same graph avoids all already-registered let symbols.
+        slot_bundle = terms.Term.bundle(Vec[terms.Term](held_slot()))
+        second = program.stated(
+            graph, region,
+            set_(held_slot()).to(terms.Term.leaf(i64(0))),
+            slot_bundle,
+        )
+        assert terms.key(roots[0]) in second
+        graph.check(eq(held_slot()).to(terms.Term.leaf(i64(0))))
+        expected_bundle = terms.Term.bundle(Vec[terms.Term](terms.Term.leaf(i64(0))))
+        graph.check(eq(slot_bundle).to(expected_bundle))
+        assert graph.lookup_function_value(algebra.rules.shape(roots[0])) is not None
+    # Caller actions win first-wins merges over region facts, and committed explicit `egg_fn` names,
+    # pending explicit `egg_fn` names, and pending `let(...)` names are all reserved before binding.
+    with program.fresh_graph(algebra.rules.FACTS) as graph:
+        graph.register(set_(committed_unary(i64(0))).to(terms.Term.leaf(i64(0))))
+        program.stated(
+            graph, region,
+            set_(algebra.rules.log2_bound(terms.Term.leaf(i64(0)))).to(i64(0)),
+            set_(reserved_slot()).to(terms.Term.leaf(i64(0))),
+            let("_t2", i64(7)),
+        )
+        assert terms.integer(graph.extract(algebra.rules.log2_bound(terms.Term.leaf(i64(0))))) == 0
+        graph.check(eq(reserved_slot()).to(terms.Term.leaf(i64(0))))
+        graph.check(eq(committed_unary(i64(0))).to(terms.Term.leaf(i64(0))))
+
+
+def test_public_binder_avoids_subsequent_shadowing_keeps_extraction_stable_and_hides_nonces():
+    """Public `EGraph.let` binding with private per-binder nonces never shadows later caller `let` bindings,
+    keeps `save_egglog_string=True` transcripts replayable, produces identical extracted terms across fresh
+    graphs, preserves caller explicit `egg_fn` declaration precedence, and keeps private nonce names out of
+    extracted terms, compile keys, and stored records."""
+    from egglog import EGraph, Vec, bindings as egg_bindings, function, get_let_name, i64, set_
+
+    from dew.algebra import SATURATION, _bind, derive, stored
+
+    def diamond(x):
+        a = x
+        for _ in range(14):
+            a = (a + a) * jnp.float32(0.5)
+        return jnp.sum(a, axis=-1)
+
+    closed = jax.make_jaxpr(diamond)(jax.ShapeDtypeStruct((4, 8), jnp.float32))
+    region = terms.region(closed, ranges={0: 16.0})
+    schedule = cost.fused(cost.target())
+
+    # Two separate graphs draw distinct private nonces yet extract identical constructor terms and keep
+    # subsequent caller `let("_t2", ...)` names free of shadowing.
+    extracted_terms = []
+    for _ in range(2):
+        graph = EGraph(save_egglog_string=True)
+        bundle, roots = program.graphed(region, graph)
+        caller_ref = graph.let("_t2", i64(7))
+        assert terms.integer(graph.extract(caller_ref)) == 7
+        chosen, _ = program.extracted(graph, bundle, cost.model(region, schedule), checked=True)
+        assert len(chosen) == len(roots) == 1
+        extracted_terms.append(chosen[0])
+        # Direct Binder.bind over Vec[Term] bundle and Vec[i64] reduction constructors works via public API.
+        direct = _bind.Binder(graph).bind(terms.Term.bundle(Vec[terms.Term](roots[0])))
+        assert get_let_name(direct) is not None
+        transcript = graph.as_egglog_string
+        egg_bindings.EGraph().parse_and_run_program(transcript)
+
+    assert terms.key(extracted_terms[0]) == terms.key(extracted_terms[1])
+    for sub in terms.subterms(extracted_terms[0]):
+        assert get_let_name(sub) is None
+        assert "_dew_" not in str(sub)
+
+    # On a fresh graph, a caller's explicit `egg_fn` matching `Term.leaf`'s generated name registers before
+    # the binder declares implicit `Term` constructors.
+    probe = EGraph(save_egglog_string=True)
+    probe.register(terms.Term.leaf(i64(0)))
+    leaf_egg_name = next(
+        cmd.name
+        for cmd in egg_bindings.EGraph().parse_program(probe.as_egglog_string)
+        if isinstance(cmd, egg_bindings.Constructor)
+    )
+
+    @function(egg_fn=leaf_egg_name, merge=lambda old, _new: old)
+    def caller_explicit_leaf() -> i64: ...
+
+    fresh = EGraph()
+    program.stated(fresh, region, set_(caller_explicit_leaf()).to(i64(13)))
+    assert terms.integer(fresh.extract(caller_explicit_leaf())) == 13
+
+    # Compile keys, body digests, and stored records carry no binder nonce names.
+    assert "_dew_" not in repr(program.structure(closed.jaxpr))
+    body_digest = terms.body_key(closed.jaxpr)
+    assert body_digest is not None and "_dew_" not in repr(body_digest)
+    record = stored.record_of(
+        region, len(region.params), len(region.literals), len(region.shapes),
+        lambda *, term, **_: {"roots": [term(root) for root in extracted_terms]},
+    )
+    assert record["terms"] and "_dew_" not in repr(record)
+
+    # Unwalkable reductions are still refused cleanly through the derivation pipeline.
+    def unwalkable(x):
+        return jnp.sum(x * jnp.sin(jnp.max(x, axis=1, keepdims=True)), axis=1)
+
+    decl = derive.Reduction(unwalkable, {"x": ("rows", "keys")}, walked="keys")
+    forms = derive.derive(decl, accurate=False, saturation=SATURATION)
+    with pytest.raises(derive.Refused):
+        forms.init({"x": ((4, 8), jnp.float32)})
