@@ -819,7 +819,8 @@ class StepCompiler[L, E]:
         for entry in programs:
             match entry:
                 case [str(layout), program, dict() as shape]:
-                    shapes[(layout, tuple(program) if isinstance(program, list) else program)] = shape
+                    key: Hashable = tuple(program) if isinstance(program, list) else program
+                    shapes[(layout, key)] = shape
                 case _:
                     raise ValueError(f"a program's rung is its layout, program and rung, got {entry!r}")
         admitted = {key: shape for key, shape in shapes.items()

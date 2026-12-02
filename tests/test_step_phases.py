@@ -778,6 +778,20 @@ def test_a_corpus_read_through_prefixes_spelled_otherwise_continues_at_the_pass_
     assert taken(loader.train(DataPartition()), 13) == [[1000, 1001]] * 3 + rest * 3 + [[1000, 1001]]
 
 
+def test_a_corpus_read_through_a_take_of_all_but_one_of_a_take_continues_past_each_record_it_read():
+    """One corpus of eight records read through `take(4).take(-1)`, the first three of the first four a
+    pass, for four rows (its first pass and the first record of its second), then whole: the whole read goes
+    on at its fourth record and passes over the first of its second pass, each record of each pass trained
+    once (review of row 15073: a bound that keeps all but some of what reaches it keeps its first bound's
+    records less them, not a count of its own)."""
+    rows = Memory(Indexed(1, 8))
+    bounded = Pipeline(rows, name="a").take(4).take(-1).repeat().batch(2)
+    whole = Pipeline(rows, name="a").repeat().batch(2)
+    loader = compile(phases(DataPhase(bounded, Steps(2)), DataPhase(whole)), read="indexed", loading=READ)
+    assert taken(loader.train(DataPartition()), 6) == [[1000, 1001], [1002, 1000], [1003, 1004], [1005, 1006],
+                                                       [1007, 1001], [1002, 1003]]
+
+
 def _texts(stream, steps: int) -> list[list[int]]:
     """The one-token records of each of `steps` batches of `stream`, by their token."""
     return [np.asarray(batch["text"])[:, 0].tolist() for batch in itertools.islice(stream, steps)]
@@ -1239,6 +1253,8 @@ def assert_switched_where_committed(report: dict) -> None:
     assert committed[reach - 2] < end - 1 <= end <= committed[reach - 1]
     # Resumed by phases whose first ends past where the run's commits stood, its data started again there.
     assert report["moved"]["ends"][0] == report["moved"]["stop"]
+    # Resumed exactly by phases whose third, which it never read, mixes another corpus.
+    assert report["swapped"][0] == report["swapped"][1]
     assert report["saved"]["ends"] == [reach, reach] and report["saved"]["tokens"] == [end - 1, end]
     whole = {name: np.asarray(value) for name, value in report["whole"].items()}
     assert_same(whole, {name: np.asarray(value) for name, value in report["switched"].items()},
