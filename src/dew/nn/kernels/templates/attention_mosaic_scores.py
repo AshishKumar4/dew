@@ -52,6 +52,11 @@ KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
 program writes no head's or query's gradient (`DKV_GRADS`)."""
 
 
+def uses_anchor_key(family: mosaic.Family, dropped: bool) -> bool:
+    """Fast backwards that subtract the selected key's exact self-difference."""
+    return dropped or family.copies_tiled_rows
+
+
 @dataclasses.dataclass(frozen=True)
 class _Backward:
     """A backward launch's static choices: its program's geometry, its forward's (`spec`: the call's form, the
@@ -82,6 +87,8 @@ class _Backward:
     not, the fused launch stores them fp32 (`attention_mosaic_fused.stores_typed`)."""
     registered: BackwardRegisters | None = None
     """The call's facts its launches' registers read (`BackwardRegisters`), none where None."""
+    query_only: bool = False
+    """No score-side gradients or keys-first walk read the query launch's output rows."""
     overlapped: bool = True
     """Whether its step may overlap S's weights with dP's product (`_splits_scores`): not where its launch's
     consumers share dQ (`attention_mosaic_fused.DqShare`), whose S, dP and weights live at once beside the
@@ -132,7 +139,7 @@ class _Backward:
     def summed(self) -> tuple[bool, ...]:
         """Which score parameters the dQ program sums per query (`DQ_GRADS`); the others' gradients the dK/dV
         program writes."""
-        return tuple(kind in DQ_GRADS for kind in self.kinds)
+        return tuple(not self.query_only and kind in DQ_GRADS for kind in self.kinds)
 
 def _relay_tiles(family: mosaic.Family, consumers: int, rows: int, depth: int, dtype) -> list:
     """A backward launch's relay tiles, one a consumer, where its register left operands of `rows` x `depth`
@@ -307,13 +314,16 @@ def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, pe
     return exponentials, weights, slopes, seen
 
 
-def _score_cotangents(coords: algebra.Coords, weights, dp, anchor, delta, seen):
+def _score_cotangents(coords: algebra.Coords, weights, dp, anchor, delta, seen, *, at_anchor=None):
     """Second half of `_scores` for undropped fast-form walks (row 11659): derived score cotangents from
     normalized `weights` and `dp`."""
     tiles = {"weights": weights, "products": dp, "anchor": _read(anchor), "delta": _read(delta)}
     if seen is not None:
         tiles["seen"] = seen
-    return derived_from_weights(keys_first=bool(coords.keys_first), masked=seen is not None).mapped(tiles)
+    if at_anchor is not None:
+        tiles["at_anchor"] = at_anchor
+    return derived_from_weights(keys_first=bool(coords.keys_first), masked=seen is not None,
+                                anchored=at_anchor is not None).mapped(tiles)
 
 
 def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak, total, anchor, delta,
@@ -327,7 +337,11 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
     if not walk.accurate and multiplier is None:
         exponentials, weights, slopes, seen = _score_weights(walk, coords, params, s, peak, total,
                                                              masked=masked)
-        cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen)
+        # On the MXU, dP from a tiled matmul and its centre from a row dot can round differently even
+        # when they are the very same inner product. Other keys keep their normal subtraction order.
+        at_anchor = (coords.k_pos == coords.queries(_read(chosen), coords.k_pos)
+                     if uses_anchor_key(walk.program.family, walk.dropped) else None)
+        cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen, at_anchor=at_anchor)
         return exponentials, weights, cotangents, slopes, seen
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
     # A dropping anchor's centre can survive where its tile's product rounds to zero before the
