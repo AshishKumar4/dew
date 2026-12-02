@@ -278,21 +278,23 @@ def test_a_rewalk_prices_the_grid_its_parents_operands_hold():
 
 @COMPILES_ON_CPU
 def test_a_natural_rewalk_plans_the_shared_memory_its_lowering_asks_for_over_its_parents_operands():
-    """A fold's 64-key natural rewalk over 192 keys its parent's 128-key tile pads to 256: each launch's
-    plan, its ring slots its reachable keys' (`ring_stages`), counts the bytes its lowering asks for."""
+    """A fold's 64-key natural rewalk over 192 keys its parent's 128-key tile pads to 256 (fp16: no scaled
+    launch beside them): each launch's plan, its ring slots its reachable keys' (`ring_stages`), counts the
+    bytes its lowering asks for."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels
 
     spans = template.spans(129, 192, 1)
     config = attention_mosaic.Tiles(64, 128, 4, 2, family="wgmma", relaunch_k=64)
     with generation.assumed("sm90"):
-        query, key = (jnp.zeros((1, rows, heads, 64), jnp.bfloat16) for rows, heads in ((129, 4), (192, 2)))
+        query, key = (jnp.zeros((1, rows, heads, 64), jnp.float16) for rows, heads in ((129, 4), (192, 2)))
         op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None, natural=False)
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
         target = generation.gpu_target()
         planned = {"natural": op.staged_bytes(ba, config.relaunch, target),
                    "plain": op.staged_bytes(ba, config, target)}
         (found,) = compile_mosaic_kernels([KernelCase("forward", lambda: op.lowering(ba, config))], "sm90")
+    kernels = [binary["kernel"] for binary in found["binaries"]]
     shared = {("natural" if "natural" in binary["kernel"] else "plain"): binary["shared"]
               for binary in found["binaries"]}
-    assert shared == planned, (shared, planned)
+    assert len(kernels) == len(planned) and shared == planned, (kernels, shared, planned)
