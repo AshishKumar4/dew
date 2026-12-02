@@ -20,6 +20,7 @@ from dew.objectives.lm import LMObjective
 from dew.registry import models
 from dew.telemetry.instrumentation import weight_gathers
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training._candidates import step_weights
 
 
 def test_a_frontier_lists_its_plan_keeping_the_gathered_weights_where_its_backward_gathers_them_again():
@@ -59,6 +60,51 @@ def test_a_frontier_lists_its_plan_keeping_the_gathered_weights_where_its_backwa
     assert gathers["backward"] < matrix <= again["backward"], (gathers, again, matrix)
     whole = planned(fine_tune(MeshSpec().build(gpus("sm90", 1)), remat="full"))
     assert not any(probe.get("gathered") for probe in whole["frontier"]), whole["frontier"]
+
+
+def test_a_frontier_over_a_plan_keeping_its_gathered_weights_compiles_no_sibling_of_it(tmp_path, monkeypatch):
+    """The frontier's step over two compile-only H100s splitting every weight of its layers, planned again
+    from its rung record, as recorded and then with the record keeping each layer's gathered compute weights
+    (`Rung.gathered`): the first plan regathers them and its frontier compiles the sibling keeping them and
+    lists it; the second keeps them, and its frontier, all else alike, compiles one program fewer and lists
+    no further sibling, though its backward still gathers the split vectors no product names. (A sibling
+    asked of the kept plan was the plan itself, served by its compiled executable: no compile this counts.)"""
+    from dew import _cache
+    from dew._records import listed, record
+    from dew.nn.kernels import generation
+    from dew.telemetry.compiles import Compiles
+    from dew.training.ahead import compile_ahead
+    from dew.training.rungs import keep_rung
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    model = models.build("causal_transformer", vocab_size=VOCAB, **{**TINY_DECODER, "emb_features": 256},
+                         remat="full", num_kv_heads=2)
+
+    def planned(*, frontier: bool) -> tuple[dict, int]:
+        trainer = Trainer(LMObjective(model, SEQ_LEN), optax.adam(1e-3), key=jax.random.key(0),
+                          mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2)),
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD, tolerance=1.0)))
+        with generation.chosen(layer_scan="plain"), Compiles(None) as compiles:
+            plan = compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1), frontier=frontier).plan
+        return record(plan, "plan"), compiles.count
+
+    def siblings(plan: dict) -> list[dict]:
+        at = (plan["split"], plan["remat"])
+        return [probe for probe in listed(plan["frontier"], "frontier", read=record, what="probes")
+                if probe.get("gathered") and (probe["split"], probe["remat"]) == at]
+
+    planned(frontier=False)
+    (path,) = tmp_path.glob("*.json")
+    held = record(_cache.read_kept(path), "rung record")
+    regathering, asked = planned(frontier=True)
+    keep_rung(path, held["key"], {**record(held["rung"], "rung"), "gathered": True})
+    keeping, kept = planned(frontier=True)
+    assert not regathering.get("gathered") and len(siblings(regathering)) == 1, regathering["frontier"]
+    assert keeping.get("gathered") and siblings(keeping) == [], keeping["frontier"]
+    [own] = [probe for probe in listed(keeping["probes"], "probes", read=record, what="probes")
+             if probe["fits"] and probe["split"] == keeping["split"]][-1:]
+    assert record(own["weight_gathers"], "weight gathers")["backward"] > 0, own
+    assert kept == asked - 1, (kept, asked)
 
 
 @pytest.mark.mesh(devices=2)
@@ -106,7 +152,7 @@ def test_a_plan_keeping_its_gathered_weights_trains_as_the_plan_gathering_them_a
         trainer, state = run()
         assert bool(record(trainer.plan, "plan").get("gathered")) is gathered, trainer.plan
         if not wide:
-            ran.setdefault(gathered, (weight_gathers(trainer.executable),
+            ran.setdefault(gathered, (weight_gathers(trainer.executable, step_weights(trainer.executable)),
                                       jax.tree.map(lambda leaf: leaf.sharding, state)))
         return state
 
@@ -114,7 +160,8 @@ def test_a_plan_keeping_its_gathered_weights_trains_as_the_plan_gathering_them_a
         layouts_agree(trained, lambda seed: (np.int32(seed),), "two updates keeping the gathered weights",
                       layout=True, reference=False)
     (kept, kept_at), (again, again_at) = ran[True], ran[False]
-    assert kept is not None and again is not None and kept["backward"] < again["backward"], (kept, again)
+    assert kept is not None and again is not None and kept["unknown"] == again["unknown"] == 0, (kept, again)
+    assert kept["backward"] < again["backward"], (kept, again)
     assert kept_at == again_at
 
 

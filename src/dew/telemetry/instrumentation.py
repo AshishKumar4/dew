@@ -21,9 +21,9 @@ import re
 import sys
 import threading
 import weakref
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
-from typing import NamedTuple, Protocol
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import numpy as np
@@ -1224,18 +1224,51 @@ _CARRIES = frozenset({"bitcast", "bitcast-convert", "convert", "copy", "reshape"
 copy, a cast, a slice of it, a dynamic slice's array (its indices beside it)."""
 
 
-def _reads_arguments(computations: Mapping[str, _Computation], computation: _Computation, name: str, bound,
-                     element: int | None = None) -> bool:
-    """Whether `name` in `computation` (its parameters `bound` to its caller's operands, None for the entry
-    computation, whose parameters are the module's arguments) reads the module's arguments alone, `element`
-    of it where it is a tuple: through the ops that carry a weight (`_CARRIES`), a tuple's element, a
-    concatenation of weights, or a fusion's root through its parameters (`weight_gathers`)."""
+type Origins = Callable[[int, int | None], bool | None]
+"""Whether a computation's parameter, by its number and its tuple element (None for the whole parameter),
+holds a model's variables (`weight_gathers`): True, False, or None where its origin is unknown."""
+
+
+@runtime_checkable
+class _KeptArguments(Protocol):
+    """An executable that states which of its arguments JAX kept, the unused pruned (JAX's
+    `MeshExecutable`, which no public API reads)."""
+
+    _kept_var_idx: AbstractSet[int]
+
+
+def entry_weights(compiled: jax.stages.Compiled, leaves: Sequence[bool | None]) -> Origins:
+    """The origins of `compiled`'s entry parameters (`Origins`), from whether each leaf of the arguments it
+    was traced over, in their order (its `in_tree`), is a model's variable (`leaves`): an argument JAX pruned
+    as unused holds no parameter, the kept ones numbered in their order (its executable's kept indices), a
+    tupled entry's elements in that order. Every parameter's origin unknown (None) where the executable
+    states no kept indices or `leaves` is not one per argument."""
+    executable = compiled._executable
+    if not isinstance(executable, _KeptArguments) or len(leaves) != compiled.in_tree.num_leaves:
+        return lambda number, element: None
+    order = sorted(executable._kept_var_idx)
+
+    def origin(number: int, element: int | None) -> bool | None:
+        # An entry parameter that is a tuple holds every kept argument (JAX's tupled arguments), by element.
+        position = number if element is None else element
+        return leaves[order[position]] if 0 <= position < len(order) else None
+
+    return origin
+
+
+def _reads_arguments(computations: Mapping[str, _Computation], computation: _Computation, name: str,
+                     bound: Origins, element: int | None = None) -> bool | None:
+    """Whether `name` in `computation` (its parameters' origins `bound`: the module's own at its entry
+    computation, its caller's operands' in a callee) reads a model's variables alone, `element` of it where
+    it is a tuple: through the ops that carry a weight (`_CARRIES`), a tuple's element, a concatenation of
+    weights, or a fusion's root through its parameters (`weight_gathers`); False where it reads anything
+    else, None where it reads variables and arguments of unknown origin alone."""
     instruction = computation.instructions.get(name)
     if instruction is None:
         return False
     op, operands = instruction.op, instruction.operands
     if op == "parameter":
-        return True if bound is None else bound(instruction.parameter)
+        return bound(instruction.parameter, element)
     if op == "tuple" and element is not None:
         return _reads_arguments(computations, computation, operands[element], bound)
     if op == "get-tuple-element":
@@ -1244,7 +1277,8 @@ def _reads_arguments(computations: Mapping[str, _Computation], computation: _Com
         return _reads_arguments(computations, computation, operands[0], bound,
                                 element if op == "optimization-barrier" else None)
     if op == "concatenate":
-        return all(_reads_arguments(computations, computation, each, bound) for each in operands)
+        read = [_reads_arguments(computations, computation, each, bound) for each in operands]
+        return False if False in read else None if None in read else True
     if op == "fusion" and element is None and instruction.called:
         body = computations[instruction.called[0]]
         return body.root is not None and _reads_arguments(
@@ -1253,10 +1287,10 @@ def _reads_arguments(computations: Mapping[str, _Computation], computation: _Com
 
 
 def _bound(computations: Mapping[str, _Computation], computation: _Computation, operands: tuple[str, ...],
-           bound):
-    """A callee's parameters bound to `operands` in its caller `computation` (`_reads_arguments`)."""
-    return lambda number: number < len(operands) and _reads_arguments(computations, computation,
-                                                                      operands[number], bound)
+           bound: Origins) -> Origins:
+    """A callee's parameters' origins, each its operand's in its caller `computation` (`_reads_arguments`)."""
+    return lambda number, element: number < len(operands) and _reads_arguments(
+        computations, computation, operands[number], bound, element)
 
 
 def _users(computation: _Computation) -> dict[str, list[_Instruction]]:
@@ -1268,19 +1302,22 @@ def _users(computation: _Computation) -> dict[str, list[_Instruction]]:
     return held
 
 
-def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled) -> dict[str, float] | None:
-    """The bytes one call of an optimized module (`hlo_module`) all-gathers of its own arguments' floating
-    arrays (a step's parameters, gathered whole from their shards, as fully sharded data parallelism
-    gathers them), in its forward and in its backward (`BACKWARD` in the op names: a gradient's, and a
-    remat's recompute of the forward): `{"forward": bytes, "backward": bytes, "unknown": bytes}`, read in
-    its entry computation, which one call runs once, and the computations it runs there (a fusion's, a
-    generic async op's). A gather's operand is an argument's where it reads arguments alone, through the
-    ops that carry a weight (`_CARRIES`, a tuple's element, a concatenation of weights, a fusion's root
-    through its parameters); a gather of anything else (an activation, a loop's carry, an integer batch)
-    counts in none. Each operand's bytes are its gathered result's, in the phase its own op names say: a
-    gather of one operand by its own names, a combined gather's each by the names of the tuple element that
-    reads its result, `unknown` where none says (XLA's combiner joins gathers of both phases under one
-    name). None for a module of no entry computation."""
+def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
+                   ) -> dict[str, float] | None:
+    """The bytes one call of an optimized module (`hlo_module`) all-gathers of a model's variables among its
+    arguments (a step's weights, gathered whole from their shards, as fully sharded data parallelism gathers
+    them), in its forward and in its backward (`BACKWARD` in the op names: a gradient's, and a remat's
+    recompute of the forward): `{"forward": bytes, "backward": bytes, "unknown": bytes}`, read in its entry
+    computation, which one call runs once, and the computations it runs there (a fusion's, a generic async
+    op's). Which entry parameters hold variables is `weights`' to say (`entry_weights`: the step's own
+    arguments, never read off a dtype or a name). A gather's operand is a variable's where it reads
+    variables alone, through the ops that carry a weight (`_CARRIES`, a tuple's element, a concatenation of
+    weights, a fusion's root through its parameters); a gather of anything else (an activation, a loop's
+    carry, a batch's input, the optimizer's state) counts in none. Each operand's bytes are its gathered
+    result's, in the phase its own op names say: a gather of one operand by its own names, a combined
+    gather's each by the names of the tuple element that reads its result; `unknown` where none says (XLA's
+    combiner joins gathers of both phases under one name) or the operand's origin is unknown, which a
+    reader takes as unread, never as none. None for a module of no entry computation."""
     computations, entry = _read(source)
     if entry is None:
         return None
@@ -1289,24 +1326,25 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled) -> dict[st
     def phase(names: tuple[str, ...]) -> str:
         return "backward" if any(BACKWARD in each for each in names) else "forward"
 
-    def counted(computation: _Computation, operands: tuple[str, ...], bound, gathered: _Instruction,
+    def counted(computation: _Computation, operands: tuple[str, ...], bound: Origins, gathered: _Instruction,
                 elements: list[_Instruction], named: tuple[str, ...]) -> None:
         """Each weight operand of a gather (its `operands`, read in `computation` under `bound`) counted at
         the bytes of the instruction holding its gathered arrays (`gathered`), in its phase: one operand's
-        by the gather's `named`, a combined gather's each by its tuple element's (`elements`)."""
-        for index, (operand, size, kind) in enumerate(zip(operands, gathered.buffers, gathered.arrays,
-                                                          strict=False)):
-            weighed = kind.startswith(("f", "bf")) and _reads_arguments(computations, computation, operand,
-                                                                         bound)
-            if not weighed:
+        by the gather's `named`, a combined gather's each by its tuple element's (`elements`); one of
+        unknown origin in neither."""
+        for index, (operand, size) in enumerate(zip(operands, gathered.buffers, strict=False)):
+            weighed = _reads_arguments(computations, computation, operand, bound)
+            if weighed is False:
                 continue
-            if len(operands) == 1:
+            if weighed is None:
+                found["unknown"] += size
+            elif len(operands) == 1:
                 found[phase(named)] += size
-                continue
-            said = [user.traced for user in elements if user.tuple_index == index and user.traced]
-            found[phase(said[0]) if said else "unknown"] += size
+            else:
+                said = [user.traced for user in elements if user.tuple_index == index and user.traced]
+                found[phase(said[0]) if said else "unknown"] += size
 
-    def walk(computation: _Computation, bound) -> None:
+    def walk(computation: _Computation, bound: Origins) -> None:
         read = _users(computation)
         # An asynchronous op's result is its `-done`'s, whose tuple elements read it.
         done = {instruction.operands[0]: name for name, instruction in computation.instructions.items()
@@ -1333,7 +1371,7 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled) -> dict[st
                 walk(computations[instruction.called[0]],
                      _bound(computations, computation, instruction.operands, bound))
 
-    walk(computations[entry], None)
+    walk(computations[entry], weights)
     return found
 
 
