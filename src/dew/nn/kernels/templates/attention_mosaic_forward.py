@@ -75,7 +75,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     BlockPlan,
     Tiles,
     TileWalk,
-    _block,
     _columns,
     _coords,
     _Hooked,
@@ -441,7 +440,7 @@ def _inference_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: K
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
-        table=table, inference=True, subtracted=subtracted, scales=scales, scaled=scaled)
+        table=table, subtracted=subtracted, scales=scales, scaled=scaled)
     # A paged call's table, its rows' pages whole blocks of the call's, and its pools' page (`_launch`'s
     # `table`).
     paged = (None if call.table is None or call.page is None
@@ -560,12 +559,6 @@ def _plain_launches(walk: _InferenceWalk, q: jax.Array, form: algebra.Forward, a
     # (its last axis a slice's queries, which the guard's own rows and padding are positions along).
     maxima = status[0]
     return (out, *finished), maxima.reshape(*maxima.shape[:2], splits, -1) if splits > 1 else maxima, None
-
-
-def inference_query_block(tiles: Tiles) -> int:
-    """The queries an inference launch at `tiles` pads its call to whole multiples of (`padded_call`'s
-    `query_block`): its consumers' tiles, each slice's rows of a split launch (`SplitOutput`)."""
-    return tiles.consumers * tiles.block_q
 
 
 class SplitOutput(NamedTuple):
@@ -745,12 +738,12 @@ def _training_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
 
 def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
               scale: float, natural: bool, tiles: Tiles, family: mosaic.Family,
-              table: jax.Array | None = None, inference: bool = False, subtracted: bool = False,
+              table: jax.Array | None = None, subtracted: bool = False,
               scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = True):
-    """A call as this mainloop takes it at `tiles`: padded to the program's blocks (`padded_call`, `_block`;
-    an `inference` walk's queries to its query blocks alone, which every launch of it divides: a decode step's
-    four rows padded to 128 took 21 of B128's 795 us at 4096 keys, ET-DECODE7-h100) and its heads to whole
-    swizzled rows (`_columns`), with its `algebra.Forward` (a `scaled` walk's rows' sums scaled where its
+    """The mainloop's operands: queries padded to whole consumer groups, keys and values to whole key
+    tiles of the forward and its rewalk (`Tiles.query_multiple` and `key_multiple`). Padding the keys to
+    the query multiple copied 8192 keys and values just for a 192-row query group. Head widths fill
+    whole swizzled rows (`_columns`). Its `algebra.Forward` (a `scaled` walk's rows' sums scaled where its
     values can carry them past fp32's largest, `algebra.SCALED_WALK`; every form's fold under its logits'
     reach, `algebra.walked_launches`) and the arrays its programs read
     beside the operands (`_Spans`, `_Hooked`), and the power of two its plain launch took into its scale (1
@@ -780,10 +773,8 @@ def _prepared(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     # The padded query stays unscaled until `_rewalked` decides per launch (plain or natural rewalk, which
     # may switch families) whether its consumers take the power in their stage (`powered_in_kernel`) or
     # XLA multiplies before the launch (row 5274).
-    call = padded_call(query, key, value, spans, hooks,
-                       _block(tiles), table, by_position=True,
-                       query_block=inference_query_block(tiles) if inference else None,
-                       widths=head_width)
+    call = padded_call(query, key, value, spans, hooks, tiles.key_multiple, table, by_position=True,
+                       query_block=tiles.query_multiple, widths=head_width)
     weights = query.dtype if scales is not None else value.dtype
     spec, taken = folded_form(spans.form, spans.keys, ids=spans.query_ids is not None, dtype=query.dtype,
                               width=query.shape[3], scale=scale, natural=natural, score_mod=hooks.score.fn,
@@ -1550,7 +1541,7 @@ def certified_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     family = bundle_of(tiles, query.dtype)
     call, spec, (raw, k, v), (spans_of, hooked), taken, hooks = _prepared(
         query, key, value, spans, hooks, scale=scale, natural=natural, tiles=tiles, family=family,
-        inference=True, subtracted=subtracted)
+        subtracted=subtracted)
     at, at_spans = _form_tiles(spec, call, spec, tiles, spans_of)
     q, form = _rewalked(spec, spec, raw, taken, hooks, bundle_of(at, raw.dtype))
     batch, padded, heads, _ = q.shape

@@ -299,7 +299,7 @@ class Tiles:
     two warpgroups take turns on the tensor cores, one's softmax under the other's products) and the
     instruction family whose bundle runs it (`family`, `bundle`). A fold's call rewalks a row past its reach
     in the natural form at its own key tile and consumers (`relaunch_k`, `relaunch_consumers`; the config's
-    where None, `relaunch`), which divide the config's so its padded blocks hold, and the value columns each
+    where None, `relaunch`), and the value columns each
     of its launches walks (`relaunch_columns`, a launch a block of them; all of them where None), on another
     family and query block where it names them (`relaunch_family`, `relaunch_q`: a family whose program
     takes no masked rewalk in place, `Issuer.rewalks`, rewalks on the device's register family);
@@ -327,6 +327,19 @@ class Tiles:
     def __post_init__(self):
         if self.stages < 2:
             raise ValueError(f"{self}: two stages or more")
+
+    @property
+    def query_multiple(self) -> int:
+        """Query rows covering whole consumer groups of both the forward and its natural rewalk."""
+        rows = self.block_q * self.consumers
+        if self.relaunch_q is None and self.relaunch_consumers is None:
+            return rows
+        return math.lcm(rows, (self.relaunch_q or self.block_q) * (self.relaunch_consumers or self.consumers))
+
+    @property
+    def key_multiple(self) -> int:
+        """Key rows covering both walks' key tiles, independent of the query consumers."""
+        return self.block_k if self.relaunch_k is None else math.lcm(self.block_k, self.relaunch_k)
 
     @property
     def relaunch(self) -> "Tiles":
@@ -466,18 +479,10 @@ def issued_pairs(family: mosaic.Family, acc, pairs: Iterable, interpret: bool, *
     return issuer.summed(products, shape) if acc is None else issuer.summed(products, into=acc)
 
 
-def _block(config: Tiles | BackwardTiles) -> int:
-    """The block a launch at `config` pads a call's queries and keys to: whole programs of query blocks and
-    key tiles (a forward's), or of query blocks and key blocks (a backward's dQ and dK/dV programs), its
-    keys whole blocks of the dK/dV launch's programs too (`dkv_holders`: a layout and consumers of its own,
-    padded to the dQ launch's, its last keys had no program to write them) and its queries whole of its
-    query tiles (`BackwardTiles.dkv_blocks`)."""
-    if isinstance(config, BackwardTiles):
-        keys = math.lcm(config.consumers * config.block_k, dkv_holders(config) * config.dkv.block_k,
-                        config.dkv.block_q)
-    else:
-        keys = config.block_k
-    return math.lcm(config.consumers * config.block_q, keys)
+def _block(config: BackwardTiles) -> int:
+    """The common multiple of the dQ and dK/dV programs' tiles for their shared backward inputs."""
+    return math.lcm(config.consumers * config.block_q, config.consumers * config.block_k,
+                    dkv_holders(config) * config.dkv.block_k, config.dkv.block_q)
 
 
 def split_queries(family: mosaic.Family) -> bool:
@@ -501,7 +506,10 @@ def dkv_holders(config: BackwardTiles) -> int:
 
 
 def _padded(queries: int, keys: int, config: Tiles | BackwardTiles) -> tuple[int, int]:
-    """A call's queries and keys as a launch at `config` pads them (`padded_call`, `_block`)."""
+    """The physical query and key rows the forward or shared backward operands hold."""
+    if isinstance(config, Tiles):
+        return (axes.whole(max(queries, 1), config.query_multiple),
+                axes.whole(max(keys, 1), config.key_multiple))
     block = _block(config)
     return axes.whole(max(queries, 1), block), axes.whole(max(keys, 1), block)
 
