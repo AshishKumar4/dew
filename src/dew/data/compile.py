@@ -1573,7 +1573,7 @@ def _built_phases(source: Phases, staged: Sequence[tuple[_Staged, int | None]],
                   host: tuple[HostStep, ...], resume: DataResume, chooser: Chooser, steps: int | None,
                   budget: int | None, tokens: bool) -> list[tuple[Loader, int | None]]:
     """Each staged phase compiled (`_compiled`) at the batches it reads (`_phase_batches`), beside its end,
-    its own device steps among it (`Loader.phase_device`)."""
+    its own fields and device steps among it (`Loader.phases`)."""
     built: list[tuple[Loader, int | None]] = []
     for index, (phase, end) in enumerate(staged):
         batches = _phase_batches(source, index, phase, steps=steps, budget=budget, tokens=tokens)
@@ -1716,15 +1716,15 @@ def _phases_loader(built: Sequence[Loader], training: Reader, reading: Mapping[i
                    token_ends: tuple[int | None, ...] | None) -> Loader:
     """The loader of phases `built`, each phase's compiled, read by `training`: its first's, its statistics
     those of the phases' loaders the run's reads opened (`reading`, `statistics_of`), each phase's batch
-    (`batches`), device steps and token batch, its tail the last's, as only the last phase's order can end,
-    so its batch decides what an epoch's short batch does."""
+    (`batches`) and token batch, each phase's own loader (`Loader.phases`: its fields, device steps and
+    reader), its tail the last's, as only the last phase's order can end, so its batch decides what an
+    epoch's short batch does."""
     def statistics() -> Mapping[str, float]:
         return statistics_of(tuple(reading.values()))
 
     return dataclasses.replace(built[0], train=training, statistics=statistics, tail=built[-1].tail,
                                order_records=None, reading=_phases_read(built), token_ends=token_ends,
-                               batches=batches, stages=stages,
-                               phase_device=tuple(loaded.device for loaded in built),
+                               batches=batches, stages=stages, phases=tuple(built),
                                token_batches=tuple(loaded.batch_tokens for loaded in built),
                                widths=merge_facts(loaded.widths for loaded in built))
 

@@ -1116,23 +1116,21 @@ def test_phases_ending_in_their_own_device_steps_each_train_through_their_own_in
         assert_trained_by_their_phases(report)
 
 
-def _handed(batch):
-    """A host step that says nothing of what it makes, so its chain fixes no field its batches are held to."""
-    return batch
+def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through_its_own_steps(tmp_path):
+    """Two phases whose chains fix other fields, the second's holding `b` and no `a`, the field the first
+    one's device step reads: each phase's batches are held to their own chain's fields (`Produced`); the
+    second phase's step compiled ahead is laid out over the first batch its own reader delivers
+    (`later_phases`, `phase_batch`), holding `b` and no `a`, not the first phase's fields; and a run stopped
+    inside the second phase and resumed checks its state against the batch it reads through the second
+    phase's device step, landing where the run nobody stopped lands."""
+    from dew.training.ahead import first_step_batch, later_phases, phase_key, step_batch
 
-
-def test_a_run_resumed_inside_a_later_phase_checks_its_start_through_that_phases_device_step(tmp_path):
-    """Two phases whose second reads no `a`, the field the first one's device step reads (each chain's
-    host step fixing no field): a run stopped inside the second phase and resumed checks its state against
-    the batch it reads through the second phase's device step, not the first's, and lands where the run
-    nobody stopped lands."""
     first = Memory({name: phase_device_worker.columns(0)[name] for name in ("x", "a")},
                    identity="first").repeat().batch(8)
     second = Memory({name: phase_device_worker.columns(1)[name] for name in ("x", "b")},
                     identity="second").repeat().batch(8)
-    data = compile(phases(DataPhase(first.map(_handed).map(phase_device_worker.Scaled()), Steps(2)),
-                          DataPhase(second.map(_handed).map(phase_device_worker.Shifted()))),
-                   read="indexed", loading=READ)
+    data = compile(phases(DataPhase(first.map(phase_device_worker.Scaled()), Steps(2)),
+                          DataPhase(second.map(phase_device_worker.Shifted()))), read="indexed", loading=READ)
 
     def run(name: str) -> Trainer:
         return checkpointed_trainer(phase_device_worker.Pooled(), 0.1, tmp_path / name)
@@ -1142,6 +1140,15 @@ def test_a_run_resumed_inside_a_later_phase_checks_its_start_through_that_phases
     resumed = run("resumed").fit(data, steps=5, log_every=100, checkpoint_every=None)
     assert int(resumed.step) == 5
     assert_same(parameters(whole), parameters(resumed), "resumed inside the second phase")
+
+    ahead, share = run("ahead"), DataPartition()
+    batch = first_step_batch(ahead, data, 5)
+    ((later, delivered),) = later_phases(ahead, data, share, 0, phase_key(ahead, share, batch)[0])
+    assert later == 1 and "b" in delivered and "a" not in delivered
+    state, _, _ = ahead.place()
+    ahead.phase_passes.at(delivered)
+    stepped = step_batch(ahead, delivered, share)
+    assert np.isfinite(float(ahead.compile(state, stepped)(state, stepped)[1]))
 
 
 def test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in():
@@ -1419,27 +1426,38 @@ def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_d
     assert (int(state.step), int(state.updates)) == (6, 2)
 
 
-class _OnDataAxis(DeviceStep):
-    """A device step that lays `x` out along the mesh's data axis, as a step tracing on the run's mesh may."""
+def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_whatever_its_rows():
+    """Three phases on one process, the first cropping `x`, the second and the third shifting it with one
+    step object, at eight rows and then sixteen: each later phase's step is planned off the loop by its own
+    key, its batch's shapes beside its pass count and device steps (`LaterPlans`, `phase_key`), and each
+    boundary takes the executable planned for it, the loop's thread compiling none of those programs once
+    the planning began (row 5400: a plan kept by its program alone served the second phase's rows, the third
+    compiling at its boundary)."""
+    import threading
 
-    def __call__(self, batch):
-        from jax.sharding import PartitionSpec
+    heard: list[tuple[str, str | None]] = []
 
-        return {**batch, "x": jax.lax.with_sharding_constraint(batch["x"], PartitionSpec("data"))}
+    def compiled(event: str, seconds: float, **fields) -> None:
+        if event == "/jax/core/compile/backend_compile_duration":
+            heard.append((threading.current_thread().name, fields.get("fun_name")))
 
+    def chain(tag: int, step: DeviceStep, rows: int) -> Pipeline:
+        columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b", "id")}
+        return Memory(columns, identity=f"corpus{tag}").repeat().batch(rows).map(step)
 
-def test_a_later_phase_compiled_ahead_reads_its_device_steps_on_the_runs_mesh():
-    """A later phase compiled ahead over the first phase's fields (`dew.training.ahead._read_by_its_steps`)
-    traces its device steps as its step does, on the run's mesh over the batch as placed: a step laying its
-    batch out on the data axis is admitted, and one reading a field the first phase's batches lack is
-    refused before anything compiles."""
-    from dew.training.ahead import _read_by_its_steps
-
-    trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0))
-    trainer.phase_passes.read([(phase_device_worker.Scaled(),), (_OnDataAxis(),),
-                               (phase_device_worker.Shifted(),)])
-    rows = jax.device_count()
-    batch = {name: phase_device_worker.columns(0)[name][:rows] for name in ("x", "a")}
-    assert _read_by_its_steps(trainer, {**batch, PHASE: Phase(1)}, 1)[PHASE] == Phase(1)
-    with pytest.raises(ValueError):
-        _read_by_its_steps(trainer, {**batch, PHASE: Phase(2)}, 2)
+    shifted = phase_device_worker.Shifted()
+    data = compile(phases(DataPhase(chain(0, phase_device_worker.Scaled(), 8), Steps(2)),
+                          DataPhase(chain(1, shifted, 8), Steps(4)), DataPhase(chain(2, shifted, 16))),
+                   read="indexed", loading=READ)
+    trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+    jax.monitoring.register_event_duration_secs_listener(compiled)
+    try:
+        trainer.fit(data, steps=6, log_every=100)
+    finally:
+        jax.monitoring.unregister_event_duration_listener(compiled)
+    off = [index for index, (thread, _) in enumerate(heard) if thread.startswith("dew-later-phases")]
+    assert off, "the later phases' steps are planned off the loop"
+    planned = {name for thread, name in heard if thread.startswith("dew-later-phases")}
+    assert [name for thread, name in heard[off[0]:]
+            if not thread.startswith("dew-later-phases") and name in planned] == []

@@ -134,7 +134,7 @@ class PhasePasses[L, E]:
     data's position holds the run to the phases it read alone (`dew.data.dataset.PhasedStream`)."""
     devices: tuple[tuple[DeviceStep, ...], ...] = ((),)
     """The device steps the step of a batch runs on it before its loss
-    (`dew.data.dataset.Loader.phase_device`, `read`): each phase's, by index, where the phases run other
+    (`dew.data.dataset.Loader.each_device`, `read`): each phase's, by index, where the phases run other
     objects; else the one set every batch's runs. A phase's steps key its programs (`program`), so phases
     running the same objects share one, and a run of one set keys its programs as a run of none does."""
     firsts: tuple[int, ...] = (0,)
@@ -319,7 +319,7 @@ class PhasePasses[L, E]:
         """`key` of the step of `batch` itself, of `signature`, read off the phase its host fields say it was
         read in rather than the step being compiled's: the step a batch read ahead of the loop's is placed
         for (a prefetch worker's, `dew.training._fit.FitRun.placing`), and a later phase's as the loop
-        keys it (`dew.training.ahead.later_phases`)."""
+        keys it (`dew.training.ahead.phase_key`)."""
         passes, _, first = self._selected(_phase(batch))
         return self.key_at(signature, self._program(passes, first))
 
@@ -378,27 +378,10 @@ class PhasePasses[L, E]:
                            self.horizons, sampled=self.sampled, devices=self.devices, firsts=self.firsts,
                            device=device, first=first)
 
-    def begun(self, first: int, phases: Sequence[int]) -> list[int]:
-        """Those of `phases` whose step is planned at its boundary, after the run's `first` phase: each the
-        first of a count and device steps no phase before it ran (`begins`), one plan a program
-        (`program_at`)."""
-        seen = {self.program_at(first)}
-        begun = []
-        for phase in phases:
-            if (program := self.program_at(phase)) not in seen:
-                seen.add(program)
-                begun.append(phase)
-        return begun
-
     @property
     def phased(self) -> bool:
         """Whether its phases' steps differ by their counts (`counts`) or their device steps (`devices`)."""
         return bool(self.counts) or len(self.devices) > 1
-
-    def program_at(self, phase: int) -> Hashable:
-        """The `program` of the step of a batch of phase `phase`."""
-        passes, _, first = self._selected(phase)
-        return self._program(passes, first)
 
     def objective_for(self, passes: int | None) -> Objective[L, E]:
         """The run's objective (`base`, at the last phase's count) at `passes` (a phase's `count`, the
