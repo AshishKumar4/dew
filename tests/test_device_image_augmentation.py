@@ -324,6 +324,7 @@ def test_a_device_steps_rows_keep_their_explicit_axis_where_the_run_reads_them()
     from dew.objectives.diffusion import DiffusionObjective
     from dew.sampling import Euler
     from dew.training import Layout, MeshSpec
+    from dew.training.model_flops import model_shapes
 
     objective = DiffusionObjective(SimpleDiT(patch_size=4, emb_features=16, num_layers=1, num_heads=2,
                                              mlp_ratio=1),
@@ -336,7 +337,7 @@ def test_a_device_steps_rows_keep_their_explicit_axis_where_the_run_reads_them()
     staged, _ = split_fields(next(iter(data.train(DataPartition()))))
     # Under the run's mesh, where the step and its checks trace.
     with jax.set_mesh(trainer.device_mesh):
-        image = trainer._model_shapes(shard_batch(trainer.device_mesh, staged))["image"]
+        image = model_shapes(trainer.phase_passes.device, shard_batch(trainer.device_mesh, staged))["image"]
     assert image.shape == (8, 12, 12, 3)
     assert image.sharding is not None and image.sharding.spec[0] == "data"
 

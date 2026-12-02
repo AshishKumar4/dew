@@ -60,7 +60,7 @@ from dew.data.handed import Handed, native
 from dew.data.pipeline import Dataset
 from dew.data.plan import DataResume, PlanChanged
 from dew.data.ramp import RampedStream
-from dew.distributed.batches import DevicePrefetchIterator, Signature, restore_position, split_fields
+from dew.distributed.batches import DevicePrefetchIterator, Reads, restore_position, split_fields
 from dew.distributed.placement import MeshSpec, Placement, placed_shapes
 from dew.held_updates import waiting
 from dew.objectives.base import Initializer, Metric, Objective, TrainingScalar
@@ -76,7 +76,7 @@ from dew.training.diloco import regrouped
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
 from dew.training.memory import CodeBounded, code_bytes
-from dew.training.model_flops import TOKENS, TRAINING_FLOPS
+from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes
 from dew.training.observe import Observe
 from dew.training.profiling import ProfileWindow, start_capture, stop_capture
 from dew.training.rollout import Rollout, rolled_out
@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from dew.objectives.base import Objective
     from dew.training._candidates import RunShape
     from dew.training.distributed import StartBuild
+    from dew.training.phase_passes import PhasePasses
     from dew.training.planning import Planned
     from dew.training.startup import Startup
 
@@ -500,9 +501,10 @@ class FitRun:
     stepped: tuple[jax.Array, dict[str, jax.Array], jax.Array] | None = None
     """The latest step's loss, objective metrics and acceptance, which the log of the interval it
     ends takes."""
-    reads: dict[Signature, tuple[bool, ...]] = dataclasses.field(default_factory=dict)
-    """Which leaves of a batch of each signature its compiled step reads
-    (`step_reads`), which the prefetcher alone places."""
+    reads: dict[Hashable, tuple[bool, ...]] = dataclasses.field(default_factory=dict)
+    """Which leaves of its batch each compiled step reads (`step_reads`), by the step's key
+    (`PhasePasses.key`: its batch's placed signature, the pass count and device steps of the phase it was read
+    in), which the prefetcher alone places (`placing`)."""
     compiled: CodeBounded[Hashable, tuple] = dataclasses.field(default_factory=CodeBounded[Hashable, tuple])
     """The step compiled for each batch signature the run met, at each pass count its phases run
     (`Trainer._compile_key`), with its measured FLOPs (`Trainer._compiled_for`), which its cooldown branches
@@ -625,6 +627,13 @@ class FitRun:
         sampled = None if planned is None or planned.sampled is None else planned.sampled.executable
         self.compiled.hold(signature, step, max(from_every_process(code_bytes(executable, sampled))))
         self.passes.add(passes)
+
+    def placing(self, phases: PhasePasses) -> Reads:
+        """What placement reads a batch's mask by (`shard_batch`'s `reads`): the mask of the step of the batch
+        itself (`reads`), its key read off the phase its host fields say it was read in (`PhasePasses.key_of`)
+        before placement sets them apart, never the loop's, since the prefetch worker places a batch of the
+        next phase before the loop steps it; none for a step not compiled yet, whose batch is placed whole."""
+        return lambda host, signature: self.reads.get(phases.key_of(host, signature))
 
     def held(self) -> contextlib.AbstractContextManager[None]:
         """The training stream's placements held for a block of device work beside the steps
@@ -1279,13 +1288,14 @@ def _handed_split(entry: Dataset | Handed | Split | EvalSuite) -> Dataset | Spli
 
 def check_inputs(trainer, device: Batch) -> None:
     """Refuse a training batch's device fields (`split_fields`) the objective's declared inputs do not
-    take, as every process agrees, before its first step compiles: the batch its device steps make,
-    which the objective reads (`Trainer._model_batch`)."""
+    take, as every process agrees, before its first step compiles: the batch the device steps of its phase
+    make (`PhasePasses.device`, `at` it), which the objective reads (`model_inputs`)."""
     inputs = trainer.objective.inputs
     if inputs is None:
         return
+    steps = trainer.phase_passes.device
     with jax.set_mesh(trainer.device_mesh):
-        checked = trainer._model_shapes(device) if trainer._shape.device else device
+        checked = model_shapes(steps, device) if steps else device
     agreed("training input declaration", functools.partial(inputs.check, checked))
 
 

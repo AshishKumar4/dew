@@ -50,7 +50,7 @@ from dew.data.dataset import (
     stream_identity,
 )
 from dew.data.handed import Handed
-from dew.data.pipeline import Dataset
+from dew.data.pipeline import Dataset, DeviceStep
 from dew.data.plan import DataResume, PlanChanged, environment_changes
 from dew.data.ramp import RampedStream
 from dew.distributed.batches import (
@@ -75,7 +75,7 @@ from dew.nn.kernels.generation import GpuTarget
 from dew.nn.kernels.options import Compiling, attempting, shapes_of
 from dew.nn.kernels.templates import report
 from dew.nn.precision import Numerics
-from dew.nn.sharding import Link, Schedule, boxed, explicit_placement, tracing
+from dew.nn.sharding import Link, Schedule, boxed, tracing
 from dew.objectives.base import (
     Aux,
     Held,
@@ -176,7 +176,7 @@ from dew.training.memory import (
     remat_stated,
     split_share,
 )
-from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_batch, prepare_counts, uncounted
+from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes, prepare_counts, uncounted
 from dew.training.observe import Observe
 from dew.training.phase_passes import PhasePasses, SampledPasses
 from dew.training.planning import Candidate, Planned, Trials, read_whole, released, splits
@@ -568,18 +568,19 @@ class Trainer(Generic[Loss, Effects]):
         return self._key
 
     def _reading(self, loader: Loader, prefetch: int = PREFETCH_DEPTH, *, examples=None, steps=None) -> None:
-        """Take `loader`'s device steps, prefetch and clock (`clocked`), and the batches its steps read, each
-        phase's (`Loader.batches`), which every split a plan takes cuts (`splits`), as fit and compile-ahead
-        do."""
+        """Take `loader`'s device steps, each phase's (`PhasePasses.read`), prefetch and clock (`clocked`),
+        and the batches its steps read, each phase's (`Loader.batches`), which every split a plan takes cuts
+        (`splits`), as fit and compile-ahead do."""
         progress = self._config is not None and self._config.reads_progress()
         # An update of tokens pools as many of the loader's token batches (`UpdateBatch.of_tokens`), known
         # from here on, for every step a fit or a caller's own compile takes.
         self.accumulation = self.update.of_tokens(loader.each_token_batch)
         self._update_read = True
+        self.phase_passes.read(loader.each_device)
         # Unstaged until its stream is read (`staged`): a ramp of a fit before is none of this one's, nor
         # its batches read whole.
         self._shape = dataclasses.replace(
-            self._shape, device=loader.device, prefetch=prefetch, rows=loader.batches or (loader.batch,),
+            self._shape, prefetch=prefetch, rows=loader.batches or (loader.batch,),
             ramp=(), stage_starts=frozenset(),
             split=self._given_split if self._shape.ramp else self._shape.split,
             examples=clocked(examples, steps, bound_ends=loader.bound_ends,
@@ -633,8 +634,9 @@ class Trainer(Generic[Loss, Effects]):
         (`dew.training._candidates.candidate_for`; row 3873), and the start it traced (`traced_draw`): the
         objective's own (`Objective.trace_key`, its EMA among it) at its current rung, the optimizer's config
         and the updates or examples it was built for, or an Optax transformation given built by the object
-        given (`Held`: a trainer handed it again reads the step, PF03), the reader's device steps, and every
-        setting the step reads; its links the candidate's key's (row 6022). None where a value states none of
+        given (`Held`: a trainer handed it again reads the step, PF03), the device steps of the step
+        `compiler` builds (`PhasePasses.device`), and every setting the step reads; its links the candidate's
+        key's (row 6022). None where a value states none of
         it: an objective that states no trace, a custom step, a device step or a setting compared by identity
         (`frozen_value`), a loss scale given built, stated links, or a run measuring its kernels' configs."""
         from dew.objectives.base import UNKEYED, frozen_value, stated_trace
@@ -643,8 +645,8 @@ class Trainer(Generic[Loss, Effects]):
         if (stated is None or self.step is not None or self._scaled is None or compiler.stated_links
                 or self.tune_kernels):
             return None
-        settings = frozen_value((self._config, self._shape.device, self.mesh, self.layout, self.inspection,
-                                 self.param_dtype, self.diloco))
+        settings = frozen_value((self._config, compiler.phase_passes.device, self.mesh, self.layout,
+                                 self.inspection, self.param_dtype, self.diloco))
         if settings is UNKEYED:
             return None
         return (type(objective), stated, settings, None if self._given is None else Held(self._given),
@@ -656,17 +658,18 @@ class Trainer(Generic[Loss, Effects]):
                   compiler: StepCompiler | None = None) -> Stepping[Loss, Effects]:
         """What a fit search's candidates read of this trainer beside its public fields, as it stands
         (`dew.training._candidates.Stepping`): its step built from `objective` and climbed on `compiler`,
-        the trainer's own where not given (a later phase's off the loop, `dew.training.ahead.LaterPlans`)."""
+        the trainer's own where not given (a later phase's off the loop, `dew.training.ahead.LaterPlans`), at
+        the device steps of the step it builds (`PhasePasses.device`, `compiler`'s)."""
         objective = self.objective if objective is None else objective
         compiler = self._compiler if compiler is None else compiler
-        bound = functools.partial
+        bound, device = functools.partial, compiler.phase_passes.device
         return Stepping(self._settings(objective), bound(self._step_key, objective, compiler), self.shardings,
-                        bound(self._loss_shape, objective=objective), self._staging,
-                        bound(empty_window, self._windowing(), objective=objective),
-                        self._model_batch,
-                        self._model_shapes, bound(self._step_body, objective=objective),
+                        bound(self._loss_shape, objective=objective, device=device), self._staging,
+                        bound(empty_window, self._windowing(device), objective=objective), device,
+                        bound(self._step_body, objective=objective),
                         bound(fetched_state, layout=self.layout), self._traced_on, self._shape,
-                        self._validation, self._builds_window, bound(self._window_of, objective=objective))
+                        self._validation, self._builds_window,
+                        bound(self._window_of, objective=objective, device=device))
 
     @functools.cached_property
     def _staging(self) -> StageLocal:
@@ -989,36 +992,19 @@ class Trainer(Generic[Loss, Effects]):
     # ------------------------------------------------------------------ The step
     # ------------------------------------------------------------------
 
-    def _model_batch(self, batch: Batch) -> Batch:
-        """The objective's inputs: the batch after the dataset's device steps,
-        traced into the compiled step, without the trainer's accounting columns."""
-        for step in self._shape.device:
-            batch = step(batch)
-        return model_batch(batch)
-
-    def _model_shapes(self, batch: Batch) -> Batch:
-        """`_model_batch`'s output, traced only where device steps change it,
-        each leaf of an Explicit axis typed as the step reads it (which
-        `jax.eval_shape` drops on a mesh whose other axes are Auto)."""
-        if not self._shape.device:
-            return model_batch(batch)
-        traced, shapes = jax.make_jaxpr(self._model_batch, return_shape=True)(batch)
-        return jax.tree.map(lambda aval: jax.ShapeDtypeStruct(
-            aval.shape, aval.dtype, sharding=explicit_placement(aval), weak_type=aval.weak_type),
-            jax.tree.unflatten(jax.tree.structure(shapes), traced.out_avals))
-
     def _loss_shape(self, state: TrainState, batch: Batch, window: int, split: int = 1, *,
-                    objective: Objective[Loss, Effects]):
+                    objective: Objective[Loss, Effects], device: tuple[DeviceStep, ...]):
         """The loss's program (`dew.training.transaction.traced_loss`, which narrow copies read) and its
         shapes, drawn (`generation.drawing`): every selector its generic program, so no launch is derived,
         traced or certified here that the step's own trace makes again, the parameters read as a templated
         trace reads them (tests/test_narrow.py; row 11803: the loss's trace was a third of an every-template
-        ahead compile's main thread, its compile 264 s to 112 s drawn, FS-11803-LOSSDRAWN)."""
+        ahead compile's main thread, its compile 264 s to 112 s drawn, FS-11803-LOSSDRAWN), over the batch
+        its `device` steps make."""
         from dew.nn.kernels.generation import drawing
 
         loss, (variables, *rest) = traced_loss(objective, state, window, split)
         with drawing():
-            return jax.make_jaxpr(loss, return_shape=True)(variables, self._model_shapes(batch), *rest)
+            return jax.make_jaxpr(loss, return_shape=True)(variables, model_shapes(device, batch), *rest)
 
     def _builds_window(self, state: TrainState, candidate: Candidate, window: int) -> bool:
         """Whether a step of `window` microbatches over `state` builds its window first (`_window_of`): a
@@ -1027,19 +1013,21 @@ class Trainer(Generic[Loss, Effects]):
         return window > 1 and self.step is None and (
             held is None or (bool(staged) and not held.replays(candidate.prepared.window)))
 
-    def _windowing(self) -> Windowing:
-        """What its runs' empty windows are built by (`empty_window`)."""
-        return Windowing(self.step is not None, self._model_shapes, self.shardings,
+    def _windowing(self, device: tuple[DeviceStep, ...]) -> Windowing:
+        """What its runs' empty windows are built by (`empty_window`), the records its `device` steps make."""
+        return Windowing(self.step is not None, functools.partial(model_shapes, device), self.shardings,
                          self.phase_passes.sampled is not None)
 
     def _window_of(self, state: TrainState, candidate: Candidate, window: int,
-                   donor: Accumulation | None = None, *,
-                   objective: Objective[Loss, Effects] | None = None) -> TrainState:
+                   donor: Accumulation | None = None, *, objective: Objective[Loss, Effects] | None = None,
+                   device: tuple[DeviceStep, ...] | None = None) -> TrainState:
         """`state` with the accumulation `window` microbatches of `candidate`'s pool in, empty, on its shards
         (`windowed`), built over `donor`, the empty window it replaces, where given: what a run's first step
-        of a window builds, and a run compiled ahead compiles (`dew.training.ahead.started`)."""
+        of a window builds, and a run compiled ahead compiles (`dew.training.ahead.started`), its records
+        those its `device` steps make, the step being compiled's where not given (`PhasePasses.device`)."""
         return windowed(lambda state, rows, *, shape_only: empty_window(
-            self._windowing(), state, rows, candidate.shapes, window=window,
+            self._windowing(self.phase_passes.device if device is None else device), state, rows,
+            candidate.shapes, window=window,
             split=window // self.accumulation, shape_only=shape_only, donor=donor,
             objective=self.objective if objective is None else objective), state, candidate.micro,
             self.shardings)
@@ -1462,8 +1450,8 @@ class Trainer(Generic[Loss, Effects]):
                     self._display.note(f"The training data ran out at step {run.current}")
                     break
                 (batch, device, ahead), read = read, None  # the batch's buffers held by `batch` alone
-                # The step's pass count, the phase its batch was read in (`phase_passes`), which the state
-                # it steps is then trained in (`took`).
+                # The step's pass count and device steps, the phase its batch was read in (`phase_passes`),
+                # which the state it steps is then trained in (`took`).
                 self.phase_passes.took(batch)
                 if self.phase_passes.key(batch_signature(device)) not in compiled and self.rollout is None:
                     # Each batch of a shape the run has not stepped is checked against what the objective
@@ -1473,8 +1461,10 @@ class Trainer(Generic[Loss, Effects]):
                 with run.startup.phase("compile", "compiling the step", when=not known):
                     train_step, flops, state = self._compiled_for(compiled, state, device, run, interval)
                 if compiled.made > known and self.executable is not None and not self.host_master:
+                    # By the step's key, as the prefetch worker finds it for a batch it places
+                    # (`FitRun.placing`).
                     signature = batch_signature(device)
-                    run.reads[signature] = step_reads(self.executable, signature)
+                    run.reads[self.phase_passes.key(signature)] = step_reads(self.executable, signature)
                 interval.compiles = compiled.made
                 if compiled.made > known:
                     self._warmed(plan, run, state, shardings, first=not known)
@@ -1710,14 +1700,14 @@ class Trainer(Generic[Loss, Effects]):
     def _declare_input(self, first: Callable[[], Batch]) -> None:
         """Declare the objective's input where it names its field alone (`Objective.named_inputs`), at the
         per-example shape its model reads (`Field.of`) of the run's first batch, `first`'s, placed as the
-        run places it and through the loader's device steps (`_model_shapes`), which may crop or resize
-        it, agreed across the pool before anything initializes."""
+        run places it and through the device steps of the phase it was read in (`PhasePasses.steps`,
+        `model_shapes`), which may crop or resize it, agreed across the pool before anything initializes."""
         if (named := self.objective.named_inputs) is None or self.objective.inputs is not None:
             return
         batch = agreed("training input batch", first)
         with jax.set_mesh(self.device_mesh):
             device, _ = split_fields(placed_abstract(self.device_mesh, batch))
-            shape = Field.of(named, self._model_shapes(device)).shape
+            shape = Field.of(named, model_shapes(self.phase_passes.steps(batch), device)).shape
         self.objective.inputs = InputSpec(Field(named, tuple(agreed_same("training input shape",
                                                                        lambda: list(shape)))))
 
@@ -1951,24 +1941,25 @@ class Trainer(Generic[Loss, Effects]):
         # What the stream states it hands each step, a rollout's batches aside, which make their own rows.
         produced = None if self.rollout is not None else Produced.of(plan.dataset, run.partition)
         # A rollout's batches are its prompts, which the objective reads once the rollout makes their rows.
-        whole = not plan.dataset.device and self.rollout is None
+        whole, phases, reads = self.rollout is None, self.phase_passes, run.placing(self.phase_passes)
 
         def prepare(batch: Batch) -> Batch:
             # Every batch as its loader states it, before it is placed (`Produced`), and as its objective
-            # admits it (`Objective.check`), where no device step reshapes it, else its token ids within its
-            # model's table (`InputSpec.bounded`): an id past the table reads no row; its gather fills NaN.
+            # admits it (`Objective.check`), where no device step of its phase (`PhasePasses.steps`)
+            # reshapes it, else its token ids within its model's table (`InputSpec.bounded`): an id past
+            # the table reads no row; its gather fills NaN.
             if produced is not None:
                 produced.checked(batch)
-            if whole:
+            if whole and not phases.steps(batch):
                 objective.check(batch)
             elif inputs is not None:
                 inputs.bounded(batch)
             return counted(batch)
         if run.pooled:
             run.emptied = Emptied(functools.partial(pooled_first, plan.dataset, run.partition), run.marked,
-                                  functools.partial(shard_batch, self.device_mesh, reads=run.reads))
+                                  functools.partial(shard_batch, self.device_mesh, reads=reads))
         return DevicePrefetchIterator(source, self.device_mesh, self._shape.prefetch, source_state=position,
-                                      reads=run.reads, prepare=prepare, restore=restore, primed=primed)
+                                      reads=reads, prepare=prepare, restore=restore, primed=primed)
 
     def _scheduled(self, plan: FitPlan, run: FitRun) -> None:
         """Open the next stage of a schedule where the run's commits reached the one it stands in

@@ -77,7 +77,7 @@ from dew.training.memory import (
     step_fits,
     step_options,
 )
-from dew.training.model_flops import batch_consumed, batch_tokens, model_batch
+from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
 from dew.training.narrow import holds_copies, narrowing
 from dew.training.phase_passes import PhasePasses, SampledPasses
 from dew.training.planning import (
@@ -430,7 +430,7 @@ class HostRun:
         current = moved(current, self.placement)
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
-        pooled = self.stepping.model_batch(batch) if has_batch_stats else None
+        pooled = model_inputs(self.stepping.device, batch) if has_batch_stats else None
         outputs = []
         # Each microbatch an attempt of its own, its device work the accelerator's forward
         # (`HostExecution`), the step counted at its last.
@@ -736,12 +736,12 @@ class StepCompiler[L, E]:
         self._counted: Interval | None = None
         # What a host step's startup compiled over its state's shapes (`_compile_host`), None before one.
         self.host_startup: HostStartup | None = None
-        # Where each step's plan stands, by the batch's layout and the pass count it runs (`_plan_key`): the
+        # Where each step's plan stands, by the batch's layout and what it runs beside it (`_plan_key`): the
         # rung and split this process's search found, which every later search of that step starts at
         # (`_planned`), so a process searches a step once; or the rung a resumed checkpoint recorded for
         # its layout (`resume_rung`, any pass count: `None`), which its first compile climbs to
         # (`at_base_rung`). A checkpoint records each layout's rung from it (`checkpoint_rung`).
-        self._plans: dict[tuple[str, int | None], Plan] = {}
+        self._plans: dict[tuple[str, Hashable], Plan] = {}
         # Whether the next compile plans a phase afresh at an update's end
         # (`dew.training.trainer.Trainer._compiled_for`): the empty window its state holds binds no split
         # (`resumed_stepping`), the new step's window built over it.
@@ -1295,13 +1295,13 @@ class StepCompiler[L, E]:
         if self.remat == "full":
             remat_topmost(objective)
 
-    def _plan_key(self, batch: Batch) -> tuple[str, int | None]:
+    def _plan_key(self, batch: Batch) -> tuple[str, Hashable]:
         """The step a plan is kept for (`_plans`): the layout of its batch as the run reads it, a sampled
         run's counts no field of it (`counted`), so a checkpoint's rung, recorded for the run's batch, is
-        the plan's; and the pass count it runs (`PhasePasses.current`), a phase of other passes another
-        program."""
+        the plan's; and what it runs beside it (`PhasePasses.program`: its pass count, with its device steps
+        where phases run others), a phase of other passes or device steps another program."""
         read = {name: value for name, value in batch.items() if name != LOOP_PASSES}
-        return batch_layout(read), self.phase_passes.current
+        return batch_layout(read), self.phase_passes.program
 
     def _plan_of(self, batch: Batch) -> Plan | None:
         """Where the step over `batch` stands (`_plans`): its own plan, or its layout's rung a resumed
@@ -1612,7 +1612,7 @@ class StepCompiler[L, E]:
         cpu = settings.state_mesh
         sites = stack_sites(self.objective, state.variables)
         execution = HostExecution(self.objective, settings.layout, accelerator, cpu, sites,
-                                  device=stepping.shape.device,
+                                  device=stepping.device,
                                   gathered=layer_gathers(self.objective, state.variables, accelerator.size))
         # The batch read in the split the run states (no plan chooses one: the step is the host's), its window
         # that many microbatches an update times the run's accumulation, as a device step's (`step_program`).
