@@ -1701,8 +1701,10 @@ class MosaicTgmm(_Mosaic):
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole
-        # steps (`mosaic_gpu.tgmm`).
-        return ba.arguments['tokens'].shape[1], None, ba.arguments['cotangent'].shape[1]
+        # steps (`mosaic_gpu.tgmm`); its columns every cotangent's side by side (`tgmm_call`'s `beside`).
+        cotangents = (ba.arguments['cotangent'], *(ba.arguments.get('beside') or ()))
+        width = sum(each.shape[1] for each in cotangents)
+        return ba.arguments['tokens'].shape[1], None, width
 
     def _depth_unit(self, ba, family: mosaic.Family, dtype) -> int:
         # A tile's rows take whole roles of the depth, but where its last row tile may be partial
@@ -1720,14 +1722,16 @@ class MosaicTgmm(_Mosaic):
         if self.K_MAJOR:  # a step-scaled call's operands lie as its scales do: not padded
             return {}
         depth, _, width = self._generated_extents(ba)
-        return {'depth': depth, 'width': width}
+        # Cotangents side by side are each whole column tiles (`_takes_beside`): their rows alone run padded.
+        return {'depth': depth} if ba.arguments.get('beside') else {'depth': depth, 'width': width}
 
     def _padded_dims(self, ba) -> list[_PaddedArgument]:
-        hooks = ba.arguments['hooks']
+        hooks, beside = ba.arguments['hooks'], ba.arguments.get('beside') or ()
         return [('tokens', ba.arguments['tokens'], {1: 'depth'}),
-                ('cotangent', ba.arguments['cotangent'], {1: 'width'}),
+                ('cotangent', ba.arguments['cotangent'], {} if beside else {1: 'width'}),
                 ('prologue_operands', ba.arguments['prologue_operands'],
-                 _side_dims(ba.arguments['prologue_operands'], hooks.prologue_axes, {'depth': 'depth'}))]
+                 _side_dims(ba.arguments['prologue_operands'], hooks.prologue_axes, {'depth': 'depth'})),
+                *([('beside', beside, ({},) * len(beside))] if beside else [])]
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
         # The derived tile, split where its output tiles underfill a wave (`_split_tile`). An exact sum splits
@@ -1867,8 +1871,9 @@ class MosaicTgmm(_Mosaic):
         del config
         depth, _, width = self._generated_extents(ba)
         if (layouts := self._families(ba, target)) and not self.K_MAJOR:
+            # Cotangents side by side run their widths as given, whole column tiles (`_padded_extents`).
             whole = self._whole_extents(ba, layouts[0])[1]
-            depth, width = whole['depth'], whole['width']
+            depth, width = whole['depth'], whole.get('width', width)
         return ba.arguments['sizes'].shape[0] * depth * width * 4
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
@@ -1878,26 +1883,41 @@ class MosaicTgmm(_Mosaic):
 
         if not super().candidate(ba, config, target):
             return False
+        if ba.arguments.get('beside') and not self._takes_beside(ba, config, target):
+            return False
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         return not (family.operands_in_registers and config.block_k % family.transposed_rows)
+
+    def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
+        """Whether `config` runs the call's cotangents side by side (`tgmm_call`'s `beside`), as the launch
+        refuses them (`mosaic_gpu.beside_refusal`, the parts `mosaic_gpu.tgmm` reads: a prologue, tables,
+        step scales or rows-contiguous operands)."""
+        from .templates.gemm import mosaic_gpu, pricing
+
+        arguments = ba.arguments
+        widths = tuple(each.shape[1] for each in (arguments['cotangent'], *arguments['beside']))
+        parts = (arguments['hooks'].prologue, arguments.get('gather'), self.K_MAJOR or None)
+        family = pricing.family_of(config, arguments['tokens'].dtype, target)
+        return mosaic_gpu.beside_refusal(config, family, widths, parts=parts) is None
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}
 
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
-             prologue_operands: tuple = (), gather: tuple | None = None, *, out_dtype: str, interpret: bool,
-             hooks: Hooks = NO_HOOKS,
+             prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
+             out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
              return_residuals: bool = False, whole_steps: bool = False):
         # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned`), its output
-        # sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_gpu.tgmm`'s.
+        # sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_gpu.tgmm`'s;
+        # `beside`, cotangents side by side, an output each (their widths whole column tiles, unpadded).
         from .templates.gemm import mosaic_gpu
 
         target = generation.gpu_target()
         depth, width = tokens.shape[1], cotangent.shape[1]
         # Its launch's statement read from the call as bound (`_stated` aligns it as the planner does): a
         # receipt's timed tail matches the call's own extents, not its padded ones (train 1544's F1).
-        bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, out_dtype=out_dtype,
+        bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, out_dtype=out_dtype,
                           interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense,
                           whole_steps=whole_steps)
         call = self._aligned(bound, target, config=config).arguments
@@ -1906,7 +1926,10 @@ class MosaicTgmm(_Mosaic):
                               interpret=INTERPRETED if interpret else False, prologue=hooks.before(),
                               prologue_operands=call['prologue_operands'], prologue_axes=hooks.prologue_axes,
                               exact_sums=exact_sums, dense=dense, gather=gather, whole_steps=whole_steps,
-                              **self._stated(bound, config, target))
+                              beside=tuple(call.get('beside') or ()), **self._stated(bound, config, target))
+        if beside:
+            first, *more = out
+            return (first[:, :depth, :width], *(each[:, :depth] for each in more)), None
         return out[:, :depth, :width], None
 
 
@@ -2430,15 +2453,18 @@ def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_oper
 
 def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: tuple | None = None, *,
               out_dtype, hooks: Hooks = NO_HOOKS, interpret: bool, promoted: bool = False,
-              dense: bool = False) -> tuple:
+              dense: bool = False, beside: tuple = ()) -> tuple:
     """The launches, arguments and options of each group's rows of `tokens` transposed times its rows of
     `cotangent`, both of one dtype, with the template's prologue
     (`gemm.gemm_t`); `promoted` and `dense` as `gmm_call`'s; `gather`, a table for either operand
     (`(tokens_table, cotangent_table)`, int32 `[rows]` or None), that operand's rows at its entries
     (`gmm_call`'s `gather`: a mixture of experts' tokens and a scattered product's cotangent, read where
-    they lie), Mosaic GPU's launch's alone."""
+    they lie), Mosaic GPU's launch's alone; `beside`, further cotangents of the same rows and dtype side by
+    side with `cotangent`, each one's gradient an output of the one launch (`mosaic_gpu.tgmm`'s `beside`: a
+    gated MLP's gate and up kernel gradients reading the rows once), Mosaic GPU's launch's alone."""
     arguments = (tokens, cotangent, sizes, tuple(prologue_operands),
-                 *(() if gather is None else (tuple(gather),)))
+                 *(() if gather is None and not beside else (None if gather is None else tuple(gather),)),
+                 *((tuple(beside),) if beside else ()))
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'hooks': hooks, 'interpret': interpret,
                'exact_sums': promoted, 'dense': dense}
     return _TGMMS, arguments, options
