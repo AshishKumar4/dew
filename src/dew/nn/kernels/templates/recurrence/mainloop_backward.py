@@ -456,6 +456,27 @@ def _local_values(call: Call, *, gates: bool) -> Operand:
     return finished_form(call, once=True) if gates else _value_grads(call)
 
 
+def _local_slab(call: Call, *, gates: bool):
+    """The widest value slab whose streamed operands, score staging and landing fit the CTA."""
+    whole = not call.walks_values
+    base = stream_blocks(queries=((call.read_chunk, call.width), call.read_given),
+                         keys=((call.chunk, call.width), call.given))
+    base |= (vector_blocks(call, 'gate', 'low')
+             | vector_blocks(call, 'column_gate', 'column_low', rows=call.read_chunk))
+    held = functools.partial(_local_back_held, call)
+    staged = functools.partial(_local_back_staged, call, gates=gates)
+    unit = call.value_block
+    for span in whole_blocks(call.value_width, unit):
+        blocks = base | stream_blocks(out=((call.read_chunk, span), call.read_given),
+                                      **({'leaving': ((call.width, span), call.entered)} if whole else {}),
+                                      **({'values': ((call.chunk, span), call.given)} if gates else {}))
+        vb = fitting_block(call, held, staged, span, unit)
+        staging, landing = staged(vb)
+        if span == unit or launch_fits(call, held(vb), (staging, landing), blocks):
+            return span, vb, blocks, staging, landing
+    raise ValueError('the padded value width contains no value block')
+
+
 @lowered_once
 def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v=None, beta=None, skip=None,
                 read_prefix: tuple | None = None):
@@ -477,9 +498,7 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
     width, value_width, family = call.width, call.value_width, call.family
     gates, skips, whole = v is not None, skip is not None, not call.walks_values
     given, grads = call.given, _local_values(call, gates=gates)
-    vb = fitting_block(call, functools.partial(_local_back_held, call),
-                       functools.partial(_local_back_staged, call, gates=gates), call.value_width,
-                       call.value_block)
+    slab, vb, tiles, staged, lands = _local_slab(call, gates=gates)
 
     def program(at, q_ref, k_ref, do_ref, hi_ref, lo_ref, column_hi_ref, column_lo_ref, taken_ref, *refs,
                 streams, staging, landing):
@@ -489,10 +508,11 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
         dv_ref, *gated_ref = refs
         n, h = at["chunks"], at["heads"]
         first, read_first, keyed = n * chunk, n * read_chunk, h // call.group * width
+        offset = at['values'] * slab if slab < value_width else 0
         views = stream_views(queries=read_given.views(q_ref, read_first, read_chunk, keyed, width),
                              keys=given.views(k_ref, first, chunk, keyed, width),
                              out=read_given.views(do_ref, read_first, read_chunk,
-                                                  h * value_width, value_width))
+                                                  h * value_width + offset, slab))
         vectors = {"gate": hi_ref, "low": lo_ref, "column_gate": column_hi_ref, "column_low": column_lo_ref}
         streamed = family.copies_vectors
         if streamed:
@@ -500,10 +520,10 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
         if whole:
             # The memory's gradient the chunk leaves, as the walk cast it for its product (`Call.entered`:
             # a limbed call's leading limb), and the values the gate reads.
-            views |= stream_views(leaving=call.entered.views(dh_ref, (n * call.heads + h) * width, width, 0,
-                                                             value_width))
+            views |= stream_views(leaving=call.entered.views(dh_ref, (n * call.heads + h) * width, width,
+                                                             offset, slab))
             if gates:
-                views |= stream_views(values=given.views(v_ref, first, chunk, h * value_width, value_width))
+                views |= stream_views(values=given.views(v_ref, first, chunk, h * value_width + offset, slab))
         read = prefix_reader(call, vectors, h, streamed=streamed, first=first,
                              col_first=read_first, col_pair=read_pair)
         last = first + chunk - 1
@@ -536,8 +556,9 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
                         if gates:
                             dv = _gated_values_stored(call, slots, columns, dv,
                                                       (beta_ref, skip_ref, gated_ref), h,
-                                                      pl.ds(first + c * pair, pair), j, rows=rows)
-                    grads.store(dv_ref, dv, first + c * pair, pair, h * value_width + j * vb, vb,
+                                                      pl.ds(first + c * pair, pair), offset // vb + j,
+                                                      rows=rows)
+                    grads.store(dv_ref, dv, first + c * pair, pair, h * value_width + offset + j * vb, vb,
                                 family=family, smem=landing["row"])
 
                 issue = Issuer(call, {"local_dv": list(staging[:blocks - c])})
@@ -549,21 +570,14 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
                     lambda j, r, c=c: stream_tile(slots, "out", read_given,
                                                   rows=pl.ds((c + r) * read_pair, read_pair),
                                                   columns=pl.ds(j * vb, vb)),
-                    value_width // vb, scale, call.held.dtype, issue, issue.summed, emit=stored,
+                    slab // vb, scale, call.held.dtype, issue, issue.summed, emit=stored,
                     apart=call.apart, strict=call.before, stride=call.readout_stride)
             return carry, accumulators
 
         return mosaic.Walk(views, step, prologue=None if streamed else lambda: read(None))
 
-    tiles = stream_blocks(queries=((read_chunk, width), read_given), keys=((chunk, width), given),
-                          out=((read_chunk, value_width), read_given),
-                          **({"leaving": ((width, value_width), call.entered)} if whole else {}),
-                          **({"values": ((chunk, value_width), given)} if gates else {}))
-    tiles |= (vector_blocks(call, "gate", "low")
-              | vector_blocks(call, "column_gate", "column_low", rows=read_chunk))
-    model = (pair * read_pair * blocks * (blocks + 1) * (width + value_width)
-             + 2 * chunk * width * value_width * whole)
-    staging, landing = _local_back_staged(call, vb, gates=gates)
+    model = (pair * read_pair * blocks * (blocks + 1) * (width + slab)
+             + 2 * chunk * width * slab * whole)
     out_type = (grads.shape(call.heads * value_width),
                 *((jax.ShapeDtypeStruct((value_width // vb, call.heads, call.rows), jnp.float32),) * gates),
                 *((jax.ShapeDtypeStruct((2 * (value_width // vb), call.heads, call.rows), jnp.float32),)
@@ -571,10 +585,13 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
     column_prefix = (hi, lo) if read_prefix is None else read_prefix
     inputs = (q, k, do, hi, lo, *column_prefix, taken, *((dh,) if whole else ()),
               *((v, beta) if gates else ()), *(() if skip is None else (skip.astype(jnp.float32),)))
-    launched = launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
-                             grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(7),
-                             steps=1, model=model, held=_local_back_held(call, vb), staging=staging,
-                             landing=landing, persistent=True)(*inputs)
+    grid = {'chunks': call.chunks, 'heads': call.heads}
+    if slab < value_width:
+        grid['values'] = value_width // slab
+    launched = launch_kernel(program, call, out_type=out_type, grid=tuple(grid.values()),
+                             grid_names=tuple(grid), blocks=tiles, stages=1, live=chunk_liveness(7),
+                             steps=1, model=model, held=_local_back_held(call, vb), staging=staged,
+                             landing=lands, persistent=True)(*inputs)
     return launched if whole else launched[0]
 
 
